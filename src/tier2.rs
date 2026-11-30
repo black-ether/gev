@@ -150,7 +150,7 @@ pub struct Profile {
     #[serde(default)]
     pub decorator_prefixes: Vec<String>,
     /// String delimiters for lexing.
-    #[serde(default)]
+    #[serde(default, alias = "string")]
     pub strings: Vec<StringSpec>,
     /// How declaration bodies are delimited.
     pub block_style: BlockStyle,
@@ -185,7 +185,7 @@ pub struct Profile {
     #[serde(default)]
     pub heredoc: bool,
     /// Declaration patterns, tried in order.
-    #[serde(default)]
+    #[serde(default, alias = "declaration")]
     pub declarations: Vec<DeclSpec>,
 }
 
@@ -452,6 +452,13 @@ struct LexedLine {
     /// multi-line string/comment/heredoc, or after a trailing
     /// operator/comma/backslash).
     logical_start: bool,
+    /// True when the line may start a declaration: not inside a
+    /// multi-line string/comment/heredoc and not a continuation
+    /// after a trailing operator/comma/backslash. Unlike
+    /// `logical_start`, lines inside a block's brackets still
+    /// qualify — a method inside a class body is a declaration,
+    /// not a continuation of the class line.
+    decl_start: bool,
     /// True when the line holds no code at all (only a string,
     /// comment, or whitespace) — never a declaration start.
     comment_only: bool,
@@ -519,9 +526,22 @@ fn heredoc_marker(line: &[u8], j: usize) -> Option<String> {
     }
 }
 
-/// Chars that continue a logical line when they end it.
-fn is_continuation_char(c: char) -> bool {
-    matches!(c, ',' | '\\' | '+' | '-' | '*' | '/' | '%' | '=' | '&' | '|' | '^' | '<' | '>' | '.')
+/// True when a (right-trimmed) cleaned line continues onto the next
+/// line: it ends with a comma, backslash, operator, or the
+/// two-character operators `->` / `=>`. Deliberately narrow: `/`,
+/// `=`, `%`, `*` and `.` also end lines that do NOT continue
+/// (`COPY ... ./`, `ENV FOO=`, `COPY *.txt /app/`, `COPY . .`),
+/// and a bare `>` or `<` ends generics and tags
+/// (`template <typename T>`, `<div>`), so none of those count.
+fn line_continues(trimmed_end: &str) -> bool {
+    if trimmed_end.ends_with("->") || trimmed_end.ends_with("=>") {
+        return true;
+    }
+    trimmed_end
+        .chars()
+        .last()
+        .map(|c| matches!(c, ',' | '\\' | '+' | '-' | '&' | '|' | '^'))
+        .unwrap_or(false)
 }
 
 fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
@@ -558,6 +578,7 @@ fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
             out.push(LexedLine {
                 clean: String::from_utf8_lossy(&clean).into_owned(),
                 logical_start: false, // filled in below
+                decl_start: false, // filled in below
                 comment_only: !raw_line.trim().is_empty(),
                 indent: indent_of(raw_line),
             });
@@ -712,6 +733,7 @@ fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
         out.push(LexedLine {
             clean: clean_str,
             logical_start: false, // filled in below
+            decl_start: false, // filled in below
             comment_only,
             indent: indent_of(raw_line),
         });
@@ -722,8 +744,12 @@ fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
     }
 
     // Logical-line starts: bracket depth + trailing continuations.
+    // Declaration starts: only the trailing-operator rule (a line
+    // inside a block's brackets can still declare, e.g. a method
+    // inside a class body).
     let mut depth: i64 = 0;
     let mut continues_next = false;
+    let mut trailing_prev = false;
     for (i, line) in out.iter_mut().enumerate() {
         let depth_before = depth;
         let mut delta: i64 = 0;
@@ -735,16 +761,12 @@ fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
             }
         }
         depth = (depth_before + delta).max(0);
-        let trailing_cont = line
-            .clean
-            .trim_end()
-            .chars()
-            .last()
-            .map(is_continuation_char)
-            .unwrap_or(false);
+        let trailing_cont = line_continues(line.clean.trim_end());
         line.logical_start =
             !multiline_at_start[i] && depth_before == 0 && !continues_next;
+        line.decl_start = !multiline_at_start[i] && !trailing_prev;
         continues_next = trailing_cont || depth > 0;
+        trailing_prev = trailing_cont;
     }
     Lexed { lines: out, block_spans }
 }
@@ -892,7 +914,7 @@ struct RawDecl {
 fn find_decls(profile: &CompiledProfile, lexed: &Lexed) -> Vec<RawDecl> {
     let mut out = Vec::new();
     for (i, line) in lexed.lines.iter().enumerate() {
-        if !line.logical_start || line.comment_only || line.clean.trim().is_empty() {
+        if !line.decl_start || line.comment_only || line.clean.trim().is_empty() {
             continue;
         }
         for decl in &profile.decls {
@@ -1047,7 +1069,10 @@ fn indent_end(decl: &RawDecl, lexed: &Lexed, profile: &CompiledProfile) -> usize
             .decorator_prefixes
             .iter()
             .any(|d| trimmed.starts_with(d.as_str()));
-        if line.logical_start && line.indent <= decl_indent && !is_decorator {
+        if is_decorator {
+            continue;
+        }
+        if line.logical_start && line.indent <= decl_indent {
             break;
         }
         end = li;
@@ -1069,29 +1094,58 @@ fn end_keyword_end(
     lines: &[String],
     profile: &CompiledProfile,
 ) -> usize {
-    // Brace on the decl's logical lines? Then braces delimit it.
-    let lend = logical_end(lexed, decl.line);
+    // Brace on the decl line itself (or a K&R `{` alone on the next
+    // line)? Then braces delimit it — a shell `run() {` body must
+    // not be scanned for end keywords (`echo done` is not a `done`).
     let mut net: i64 = 0;
-    for li in decl.line..=lend {
-        for c in lexed.lines[li].clean.chars() {
-            if c == '{' {
-                net += 1;
-            } else if c == '}' {
-                net -= 1;
-            }
+    for c in lexed.lines[decl.line].clean.chars() {
+        if c == '{' {
+            net += 1;
+        } else if c == '}' {
+            net -= 1;
         }
     }
     if net > 0 {
         return brace_end(decl, usize::MAX, lexed, lines, profile);
     }
+    if decl.line + 1 < lexed.lines.len()
+        && lexed.lines[decl.line + 1].logical_start
+        && lexed.lines[decl.line + 1].clean.trim_start().starts_with('{')
+    {
+        return brace_end(decl, usize::MAX, lexed, lines, profile);
+    }
     let p = &profile.profile;
     let decl_indent = lexed.lines[decl.line].indent;
+    // "Blockless" declarations never open a block: an assignment-style
+    // definition (`farewell(name) = ...`, Ruby's endless
+    // `def foo = 42`), recognised by an `=` outside parentheses on
+    // the declaration line (a default argument's `=` is inside
+    // parens and does not count). Only for those may a following
+    // declaration at or below this indent end the section early —
+    // a nested declaration at the same indent (Julia `struct`
+    // inside an unindented `module`) is inside this block, not a
+    // sibling.
+    let decl_line_text = &lexed.lines[decl.line].clean;
+    let mut paren_depth: i64 = 0;
+    let mut blockless = false;
+    for c in decl_line_text.chars() {
+        match c {
+            '(' | '[' | '{' => paren_depth += 1,
+            ')' | ']' | '}' => paren_depth -= 1,
+            '=' if paren_depth <= 0 => {
+                blockless = true;
+                break;
+            }
+            _ => {}
+        }
+    }
     let mut depth: i64 = 1;
     for li in decl.line..lexed.lines.len() {
         let line = &lexed.lines[li];
         if li > decl.line {
-            // Endless-declaration guard (see doc comment).
-            if depth == 1
+            // Endless-declaration guard (see above).
+            if blockless
+                && depth == 1
                 && line.logical_start
                 && line.indent <= decl_indent
                 && decls.iter().any(|d| d.line == li)
@@ -1106,6 +1160,7 @@ fn end_keyword_end(
         let mut first_word = true;
         let mut openers = 0i64;
         let mut enders = 0i64;
+        let mut line_enders: Vec<()> = Vec::new();
         while k < bytes.len() {
             let b = bytes[k];
             if !(b.is_ascii_alphabetic() || b == b'_') {
@@ -1129,7 +1184,27 @@ fn end_keyword_end(
                 continue;
             }
             if p.end_keywords.iter().any(|w| w == word) {
-                enders += 1;
+                // An end keyword counts when it is the line's first
+                // word, follows a `;`, or shares the line with a
+                // block opener (`if x then y end`). A bare word
+                // mid-line (`echo done`) is an argument, not a
+                // closer. `openers` is computed below, so enders
+                // are collected first and applied after the line
+                // scan — see the `line_enders` handling.
+                if first_word {
+                    enders += 1;
+                } else {
+                    // Look back over spaces: `; end` counts.
+                    let mut b = start;
+                    while b > 0 && (bytes[b - 1] == b' ' || bytes[b - 1] == b'\t') {
+                        b -= 1;
+                    }
+                    if b > 0 && bytes[b - 1] == b';' {
+                        enders += 1;
+                    } else {
+                        line_enders.push(());
+                    }
+                }
             } else if p.block_open_keywords.iter().any(|w| w == word) {
                 let counts = p.block_open_anywhere || first_word || word == "do";
                 if counts && openers == 0 {
@@ -1137,6 +1212,11 @@ fn end_keyword_end(
                 }
             }
             first_word = false;
+        }
+        // Mid-line end keywords on a line that opened a block
+        // (`if x then y end`, `foo do ... end`) close that block.
+        if openers > 0 {
+            enders += line_enders.len() as i64;
         }
         depth += openers - enders;
         if depth <= 0 {
@@ -1486,5 +1566,394 @@ pub fn outline_with_profile(source: &str, profile_toml: &str) -> Vec<crate::mode
     match CompiledProfile::compile(profile_toml) {
         Ok(profile) => outline_profile(source, &profile, &Tier2Options::default()).sections,
         Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::flatten;
+    use crate::rules::verify_tree;
+
+    fn opts(lang: &str) -> Tier2Options {
+        Tier2Options { lang: lang.to_string(), ..Tier2Options::default() }
+    }
+
+    fn fixture(lang: &str, file: &str) -> String {
+        let path = format!("{}/fixtures/{lang}/{file}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("fixture must exist: {path}"))
+    }
+
+    fn outline_source(source: &str, lang: &str) -> Tier2Outcome {
+        let profile = embedded_profiles().for_lang(lang).unwrap_or_else(|| panic!("no profile for {lang}"));
+        outline_profile(source, &profile, &opts(lang))
+    }
+
+    fn check_ok(outcome: &Tier2Outcome, source: &str) {
+        let lines = normalize_lines(source);
+        assert!(
+            verify_tree(&outcome.sections, lines.len(), &lines).is_ok(),
+            "partition/range violation: {:?}",
+            verify_tree(&outcome.sections, lines.len(), &lines)
+        );
+    }
+
+    fn kinds(sections: &[Section]) -> Vec<String> {
+        let mut flat = Vec::new();
+        flatten(sections, &mut flat);
+        flat.iter().map(|s| s.kind.clone()).collect()
+    }
+
+    fn descs(sections: &[Section]) -> Vec<String> {
+        let mut flat = Vec::new();
+        flatten(sections, &mut flat);
+        flat.iter().map(|s| s.description.clone()).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // Profile loading.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn embedded_profiles_load_all_nineteen() {
+        let set = embedded_profiles();
+        assert!(set.errors.is_empty(), "embedded profile errors: {:?}", set.errors);
+        assert_eq!(
+            set.ids(),
+            vec![
+                "c", "clojure", "cpp", "dockerfile", "go", "hcl", "java", "javascript",
+                "julia", "kotlin", "make", "markdown", "perl", "protobuf", "python",
+                "ruby", "rust", "shell", "typescript",
+            ]
+        );
+        for id in set.ids() {
+            assert!(set.for_lang(id).is_some());
+        }
+    }
+
+    #[test]
+    fn malformed_profiles_are_rejected() {
+        // Bad TOML.
+        assert!(CompiledProfile::compile("id = [unclosed").is_err());
+        // Bad regex.
+        assert!(CompiledProfile::compile(
+            "id = \"x\"\nblock_style = \"braces\"\n[[declaration]]\nkind = \"fn\"\npattern = \"^(\"\n"
+        )
+        .is_err());
+        // Unknown block style.
+        assert!(CompiledProfile::compile(
+            "id = \"x\"\nblock_style = \"sideways\"\n[[declaration]]\nkind = \"fn\"\npattern = \"^fn\"\n"
+        )
+        .is_err());
+        // Name group that does not exist.
+        assert!(CompiledProfile::compile(
+            "id = \"x\"\nblock_style = \"braces\"\n[[declaration]]\nkind = \"fn\"\npattern = \"^fn (?P<name>\\\\w+)\"\nname_group = \"nope\"\n"
+        )
+        .is_err());
+        // No declarations at all.
+        assert!(CompiledProfile::compile("id = \"x\"\nblock_style = \"braces\"\n").is_err());
+        // Two-char block bracket.
+        assert!(CompiledProfile::compile(
+            "id = \"x\"\nblock_style = \"braces\"\nblock_open = \"{{\" \n[[declaration]]\nkind = \"fn\"\npattern = \"^fn\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn load_dir_overrides_and_skips_malformed() {
+        let dir = std::env::temp_dir().join("rrg-test-profiles-1");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("klingon.toml"),
+            "id = \"klingon\"\nblock_style = \"braces\"\n[[declaration]]\nkind = \"fn\"\npattern = \"^Qapla' (?P<name>[A-Za-z]+)\"\nname_group = \"name\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("broken.toml"), "id = \n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a profile\n").unwrap();
+        let mut set = ProfileSet::empty();
+        set.load_dir(&dir);
+        assert_eq!(set.errors.len(), 1, "expected one malformed-profile error, got {:?}", set.errors);
+        assert!(set.errors[0].contains("broken.toml"));
+        assert!(set.has_profile("klingon"));
+        // Missing directory is silently ignored.
+        let mut set2 = ProfileSet::empty();
+        set2.load_dir(&dir.join("does-not-exist"));
+        assert!(set2.errors.is_empty());
+        assert!(set2.ids().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn profile_matches_by_path() {
+        let set = embedded_profiles();
+        assert_eq!(set.for_path("src/Makefile").unwrap().profile.id, "make");
+        assert_eq!(set.for_path("Dockerfile").unwrap().profile.id, "dockerfile");
+        assert_eq!(set.for_path("x.tf").unwrap().profile.id, "hcl");
+        assert_eq!(set.for_path("x.proto").unwrap().profile.id, "protobuf");
+        assert_eq!(set.for_path("x.jl").unwrap().profile.id, "julia");
+        assert!(set.for_path("x.zzz").is_none());
+    }
+
+    // -----------------------------------------------------------------
+    // Lexer-aware matching.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn braces_in_strings_and_comments_do_not_open_blocks() {
+        let src = "fn f() {\n    let s = \"} { not a block {\";\n    // } closing comment {\n    let t = r#\"{\"#;\n}\n\nfn g() {\n}\n";
+        let o = outline_source(src, "rust");
+        check_ok(&o, src);
+        assert_eq!(o.tier, Tier::Profile);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let fns: Vec<&&Section> = flat.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(fns.len(), 2);
+        assert_eq!((fns[0].start_line, fns[0].end_line), (1, 5));
+        assert_eq!((fns[1].start_line, fns[1].end_line), (7, 8));
+    }
+
+    #[test]
+    fn template_literal_braces_are_code_but_balanced() {
+        let src = "const f = () => {\n  const s = `a ${ {x: 1} } b`;\n  return s;\n};\n";
+        let o = outline_source(src, "javascript");
+        check_ok(&o, src);
+        let d = descs(&o.sections);
+        assert!(d.iter().any(|x| x.contains("const f = ")), "{d:?}");
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let fsec = flat.iter().find(|s| s.description.contains("const f")).unwrap();
+        assert_eq!((fsec.start_line, fsec.end_line), (1, 4));
+    }
+
+    #[test]
+    fn heredoc_content_does_not_close_blocks() {
+        let src = "#!/bin/bash\nrun() {\n  cat <<'EOF'\n  a } brace and fi word\n  EOF\n  echo done\n}\n";
+        let o = outline_source(src, "shell");
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let run = flat.iter().find(|s| s.description.starts_with("run()")).unwrap();
+        assert_eq!((run.start_line, run.end_line), (2, 7));
+    }
+
+    #[test]
+    fn continuation_lines_are_not_declaration_starts() {
+        let src = "x = foo(\n    1,\n    2)\n\ndef bar():\n    return x\n";
+        let o = outline_source(src, "python");
+        check_ok(&o, src);
+        let d = descs(&o.sections);
+        assert!(d.iter().any(|x| x == "def bar():"), "{d:?}");
+        // `def bar` is top-level, not nested inside the `x =` line.
+        assert_eq!(o.sections.len(), 2);
+        assert_eq!(o.sections[1].description, "def bar():");
+    }
+
+    #[test]
+    fn end_keyword_matching_skips_inner_blocks() {
+        let src = "class Parser\n  def next_token\n    if @pos >= 1\n      return nil\n    end\n    tok = 1\n    tok\n  end\nend\n";
+        let o = outline_source(src, "ruby");
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let m = flat.iter().find(|s| s.description.contains("def next_token")).unwrap();
+        assert_eq!((m.start_line, m.end_line), (2, 8));
+        let class = flat.iter().find(|s| s.kind == "class").unwrap();
+        assert_eq!((class.start_line, class.end_line), (1, 9));
+    }
+
+    #[test]
+    fn ruby_modifier_if_does_not_open_a_block() {
+        let src = "def check(x)\n  return nil if x.nil?\n  x\nend\n";
+        let o = outline_source(src, "ruby");
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let m = flat.iter().find(|s| s.description.contains("def check")).unwrap();
+        assert_eq!((m.start_line, m.end_line), (1, 4));
+    }
+
+    #[test]
+    fn endless_ruby_method_does_not_swallow_next_def() {
+        let src = "def foo = 42\n\ndef bar\n  1\nend\n";
+        let o = outline_source(src, "ruby");
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let fns: Vec<&&Section> = flat.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(fns.len(), 2);
+        assert_eq!((fns[0].start_line, fns[0].end_line), (1, 1));
+        assert_eq!((fns[1].start_line, fns[1].end_line), (3, 5));
+    }
+
+    #[test]
+    fn tags_style_matches_open_and_close_tags() {
+        let toml = r#"
+id = "html-test"
+extensions = ["html"]
+block_style = "tags"
+[[declaration]]
+kind = "element"
+pattern = '^\s*<(?P<name>[A-Za-z][A-Za-z0-9]*)'
+name_group = "name"
+"#;
+        let profile = CompiledProfile::compile(toml).unwrap();
+        let src = "<div>\n  <p>hello</p>\n  <p>world</p>\n</div>\n";
+        let o = outline_profile(src, &profile, &opts("html-test"));
+        check_ok(&o, src);
+        assert_eq!(o.tier, Tier::Profile);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let div = flat.iter().find(|s| s.description == "<div>").unwrap();
+        assert_eq!((div.start_line, div.end_line), (1, 4));
+        assert_eq!(div.children.len(), 2);
+    }
+
+    #[test]
+    fn c_function_pattern_does_not_claim_if_statements() {
+        let src = "int f(int x) {\n    if (x > 0) {\n        return 1;\n    }\n    return 0;\n}\n";
+        let o = outline_source(src, "c");
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let fns: Vec<&&Section> = flat.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(fns.len(), 1);
+        assert_eq!((fns[0].start_line, fns[0].end_line), (1, 6));
+    }
+
+    #[test]
+    fn doc_comment_attaches_and_license_does_not() {
+        let src = "/// Does the thing.\npub fn work() {\n}\n\n// Copyright 2026 Someone.\n// Licensed under the MIT license.\npub fn other() {\n}\n";
+        let o = outline_source(src, "rust");
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let work = flat.iter().find(|s| s.description.contains("fn work")).unwrap();
+        assert_eq!(work.comment.as_deref(), Some("Does the thing."));
+        assert_eq!(work.start_line, 1);
+        let other = flat.iter().find(|s| s.description.contains("fn other")).unwrap();
+        assert_eq!(other.comment, None);
+    }
+
+    #[test]
+    fn no_declarations_falls_back_to_generic() {
+        let o = outline_source("just some prose\nwith no declarations\n", "rust");
+        assert!(o.fallback);
+        assert_eq!(o.fallback_reason, Some("no-sections"));
+        assert_eq!(o.tier, Tier::Generic);
+        assert!(!o.sections.is_empty());
+    }
+
+    #[test]
+    fn perl_package_contains_its_subs() {
+        let src = fixture("perl", "sample.pl");
+        let o = outline_source(&src, "perl");
+        check_ok(&o, &src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let pkg = flat.iter().find(|s| s.kind == "package").unwrap();
+        assert_eq!(pkg.description, "package Greeter;");
+        let subs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(subs.len(), 2);
+        assert!(subs.iter().all(|s| s.start_line > pkg.start_line && s.end_line <= pkg.end_line));
+    }
+
+    #[test]
+    fn clojure_ns_contains_its_forms() {
+        let src = fixture("clojure", "sample.clj");
+        let o = outline_source(&src, "clojure");
+        check_ok(&o, &src);
+        let k = kinds(&o.sections);
+        assert!(k.contains(&"namespace".to_string()), "{k:?}");
+        assert!(k.contains(&"fn".to_string()), "{k:?}");
+        assert!(k.contains(&"macro".to_string()), "{k:?}");
+    }
+
+    // -----------------------------------------------------------------
+    // One test per shipped profile: fixture outlines, partition holds,
+    // and a language-specific construct is captured.
+    // -----------------------------------------------------------------
+
+    /// (lang, fixture file, expected kinds present, description substring)
+    const PER_PROFILE: &[(&str, &str, &[&str], &str)] = &[
+        ("rust", "sample.rs", &["struct", "impl", "fn"], "fn main() {"),
+        ("python", "sample.py", &["class", "fn"], "def main():"),
+        ("javascript", "sample.js", &["class", "fn", "method"], "export class Parser {"),
+        ("typescript", "sample.ts", &["interface", "enum", "class"], "export interface User {"),
+        ("go", "sample.go", &["type", "fn"], "func NewParser(src string) *Parser {"),
+        ("c", "sample.c", &["struct", "fn"], "int main(void) {"),
+        ("cpp", "sample.cpp", &["namespace", "class", "fn"], "T doubled(T value) {"),
+        ("java", "sample.java", &["class", "method"], "public String nextToken() {"),
+        ("ruby", "sample.rb", &["class", "module", "fn"], "def next_token"),
+        ("shell", "sample.sh", &["fn"], "new_parser() {"),
+        ("perl", "sample.pl", &["package", "fn"], "sub greet {"),
+        ("kotlin", "sample.kt", &["class", "fn"], "fun greet(): String {"),
+        ("clojure", "sample.clj", &["namespace", "fn"], "(defn greet [name]"),
+        ("julia", "sample.jl", &["module", "struct", "fn"], "function greet(p::Person)"),
+        ("make", "Makefile", &["target", "var"], "build:"),
+        ("dockerfile", "Dockerfile", &["instruction"], "RUN cargo fetch"),
+        ("hcl", "sample.tf", &["block"], "resource \"aws_s3_bucket\" \"data\" {"),
+        ("protobuf", "sample.proto", &["message", "service", "rpc"], "rpc Greet(GreetRequest)"),
+        ("markdown", "sample.md", &["heading"], "# Project Notes"),
+    ];
+
+    #[test]
+    fn every_profile_outlines_its_fixture() {
+        for (lang, file, want_kinds, want_desc) in PER_PROFILE {
+            // The Makefile fixture dir is `fixtures/makefile/` (the
+            // P1 name); every other dir matches the language id.
+            let dir = if *lang == "make" { "makefile" } else { lang };
+            let src = fixture(dir, file);
+            let o = outline_source(&src, lang);
+            assert_eq!(o.tier, Tier::Profile, "{lang}: expected tier profile");
+            assert!(!o.fallback, "{lang}: fell back ({:?})", o.fallback_reason);
+            {
+                let lines = normalize_lines(&src);
+                assert!(
+                    verify_tree(&o.sections, lines.len(), &lines).is_ok(),
+                    "{lang}: partition/range violation: {:?}",
+                    verify_tree(&o.sections, lines.len(), &lines)
+                );
+            }
+            let k = kinds(&o.sections);
+            for want in *want_kinds {
+                assert!(k.contains(&want.to_string()), "{lang}: kind '{want}' missing; got {k:?}");
+            }
+            let d = descs(&o.sections);
+            assert!(
+                d.iter().any(|x| x.contains(want_desc)),
+                "{lang}: description containing '{want_desc}' missing; got {d:?}"
+            );
+        }
     }
 }

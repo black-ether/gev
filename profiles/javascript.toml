@@ -37,7 +37,7 @@ name_group = "name"
 
 [[declaration]]
 kind = "fn"
-pattern = '^\s*(?:export\s+)?const\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>'
+pattern = '^\s*(?:export\s+)?const\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)\s*(?::\s*[^=]+)?|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>'
 name_group = "name"
 
 [[declaration]]
