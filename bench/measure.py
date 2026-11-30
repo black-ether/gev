@@ -29,7 +29,9 @@ Requires: cargo release build, hyperfine in ~/.cargo/bin.
 import csv
 import json
 import os
+import re
 import resource
+import shlex
 import statistics
 import subprocess
 import sys
@@ -63,13 +65,19 @@ def p95(xs):
 
 
 def hyperfine_runs(cmd, runs, warmup=3, env=None, export=None):
+    # hyperfine takes ONE command (string, run via sh -c); separate
+    # argv items would be treated as separate benchmarks.
+    command = " ".join(shlex.quote(str(c)) for c in cmd)
     args = [str(HYPERFINE), "--warmup", str(warmup), "--runs", str(runs),
-            "--export-json", str(export)] + cmd
+            "--export-json", str(export), command]
     r = sh(args, env=env)
     if r.returncode != 0:
         raise RuntimeError(f"hyperfine failed for {cmd}: {r.stderr[:2000]}")
     data = json.loads(Path(export).read_text())
-    times_ms = [t * 1000.0 for t in data["results"][0]["times"]]
+    # hyperfine 2.x export: results[0].measurements[i]
+    # .time_wall_clock.value (seconds). (1.x used results[0].times.)
+    meas = data["results"][0]["measurements"]
+    times_ms = [m["time_wall_clock"]["value"] * 1000.0 for m in meas]
     return times_ms
 
 
@@ -99,14 +107,15 @@ def outlined_files_and_lines(dir_arg):
     """
     r = sh([str(BIN), "--stats", str(dir_arg)])
     assert r.returncode == 0, r.stderr[:500]
-    files = [ln.split("  ")[0] for ln in r.stdout.splitlines() if "  " in ln]
-    total_lines = None
-    for ln in r.stderr.splitlines():
-        if ln.startswith("stats total:"):
-            # stats total: synthetic_gap=..% sections=.. depths=[..]
-            # median_len=.. max_len=.. splits=.. merges=.. tier=.. ...
-            # total_lines is not printed; count from files instead.
-            pass
+    # Header lines look like: <path>  <lang>  <N>L  tier=<tier>  @<hash>
+    # (section lines never match: they start with an optional
+    # indent plus "[id]").
+    header_re = re.compile(r"^(.+?)  \S+  \d+L  tier=\S+  @[0-9a-f]+$")
+    files = []
+    for ln in r.stdout.splitlines():
+        m = header_re.match(ln)
+        if m:
+            files.append(m.group(1))
     nbytes = sum(Path(f).stat().st_size for f in files)
     nlines = 0
     for f in files:

@@ -280,13 +280,13 @@ fn outline_loaded(
     bytes: &[u8],
     text: &str,
     opts: &OutlineOpts,
-    profiles: &crate::tier2::ProfileSet,
+    profiles: &crate::tier2::LazyProfiles,
 ) -> (FileOutline, Option<String>) {
-    let detected: Detected = match &opts.lang {
+    let detected: Detected = crate::timing::span("detect", || match &opts.lang {
         Some(name) => from_name(name),
         None => detect_with_content(display, text),
-    };
-    let lines = normalize_lines(text);
+    });
+    let lines = crate::timing::span("normalize", || normalize_lines(text));
     let t3opts = Tier3Options {
         lang: detected.lang.clone(),
         max_section_lines: opts.max_section_lines,
@@ -303,7 +303,10 @@ fn outline_loaded(
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
     };
-    let profile = profiles.for_lang(&detected.lang).or_else(|| profiles.for_path(display));
+    // The profile for this file is resolved lazily (P4): looking
+    // it up loads the whole profile set (~10 ms), so it happens
+    // only inside `try_profile`, never for a run that stays on
+    // tier 1 or generic.
     let has_grammar = crate::tier1::has_grammar(&detected.lang);
     let use_treesitter = matches!(opts.tier, TierOpt::Auto | TierOpt::Treesitter) && has_grammar;
     let started = Instant::now();
@@ -317,17 +320,22 @@ fn outline_loaded(
     };
     // Profile tier, panic-isolated. `None` when there is no profile
     // or the tier panicked (the caller then falls back to generic).
+    // Resolving the profile here is what loads the profile set
+    // (see `LazyProfiles`): a tier-1 success never reaches this.
     let try_profile = |note: Option<String>| -> Option<(Vec<Section>, usize, usize, Tier, usize, Option<String>)> {
-        let p = profile.as_ref()?;
+        let p = profiles
+            .get()
+            .for_lang(&detected.lang)
+            .or_else(|| profiles.get().for_path(display))?;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::tier2::outline_profile(text, p, &t2opts)
+            crate::tier2::outline_profile(text, &p, &t2opts)
         })) {
             Ok(t2) => Some((t2.sections, t2.splits, t2.merges, t2.tier, 0, note)),
             Err(_) => None,
         }
     };
 
-    let (sections, splits, merges, tier, error_lines, note) = if use_treesitter {
+    let (sections, splits, merges, tier, error_lines, note) = crate::timing::span("tier", || if use_treesitter {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::tier1::outline_treesitter(text, &t1opts)
         })) {
@@ -366,9 +374,11 @@ fn outline_loaded(
             _ => None,
         };
         generic(note)
-    };
+    });
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let stats = Stats::compute(&sections, &lines, splits, merges, tier, error_lines, parse_ms);
+    let stats = crate::timing::span("stats", || {
+        Stats::compute(&sections, &lines, splits, merges, tier, error_lines, parse_ms)
+    });
     (
         FileOutline {
             path: display.to_string(),
@@ -389,8 +399,8 @@ fn outline_loaded(
 /// `ERROR path …` for that file instead of aborting the run (the
 /// tier calls are individually isolated too; this is the outer
 /// net for code between/after them, e.g. `Stats::compute`).
-fn process_file(display: &str, opts: &OutlineOpts, profiles: &crate::tier2::ProfileSet) -> FileOutcome {
-    match load_text_file(display, opts.max_file_bytes) {
+fn process_file(display: &str, opts: &OutlineOpts, profiles: &crate::tier2::LazyProfiles) -> FileOutcome {
+    match crate::timing::span("load", || load_text_file(display, opts.max_file_bytes)) {
         Ok((bytes, text)) => {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 outline_loaded(display, &bytes, &text, opts, profiles)
@@ -481,17 +491,21 @@ fn walk_dir(dir: &Path, files: &mut Vec<String>, errors: &mut Vec<String>) {
 // ---------------------------------------------------------------------
 
 fn run_outline(args: Cli) -> ExitCode {
+    let _total = crate::timing::Span::new("run-outline");
     let resolved = resolve_depth(args.paths, args.opts.depth, 1);
     if resolved.paths.is_empty() {
         eprintln!("rrg: usage: rrg [OPTIONS] <PATH>... [DEPTH] | rrg get [OPTIONS] <PATH> <ID>...");
         return ExitCode::from(2);
     }
-    let profiles = crate::tier2::load_all_profiles(args.opts.profile_dir.as_deref());
-    let (files, collect_errors) = collect_files(&resolved.paths);
+    // Profiles load lazily (P4): constructing the set here would
+    // pay ~10 ms on every run, even ones that never use a profile.
+    // Load errors print on first profile use, inside `get()`.
+    let profiles = crate::tier2::LazyProfiles::new(args.opts.profile_dir.clone());
+    let (files, collect_errors) = crate::timing::span("collect", || collect_files(&resolved.paths));
     // A collection error (e.g. nonexistent path) is a failure too.
     // (Profile warnings never fail the run.)
     let mut any_failed = !collect_errors.is_empty();
-    let mut stderr_lines: Vec<String> = profiles.errors.clone();
+    let mut stderr_lines: Vec<String> = Vec::new();
     stderr_lines.extend(collect_errors);
     let opts = &args.opts;
     let render_opts = RenderOpts {
@@ -502,14 +516,18 @@ fn run_outline(args: Cli) -> ExitCode {
     };
     // Outline in parallel; `collect` preserves input order, so the
     // output stays deterministic.
-    let outcomes: Vec<(String, FileOutcome)> = files
-        .par_iter()
-        .map(|f| (f.clone(), process_file(f, opts, &profiles)))
-        .collect();
+    let outcomes: Vec<(String, FileOutcome)> = crate::timing::span("outline-all", || {
+        files
+            .par_iter()
+            .map(|f| (f.clone(), process_file(f, opts, &profiles)))
+            .collect()
+    });
     let mut stdout_text = String::new();
     let mut outlined: Vec<&FileOutline> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    for (_path, outcome) in &outcomes {
+    {
+        let _render = crate::timing::Span::new("render");
+        for (_path, outcome) in &outcomes {
         match outcome {
             FileOutcome::Outlined(o, note) => {
                 if let Some(n) = note {
@@ -536,6 +554,7 @@ fn run_outline(args: Cli) -> ExitCode {
                 any_failed = true;
                 stderr_lines.push(format!("ERROR {_path} {reason}"));
             }
+        }
         }
     }
     for note in notes {
@@ -608,10 +627,8 @@ fn split_path_id(arg: &str) -> (String, Option<String>) {
 }
 
 fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args: Vec<String>) -> ExitCode {
-    let profiles = crate::tier2::load_all_profiles(top_opts.profile_dir.as_deref());
-    for e in &profiles.errors {
-        eprintln!("{e}");
-    }
+    // Profiles load lazily (P4); errors print on first use.
+    let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
     // The path argument may itself carry an id (`file.rs#12`).
     let (main_path, first_id) = split_path_id(&path_arg);
     let mut raw_ids: Vec<String> = Vec::new();
@@ -796,7 +813,7 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
         };
-        let profiles = crate::tier2::embedded_profiles();
+        let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let (o1, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
         let (o2, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
         let ids1: Vec<usize> = {
@@ -844,7 +861,7 @@ mod tests {
             text.as_bytes(),
             text,
             &outline_opts(TierOpt::Profile, "rust"),
-            crate::tier2::embedded_profiles(),
+             &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone()),
         );
         assert_eq!(o.tier, Tier::Profile);
         assert!(note.is_none());
@@ -852,7 +869,7 @@ mod tests {
 
     #[test]
     fn tier_auto_precedence_grammar_then_profile_then_generic() {
-        let profiles = crate::tier2::embedded_profiles();
+        let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let rust = "fn a() {\n    x();\n}\n";
         let (o, _) =
             outline_loaded("a.rs", rust.as_bytes(), rust, &outline_opts(TierOpt::Auto, "rust"), profiles);
@@ -875,7 +892,7 @@ mod tests {
             text.as_bytes(),
             text,
             &outline_opts(TierOpt::Profile, "json"),
-            crate::tier2::embedded_profiles(),
+             &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone()),
         );
         assert_eq!(o.tier, Tier::Generic);
         assert!(note.unwrap().contains("no profile"));
@@ -892,7 +909,7 @@ mod tests {
             text.as_bytes(),
             text,
             &outline_opts(TierOpt::Auto, "rust"),
-            crate::tier2::embedded_profiles(),
+             &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone()),
         );
         assert_eq!(o.tier, Tier::Profile);
     }

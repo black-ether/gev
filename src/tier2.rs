@@ -435,6 +435,54 @@ pub fn load_all_profiles(profile_dir: Option<&Path>) -> ProfileSet {
     set
 }
 
+/// Lazily-loaded profile set (P4 hotspot fix).
+///
+/// Eagerly loading profiles costs ~10 ms per run (parsing 18
+/// embedded TOML profiles and compiling every declaration regex),
+/// paid even by runs that never touch a profile — a cold start of
+/// ~22 ms was nearly half profile loading. `LazyProfiles` defers
+/// that work until a profile is actually consulted (the profile
+/// tier, or a tier-1 health-check fallback). Detection does not
+/// force the load for grammar languages (`detect::detected`
+/// short-circuits on `has_grammar`), so a plain tree-sitter run
+/// never pays it.
+///
+/// Observable change (deliberate, P4): malformed-profile notices
+/// now print on first profile use instead of at startup — runs
+/// that never need a profile stay silent about profiles they
+/// never read. Runs that do use profiles see the same notices.
+pub struct LazyProfiles {
+    dir: Option<std::path::PathBuf>,
+    once: OnceLock<ProfileSet>,
+}
+
+impl LazyProfiles {
+    /// Load on first use from the standard sources, with
+    /// `--profile-dir` `dir` taking precedence.
+    pub fn new(dir: Option<std::path::PathBuf>) -> Self {
+        LazyProfiles { dir, once: OnceLock::new() }
+    }
+
+    /// Pre-loaded set (tests): `get()` returns it without loading.
+    pub fn preloaded(set: ProfileSet) -> Self {
+        let lazy = LazyProfiles::new(None);
+        let _ = lazy.once.set(set);
+        lazy
+    }
+
+    /// The profile set, loading it on first call. Load errors
+    /// (malformed profiles) print to stderr once, at that point.
+    pub fn get(&self) -> &ProfileSet {
+        self.once.get_or_init(|| {
+            let set = load_all_profiles(self.dir.as_deref());
+            for e in &set.errors {
+                eprintln!("{e}");
+            }
+            set
+        })
+    }
+}
+
 // ---------------------------------------------------------------------
 // Lexer: blank strings/comments out of each line (preserving byte
 // positions) so bracket/keyword matching never sees code inside a

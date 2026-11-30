@@ -219,3 +219,65 @@ falls back to generic with reason `parse-timeout-or-no-grammar`.
   decision changed.
 
 # P4 (2026-11-30) — robustness, fuzzing, performance
+
+## New tools / crates
+
+| Tool / crate | Version | How installed |
+|---|---|---|
+| proptest (dev-dependency) | =1.12.0 | crates.io, in `Cargo.toml` `[dev-dependencies]` |
+| hyperfine | 2.0.0 | `cargo install hyperfine --version 2.0.0 --locked` → `~/.cargo/bin` |
+| cargo-fuzz | 0.13.2 | `cargo install cargo-fuzz --version 0.13.2 --locked` → `~/.cargo/bin` |
+| Rust nightly (fuzz only) | 1.102.0-nightly (synced 2026-11-30) | rustup; stable 1.100.0 stays the build/test toolchain |
+| samply | 0.13.1 | prebuilt GitHub release tarball (SHA-256 verified `61875daa…473d9`) → `~/.cargo/bin/samply`; the `cargo install` attempt failed (cc-rs error compiling `sqlite3.c` in `libsqlite3-sys`, exit 1 — likely parallel-build memory pressure; left 433 MB residue in `/tmp`, deleted) |
+
+## Profiler gap (honest)
+
+samply cannot run on this box: it needs
+`/proc/sys/kernel/perf_event_paranoid` ≤ 1; it is 4 and `/proc`
+is read-only. Per the parent steer (2026-11-30 17:18 CST) no
+kernel or system setting may be modified — including any
+`/proc/sys` write — so perf is treated as unavailable and the
+gap is recorded, not worked around. Profiling is by manual
+timing spans instead: new module `src/timing.rs` (`RRG_TIMING=1`
+prints `timing <name> <ms>` to stderr on span drop; no-op when
+unset) with spans in `cli.rs` (run-outline, profiles, collect,
+outline-all, render, detect, normalize, tier, stats, load),
+`tier1.rs` (normalize/parse/health/walk/build/postprocess),
+`tier3.rs` (normalize/headings/indents/build/finalize/postprocess)
+and `output.rs` (render-text). Aggregate with
+`awk '{s[$2]+=$3; n[$2]++} END {...}'` over the stderr file.
+
+## Hotspot fixed: lazy profile loading
+
+Spans showed the single biggest fixable cold-start cost was
+eager profile loading: `load_all_profiles` cost ~10 ms on
+every run (parse 18 embedded TOML profiles + compile every
+declaration regex), nearly half of a ~22 ms cold start, even
+for runs that never touch a profile. Fix: `LazyProfiles`
+(`src/tier2.rs`, `OnceLock<ProfileSet>`) — the set loads on
+first profile use only; `outline_loaded` resolves the profile
+inside `try_profile`. Detection does not force the load for
+grammar languages (`detect::detected` short-circuits on
+`has_grammar`). Observable change, deliberate: malformed-profile
+notices now print on first profile use instead of at startup;
+runs that never need a profile stay silent about profiles they
+never read. Before/after (cold start, hyperfine n=30): mean 25.97 →
+13.85 ms, median 24.27 → 12.89 ms, p95 34.83 → 17.53 ms —
+target flipped from FAIL to PASS. `rrg get`: mean 22.66 →
+12.17 ms, p95 29.70 → 13.15 ms. Full numbers in
+`bench/bench-p4.md`.
+
+## Remaining hotspots (measured, not fixed)
+
+1. `t1-parse` (tree-sitter C parse): ~1,165 ms summed over the
+   503-file corpus run (~54% of tier time) — library code, not
+   fixable in `rrg`.
+2. `t1-walk` (candidate collection): ~447 ms summed — `Vec`
+   allocation per tree node (`children().collect()`); a reusable
+   buffer could shave this, left for a later phase.
+3. `t3-finalize`: ~52 ms summed on the generic corpus run.
+`load` looked hot in the treesitter run (680 ms summed) but is
+contention noise: the same files cost 17 ms summed on the
+generic run, and a single-file steady-state `load` is ~0.08 ms
+(one 14 ms outlier was first-touch page-cache warmup after a
+rebuild, not a real cost).

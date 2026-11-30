@@ -143,6 +143,7 @@ fn render_sections(
 /// note (`# depth reduced 3 -> 1 to fit 800 tokens`) is the first
 /// line of the output when it happens.
 pub fn render_outline_text(outline: &FileOutline, opts: &RenderOpts) -> RenderedText {
+    let _span = crate::timing::Span::new("render-text");
     let mut depth_used = opts.depth;
     let mut text = render_at_depth(outline, depth_used, opts);
     if let Some(max) = opts.max_tokens {

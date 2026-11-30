@@ -376,7 +376,31 @@ explicit, the spec wins.
     `--max-file-bytes 60000000` (the default 2 MB would skip it —
     that skip is itself already covered by the oversized test).
 60. **No observable CLI behaviour changed in P4** except the
-    robustness fixes themselves: a file that previously would have
-    crashed the run now reports `ERROR` and the run continues, and
-    deep trees that previously overflowed now outline. Output
-    format, tier selection, exit codes and notices are unchanged.
+    robustness fixes themselves and one deliberate perf change:
+    a file that previously would have crashed the run now
+    reports `ERROR` and the run continues, and deep trees that
+    previously overflowed now outline. Output format, tier
+    selection, exit codes and notices are unchanged — except
+    malformed-profile notices now print on first profile use
+    instead of at startup (see 61).
+61. **Lazy profile loading (P4 hotspot fix).** `LazyProfiles`
+    (`tier2.rs`) defers parsing the 18 embedded TOML profiles
+    and compiling their regexes (~10 ms/run) until a profile is
+    actually consulted. A grammar-language run that stays on
+    tier 1 never pays it (detection short-circuits on
+    `has_grammar`); a profile-tier run or a tier-1 fallback
+    pays it once, exactly as before. Consequence: `--tier
+    profile` and fallback runs see the same malformed-profile
+    notices as before; runs that never need a profile no longer
+    print them. `rrg get` uses the same lazy set.
+62. **Profiling on this box.** samply is installed but cannot
+    run (`perf_event_paranoid` is 4, `/proc` read-only); per
+    the parent steer no system setting may be touched, so perf
+    is unavailable and profiling is by manual spans
+    (`src/timing.rs`, `RRG_TIMING=1`). Span times are wall
+    time per file and include thread-descheduling on this
+    shared 1.5-core cell, so summed spans overstate CPU time
+    under rayon parallelism; wall times (`run-outline`,
+    `outline-all`) are the ground truth. The `load` span's
+    14 ms single-file outlier was first-touch cache warmup
+    after a rebuild (steady state ~0.08 ms), not a hotspot.

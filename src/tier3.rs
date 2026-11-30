@@ -66,17 +66,21 @@ pub struct Tier3Outcome {
 /// Outline any text generically. Never returns an empty tree for a
 /// non-empty (non-blank-only) file. Ids are assigned pre-order.
 pub fn outline_generic(source: &str, opts: &Tier3Options) -> Tier3Outcome {
-    let lines = normalize_lines(source);
+    let lines = crate::timing::span("t3-normalize", || normalize_lines(source));
     if lines.iter().all(|l| is_blank(l)) {
         return Tier3Outcome { sections: Vec::new(), splits: 0, merges: 0 };
     }
-    let headings = detect_headings(&lines, &opts.lang);
-    let indents = effective_indents(&lines);
-    let mut sections = build_top_level(&lines, &indents, &headings, &opts.lang);
-    finalize_tree(&mut sections, &lines, &opts.lang);
-    let PostCounts { splits, merges } =
-        postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min);
-    assign_ids(&mut sections);
+    let headings = crate::timing::span("t3-headings", || detect_headings(&lines, &opts.lang));
+    let indents = crate::timing::span("t3-indents", || effective_indents(&lines));
+    let mut sections = crate::timing::span("t3-build", || {
+        build_top_level(&lines, &indents, &headings, &opts.lang)
+    });
+    crate::timing::span("t3-finalize", || finalize_tree(&mut sections, &lines, &opts.lang));
+    let PostCounts { splits, merges } = crate::timing::span("t3-postprocess", || {
+        let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min);
+        assign_ids(&mut sections);
+        counts
+    });
     Tier3Outcome { sections, splits, merges }
 }
 

@@ -114,9 +114,8 @@ exit 1 if any id fails.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test        # 90 unit + 31 CLI integration + 1 snapshot test (18 languages)
-                  # + 5 tier-3 robustness unit tests + 7 CLI robustness tests
-                  # + 4 proptest property tests (1,000 + 256 + 256 + 256 cases)
+cargo test        # 139 tests: 96 unit + 38 CLI integration + 4 proptest
+                  # property tests (1,000 + 256 + 256 + 256 cases) + 1 snapshot
 ```
 
 Unit tests cover: id stability across depths, range + partition

@@ -1228,7 +1228,7 @@ fn gap_leaves(lines: &[String], start: usize, end: usize, lang: &str) -> Vec<Sec
 /// is above the threshold, or the grammar yields zero sections —
 /// never an empty outline for a non-empty file, never a hang.
 pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
-    let lines = normalize_lines(source);
+    let lines = crate::timing::span("t1-normalize", || normalize_lines(source));
     let fallback = |reason: &'static str, error_lines: usize| -> Tier1Outcome {
         let t3 = crate::tier3::outline_generic(
             source,
@@ -1259,22 +1259,30 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
             fallback_reason: None,
         };
     }
-    let Some(tree) = parse_source(&opts.lang, source, opts.parse_timeout_micros) else {
+    let Some(tree) = crate::timing::span("t1-parse", || {
+        parse_source(&opts.lang, source, opts.parse_timeout_micros)
+    }) else {
         return fallback("parse-timeout-or-no-grammar", 0);
     };
-    let err_lines = error_region_lines(&tree, lines.len());
+    let err_lines = crate::timing::span("t1-health", || error_region_lines(&tree, lines.len()));
     let share = err_lines as f64 / lines.len() as f64;
     if share > opts.error_share_fallback {
         return fallback("error-share", err_lines);
     }
-    let walk = walk_tree(tree.root_node(), &opts.lang, source);
+    let walk = crate::timing::span("t1-walk", || walk_tree(tree.root_node(), &opts.lang, source));
     if walk.candidates.is_empty() {
         return fallback("no-sections", err_lines);
     }
-    let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines);
-    sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang);
-    let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min);
-    assign_ids(&mut sections);
+    let mut sections = crate::timing::span("t1-build", || {
+        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines);
+        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang);
+        sections
+    });
+    let counts = crate::timing::span("t1-postprocess", || {
+        let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min);
+        assign_ids(&mut sections);
+        counts
+    });
     Tier1Outcome {
         sections,
         splits: counts.splits,
