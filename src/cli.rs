@@ -65,6 +65,13 @@ pub struct OutlineOpts {
     #[arg(long)]
     pub json: bool,
 
+    /// Render the outline as an ID-free tree instead of the numbered
+    /// format. Tree mode is the reading view; the default numbered
+    /// format keeps ids so `rrg get` can address sections. Ignored
+    /// when --json is set (JSON wins).
+    #[arg(long)]
+    pub tree: bool,
+
     /// Which extraction tier to use.
     #[arg(long, value_enum, default_value_t = TierOpt::Auto)]
     pub tier: TierOpt,
@@ -203,8 +210,10 @@ pub fn run(args: Cli) -> ExitCode {
 enum FileOutcome {
     /// Outlined successfully; the note (if any) explains a
     /// per-file tier fallback (`--tier treesitter` on a language
-    /// with no grammar).
-    Outlined(FileOutline, Option<String>),
+    /// with no grammar). The lines are the file's normalized
+    /// source lines, carried for renderers that need them (the
+    /// tree renderer expands leaf sections into statements).
+    Outlined(FileOutline, Option<String>, Vec<String>),
     /// Skipped with a notice (binary, over size limit). Not a failure.
     Skipped(String),
     /// Failed with a reason. Counts toward exit code 1.
@@ -280,7 +289,7 @@ fn outline_loaded(
     text: &str,
     opts: &OutlineOpts,
     profiles: &crate::tier2::LazyProfiles,
-) -> (FileOutline, Option<String>) {
+) -> (FileOutline, Option<String>, Vec<String>) {
     let detected: Detected = crate::timing::span("detect", || match &opts.lang {
         Some(name) => from_name(name),
         None => detect_with_content(display, text),
@@ -389,6 +398,7 @@ fn outline_loaded(
             stats,
         },
         note,
+        lines,
     )
 }
 
@@ -404,7 +414,7 @@ fn process_file(display: &str, opts: &OutlineOpts, profiles: &crate::tier2::Lazy
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 outline_loaded(display, &bytes, &text, opts, profiles)
             })) {
-                Ok((outline, note)) => FileOutcome::Outlined(outline, note),
+                Ok((outline, note, lines)) => FileOutcome::Outlined(outline, note, lines),
                 Err(_) => FileOutcome::Failed(
                     "internal error while outlining (isolated; other files continue)".to_string(),
                 ),
@@ -538,21 +548,27 @@ fn run_outline(args: Cli) -> ExitCode {
         let _render = crate::timing::Span::new("render");
         for (_path, outcome) in &outcomes {
         match outcome {
-            FileOutcome::Outlined(o, note) => {
+            FileOutcome::Outlined(o, note, lines) => {
                 if let Some(n) = note {
                     if !notes.contains(n) {
                         notes.push(n.clone());
                     }
                 }
                 outlined.push(o);
-                let rendered = render_outline_text(o, &render_opts);
                 if opts.json {
+                    let rendered = render_outline_text(o, &render_opts);
                     let note = rendered.reduced.map(|(from, to)| {
                         format!("reduced {from} -> {to} to fit {} tokens", opts.max_tokens.unwrap_or(0))
                     });
                     stdout_text.push_str(&render_outline_json(o, rendered.depth_used, render_opts.depth, note));
                     stdout_text.push('\n');
+                } else if opts.tree {
+                    // Tree mode is the ID-free reading view; --json
+                    // wins over it (see the --tree help text).
+                    let rendered = crate::tree::render_outline_tree(o, lines, &render_opts);
+                    stdout_text.push_str(&rendered.text);
                 } else {
+                    let rendered = render_outline_text(o, &render_opts);
                     stdout_text.push_str(&rendered.text);
                 }
             }
@@ -667,11 +683,10 @@ fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args:
     // tree, independent of depth).
     let (outline, lines) = match load_text_file(&main_path, top_opts.max_file_bytes) {
         Ok((bytes, text)) => {
-            let (outline, note) = outline_loaded(&main_path, &bytes, &text, top_opts, &profiles);
+            let (outline, note, lines) = outline_loaded(&main_path, &bytes, &text, top_opts, &profiles);
             if let Some(n) = note {
                 eprintln!("{n}");
             }
-            let lines = normalize_lines(&text);
             (outline, lines)
         }
         Err(LoadError::Skipped(notice)) => {
@@ -814,6 +829,7 @@ mod tests {
             sig_len: 100,
             comment_len: 80,
             json: false,
+            tree: false,
             tier: TierOpt::Auto,
             profile_dir: None,
             lang: Some("rust".to_string()),
@@ -823,8 +839,8 @@ mod tests {
             merge_min: 4,
         };
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
-        let (o1, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
-        let (o2, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
+        let (o1, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
+        let (o2, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
         let ids1: Vec<usize> = {
             let mut f = Vec::new();
             crate::model::flatten(&o1.sections, &mut f);
@@ -852,6 +868,7 @@ mod tests {
             sig_len: 100,
             comment_len: 80,
             json: false,
+            tree: false,
             tier,
             profile_dir: None,
             lang: Some(lang.to_string()),
@@ -865,7 +882,7 @@ mod tests {
     #[test]
     fn tier_profile_forces_profile_tier() {
         let text = "fn a() {\n    x();\n}\n";
-        let (o, note) = outline_loaded(
+        let (o, note, _) = outline_loaded(
             "a.rs",
             text.as_bytes(),
             text,
@@ -880,15 +897,15 @@ mod tests {
     fn tier_auto_precedence_grammar_then_profile_then_generic() {
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let rust = "fn a() {\n    x();\n}\n";
-        let (o, _) =
+        let (o, _, _) =
             outline_loaded("a.rs", rust.as_bytes(), rust, &outline_opts(TierOpt::Auto, "rust"), profiles);
         assert_eq!(o.tier, Tier::Treesitter);
         let perl = "sub greet {\n    print 1;\n}\n";
-        let (o, _) =
+        let (o, _, _) =
             outline_loaded("a.pl", perl.as_bytes(), perl, &outline_opts(TierOpt::Auto, "perl"), profiles);
         assert_eq!(o.tier, Tier::Profile);
         let txt = "hello world\n";
-        let (o, _) =
+        let (o, _, _) =
             outline_loaded("a.zzz", txt.as_bytes(), txt, &outline_opts(TierOpt::Auto, "klingon"), profiles);
         assert_eq!(o.tier, Tier::Generic);
     }
@@ -896,7 +913,7 @@ mod tests {
     #[test]
     fn tier_profile_without_profile_falls_back_to_generic_with_note() {
         let text = "{\"a\": 1}\n";
-        let (o, note) = outline_loaded(
+        let (o, note, _) = outline_loaded(
             "a.json",
             text.as_bytes(),
             text,
@@ -913,7 +930,7 @@ mod tests {
         // threshold, so tier 1 falls back — and the Rust profile
         // picks the file up instead of generic.
         let text = "fn broken( {\n    this is not rust {{\n    nor is this }}\n    {{{ garbage\n    }}} more garbage\n    fn also broken( {\n}\n";
-        let (o, _) = outline_loaded(
+        let (o, _, _) = outline_loaded(
             "a.rs",
             text.as_bytes(),
             text,

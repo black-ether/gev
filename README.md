@@ -71,6 +71,7 @@ rrg get [OPTIONS] <PATH> <ID>...     # fetch sections by id
 ./target/release/rrg -d 2 fixtures/markdown/sample.md
 ./target/release/rrg src/                            # directory, recursive, gitignore-aware
 ./target/release/rrg a.py b.rs --json                # one JSON object per file
+./target/release/rrg --tree fixtures/powershell/sample.ps1   # tree view, no [N] ids
 ./target/release/rrg --stats a.py b.py               # coverage stats on stderr
 ./target/release/rrg --max-tokens 800 a.py           # auto-reduce depth to fit
 ./target/release/rrg --tier generic --lang rust a.txt
@@ -92,6 +93,16 @@ Depth: `-d/--depth N` (default 1; 0 = file header only). The last
 positional arg is treated as depth if it parses as an unsigned int and
 does not exist as a path (`rrg file.rs 3`); an explicit `-d` always
 wins, and a file literally named `3` stays a path.
+
+`--tree` renders the same outline as a tree view with no `[N]` ids —
+the ID-free reading view. The default numbered format keeps its ids,
+and `rrg get` still addresses sections by id. `--json` wins over
+`--tree` when both are given. The tree groups a file by its author
+markers (`#region …` / `#T<digits>|…`), titles it from the leading
+comment block, and expands short statement runs into one detail line
+per statement (`$x → <rhs>`, commands with flags, condition
+paraphrases); see `results/powershell-root-outline-experiment.md`
+("Tree output mode") for the derivation rules and the pp.ps1 diff.
 
 Options: `--sig-len N` (default 100), `--comment-len N` (default 80)
 — truncation in Unicode scalar values, `…` appended. `--max-tokens N`
@@ -198,6 +209,8 @@ src/
   tier3.rs    generic fallback tier (indentation tree + paragraphs + headings)
   detect.rs   language detection (extension/filename/shebang/content sniff)
   output.rs   text/JSON rendering, depth folding, stats lines
+  tree.rs     `--tree` rendering: ID-free tree view (groups from author
+              markers, statement summaries); default format untouched
   timing.rs   manual timing spans (RRG_TIMING=1); samply/perf unavailable here
 tests/cli.rs  CLI integration tests (process spawning)
 tests/snapshots.rs  golden snapshot tests (19 languages, expected files)

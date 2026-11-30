@@ -682,3 +682,43 @@ fn failing_file_does_not_abort_the_run() {
     assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
     assert!(stdout(&o).contains("good.py  python"), "{}", stdout(&o));
 }
+
+#[test]
+fn tree_mode_has_no_ids_and_draws_branches() {
+    let d = TempDir::new("tree");
+    let f = d.write("a.py", PY);
+    let o = run(&["--tree", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    // No `[N]` section ids anywhere in tree mode.
+    assert!(!out.contains("[1]") && !out.contains("[2]"), "{out}");
+    // Tree-drawing characters and the file title line are present.
+    assert!(out.contains("├──") || out.contains("└──"), "{out}");
+    assert!(out.lines().next().unwrap().starts_with("a.py"), "{out}");
+    // The default format for the same file does carry ids.
+    let o2 = run(&[f.to_str().unwrap()]);
+    assert!(stdout(&o2).contains("[1]"));
+}
+
+#[test]
+fn tree_mode_json_wins_over_tree() {
+    let d = TempDir::new("treejson");
+    let f = d.write("a.py", PY);
+    let o = run(&["--tree", "--json", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["lang"], "python");
+    assert!(!out.contains("├──"), "{out}");
+}
+
+#[test]
+fn tree_mode_get_still_addresses_sections_by_id() {
+    let d = TempDir::new("treeget");
+    let f = d.write("a.py", PY);
+    // `get` is unaffected by the tree flag: it addresses the default
+    // numbered ids (here section 1, the import).
+    let o = run(&["get", f.to_str().unwrap(), "1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("import os"), "{}", stdout(&o));
+}

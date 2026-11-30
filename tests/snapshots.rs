@@ -106,3 +106,57 @@ fn diff(expected: &str, actual: &str) -> String {
     }
     out
 }
+
+/// Golden snapshot tests for `--tree` (tree output mode).
+///
+/// Each case runs the built binary with `--tree` at the default
+/// depth (1) on a committed fixture and compares stdout byte-for-byte
+/// with `fixtures/<lang>/expected-tree.txt`. The expected files were
+/// generated from the binary and reviewed by hand. If a deliberate
+/// tree-render change makes them stale, regenerate them with:
+///
+/// ```sh
+/// for lang in powershell python rust; do
+///   f=$(ls fixtures/$lang/sample.* | head -1)
+///   ./target/debug/rrg --tree "$f" > fixtures/$lang/expected-tree.txt
+/// done
+/// ```
+///
+/// and review the diff before committing.
+const TREE_CASES: &[(&str, &str)] = &[
+    ("powershell", "fixtures/powershell/sample.ps1"),
+    ("python", "fixtures/python/sample.py"),
+    ("rust", "fixtures/rust/sample.rs"),
+];
+
+#[test]
+fn golden_tree_snapshots() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_rrg"));
+    let mut failures: Vec<String> = Vec::new();
+    for (lang, rel) in TREE_CASES {
+        let out = Command::new(&bin)
+            .args([rel, "--tree"])
+            .current_dir(&manifest)
+            .output()
+            .expect("spawn rrg");
+        assert!(
+            out.status.success(),
+            "{lang}: rrg --tree failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let actual = String::from_utf8_lossy(&out.stdout).into_owned();
+        let expected_path = manifest.join(format!("fixtures/{lang}/expected-tree.txt"));
+        let expected = fs::read_to_string(&expected_path)
+            .unwrap_or_else(|_| panic!("{lang}: missing {}", expected_path.display()));
+        if actual != expected {
+            failures.push(format!("--- {lang} ({rel}) --tree ---\n{}", diff(&expected, &actual)));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} tree snapshot(s) differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

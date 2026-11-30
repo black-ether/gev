@@ -548,3 +548,47 @@ explicit, the spec wins.
     left untouched; only README.md counts were updated (18 → 19
     profiles). Full write-up:
     `results/powershell-root-outline-experiment.md`.
+
+78. **Tree output mode (branch `experiment/powershell-root-outline`,
+    2026-11-30, follow-up):** a new `--tree` flag renders the same
+    outline without `[N]` ids (`src/tree.rs`). The default numbered
+    format, ids, and `rrg get` are untouched — tree mode is the
+    ID-free reading view, the default mode is the one `get` addresses
+    (Jo noticed `get` exists mid-task; the split is deliberate, not a
+    workaround). `--json` wins over `--tree` when both are given.
+    Jo's hand-drawn example is a reference, not an exact spec
+    (confirmed 2026-11-30 22:13 CST): the renderer reproduces its
+    shape and structure by rule, and where the reference is loose or
+    approximate the rule's honest output wins, with the difference
+    listed in the write-up. The reference's underivable items
+    (its title wording, param "(6 children)", "(3 children)" on a
+    2-child node, "(6 children)" on 7 switch cases, "~1,380 lines"
+    for a 2,376-line span, semantic branch paraphrases, the `=`/`→`
+    split, lowercased titles) are listed there, not faked.
+79. **Tree mode, description line:** the file title uses the leading
+    comment block's `Purpose:` text verbatim (one trailing `.`
+    stripped), falling back to the block's first content line, else
+    the basename alone. A shebang line is never the description.
+    The header summary is `© <rest>` from `Copyright` plus
+    `<name> <version>` from `Licensed under …`, else the first
+    content line; the header block stops at a group-marker line, so
+    pp.ps1's header is L1-18, not L1-19.
+80. **Tree mode, groups:** only unindented (column-0) `#region` /
+    `#T<digits>|` lines create groups; indented `#region` lines
+    inside a block (e.g. inside a `switch`) are nested regions, not
+    top-level groups. `#endregion` never moves a group boundary.
+    Groups tile by openers only. Comment-headed sections are detected
+    from the source lines, not the model's `gap` flag (profile
+    sections are not gap leaves).
+81. **Tree mode, statement summaries:** assignments render as
+    `$x → <rhs>` uniformly (the reference mixes `=` and `→` with no
+    rule); Join-Path resolves `$PSScriptRoot` to `<script dir>` and
+    `$PWD` to `<$PWD>`, other `$var` resolve through the per-leaf var
+    map when assigned earlier in the same leaf; `$X in 'a', 'b', 'c'`
+    renders as `X in a / b / c`; a bare-identifier assignment
+    (`VERSION = "1.0.0"`) renders the same way, with `let`/`const`/
+    `var`/`final`/`mut` skipped. A control-flow header renders as
+    the header with its trailing `:`/`{` stripped. A here-string RHS
+    renders as just its opener (`@"`). The fold ignores openers
+    inside strings and strips a leading `}`. Blank separator lines
+    go between top-level groups only, never between bare sections.

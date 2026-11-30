@@ -317,3 +317,311 @@ DECISION.md / REPORT.md / bench/ were left untouched as frozen P6 records.
 The uncommitted E6 files (`eval/e6_llm.py`, `results/e6-llm-C-dev.json`,
 plus 5 untracked E6 result files) were carried over from master untouched
 and are NOT part of this branch's commit.
+
+## Tree output mode (follow-up, 2026-11-30)
+
+Jo asked for a second rendering of the same outline: a tree view with no
+`[N]` IDs (the `get` read feature is not implemented on Jo's side, so IDs
+are dead weight in that view). Jo's hand-drawn example is a **reference,
+not an exact spec** (confirmed 2026-11-30 22:13 CST): reproduce its shape
+and structure by rule; where the reference is loose or approximate, the
+rule's honest output wins and the difference is listed below. The default
+numbered format, IDs, and `rrg get` are untouched — tree mode is the
+ID-free reading view, the default mode is the one `get` addresses.
+
+### Derivation rules (written before coding)
+
+The tree renderer (`src/tree.rs`, `--tree`) renders from the existing
+outline model (nodes with ranges and children) plus the file's source
+lines. Nothing pp.ps1-specific is hardcoded: every rule below is
+mechanical and applies to any file rrg can outline.
+
+**R1. File title line.** `<basename>: <description>` where the description
+is the `Purpose:` line of the leading comment block, verbatim, with one
+trailing `.` stripped. (pp.ps1 L3: "A script for managing command and
+path bookmarks with conditional execution in PowerShell.") Fallback: the
+first content line of the leading comment block; else the basename alone.
+Jo's wording ("command & path bookmarks with conditional execution") is
+an edit of the Purpose text — the rule keeps the Purpose text verbatim.
+
+**R2. Header child.** If the file starts with a comment block, it becomes
+one child line `L<first>-<last>  Header: <summary>`, rendered with a `│`
+prefix directly under the title, followed by a `│` blank line. Range =
+block start to the closing-delimiter line (`#>`). Summary = `© <rest>` from
+a `Copyright <rest>` line, plus `, <name> <version>` from a `Licensed
+under the <name>, Version <version>` line; if neither is found, the first
+content line. (pp.ps1: "© 2025 Black-Ether (JoJo), Apache License 2.0".)
+
+**R3. Groups from author markers.** Source lines are scanned for group
+markers: `#region <tag>|<title>` opens a region group; `#<tag>|<title>`
+with tag `T<digits>` opens a plain group; `#endregion` closes the
+innermost region group. Groups tile the file: the first group starts at
+line 1, each later group starts at its marker line, each group ends at
+the line before the next group's marker (last group: end of file).
+Group title = marker text with the `T<digits>|` tag dropped and, for
+other `word|` prefixes, the `|` replaced by a space; region groups get
+` (region)` appended. Groups show no child-count suffix. (pp.ps1:
+0.1 L1-82, 0.2 L83-99, 0.3 L100-152, 1 L153-190, 2 L191-2566 — the
+partition rule reproduces every range in the reference exactly.)
+A section whose attached comment matches a group-marker pattern is a
+group title, not a node title; other attached comments are node titles.
+
+**R4. Members.** Within a group, the outline's top-level sections
+become member nodes in order. `#region`/`#endregion` marker sections
+are consumed by the group. A comment-headed gap leaf immediately
+followed by an if/elseif/else chain merges with the chain into one
+conditional node titled by the comment (pp.ps1 L110-118: the `#0.2`
+comment leaf + the assignment-if's elseif/else siblings); its children
+are one line per branch, labelled by the branch's header line.
+Sections are labelled by their **declaration line** (first non-comment,
+non-blank line at or after the section start), not by the
+comment-attached start line: the switch is L192, the 0.3 if is L131.
+Member ranges extend through a trailing blank line to the line before
+the next member (pp.ps1: L85-92, L93-97, L102-109).
+
+**R5. Node titles.** A node's title is its attached comment when present
+(cleaned per R3), else its section description (first declaration line,
+whitespace-normalized). `if`/`elseif`/`else` nodes show the condition
+paraphrase (R8) instead of the raw `if (...) {` text; `if` drops the
+keyword, `elseif` keeps it, `else` is bare. Collapsed declaration nodes
+fold at the last `{` (else last `(`) on the declaration line and show
+` … ` + the closer: `param( … )`, `switch ($Command.ToLower()) { … }`.
+
+**R6. Collapsed suffixes.** A collapsed node with children shows
+` (N children)` (N = direct children in the outline tree); a collapsed
+leaf shows ` (N lines)`. No other suffixes.
+
+**R7. Statement expansion.** A leaf of kind `code` (gap leaf) with at
+most 20 lines expands into one detail line per statement (R8); larger
+leaves collapse per R6. Declaration-kind leaves (`if`, `param`,
+`switch`, `fn`, …) never expand — they render as one line. Statements
+are split from the leaf's lines by bracket balance (strings, line/block
+comments, and here-strings skipped); consecutive assignments to the same
+`$var` merge when the later RHS mentions the variable, substituting the
+earlier summary (pp.ps1 L104-105, L106-107, L86-87, L88-89). Detail
+lines are `L<range>  <summary>` with the range in a fixed-width field.
+
+**R8. Statement summaries (generic, PowerShell-flavored).**
+- Assignment `$x = <rhs>` → `$x → <rhs>`. `Join-Path -Path <A>
+  -ChildPath <B>` → `<A>\<B>` where `$PSScriptRoot` renders as
+  `<script dir>`, `$PWD` as `<$PWD>`, other `$var` as the variable name.
+  A bare `$x` statement → `$x`. A `[PSCustomObject]@{…}` RHS → the type
+  + `@{ … }`.
+- Command `Verb-Noun <args>` → command + first non-flag argument +
+  `(<flags>)`, where `-Name <v>`-style parameter pairs contribute only
+  their value and bare `-Flag` / `-Flag <v>` pairs are listed. Dot-source
+  `. <expr>` → `dot-source <last quoted string>`.
+- Condition paraphrase: strip `$` (last dotted segment kept:
+  `$PSCmdlet.ParameterSetName` → `ParameterSetName`, `$env:X` → `X`),
+  `Test-Path <x>` → `<x> exists` (dropping a `variable:global:` prefix),
+  `.ContainsKey('X')` → `X bound`, `-eq` → `=`, `-ne` → `≠`,
+  `-not (A -eq B)` → `A ≠ B`, `-and`/`-or`/`-not` → `and`/`or`/`not`,
+  `-in` stays `in`, outer parens stripped.
+- Comment line → cleaned comment text (R3). Anything else → the line
+  itself, whitespace-normalized and truncated.
+
+**R9. Layout.** Section/group lines: `<tree prefix><title>` padded to a
+common column, then the range (`Lx` / `Lx-y`). Detail lines:
+`<tree prefix><range>` in a fixed-width field, then the summary. Blank
+lines separate top-level groups. Tree prefixes use `├──`, `└──`, `│`.
+
+### Amendments (as built — where the implementation differs from the pre-coding draft)
+
+- **R3, `#endregion`.** The draft said `#endregion` closes a region
+  group. As built, groups tile purely by openers (first group starts at
+  line 1, each later group at its marker, each ends the line before the
+  next marker); `#endregion` is only consumed as a marker section and
+  never moves a boundary.
+- **R3, column-0 markers.** Only **unindented** (column-0) markers
+  create groups. The switch body contains indented `#region [T2|…]`
+  lines (e.g. L198 `#region [T2|A. ADD COMMAND]`); without this rule
+  group 2 ended at L197 instead of L2566.
+- **R3, header vs marker.** The leading comment block stops at a group
+  marker line: L19 (`#T1|0.1 Parameter Definition`) is the first group's
+  title, not header text, so the header is L1-18, not L1-19.
+- **R4/R7, gap detection.** The draft gated comment-headed leaves on
+  the model's `gap` flag. Profile sections are not gap leaves (their
+  heading comment is their description), so the renderer detects
+  comment-headed sections directly from the source lines: a childless
+  section with no attached comment whose first non-blank line is a
+  non-marker comment line. Same rule gates the if-chain merge.
+- **R6, where the count sits.** A member-title container carries the
+  ` (N children)` suffix; its self-leaf line carries none (otherwise
+  the count would appear twice). Ordinary containers get the suffix
+  only when their children are hidden by depth.
+- **R7, bare leaves.** A childless `code` **or `imports`** section with
+  no heading comment renders as one bare leaf: first-statement summary
+  over the full span, with ` (+N)` for the remaining statements.
+  (pp.ps1 L79-81; Python `import os` L8-10 ` (+2)`.)
+- **R7, blank separators.** Blank lines separate top-level **groups**
+  only. In the ungrouped case the top-level sections are siblings and
+  render as a compact tree with no blank separators.
+- **R8, Join-Path resolution.** Other `$var` resolve through the
+  per-leaf var map when the variable was assigned earlier in the same
+  leaf (this is what makes L104-105/L106-107 chain); otherwise the
+  variable name is kept.
+- **R8, `-in` lists.** `$X in 'a', 'b', 'c'` renders as
+  `X in a / b / c` (two or more quoted literals, quotes dropped).
+- **R8, bare identifiers.** Assignments are not PowerShell-only:
+  `VERSION = "1.0.0"` → `VERSION → 1.0.0`; a leading `let`/`const`/
+  `var`/`final`/`mut` is skipped (`let mut x = 5` → `x → 5`).
+  Same-variable merging and the var map use word boundaries on both
+  sides for bare names (so `x` does not match inside `max`).
+- **R8, control headers.** A statement starting with a control keyword
+  (`if`, `while`, `for`, `switch`, `try`, `catch`, …) renders as the
+  header with its trailing `:`/`{` stripped
+  (`if __name__ == "__main__"`), not as a command summary.
+- **R8, here-strings.** A here-string opener (`@"`/`@'`) anywhere on a
+  line starts a here-string; the statement runs to the closer line, and
+  an RHS that is a here-string renders as just the opener (`$text → @"`).
+- **R8, fold details.** The fold ignores openers inside strings
+  (`"…[$($x)]"` does not fold the line) and strips a leading `}`
+  (`} catch {` → `catch { … }`). Command operands lose their quotes
+  for display.
+
+### Diff vs the reference (filled in after implementation)
+
+The rule output and Jo's reference have the **same 44 lines, same
+groups, same members in the same order**. All five group ranges match
+exactly (0.1 L1-82, 0.2 L83-99, 0.3 L100-152, 1 L153-190,
+2 L191-2566). All member ranges match except L120 (below), and all
+detail ranges match. The header summary text matches exactly
+("© 2025 Black-Ether (JoJo), Apache License 2.0"); only its range
+differs. Line-by-line differences, rule output first:
+
+- **Title line.** Reference: `PowerPath.ps1: command & path bookmarks
+  with conditional execution`. Rule: `pp.ps1: A script for managing
+  command and path bookmarks with conditional execution in PowerShell`
+  — the actual basename plus the Purpose text verbatim (R1).
+- **Header range.** Reference L1-19, rule L1-18. L19 is the first
+  group's marker line, not header text; the header block closes at
+  L18 (`#>`).
+- **`L21 param( … )`.** Reference `(6 children)`, rule `(57 lines)`.
+  The param block is a tree leaf; "6" counts parameters, which the
+  outline model does not represent.
+- **`L79-81 Write-Debug`.** Reference merges all three statements into
+  a topic list ("ParameterSetName, Name bound?, CommandScript
+  bound?"). Rule shows the first statement plus ` (+2)`.
+- **L86-89 Join-Path lines.** Reference drops the `<script dir>`
+  prefix (`$helpModulePath → Lib\help\PP.Help.psm1`); rule keeps the
+  full resolved path (`→ <script dir>\Lib\help\PP.Help.psm1`). The
+  reference keeps `<script dir>` for the config paths (L104-107) but
+  drops it here — no consistent rule.
+- **L90-91 Import-Module.** Reference: `Import help module (-Force,
+  -ErrorAction Continue)` — a semantic shortening. Rule:
+  `Import-Module <script dir>\Lib\help\PP.Help.psm1 (-Force,
+  -ErrorAction Continue)` — the command name plus the resolved path.
+- **Assignments generally.** Reference mixes `=` and `→` with no
+  consistent distinction (`$configFileName = …` but
+  `$helpModulePath → …`); rule uses `→` for every assignment.
+- **Titles generally.** Reference lowercases them ("Set configuration
+  variables", "Check for configuration file", "Prepare default
+  configuration object"); rule keeps source case.
+- **L94.** Exact match: `dot-source pp_globals.ps1`.
+- **L103.** Reference keeps the quotes (`$configFileName =
+  "pp_settings.json"`); rule strips them (`→ pp_settings.json`).
+- **L111/L113 branches.** Reference: `script-dir config exists → use
+  it`, `elseif current-dir config exists → use it`. Rule:
+  `scriptConfPath exists → $scriptConfPath`,
+  `elseif currentDirConfPath exists → $currentDirConfPath` — the
+  condition paraphrase plus the branch body's first statement, not a
+  semantic paraphrase.
+- **L115 else branch.** Reference: `else (fallback)`. Rule:
+  `else → Write-Warning Configuration file '$configFileName' not
+  found in script dir…` — the body's first statement, truncated.
+- **L120.** Reference shows L120 only; rule shows the full statement
+  span L120-129 (the 10-line `[PSCustomObject]@{…}` hashtable).
+  The reference itself uses full spans for the other multi-line
+  statements (L86-87, L104-105), so L120 reads as shorthand.
+- **0.3 Set Configuration.** Reference `(3 children)`, rule
+  `(2 children)`. The outline tree has 2 direct children (`try`,
+  `catch`).
+- **L131.** Reference: `if config file found → load it`. Rule:
+  `configFilePath and (configFilePath exists)` — the condition
+  paraphrase; the rule adds no body hint.
+- **Group 1 if-leaves (L154/163/167/170/174/185).** Reference
+  paraphrases condition + body purpose ("HelpSwitch parameter set →
+  show help", "Default set with no -Command → (handled)",
+  "Create global PowerPathSizeCache if missing"). Rule gives the
+  condition paraphrase only, and adds ` (2 children)` / ` (1 child)`
+  suffixes on L154/L174 where the reference shows none. L185:
+  reference `add / remove / rename, when not a nested run
+  (PP_IS_NESTED_RUN ≠ 'true')`; rule `(Command in add / remove /
+  rename) and (PP_IS_NESTED_RUN ≠ 'true')` — the variable name and
+  the parens are kept, "when not a nested run" is semantic.
+- **2 Main Command Processing.** Reference `(6 children)`, rule
+  `(7 children)`. The file has 7 switch cases (add, list, remove,
+  rename, run, set, help). Switch leaf: reference `~1,380 lines,
+  folded`, rule `(7 children)` — the true span is 2,376 lines
+  (L191-2566), so "~1,380" is not derivable either.
+- **Alignment.** Reference spacing is hand-drawn (variable gaps,
+  5-space detail indents). Rule uses uniform 4-char tree segments, a
+  per-sibling-group detail range field, and a label-first range column
+  capped at 64.
+
+### Genericity evidence (filled in after implementation)
+
+`--tree` was run on three fixtures plus the pp.ps1 reference file.
+No pp.ps1-specific text appears in any of them (the renderer has no
+pp.ps1 literals outside comments and test expectations; verified by
+grep over `src/tree.rs`). Outputs:
+
+- **PowerShell fixture** (`fixtures/powershell/sample.ps1`, 10 lines):
+  title + header from the leading comment, `[CmdletBinding()]` and
+  `param( … )` as top-level leaves, `function Get-Greeting { … }
+  (4 children)`, `$text → @"` L28-30 (here-string as one statement),
+  `switch ($Name) { … } (3 children)`, `try { … }` /
+  `catch { … }` (leading `}` stripped). No groups (no author markers),
+  so no blank separators — a compact tree.
+- **Python fixture** (`fixtures/python/sample.py`, 11 lines): title and
+  header from the docstring (shebang skipped),
+  `import os L8-10 (+2)`, `VERSION → 1.0.0 L12-13 (+1)` (bare-identifier
+  assignment), `class Parser: (2 children)`, `def main( … )`,
+  `if __name__ == "__main__" L43-44 (+1)` (control header),
+  `def logged( … )`, `def greet( … )`, `class Greeter: (1 child)`.
+- **Rust fixture** (`fixtures/rust/sample.rs`, 10 lines):
+  `use std::collections::HashMap;`, `pub struct Parser { … }`,
+  `impl Parser { … } (2 children)`, `fn main() { … }`,
+  `pub trait Parsable { … }`, `impl Parsable for Parser { … }
+  (1 child)`, `mod helpers { … } (1 child)`.
+- **pp.ps1** itself: output byte-identical before and after the
+  genericity fixes (verified by diff).
+
+Golden snapshots: `fixtures/{powershell,python,rust}/expected-tree.txt`,
+covered by the new `golden_tree_snapshots` test (default depth 1).
+CLI tests cover: no `[N]` ids in tree mode, branches drawn,
+`--tree --json` yields JSON (JSON wins), and `rrg get` still addresses
+sections by id. Full suite green in release and debug (157 tests:
+110 lib + 41 CLI + 4 property + 2 snapshot); no other language's
+numbered snapshot changed.
+
+### Underivable items in the reference (filled in after implementation)
+
+Things in Jo's example that no rule on the outline model + source
+lines can produce (the rule's honest output is listed in the Diff
+above for each):
+
+1. The title wording ("command & path bookmarks with conditional
+   execution") and the basename "PowerPath.ps1" — the file is pp.ps1
+   and its Purpose text is longer; the reference is Jo's shorthand.
+2. Header range L1-19 (the marker line belongs to group 0.1).
+3. Param "(6 children)" — counts parameters, not outline children.
+4. The Write-Debug topic merge across three statements.
+5. "Import help module" / "Import execution module" — semantic
+   shortenings that drop the module path.
+6. The `=` vs `→` split across assignments (no consistent rule).
+7. Lowercased member titles (rule keeps source case).
+8. Branch body paraphrases: "script-dir config exists → use it",
+   "else (fallback)", "if config file found → load it", "HelpSwitch
+   parameter set → show help", "→ (handled)", "Create global
+   PowerPathSizeCache if missing", "when not a nested run".
+9. "(3 children)" on 0.3 Set Configuration (tree: 2).
+10. "(6 children)" on Main Command Processing (tree: 7 cases).
+11. "~1,380 lines, folded" on the switch leaf (true span: 2,376 lines).
+12. L120 only for the 10-line hashtable (rule: full span L120-129).
+13. The selective placement of "(N children)" — the reference puts it
+    on param, 0.3 Set Configuration, and Main Command Processing, but
+    not on L131/L154/L174 or on groups 0.1/0.2/0.3/1. The rule
+    annotates consistently: every collapsed node whose children are
+    hidden by depth.
+

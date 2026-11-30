@@ -1,0 +1,10 @@
+sample.ps1: Sample PowerShell fixture for rrg tier-2 tests.
+│  L1-7  Header: Sample PowerShell fixture for rrg tier-2 tests.
+│
+├── [CmdletBinding()]            L8
+├── param( … )                   L9
+├── function Get-Greeting { … }  L17 (4 children)
+├── $text → @"                   L28-30
+├── switch ($Name) { … }         L32 (3 children)
+├── try { … }                    L44
+└── catch { … }                  L46
