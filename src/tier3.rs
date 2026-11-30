@@ -383,6 +383,109 @@ fn leaf(start0: usize, end0: usize) -> Section {
     Section::new(0, "", "", start0 + 1, end0 + 1)
 }
 
+/// One step of the indentation-tree scan at line `i` of level
+/// `[s, e]`: either a leaf run ending at `Leaf(end)`, or a header
+/// with an indented body (`Body`).
+enum IndentStep {
+    Leaf(usize),
+    Body {
+        /// Lines before the header that form their own leaf, if any.
+        prefix: Option<(usize, usize)>,
+        /// Header node (children filled in by the caller).
+        node: Section,
+        /// Body range (0-based inclusive).
+        body_s: usize,
+        body_e: usize,
+        /// Line index to resume at after the node (0-based).
+        resume: usize,
+    },
+}
+
+/// Single iteration of the old recursive `build_indent` loop body,
+/// factored out so the iterative driver below can run it without
+/// recursion. Semantics are unchanged: a header is the last
+/// base-indent line plus immediately preceding decorators,
+/// continuations and comment lines; earlier base lines are their
+/// own statement leaf.
+fn indent_step(
+    lines: &[String],
+    indents: &[usize],
+    e: usize,
+    i: usize,
+    lang: &str,
+) -> IndentStep {
+    let base = indents[i];
+    // Run of lines at exactly `base` indent starting at i.
+    let mut j = i;
+    while j <= e && indents[j] == base {
+        j += 1;
+    }
+    if j <= e && indents[j] > base {
+        // A body follows. The header is the last base line plus
+        // any immediately preceding decorators, continuations,
+        // and comment lines (a comment block directly above a
+        // declaration belongs to it); earlier base lines are
+        // their own statement leaf.
+        let mut hs = j - 1;
+        while hs > i {
+            let pt = lines[hs - 1].trim();
+            if pt.starts_with('@')
+                || pt.ends_with('(')
+                || pt.ends_with(',')
+                || pt.ends_with('\\')
+                || pt.ends_with('[')
+                || is_comment_line(&lines[hs - 1], lang)
+            {
+                hs -= 1;
+            } else {
+                break;
+            }
+        }
+        let prefix = if hs > i { Some((i, hs - 1)) } else { None };
+        // Body run: lines more indented than base.
+        let mut b = j;
+        while b <= e && indents[b] > base {
+            b += 1;
+        }
+        // Trailer: closer lines at indent <= base — but only when
+        // the line after the closer is not more indented than the
+        // closer itself (so `else:` with a body stays a sibling
+        // header instead of being swallowed as a trailer).
+        let mut t = b;
+        while t <= e && indents[t] <= base && is_closer_line(&lines[t]) {
+            let next_more_indented = t + 1 <= e && indents[t + 1] > indents[t];
+            if next_more_indented {
+                break;
+            }
+            t += 1;
+        }
+        let end = if t > b { t - 1 } else { b - 1 };
+        IndentStep::Body {
+            prefix,
+            node: Section::new(0, "", "", hs + 1, end + 1),
+            body_s: j,
+            body_e: b - 1,
+            resume: end + 1,
+        }
+    } else {
+        // No body: the whole base run is one leaf.
+        IndentStep::Leaf((j - 1).min(e))
+    }
+}
+
+/// One level of the iterative indentation-tree builder.
+struct IndentFrame {
+    /// Range this level covers (0-based inclusive).
+    e: usize,
+    /// Next line index to process within the level.
+    i: usize,
+    /// Nodes completed at this level so far.
+    nodes: Vec<Section>,
+    /// Node whose body the child frame on top of the stack is
+    /// building (`None` while no body is in progress).
+    pending: Option<Section>,
+}
+
 /// Indentation tree for a blank-free range (0-based inclusive).
 /// A node is a header line (plus decorators/continuations) with an
 /// indented body and optional trailing closer lines; consecutive
@@ -390,72 +493,63 @@ fn leaf(start0: usize, end0: usize) -> Section {
 /// and gapless by construction. Indents come from
 /// [`effective_indents`], so block-comment continuation lines do not
 /// split their block.
+///
+/// Iterative (explicit stack of levels): the old version recursed
+/// once per nesting level, so a very deeply indented file falling
+/// back to tier 3 could overflow the stack. A frame is completed
+/// before its parent resumes, which is exactly the old call/return
+/// order, so the produced tree is identical.
 fn build_indent(lines: &[String], indents: &[usize], s: usize, e: usize, lang: &str) -> Vec<Section> {
-    let mut nodes: Vec<Section> = Vec::new();
-    let mut i = s;
-    while i <= e {
-        let base = indents[i];
-        // Run of lines at exactly `base` indent starting at i.
-        let mut j = i;
-        while j <= e && indents[j] == base {
-            j += 1;
+    let mut stack = vec![IndentFrame { e, i: s, nodes: Vec::new(), pending: None }];
+    loop {
+        let top = stack.len() - 1;
+        if stack[top].i > stack[top].e {
+            // Level finished: attach its nodes as the children of
+            // the parent's pending node (or return them at the top).
+            let done = match stack.pop() {
+                Some(f) => f,
+                None => return Vec::new(), // unreachable: stack never empties below
+            };
+            match stack.last_mut() {
+                Some(parent) => match parent.pending.take() {
+                    Some(mut node) => {
+                        node.children = done.nodes;
+                        parent.nodes.push(node);
+                    }
+                    // Defensive: a child frame with no pending node
+                    // cannot happen (a frame is pushed only for a
+                    // body); splice its nodes in rather than panic.
+                    None => parent.nodes.extend(done.nodes),
+                },
+                None => return done.nodes,
+            }
+            continue;
         }
-        if j <= e && indents[j] > base {
-            // A body follows. The header is the last base line plus
-            // any immediately preceding decorators, continuations,
-            // and comment lines (a comment block directly above a
-            // declaration belongs to it); earlier base lines are
-            // their own statement leaf.
-            let mut hs = j - 1;
-            while hs > i {
-                let pt = lines[hs - 1].trim();
-                if pt.starts_with('@')
-                    || pt.ends_with('(')
-                    || pt.ends_with(',')
-                    || pt.ends_with('\\')
-                    || pt.ends_with('[')
-                    || is_comment_line(&lines[hs - 1], lang)
-                {
-                    hs -= 1;
-                } else {
-                    break;
+        // One scan step at the top frame's current line. The step
+        // is computed in its own scope so the borrow of the frame
+        // ends before a new frame is pushed below.
+        let step = {
+            let frame = &stack[top];
+            indent_step(lines, indents, frame.e, frame.i, lang)
+        };
+        match step {
+            IndentStep::Leaf(end) => {
+                let frame = &mut stack[top];
+                let i = frame.i;
+                frame.nodes.push(leaf(i, end));
+                frame.i = end + 1;
+            }
+            IndentStep::Body { prefix, node, body_s, body_e, resume } => {
+                let frame = &mut stack[top];
+                if let Some((ps, pe)) = prefix {
+                    frame.nodes.push(leaf(ps, pe));
                 }
+                frame.pending = Some(node);
+                frame.i = resume;
+                stack.push(IndentFrame { e: body_e, i: body_s, nodes: Vec::new(), pending: None });
             }
-            if hs > i {
-                nodes.push(leaf(i, hs - 1));
-            }
-            // Body run: lines more indented than base.
-            let mut b = j;
-            while b <= e && indents[b] > base {
-                b += 1;
-            }
-            let children = build_indent(lines, indents, j, b - 1, lang);
-            // Trailer: closer lines at indent <= base — but only when
-            // the line after the closer is not more indented than the
-            // closer itself (so `else:` with a body stays a sibling
-            // header instead of being swallowed as a trailer).
-            let mut t = b;
-            while t <= e && indents[t] <= base && is_closer_line(&lines[t]) {
-                let next_more_indented =
-                    t + 1 <= e && indents[t + 1] > indents[t];
-                if next_more_indented {
-                    break;
-                }
-                t += 1;
-            }
-            let end = if t > b { t - 1 } else { b - 1 };
-            let mut node = Section::new(0, "", "", hs + 1, end + 1);
-            node.children = children;
-            nodes.push(node);
-            i = end + 1;
-        } else {
-            // No body: the whole base run is one leaf.
-            let end = (j - 1).min(e);
-            nodes.push(leaf(i, end));
-            i = end + 1;
         }
     }
-    nodes
 }
 
 // ---------------------------------------------------------------------
@@ -471,11 +565,24 @@ fn finalize_tree(sections: &mut [Section], lines: &[String], lang: &str) {
 }
 
 fn finalize_list(sections: &mut [Section], lines: &[String], lang: &str, top_level: bool) {
-    let mut first = top_level;
-    for s in sections.iter_mut() {
-        finalize_one(s, lines, lang, first);
-        first = false;
-        finalize_list(&mut s.children, lines, lang, false);
+    // Iterative (explicit stack of levels): the old version recursed
+    // once per nesting level, so a very deeply indented file falling
+    // back to tier 3 could overflow the stack. A level is fully
+    // finalized before its child levels are visited; the order is
+    // immaterial because `finalize_one` only reads a section's own
+    // range and its children's ranges (already fixed by the
+    // builder), and the `first` flag applies only to the first
+    // section of the top level.
+    let mut stack: Vec<(&mut [Section], bool)> = vec![(sections, top_level)];
+    while let Some((level, is_top)) = stack.pop() {
+        let mut first = is_top;
+        for s in level.iter_mut() {
+            finalize_one(s, lines, lang, first);
+            first = false;
+        }
+        for s in level.iter_mut() {
+            stack.push((&mut s.children, false));
+        }
     }
 }
 
@@ -617,7 +724,7 @@ fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::count_all;
+    use crate::model::{assign_ids, count_all};
     use crate::rules::verify_tree;
 
     fn opts(lang: &str) -> Tier3Options {
@@ -827,5 +934,104 @@ mod tests {
         assert_eq!(o.sections.len(), 2);
         assert_eq!(o.sections[0].description, "if x:");
         assert_eq!(o.sections[1].description, "else:");
+    }
+
+    #[test]
+    fn ten_thousand_level_indentation_does_not_overflow() {
+        // P4 regression test for the P2 known limitation: the old
+        // recursive `build_indent`/`finalize_list` overflowed the
+        // stack on a very deeply indented file falling back to
+        // tier 3. The builder and finalizer are exercised directly
+        // at 10,000 levels: the end-to-end path cannot reach that
+        // depth through one paragraph, because a 10,000-deep indent
+        // chain necessarily has a line over 2,000 chars and becomes
+        // one `minified` section (see the test below) — so the
+        // indent widths are supplied directly while the lines stay
+        // short. No `verify_tree` here: it is O(depth x lines) and
+        // takes minutes in debug at this depth; the partition is
+        // verified end-to-end at 1,900 levels below.
+        let n = 10_000;
+        let lines: Vec<String> = (0..n).map(|i| format!("level{i}")).collect();
+        let indents: Vec<usize> = (0..n).collect();
+        let mut sections = build_indent(&lines, &indents, 0, n - 1, "text");
+        finalize_tree(&mut sections, &lines, "text");
+        assign_ids(&mut sections);
+        assert_eq!(count_all(&sections), n);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(
+            crate::model::find_by_id(&sections, 10_000).unwrap().description,
+            "level9999"
+        );
+    }
+
+    #[test]
+    fn nineteen_hundred_level_indentation_outlines_end_to_end() {
+        // End-to-end through `outline_generic` (including the
+        // partition check): 1,900 levels is the deepest indent
+        // chain that fits the 2,000-char line rule — the longest
+        // line is 1,899 spaces + "level1899" = 1,908 chars.
+        let mut src = String::new();
+        for i in 0..1900 {
+            src.push_str(&" ".repeat(i));
+            src.push_str(&format!("level{i}\n"));
+        }
+        let o = outline_generic(&src, &opts("text"));
+        assert_eq!(count_all(&o.sections), 1900);
+        assert_eq!(o.sections.len(), 1);
+        assert_eq!(
+            crate::model::find_by_id(&o.sections, 1900).unwrap().description,
+            "level1899"
+        );
+        check_ok(&o, &src);
+    }
+
+    #[test]
+    fn mixed_tabs_spaces_and_lone_cr() {
+        // Tabs (width 4), spaces, CRLF, lone CR and blank lines.
+        let src = "def a():\n\t\tb()\n\tc()\r\n  d()\re()\n";
+        let o = outline_generic(src, &opts("python"));
+        check_ok(&o, src);
+        assert!(!o.sections.is_empty());
+        assert_eq!(o.sections[0].description, "def a():");
+    }
+
+    #[test]
+    fn comments_only_file_has_sections() {
+        let src = "# one\n# two\n# three\n";
+        let o = outline_generic(src, &opts("python"));
+        check_ok(&o, src);
+        assert!(!o.sections.is_empty());
+        assert_eq!(o.sections[0].kind, "comment");
+    }
+
+    #[test]
+    fn fifty_mb_single_line_is_one_minified_section() {
+        // A 50 MB single line: one opaque `minified` section, no
+        // per-character blow-up beyond the line itself.
+        let long = "x".repeat(50_000_000);
+        let src = format!("{long}\n");
+        let o = outline_generic(&src, &opts("text"));
+        assert_eq!(o.sections.len(), 1);
+        assert_eq!(o.sections[0].kind, "minified");
+        assert_eq!((o.sections[0].start_line, o.sections[0].end_line), (1, 1));
+        check_ok(&o, &src);
+    }
+
+    #[test]
+    fn deep_headings_do_not_overflow() {
+        // Heading nesting is bounded by levels 1-6, but a long
+        // alternating-level document still exercises build_heading.
+        // Kept at 200 headings: heading lookup is O(n^2) in the
+        // heading count (each heading scans for its parent), so
+        // 2,000 headings takes minutes in debug — realistic
+        // documents have tens of headings, and the scaling is
+        // documented, not fixed, in P4.
+        let mut src = String::new();
+        for i in 0..200 {
+            src.push_str(&format!("# H{i}\n\nbody {i}\n\n## S{i}\n\nmore {i}\n\n"));
+        }
+        let o = outline_generic(&src, &opts("markdown"));
+        check_ok(&o, &src);
+        assert_eq!(o.sections.len(), 200);
     }
 }

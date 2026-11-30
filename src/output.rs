@@ -67,13 +67,13 @@ fn hidden_map(sections: &[Section], depth_limit: usize) -> HashMap<usize, usize>
     let mut cloned: Vec<Section> = sections.to_vec();
     compute_hidden_counts(&mut cloned, depth_limit);
     let mut map = HashMap::new();
-    fn walk(sections: &[Section], map: &mut HashMap<usize, usize>) {
-        for s in sections {
-            map.insert(s.id, s.hidden_descendants);
-            walk(&s.children, map);
-        }
+    // Iterative: the old recursive walk overflowed on very deep
+    // trees (same class of bug as the tier-3 recursion fixed in P4).
+    let mut stack: Vec<&Section> = cloned.iter().collect();
+    while let Some(s) = stack.pop() {
+        map.insert(s.id, s.hidden_descendants);
+        stack.extend(s.children.iter());
     }
-    walk(&cloned, &mut map);
     map
 }
 
@@ -91,6 +91,11 @@ fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> St
     out
 }
 
+/// Render sections pre-order at a depth limit. Iterative
+/// (explicit stack): the old version recursed once per depth level,
+/// so rendering a very deep tree at a large `-d` could overflow.
+/// A section deeper than the limit is skipped along with its
+/// subtree, exactly as before.
 fn render_sections(
     sections: &[Section],
     depth: usize,
@@ -99,11 +104,13 @@ fn render_sections(
     hidden: &HashMap<usize, usize>,
     out: &mut String,
 ) {
-    for s in sections {
-        if depth > depth_limit {
+    let mut stack: Vec<(&Section, usize)> =
+        sections.iter().rev().map(|s| (s, depth)).collect();
+    while let Some((s, d)) = stack.pop() {
+        if d > depth_limit {
             continue;
         }
-        let indent = "  ".repeat(depth - 1);
+        let indent = "  ".repeat(d - 1);
         let desc = truncate(&s.description, opts.sig_len);
         let left = format!("{}[{}] {} {}", indent, s.id, s.kind, desc);
         let left_width = left.chars().count();
@@ -127,7 +134,7 @@ fn render_sections(
         }
         out.push_str(&line);
         out.push('\n');
-        render_sections(&s.children, depth + 1, depth_limit, opts, hidden, out);
+        stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
     }
 }
 
@@ -209,11 +216,16 @@ fn section_json(s: &Section) -> Value {
     let mut built: Vec<Option<Value>> = Vec::with_capacity(max_id + 1);
     built.resize_with(max_id + 1, || None);
     for n in order.iter().rev() {
-        let children: Vec<Value> =
-            n.children.iter().map(|c| built[c.id].take().expect("child converted first")).collect();
+        // Defensive: a child id missing from `built` (a malformed
+        // tree with non-dense ids) is skipped instead of panicking.
+        let children: Vec<Value> = n
+            .children
+            .iter()
+            .filter_map(|c| built.get_mut(c.id).and_then(|v| v.take()))
+            .collect();
         built[n.id] = Some(section_json_value(n, children));
     }
-    built[s.id].take().expect("root converted")
+    built[s.id].take().unwrap_or(Value::Null)
 }
 
 /// Render one file's outline as a single-line JSON object: header

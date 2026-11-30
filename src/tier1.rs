@@ -1058,13 +1058,16 @@ fn build_tree(candidates: &[Candidate], comments: &[CommentNode], source: &str, 
         // are attached below), so this is cheap.
         let mut node = arena[idx].section.clone();
         let child_idxs = std::mem::take(&mut arena[idx].children);
+        // Defensive: a missing child slot (cannot happen — arena
+        // indices are assigned by construction) is skipped rather
+        // than panicking the run.
         node.children = child_idxs
             .into_iter()
-            .map(|c| built[c].take().expect("child converted before parent"))
+            .filter_map(|c| built.get_mut(c).and_then(|b| b.take()))
             .collect();
         built[idx] = Some(node);
     }
-    roots.into_iter().map(|r| built[r].take().expect("root converted")).collect()
+    roots.into_iter().filter_map(|r| built[r].take()).collect()
 }
 
 /// Kind of a gap leaf from its lines: `header` for a top-of-file

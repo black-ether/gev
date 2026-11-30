@@ -4,14 +4,20 @@
 ranges — so a small language model (0.3B–2B) can navigate code it cannot
 read whole. A second command fetches a section by number.
 
-**Status: P3 complete.** Tier 1 (tree-sitter) covers 21 languages (see
+**Status: P4 complete.** Tier 1 (tree-sitter) covers 21 languages (see
 below) and Tier 2 (TOML profiles, `profiles/`) covers 18, of which 10
 overlap with tier 1 and 8 have no grammar in this build. `--tier auto`
 prefers tree-sitter, then profile, then generic; `--tier profile`
 forces tier 2 (falling back to generic with a notice when no profile
 exists for the language); `--tier treesitter` falls back to profile,
 then generic. All tiers produce the same section tree; ids are
-per-file pre-order, stable across depths.
+per-file pre-order, stable across depths. P4 made the generic tier
+fully iterative (10,000-level indentation no longer overflows),
+hardened every tier against panics on untrusted input (per-file
+isolation, `ERROR path reason`, run continues), and added
+property tests (`tests/property.rs`, proptest) plus a coverage-guided
+fuzz target (`fuzz/`, cargo-fuzz on nightly). Benchmarks live in
+`bench/` with results in `results/` (see `bench/bench-p4.md`).
 
 ## Tier 1 languages (tree-sitter)
 
@@ -109,6 +115,8 @@ exit 1 if any id fails.
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test        # 90 unit + 31 CLI integration + 1 snapshot test (18 languages)
+                  # + 5 tier-3 robustness unit tests + 7 CLI robustness tests
+                  # + 4 proptest property tests (1,000 + 256 + 256 + 256 cases)
 ```
 
 Unit tests cover: id stability across depths, range + partition
@@ -146,6 +154,20 @@ Fixtures live under `fixtures/` for all 21 tier-1 languages plus
 Markdown, YAML, TOML, JSON, plain text, Makefile, and the 7 new
 tier-2-only languages (perl, kotlin, clojure, julia, dockerfile,
 hcl, protobuf).
+
+## Benchmarks and fuzzing (P4)
+
+```sh
+python3 bench/measure.py     # hyperfine-based: cold start, 100k LOC dir
+                             # per tier + thread scaling, RSS, `get` latency
+cargo +nightly fuzz run outline -- -max_total_time=120 -max_len=4096
+```
+
+Results land in `results/bench-*.csv` (+ `bench/bench-p4.md` summary).
+Hardware: 1.5-core shared cell, 6 GiB cap, `nproc` reports 4 shared
+CPUs, no GPU — the 20 ms cold-start target is judged on that box,
+with the spread reported, not hidden. See `fuzz/README.md` for the
+fuzz setup (nightly 1.102.0, cargo-fuzz).
 
 ## Exit codes
 
@@ -187,9 +209,18 @@ ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
 ## Robustness notes
 
 - Never panics on input: each file's outlining is isolated with
-  `catch_unwind`; invalid UTF-8 decodes lossily; CRLF, lone CR, BOM
-  and mixed tabs/spaces are normalized; symlink loops cannot hang
-  the walk (no symlink following + a visited-inode guard).
+  `catch_unwind` — per tier call, plus an outer net around the whole
+  per-file outline in P4 — and a failing file reports
+  `ERROR path reason` while the run continues (exit 1). Invalid UTF-8
+  decodes lossily; CRLF, lone CR, BOM and mixed tabs/spaces are
+  normalized; symlink loops cannot hang the walk (no symlink following
+  + a visited-inode guard).
+- Deep nesting cannot overflow the stack: tier 1, tier 3
+  (`build_indent`/`finalize_list`, iterative since P4), the
+  post-processing, verification, id assignment, JSON rendering and
+  text rendering are all iterative; a 10,000-level file outlines
+  cleanly through every tier. Heading nesting is bounded by levels
+  1–6 and `wrapper_child` by depth 16 (see ASSUMPTIONS.md 55).
 - Every non-empty text file produces at least one section. Lines
   longer than 2,000 chars make their paragraph one opaque `minified`
   section (threshold measured on the eval corpus: longest legitimate

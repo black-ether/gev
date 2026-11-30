@@ -302,3 +302,81 @@ explicit, the spec wins.
     (`block_open_anywhere` is Julia-only). GraphQL was considered and
     not shipped; 18 profiles (10 with grammars, 8 without) exceed the
     spec's 16.
+
+# P4 (2026-11-30) — robustness, fuzzing, performance
+
+54. **Tier-3 iterative rewrite preserves output exactly.** The old
+    recursive `build_indent`/`finalize_list` were converted to an
+    explicit-stack form with the same call/return order (a frame is
+    completed before its parent resumes), so the produced trees are
+    identical — the golden snapshots and all prior tests pass
+    unchanged. The 10,000-level regression test exercises
+    `build_indent`/`finalize_list` directly with synthetic indent
+    widths (lines stay short): the end-to-end path cannot reach
+    10,000 indent levels through one paragraph, because such a
+    chain necessarily has a line over 2,000 chars and becomes one
+    `minified` section — that is correct behaviour, not a bug
+    (the first version of the test asserted the wrong count and
+    caught exactly this). The deepest end-to-end indent chain is
+    1,900 levels (longest line 1,908 chars), covered with a full
+    partition check. `verify_tree` is O(depth x lines) and takes
+    minutes in debug at 10,000 levels, so it is omitted from the
+    10k test itself.
+55. **Other recursion removed in P4.** `output.rs` `hidden_map`'s
+    inner walk and `render_sections` (which recursed once per depth
+    level, so `-d 10000` on a deep tree could overflow) and
+    `model.rs` `descendant_count` are now iterative. `tier3`
+    `build_heading` still recurses, but heading nesting is bounded
+    by levels 1–6 (a parent heading always has a strictly lower
+    level), so its depth is at most 6. `tier1` `wrapper_child` still
+    recurses with a depth cap of 16. Both are documented, not
+    rewritten: bounded recursion is not the hazard the task names.
+    `build_heading`'s parent lookup is O(n²) in the heading count
+    (each heading scans for its parent); a 2,000-heading document
+    took 192 s in debug, so the regression test uses 200 headings
+    (~2 s) — realistic documents have tens of headings, and the
+    scaling is accepted, not fixed, in P4.
+56. **Panic isolation is now two layers.** Each tier call was
+    already `catch_unwind`-isolated in `cli.rs`; P4 adds an outer
+    net around the whole `outline_loaded` call in `process_file`
+    (covering `Stats::compute` and anything between the tier calls),
+    so a panic in one file reports `ERROR path …` and the run
+    continues with exit 1. The remaining `expect`/`unwrap` in
+    non-test code are on internal invariants (arena indices,
+    dense ids) and are now defensive `filter_map`/skip fallbacks
+    instead of panics, except test-only asserts. `Stats::compute`
+    clamps gap-line slices instead of indexing directly, so a
+    malformed tree (start line 0, end past the file) cannot panic
+    stats. Allocation failure on a corrupt id (a `usize::MAX` id
+    forcing a huge `resize`) is not defended: producers assign
+    dense ids via `assign_ids`, and no input can inject an id.
+57. **Fuzzing: both cargo-fuzz and proptest.** Nightly
+    1.102.0 is installed (synced 2026-11-30), so cargo-fuzz is the
+    coverage-guided route per the task; proptest runs on stable
+    inside `cargo test` so the same invariants are checked every
+    run. Counts: proptest tier 3 = 1,000 cases, tier 1 / random
+    bytes / rendering = 256 each. The fuzz target is bounded
+    (`-max_total_time=120 -max_len=4096`); record execs per run.
+    The `[lib]` target exists only so the fuzz target can call the
+    tiers; the binary is unchanged in behaviour.
+58. **Benchmark method.** hyperfine (fresh process per iteration,
+    warmup + 30 runs, p95 from the exported JSON times) for
+    cold-start and `get`; 10 runs for the 100k LOC directory.
+    Peak RSS via a Python `wait4`/`ru_maxrss` wrapper because
+    `/usr/bin/time` is not installed. The 100k LOC set is
+    flask+preact from `eval/corpus/` as actually walked by `rrg`
+    (files from the output headers; bytes/lines stat'ed from those
+    paths). The 20 ms cold-start target is judged on this 1.5-core
+    shared cell with its noise reported as spread, not hidden.
+    Thread scaling is reported only for the thread counts actually
+    measured (1/2/4 via `RAYON_NUM_THREADS`); no dedicated-core
+    scaling is claimed.
+59. **50 MB single-line test.** The unit test builds the 50 MB
+    string in memory; the CLI test writes a 50 MB file with
+    `--max-file-bytes 60000000` (the default 2 MB would skip it —
+    that skip is itself already covered by the oversized test).
+60. **No observable CLI behaviour changed in P4** except the
+    robustness fixes themselves: a file that previously would have
+    crashed the run now reports `ERROR` and the run continues, and
+    deep trees that previously overflowed now outline. Output
+    format, tier selection, exit codes and notices are unchanged.

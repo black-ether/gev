@@ -9,6 +9,10 @@ license = "MIT OR Apache-2.0"
 name = "rrg"
 path = "src/main.rs"
 
+[lib]
+name = "rrg"
+path = "src/lib.rs"
+
 [dependencies]
 # Pinned exactly (=x.y.z) so builds are reproducible; see DECISION.md.
 # Tree-sitter core + one grammar to start (Rust). Grammar/core compatibility
@@ -49,6 +53,11 @@ memmap2 = "=0.9.12"
 anyhow = "=1.0.105"
 # P3: profile declaration regexes.
 regex = "=1.12.4"
+
+[dev-dependencies]
+# P4: property-based tests (tests/property.rs). Pinned exactly like
+# every other dependency; see DECISION.md.
+proptest = "=1.12.0"
 
 [profile.release]
 # Fast startup matters: rrg is called on every query. Keep codegen lean

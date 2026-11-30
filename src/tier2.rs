@@ -1524,14 +1524,17 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     for idx in (0..arena.len()).rev() {
         let mut node = arena[idx].section.clone();
         let child_idxs = std::mem::take(&mut arena[idx].children);
+        // Defensive: skip a missing child slot instead of panicking
+        // (arena indices are assigned by construction, so this
+        // cannot happen on a well-formed build).
         node.children = child_idxs
             .into_iter()
-            .map(|c| built[c].take().expect("child converted before parent"))
+            .filter_map(|c| built.get_mut(c).and_then(|b| b.take()))
             .collect();
         built[idx] = Some(node);
     }
     let mut sections: Vec<Section> =
-        roots.into_iter().map(|r| built[r].take().expect("root converted")).collect();
+        roots.into_iter().filter_map(|r| built[r].take()).collect();
     // Top-level gap filling.
     let total = lines.len();
     sections.sort_by_key(|s| s.start_line);

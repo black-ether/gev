@@ -171,6 +171,29 @@ falls back to generic with reason `parse-timeout-or-no-grammar`.
 
 # P3 (2026-11-30) — tier 2: data-driven TOML profiles
 
+## New crates / tools
+
+| Crate / tool | Pinned version | Why / how installed |
+|---|---|---|
+| `proptest` (dev-dependency) | 1.12.0 | Property tests in `tests/property.rs` (stable toolchain). Latest 2026-11-30 via crates.io API. |
+| `hyperfine` (binary, `~/.cargo/bin`) | 2.0.0 | Benchmarks: `cargo install hyperfine --version 2.0.0 --locked`. |
+| `samply` (binary, `~/.cargo/bin`) | 0.13.1 | Profiler (no `perf` on this box, apt unusable): `cargo install samply --version 0.13.1 --locked`. |
+| `cargo-fuzz` (binary) | TBD | Coverage-guided fuzzing; requires nightly (see below). |
+| nightly toolchain | 1.102.0-nightly | Installed via rustup (synced 2026-11-30) for `cargo fuzz` ONLY. Stable 1.100.0 remains the build/test toolchain; the shipped binary is built with stable. |
+
+## Fuzzing decision
+
+- `cargo +nightly --version` works (1.102.0-nightly, installed
+  2026-11-30), so cargo-fuzz is usable — the task's preferred
+  route. proptest is used as well: it runs on stable inside
+  `cargo test`, so the property invariants are checked on every
+  run, while the cargo-fuzz target is coverage-guided and run
+  separately for bounded wall time.
+- The crate gained a `[lib]` target (`src/lib.rs`, same modules)
+  so the fuzz target can call `tier3`/`tier1`/`rules` directly;
+  `src/main.rs` is now only the entry point. No behaviour changed.
+
+
 ## New crate
 
 | Crate | Pinned version | Why |
@@ -194,3 +217,5 @@ falls back to generic with reason `parse-timeout-or-no-grammar`.
   dockerfile, hcl, protobuf). Markdown was considered and deliberately
   not shipped (see ASSUMPTIONS.md 52). No P0/P1/P2 crate or design
   decision changed.
+
+# P4 (2026-11-30) — robustness, fuzzing, performance

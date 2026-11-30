@@ -584,3 +584,101 @@ fn auto_tier_uses_profile_for_perl_and_treesitter_for_rust() {
     let o = run(&[rs.to_str().unwrap()]);
     assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
 }
+
+// ---------------------------------------------------------------------
+// P4 robustness: empty / degenerate inputs, symlink loops, scale.
+// ---------------------------------------------------------------------
+
+#[test]
+fn empty_file_outlines_to_header_only_exit_0() {
+    let d = TempDir::new("empty");
+    let f = d.write("a.txt", "");
+    let o = run(&[f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("  text  0L"), "{out}");
+    assert!(out.contains("tier=generic"), "{out}");
+    assert!(!out.contains("[1]"), "{out}");
+}
+
+#[test]
+fn comments_only_file_has_at_least_one_section() {
+    let d = TempDir::new("commentsonly");
+    let f = d.write("a.py", "# one\n# two\n# three\n");
+    let o = run(&[f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("[1]"), "{}", stdout(&o));
+}
+
+#[test]
+fn symlink_loop_directory_does_not_hang() {
+    let d = TempDir::new("symlinkloop");
+    d.write("a.py", "x = 1\n");
+    // A symlink inside the walked dir pointing back at the dir
+    // itself: the walker must not follow it into a loop.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&d.path, d.path.join("loop")).unwrap();
+    let o = run(&[d.path.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("a.py"), "{}", stdout(&o));
+}
+
+#[test]
+fn huge_directory_outlines() {
+    // 300 small files in one directory: walked, outlined, exit 0.
+    let d = TempDir::new("hugedir");
+    for i in 0..300 {
+        d.write(&format!("f{i:03}.py"), "x = 1\n");
+    }
+    let o = run(&[d.path.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o).matches("python").count(), 300, "{}", stdout(&o).lines().count());
+}
+
+#[test]
+fn deep_indent_file_outlines_end_to_end() {
+    // 1,990-level indentation through the generic tier (a `.txt`
+    // file has no grammar/profile), rendered at full depth: this
+    // exercises the iterative tier-3 builder AND the iterative
+    // renderer — the old recursive code overflowed here. 1,990 is
+    // the deepest chain that fits the 2,000-char line rule (the
+    // longest line is 1,989 spaces + "level1989" = 1,998 chars);
+    // at 2,000 levels the paragraph minifies instead.
+    let d = TempDir::new("deepindent");
+    let mut src = String::new();
+    for i in 0..1990 {
+        src.push_str(&" ".repeat(i));
+        src.push_str(&format!("level{i}\n"));
+    }
+    let f = d.write("deep.txt", &src);
+    let o = run(&["--max-file-bytes", "10000000", "-d", "1990", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("[1990]"), "{out}");
+    assert!(out.contains("level1989"), "{out}");
+}
+
+#[test]
+fn fifty_mb_single_line_is_minified_via_cli() {
+    let d = TempDir::new("bigline");
+    let long = "x".repeat(50_000_000);
+    let f = d.write("a.txt", &long);
+    let o = run(&["--max-file-bytes", "60000000", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("minified"), "{out}");
+    assert_eq!(out.matches("[1]").count(), 1, "{out}");
+}
+
+#[test]
+fn failing_file_does_not_abort_the_run() {
+    let d = TempDir::new("mixedfail");
+    let good = d.write("good.py", PY);
+    let link = d.path.join("broken.py");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("does-not-exist.py", &link).unwrap();
+    let o = run(&[good.to_str().unwrap(), link.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("good.py  python"), "{}", stdout(&o));
+}

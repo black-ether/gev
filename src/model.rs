@@ -111,11 +111,17 @@ impl Section {
     }
 
     /// Total number of descendants (children, grandchildren, ...).
+    /// Iterative (explicit stack): a 10,000-deep tree must not
+    /// overflow. (Was recursive before P4; no caller was in a hot
+    /// path, but the public API should not overflow on deep trees.)
     pub fn descendant_count(&self) -> usize {
-        self.children
-            .iter()
-            .map(|c| 1 + c.descendant_count())
-            .sum()
+        let mut n = 0;
+        let mut stack: Vec<&Section> = self.children.iter().collect();
+        while let Some(s) = stack.pop() {
+            n += 1;
+            stack.extend(s.children.iter());
+        }
+        n
     }
 }
 
@@ -267,10 +273,17 @@ impl Stats {
         let mut synthetic_gap_lines = 0;
         for s in &all {
             if s.gap && s.is_leaf() {
-                synthetic_gap_lines += lines[s.start_line - 1..s.end_line]
-                    .iter()
-                    .filter(|l| !l.trim().is_empty())
-                    .count();
+                // Defensive slicing: a malformed tree (start 0, end
+                // past the file) must not panic stats computation —
+                // clamp to the file instead of indexing directly.
+                let lo = s.start_line.saturating_sub(1);
+                let hi = s.end_line.min(lines.len());
+                if lo < hi {
+                    synthetic_gap_lines += lines[lo..hi]
+                        .iter()
+                        .filter(|l| !l.trim().is_empty())
+                        .count();
+                }
             }
         }
         let synthetic_gap_line_share = if non_blank_lines == 0 {

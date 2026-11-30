@@ -189,7 +189,9 @@ pub fn is_closer_line(line: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    let first = t.chars().next().unwrap();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
     if first == '}' || first == ')' || first == ']' {
         return true;
     }

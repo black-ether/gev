@@ -383,12 +383,23 @@ fn outline_loaded(
     )
 }
 
-/// Process one file end to end (load + outline).
+/// Process one file end to end (load + outline). The outlining
+/// step is panic-isolated as a whole: a panic anywhere in a tier,
+/// stats computation or rendering of one file reports
+/// `ERROR path …` for that file instead of aborting the run (the
+/// tier calls are individually isolated too; this is the outer
+/// net for code between/after them, e.g. `Stats::compute`).
 fn process_file(display: &str, opts: &OutlineOpts, profiles: &crate::tier2::ProfileSet) -> FileOutcome {
     match load_text_file(display, opts.max_file_bytes) {
         Ok((bytes, text)) => {
-            let (outline, note) = outline_loaded(display, &bytes, &text, opts, profiles);
-            FileOutcome::Outlined(outline, note)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                outline_loaded(display, &bytes, &text, opts, profiles)
+            })) {
+                Ok((outline, note)) => FileOutcome::Outlined(outline, note),
+                Err(_) => FileOutcome::Failed(
+                    "internal error while outlining (isolated; other files continue)".to_string(),
+                ),
+            }
         }
         Err(LoadError::Skipped(notice)) => FileOutcome::Skipped(notice),
         Err(LoadError::Failed(reason)) => FileOutcome::Failed(reason),
