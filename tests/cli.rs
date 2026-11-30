@@ -722,3 +722,61 @@ fn tree_mode_get_still_addresses_sections_by_id() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(stdout(&o).contains("import os"), "{}", stdout(&o));
 }
+
+const RS_DOC: &str = "/// Does the thing.\n#[derive(Clone, Debug)]\npub struct Widget {\n    x: i32,\n}\n";
+const PY_DOC: &str = "x = 1\n# Comment about foo.\ndef foo():\n    pass\n";
+const PS_DOC: &str = "$configFileName = \"pp_settings.json\"\n$more = 1\n#0.3| Set Configuration\nif ($configFilePath) {\n    Write-Host ok\n}\n";
+
+/// The line carrying `needle` in `out`, or "" when absent.
+fn line_with<'a>(out: &'a str, needle: &str) -> &'a str {
+    out.lines().find(|l| l.contains(needle)).unwrap_or("")
+}
+
+#[test]
+fn standalone_comments_flag_on_rust() {
+    let d = TempDir::new("scon-rs");
+    let f = d.write("a.rs", RS_DOC);
+    let on = run(&["--standalone-comments", f.to_str().unwrap()]);
+    assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
+    let out = stdout(&on);
+    assert!(out.contains("] comment /// Does the thing."), "{out}");
+    assert!(!line_with(&out, "struct Widget").contains("//"), "{out}");
+    let off = run(&[f.to_str().unwrap()]);
+    let out = stdout(&off);
+    assert!(!out.contains("] comment /// Does the thing."), "{out}");
+    assert!(line_with(&out, "struct Widget").contains("// Does the thing."), "{out}");
+}
+
+#[test]
+fn standalone_comments_flag_on_python_and_powershell() {
+    let d = TempDir::new("scon-pyps");
+    let py = d.write("a.py", PY_DOC);
+    let on = run(&["--standalone-comments", py.to_str().unwrap()]);
+    let out = stdout(&on);
+    assert!(out.contains("] comment # Comment about foo."), "{out}");
+    assert!(!line_with(&out, "def foo").contains("//"), "{out}");
+    let off = run(&[py.to_str().unwrap()]);
+    let out = stdout(&off);
+    assert!(line_with(&out, "def foo").contains("// Comment about foo."), "{out}");
+
+    let ps = d.write("a.ps1", PS_DOC);
+    let on = run(&["--standalone-comments", ps.to_str().unwrap()]);
+    let out = stdout(&on);
+    assert!(out.contains("] comment #0.3| Set Configuration"), "{out}");
+    assert!(!line_with(&out, "if ($configFilePath)").contains("//"), "{out}");
+    let off = run(&[ps.to_str().unwrap()]);
+    let out = stdout(&off);
+    assert!(line_with(&out, "if ($configFilePath)").contains("// 0.3| Set Configuration"), "{out}");
+}
+
+#[test]
+fn standalone_comments_flag_applies_in_tree_mode() {
+    let d = TempDir::new("scon-tree");
+    let f = d.write("a.rs", RS_DOC);
+    let o = run(&["--tree", "--standalone-comments", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(!out.contains("[1]") && !out.contains("[2]"), "{out}");
+    assert!(out.contains("Does the thing."), "{out}");
+    assert!(out.contains("struct Widget"), "{out}");
+}

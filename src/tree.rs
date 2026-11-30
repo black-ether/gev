@@ -247,7 +247,9 @@ pub fn clean_title(text: &str) -> String {
     if let Some(rest) = t.strip_prefix('#') {
         t = rest.trim().to_string();
     } else if let Some(rest) = t.strip_prefix("//") {
-        t = rest.trim().to_string();
+        // A doc comment `///` (or `////`) leaves slashes behind
+        // after the `//` strip; drop them all.
+        t = rest.trim_start_matches('/').trim().to_string();
     }
     // A `region` keyword only when it is a whole word (not the start
     // of e.g. `Regional`).
@@ -2001,6 +2003,13 @@ fn scan_line_depth(line: &str, block: &mut Option<&str>, here: &mut Option<&str>
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn clean_title_strips_doc_comment_slashes() {
+        assert_eq!(clean_title("/// Tier selection for section extraction."), "Tier selection for section extraction.");
+        assert_eq!(clean_title("// -----"), "-----");
+        assert_eq!(clean_title("// A plain remark."), "A plain remark.");
+    }
 
     #[test]
     fn clean_title_strips_tags_and_regions() {

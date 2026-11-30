@@ -72,6 +72,7 @@ rrg get [OPTIONS] <PATH> <ID>...     # fetch sections by id
 ./target/release/rrg src/                            # directory, recursive, gitignore-aware
 ./target/release/rrg a.py b.rs --json                # one JSON object per file
 ./target/release/rrg --tree fixtures/powershell/sample.ps1   # tree view, no [N] ids
+./target/release/rrg --standalone-comments fixtures/rust/sample.rs  # comments as sections, not annotations
 ./target/release/rrg --stats a.py b.py               # coverage stats on stderr
 ./target/release/rrg --max-tokens 800 a.py           # auto-reduce depth to fit
 ./target/release/rrg --tier generic --lang rust a.txt
@@ -103,6 +104,26 @@ comment block, and expands short statement runs into one detail line
 per statement (`$x → <rhs>`, commands with flags, condition
 paraphrases); see `results/powershell-root-outline-experiment.md`
 ("Tree output mode") for the derivation rules and the pp.ps1 diff.
+
+`--standalone-comments` shows comments as their own `comment`
+sections instead of attaching them to the following declaration as a
+trailing `// …` annotation. A comment is either a section or an
+annotation, never both: with the flag on, the items below lose their
+annotations and the comment lines become sections of their own
+(`[3] comment /// Tier selection for section extraction. L36`,
+`[4] enum TierOpt { L37-43`). Comments that already become sections
+(file headers, blank-line-separated separators) are unaffected. The
+flag applies to the tree-sitter and profile tiers and to `--tree`
+mode, which renders from the same section tree; the generic fallback
+tier does not implement it (its leading-comment annotation is
+intra-section — splitting it out would need re-splitting sections in
+`finalize`), and its comment leaves keep merging as before. With the
+flag off (the default) output is byte-identical to before the flag
+existed. One consequence to be aware of: consecutive one-line
+`comment` leaves normally merge into `comment (N items)`; with the
+flag on they stay separate, so a file with many lone comments grows
+more top-level sections (e.g. `src/cli.rs` 30 → 48 sections,
+`pp.ps1` 27 → 36).
 
 Options: `--sig-len N` (default 100), `--comment-len N` (default 80)
 — truncation in Unicode scalar values, `…` appended. `--max-tokens N`

@@ -914,6 +914,9 @@ pub struct Tier2Options {
     pub max_section_lines: usize,
     /// Merge runs of at least this many one-line same-kind sections.
     pub merge_run_min: usize,
+    /// Show comments as their own sections instead of attaching
+    /// them to the following declaration (`--standalone-comments`).
+    pub standalone_comments: bool,
 }
 
 impl Default for Tier2Options {
@@ -922,6 +925,7 @@ impl Default for Tier2Options {
             lang: "unknown".to_string(),
             max_section_lines: crate::model::defaults::MAX_LEAF_LINES,
             merge_run_min: crate::model::defaults::MERGE_RUN_MIN,
+            standalone_comments: false,
         }
     }
 }
@@ -1445,6 +1449,7 @@ fn attach_comment(
     lines: &[String],
     lexed: &Lexed,
     profile: &CompiledProfile,
+    standalone: bool,
 ) {
     let p = &profile.profile;
     // Decorators / attributes directly above the declaration.
@@ -1458,6 +1463,13 @@ fn attach_comment(
         } else {
             break;
         }
+    }
+    // Standalone comments (`--standalone-comments`): keep the
+    // decorator extension above but skip the comment block, so it
+    // stays uncovered and gap filling turns it into its own
+    // `comment` section.
+    if standalone {
+        return;
     }
     // Adjacent comment block above the (possibly extended) start.
     let markers: Vec<&str> = p.line_comment.as_deref().into_iter().collect();
@@ -1564,7 +1576,21 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
 
 /// Gap leaves for an uncovered line span: maximal runs of
 /// consecutive non-blank lines.
-fn gap_leaves(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed) -> Vec<Section> {
+/// With standalone comments on, a run is split at comment/code
+/// boundaries so comment-only lines form their own `comment`
+/// leaves instead of being swallowed into a neighbouring `code`
+/// leaf (e.g. a `#0.3| ...` comment line directly below a
+/// hashtable and directly above its `if`, with no blank line
+/// anywhere in the run).
+fn gap_leaves(
+    lines: &[String],
+    start: usize,
+    end: usize,
+    lang: &str,
+    lexed: &Lexed,
+    standalone: bool,
+    profile: &CompiledProfile,
+) -> Vec<Section> {
     let mut out = Vec::new();
     let mut i = start;
     while i <= end {
@@ -1578,17 +1604,64 @@ fn gap_leaves(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Le
         while j <= end && !is_blank(&lines[j - 1]) {
             j += 1;
         }
-        let top_of_file = i == 1;
-        let (kind, synthetic, gap) = gap_kind(lines, i, j - 1, lang, top_of_file, lexed);
-        let desc_line = (i..j).find(|&n| !lines[n - 1].trim_start().starts_with("#!")).unwrap_or(i);
-        let desc = normalize_ws(&lines[desc_line - 1]);
-        let mut section = Section::new(0, &kind, &desc, i, j - 1);
-        section.synthetic = synthetic;
-        section.gap = gap;
-        out.push(section);
+        if standalone {
+            // Split the run into maximal sub-runs of equal
+            // comment-ness.
+            let mut k = i;
+            while k < j {
+                let is_c = gap_comment_line(k, lines, lang, lexed, profile);
+                let mut m = k + 1;
+                while m < j && gap_comment_line(m, lines, lang, lexed, profile) == is_c {
+                    m += 1;
+                }
+                out.push(gap_leaf(lines, k, m - 1, lang, lexed));
+                k = m;
+            }
+        } else {
+            out.push(gap_leaf(lines, i, j - 1, lang, lexed));
+        }
         i = j;
     }
     out
+}
+
+/// One gap leaf for a line span: a maximal non-blank run, or one
+/// comment/code sub-run of it in standalone mode.
+fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed) -> Section {
+    let top_of_file = start == 1;
+    let (kind, synthetic, gap) = gap_kind(lines, start, end, lang, top_of_file, lexed);
+    let desc_line = (start..=end).find(|&n| !lines[n - 1].trim_start().starts_with("#!")).unwrap_or(start);
+    let desc = normalize_ws(&lines[desc_line - 1]);
+    let mut section = Section::new(0, &kind, &desc, start, end);
+    section.synthetic = synthetic;
+    section.gap = gap;
+    section
+}
+
+/// True when line `n` (1-based) is entirely a comment: a line
+/// comment (or one-line block comment) for the language, or a line
+/// of a multi-line block comment from the lexer (an interior line,
+/// or an opener/closer line with no code on it — judged from the
+/// profile's block delimiters, so a code line carrying a trailing
+/// comment is not comment-only).
+fn gap_comment_line(
+    n: usize,
+    lines: &[String],
+    lang: &str,
+    lexed: &Lexed,
+    profile: &CompiledProfile,
+) -> bool {
+    if crate::rules::is_comment_line(&lines[n - 1], lang) {
+        return true;
+    }
+    let t = lines[n - 1].trim();
+    let open = profile.profile.block_comment_open.as_deref();
+    let close = profile.profile.block_comment_close.as_deref();
+    lexed.block_spans.iter().any(|&(s, e)| {
+        (n > s && n < e)
+            || (n == s && open.map(|o| t.starts_with(o)).unwrap_or(false))
+            || (n == e && e > s && close.map(|c| t == c).unwrap_or(false))
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -1653,7 +1726,7 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
         stack.push(idx);
     }
     for d in decls.iter_mut() {
-        attach_comment(d, &lines, &lexed, profile);
+        attach_comment(d, &lines, &lexed, profile, opts.standalone_comments);
     }
     // Arena build (children have higher indices than parents).
     struct Arena {
@@ -1695,15 +1768,15 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     let mut cursor = 1usize;
     for s in sections {
         if s.start_line > cursor {
-            out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed));
+            out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, profile));
         }
         cursor = s.end_line + 1;
         out.push(s);
     }
     if cursor <= total {
-        out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed));
+        out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, profile));
     }
-    let counts = postprocess(&mut out, &lines, opts.max_section_lines, opts.merge_run_min);
+    let counts = postprocess(&mut out, &lines, opts.max_section_lines, opts.merge_run_min, opts.standalone_comments);
     assign_ids(&mut out);
     Tier2Outcome {
         sections: out,
@@ -2137,6 +2210,44 @@ pattern = '^\s*\}\s*else\s*\{'
         assert_eq!(work.start_line, 1);
         let other = flat.iter().find(|s| s.description.contains("fn other")).unwrap();
         assert_eq!(other.comment, None);
+    }
+
+    #[test]
+    fn standalone_comments_make_ps_comment_its_own_section() {
+        // Mirrors the pp.ps1 shape: a `#0.3| ...` comment directly
+        // below assignment lines and directly above its `if`, with
+        // no blank line anywhere in the run. With standalone
+        // comments on, the comment is its own `comment` section
+        // (split out of the gap run) and the `if` carries no
+        // annotation; with the flag off it attaches as before.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "$configFileName = \"pp_settings.json\"\n$more = 1\n#0.3| Set Configuration\nif ($configFilePath) {\n    Write-Host ok\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { standalone_comments: true, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let comment = flat.iter().find(|s| s.kind == "comment").expect("comment section");
+        assert_eq!((comment.start_line, comment.end_line), (3, 3));
+        let ifs = flat.iter().find(|s| s.kind == "if").expect("if section");
+        assert_eq!(ifs.comment, None, "no annotation in standalone mode");
+        assert_eq!(ifs.start_line, 4);
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        assert!(flat.iter().all(|s| s.kind != "comment" || s.start_line != 3), "no comment section at L3 by default");
+        let ifs = flat.iter().find(|s| s.kind == "if").expect("if section");
+        assert_eq!(ifs.comment.as_deref(), Some("0.3| Set Configuration"));
     }
 
     #[test]

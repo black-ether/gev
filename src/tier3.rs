@@ -77,7 +77,11 @@ pub fn outline_generic(source: &str, opts: &Tier3Options) -> Tier3Outcome {
     });
     crate::timing::span("t3-finalize", || finalize_tree(&mut sections, &lines, &opts.lang));
     let PostCounts { splits, merges } = crate::timing::span("t3-postprocess", || {
-        let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min);
+        // `false`: the generic tier does not implement standalone
+        // comments (its leading-comment annotation is intra-section;
+        // splitting it out would need re-splitting sections in
+        // finalize), so its comment leaves keep merging as before.
+        let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min, false);
         assign_ids(&mut sections);
         counts
     });

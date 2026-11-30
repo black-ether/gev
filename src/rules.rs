@@ -229,12 +229,13 @@ pub fn postprocess(
     lines: &[String],
     max_section_lines: usize,
     merge_run_min: usize,
+    standalone_comments: bool,
 ) -> PostCounts {
     let max_lines = max_section_lines.max(1);
     let merge_min = merge_run_min.max(2);
     let mut counts = PostCounts::default();
     split_sections(sections, lines, max_lines, &mut counts);
-    merge_sections(sections, merge_min, &mut counts);
+    merge_sections(sections, merge_min, standalone_comments, &mut counts);
     counts
 }
 
@@ -289,11 +290,22 @@ fn split_sections(
 
 /// Kinds whose one-line leaves may merge into `kind (N items)` groups.
 /// Headings, minified sections and license headers never merge.
-fn mergeable_kind(kind: &str) -> bool {
+/// With standalone comments on, `comment` leaves never merge: the
+/// flag exists to show each comment as its own section, and merging
+/// runs of them back into one group would hide exactly that.
+fn mergeable_kind(kind: &str, standalone_comments: bool) -> bool {
+    if standalone_comments && kind == "comment" {
+        return false;
+    }
     matches!(kind, "text" | "code" | "comment")
 }
 
-fn merge_sections(sections: &mut Vec<Section>, merge_min: usize, counts: &mut PostCounts) {
+fn merge_sections(
+    sections: &mut Vec<Section>,
+    merge_min: usize,
+    standalone_comments: bool,
+    counts: &mut PostCounts,
+) {
     // Iterative (explicit stack of levels): a 10,000-deep tree must
     // not overflow. Merging a level before its child levels is
     // equivalent: merged groups span several lines, so they can
@@ -301,18 +313,23 @@ fn merge_sections(sections: &mut Vec<Section>, merge_min: usize, counts: &mut Po
     // not change whether a node is a leaf.
     let mut stack: Vec<&mut Vec<Section>> = vec![sections];
     while let Some(level) = stack.pop() {
-        merge_level(level, merge_min, counts);
+        merge_level(level, merge_min, standalone_comments, counts);
         for s in level.iter_mut() {
             stack.push(&mut s.children);
         }
     }
 }
 
-fn merge_level(sections: &mut Vec<Section>, merge_min: usize, counts: &mut PostCounts) {
+fn merge_level(
+    sections: &mut Vec<Section>,
+    merge_min: usize,
+    standalone_comments: bool,
+    counts: &mut PostCounts,
+) {
     let mut i = 0;
     while i < sections.len() {
         let s = &sections[i];
-        if !s.is_leaf() || s.start_line != s.end_line || !mergeable_kind(&s.kind) {
+        if !s.is_leaf() || s.start_line != s.end_line || !mergeable_kind(&s.kind, standalone_comments) {
             i += 1;
             continue;
         }
@@ -557,7 +574,7 @@ mod tests {
     fn split_oversized_leaf_creates_parts() {
         let lines: Vec<String> = (0..320).map(|i| format!("line {i}")).collect();
         let mut sections = vec![leaf("code", 1, 320)];
-        let counts = postprocess(&mut sections, &lines, 150, 4);
+        let counts = postprocess(&mut sections, &lines, 150, 4, false);
         assert_eq!(counts.splits, 3);
         assert_eq!(sections[0].children.len(), 3);
         assert_eq!(sections[0].children[0].kind, "part 1/3");
@@ -570,7 +587,7 @@ mod tests {
     fn merge_tiny_runs() {
         let lines: Vec<String> = (0..6).map(|i| format!("line {i}")).collect();
         let mut sections: Vec<Section> = (0..6).map(|i| leaf("code", i + 1, i + 1)).collect();
-        let counts = postprocess(&mut sections, &lines, 150, 4);
+        let counts = postprocess(&mut sections, &lines, 150, 4, false);
         assert_eq!(counts.merges, 1);
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].kind, "code (6 items)");
@@ -581,9 +598,27 @@ mod tests {
     fn merge_requires_min_run_and_same_kind() {
         let lines: Vec<String> = (0..3).map(|i| format!("line {i}")).collect();
         let mut sections: Vec<Section> = (0..3).map(|i| leaf("code", i + 1, i + 1)).collect();
-        let counts = postprocess(&mut sections, &lines, 150, 4);
+        let counts = postprocess(&mut sections, &lines, 150, 4, false);
         assert_eq!(counts.merges, 0);
         assert_eq!(sections.len(), 3);
+    }
+
+    #[test]
+    fn standalone_comments_keep_comment_runs_unmerged() {
+        // Four consecutive one-line `comment` leaves merge into one
+        // `comment (4 items)` group by default — but with standalone
+        // comments on, each comment stays its own section.
+        let lines: Vec<String> = (0..4).map(|i| format!("line {i}")).collect();
+        let mut sections: Vec<Section> = (0..4).map(|i| leaf("comment", i + 1, i + 1)).collect();
+        let counts = postprocess(&mut sections, &lines, 150, 4, true);
+        assert_eq!(counts.merges, 0);
+        assert_eq!(sections.len(), 4);
+        assert!(sections.iter().all(|s| s.kind == "comment"));
+        let mut sections: Vec<Section> = (0..4).map(|i| leaf("comment", i + 1, i + 1)).collect();
+        let counts = postprocess(&mut sections, &lines, 150, 4, false);
+        assert_eq!(counts.merges, 1);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].kind, "comment (4 items)");
     }
 
     #[test]

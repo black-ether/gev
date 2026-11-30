@@ -610,3 +610,47 @@ explicit, the spec wins.
     rendering would be a separate change. E1/E2 read JSON
     descriptions (`rrg_json`), so their numbers are unaffected by
     this text-only change; E1 was not re-run.
+83. **`--standalone-comments` flag:** comments that would attach
+    to a following declaration become their own `comment` sections
+    instead of a trailing `// ...` annotation. Section-or-annotation
+    rule: a comment is either a section or an annotation, never both,
+    so with the flag on the items below lose their annotations
+    entirely (verified: 0 annotations on cli.rs and pp.ps1, down
+    from 18 and 3). Default (flag off) is byte-identical to the
+    pre-flag output — verified on cli.rs and pp.ps1 in default,
+    `--tree`, and `--json` modes (JSON modulo the run-varying
+    `parse_time_ms` and the path label). The flag covers the
+    tree-sitter tier (`attach_comment` returns before the comment
+    walk, but the `#[derive]`-style attribute walk still runs, so
+    a struct still starts at its attribute line) and the profile
+    tier (same shape: decorator loop still runs, comment walk
+    skipped), and `--tree` mode, which renders from the same
+    section tree. The generic tier is out of scope: its
+    leading-comment annotation is produced intra-section in
+    `finalize_one`, so splitting it out would need re-splitting
+    sections; its `postprocess` call passes `false`. Two
+    consequences of the no-attach path, both implemented in
+    standalone mode only: (a) gap runs are split at comment/code
+    boundaries (`tier1::gap_leaves` / `tier2::gap_leaves`), so a
+    comment contiguous with uncovered code above it becomes its
+    own section instead of being swallowed into a `code` gap leaf
+    (e.g. pp.ps1 `#0.3| Set Configuration` L130, previously the
+    `if`'s annotation inside a code run); a line counts as a
+    comment when it is a line comment for the language, or a line
+    of a multi-line block comment with no code on it (tier1:
+    tree-sitter `CommentNode` text; tier2: lexer `block_spans`
+    plus the profile's block delimiters — the `<#` opener would
+    otherwise be misclassified). (b) `mergeable_kind` excludes
+    `comment` leaves when standalone is on, so 4+ consecutive
+    one-line comment sections stay separate instead of merging
+    into `comment (N items)`; a file with many lone comments
+    therefore grows more top-level sections (cli.rs 30 -> 48,
+    pp.ps1 27 -> 36). Comments that already become sections
+    (file headers, blank-line-separated separators) are
+    unaffected. A `clean_title` fix rides along: tree mode
+    stripped only one `//`, so a `///` doc comment rendered as
+    `/ Tier selection...`; it now strips all leading slashes
+    after the `//` strip (default tree output unaffected — `///`
+    comments never reached it as sections). E1 was not re-run
+    (default model unchanged; flag-on model is a different
+    outline, not a re-measurement of the same one).

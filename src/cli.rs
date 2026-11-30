@@ -72,6 +72,17 @@ pub struct OutlineOpts {
     #[arg(long)]
     pub tree: bool,
 
+    /// Show comments as their own sections instead of attaching
+    /// them to the following declaration. With the flag on, a
+    /// comment is either a section or an annotation, never both:
+    /// doc comments become `comment` sections and items lose their
+    /// trailing `// ...` notes. The default attaches comments to
+    /// the item below them. Applies to the tree-sitter and profile
+    /// tiers; the generic fallback keeps its leading-comment
+    /// annotation (see ASSUMPTIONS.md).
+    #[arg(long)]
+    pub standalone_comments: bool,
+
     /// Which extraction tier to use.
     #[arg(long, value_enum, default_value_t = TierOpt::Auto)]
     pub tier: TierOpt,
@@ -304,12 +315,14 @@ fn outline_loaded(
         lang: detected.lang.clone(),
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
+        standalone_comments: opts.standalone_comments,
         ..crate::tier1::Tier1Options::default()
     };
     let t2opts = crate::tier2::Tier2Options {
         lang: detected.lang.clone(),
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
+        standalone_comments: opts.standalone_comments,
     };
     // The profile for this file is resolved lazily (P4): looking
     // it up loads the whole profile set (~10 ms), so it happens
@@ -837,6 +850,7 @@ mod tests {
             max_file_bytes: 2_000_000,
             max_section_lines: 150,
             merge_min: 4,
+            standalone_comments: false,
         };
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let (o1, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
@@ -876,6 +890,7 @@ mod tests {
             max_file_bytes: 2_000_000,
             max_section_lines: 150,
             merge_min: 4,
+            standalone_comments: false,
         }
     }
 
