@@ -172,16 +172,11 @@ pub fn parse() -> Cli {
 }
 
 /// Print the once-per-run notice for a tier that is not implemented
-/// yet. P1 implements only the generic tier.
+/// yet. P2 implements the tree-sitter tier; only the profile tier
+/// (P3) still falls back with a notice.
 fn tier_notice(tier: TierOpt) {
-    match tier {
-        TierOpt::Treesitter => {
-            eprintln!("rrg: note: tier 'treesitter' is not yet implemented (P2/P3); falling back to generic");
-        }
-        TierOpt::Profile => {
-            eprintln!("rrg: note: tier 'profile' is not yet implemented (P2/P3); falling back to generic");
-        }
-        _ => {}
+    if tier == TierOpt::Profile {
+        eprintln!("rrg: note: tier 'profile' is not yet implemented (P3); falling back to generic");
     }
 }
 
@@ -211,8 +206,10 @@ pub fn run(args: Cli) -> ExitCode {
 
 /// What happened when a single file was processed.
 enum FileOutcome {
-    /// Outlined successfully.
-    Outlined(FileOutline),
+    /// Outlined successfully; the note (if any) explains a
+    /// per-file tier fallback (`--tier treesitter` on a language
+    /// with no grammar).
+    Outlined(FileOutline, Option<String>),
     /// Skipped with a notice (binary, over size limit). Not a failure.
     Skipped(String),
     /// Failed with a reason. Counts toward exit code 1.
@@ -265,9 +262,15 @@ fn read_bytes(path: &Path, size: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Outline already-loaded file content with the generic tier (P1).
-/// Panics inside the tier are isolated per file (spec: never crash).
-fn outline_loaded(display: &str, bytes: &[u8], text: &str, opts: &OutlineOpts) -> FileOutline {
+/// Outline already-loaded file content, resolving the tier:
+/// `--tier auto` (default) uses tree-sitter when a grammar is
+/// linked for the language, else generic; `--tier treesitter`
+/// uses tree-sitter and notes (once per language, via the returned
+/// note) when a language has no grammar; `--tier generic` and
+/// `--tier profile` (P3) always use generic. Panics inside a tier
+/// are isolated per file (spec: never crash). Returns the outline
+/// plus the per-file fallback note, if any.
+fn outline_loaded(display: &str, bytes: &[u8], text: &str, opts: &OutlineOpts) -> (FileOutline, Option<String>) {
     let detected: Detected = match &opts.lang {
         Some(name) => from_name(name),
         None => detect_with_content(display, text),
@@ -278,31 +281,66 @@ fn outline_loaded(display: &str, bytes: &[u8], text: &str, opts: &OutlineOpts) -
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
     };
-    let started = Instant::now();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        outline_generic(text, &t3opts)
-    }));
-    let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let (sections, splits, merges) = match outcome {
-        Ok(o) => (o.sections, o.splits, o.merges),
-        Err(_) => (Vec::new(), 0, 0),
+    let t1opts = crate::tier1::Tier1Options {
+        lang: detected.lang.clone(),
+        max_section_lines: opts.max_section_lines,
+        merge_run_min: opts.merge_min,
+        ..crate::tier1::Tier1Options::default()
     };
-    let stats = Stats::compute(&sections, &lines, splits, merges, Tier::Generic, 0, parse_ms);
-    FileOutline {
-        path: display.to_string(),
-        lang: detected.lang,
-        total_lines: lines.len(),
-        tier: Tier::Generic,
-        hash: fnv1a_hex(bytes),
-        sections,
-        stats,
-    }
+    let use_treesitter = match opts.tier {
+        TierOpt::Auto => crate::tier1::has_grammar(&detected.lang),
+        TierOpt::Treesitter => crate::tier1::has_grammar(&detected.lang),
+        TierOpt::Generic | TierOpt::Profile => false,
+    };
+    let note = if opts.tier == TierOpt::Treesitter && !crate::tier1::has_grammar(&detected.lang) {
+        Some(format!(
+            "rrg: note: tier 'treesitter' has no grammar for '{}'; falling back to generic",
+            detected.lang
+        ))
+    } else {
+        None
+    };
+    let started = Instant::now();
+    let (sections, splits, merges, tier, error_lines) = if use_treesitter {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::tier1::outline_treesitter(text, &t1opts)
+        }));
+        match outcome {
+            Ok(o) => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines),
+            Err(_) => (Vec::new(), 0, 0, Tier::Generic, 0),
+        }
+    } else {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            outline_generic(text, &t3opts)
+        }));
+        match outcome {
+            Ok(o) => (o.sections, o.splits, o.merges, Tier::Generic, 0),
+            Err(_) => (Vec::new(), 0, 0, Tier::Generic, 0),
+        }
+    };
+    let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let stats = Stats::compute(&sections, &lines, splits, merges, tier, error_lines, parse_ms);
+    (
+        FileOutline {
+            path: display.to_string(),
+            lang: detected.lang,
+            total_lines: lines.len(),
+            tier,
+            hash: fnv1a_hex(bytes),
+            sections,
+            stats,
+        },
+        note,
+    )
 }
 
 /// Process one file end to end (load + outline).
 fn process_file(display: &str, opts: &OutlineOpts) -> FileOutcome {
     match load_text_file(display, opts.max_file_bytes) {
-        Ok((bytes, text)) => FileOutcome::Outlined(outline_loaded(display, &bytes, &text, opts)),
+        Ok((bytes, text)) => {
+            let (outline, note) = outline_loaded(display, &bytes, &text, opts);
+            FileOutcome::Outlined(outline, note)
+        }
         Err(LoadError::Skipped(notice)) => FileOutcome::Skipped(notice),
         Err(LoadError::Failed(reason)) => FileOutcome::Failed(reason),
     }
@@ -407,9 +445,15 @@ fn run_outline(args: Cli) -> ExitCode {
         .collect();
     let mut stdout_text = String::new();
     let mut outlined: Vec<&FileOutline> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     for (_path, outcome) in &outcomes {
         match outcome {
-            FileOutcome::Outlined(o) => {
+            FileOutcome::Outlined(o, note) => {
+                if let Some(n) = note {
+                    if !notes.contains(n) {
+                        notes.push(n.clone());
+                    }
+                }
                 outlined.push(o);
                 let rendered = render_outline_text(o, &render_opts);
                 if opts.json {
@@ -430,6 +474,9 @@ fn run_outline(args: Cli) -> ExitCode {
                 stderr_lines.push(format!("ERROR {_path} {reason}"));
             }
         }
+    }
+    for note in notes {
+        stderr_lines.push(note);
     }
     if opts.stats && !outlined.is_empty() {
         for o in &outlined {
@@ -528,7 +575,10 @@ fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args:
     // tree, independent of depth).
     let (outline, lines) = match load_text_file(&main_path, top_opts.max_file_bytes) {
         Ok((bytes, text)) => {
-            let outline = outline_loaded(&main_path, &bytes, &text, top_opts);
+            let (outline, note) = outline_loaded(&main_path, &bytes, &text, top_opts);
+            if let Some(n) = note {
+                eprintln!("{n}");
+            }
             let lines = normalize_lines(&text);
             (outline, lines)
         }
@@ -662,7 +712,10 @@ mod tests {
 
     #[test]
     fn outline_loaded_assigns_stable_ids() {
-        let text = "fn a() {\n    x();\n}\n\nfn b() {}\n";
+        // Tier 1 (rust): `fn a` and `fn b` are sections; the struct
+        // between them is the third. (`fn b() {}` alone would be a
+        // single-line non-section, so it is written multi-line.)
+        let text = "fn a() {\n    x();\n}\n\nstruct S {\n    f: i32,\n}\n\nfn b() {\n}\n";
         let opts = OutlineOpts {
             depth: None,
             max_tokens: None,
@@ -676,8 +729,8 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
         };
-        let o1 = outline_loaded("a.rs", text.as_bytes(), text, &opts);
-        let o2 = outline_loaded("a.rs", text.as_bytes(), text, &opts);
+        let (o1, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts);
+        let (o2, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts);
         let ids1: Vec<usize> = {
             let mut f = Vec::new();
             crate::model::flatten(&o1.sections, &mut f);

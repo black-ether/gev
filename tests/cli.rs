@@ -89,7 +89,7 @@ fn outline_single_file_exit_0_and_header() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("a.py  python  8L  tier=generic  @"), "{out}");
+    assert!(out.contains("a.py  python  8L  tier=treesitter  @"), "{out}");
     assert!(out.contains("[1]"));
     assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
 }
@@ -108,12 +108,13 @@ fn depth_zero_is_header_only() {
 #[test]
 fn depth_positional_shorthand() {
     let d = TempDir::new("depthpos");
-    let f = d.write("a.py", PY);
+    // Tier 1: the method is a depth-2 section of the class.
+    let f = d.write("a.py", "class Greeter:\n    def greet(self):\n        return 'hi'\n");
     let o = run(&[f.to_str().unwrap(), "2"]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    // Depth 2 shows the function bodies (indented child lines).
-    assert!(out.contains("  [3]"), "{out}");
+    // Depth 2 shows the method (indented child line).
+    assert!(out.contains("  [2]"), "{out}");
 }
 
 #[test]
@@ -224,7 +225,7 @@ fn json_output_is_valid_and_carries_tier_and_ids() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
-    assert_eq!(v["tier"], "generic");
+    assert_eq!(v["tier"], "treesitter");
     assert_eq!(v["lang"], "python");
     assert_eq!(v["sections"][0]["id"], 1);
     assert!(v["hash"].as_str().unwrap().len() == 6);
@@ -261,20 +262,47 @@ fn stats_go_to_stderr_with_total() {
     let err = stderr(&o);
     assert!(err.contains("stats "), "{err}");
     assert!(err.contains("stats total:"), "{err}");
-    assert!(err.contains("tier=generic"), "{err}");
+    assert!(err.contains("tier=treesitter"), "{err}");
+    // The run total agrees with the single file's tier.
+    let total = err.lines().find(|l| l.starts_with("stats total:")).unwrap();
+    assert!(total.contains("tier=treesitter"), "{total}");
     assert!(stdout(&o).contains("[1]"), "{}", stdout(&o));
+    // A run mixing tiers reports the total as mixed.
+    let g = d.write("b.md", "# Title\n\nText.\n");
+    let o2 = run(&["--stats", f.to_str().unwrap(), g.to_str().unwrap()]);
+    assert_eq!(o2.status.code(), Some(0));
+    let err2 = stderr(&o2);
+    let total2 = err2.lines().find(|l| l.starts_with("stats total:")).unwrap();
+    assert!(total2.contains("tier=mixed"), "{total2}");
 }
 
 #[test]
-fn tier_flag_notices_and_falls_back() {
+fn tier_flag_treesitter_works_and_profile_notices() {
     let d = TempDir::new("tierflag");
     let f = d.write("a.py", PY);
-    for tier in ["treesitter", "profile"] {
-        let o = run(&["--tier", tier, f.to_str().unwrap()]);
-        assert_eq!(o.status.code(), Some(0), "tier {tier}");
-        assert!(stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
-        assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
-    }
+    // P2: the tree-sitter tier is implemented — no notice, tier is
+    // treesitter.
+    let o = run(&["--tier", "treesitter", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
+    // The profile tier is P3: still a notice plus a generic fallback.
+    let o = run(&["--tier", "profile", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    // `--tier generic` is explicit and silent.
+    let o = run(&["--tier", "generic", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    // `--tier treesitter` on a language with no grammar notes it
+    // once and falls back to generic.
+    let g = d.write("b.txt", "x = 1\n");
+    let o = run(&["--tier", "treesitter", g.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("has no grammar for 'text'"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
 }
 
 #[test]
@@ -351,8 +379,9 @@ fn get_raw_removes_prefixes_and_context_adds_lines() {
 fn get_multiple_ids_in_order_and_descendant_inclusive() {
     let d = TempDir::new("getmulti");
     let f = d.write("a.py", PY);
-    // ids: 2 = def foo (L3-5), 4 = def bar (L7-8); ask in reverse order.
-    let o = run(&["get", f.to_str().unwrap(), "4", "2"]);
+    // Tier 1 ids: 1 = import, 2 = def foo (L3-5), 3 = def bar (L7-8);
+    // ask in reverse order.
+    let o = run(&["get", f.to_str().unwrap(), "3", "2"]);
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     let out = stdout(&o);
     let pbar = out.find("def bar():").unwrap();
@@ -453,6 +482,25 @@ fn outline_fixtures_do_not_error() {
     for rel in [
         "fixtures/rust/sample.rs",
         "fixtures/python/sample.py",
+        "fixtures/javascript/sample.js",
+        "fixtures/typescript/sample.ts",
+        "fixtures/go/sample.go",
+        "fixtures/c/sample.c",
+        "fixtures/cpp/sample.cpp",
+        "fixtures/java/sample.java",
+        "fixtures/csharp/sample.cs",
+        "fixtures/ruby/sample.rb",
+        "fixtures/php/sample.php",
+        "fixtures/swift/sample.swift",
+        "fixtures/scala/sample.scala",
+        "fixtures/haskell/sample.hs",
+        "fixtures/lua/sample.lua",
+        "fixtures/r/sample.R",
+        "fixtures/shell/sample.sh",
+        "fixtures/zig/sample.zig",
+        "fixtures/dart/sample.dart",
+        "fixtures/elixir/sample.ex",
+        "fixtures/erlang/sample.erl",
         "fixtures/markdown/sample.md",
         "fixtures/yaml/sample.yaml",
         "fixtures/toml/sample.toml",

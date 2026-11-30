@@ -90,3 +90,81 @@ Everything lives under `~/workspace/rrg/` (source, `target/`, fixtures,
 docs). The toolchain is in home (`~/.cargo`, `~/.rustup`) and persistent.
 Nothing was placed in `/tmp` or any system directory during P0. Local
 git commits only; no remote, no push.
+
+# P2 (2026-11-30) — tier 1: tree-sitter for 21 languages
+
+## Grammars added (all pinned exactly, `=x.y.z`; Cargo.lock: 86 packages)
+
+| Language | Crate | Version | Notes |
+|---|---|---|---|
+| python | tree-sitter-python | 0.25.0 | |
+| javascript | tree-sitter-javascript | 0.25.0 | `import_statement` (not `import_declaration`) |
+| typescript | tree-sitter-typescript | 0.23.2 | `LANGUAGE_TYPESCRIPT` for `.ts`; `.tsx` also maps here (`LANGUAGE_TSX` exists but is unused — see ASSUMPTIONS.md) |
+| go | tree-sitter-go | 0.25.0 | |
+| c | tree-sitter-c | 0.24.2 | |
+| cpp | tree-sitter-cpp | 0.23.4 | |
+| java | tree-sitter-java | 0.23.5 | |
+| csharp | tree-sitter-c-sharp | 0.24.0 | |
+| ruby | tree-sitter-ruby | 0.23.1 | |
+| php | tree-sitter-php | 0.25.2 | `LANGUAGE_PHP` (not `LANGUAGE_PHP_ONLY`) |
+| swift | tree-sitter-swift | 0.7.4 | |
+| scala | tree-sitter-scala | 0.26.14 | |
+| haskell | tree-sitter-haskell | 0.24.1 | |
+| lua | tree-sitter-lua | 0.5.0 | |
+| r | tree-sitter-r | 1.3.0 | |
+| shell | tree-sitter-bash | 0.25.1 | lang id is `shell` |
+| zig | tree-sitter-zig | 1.1.2 | |
+| dart | tree-sitter-dart | 0.3.0 | root kind `source_file` (not `program`) |
+| elixir | tree-sitter-elixir | 0.3.5 | root kind `source` |
+| erlang | tree-sitter-erlang | 0.22.0 | |
+
+Rust (0.24.2, P0) makes 21 linked grammars. `detect.rs` lists 24
+`Grammar` languages; the 3 not linked are the drops below.
+
+## Grammars dropped (15-minute rule; core never downgraded)
+
+| Language | Latest tried | Reason |
+|---|---|---|
+| clojure | tree-sitter-clojure 0.1.0 (only version) | Requires `tree-sitter ^0.25.6`; conflicts with core 0.27.2 via `links = "tree-sitter"`. |
+| kotlin | tree-sitter-kotlin 0.3.8 (0.3.7–0.2.8 also exist) | Requires `tree-sitter >=0.21, <0.23`; every version predates the 0.27 core. |
+| perl | tree-sitter-perl 1.1.2 (only version) | Requires `tree-sitter ^0.26.3`; conflicts with core 0.27.2. |
+
+All three fall back to generic now and to Tier 2 profiles in P3.
+No grammar was forked or patched to fit; no core downgrade.
+
+## Timeout mechanism
+
+tree-sitter 0.27.2 has **no `set_timeout_micros`** — it was removed.
+The 5 s parse timeout is implemented with
+`Parser::parse_with_options` + `ParseOptions::progress_callback`
+(the callback checks an `Instant` deadline and returns
+`ControlFlow::Break(())`; a halted parse returns `None`). A timeout
+falls back to generic with reason `parse-timeout-or-no-grammar`.
+
+## Findings that shaped the mapping
+
+- **End lines are off by one at trailing newlines.** tree-sitter
+  points a node's end past a trailing newline (end row N, column 0
+  means the node ends on line N, not N+1). `node_end_line` corrects
+  this everywhere; without it C imports overlapped, Haskell sections
+  ended past the file end, and line-comment attachment failed.
+- **Wrapper nodes must not be body containers.** `is_wrapper_kind`
+  matches substrings (`template`, `declar`, …), so Scala
+  `template_body` counted as a wrapper and stretched a lone method
+  to the whole class range (plus the class doc comment). Body
+  containers (`*_body`, `*_list`, Haskell `declarations`, and the
+  body-like child kinds) are now excluded from wrappers. Real
+  wrappers (export statements, decorators, C++ templates, C
+  declarators) still extend a single child's range.
+- **A wrapper extends a range only with exactly one section-bearing
+  child** (through nested wrappers, depth-capped at 16). This is what
+  keeps Rust `declaration_list` from stretching every method to the
+  whole `impl` body.
+- **Lazy init + one parser per thread.** Only the grammar for the
+  file's language is initialized (`language_for`); the parser is a
+  thread-local `RefCell<Parser>` re-set to the language on every
+  parse, so rayon workers reuse it. Queries are not used in P2.
+- **Health check.** Share of lines covered by ERROR/MISSING nodes;
+  above 0.25 the whole file falls back to generic (reason
+  `error-share`). Zero candidates also falls back (`no-sections`).
+  Error lines are still reported in `Stats.error_region_lines`.

@@ -146,3 +146,88 @@ explicit, the spec wins.
     instead of permission bits.
 30. **A file literally named `get`** cannot be outlined as `rrg get`
     (clap reads it as the subcommand); use `rrg ./get`.
+
+# P2 (2026-11-30) — tier 1: tree-sitter, override table, comment attachment, snapshots
+
+31. **Parse timeout is 5 s** (`Tier1Options::parse_timeout_micros`
+    default 5,000,000), implemented via the tree-sitter 0.27
+    progress callback — `set_timeout_micros` no longer exists
+    (see DECISION.md). A timed-out parse falls back to generic.
+32. **Error-share threshold is 0.25** (`DEFAULT_ERROR_SHARE_FALLBACK`):
+    if more than a quarter of a file's lines sit inside ERROR/MISSING
+    nodes, the whole file falls back to generic. A partially broken
+    file (a few error lines) stays tier 1 and reports the error lines
+    in stats.
+33. **A named node is a section only if it spans more than one line**
+    and has a name plus a body-like field or block child. Single-line
+    definitions (`fn f() {}` on one line) are not sections; their
+    lines become gap leaves. This is the spec's policy, applied
+    generically — not a per-language exception.
+34. **Zero sections from a grammar falls back to generic**
+    (reason `no-sections`), so a file of one-line definitions still
+    outlines instead of printing nothing.
+35. **`.tsx` uses the TypeScript grammar** (`LANGUAGE_TYPESCRIPT`).
+    The crate also exposes `LANGUAGE_TSX`; it is unused because
+    detection maps `.tsx` to lang id `typescript` and one grammar per
+    lang id keeps `language_for` simple. JSX-heavy `.tsx` may fall
+    back to generic via the health check.
+36. **Clause-level sections.** Erlang functions become one section
+    per `function_clause` (same name repeated); Haskell top-level
+    functions are `bind` nodes (one per match); R assignments
+    `f <- function(...)` are sections via the `binary_operator`
+    override, and the bare `function_definition`'s `name` field
+    (which holds the `function` keyword token) is rejected as a name
+    so it does not double-count.
+37. **Comment ranges extend sections.** An attached preceding comment
+    block (or docstring / inner doc) extends the section's start line
+    to the comment's first line, so comment lines are the section's
+    header lines, not stray gap leaves. Precedence: preceding block
+    → docstring → inner doc (`//!`, `/*!`). License-looking text
+    never attaches (P1 rule, verified under tier 1 for Rust and C).
+38. **Imports group into one synthetic `imports` section** when they
+    are consecutive top-level imports separated only by blank or
+    comment lines; only direct children of the root are collected
+    (an import clause inside an import statement is not a second
+    import).
+39. **Snapshots are plain committed expected files, not `insta`.**
+    `tests/snapshots.rs` runs the binary at `-d 3` on 18 fixtures
+    and compares stdout byte-for-byte with
+    `fixtures/<lang>/expected.txt`. `insta` would add a dependency
+    and an interactive review workflow for a need plain files meet;
+    regeneration is a documented shell loop, with the diff reviewed
+    before committing. Paths are passed relative to the crate root so
+    the header line (including the deterministic content hash) is
+    identical on every machine.
+40. **Tier-3 deep-indentation recursion is out of scope.** Tier 1
+    (and `rules.rs`/`output.rs`/`model.rs`) are now iterative, so
+    10,000-level nesting does not overflow. Tier 3's
+    `build_indent`/`finalize_list` are still recursive; a very deeply
+    indented file that falls back to tier 3 could overflow. Rewriting
+    tier 3 is P3-or-later work, not P2.
+41. **Python module docstrings surface as `code` gap leaves.**
+    A `"""…"""` docstring is string-literal content, not a comment
+    node, so `gap_kind` does not label it `comment`; a blank line
+    inside it also splits it into two gap leaves. The partition is
+    valid (every line covered); only the kind label is plain.
+42. **Fallback reasons are internal.** `Tier1Outcome` records
+    `fallback`/`fallback_reason` (`parse-timeout-or-no-grammar`,
+    `error-share`, `no-sections`), but the CLI only surfaces the
+    resulting tier and `error_region_lines` in stats — a fallback
+    prints no notice (it is normal operation, not an error), except
+    `--tier treesitter` on a language with no grammar at all, which
+    notes once per language.
+43. **The override table is data, not code.** `src/overrides.toml`
+    (embedded with `include_str!`, parsed once via `OnceLock`)
+    carries per-language name/body fields, extra-section rules
+    (JS/TS arrow consts, Elixir `def` calls, Zig struct/test decls,
+    R function assignments) and the tier-3 document kinds
+    (Markdown headings, JSON/YAML/TOML top-level keys) as
+    documentation of what P3 profiles own. No grammar behaviour
+    lives in it beyond field/rule selection.
+44. **`Stats::aggregate` tier is common-or-`Mixed`.** P1 hardcoded
+    `Tier::Generic` in the run total, which was invisible while
+    everything was generic. Once tier 1 landed, a `--stats` run
+    over treesitter files printed `tier=generic` on the total line
+    (caught during the P2 release check). The total now reports the
+    common tier when all files agree, else `Tier::Mixed` (label
+    `mixed`); no single file is ever `Mixed`.

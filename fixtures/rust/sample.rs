@@ -38,3 +38,22 @@ fn main() {
     }
     println!("{seen:?}");
 }
+
+/// A trait for parsing.
+pub trait Parsable {
+    /// Parse the next token.
+    fn parse(&mut self) -> Option<String>;
+}
+
+impl Parsable for Parser {
+    fn parse(&mut self) -> Option<String> {
+        self.next_token()
+    }
+}
+
+mod helpers {
+    /// Double a number.
+    pub fn double(n: i32) -> i32 {
+        n * 2
+    }
+}

@@ -24,6 +24,8 @@ use serde::Serialize;
 
 /// Which tier produced a file's outline.
 // P1 constructs only `Generic`; P2/P3 construct the other variants.
+// `Mixed` is only ever set by `Stats::aggregate` (a run total over
+// files of different tiers); no single file is ever `Mixed`.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +34,7 @@ pub enum Tier {
     Profile,
     #[default]
     Generic,
+    Mixed,
 }
 
 impl Tier {
@@ -41,6 +44,7 @@ impl Tier {
             Tier::Treesitter => "treesitter",
             Tier::Profile => "profile",
             Tier::Generic => "generic",
+            Tier::Mixed => "mixed",
         }
     }
 }
@@ -118,40 +122,54 @@ impl Section {
 /// Assign per-file pre-order ids to the COMPLETE tree, starting at 1.
 /// Idempotent: re-running it on an already-numbered tree yields the
 /// same ids. Ids are independent of depth and display options.
+/// Iterative (explicit stack): a 10,000-deep tree must not overflow.
 pub fn assign_ids(sections: &mut [Section]) {
-    fn walk(sections: &mut [Section], next: &mut usize) {
-        for s in sections {
-            *next += 1;
-            s.id = *next;
-            walk(&mut s.children, next);
-        }
-    }
     let mut next = 0;
-    walk(sections, &mut next);
+    let mut stack: Vec<&mut Section> = sections.iter_mut().collect();
+    // NB: collect-then-reverse would be pre-order only with a LIFO
+    // stack if children are pushed reversed; but `iter_mut` on the
+    // top level yields them in order, so push them reversed.
+    stack.reverse();
+    while let Some(s) = stack.pop() {
+        next += 1;
+        s.id = next;
+        let mut children: Vec<&mut Section> = s.children.iter_mut().collect();
+        children.reverse();
+        stack.extend(children);
+    }
 }
 
 /// Total number of sections in the tree (all depths).
+/// Iterative: a 10,000-deep tree must not overflow.
 pub fn count_all(sections: &[Section]) -> usize {
-    sections.iter().map(|s| 1 + count_all(&s.children)).sum()
+    let mut n = 0;
+    let mut stack: Vec<&Section> = sections.iter().collect();
+    while let Some(s) = stack.pop() {
+        n += 1;
+        stack.extend(s.children.iter());
+    }
+    n
 }
 
 /// Pre-order flattening of the whole tree.
+/// Iterative: a 10,000-deep tree must not overflow.
 pub fn flatten<'a>(sections: &'a [Section], out: &mut Vec<&'a Section>) {
-    for s in sections {
+    let mut stack: Vec<&'a Section> = sections.iter().rev().collect();
+    while let Some(s) = stack.pop() {
         out.push(s);
-        flatten(&s.children, out);
+        stack.extend(s.children.iter().rev());
     }
 }
 
 /// Find a section by pre-order id anywhere in the tree.
+/// Iterative: a 10,000-deep tree must not overflow.
 pub fn find_by_id<'a>(sections: &'a [Section], id: usize) -> Option<&'a Section> {
-    for s in sections {
+    let mut stack: Vec<&'a Section> = sections.iter().rev().collect();
+    while let Some(s) = stack.pop() {
         if s.id == id {
             return Some(s);
         }
-        if let Some(found) = find_by_id(&s.children, id) {
-            return Some(found);
-        }
+        stack.extend(s.children.iter().rev());
     }
     None
 }
@@ -164,21 +182,17 @@ pub fn max_id(sections: &[Section]) -> usize {
 
 /// Number of sections at each depth: index `d - 1` holds the count at
 /// depth `d` (top-level sections are depth 1).
+/// Iterative: a 10,000-deep tree must not overflow.
 pub fn sections_by_depth(sections: &[Section]) -> Vec<usize> {
-    fn walk(sections: &[Section], depth: usize, counts: &mut Vec<usize>) {
-        if sections.is_empty() {
-            return;
-        }
+    let mut counts = Vec::new();
+    let mut stack: Vec<(&Section, usize)> = sections.iter().map(|s| (s, 1)).collect();
+    while let Some((s, depth)) = stack.pop() {
         if counts.len() < depth {
             counts.resize(depth, 0);
         }
-        for s in sections {
-            counts[depth - 1] += 1;
-            walk(&s.children, depth + 1, counts);
-        }
+        counts[depth - 1] += 1;
+        stack.extend(s.children.iter().map(|c| (c, depth + 1)));
     }
-    let mut counts = Vec::new();
-    walk(sections, 1, &mut counts);
     counts
 }
 
@@ -331,7 +345,14 @@ impl Stats {
             },
             splits: files.iter().map(|s| s.splits).sum(),
             merges: files.iter().map(|s| s.merges).sum(),
-            tier: Tier::Generic,
+            // The run total's tier is the common tier when every
+            // file agrees, else `Mixed` (it used to hardcode
+            // `Generic`, which misreported once tier 1 landed).
+            tier: match files.first() {
+                Some(first) if files.iter().all(|s| s.tier == first.tier) => first.tier,
+                Some(_) => Tier::Mixed,
+                None => Tier::default(),
+            },
             error_region_lines,
             error_region_line_share: if total_lines == 0 {
                 0.0
@@ -378,4 +399,20 @@ pub mod defaults {
     /// files is 1,926 chars (a Tcl test); the minified lodash.js is
     /// 4,143 and single-line SVGs are 3,400–10,600.
     pub const MAX_LINE_CHARS: usize = 2_000;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_tier_is_common_tier_or_mixed() {
+        let ts = Stats { tier: Tier::Treesitter, ..Default::default() };
+        let gen = Stats { tier: Tier::Generic, ..Default::default() };
+        assert_eq!(Stats::aggregate(&[ts.clone(), ts.clone()]).tier, Tier::Treesitter);
+        assert_eq!(Stats::aggregate(&[gen.clone(), gen.clone()]).tier, Tier::Generic);
+        assert_eq!(Stats::aggregate(&[ts, gen]).tier, Tier::Mixed);
+        assert_eq!(Stats::aggregate(&[]).tier, Tier::Generic);
+        assert_eq!(Tier::Mixed.label(), "mixed");
+    }
 }

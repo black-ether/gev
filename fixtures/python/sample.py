@@ -42,3 +42,22 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def logged(fn):
+    """Wrap fn with logging."""
+    return fn
+
+
+@logged
+def greet(name):
+    """Greet somebody by name."""
+    return "hello " + name
+
+
+@logged
+class Greeter:
+    """Greets people."""
+
+    def __init__(self, name):
+        self.name = name

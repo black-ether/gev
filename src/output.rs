@@ -160,27 +160,25 @@ pub fn render_outline_text(outline: &FileOutline, opts: &RenderOpts) -> Rendered
 
 /// Prune a section tree to `depth_used` (top-level depth 1) and set
 /// hidden-descendant counts for the pruned view. Used for JSON.
+/// Iterative (explicit stack of levels): a 10,000-deep tree must
+/// not overflow.
 fn prune_for_json(sections: &[Section], depth_used: usize) -> Vec<Section> {
     let mut cloned: Vec<Section> = sections.to_vec();
     compute_hidden_counts(&mut cloned, depth_used);
-    fn prune(sections: Vec<Section>, depth: usize, limit: usize) -> Vec<Section> {
-        sections
-            .into_iter()
-            .filter(|_| depth <= limit)
-            .map(|mut s| {
-                if depth >= limit {
-                    s.children = Vec::new();
-                } else {
-                    s.children = prune(s.children, depth + 1, limit);
-                }
-                s
-            })
-            .collect()
+    let mut stack: Vec<(&mut Vec<Section>, usize)> = vec![(&mut cloned, 1)];
+    while let Some((level, depth)) = stack.pop() {
+        for s in level.iter_mut() {
+            if depth >= depth_used {
+                s.children = Vec::new();
+            } else {
+                stack.push((&mut s.children, depth + 1));
+            }
+        }
     }
-    prune(cloned, 1, depth_used)
+    cloned
 }
 
-fn section_json(s: &Section) -> Value {
+fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
     json!({
         "id": s.id,
         "kind": s.kind,
@@ -190,8 +188,32 @@ fn section_json(s: &Section) -> Value {
         "comment": s.comment,
         "synthetic": s.synthetic,
         "hidden_descendants": s.hidden_descendants,
-        "children": s.children.iter().map(section_json).collect::<Vec<_>>(),
+        "children": children,
     })
+}
+
+/// Build the JSON value for a section tree, bottom-up and
+/// iterative: children are converted before their parents (ids are
+/// dense pre-order, so a per-id vector holds the results) — a
+/// 10,000-deep tree must not overflow.
+fn section_json(s: &Section) -> Value {
+    // Post-order listing.
+    let mut order: Vec<&Section> = Vec::new();
+    let mut stack: Vec<&Section> = vec![s];
+    let mut max_id = 0;
+    while let Some(n) = stack.pop() {
+        max_id = max_id.max(n.id);
+        order.push(n);
+        stack.extend(n.children.iter());
+    }
+    let mut built: Vec<Option<Value>> = Vec::with_capacity(max_id + 1);
+    built.resize_with(max_id + 1, || None);
+    for n in order.iter().rev() {
+        let children: Vec<Value> =
+            n.children.iter().map(|c| built[c.id].take().expect("child converted first")).collect();
+        built[n.id] = Some(section_json_value(n, children));
+    }
+    built[s.id].take().expect("root converted")
 }
 
 /// Render one file's outline as a single-line JSON object: header

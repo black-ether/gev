@@ -4,11 +4,22 @@
 ranges — so a small language model (0.3B–2B) can navigate code it cannot
 read whole. A second command fetches a section by number.
 
-**Status: P1 complete.** Data model, generic (tier 3) fallback, language
-detection, full `outline` + `get` CLI, and core tests are implemented.
-`--tier treesitter|profile` fall back to generic with a notice until
-P2/P3 land the tree-sitter mapping and TOML profiles. All tiers produce
-the same section tree; ids are per-file pre-order, stable across depths.
+**Status: P2 complete.** Tier 1 (tree-sitter) is implemented for 21
+languages (see below); `--tier treesitter` works, `--tier auto`
+uses it whenever a grammar is linked, and `--tier profile` still
+falls back to generic with a notice until P3 lands the TOML profiles.
+All tiers produce the same section tree; ids are per-file pre-order,
+stable across depths.
+
+## Tier 1 languages (tree-sitter)
+
+rust, python, javascript, typescript (also `.tsx`), go, c, cpp, java,
+csharp, ruby, php, swift, scala, haskell, lua, r, shell (bash),
+zig, dart, elixir, erlang — 21 grammars, all pinned exactly (versions
+in `DECISION.md`). Dropped per the 15-minute rule (core never
+downgraded): clojure, kotlin, perl — those fall back to generic now
+and to Tier 2 profiles in P3. Languages with no grammar at all
+(markdown, yaml, toml, json, text, makefile, …) always use generic.
 
 ## Build
 
@@ -41,10 +52,10 @@ Output (one header line per file, then one line per section, 2-space
 indent per level; `(+N)` = hidden descendants when folded):
 
 ```text
-fixtures/rust/sample.rs  rust  40L  tier=generic  @32b3c7
-[1] comment Sample Rust fixture for the P0 tree-sitter smoke test. L1-3
-[2] code use std::collections::HashMap;       L5
-[3] code pub struct Parser {                  L7-12 (+1)   // A tiny parser state holder.
+fixtures/rust/sample.rs  rust  59L  tier=treesitter  @62d350
+[1] comment // Sample Rust fixture for the P0 tree-sitter smoke test. L1-3
+[2] imports use std::collections::HashMap;    L5
+[3] struct pub struct Parser {                L7-12   // A tiny parser state holder.
 ```
 
 Depth: `-d/--depth N` (default 1; 0 = file header only). The last
@@ -78,7 +89,7 @@ exit 1 if any id fails.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test        # 53 unit + 28 CLI integration tests (plain process spawning, no extra deps)
+cargo test        # 65 unit + 28 CLI integration + 1 snapshot test (18 languages)
 ```
 
 Unit tests cover: id stability across depths, range + partition
@@ -92,10 +103,20 @@ unreadable files (dangling symlink — the suite runs as root, so
 permission bits do not block reads), nonexistent paths, stdout vs
 stderr separation, binary/oversized skips, `get` (exact range,
 `--context`, multiple ids, unknown id, stale hash, `path#id`), and a
-file literally named `3`.
+file literally named `3`. Tier-1 tests cover: one smoke test per
+grammar (root kind, zero/few ERROR nodes, expected named nodes), the
+generic selection policy, comment attachment exceptions (Python
+docstrings, Rust `//!`, JSDoc/Javadoc), health-check fallback
+(partially and mostly broken files), parse timeout on a pathological
+input, 10,000-level nesting without stack overflow, partition/range
+invariants on tier-1 output, and id stability at depths 1/2/3.
+Golden snapshots (`tests/snapshots.rs`) compare the binary's
+`-d 3` output on 18 fixtures against committed
+`fixtures/<lang>/expected.txt` files (plain expected files, not
+`insta` — see ASSUMPTIONS.md).
 
-Fixtures live under `fixtures/` for Rust, Python, Markdown, YAML,
-TOML, JSON, plain text, and Makefile.
+Fixtures live under `fixtures/` for all 21 tier-1 languages plus
+Markdown, YAML, TOML, JSON, plain text, and Makefile.
 
 ## Exit codes
 
@@ -116,12 +137,17 @@ src/
   rules.rs    shared rules: FNV-1a hash, normalization, truncation, comments,
               split/merge post-processing, partition verification, folding
   tier1.rs    tree-sitter tier — Rust grammar proof (P0) + mapping (P2)
+  overrides.toml  data-driven per-language overrides for tier 1
+              (name/body fields, extra section rules), embedded
   tier2.rs    TOML-profile tier (stub, P3)
   tier3.rs    generic fallback tier (indentation tree + paragraphs + headings)
   detect.rs   language detection (extension/filename/shebang/content sniff)
   output.rs   text/JSON rendering, depth folding, stats lines
 tests/cli.rs  CLI integration tests (process spawning)
-fixtures/     sample files per language (rust, python, markdown, yaml, toml, json, text, makefile)
+tests/snapshots.rs  golden snapshot tests (18 languages, expected files)
+fixtures/     sample files per language (27 dirs: 21 tier-1 grammars
+              + markdown, yaml, toml, json, text, makefile); snapshots
+              cover 18 of them via fixtures/<lang>/expected.txt
 DECISION.md   crate choices, versions, grammar strategy
 ASSUMPTIONS.md  ambiguities resolved in P0/P1
 ```

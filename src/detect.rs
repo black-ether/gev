@@ -9,9 +9,10 @@
 //!   by TOML profiles (P3), never by a grammar.
 //! * [`LangKind::Unknown`] — no classification; generic tier.
 //!
-//! Under `--tier auto` P1 always uses the generic tier (the tree-sitter
-//! mapping lands in P2); `Detected.tier` records that current reality,
-//! while `kind` records the plan.
+//! Under `--tier auto` P2 uses the tree-sitter tier for languages
+//! with a linked grammar (see `tier1::has_grammar`) and the generic
+//! tier otherwise; `Detected.tier` records that, while `kind`
+//! records the planned class.
 
 use crate::model::Tier;
 
@@ -39,7 +40,11 @@ pub enum LangKind {
 }
 
 fn detected(lang: &str, kind: LangKind) -> Detected {
-    Detected { lang: lang.to_string(), kind, tier: Tier::Generic }
+    // P2: the tier a language gets under `--tier auto` is the
+    // tree-sitter tier when a grammar is linked for it, else the
+    // generic tier (profiles land in P3).
+    let tier = if crate::tier1::has_grammar(lang) { Tier::Treesitter } else { Tier::Generic };
+    Detected { lang: lang.to_string(), kind, tier }
 }
 
 /// Look up a canonical language id (as used by `--lang`) in the table.

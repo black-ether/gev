@@ -242,9 +242,15 @@ fn split_sections(
     max_lines: usize,
     counts: &mut PostCounts,
 ) {
-    for s in sections.iter_mut() {
-        split_sections(&mut s.children, lines, max_lines, counts);
-        if s.is_leaf() && s.line_count() > max_lines {
+    // Iterative (explicit stack of levels): a 10,000-deep tree
+    // must not overflow. A level is split before its child levels
+    // are visited; that is equivalent to the old children-first
+    // order, because a node is split only when it is a leaf, and
+    // splitting creates leaves that are never re-processed.
+    let mut stack: Vec<&mut Vec<Section>> = vec![sections];
+    while let Some(level) = stack.pop() {
+        for s in level.iter_mut() {
+            if s.is_leaf() && s.line_count() > max_lines {
             let len = s.line_count();
             let n = len.div_ceil(max_lines);
             // Near-equal chunks, each <= max_lines.
@@ -269,8 +275,12 @@ fn split_sections(
                 parts.push(part);
                 cur = end + 1;
             }
-            counts.splits += n;
-            s.children = parts;
+                counts.splits += n;
+                s.children = parts;
+            }
+        }
+        for s in level.iter_mut() {
+            stack.push(&mut s.children);
         }
     }
 }
@@ -282,9 +292,21 @@ fn mergeable_kind(kind: &str) -> bool {
 }
 
 fn merge_sections(sections: &mut Vec<Section>, merge_min: usize, counts: &mut PostCounts) {
-    for s in sections.iter_mut() {
-        merge_sections(&mut s.children, merge_min, counts);
+    // Iterative (explicit stack of levels): a 10,000-deep tree must
+    // not overflow. Merging a level before its child levels is
+    // equivalent: merged groups span several lines, so they can
+    // never join a merge run at the parent level, and merging does
+    // not change whether a node is a leaf.
+    let mut stack: Vec<&mut Vec<Section>> = vec![sections];
+    while let Some(level) = stack.pop() {
+        merge_level(level, merge_min, counts);
+        for s in level.iter_mut() {
+            stack.push(&mut s.children);
+        }
     }
+}
+
+fn merge_level(sections: &mut Vec<Section>, merge_min: usize, counts: &mut PostCounts) {
     let mut i = 0;
     while i < sections.len() {
         let s = &sections[i];
@@ -344,59 +366,67 @@ pub fn verify_tree(sections: &[Section], total_lines: usize, lines: &[String]) -
         return Err("non-empty tree for an empty file".to_string());
     }
     let mut cover = vec![0u32; total_lines + 1];
-    fn walk(
-        sections: &[Section],
-        total_lines: usize,
-        cover: &mut [u32],
+    // Iterative (explicit frame stack): a 10,000-deep tree must not
+    // overflow. One frame per level, holding that level's
+    // sibling state (position + previous sibling's end).
+    struct Frame<'a> {
+        sections: &'a [Section],
+        idx: usize,
         parent: Option<(usize, usize)>,
-    ) -> Result<(), String> {
-        let mut prev_end: Option<usize> = None;
-        for s in sections {
-            if s.start_line == 0 || s.end_line == 0 {
-                return Err(format!("section [{}] has a 0 line number", s.id));
-            }
-            if s.start_line > s.end_line {
-                return Err(format!(
-                    "section [{}] has inverted range L{}-{}",
-                    s.id, s.start_line, s.end_line
-                ));
-            }
-            if s.end_line > total_lines {
-                return Err(format!(
-                    "section [{}] ends at L{} beyond file end L{}",
-                    s.id, s.end_line, total_lines
-                ));
-            }
-            if let Some((ps, pe)) = parent {
-                if s.start_line < ps || s.end_line > pe {
-                    return Err(format!(
-                        "section [{}] L{}-{} escapes parent L{}-{}",
-                        s.id, s.start_line, s.end_line, ps, pe
-                    ));
-                }
-            }
-            if let Some(pe) = prev_end {
-                if s.start_line <= pe {
-                    return Err(format!(
-                        "sibling sections overlap near L{}",
-                        s.start_line
-                    ));
-                }
-            }
-            prev_end = Some(s.end_line);
-            // Lines in this section's range but in no child's range are
-            // this section's own (header/trailer) lines.
-            for line in s.start_line..=s.end_line {
-                let in_child = s.children.iter().any(|c| line >= c.start_line && line <= c.end_line);
-                if !in_child {
-                    cover[line] += 1;
-                }
-            }
-            walk(&s.children, total_lines, cover, Some((s.start_line, s.end_line)))?;
-        }
-        Ok(())
+        prev_end: Option<usize>,
     }
-    walk(sections, total_lines, &mut cover, None)?;
+    let mut stack = vec![Frame { sections, idx: 0, parent: None, prev_end: None }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(s) = frame.sections.get(frame.idx) else {
+            stack.pop();
+            continue;
+        };
+        let (id, start, end) = (s.id, s.start_line, s.end_line);
+        let children: &[Section] = &s.children;
+        let parent = frame.parent;
+        let prev_end = frame.prev_end;
+        if start == 0 || end == 0 {
+            return Err(format!("section [{id}] has a 0 line number"));
+        }
+        if start > end {
+            return Err(format!("section [{id}] has inverted range L{start}-{end}"));
+        }
+        if end > total_lines {
+            return Err(format!(
+                "section [{id}] ends at L{end} beyond file end L{total_lines}"
+            ));
+        }
+        if let Some((ps, pe)) = parent {
+            if start < ps || end > pe {
+                return Err(format!(
+                    "section [{id}] L{start}-{end} escapes parent L{ps}-{pe}"
+                ));
+            }
+        }
+        if let Some(pe) = prev_end {
+            if start <= pe {
+                return Err(format!("sibling sections overlap near L{start}"));
+            }
+        }
+        frame.prev_end = Some(end);
+        frame.idx += 1;
+        // Lines in this section's range but in no child's range are
+        // this section's own (header/trailer) lines.
+        for line in start..=end {
+            let in_child = children.iter().any(|c| line >= c.start_line && line <= c.end_line);
+            if !in_child {
+                cover[line] += 1;
+            }
+        }
+        if !children.is_empty() {
+            stack.push(Frame {
+                sections: children,
+                idx: 0,
+                parent: Some((start, end)),
+                prev_end: None,
+            });
+        }
+    }
     for (idx, line) in lines.iter().enumerate() {
         let n = idx + 1;
         if !is_blank(line) {
@@ -421,24 +451,47 @@ pub fn verify_tree(sections: &[Section], total_lines: usize, lines: &[String]) -
 /// a shown section's hidden count is the number of descendants
 /// deeper than `depth_limit` (top-level sections are depth 1).
 /// `depth_limit == 0` hides everything below the header.
+/// Iterative: totals and hidden counts are computed bottom-up over
+/// a post-order listing (ids are dense pre-order, so per-id vectors
+/// index the results), then applied in a second pass — a
+/// 10,000-deep tree must not overflow.
 pub fn compute_hidden_counts(sections: &mut [Section], depth_limit: usize) {
-    fn hidden_for(node: &mut Section, depth: usize, limit: usize) -> usize {
-        let mut total = 0;
-        let mut hidden = 0;
-        for child in node.children.iter_mut() {
-            let child_total = hidden_for(child, depth + 1, limit);
-            total += 1 + child_total;
-            if depth + 1 > limit {
-                hidden += 1 + child_total;
+    // Post-order listing + depth per id.
+    let mut order: Vec<&Section> = Vec::new();
+    let mut depths: Vec<usize> = Vec::new();
+    let mut stack: Vec<(&Section, usize)> = sections.iter().map(|s| (s, 1)).collect();
+    let mut max_id = 0;
+    while let Some((s, depth)) = stack.pop() {
+        max_id = max_id.max(s.id);
+        if depths.len() <= s.id {
+            depths.resize(s.id + 1, 0);
+        }
+        depths[s.id] = depth;
+        order.push(s);
+        stack.extend(s.children.iter().map(|c| (c, depth + 1)));
+    }
+    // Bottom-up: reversed pre-order lists children before parents.
+    let mut total = vec![0usize; max_id + 1];
+    let mut hidden = vec![0usize; max_id + 1];
+    for s in order.iter().rev() {
+        let mut t = 0;
+        let mut h = 0;
+        for c in &s.children {
+            t += 1 + total[c.id];
+            if depths[c.id] > depth_limit {
+                h += 1 + total[c.id];
             } else {
-                hidden += child.hidden_descendants;
+                h += hidden[c.id];
             }
         }
-        node.hidden_descendants = hidden;
-        total
+        total[s.id] = t;
+        hidden[s.id] = h;
     }
-    for s in sections.iter_mut() {
-        hidden_for(s, 1, depth_limit);
+    // Apply.
+    let mut apply: Vec<&mut Section> = sections.iter_mut().collect();
+    while let Some(s) = apply.pop() {
+        s.hidden_descendants = hidden[s.id];
+        apply.extend(s.children.iter_mut());
     }
 }
 

@@ -1,74 +1,1379 @@
-//! Tier 1: tree-sitter extraction (primary tier, ~25 languages).
+//! Tier 1: tree-sitter extraction (primary tier).
 //!
-//! P0: proves ONE grammar works end to end — Rust, via `tree-sitter-rust`.
-//! The full node-kind → section mapping, comment attachment, range
-//! extension (decorators / closing delimiters), splitting and merging
-//! land in P1. Other grammars are added one at a time under the
-//! pin-and-verify rule in DECISION.md.
+//! Generic selection policy (no per-language kind table): a named
+//! node is a section when it has a `name` field and a `body`-like
+//! field (or contains a block) and spans more than one line. The
+//! small per-language exceptions live as data in
+//! [`src/overrides.toml`](overrides.toml) (embedded with
+//! `include_str!`): name-field fallbacks (Rust `impl`, C/C++
+//! declarators, Dart signatures), extra section shapes (JS/TS arrow
+//! consts, Elixir `def` calls, Zig containers, R assignments), and
+//! the generic-tier handlers for Markdown/JSON/YAML/TOML.
+//!
+//! Shape rules, all generic:
+//! * Wrapper nodes (`decorated_definition`, `template_declaration`,
+//!   `export_statement`, `*_declaration` wrappers) extend the range
+//!   of the single section they wrap, so decorators, templates and
+//!   `export` keywords are inside the section's range.
+//! * Comment nodes immediately above a section attach as its
+//!   comment (first sentence, `--comment-len` truncation at render
+//!   time); `//!`/`/*!` inner docs and leading docstrings attach
+//!   when no outer comment does. License-looking comments never
+//!   attach (P1 rule, verified here too).
+//! * Consecutive top-level import nodes group into one synthetic
+//!   `imports` section; every other uncovered line becomes a gap
+//!   leaf, so the partition guarantee holds.
+//! * Health check: the share of lines inside ERROR/MISSING nodes
+//!   above `error_share_fallback` (default 25%) falls the whole file
+//!   back to the generic tier; a file whose grammar yields zero
+//!   sections falls back too. A parse timeout (default 5 s) also
+//!   falls back instead of hanging.
+//! * Traversal is iterative (explicit stack) and section-tree
+//!   building is arena-based, so 10,000-level nesting cannot
+//!   overflow the stack (see the nesting test below).
+//! * One parser is reused per thread (rayon workers included);
+//!   only the grammar for the file's language is initialized.
 
-use tree_sitter::{Parser, Tree};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use serde::Deserialize;
+use tree_sitter::{Language, Node, Parser, Tree};
+
+use crate::model::{assign_ids, Section, Tier};
+use crate::rules::{
+    comment_block_sentence, first_sentence, is_blank, looks_like_license, normalize_lines,
+    normalize_ws, postprocess, strip_comment,
+};
+
+// ---------------------------------------------------------------------
+// Options / outcome.
+// ---------------------------------------------------------------------
+
+/// Options for the tree-sitter tier.
+#[derive(Debug, Clone)]
+pub struct Tier1Options {
+    /// Language id (must have a linked grammar; see [`has_grammar`]).
+    pub lang: String,
+    /// Split leaf sections longer than this many lines.
+    pub max_section_lines: usize,
+    /// Merge runs of at least this many one-line same-kind sections.
+    pub merge_run_min: usize,
+    /// Fall back to the generic tier when more than this share of
+    /// the file's lines sit inside ERROR/MISSING nodes.
+    pub error_share_fallback: f64,
+    /// Hard cap on one parse, in microseconds (tree-sitter timeout).
+    pub parse_timeout_micros: u64,
+}
+
+/// Share of error lines above which the whole file falls back.
+pub const DEFAULT_ERROR_SHARE_FALLBACK: f64 = 0.25;
+/// Parse timeout: 5 seconds. A pathological file cannot hang the
+/// run; on timeout the file falls back to the generic tier.
+pub const DEFAULT_PARSE_TIMEOUT_MICROS: u64 = 5_000_000;
+
+impl Default for Tier1Options {
+    fn default() -> Self {
+        Self {
+            lang: "rust".to_string(),
+            max_section_lines: crate::model::defaults::MAX_LEAF_LINES,
+            merge_run_min: crate::model::defaults::MERGE_RUN_MIN,
+            error_share_fallback: DEFAULT_ERROR_SHARE_FALLBACK,
+            parse_timeout_micros: DEFAULT_PARSE_TIMEOUT_MICROS,
+        }
+    }
+}
+
+/// Outcome of a tree-sitter outline: the finalized tree plus the
+/// post-processing counts and fallback bookkeeping (for `--stats`
+/// and for the CLI's tier reporting).
+#[derive(Debug)]
+pub struct Tier1Outcome {
+    pub sections: Vec<Section>,
+    pub splits: usize,
+    pub merges: usize,
+    /// `Treesitter` on success, `Generic` when the file fell back.
+    pub tier: Tier,
+    /// Lines inside ERROR/MISSING nodes of the tree-sitter parse
+    /// (0 when the parse itself failed or timed out).
+    pub error_region_lines: usize,
+    /// True when the generic tier produced these sections instead.
+    pub fallback: bool,
+    /// Why the file fell back (`None` on success).
+    pub fallback_reason: Option<&'static str>,
+}
+
+// ---------------------------------------------------------------------
+// Grammar table: lazy init, one parser per thread.
+// ---------------------------------------------------------------------
+
+/// The tree-sitter [`Language`] for a language id, or `None` when
+/// no grammar is linked for it. Only the requested grammar is
+/// initialized — grammars are never all loaded up front.
+pub fn language_for(lang: &str) -> Option<Language> {
+    // TypeScript uses LANGUAGE_TYPESCRIPT (.ts). The .tsx files
+    // detect as "typescript" too; a .tsx file with JSX parses with
+    // ERROR nodes under this grammar and the health check falls it
+    // back to generic (see ASSUMPTIONS.md).
+    let lang_fn = match lang {
+        "rust" => tree_sitter_rust::LANGUAGE,
+        "python" => tree_sitter_python::LANGUAGE,
+        "javascript" => tree_sitter_javascript::LANGUAGE,
+        "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        "go" => tree_sitter_go::LANGUAGE,
+        "c" => tree_sitter_c::LANGUAGE,
+        "cpp" => tree_sitter_cpp::LANGUAGE,
+        "java" => tree_sitter_java::LANGUAGE,
+        "csharp" => tree_sitter_c_sharp::LANGUAGE,
+        "ruby" => tree_sitter_ruby::LANGUAGE,
+        "php" => tree_sitter_php::LANGUAGE_PHP,
+        "swift" => tree_sitter_swift::LANGUAGE,
+        "scala" => tree_sitter_scala::LANGUAGE,
+        "haskell" => tree_sitter_haskell::LANGUAGE,
+        "lua" => tree_sitter_lua::LANGUAGE,
+        "r" => tree_sitter_r::LANGUAGE,
+        "shell" => tree_sitter_bash::LANGUAGE,
+        "zig" => tree_sitter_zig::LANGUAGE,
+        "dart" => tree_sitter_dart::LANGUAGE,
+        "elixir" => tree_sitter_elixir::LANGUAGE,
+        "erlang" => tree_sitter_erlang::LANGUAGE,
+        _ => return None,
+    };
+    Some(lang_fn.into())
+}
+
+/// True when a grammar is linked for this language id.
+pub fn has_grammar(lang: &str) -> bool {
+    language_for(lang).is_some()
+}
+
+thread_local! {
+    /// One parser reused per thread (rayon workers included). The
+    /// language is (re)set on every parse; the timeout is too.
+    static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
+
+/// Parse `source` with the grammar for `lang`. Returns `None` when
+/// there is no grammar, the language cannot be set, or the parse
+/// exceeded `timeout_micros` (tree-sitter 0.27 has no
+/// `set_timeout_micros`; the timeout is a progress callback that
+/// halts the parse, which then returns `None`).
+pub fn parse_source(lang: &str, source: &str, timeout_micros: u64) -> Option<Tree> {
+    let language = language_for(lang)?;
+    PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        parser.set_language(&language).ok()?;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_micros(timeout_micros);
+        let bytes = source.as_bytes();
+        let mut progress = |_state: &tree_sitter::ParseState| {
+            if std::time::Instant::now() >= deadline {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        };
+        let options = tree_sitter::ParseOptions::default().progress_callback(&mut progress);
+        parser.parse_with_options(
+            &mut |i, _| {
+                if i < bytes.len() {
+                    &bytes[i..]
+                } else {
+                    Default::default()
+                }
+            },
+            None,
+            Some(options),
+        )
+    })
+}
 
 /// Parse Rust source with the tree-sitter Rust grammar.
 /// Returns `None` only if the parser cannot be constructed or the
 /// language cannot be set — both are bugs, never input-dependent.
 /// (tree-sitter never fails on input: unparseable input yields ERROR nodes.)
 pub fn parse_rust(source: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .ok()?;
-    parser.parse(source, None)
+    parse_source("rust", source, DEFAULT_PARSE_TIMEOUT_MICROS)
 }
 
-/// Count named nodes in the whole tree (recursive walk). Used by the
-/// smoke test and, later, by `--stats`.
-pub fn count_named_nodes(tree: &Tree) -> usize {
-    fn walk(node: tree_sitter::Node, acc: &mut usize) {
-        if node.is_named() {
-            *acc += 1;
+// ---------------------------------------------------------------------
+// Health check: lines inside ERROR / MISSING nodes.
+// ---------------------------------------------------------------------
+
+/// Number of distinct lines covered by ERROR or MISSING nodes in
+/// the tree (iterative walk; error nodes are anonymous in most
+/// grammars, so `is_named` is not consulted here).
+pub fn error_region_lines(tree: &Tree, total_lines: usize) -> usize {
+    if total_lines == 0 || !tree.root_node().has_error() {
+        return 0;
+    }
+    let mut covered = vec![false; total_lines + 1];
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            let start = node.start_position().row + 1;
+            let end = node_end_line(&node);
+            for line in start..=end.min(total_lines) {
+                covered[line] = true;
+            }
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            walk(child, acc);
+            stack.push(child);
         }
     }
+    covered.iter().filter(|&&b| b).count()
+}
+
+/// Count named nodes in the whole tree (iterative walk). Used by the
+/// smoke test and, later, by `--stats`.
+pub fn count_named_nodes(tree: &Tree) -> usize {
     let mut n = 0;
-    walk(tree.root_node(), &mut n);
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.is_named() {
+            n += 1;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
     n
 }
 
 /// True if the tree contains at least one named node of the given kind.
 pub fn contains_named_kind(tree: &Tree, kind: &str) -> bool {
-    fn walk(node: tree_sitter::Node, kind: &str) -> bool {
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
         if node.is_named() && node.kind() == kind {
             return true;
         }
         let mut cursor = node.walk();
-        let found = node.children(&mut cursor).any(|c| walk(c, kind));
-        found
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
     }
-    walk(tree.root_node(), kind)
+    false
 }
 
-/// Outline a Rust file. P1: real implementation.
-/// P0: parses (proving the grammar loads) and returns no sections.
+// ---------------------------------------------------------------------
+// Override table (embedded TOML, parsed once).
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+struct OverridesFile {
+    #[serde(default)]
+    language: Vec<LanguageOverrides>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+struct LanguageOverrides {
+    id: String,
+    #[serde(default)]
+    name_fields: Vec<String>,
+    #[serde(default)]
+    body_fields: Vec<String>,
+    #[serde(default)]
+    handler: Option<String>,
+    #[serde(default)]
+    extra_section: Vec<ExtraSection>,
+    #[serde(default)]
+    label_rule: Vec<LabelRule>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+struct ExtraSection {
+    kind: String,
+    #[serde(default)]
+    when_value: Vec<String>,
+    #[serde(default)]
+    when_rhs_kind: Vec<String>,
+    #[serde(default)]
+    when_child_kind: Vec<String>,
+    #[serde(default)]
+    when_target_text: Vec<String>,
+    #[serde(default)]
+    name_field: Option<String>,
+    #[serde(default)]
+    name_child_kind: Option<String>,
+    #[serde(default)]
+    name_arg: Option<usize>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    label_by_target: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct LabelRule {
+    kind: String,
+    when_field: String,
+    label: String,
+}
+
+fn overrides() -> &'static OverridesFile {
+    static ONCE: OnceLock<OverridesFile> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        toml::from_str(include_str!("overrides.toml")).unwrap_or_default()
+    })
+}
+
+fn overrides_for(lang: &str) -> Option<&'static LanguageOverrides> {
+    overrides().language.iter().find(|l| l.id == lang)
+}
+
+fn name_fields_for(lang: &str) -> Vec<&'static str> {
+    match overrides_for(lang) {
+        Some(o) if !o.name_fields.is_empty() => o.name_fields.iter().map(|s| s.as_str()).collect(),
+        _ => vec!["name"],
+    }
+}
+
+fn body_fields_for(lang: &str) -> Vec<&'static str> {
+    match overrides_for(lang) {
+        Some(o) if !o.body_fields.is_empty() => o.body_fields.iter().map(|s| s.as_str()).collect(),
+        _ => vec!["body"],
+    }
+}
+
+// ---------------------------------------------------------------------
+// Node helpers.
+// ---------------------------------------------------------------------
+
+/// Source text of a node (lossy: tree-sitter nodes always sit on
+/// UTF-8 boundaries in practice; invalid bytes are replaced).
+fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {
+    node.utf8_text(source.as_bytes()).unwrap_or("")
+}
+
+/// 1-based inclusive end line of a node. A node whose end position
+/// is at column 0 of a line ends on the previous line: tree-sitter
+/// points past a trailing newline (a `#include` on line 2 ends at
+/// row 2 col 0, i.e. line 2, not line 3). Same for a line comment,
+/// whose token ends at the newline.
+fn node_end_line(node: &Node) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row {
+        end.row
+    } else {
+        end.row + 1
+    }
+}
+
+/// True for identifier-like node kinds (`identifier`,
+/// `type_identifier`, `property_identifier`, ...).
+fn is_identifier_like(kind: &str) -> bool {
+    kind == "identifier" || kind.ends_with("_identifier")
+}
+
+/// Find the "name node" of a node: the node whose start line the
+/// description is taken from. Tries the language's `name_fields` in
+/// order; a field node that is not itself identifier-like is
+/// searched for its identifier (C/C++ `declarator`, Dart
+/// `signature`); a `qualified_identifier` contributes its LAST
+/// identifier child (`Foo::bar` is named `bar`, not `Foo`).
+fn find_name_node<'a>(node: &Node<'a>, fields: &[&str], source: &str) -> Option<Node<'a>> {
+    for field in fields {
+        let Some(field_node) = node.child_by_field_name(field) else {
+            continue;
+        };
+        if is_identifier_like(field_node.kind()) {
+            return Some(field_node);
+        }
+        if let Some(inner) = field_node.child_by_field_name("name") {
+            if is_identifier_like(inner.kind()) {
+                return Some(inner);
+            }
+        }
+        if let Some(found) = first_identifier_in(field_node) {
+            return Some(found);
+        }
+        // The field node itself is still a usable name node (e.g. a
+        // Rust `impl`'s `type` field holding a `generic_type`, a
+        // shell `word`, an Erlang `atom`, a PHP `name` node): its
+        // start line is the declaration line either way — unless it
+        // is a bare keyword token, whose kind is its own text (R's
+        // `name` field holds the `function` keyword: that is not a
+        // name, so the next field is tried instead).
+        if field_node.child_count() == 0 && field_node.kind() == node_text(&field_node, source) {
+            continue;
+        }
+        return Some(field_node);
+    }
+    None
+}
+
+/// First identifier-like descendant of `node` (iterative DFS), with
+/// the qualified-identifier rule (last identifier child wins).
+fn first_identifier_in<'a>(node: Node<'a>) -> Option<Node<'a>> {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "qualified_identifier" {
+            let mut last = None;
+            let mut cursor = n.walk();
+            for child in n.children(&mut cursor) {
+                if is_identifier_like(child.kind()) {
+                    last = Some(child);
+                }
+            }
+            if let Some(found) = last {
+                return Some(found);
+            }
+            continue;
+        }
+        if is_identifier_like(n.kind()) {
+            return Some(n);
+        }
+        let mut cursor = n.walk();
+        let children: Vec<Node> = n.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+/// Node kinds that count as a body when they appear as a direct
+/// named child (besides any child whose kind contains "body" or
+/// "block", and besides the `body` field itself).
+const BODY_LIKE_CHILD_KINDS: &[&str] = &[
+    "suite",           // Python block (also the `body` field, kept for safety)
+    "object_type",     // TS type alias: `type T = { ... }`
+    "class_body",      // JS/TS/Java class bodies
+    "declaration_list", // Rust impl/trait bodies, C++ class bodies
+    "field_declaration_list", // C struct bodies
+    "enum_body",       // TS enum bodies
+    "struct_type",     // Go struct types: `type T struct { ... }`
+    "interface_type",  // Go interface types
+    "union_type",      // TS type alias: `type T = A | B` over lines
+    "intersection_type", // TS type alias: `type T = A & B` over lines
+    "tuple_type",      // TS type alias: `type T = [A, B]` over lines
+    "function_type",   // TS type alias: `type F = (x: T) => U` over lines
+];
+
+/// True when the node has a body-like field or contains a block:
+/// a `body` field (or a per-language body field), or a direct named
+/// child whose kind contains "body"/"block" or is body-like.
+fn has_body_like(node: &Node, body_fields: &[&str]) -> bool {
+    for field in body_fields {
+        if node.child_by_field_name(field).is_some() {
+            return true;
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.is_named() {
+            continue;
+        }
+        let kind = child.kind();
+        if kind.contains("body") || kind.contains("block") || BODY_LIKE_CHILD_KINDS.contains(&kind) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Node kinds that are never sections, even with a name and a body:
+/// control-flow statements that happen to carry a name field (Java
+/// enhanced-for, Dart for-elements, PHP catch clauses), and the
+/// tree roots (which never have a name field anyway).
+fn is_excluded_kind(kind: &str) -> bool {
+    if kind == "local_function_statement" {
+        return false;
+    }
+    if kind.ends_with("_statement") {
+        return true;
+    }
+    matches!(kind, "for_element" | "catch_clause")
+}
+
+/// Wrapper kinds: a node of one of these kinds extends the range of
+/// the single section it wraps (decorators, C++ templates, `export`,
+/// declaration wrappers such as `lexical_declaration`). Matched by
+/// substring so new grammars' wrappers are covered too.
+fn is_wrapper_kind(kind: &str) -> bool {
+    // A body container (the members of a section) is never a
+    // wrapper: a class/object/impl with a single method must not
+    // stretch that method to the whole body. (Scala `template_body`
+    // did exactly that: the lone method inherited the class range
+    // L4-18 and the class doc comment.) Body containers are the
+    // `_body` / `_list` kinds, Haskell `declarations`, and the
+    // body-like child kinds from the selection policy.
+    if kind.ends_with("_body")
+        || kind.ends_with("_list")
+        || kind == "declarations"
+        || BODY_LIKE_CHILD_KINDS.contains(&kind)
+    {
+        return false;
+    }
+    kind.contains("decorat") || kind.contains("template") || kind.contains("export") || kind.contains("declar")
+}
+
+/// Kind label for a section: strip a declaration suffix, then map
+/// the stem to the short label used in outlines (`function` -> `fn`).
+fn kind_label(kind: &str) -> String {
+    let mut stem = kind;
+    for suffix in ["_declaration", "_definition", "_statement", "_specifier", "_item"] {
+        if let Some(s) = stem.strip_suffix(suffix) {
+            stem = s;
+            break;
+        }
+    }
+    let label = match stem {
+        "function" | "subroutine" | "local_function" | "fun" | "function_clause"
+        | "fun_clause" | "bind" => "fn",
+        "method" | "singleton_method" => "method",
+        "class" | "abstract_class" => "class",
+        "struct" => "struct",
+        "enum" => "enum",
+        "interface" => "interface",
+        "trait" => "trait",
+        "impl" => "impl",
+        "module" | "internal_module" => "module",
+        "mod" => "mod",
+        "namespace" => "namespace",
+        "package" | "package_clause" => "package",
+        "type_alias" | "type_spec" | "type" | "data_type" | "newtype" | "type_synonym"
+        | "type_family" => "type",
+        "object" | "object_definition" => "object",
+        "protocol" => "protocol",
+        "constructor" | "compact_constructor" => "constructor",
+        "destructor" => "destructor",
+        "init" | "init_declaration" => "init",
+        "record" => "record",
+        "union" => "union",
+        "extension" => "extension",
+        "mixin" => "mixin",
+        "instance" => "instance",
+        "given" => "given",
+        "accessor" => "accessor",
+        "enum_constant" => "enum_constant",
+        other => other,
+    };
+    label.to_string()
+}
+
+/// True for standalone comment node kinds across grammars:
+/// `comment` (most), `line_comment` / `block_comment` (Rust,
+/// Java), `documentation_comment` (Dart), `multiline_comment`
+/// (Swift), `html_comment` / `xml_comment`. Excludes sub-parts
+/// that are children of a comment node (`doc_comment` and the doc
+/// markers in Rust, `comment_content` in Lua) so one comment line
+/// is never collected twice.
+fn is_comment_kind(kind: &str) -> bool {
+    if matches!(
+        kind,
+        "doc_comment" | "inner_doc_comment_marker" | "outer_doc_comment_marker" | "comment_content"
+    ) {
+        return false;
+    }
+    kind == "comment" || kind.ends_with("_comment")
+}
+
+/// Node kinds that group into one synthetic `imports` section at
+/// top level. Matched by kind name so new grammars are covered.
+fn is_import_kind(kind: &str) -> bool {
+    kind.contains("import")
+        || matches!(kind, "use_declaration" | "preproc_include" | "using_directive")
+}
+
+// ---------------------------------------------------------------------
+// Candidate collection (iterative DFS).
+// ---------------------------------------------------------------------
+
+/// A section found in the tree, before tree building.
+struct Candidate<'a> {
+    node: Node<'a>,
+    /// Index of the parent candidate in the candidate list.
+    parent: Option<usize>,
+    kind: String,
+    /// 1-based inclusive line range (wrapper-extended).
+    start_line: usize,
+    end_line: usize,
+    /// Line the description is taken from (the name node's line).
+    desc_line: usize,
+}
+
+/// Data for a node that qualifies as a section (generic policy or
+/// an override-table extra rule). Returns the kind label and the
+/// node the description line comes from.
+fn qualifies<'a>(
+    node: &Node<'a>,
+    lang: &str,
+    name_fields: &[&str],
+    body_fields: &[&str],
+    source: &str,
+) -> Option<(String, Node<'a>)> {
+    let kind = node.kind();
+    if !node.is_named() || is_excluded_kind(kind) {
+        return None;
+    }
+    if node.start_position().row == node.end_position().row {
+        // Single-line nodes are not sections (spec policy).
+        return None;
+    }
+    // Generic policy: name field + body-like field/block.
+    if let Some(name_node) = find_name_node(node, name_fields, source) {
+        if has_body_like(node, body_fields) {
+            return Some((kind_label(kind), name_node));
+        }
+    }
+    // Override-table extra shapes.
+    if let Some(ov) = overrides_for(lang) {
+        for rule in &ov.extra_section {
+            if rule.kind != kind {
+                continue;
+            }
+            if let Some((label, name_node)) = extra_match(node, rule, source) {
+                // The matched value/rhs/child is itself the body
+                // (arrow function, container, assigned function);
+                // `def` calls still need their do_block.
+                let body_ok = has_body_like(node, body_fields)
+                    || !rule.when_value.is_empty()
+                    || !rule.when_rhs_kind.is_empty()
+                    || !rule.when_child_kind.is_empty();
+                if body_ok {
+                    return Some((label, name_node));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Evaluate one override-table extra-section rule against a node.
+/// Returns the label and the name node when the rule matches.
+fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option<(String, Node<'a>)> {
+    // `when_target_text`: the `target` field's text (Elixir `def`).
+    if !rule.when_target_text.is_empty() {
+        let target = node.child_by_field_name("target")?;
+        let text = node_text(&target, source);
+        if !rule.when_target_text.iter().any(|t| t == text) {
+            return None;
+        }
+        let name_node = extra_name_node(node, rule, source)?;
+        let label = rule
+            .label_by_target
+            .get(text)
+            .cloned()
+            .or_else(|| rule.label.clone())
+            .unwrap_or_else(|| kind_label(node.kind()));
+        return Some((label, name_node));
+    }
+    // `when_value`: the `value` field's kind.
+    if !rule.when_value.is_empty() {
+        let value = node.child_by_field_name("value")?;
+        if !rule.when_value.iter().any(|k| k == value.kind()) {
+            return None;
+        }
+    }
+    // `when_rhs_kind`: the `rhs` field's kind (R assignments).
+    if !rule.when_rhs_kind.is_empty() {
+        let rhs = node.child_by_field_name("rhs")?;
+        if !rule.when_rhs_kind.iter().any(|k| k == rhs.kind()) {
+            return None;
+        }
+    }
+    // `when_child_kind`: a direct named child of one of these kinds;
+    // the label comes from that child's kind.
+    let mut child_label: Option<String> = None;
+    if !rule.when_child_kind.is_empty() {
+        let mut cursor = node.walk();
+        let mut found = false;
+        for child in node.children(&mut cursor) {
+            if child.is_named() && rule.when_child_kind.iter().any(|k| k == child.kind()) {
+                child_label = Some(kind_label(child.kind()));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    // Name node.
+    let name_node = extra_name_node(node, rule, source)?;
+    let label = rule
+        .label
+        .clone()
+        .or(child_label)
+        .unwrap_or_else(|| kind_label(node.kind()));
+    Some((label, name_node))
+}
+
+/// Name node for an extra-section rule: explicit `name_field`,
+/// first direct child of `name_child_kind`, `name_arg`-th argument,
+/// else the generic name fields.
+fn extra_name_node<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option<Node<'a>> {
+    if let Some(field) = &rule.name_field {
+        if let Some(n) = node.child_by_field_name(field) {
+            if is_identifier_like(n.kind()) {
+                return Some(n);
+            }
+            if let Some(found) = first_identifier_in(n) {
+                return Some(found);
+            }
+            return Some(n);
+        }
+    }
+    if let Some(want) = &rule.name_child_kind {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.is_named() && child.kind() == want {
+                return Some(child);
+            }
+        }
+        return None;
+    }
+    if let Some(idx) = rule.name_arg {
+        // Arguments live in an `arguments` child when present.
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "arguments" {
+                return child.named_child(idx as u32);
+            }
+        }
+        return node.named_child(idx as u32);
+    }
+    find_name_node(node, &["name"], source)
+}
+
+/// A collected comment node (tree-sitter `comment` nodes are
+/// "extra" children, so they surface anywhere in the walk).
+struct CommentNode {
+    start_line: usize,
+    end_line: usize,
+    /// Raw source text, including markers.
+    text: String,
+}
+
+/// The single section-bearing child of a wrapper node, if the
+/// node wraps exactly one section (directly, or through another
+/// wrapper: `export` -> `lexical_declaration` -> declarator).
+/// Decorator children are skipped: a decorated definition wraps one
+/// definition plus its decorators. A multi-child container such as
+/// a `declaration_list` (an impl/class body holding several
+/// methods) wraps no single section, so it is not a wrapper — this
+/// is what keeps a method's range its own instead of its impl's.
+fn wrapper_child<'a>(
+    node: &Node<'a>,
+    lang: &str,
+    name_fields: &[&str],
+    body_fields: &[&str],
+    source: &str,
+    depth: u32,
+) -> Option<Node<'a>> {
+    if depth > 16 {
+        return None;
+    }
+    let mut found: Option<Node<'a>> = None;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.is_named() || child.kind() == "decorator" {
+            continue;
+        }
+        if qualifies(&child, lang, name_fields, body_fields, source).is_some() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(child);
+        } else if is_wrapper_kind(child.kind()) {
+            if let Some(inner) =
+                wrapper_child(&child, lang, name_fields, body_fields, source, depth + 1)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(inner);
+            }
+        }
+    }
+    found
+}
+
+/// Walk the tree once (iterative DFS), collecting section
+/// candidates, comment nodes, and top-level import nodes.
+struct Walk<'a> {
+    candidates: Vec<Candidate<'a>>,
+    comments: Vec<CommentNode>,
+    /// Direct named children of the root that are import nodes.
+    top_imports: Vec<(usize, usize)>,
+}
+
+fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
+    let name_fields = name_fields_for(lang);
+    let body_fields = body_fields_for(lang);
+    let mut walk = Walk { candidates: Vec::new(), comments: Vec::new(), top_imports: Vec::new() };
+    // Work item: node, pending wrapper range (1-based lines),
+    // parent candidate index, direct child of the root.
+    let mut stack: Vec<(Node<'a>, Option<(usize, usize)>, Option<usize>, bool)> =
+        vec![(root, None, None, false)];
+    while let Some((node, pending, parent, is_top)) = stack.pop() {
+        let kind = node.kind();
+        if node.is_named() && is_comment_kind(kind) {
+            walk.comments.push(CommentNode {
+                start_line: node.start_position().row + 1,
+                end_line: node_end_line(&node),
+                text: node_text(&node, source).to_string(),
+            });
+            continue;
+        }
+        // Top-level import nodes (direct children of the root only —
+        // import_spec/import_clause children of an import node share
+        // its range and must not be collected separately).
+        if is_top && is_import_kind(kind) && node.is_named() {
+            walk.top_imports.push((
+                node.start_position().row + 1,
+                node_end_line(&node),
+            ));
+        }
+        let qualified = if node != root {
+            qualifies(&node, lang, &name_fields, &body_fields, source)
+        } else {
+            None
+        };
+        let (next_pending, next_parent) = match qualified {
+            Some((label, name_node)) => {
+                let mut start = node.start_position().row + 1;
+                let mut end = node_end_line(&node);
+                if let Some((ps, pe)) = pending {
+                    start = start.min(ps);
+                    end = end.max(pe);
+                }
+                let idx = walk.candidates.len();
+                walk.candidates.push(Candidate {
+                    node,
+                    parent,
+                    kind: label,
+                    start_line: start,
+                    end_line: end,
+                    desc_line: name_node.start_position().row + 1,
+                });
+                (None, Some(idx))
+            }
+            None => {
+                let pending = if node != root
+                    && is_wrapper_kind(kind)
+                    && wrapper_child(&node, lang, &name_fields, &body_fields, source, 0).is_some()
+                {
+                    let ws = node.start_position().row + 1;
+                    let we = node_end_line(&node);
+                    Some(match pending {
+                        Some((ps, pe)) => (ps.min(ws), pe.max(we)),
+                        None => (ws, we),
+                    })
+                } else {
+                    pending
+                };
+                (pending, parent)
+            }
+        };
+        // Descend (children pushed in reverse for document order).
+        // Comment nodes are collected but never descended into.
+        // Only the root's direct children are top-level.
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, next_pending, next_parent, node == root));
+        }
+    }
+    walk
+}
+
+// ---------------------------------------------------------------------
+// Comments: cleaning, attachment, docstrings.
+// ---------------------------------------------------------------------
+
+/// Clean one raw comment text into plain words: strip `//` / `/*`
+/// / `<!--` markers, per-line `*` leaders (JSDoc), and `//!`/`/*!`
+/// inner-doc markers. Returns the joined single-line text.
+fn clean_comment_text(raw: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        let t = t
+            .strip_prefix("<!--")
+            .unwrap_or(t)
+            .strip_suffix("-->")
+            .unwrap_or(t);
+        let t = t.strip_prefix("/*").unwrap_or(t);
+        let t = t.strip_suffix("*/").unwrap_or(t);
+        let t = t.trim_start_matches(['/', '#', '-', ';', '%', '!', '*', ' ']);
+        let t = t.trim_end_matches(['*', ' ']);
+        if !t.is_empty() {
+            lines.push(t.to_string());
+        }
+    }
+    normalize_ws(&lines.join(" "))
+}
+
+/// True when the raw comment text is an inner doc comment (`//!`,
+/// `/*!`, `/**!`): it documents the enclosing item, not the next one.
+fn is_inner_doc(raw: &str) -> bool {
+    let t = raw.trim_start();
+    t.starts_with("//!") || t.starts_with("/*!") || t.starts_with("/**!")
+}
+
+/// Attach a comment to a section: the maximal run of comment nodes
+/// ending immediately above the section's start line; else a
+/// leading docstring (first string statement of the body); else
+/// leading inner-doc comments inside the section. License-looking
+/// comments never attach. Returns the first sentence (or `None`)
+/// plus, when the comment came from the preceding block, the first
+/// line of that block: the caller extends the section's range to
+/// include its own documentation, so the comment lines are the
+/// section's header lines instead of a stray gap leaf (as in tier 3).
+fn attach_comment(
+    candidate: &Candidate,
+    comments: &[CommentNode],
+    source: &str,
+    lines: &[String],
+) -> (Option<String>, Option<usize>) {
+    // 1. Preceding comment block (adjacent lines, no blank gap).
+    let mut block: Vec<&CommentNode> = Vec::new();
+    let mut want_end = candidate.start_line.saturating_sub(1);
+    loop {
+        let found = comments
+            .iter()
+            .filter(|c| c.end_line == want_end)
+            .max_by_key(|c| c.start_line);
+        match found {
+            Some(c) => {
+                block.push(c);
+                if c.start_line <= 1 {
+                    break;
+                }
+                want_end = c.start_line - 1;
+            }
+            None => break,
+        }
+    }
+    if !block.is_empty() {
+        block.reverse();
+        let joined = block.iter().map(|c| clean_comment_text(&c.text)).collect::<Vec<_>>().join(" ");
+        if !joined.is_empty() && !looks_like_license(&joined) {
+            return (comment_block_sentence(&[joined]), Some(block[0].start_line));
+        }
+        return (None, None);
+    }
+    // 2. Docstring: first statement of the body is a string literal.
+    if let Some(doc) = docstring_of(candidate.node, source) {
+        if !looks_like_license(&doc) {
+            return (Some(first_sentence(&doc)), None);
+        }
+        return (None, None);
+    }
+    // 3. Inner docs: `//!` comments at the top of the body.
+    let mut inner: Vec<String> = Vec::new();
+    for c in comments {
+        if c.start_line > candidate.start_line
+            && c.start_line <= candidate.start_line + 2
+            && c.end_line <= candidate.end_line
+            && is_inner_doc(&c.text)
+        {
+            inner.push(clean_comment_text(&c.text));
+        }
+    }
+    if !inner.is_empty() {
+        let joined = inner.join(" ");
+        if !looks_like_license(&joined) {
+            return (comment_block_sentence(&[joined]), None);
+        }
+    }
+    let _ = lines;
+    (None, None)
+}
+
+/// The docstring of a section, if the first statement of its body
+/// is a string literal (Python `"""..."""`, any language's leading
+/// string statement). The string delimiters are stripped.
+fn docstring_of(node: Node, source: &str) -> Option<String> {
+    let body = node.child_by_field_name("body")?;
+    let first = body.named_child(0)?;
+    // Python: `expression_statement` wrapping a `string` node.
+    let stmt = if first.kind() == "expression_statement" {
+        first.named_child(0)?
+    } else {
+        first
+    };
+    if !stmt.kind().contains("string") {
+        return None;
+    }
+    let raw = node_text(&stmt, source);
+    Some(strip_string_delims(raw))
+}
+
+/// Strip one layer of string delimiters (`"""`, `'''`, `"`, `'`)
+/// and trim. Multi-line content keeps its newlines (the caller
+/// takes the first sentence, which normalizes whitespace).
+fn strip_string_delims(raw: &str) -> String {
+    let t = raw.trim();
+    for q in ["\"\"\"", "'''", "\"", "'"] {
+        if t.len() >= 2 * q.len() && t.starts_with(q) && t.ends_with(q) {
+            return t[q.len()..t.len() - q.len()].trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+// ---------------------------------------------------------------------
+// Tree building (arena-based, iterative) + gap filling.
+// ---------------------------------------------------------------------
+
+/// Build the nested section tree from the candidate list (which is
+/// in DFS pre-order: parents precede children). Arena-based so deep
+/// nesting needs no recursion.
+fn build_tree(candidates: &[Candidate], comments: &[CommentNode], source: &str, lines: &[String]) -> Vec<Section> {
+    struct Arena {
+        section: Section,
+        children: Vec<usize>,
+    }
+    let mut arena: Vec<Arena> = Vec::with_capacity(candidates.len());
+    let mut roots: Vec<usize> = Vec::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        let desc = lines
+            .get(c.desc_line - 1)
+            .map(|l| normalize_ws(l))
+            .unwrap_or_default();
+        let mut section = Section::new(0, &c.kind, &desc, c.start_line, c.end_line);
+        let (comment, range_start) = attach_comment(c, comments, source, lines);
+        section.comment = comment;
+        if let Some(first) = range_start {
+            section.start_line = first;
+        }
+        arena.push(Arena { section, children: Vec::new() });
+        match c.parent {
+            Some(p) => arena[p].children.push(idx),
+            None => roots.push(idx),
+        }
+    }
+    // Convert bottom-up: children always have higher arena indices
+    // than their parents, so reverse order converts children first.
+    let mut built: Vec<Option<Section>> = Vec::with_capacity(arena.len());
+    built.resize_with(arena.len(), || None);
+    for idx in (0..arena.len()).rev() {
+        // Clone: sections hold only short strings here (children
+        // are attached below), so this is cheap.
+        let mut node = arena[idx].section.clone();
+        let child_idxs = std::mem::take(&mut arena[idx].children);
+        node.children = child_idxs
+            .into_iter()
+            .map(|c| built[c].take().expect("child converted before parent"))
+            .collect();
+        built[idx] = Some(node);
+    }
+    roots.into_iter().map(|r| built[r].take().expect("root converted")).collect()
+}
+
+/// Kind of a gap leaf from its lines: `header` for a top-of-file
+/// license block, `comment` for all-comment runs (or a leading
+/// triple-quoted docstring), else `code`.
+fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file: bool) -> (String, bool, bool) {
+    // A run that is exactly one block comment (`/* ... */`,
+    // `<!-- ... -->`): its inner text decides header vs comment.
+    let first = lines[start - 1].trim();
+    for (open, close) in [("/*", "*/"), ("<!--", "-->")] {
+        if first.starts_with(open) {
+            let mut texts: Vec<String> = Vec::new();
+            let mut close_line: Option<usize> = None;
+            for (off, line) in lines[start - 1..end].iter().enumerate() {
+                let t = line.trim();
+                let t = t.strip_prefix(open).unwrap_or(t);
+                let (t, closed) = match t.find(close) {
+                    Some(p) => (&t[..p], true),
+                    None => (t, false),
+                };
+                let t = t.trim_start_matches(['*', ' ']).trim();
+                if !t.is_empty() {
+                    texts.push(t.to_string());
+                }
+                if closed {
+                    close_line = Some(start + off);
+                    break;
+                }
+            }
+            // Only a comment when the block ends at the run's end;
+            // otherwise code follows in the same run.
+            if close_line == Some(end) {
+                if top_of_file && looks_like_license(&texts.join(" ")) {
+                    return ("header".to_string(), true, true);
+                }
+                return ("comment".to_string(), false, false);
+            }
+            break;
+        }
+    }
+    let markers = crate::rules::line_comment_markers(lang);
+    let mut all_comment = true;
+    let mut texts: Vec<String> = Vec::new();
+    for line in &lines[start - 1..end] {
+        if is_blank(line) {
+            continue;
+        }
+        match strip_comment(line, markers) {
+            Some(t) => texts.push(t),
+            None => {
+                all_comment = false;
+            }
+        }
+    }
+    let first = lines[start - 1].trim();
+    let docstring_start = first.starts_with("\"\"\"") || first.starts_with("'''");
+    if top_of_file && looks_like_license(&texts.join(" ")) && all_comment {
+        return ("header".to_string(), true, true);
+    }
+    if all_comment || docstring_start {
+        return ("comment".to_string(), false, false);
+    }
+    ("code".to_string(), false, false)
+}
+
+/// Fill top-level gaps: group consecutive import nodes into one
+/// synthetic `imports` section, and cover every other uncovered
+/// line with gap leaves. `sections` are the top-level sections
+/// from [`build_tree`]; the result is sorted by start line.
+fn fill_top_level(
+    mut sections: Vec<Section>,
+    top_imports: &[(usize, usize)],
+    lines: &[String],
+    lang: &str,
+) -> Vec<Section> {
+    let total = lines.len();
+    if total == 0 {
+        return sections;
+    }
+    // Group consecutive import nodes (separated only by blank or
+    // comment lines — i.e. no other top-level item between them).
+    // Import nodes are direct root children in document order.
+    let mut import_groups: Vec<(usize, usize)> = Vec::new();
+    for &(s, e) in top_imports {
+        match import_groups.last_mut() {
+            Some(last) if s > last.1 && lines.get(last.1..s - 1).map(|between| {
+                between.iter().all(|l| is_blank(l) || crate::rules::is_comment_line(l, lang))
+            }).unwrap_or(false) => {
+                last.1 = e;
+            }
+            _ => import_groups.push((s, e)),
+        }
+    }
+    for (s, e) in &import_groups {
+        let desc = lines
+            .get(*s - 1)
+            .map(|l| normalize_ws(l))
+            .unwrap_or_default();
+        let mut section = Section::new(0, "imports", &desc, *s, *e);
+        section.synthetic = true;
+        sections.push(section);
+    }
+    sections.sort_by_key(|s| s.start_line);
+    // Gap leaves for uncovered line spans.
+    let mut out: Vec<Section> = Vec::new();
+    let mut cursor = 1usize;
+    for s in sections {
+        if s.start_line > cursor {
+            out.extend(gap_leaves(lines, cursor, s.start_line - 1, lang));
+        }
+        cursor = s.end_line + 1;
+        out.push(s);
+    }
+    if cursor <= total {
+        out.extend(gap_leaves(lines, cursor, total, lang));
+    }
+    out
+}
+
+/// Gap leaves for an uncovered line span: maximal runs of
+/// consecutive non-blank lines (blank lines stay uncovered — the
+/// partition rule allows blank lines to be covered at most once).
+fn gap_leaves(lines: &[String], start: usize, end: usize, lang: &str) -> Vec<Section> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i <= end {
+        while i <= end && is_blank(&lines[i - 1]) {
+            i += 1;
+        }
+        if i > end {
+            break;
+        }
+        let mut j = i;
+        while j <= end && !is_blank(&lines[j - 1]) {
+            j += 1;
+        }
+        let top_of_file = i == 1;
+        let (kind, synthetic, gap) = gap_kind(lines, i, j - 1, lang, top_of_file);
+        // A shebang line never describes a section (P1 rule); use
+        // the next line of the run for the description instead.
+        let desc_line = (i..j).find(|&n| !lines[n - 1].trim_start().starts_with("#!")).unwrap_or(i);
+        let desc = normalize_ws(&lines[desc_line - 1]);
+        let mut section = Section::new(0, &kind, &desc, i, j - 1);
+        section.synthetic = synthetic;
+        section.gap = gap;
+        out.push(section);
+        i = j;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// Entry point.
+// ---------------------------------------------------------------------
+
+/// Outline a file with the tree-sitter tier. Falls back to the
+/// generic tier (tier 3) when the parse times out, the error share
+/// is above the threshold, or the grammar yields zero sections —
+/// never an empty outline for a non-empty file, never a hang.
+pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
+    let lines = normalize_lines(source);
+    let fallback = |reason: &'static str, error_lines: usize| -> Tier1Outcome {
+        let t3 = crate::tier3::outline_generic(
+            source,
+            &crate::tier3::Tier3Options {
+                lang: opts.lang.clone(),
+                max_section_lines: opts.max_section_lines,
+                merge_run_min: opts.merge_run_min,
+            },
+        );
+        Tier1Outcome {
+            sections: t3.sections,
+            splits: t3.splits,
+            merges: t3.merges,
+            tier: Tier::Generic,
+            error_region_lines: error_lines,
+            fallback: true,
+            fallback_reason: Some(reason),
+        }
+    };
+    if lines.iter().all(|l| is_blank(l)) {
+        return Tier1Outcome {
+            sections: Vec::new(),
+            splits: 0,
+            merges: 0,
+            tier: Tier::Treesitter,
+            error_region_lines: 0,
+            fallback: false,
+            fallback_reason: None,
+        };
+    }
+    let Some(tree) = parse_source(&opts.lang, source, opts.parse_timeout_micros) else {
+        return fallback("parse-timeout-or-no-grammar", 0);
+    };
+    let err_lines = error_region_lines(&tree, lines.len());
+    let share = err_lines as f64 / lines.len() as f64;
+    if share > opts.error_share_fallback {
+        return fallback("error-share", err_lines);
+    }
+    let walk = walk_tree(tree.root_node(), &opts.lang, source);
+    if walk.candidates.is_empty() {
+        return fallback("no-sections", err_lines);
+    }
+    let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines);
+    sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang);
+    let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min);
+    assign_ids(&mut sections);
+    Tier1Outcome {
+        sections,
+        splits: counts.splits,
+        merges: counts.merges,
+        tier: Tier::Treesitter,
+        error_region_lines: err_lines,
+        fallback: false,
+        fallback_reason: None,
+    }
+}
+
+/// Outline a Rust file. P0 stub kept for API compatibility; the
+/// real entry point is [`outline_treesitter`].
 pub fn outline_rust(_source: &str) -> Vec<crate::model::Section> {
-    // TODO(P1): map node kinds to sections per the spec.
     Vec::new()
 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{count_all, find_by_id, flatten};
+    use crate::rules::verify_tree;
 
-    fn fixture() -> String {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/rust/sample.rs");
-        std::fs::read_to_string(path).expect("fixture must exist")
+    fn opts(lang: &str) -> Tier1Options {
+        Tier1Options { lang: lang.to_string(), ..Tier1Options::default() }
+    }
+
+    fn fixture(lang: &str, file: &str) -> String {
+        let path = format!("{}/fixtures/{lang}/{file}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("fixture must exist: {path}"))
+    }
+
+    fn outline_fixture(lang: &str, file: &str) -> Tier1Outcome {
+        let src = fixture(lang, file);
+        outline_treesitter(&src, &opts(lang))
+    }
+
+    fn check_ok(outcome: &Tier1Outcome, source: &str) {
+        let lines = normalize_lines(source);
+        assert!(
+            verify_tree(&outcome.sections, lines.len(), &lines).is_ok(),
+            "partition/range violation: {:?}",
+            verify_tree(&outcome.sections, lines.len(), &lines)
+        );
+    }
+
+    fn section_kinds(sections: &[Section]) -> Vec<String> {
+        let mut flat = Vec::new();
+        flatten(sections, &mut flat);
+        flat.iter().map(|s| s.kind.clone()).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // Grammar smoke tests: one per grammar (parse fixture, root kind,
+    // zero ERROR nodes, expected named nodes present).
+    // -----------------------------------------------------------------
+
+    /// (lang, fixture file, root kind, expected named node kinds)
+    const SMOKE: &[(&str, &str, &str, &[&str])] = &[
+        ("rust", "sample.rs", "source_file", &["use_declaration", "struct_item", "impl_item", "function_item", "trait_item", "mod_item"]),
+        ("python", "sample.py", "module", &["function_definition", "class_definition", "decorated_definition"]),
+        ("javascript", "sample.js", "program", &["import_statement", "class_declaration", "method_definition", "function_declaration", "variable_declarator", "export_statement"]),
+        ("typescript", "sample.ts", "program", &["import_statement", "interface_declaration", "type_alias_declaration", "enum_declaration", "class_declaration", "variable_declarator"]),
+        ("go", "sample.go", "source_file", &["package_clause", "import_declaration", "type_declaration", "function_declaration", "method_declaration"]),
+        ("c", "sample.c", "translation_unit", &["preproc_include", "struct_specifier", "function_definition"]),
+        ("cpp", "sample.cpp", "translation_unit", &["preproc_include", "namespace_definition", "class_specifier", "function_definition", "template_declaration"]),
+        ("java", "sample.java", "program", &["import_declaration", "class_declaration", "method_declaration", "constructor_declaration"]),
+        ("csharp", "sample.cs", "compilation_unit", &["using_directive", "namespace_declaration", "class_declaration", "method_declaration", "constructor_declaration"]),
+        ("ruby", "sample.rb", "program", &["class", "method", "module", "singleton_method"]),
+        ("php", "sample.php", "program", &["function_definition", "class_declaration", "method_declaration", "namespace_definition"]),
+        ("swift", "sample.swift", "source_file", &["function_declaration", "class_declaration", "init_declaration"]),
+        ("scala", "sample.scala", "compilation_unit", &["package_clause", "class_definition", "function_definition", "object_definition"]),
+        ("haskell", "sample.hs", "haskell", &["data_type", "bind", "signature"]),
+        ("lua", "sample.lua", "chunk", &["function_declaration", "variable_declaration"]),
+        ("r", "sample.R", "program", &["binary_operator", "function_definition"]),
+        ("shell", "sample.sh", "program", &["function_definition"]),
+        ("zig", "sample.zig", "source_file", &["variable_declaration", "function_declaration", "test_declaration"]),
+        ("dart", "sample.dart", "source_file", &["class_declaration", "method_declaration", "function_declaration"]),
+        ("elixir", "sample.ex", "source", &["call"]),
+        ("erlang", "sample.erl", "source_file", &["function_clause", "module_attribute"]),
+    ];
+
+    #[test]
+    fn grammar_smoke_tests() {
+        for (lang, file, root_kind, kinds) in SMOKE {
+            let src = fixture(lang, file);
+            let tree = parse_source(lang, &src, DEFAULT_PARSE_TIMEOUT_MICROS)
+                .unwrap_or_else(|| panic!("{lang}: parser must load"));
+            let root = tree.root_node();
+            assert_eq!(root.kind(), *root_kind, "{lang} root kind");
+            assert!(!root.has_error(), "{lang} fixture must parse without ERROR nodes");
+            assert!(count_named_nodes(&tree) > 10, "{lang}: too few named nodes");
+            for kind in *kinds {
+                assert!(contains_named_kind(&tree, kind), "{lang}: missing node kind {kind}");
+            }
+        }
     }
 
     #[test]
     fn rust_grammar_parses_fixture() {
-        let src = fixture();
+        let src = fixture("rust", "sample.rs");
         let tree = parse_rust(&src).expect("parser + language must load");
         let root = tree.root_node();
         assert_eq!(root.kind(), "source_file");
@@ -78,10 +1383,9 @@ mod tests {
 
     #[test]
     fn rust_grammar_finds_expected_nodes() {
-        let src = fixture();
+        let src = fixture("rust", "sample.rs");
         let tree = parse_rust(&src).expect("parser + language must load");
         let named = count_named_nodes(&tree);
-        // Fixture has ~40+ named nodes (use/import, struct, impl, fns...).
         assert!(named > 30, "expected >30 named nodes, got {named}");
         for kind in ["use_declaration", "struct_item", "impl_item", "function_item"] {
             assert!(contains_named_kind(&tree, kind), "missing node kind {kind}");
@@ -96,4 +1400,333 @@ mod tests {
             assert_eq!(tree.root_node().kind(), "source_file");
         }
     }
+
+    #[test]
+    fn overrides_table_parses() {
+        let o = overrides_for("rust").expect("rust overrides must exist");
+        assert_eq!(o.name_fields, vec!["name", "type"]);
+        let elixir = overrides_for("elixir").expect("elixir overrides must exist");
+        assert_eq!(elixir.extra_section.len(), 1);
+        assert_eq!(elixir.extra_section[0].kind, "call");
+        let js = overrides_for("javascript").expect("js overrides must exist");
+        assert_eq!(js.extra_section[0].when_value, vec!["arrow_function", "function_expression"]);
+        assert!(overrides_for("klingon").is_none());
+        assert_eq!(overrides_for("markdown").unwrap().handler.as_deref(), Some("generic"));
+    }
+
+    // -----------------------------------------------------------------
+    // Tier-1 outlines: invariants on every fixture.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn tier1_outlines_satisfy_partition_and_ranges() {
+        for (lang, file, _, _) in SMOKE {
+            let src = fixture(lang, file);
+            let outcome = outline_treesitter(&src, &opts(lang));
+            assert!(!outcome.fallback, "{lang}: fixture must not fall back (reason: {:?})", outcome.fallback_reason);
+            assert_eq!(outcome.tier, Tier::Treesitter, "{lang}");
+            assert!(!outcome.sections.is_empty(), "{lang}: empty outline");
+            check_ok(&outcome, &src);
+            // Ids are dense pre-order from 1.
+            let mut flat = Vec::new();
+            flatten(&outcome.sections, &mut flat);
+            let ids: Vec<usize> = flat.iter().map(|s| s.id).collect();
+            assert_eq!(ids, (1..=flat.len()).collect::<Vec<_>>(), "{lang}: ids must be dense pre-order");
+            assert_eq!(outcome.error_region_lines, 0, "{lang}: fixture must have no error lines");
+        }
+    }
+
+    #[test]
+    fn tier1_finds_the_expected_sections() {
+        // Rust: use -> imports, struct, impl (with 2 methods), main,
+        // trait, impl trait, mod (with fn double).
+        let o = outline_fixture("rust", "sample.rs");
+        let kinds = section_kinds(&o.sections);
+        assert!(kinds.contains(&"imports".to_string()), "rust imports: {kinds:?}");
+        assert!(kinds.contains(&"struct".to_string()), "rust struct: {kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| *k == "impl").count(), 2, "rust impls: {kinds:?}");
+        assert!(kinds.contains(&"trait".to_string()), "rust trait: {kinds:?}");
+        assert!(kinds.contains(&"mod".to_string()), "rust mod: {kinds:?}");
+        // Methods nest under their impl.
+        let impls: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f.into_iter().filter(|s| s.kind == "impl").collect()
+        };
+        assert_eq!(impls[0].children.len(), 2, "impl Parser has 2 methods");
+        assert_eq!(impls[0].children[0].description, "pub fn new(src: String) -> Self {");
+        // Python: decorated fn + decorated class are sections with
+        // the decorator inside the range.
+        let o = outline_fixture("python", "sample.py");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let greet = flat.iter().find(|s| s.description == "def greet(name):").expect("greet");
+        assert_eq!(greet.start_line, 52, "decorator line included in range");
+        assert_eq!(greet.kind, "fn");
+        let greeter = flat.iter().find(|s| s.description == "class Greeter:").expect("greeter");
+        assert_eq!(greeter.start_line, 58, "decorator line included in range");
+        assert_eq!(greeter.kind, "class");
+        assert_eq!(greeter.children.len(), 1, "Greeter has __init__");
+        // Go: methods are `method`, plain funcs are `fn`, the struct
+        // type is a `type` section.
+        let o = outline_fixture("go", "sample.go");
+        let kinds = section_kinds(&o.sections);
+        assert!(kinds.contains(&"method".to_string()), "go method: {kinds:?}");
+        assert!(kinds.contains(&"type".to_string()), "go type: {kinds:?}");
+        // JS: arrow const is `fn`, export wrapper included.
+        let o = outline_fixture("javascript", "sample.js");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let dbl = flat.iter().find(|s| s.description.starts_with("const double")).expect("double");
+        assert_eq!(dbl.kind, "fn");
+        assert_eq!(dbl.start_line, 28, "comment line included in range");
+        let main = flat.iter().find(|s| s.description == "export function main() {").expect("main");
+        assert_eq!(main.kind, "fn");
+        // TS: interface, type alias, enum.
+        let o = outline_fixture("typescript", "sample.ts");
+        let kinds = section_kinds(&o.sections);
+        for k in ["interface", "type", "enum", "class", "fn"] {
+            assert!(kinds.contains(&k.to_string()), "ts {k}: {kinds:?}");
+        }
+        // C++: namespace contains the class; template fn is a section.
+        let o = outline_fixture("cpp", "sample.cpp");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let ns = flat.iter().find(|s| s.kind == "namespace").expect("namespace");
+        assert_eq!(ns.description, "namespace sample {");
+        assert!(ns.children.iter().any(|c| c.kind == "class"), "class inside namespace");
+        assert!(flat.iter().any(|s| s.description.starts_with("T doubled(T value)")), "template fn: {kinds:?}");
+        // Zig: struct container, test block, plain fn.
+        let o = outline_fixture("zig", "sample.zig");
+        let kinds = section_kinds(&o.sections);
+        assert!(kinds.contains(&"struct".to_string()), "zig struct: {kinds:?}");
+        assert!(kinds.contains(&"test".to_string()), "zig test: {kinds:?}");
+        // Elixir: modules contain defs.
+        let o = outline_fixture("elixir", "sample.ex");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let modules: Vec<&&Section> = flat.iter().filter(|s| s.kind == "module").collect();
+        assert_eq!(modules.len(), 2, "elixir modules");
+        assert_eq!(modules[0].children.len(), 2, "Parser has new + next_token");
+        // Erlang: one section per clause (next_token has two).
+        let o = outline_fixture("erlang", "sample.erl");
+        let kinds = section_kinds(&o.sections);
+        assert_eq!(kinds.iter().filter(|k| *k == "fn").count(), 4, "erlang fns: {kinds:?}");
+        // R: assignments of functions are `fn`.
+        let o = outline_fixture("r", "sample.R");
+        let kinds = section_kinds(&o.sections);
+        assert_eq!(kinds.iter().filter(|k| *k == "fn").count(), 3, "R fns: {kinds:?}");
+        // Haskell: data type + two multi-line bindings.
+        let o = outline_fixture("haskell", "sample.hs");
+        let kinds = section_kinds(&o.sections);
+        assert!(kinds.contains(&"type".to_string()), "haskell type: {kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| *k == "fn").count(), 2, "haskell fns: {kinds:?}");
+    }
+
+    // -----------------------------------------------------------------
+    // Comment attachment, including the exceptions.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn comment_attachment_exceptions() {
+        // Python docstrings attach (class + method + decorated fn).
+        let o = outline_fixture("python", "sample.py");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let parser = flat.iter().find(|s| s.description == "class Parser:").expect("class");
+        assert_eq!(parser.comment.as_deref(), Some("A tiny parser state holder."));
+        let next = flat.iter().find(|s| s.description == "def next_token(self):").expect("next");
+        assert_eq!(next.comment.as_deref(), Some("Return the next token, or None at end of input."));
+        let greet = flat.iter().find(|s| s.description == "def greet(name):").expect("greet");
+        assert_eq!(greet.comment.as_deref(), Some("Greet somebody by name."));
+        // Rust `//!` inner docs: file-leading attaches to the first
+        // item; body-leading attaches when nothing precedes it.
+        let src = "//! Module docs for the thing below.\nfn f() {\n    x();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        assert_eq!(o.sections[0].comment.as_deref(), Some("Module docs for the thing below."));
+        let src = "fn f() {\n    //! Inner docs.\n    x();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        assert_eq!(o.sections[0].comment.as_deref(), Some("Inner docs."));
+        // JSDoc blocks attach (first sentence only).
+        let o = outline_fixture("javascript", "sample.js");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let parser = flat.iter().find(|s| s.kind == "class").expect("class");
+        assert_eq!(parser.comment.as_deref(), Some("A tiny parser state holder."));
+        let next = flat.iter().find(|s| s.description == "nextToken() {").expect("next");
+        assert_eq!(next.comment.as_deref(), Some("Return the next token, or null at end of input."));
+        // Java annotations stay in the range; Javadoc attaches.
+        let o = outline_fixture("java", "sample.java");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let parser = flat.iter().find(|s| s.kind == "class").expect("class");
+        assert_eq!(parser.comment.as_deref(), Some("A tiny parser state holder."));
+        // License headers never attach (P1 rule, tier 1 too).
+        let src = "// Copyright 2026 Someone.\n// Licensed under the MIT license.\n\nfn main() {\n    x();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        assert_eq!(o.sections[0].kind, "header");
+        assert!(o.sections[0].synthetic);
+        assert_eq!(o.sections[1].description, "fn main() {");
+        assert_eq!(o.sections[1].comment, None);
+        let src = "/*\n * Copyright 2026 Someone.\n * Licensed under the MIT license.\n */\n\nint main() {\n    return 0;\n}\n";
+        let o = outline_treesitter(src, &opts("c"));
+        check_ok(&o, src);
+        assert_eq!(o.sections[0].kind, "header");
+        assert_eq!(o.sections[1].description, "int main() {");
+        assert_eq!(o.sections[1].comment, None);
+    }
+
+    // -----------------------------------------------------------------
+    // Health check + timeout.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn health_check_partial_errors_stay_tier1() {
+        let src = "struct Good {\n    x: i32,\n}\n\nfn broken( {\n    x();\n}\n\nfn fine() {\n    y();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        assert!(!o.fallback, "small error share must stay tier 1");
+        assert_eq!(o.tier, Tier::Treesitter);
+        assert!(o.error_region_lines > 0, "broken fn must count error lines");
+        assert!(o.error_region_lines < 4, "only the broken lines are errors, got {}", o.error_region_lines);
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(flat.iter().any(|s| s.description == "fn fine() {"), "good fn survives");
+    }
+
+    #[test]
+    fn health_check_mostly_broken_falls_back_wholly() {
+        // Forty unclosed braces: the parser's error nodes cover
+        // every line (share 1.00). Stray closing braces, by
+        // contrast, recover at 0.05 — tree-sitter skips them.
+        let src = "{\n".repeat(40);
+        let o = outline_treesitter(&src, &opts("rust"));
+        assert!(o.fallback, "mostly-broken file must fall back");
+        assert_eq!(o.tier, Tier::Generic);
+        assert_eq!(o.fallback_reason, Some("error-share"));
+        assert!(!o.sections.is_empty(), "fallback never prints nothing");
+        check_ok(&o, &src);
+    }
+
+    #[test]
+    fn parse_timeout_falls_back_instead_of_hanging() {
+        // 200 KB of unbalanced parens: far too slow for a 1 us
+        // deadline, so the progress callback must halt the parse.
+        let src = "(".repeat(200_000);
+        let mut o = opts("rust");
+        o.parse_timeout_micros = 1;
+        let outcome = outline_treesitter(&src, &o);
+        assert!(outcome.fallback, "timed-out parse must fall back");
+        assert_eq!(outcome.tier, Tier::Generic);
+        assert_eq!(outcome.fallback_reason, Some("parse-timeout-or-no-grammar"));
+        assert!(!outcome.sections.is_empty());
+    }
+
+    #[test]
+    fn unknown_language_falls_back_to_generic() {
+        let src = "def f():\n    pass\n";
+        let mut o = opts("klingon");
+        o.lang = "klingon".to_string();
+        let outcome = outline_treesitter(src, &o);
+        assert!(outcome.fallback);
+        assert_eq!(outcome.tier, Tier::Generic);
+        assert!(!outcome.sections.is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Deep nesting, partition, id stability.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn ten_thousand_level_nesting_does_not_overflow() {
+        // 10,000 nested Rust mods (one line each: cheap to generate
+        // and parse, unlike 10,000 Python defs, whose growing
+        // indentation is ~200 MB of source and parses too slowly
+        // for the default timeout): parser, iterative walk, arena
+        // build, id assignment and verification must all cope.
+        let mut src = String::new();
+        for i in 0..10_000 {
+            src.push_str(&format!("mod m{i} {{\n"));
+        }
+        src.push_str("fn f() {\n    x();\n}\n");
+        for _ in 0..10_000 {
+            src.push_str("}\n");
+        }
+        let o = outline_treesitter(&src, &opts("rust"));
+        assert!(!o.fallback, "nested mods must stay tier 1: {:?}", o.fallback_reason);
+        assert_eq!(count_all(&o.sections), 10_001);
+        assert_eq!(o.sections.len(), 1);
+        assert_eq!(find_by_id(&o.sections, 10_001).unwrap().description, "fn f() {");
+        check_ok(&o, &src);
+        // And 500 nested Python defs, for the indent-language path.
+        let mut src = String::new();
+        for i in 0..500 {
+            src.push_str(&"    ".repeat(i));
+            src.push_str(&format!("def f{i}():\n"));
+        }
+        src.push_str(&"    ".repeat(500));
+        src.push_str("pass\n");
+        let o = outline_treesitter(&src, &opts("python"));
+        assert!(!o.fallback, "nested defs must stay tier 1: {:?}", o.fallback_reason);
+        assert_eq!(count_all(&o.sections), 500);
+        check_ok(&o, &src);
+    }
+
+    #[test]
+    fn id_stability_under_tier1_at_depths() {
+        let src = "mod a {\n    mod b {\n        fn c() {\n            x();\n        }\n    }\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert_eq!(flat.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(find_by_id(&o.sections, 3).unwrap().description, "fn c() {");
+        // Rendering at each depth keeps the same ids.
+        let outline = crate::model::FileOutline {
+            path: "a.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: 7,
+            tier: Tier::Treesitter,
+            hash: "aaaaaa".to_string(),
+            sections: o.sections,
+            stats: crate::model::Stats::default(),
+        };
+        for depth in 1..=3 {
+            let rendered = crate::output::render_outline_text(
+                &outline,
+                &crate::output::RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None },
+            );
+            assert!(rendered.text.contains("[1]"), "depth {depth}");
+            if depth >= 2 {
+                assert!(rendered.text.contains("[2]"), "depth {depth}");
+            }
+            if depth >= 3 {
+                assert!(rendered.text.contains("[3]"), "depth {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn tier1_partition_and_split_merge_on_real_code() {
+        // Oversized tier-1 leaf splits; tiny runs merge (rules.rs
+        // reused, not duplicated).
+        let mut src = String::from("fn big() {\n");
+        for i in 0..320 {
+            src.push_str(&format!("    let x{i} = {i};\n"));
+        }
+        src.push_str("}\n");
+        let o = outline_treesitter(&src, &opts("rust"));
+        check_ok(&o, &src);
+        assert!(o.splits > 0, "320-line fn must split");
+        assert_eq!(o.sections[0].children.len(), 3);
+        assert!(o.sections[0].children.iter().all(|p| p.kind.starts_with("part ")));
+        // Ranges include the closing delimiter line.
+        assert_eq!((o.sections[0].start_line, o.sections[0].end_line), (1, 322));
+    }
 }
+
+
+
+
+

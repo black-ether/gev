@@ -1,0 +1,7 @@
+fixtures/csharp/sample.cs  csharp  28L  tier=treesitter  @26008d
+[1] comment // Sample C# fixture for rrg tier-1 tests. L1
+[2] imports using System;                     L2-3
+[3] namespace namespace Sample                L5-28
+  [4] class public class Parser               L7-27   // <summary>A tiny parser state holder.</summary>
+    [5] constructor public Parser(string src) L13-16
+    [6] method public string? NextToken()     L18-26   // <summary>Return the next token, or null at end.</summary>
