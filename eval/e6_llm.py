@@ -27,6 +27,7 @@ Requires the server already running (see eval/TOOLING.md).
 """
 import argparse
 import json
+import random
 import sys
 import time
 import urllib.request
@@ -55,14 +56,48 @@ EXAMPLE = ('\n\nExample:\nQuestion: Where is the function parse_args defined?'
            'cli/util.py#1 fn def log(msg): L1-5\nAnswer: ["cli/main.py#2"]')
 SYS_B = SYS_A + EXAMPLE
 
+# Variant C: same prompt as A, but the output is constrained by a
+# GBNF grammar to a JSON array of 1-5 ids drawn from the candidate
+# set only. Variant A failed structurally (5/5 dev queries produced
+# no valid output): the 0.5B model enumerates section ids in file
+# order ("ast#1", "ast#2", ...) and hits the token cap before
+# closing the array, and it also truncates ids to bare basenames.
+# The grammar fixes the format; the model still chooses WHICH ids,
+# which is what is measured. Variant B (one-shot example) was not
+# run: A's failure was enumeration/truncation, not prompt wording.
+SYS_C = SYS_A
 
-def chat(system, user):
-    body = json.dumps({
-        "model": "qwen2.5-coder-0.5b-instruct-q4_k_m",
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
-        "temperature": 0, "max_tokens": MAX_GEN_TOKENS}).encode()
-    req = urllib.request.Request(SERVER, data=body,
+
+def build_grammar(keys):
+    """GBNF: a JSON array of 1-5 ids, each one of the candidate keys."""
+    alts = " | ".join('"' + k.replace("\\", "\\\\").replace('"', '\\"')
+                      + '"' for k in sorted(keys))
+    return ('root ::= "[" ws id ("," ws id){0,4} ws "]"\n'
+            f'id ::= "\\"" ({alts}) "\\""\n'
+            'ws ::= " "?')
+
+
+TOKENIZE = "http://127.0.0.1:8080/tokenize"
+MAX_PROMPT_TOKENS = 6800  # real tokens; leaves room for 96 gen + template
+
+
+def count_tokens(text):
+    body = json.dumps({"content": text}).encode()
+    req = urllib.request.Request(TOKENIZE, data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return len(json.load(r)["tokens"])
+
+
+def chat(system, user, grammar=None):
+    body = {"model": "qwen2.5-coder-0.5b-instruct-q4_k_m",
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+            "temperature": 0, "max_tokens": MAX_GEN_TOKENS}
+    if grammar is not None:
+        body["grammar"] = grammar
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(SERVER, data=data,
                                  headers={"Content-Type": "application/json"})
     t0 = time.time()
     with urllib.request.urlopen(req, timeout=900) as r:
@@ -97,13 +132,13 @@ def parse_output(raw, valid_keys):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--variant", choices=("A", "B"), required=True)
+    ap.add_argument("--variant", choices=("A", "B", "C"), required=True)
     ap.add_argument("--split", choices=("dev", "test"), required=True)
     ap.add_argument("--no-comment", action="store_true",
                     help="strip attached // comments from outline lines "
                     "(E7 contrast: comments hurt BM25 h@1)")
     args = ap.parse_args()
-    system = SYS_A if args.variant == "A" else SYS_B
+    system = {"A": SYS_A, "B": SYS_B, "C": SYS_C}[args.variant]
 
     queries = [q for q in json.loads((EVAL / "e6-queries.json").read_text())
                if q["split"] == args.split]
@@ -118,8 +153,13 @@ def main():
         f"e6-llm-{args.variant}-{args.split}"
         f"{'-nocomment' if args.no_comment else ''}.json")
     records, excluded = [], []
+    shuffle_rng = random.Random(7)
     for q in queries:
         fs = [q["gt_file"]] + q["distractors"][:4]
+        # Shuffle file order (seeded): the GT file must NOT come
+        # first, or the model's first-file bias leaks the answer.
+        # Sections within a file stay in file order.
+        shuffle_rng.shuffle(fs)
         lines, sections = [], {}
         for f in fs:
             for depth, s in flatten(by_file[f]["sections"], max_depth=2):
@@ -133,13 +173,29 @@ def main():
         outline = "\n".join(lines)
         otok = tokens_proxy(outline)
         gt_key = f"{relpath(q['gt_file'])}#{q['gt_section_id']}"
-        if otok > MAX_OUTLINE_TOKENS:
+        user = f"Question: {q['query']}\n\nOutline:\n{outline}"
+        # Real-token cap via the server's tokenizer (chars/4
+        # underestimates by up to ~2x on comment-heavy outlines).
+        if args.variant == "C":
+            try:
+                real_tok = count_tokens(system + "\n" + user)
+            except Exception as e:
+                print(f"{q['qid']} tokenize failed: {e}; using chars/4")
+                real_tok = None
+            if real_tok is not None and real_tok > MAX_PROMPT_TOKENS:
+                excluded.append({"qid": q["qid"],
+                                 "reason": "prompt too big (real tokens)",
+                                 "prompt_tokens": real_tok,
+                                 "outline_tokens_chars4": round(otok, 1)})
+                print(f"{q['qid']} EXCLUDED prompt {real_tok} real tokens")
+                continue
+        elif otok > MAX_OUTLINE_TOKENS:
             excluded.append({"qid": q["qid"], "reason": "outline too big",
                              "outline_tokens_chars4": round(otok, 1)})
             print(f"{q['qid']} EXCLUDED outline {otok:.0f} tokens")
             continue
-        user = f"Question: {q['query']}\n\nOutline:\n{outline}"
-        resp, dt = chat(system, user)
+        grammar = build_grammar(sections) if args.variant == "C" else None
+        resp, dt = chat(system, user, grammar)
         raw = resp["choices"][0]["message"]["content"]
         usage = resp.get("usage", {})
         kept, dropped, note = parse_output(raw, set(sections))
@@ -150,6 +206,7 @@ def main():
         top_mock = BM25(docs).rank(q["query"])
         rec = {"qid": q["qid"], "split": q["split"], "type": q["type"],
                "query": q["query"], "gt": gt_key,
+               "file_order": [relpath(f) for f in fs],
                "outline_tokens_chars4": round(otok, 1),
                "prompt_tokens": usage.get("prompt_tokens"),
                "completion_tokens": usage.get("completion_tokens"),
