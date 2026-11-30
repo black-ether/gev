@@ -520,3 +520,31 @@ explicit, the spec wins.
     of rrg itself is blocked on this Linux box by the missing MSVC
     `lib.exe` for the tree-sitter C build, so Jo's Windows build
     is the final check).
+
+77. **PowerShell experiment (branch `experiment/powershell-root-outline`,
+    2026-11-30, post-P6):** open ambiguities, recorded not resolved.
+    (a) The target was codecore's 32-line shape (rrg is a structure
+    outline tool), with codegos's 14-line comment outline as the
+    reference for what the author's own markers say matters — Jo has
+    not said which count rrg should aim for, and the branch lands at
+    27 sections, between the two. (b) pp.ps1's `/* */` comments
+    (two of them, not valid PowerShell — should be `<# #>`) are
+    treated as code by all three tools and by the new profile's
+    lexer, which only blanks `#` and `<# #>`; whether they should
+    count as comments is undecided. (c) The `brace_end` shared-line
+    rule has a known edge: a pathological line like `} {} {`
+    (a closer, an empty block, then an opener) may end the block at
+    the previous line instead of on it; no real code in the corpus
+    hits it. (d) A blockless declaration line ending in a trailing
+    operator after a balanced bracket group (e.g. `foo(a) +`)
+    loses its continuation lines under `blockless_end`; no profile
+    declaration has that shape. (e) The license-header block stays
+    5 gap/comment nodes in rrg vs 0 in codecore (codecore drops
+    comments entirely); rrg deliberately keeps comment nodes as
+    `comment` sections. (f) This branch does NOT re-run E1, so the
+    published E1 numbers still describe the pre-fix binary; the
+    `brace_end` changes could move tier-2 numbers slightly.
+    DECISION.md / REPORT.md / bench/ are frozen P6 records and were
+    left untouched; only README.md counts were updated (18 → 19
+    profiles). Full write-up:
+    `results/powershell-root-outline-experiment.md`.

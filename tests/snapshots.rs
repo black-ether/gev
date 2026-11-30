@@ -7,7 +7,7 @@
 //! them with:
 //!
 //! ```sh
-//! for lang in rust python javascript typescript go c cpp java csharp ruby php swift scala lua markdown json yaml toml; do
+//! for lang in rust python javascript typescript go c cpp java csharp ruby php swift scala lua markdown json yaml toml powershell; do
 //!   f=$(ls fixtures/$lang/sample.* fixtures/$lang/Makefile 2>/dev/null | head -1)
 //!   ./target/debug/rrg "$f" -d 3 > fixtures/$lang/expected.txt
 //! done
@@ -41,6 +41,7 @@ const CASES: &[(&str, &str)] = &[
     ("json", "fixtures/json/sample.json"),
     ("yaml", "fixtures/yaml/sample.yaml"),
     ("toml", "fixtures/toml/sample.toml"),
+    ("powershell", "fixtures/powershell/sample.ps1"),
 ];
 
 #[test]

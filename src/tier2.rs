@@ -1057,10 +1057,77 @@ fn compute_end(
     end.min(n.saturating_sub(1))
 }
 
+/// End of a declaration with no block: the last line of its own
+/// bracket group (the group the decl line opened, closed on the
+/// line its net bracket change returns to zero), bounded above by
+/// the logical end. The bound matters inside an enclosing block:
+/// `logical_end` alone runs to the enclosing block's end, because
+/// lines inside any open bracket group are not logical starts —
+/// so a one-line `param(...)` inside a function body would span
+/// the whole function. A group that opens and closes on the decl
+/// line itself ends the section there. (Corner, documented not
+/// handled: a declaration line ending in a trailing operator after
+/// a balanced group — no such declaration exists in the profiles —
+/// would lose its continuation lines.)
+fn blockless_end(lexed: &Lexed, decl: &RawDecl) -> usize {
+    let logical = logical_end(lexed, decl.line);
+    let mut net: i64 = 0;
+    let mut opened = false;
+    for c in lexed.lines[decl.line].clean.chars() {
+        match c {
+            '(' | '[' | '{' => {
+                net += 1;
+                opened = true;
+            }
+            ')' | ']' | '}' => net -= 1,
+            _ => {}
+        }
+    }
+    if opened && net <= 0 {
+        // The group opened and closed on the decl line itself.
+        return logical.min(decl.line);
+    }
+    if !opened {
+        return logical;
+    }
+    for li in decl.line + 1..lexed.lines.len() {
+        for c in lexed.lines[li].clean.chars() {
+            match c {
+                '(' | '[' | '{' => net += 1,
+                ')' | ']' | '}' => net -= 1,
+                _ => {}
+            }
+        }
+        if net <= 0 {
+            return logical.min(li);
+        }
+    }
+    logical
+}
+
 /// Braces style: the first opener at/after the decl line opens the
 /// block; the block ends where the depth returns to zero. With no
 /// opener before the next declaration, the section is just its
 /// logical lines. An unclosed block runs to the last non-blank line.
+///
+/// The opener must appear within the declaration's own header: the
+/// header is the decl line plus its continuation lines, i.e. while
+/// the bracket group the decl line opened (`(`, `[`, `{`) is still
+/// open. Once that group closes with no `{` seen, the declaration
+/// has no block — it ends at its logical end instead of scanning on
+/// for the next `{` in the file. Without this, PowerShell's
+/// `param(...)` (a paren group, no braces) swallows everything up
+/// to the first `{` of the next `if` block.
+///
+/// Closers before the block's first opener are noise from the
+/// enclosing construct (the `}` that closes the previous sibling on
+/// a `} else {` line) and never count. When the block's depth hits
+/// zero mid-line and an opener follows on that same line
+/// (`} else {`, `} catch {`), the block ends at the previous
+/// non-blank line — the shared line belongs to the next construct,
+/// matching codecore, whose brace parser makes it the next node's
+/// header. When the depth hits zero with no opener after it on the
+/// line, the block ends on that line.
 fn brace_end(
     decl: &RawDecl,
     next_decl_line: usize,
@@ -1072,27 +1139,65 @@ fn brace_end(
     let close = profile.block_close_char();
     let mut depth: i64 = 0;
     let mut seen = false;
+    // Net depth over all bracket kinds, for the header-close rule.
+    let mut all_depth: i64 = 0;
+    // True when the decl line itself left a bracket group open.
+    let mut header_open = false;
     for li in decl.line..lexed.lines.len() {
         if li >= next_decl_line && !seen {
             break;
         }
+        // Did the block's depth hit zero via a closer on this line,
+        // and did an opener follow that zero on the same line?
+        let mut zeroed = false;
+        let mut opener_after_zero = false;
         for c in lexed.lines[li].clean.chars() {
             if c == open {
                 depth += 1;
                 seen = true;
+                if zeroed {
+                    opener_after_zero = true;
+                }
             } else if c == close {
-                depth -= 1;
+                if seen {
+                    depth -= 1;
+                    if depth == 0 {
+                        zeroed = true;
+                        opener_after_zero = false;
+                    }
+                    if depth < 0 {
+                        depth = 0;
+                    }
+                }
+            }
+            match c {
+                '(' | '[' | '{' => all_depth += 1,
+                ')' | ']' | '}' => all_depth -= 1,
+                _ => {}
             }
         }
-        if seen && depth <= 0 {
+        if li == decl.line {
+            header_open = all_depth > 0;
+        } else if !seen && header_open && all_depth <= 0 {
+            // The header's own bracket group closed with no block
+            // opener inside it: this declaration has no block.
+            return blockless_end(lexed, decl);
+        }
+        if zeroed && !opener_after_zero {
             return li;
         }
-        if depth < 0 {
-            depth = 0;
+        if zeroed && opener_after_zero {
+            // Shared `} else {` line: the block ended before it.
+            // (Defensive: never end before the decl line itself.)
+            let end = last_non_blank(lines, li.saturating_sub(1)).unwrap_or(decl.line);
+            return end.max(decl.line);
+        }
+        if all_depth < 0 {
+            all_depth = 0;
         }
     }
     if !seen {
-        return logical_end(lexed, decl.line);
+        return blockless_end(lexed, decl);
     }
     last_non_blank(lines, lines.len() - 1).unwrap_or(decl.line)
 }
@@ -1666,14 +1771,14 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn embedded_profiles_load_all_eighteen() {
+    fn embedded_profiles_load_all_nineteen() {
         let set = embedded_profiles();
         assert!(set.errors.is_empty(), "embedded profile errors: {:?}", set.errors);
         assert_eq!(
             set.ids(),
             vec![
                 "c", "clojure", "cpp", "dockerfile", "go", "hcl", "java", "javascript",
-                "julia", "kotlin", "make", "perl", "protobuf", "python",
+                "julia", "kotlin", "make", "perl", "powershell", "protobuf", "python",
                 "ruby", "rust", "shell", "typescript",
             ]
         );
@@ -1913,6 +2018,7 @@ name_group = "name"
     }
 
     #[test]
+    #[test]
     fn c_function_pattern_does_not_claim_if_statements() {
         let src = "int f(int x) {\n    if (x > 0) {\n        return 1;\n    }\n    return 0;\n}\n";
         let o = outline_source(src, "c");
@@ -1925,6 +2031,95 @@ name_group = "name"
         let fns: Vec<&&Section> = flat.iter().filter(|s| s.kind == "fn").collect();
         assert_eq!(fns.len(), 1);
         assert_eq!((fns[0].start_line, fns[0].end_line), (1, 6));
+    }
+
+    /// PowerShell `param(...)` is a paren group with no braces: the
+    /// section must end at its closing paren, not swallow the next
+    /// block's first `{`. (powershell-root-outline experiment: on
+    /// pp.ps1 the unpatched `brace_end` stretched `param(` over
+    /// lines 21-118 instead of 21-77.)
+    #[test]
+    fn paren_group_declaration_ends_at_its_closer() {
+        let toml = r##"
+id = "ps-test"
+extensions = ["ps1"]
+line_comment = "#"
+block_style = "braces"
+[[string]]
+open = "\""
+close = "\""
+escape = "`"
+[[declaration]]
+kind = "param"
+pattern = '^\s*param\s*\('
+[[declaration]]
+kind = "if"
+pattern = '^\s*if\s*\(.*\{'
+"##;
+        let profile = CompiledProfile::compile(toml).unwrap();
+        let src = "param(\n    [string]$Name\n)\n\n$x = 1\n\nif ($Name) {\n    Write-Host $Name\n}\n\nfunction f {\n    param([string]$Who)\n    if ($Who) {\n        Write-Host $Who\n    }\n}\n";
+        let o = outline_profile(src, &profile, &opts("ps-test"));
+        check_ok(&o, src);
+        assert_eq!(o.tier, Tier::Profile);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let params: Vec<&&Section> = flat.iter().filter(|s| s.kind == "param").collect();
+        assert_eq!(params.len(), 2);
+        assert_eq!((params[0].start_line, params[0].end_line), (1, 3));
+        // A one-line param inside a function body is one line, not
+        // the rest of the enclosing block (blockless_end bound).
+        assert_eq!((params[1].start_line, params[1].end_line), (12, 12));
+        let ifs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "if").collect();
+        assert_eq!(ifs.len(), 2);
+        assert_eq!((ifs[0].start_line, ifs[0].end_line), (7, 9));
+        assert_eq!((ifs[1].start_line, ifs[1].end_line), (13, 15));
+    }
+
+    /// A `} elseif {` / `} else {` line closes the previous block
+    /// and opens the next one: the shared line belongs to the next
+    /// node, and each node contains its own body.
+    #[test]
+    fn else_chain_shared_lines_belong_to_next_node() {
+        let toml = r##"
+id = "ps-test"
+extensions = ["ps1"]
+line_comment = "#"
+block_style = "braces"
+[[string]]
+open = "\""
+close = "\""
+escape = "`"
+[[declaration]]
+kind = "if"
+pattern = '^\s*if\s*\(.*\{'
+[[declaration]]
+kind = "elseif"
+pattern = '^\s*\}\s*elseif\s*\(.*\{'
+[[declaration]]
+kind = "else"
+pattern = '^\s*\}\s*else\s*\{'
+"##;
+        let profile = CompiledProfile::compile(toml).unwrap();
+        let src = "if ($a) {\n    one\n} elseif ($b) {\n    two\n} else {\n    three\n}\n";
+        let o = outline_profile(src, &profile, &opts("ps-test"));
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let ifs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "if").collect();
+        assert_eq!(ifs.len(), 1);
+        assert_eq!((ifs[0].start_line, ifs[0].end_line), (1, 2));
+        let eifs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "elseif").collect();
+        assert_eq!(eifs.len(), 1);
+        assert_eq!((eifs[0].start_line, eifs[0].end_line), (3, 4));
+        let elses: Vec<&&Section> = flat.iter().filter(|s| s.kind == "else").collect();
+        assert_eq!(elses.len(), 1);
+        assert_eq!((elses[0].start_line, elses[0].end_line), (5, 7));
     }
 
     #[test]
@@ -1999,6 +2194,7 @@ name_group = "name"
         ("ruby", "sample.rb", &["class", "module", "fn"], "def next_token"),
         ("shell", "sample.sh", &["fn"], "new_parser() {"),
         ("perl", "sample.pl", &["package", "fn"], "sub greet {"),
+        ("powershell", "sample.ps1", &["param", "fn", "switch", "case", "if"], "switch ($Name) {"),
         ("kotlin", "sample.kt", &["class", "fn"], "fun greet(): String {"),
         ("clojure", "sample.clj", &["namespace", "fn"], "(defn greet [name]"),
         ("julia", "sample.jl", &["module", "struct", "fn"], "function greet(p::Person)"),

@@ -64,7 +64,7 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         }
         "json" | "yaml" | "toml" | "markdown" | "sql" | "html" | "css" | "make" | "xml"
         | "ini" | "dockerfile" | "cmake" | "text" | "julia" | "hcl" | "terraform"
-        | "protobuf" | "graphql" => LangKind::ProfileOnly,
+        | "protobuf" | "graphql" | "powershell" => LangKind::ProfileOnly,
         _ => return None,
     };
     // Canonical id is the input itself (already lowercased, matches the
@@ -112,6 +112,7 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "hcl" => "hcl",
         "protobuf" => "protobuf",
         "graphql" => "graphql",
+        "powershell" => "powershell",
         _ => unreachable!(),
     };
     Some((canonical, kind))
@@ -160,6 +161,7 @@ fn from_extension(ext: &str) -> Option<Detected> {
         "proto" => ("protobuf", LangKind::ProfileOnly),
         "graphql" | "gql" => ("graphql", LangKind::ProfileOnly),
         "json" | "jsonc" | "ipynb" => ("json", LangKind::ProfileOnly),
+        "ps1" | "psm1" | "psd1" => ("powershell", LangKind::ProfileOnly),
         "yaml" | "yml" => ("yaml", LangKind::ProfileOnly),
         "toml" => ("toml", LangKind::ProfileOnly),
         "md" | "markdown" => ("markdown", LangKind::ProfileOnly),

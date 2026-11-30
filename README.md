@@ -5,8 +5,8 @@ ranges — so a small language model (0.3B–2B) can navigate code it cannot
 read whole. A second command fetches a section by number.
 
 **Status: P6 complete (final).** Tier 1 (tree-sitter) covers 21 languages (see
-below) and Tier 2 (TOML profiles, `profiles/`) covers 18, of which 10
-overlap with tier 1 and 8 have no grammar in this build. `--tier auto`
+below) and Tier 2 (TOML profiles, `profiles/`) covers 19, of which 10
+overlap with tier 1 and 9 have no grammar in this build. `--tier auto`
 prefers tree-sitter, then profile, then generic; `--tier profile`
 forces tier 2 (falling back to generic with a notice when no profile
 exists for the language); `--tier treesitter` falls back to profile,
@@ -141,16 +141,16 @@ docstrings, Rust `//!`, JSDoc/Javadoc), health-check fallback
 (partially and mostly broken files), parse timeout on a pathological
 input, 10,000-level nesting without stack overflow, partition/range
 invariants on tier-1 output, and id stability at depths 1/2/3.
-Tier-2 tests cover: profile loading (embedded 18, malformed rejected,
+Tier-2 tests cover: profile loading (embedded 19, malformed rejected,
 directory override, missing dir silent, path matching), the
 lexer-aware matcher (braces in strings/comments, raw and template
 strings, heredocs, continuation lines, end-keyword blocks, Ruby
 modifier `if` and endless methods, tags and headings styles),
-per-profile fixtures for all 18 profiles, tier selection
+per-profile fixtures for all 19 profiles, tier selection
 (`--tier profile`, auto precedence, health-check fallback to tier 2),
 `--profile-dir` and `~/.config/rrg/profiles/` loading via the CLI.
 Golden snapshots (`tests/snapshots.rs`) compare the binary's
-`-d 3` output on 18 fixtures against committed
+`-d 3` output on 19 fixtures against committed
 `fixtures/<lang>/expected.txt` files (plain expected files, not
 `insta` — see ASSUMPTIONS.md).
 
@@ -200,12 +200,12 @@ src/
   output.rs   text/JSON rendering, depth folding, stats lines
   timing.rs   manual timing spans (RRG_TIMING=1); samply/perf unavailable here
 tests/cli.rs  CLI integration tests (process spawning)
-tests/snapshots.rs  golden snapshot tests (18 languages, expected files)
-fixtures/     sample files per language (34 dirs: 21 tier-1 grammars
-              + markdown, yaml, toml, json, text, makefile, and the 7
-              tier-2-only languages); snapshots cover 18 of them via
+tests/snapshots.rs  golden snapshot tests (19 languages, expected files)
+fixtures/     sample files per language (35 dirs: 21 tier-1 grammars
+              + markdown, yaml, toml, json, text, makefile, and the 8
+              tier-2-only languages); snapshots cover 19 of them via
               fixtures/<lang>/expected.txt
-profiles/     tier-2 TOML profiles (18), embedded at build time;
+profiles/     tier-2 TOML profiles (19), embedded at build time;
               profiles/README.md documents the format
 DECISION.md   crate choices, versions, grammar strategy
 ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
