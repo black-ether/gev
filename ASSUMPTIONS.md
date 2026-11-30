@@ -231,3 +231,74 @@ explicit, the spec wins.
     (caught during the P2 release check). The total now reports the
     common tier when all files agree, else `Tier::Mixed` (label
     `mixed`); no single file is ever `Mixed`.
+
+## P3 — tier 2 profiles
+
+45. **Tier precedence is auto = treesitter, then profile, then generic.**
+    `--tier profile` forces tier 2 and falls back to generic with one
+    stderr notice per file when no profile matches. `--tier treesitter`
+    falls back to profile (noted) then generic. `--tier generic` is
+    always generic. The tier-1 health-check fallback (error share or
+    no sections) now tries tier 2 first when a profile exists for the
+    file's language, else generic. `FileOutline.tier` records the tier
+    actually used; there is no per-region mixed tier inside one file.
+46. **Profiles are embedded at build time via `build.rs`.**
+    `build.rs` discovers `profiles/*.toml` and emits an
+    `EMBEDDED_PROFILE_SOURCES` table (`include_str!` per file);
+    `tier2.rs` parses them once into a `OnceLock<ProfileSet>`.
+    Precedence by profile `id` (later wins): embedded, then
+    `~/.config/rrg/profiles/` (silently skipped if absent), then
+    `--profile-dir`. Profile loading is validated (bad TOML, bad regex,
+    unknown block style, bad capture-group reference, two-char
+    bracket, no declarations, empty id); a malformed profile is
+    reported on stderr and skipped, never a panic.
+47. **Declaration regexes are Rust `regex` syntax, tried in file order.**
+    No look-around. The rendered description is the source line
+    itself; `name_group` only feeds reserved-word filtering. A
+    declaration line must be a *declaration start*: not inside a
+    multi-line string/comment/heredoc and not a continuation of the
+    previous line — but bracket depth does *not* disqualify it, so a
+    method inside a class body is a declaration. (A separate
+    `logical_start` flag, which also excludes bracket depth, gates
+    indent block ends.)
+48. **Continuation lines end in `,` `\` `+` `-` `&` `|` `^` `->` `=>`.**
+    Deliberately *not* `/`, `=`, `%`, `*`, `.`, `>`, `<`: those end
+    non-continuation lines in the fixtures (`COPY ... /`, `ENV FOO=`,
+    globs, `template <typename T>`, `<div>`). A trailing-operator
+    continuation is a heuristic, not a parser.
+49. **Lexer blanks string/comment content, keeping delimiters.**
+    Regex matching and bracket/keyword counting run on cleaned lines;
+    descriptions use original lines. Raw strings (`r#"..."#`,
+    C++ `R"delim(...)delim"`), template-literal `${...}` interpolation
+    (treated as code), nested block comments (when the profile says
+    so), and heredocs are handled. A heredoc opener is `<<` followed
+    by an uppercase, dashed, or quoted marker — Ruby `arr << item`
+    (lowercase append) is *not* a heredoc.
+50. **End-keyword counting rules.** At most one opener per line (so
+    Ruby `while x do` opens one block); an `end` counts only as the
+    first word, after `;`, or sharing a line with an opener — `echo
+    done` does not close, but `if x then y end` does. Words after
+    `.`/`:` are method calls/symbols, not keywords. A declaration
+    line with net `{` > 0, or a `{` alone on the next line, delegates
+    to brace matching (K&R / shell functions). An endless/blockless
+    definition is guarded only when `=` occurs outside parentheses on
+    the declaration line (`def foo = 42`, Julia `f(x) = ...`); a
+    Julia `struct` inside an unindented `module` is therefore not
+    mistaken for a sibling.
+51. **Single-line declarations are sections in tier 2.**
+    Unlike tier 1 (which requires a multi-line span), `fn f() {}` or
+    `sub greet {}` outline as leaves. Consequence: a file of 2,000
+    single-line fns routes tier-1 no-sections → tier 2, not generic.
+52. **No shipped Markdown profile, and no shipped `tags` profile.**
+    The profile tier fills only top-level gaps (like tier 1), so a
+    Markdown profile would drop all prose between headings — generic
+    keeps it as text/code leaves and is better for `.md`. The
+    `headings` and `tags` block styles are implemented and unit-tested
+    with synthetic inline profiles for future use.
+53. **Known tier-2 limitations (accepted).** Shell functions need `{`
+    on the declaration line (or K&R `{` alone on the next line).
+    Multi-line C signatures are missed (same as the P1 limitation).
+    A Julia `if` inside a comprehension counts as a block opener
+    (`block_open_anywhere` is Julia-only). GraphQL was considered and
+    not shipped; 18 profiles (10 with grammars, 8 without) exceed the
+    spec's 16.

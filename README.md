@@ -4,12 +4,14 @@
 ranges — so a small language model (0.3B–2B) can navigate code it cannot
 read whole. A second command fetches a section by number.
 
-**Status: P2 complete.** Tier 1 (tree-sitter) is implemented for 21
-languages (see below); `--tier treesitter` works, `--tier auto`
-uses it whenever a grammar is linked, and `--tier profile` still
-falls back to generic with a notice until P3 lands the TOML profiles.
-All tiers produce the same section tree; ids are per-file pre-order,
-stable across depths.
+**Status: P3 complete.** Tier 1 (tree-sitter) covers 21 languages (see
+below) and Tier 2 (TOML profiles, `profiles/`) covers 18, of which 10
+overlap with tier 1 and 8 have no grammar in this build. `--tier auto`
+prefers tree-sitter, then profile, then generic; `--tier profile`
+forces tier 2 (falling back to generic with a notice when no profile
+exists for the language); `--tier treesitter` falls back to profile,
+then generic. All tiers produce the same section tree; ids are
+per-file pre-order, stable across depths.
 
 ## Tier 1 languages (tree-sitter)
 
@@ -17,9 +19,24 @@ rust, python, javascript, typescript (also `.tsx`), go, c, cpp, java,
 csharp, ruby, php, swift, scala, haskell, lua, r, shell (bash),
 zig, dart, elixir, erlang — 21 grammars, all pinned exactly (versions
 in `DECISION.md`). Dropped per the 15-minute rule (core never
-downgraded): clojure, kotlin, perl — those fall back to generic now
-and to Tier 2 profiles in P3. Languages with no grammar at all
-(markdown, yaml, toml, json, text, makefile, …) always use generic.
+downgraded): clojure, kotlin, perl — those now have Tier 2 profiles.
+Languages with no grammar at all (markdown, yaml, toml, json, text,
+…) always use generic.
+
+## Tier 2 languages (TOML profiles)
+
+rust, python, javascript, typescript, go, c, cpp, java, ruby, shell
+(also have tier-1 grammars — used for the tier 2 vs tier 1
+comparison), plus perl, kotlin, clojure, julia, make, dockerfile,
+hcl/terraform, protobuf (no grammar in this build). The profile
+format is documented in `profiles/README.md` with a complete worked
+example. Profiles are embedded in the binary; `--profile-dir DIR`
+loads extra profiles, and `~/.config/rrg/profiles/` is loaded too
+(silently skipped if absent). Later sources override earlier ones by
+profile `id`; a malformed profile is reported on stderr and skipped.
+Markdown deliberately has no profile: the profile tier only fills
+top-level gaps, so prose between headings would vanish (generic keeps
+it as text/code leaves).
 
 ## Build
 
@@ -46,6 +63,8 @@ rrg get [OPTIONS] <PATH> <ID>...     # fetch sections by id
 ./target/release/rrg --stats a.py b.py               # coverage stats on stderr
 ./target/release/rrg --max-tokens 800 a.py           # auto-reduce depth to fit
 ./target/release/rrg --tier generic --lang rust a.txt
+./target/release/rrg --tier profile fixtures/perl/sample.pl
+./target/release/rrg --profile-dir ~/my-profiles fixtures/foo.klingon
 ```
 
 Output (one header line per file, then one line per section, 2-space
@@ -89,7 +108,7 @@ exit 1 if any id fails.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test        # 65 unit + 28 CLI integration + 1 snapshot test (18 languages)
+cargo test        # 90 unit + 31 CLI integration + 1 snapshot test (18 languages)
 ```
 
 Unit tests cover: id stability across depths, range + partition
@@ -110,13 +129,23 @@ docstrings, Rust `//!`, JSDoc/Javadoc), health-check fallback
 (partially and mostly broken files), parse timeout on a pathological
 input, 10,000-level nesting without stack overflow, partition/range
 invariants on tier-1 output, and id stability at depths 1/2/3.
+Tier-2 tests cover: profile loading (embedded 18, malformed rejected,
+directory override, missing dir silent, path matching), the
+lexer-aware matcher (braces in strings/comments, raw and template
+strings, heredocs, continuation lines, end-keyword blocks, Ruby
+modifier `if` and endless methods, tags and headings styles),
+per-profile fixtures for all 18 profiles, tier selection
+(`--tier profile`, auto precedence, health-check fallback to tier 2),
+`--profile-dir` and `~/.config/rrg/profiles/` loading via the CLI.
 Golden snapshots (`tests/snapshots.rs`) compare the binary's
 `-d 3` output on 18 fixtures against committed
 `fixtures/<lang>/expected.txt` files (plain expected files, not
 `insta` — see ASSUMPTIONS.md).
 
 Fixtures live under `fixtures/` for all 21 tier-1 languages plus
-Markdown, YAML, TOML, JSON, plain text, and Makefile.
+Markdown, YAML, TOML, JSON, plain text, Makefile, and the 7 new
+tier-2-only languages (perl, kotlin, clojure, julia, dockerfile,
+hcl, protobuf).
 
 ## Exit codes
 
@@ -139,17 +168,20 @@ src/
   tier1.rs    tree-sitter tier — Rust grammar proof (P0) + mapping (P2)
   overrides.toml  data-driven per-language overrides for tier 1
               (name/body fields, extra section rules), embedded
-  tier2.rs    TOML-profile tier (stub, P3)
+  tier2.rs    TOML-profile tier (P3): profiles, lexer-aware matcher
   tier3.rs    generic fallback tier (indentation tree + paragraphs + headings)
   detect.rs   language detection (extension/filename/shebang/content sniff)
   output.rs   text/JSON rendering, depth folding, stats lines
 tests/cli.rs  CLI integration tests (process spawning)
 tests/snapshots.rs  golden snapshot tests (18 languages, expected files)
-fixtures/     sample files per language (27 dirs: 21 tier-1 grammars
-              + markdown, yaml, toml, json, text, makefile); snapshots
-              cover 18 of them via fixtures/<lang>/expected.txt
+fixtures/     sample files per language (34 dirs: 21 tier-1 grammars
+              + markdown, yaml, toml, json, text, makefile, and the 7
+              tier-2-only languages); snapshots cover 18 of them via
+              fixtures/<lang>/expected.txt
+profiles/     tier-2 TOML profiles (18), embedded at build time;
+              profiles/README.md documents the format
 DECISION.md   crate choices, versions, grammar strategy
-ASSUMPTIONS.md  ambiguities resolved in P0/P1
+ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
 ```
 
 ## Robustness notes

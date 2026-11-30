@@ -168,3 +168,29 @@ falls back to generic with reason `parse-timeout-or-no-grammar`.
   above 0.25 the whole file falls back to generic (reason
   `error-share`). Zero candidates also falls back (`no-sections`).
   Error lines are still reported in `Stats.error_region_lines`.
+
+# P3 (2026-11-30) — tier 2: data-driven TOML profiles
+
+## New crate
+
+| Crate | Pinned version | Why |
+|---|---|---|
+| `regex` | 1.12.4 | Profile declaration patterns (Rust regex syntax; no look-around). Added to the uncommitted Cargo.toml at the start of P3 and kept — it is the right crate for this phase. |
+
+## Profile mechanism
+
+- Profiles are TOML files under `profiles/`, embedded at build time:
+  `build.rs` discovers them and emits an `EMBEDDED_PROFILE_SOURCES`
+  table (`include_str!` per file); `tier2.rs` parses once via
+  `OnceLock<ProfileSet>`. No new runtime dependency was needed for
+  embedding (no `include_dir` crate). Loading is validated; a
+  malformed profile is reported and skipped, never a panic.
+- `toml` (already pinned 1.2.3 for P1) parses the profiles; serde
+  aliases map the singular TOML keys `[[declaration]]`/`[[string]]`
+  to the plural struct fields.
+- 18 profiles shipped: 10 with tree-sitter grammars (rust, python,
+  javascript, typescript, go, c, cpp, java, ruby, shell) for the E1
+  comparison, 8 without (perl, kotlin, clojure, julia, make,
+  dockerfile, hcl, protobuf). Markdown was considered and deliberately
+  not shipped (see ASSUMPTIONS.md 52). No P0/P1/P2 crate or design
+  decision changed.
