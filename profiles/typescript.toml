@@ -1,0 +1,71 @@
+id = "typescript"
+language = "TypeScript"
+extensions = ["ts", "mts", "cts", "tsx"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+doc_comment_prefixes = ["///"]
+block_style = "braces"
+reserved_words = ["if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "new", "typeof", "class", "function"]
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[string]]
+open = "`"
+close = "`"
+escape = "\\"
+multiline = true
+template = true
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*(?:\*\s*)?(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "class"
+pattern = '^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "interface"
+pattern = '^\s*(?:export\s+)?interface\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "type"
+pattern = '^\s*(?:export\s+)?type\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*='
+name_group = "name"
+
+[[declaration]]
+kind = "enum"
+pattern = '^\s*(?:export\s+)?(?:const\s+)?enum\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "namespace"
+pattern = '^\s*(?:export\s+)?namespace\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:export\s+)?const\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>'
+name_group = "name"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:export\s+)?const\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\b'
+name_group = "name"
+
+[[declaration]]
+kind = "method"
+pattern = '^\s*(?:(?:public|private|protected|static|async|readonly|abstract|override)\s+)*(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*\([^;]*\)\s*(?::\s*[^{]+)?\{'
+name_group = "name"

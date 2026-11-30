@@ -1,0 +1,15 @@
+id = "dockerfile"
+language = "Dockerfile"
+filenames = ["Dockerfile", "Containerfile"]
+line_comment = "#"
+block_style = "indent"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[declaration]]
+kind = "instruction"
+pattern = '^(?P<name>FROM|RUN|COPY|ADD|CMD|ENTRYPOINT|ENV|ARG|WORKDIR|EXPOSE|LABEL|VOLUME|USER|SHELL|HEALTHCHECK|STOPSIGNAL|ONBUILD)\b'
+name_group = "name"

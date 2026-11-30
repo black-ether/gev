@@ -1,0 +1,38 @@
+id = "c"
+language = "C"
+extensions = ["c", "h"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+block_style = "braces"
+reserved_words = ["if", "for", "while", "switch", "return", "sizeof", "else", "do"]
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[declaration]]
+kind = "struct"
+pattern = '^\s*(?:typedef\s+)?struct\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{'
+name_group = "name"
+
+[[declaration]]
+kind = "enum"
+pattern = '^\s*(?:typedef\s+)?enum\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{'
+name_group = "name"
+
+[[declaration]]
+kind = "union"
+pattern = '^\s*(?:typedef\s+)?union\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{'
+name_group = "name"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:[A-Za-z_][A-Za-z0-9_\s\*]*?\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{?\s*$'
+name_group = "name"

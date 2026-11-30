@@ -1,0 +1,37 @@
+id = "protobuf"
+language = "Protocol Buffers"
+extensions = ["proto"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+block_style = "braces"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[declaration]]
+kind = "message"
+pattern = '^\s*message\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "enum"
+pattern = '^\s*enum\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "service"
+pattern = '^\s*service\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "rpc"
+pattern = '^\s*rpc\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\('
+name_group = "name"

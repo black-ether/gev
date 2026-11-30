@@ -1,0 +1,57 @@
+id = "rust"
+language = "Rust"
+extensions = ["rs"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+doc_comment_prefixes = ["///", "//!"]
+decorator_prefixes = ["#["]
+nested_block_comments = true
+block_style = "braces"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+raw_prefix = "r"
+hash_raw = true
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+|extern\s+(?:"[^"]*"\s+)?)?fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "struct"
+pattern = '^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "enum"
+pattern = '^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "trait"
+pattern = '^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "impl"
+pattern = '^\s*impl(?:<[^>]*>)?\s+(?P<name>.+?)\s*\{'
+name_group = "name"
+
+[[declaration]]
+kind = "mod"
+pattern = '^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "type"
+pattern = '^\s*(?:pub(?:\([^)]*\))?\s+)?type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "macro"
+pattern = '^\s*macro_rules!\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"

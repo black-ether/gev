@@ -1,0 +1,10 @@
+id = "markdown"
+language = "Markdown"
+extensions = ["md", "markdown"]
+block_style = "headings"
+
+[[declaration]]
+kind = "heading"
+pattern = '^(?P<name>#{1,6})\s+.*$'
+name_group = "name"
+level_group = "name"

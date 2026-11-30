@@ -1,0 +1,29 @@
+id = "hcl"
+language = "HCL"
+extensions = ["tf", "tfvars", "hcl"]
+line_comment = "#"
+block_comment_open = "/*"
+block_comment_close = "*/"
+heredoc = true
+block_style = "braces"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+template = true
+
+[[declaration]]
+kind = "block"
+pattern = '^\s*(?P<name>resource|data)\s+"[^"]*"\s+"[^"]*"\s*\{'
+name_group = "name"
+
+[[declaration]]
+kind = "block"
+pattern = '^\s*(?P<name>variable|output|module|provider|terraform|locals|moved|import|check|removed)\s+(?:"[^"]*"\s*)?\{'
+name_group = "name"
+
+[[declaration]]
+kind = "block"
+pattern = '^\s*(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*\{'
+name_group = "name"
