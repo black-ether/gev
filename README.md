@@ -61,6 +61,8 @@ cargo build --release
 ```text
 rrg [OPTIONS] <PATH>... [DEPTH]      # outline one or more files/dirs
 rrg get [OPTIONS] <PATH> <ID>...     # fetch sections by id
+rrg line [OPTIONS] <SPEC> <PATH>     # show exact lines with context
+rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex with context
 ```
 
 ### Outline
@@ -147,6 +149,78 @@ line numbers (`  42 | code`), separated by `--- path#id L40-92 ---`
 lines. Unknown id: `ERROR id 99 not found; valid ids: 1-37` on stderr,
 exit 1 if any id fails.
 
+### Line and find
+
+```sh
+./target/release/rrg line 19 fixtures/python/sample.py
+./target/release/rrg line 23,67 file.rs                # several lines, one block each
+./target/release/rrg line 10-32 file.rs                # exact range
+./target/release/rrg line 3,10-12 --context 0 file.rs  # no context lines
+./target/release/rrg line --showrest 3 file.rs         # lines plus the root outline
+./target/release/rrg find 'def \w+' src/              # regex, recursive, gitignore-aware
+./target/release/rrg find -F 'a.b' file.rs             # literal match, not a regex
+./target/release/rrg find --showrest 'TODO' src/
+```
+
+Both commands print the shown lines the way `get` does (`  42 |
+code`), with the requested or matching lines marked `>` instead of
+`|`, and two lines of context on each side by default:
+
+```text
+--- fixtures/python/sample.py L19 ---
+17 |     """A tiny parser state holder."""
+18 |
+19 >     def __init__(self, src):
+20 |         # Source text being parsed.
+21 |         self.src = src
+```
+
+`line` takes a spec — a single number, a range `A-B`, or
+comma-separated items (`3,10-12`) — and one file. Overlapping or
+adjacent context windows merge into a single block, so a line is
+never printed twice; each block gets its own `--- path L… ---`
+header naming the target lines inside it (ranges collapsed:
+`L3, L10-12`). A target past the end of the file is an error
+(`ERROR line 99 out of range; file has 9 lines`, exit 1); a range
+whose start is in range but whose end runs past the end is clamped
+with a warning on stderr instead of failing. `0`, a reversed
+range, and non-numeric input are spec errors (exit 1).
+
+`find` takes a regex and a file or a directory (recursive,
+respecting `.gitignore`, sorted — the same walk as the outline
+command) and prints one block per match window, grouped by file
+with a file header per block. `-F/--fixed-strings` matches the
+pattern literally. An invalid regex is a usage error (exit 2).
+No matches prints `rrg: no matches for '<pattern>' in <path>` on
+stdout and exits 1 (grep convention). Binary files are skipped
+with a notice, as elsewhere.
+
+`--showrest` (both commands) appends the file's depth-1 outline
+after the focused lines — the same root outline the outline
+command prints, header included — so you can see where the shown
+lines sit in the whole file. The section containing the shown
+lines is marked ` *` after its range (`[36] switch (...) {
+L191-2566 * (+420)`); with `find` each matched file gets its own
+outline after its matches, marked with that file's match lines.
+
+Context is configurable: `--context N` on either subcommand
+wins, then the config file, then the default of 2. The config
+file is `~/.config/rrg/config.toml` (`$RRG_CONFIG` overrides the
+path, which is how tests point at a temp file):
+
+```toml
+line_context = 1
+find_context = 0
+```
+
+The two commands have separate keys on purpose: the context you
+want around an exact line is not necessarily the context you
+want around a search hit. A missing config file is fine
+(defaults apply); an unreadable or invalid one warns on stderr
+and defaults apply. Both commands reuse the outline command's
+file loading: files over `--max-file-bytes` (default 2 MB) and
+files containing NUL bytes are skipped with a notice.
+
 ## Test
 
 ```sh
@@ -212,7 +286,10 @@ fuzz setup (nightly 1.102.0, cargo-fuzz).
 stderr; outline and `get` output go to stdout. Binary files (NUL
 bytes) and files over `--max-file-bytes` are skipped with a notice and
 do not fail the run. A closed downstream pipe (`rrg … | head`) exits
-quietly with 0 instead of panicking.
+quietly with 0 instead of panicking. `line` exits 1 on a bad spec or
+an out-of-range line; `find` exits 1 when nothing matches (grep
+convention) and 2 on an invalid regex; the `no matches` message goes
+to stdout.
 
 ## Layout
 

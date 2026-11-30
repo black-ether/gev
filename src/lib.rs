@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod detect;
+pub mod lines;
 pub mod model;
 pub mod output;
 pub mod rules;

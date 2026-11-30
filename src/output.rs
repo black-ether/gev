@@ -14,6 +14,7 @@
 //! (`--raw` removes prefixes).
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
@@ -80,6 +81,19 @@ fn hidden_map(sections: &[Section], depth_limit: usize) -> HashMap<usize, usize>
 /// Render one file's outline as text at a fixed depth (no
 /// max-tokens reduction). Always ends with a trailing newline.
 fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> String {
+    render_at_depth_marked(outline, depth, opts, None)
+}
+
+/// As `render_at_depth`, but sections whose line range contains
+/// any of `targets` get ` *` after their range. Used by
+/// `line`/`find --showrest` so the reader sees which root section
+/// holds the focused lines.
+fn render_at_depth_marked(
+    outline: &FileOutline,
+    depth: usize,
+    opts: &RenderOpts,
+    targets: Option<&HashSet<usize>>,
+) -> String {
     let mut out = String::new();
     out.push_str(&render_header(outline));
     out.push('\n');
@@ -87,8 +101,18 @@ fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> St
         return out;
     }
     let hidden = hidden_map(&outline.sections, depth);
-    render_sections(&outline.sections, 1, depth, opts, &hidden, &mut out);
+    render_sections(&outline.sections, 1, depth, opts, &hidden, targets, &mut out);
     out
+}
+
+/// Render one file's outline as text at depth 1 (the root
+/// outline), marking sections that contain any of `targets` with
+/// ` *`. Used by `line`/`find --showrest`. The depth is fixed at
+/// 1: `--showrest` always shows the root level, whatever depth
+/// the outline command would use. Always ends with a trailing
+/// newline.
+pub fn render_outline_text_marked(outline: &FileOutline, opts: &RenderOpts, targets: &HashSet<usize>) -> String {
+    render_at_depth_marked(outline, 1, opts, Some(targets))
 }
 
 /// First whitespace-delimited token of `s` and the trimmed rest.
@@ -195,6 +219,7 @@ fn render_sections(
     depth_limit: usize,
     opts: &RenderOpts,
     hidden: &HashMap<usize, usize>,
+    mark: Option<&HashSet<usize>>,
     out: &mut String,
 ) {
     let mut stack: Vec<(&Section, usize)> =
@@ -216,6 +241,11 @@ fn render_sections(
             line.push_str(&format!("L{}", s.start_line));
         } else {
             line.push_str(&format!("L{}-{}", s.start_line, s.end_line));
+        }
+        if let Some(m) = mark {
+            if m.iter().any(|&t| t >= s.start_line && t <= s.end_line) {
+                line.push_str(" *");
+            }
         }
         if let Some(&h) = hidden.get(&s.id) {
             if h > 0 {

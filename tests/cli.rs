@@ -29,6 +29,15 @@ fn run_in(dir: &Path, args: &[&str]) -> Output {
         .expect("rrg binary must run")
 }
 
+fn run_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(rrg_bin());
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("rrg binary must run")
+}
+
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -779,4 +788,170 @@ fn standalone_comments_flag_applies_in_tree_mode() {
     assert!(!out.contains("[1]") && !out.contains("[2]"), "{out}");
     assert!(out.contains("Does the thing."), "{out}");
     assert!(out.contains("struct Widget"), "{out}");
+}
+
+const LINE_RS: &str = "// Header comment.\nfn alpha() {\n    let a = 1;\n    let b = 2;\n}\n\nfn beta() {\n    let c = 3;\n}\n";
+
+#[test]
+fn line_single_shows_target_with_default_context() {
+    let d = TempDir::new("line-single");
+    let f = d.write("a.rs", LINE_RS);
+    let o = run(&["line", "3", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("---"), "{out}");
+    assert!(out.contains("L3"), "{out}");
+    assert!(out.contains("3 >     let a = 1;"), "{out}");
+    // Two context lines each side, no more.
+    assert!(out.contains("1 | // Header comment."), "{out}");
+    assert!(out.contains("5 | }"), "{out}");
+    assert!(!out.contains("6 |"), "{out}");
+    assert!(!out.contains("7 |"), "{out}");
+}
+
+#[test]
+fn line_list_gives_two_blocks_and_range_one_block() {
+    let d = TempDir::new("line-list");
+    let f = d.write("a.rs", LINE_RS);
+    let o = run(&["line", "3,8", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("L3"), "{out}");
+    assert!(out.contains("L8"), "{out}");
+    assert!(out.contains("3 >     let a = 1;"), "{out}");
+    assert!(out.contains("8 >     let c = 3;"), "{out}");
+    // Range: every line in it is a target.
+    let o = run(&["line", "3-4", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("L3-4"), "{out}");
+    assert!(out.contains("3 >     let a = 1;"), "{out}");
+    assert!(out.contains("4 >     let b = 2;"), "{out}");
+}
+
+#[test]
+fn line_out_of_range_and_bad_spec_exit_1() {
+    let d = TempDir::new("line-err");
+    let f = d.write("a.rs", LINE_RS);
+    let o = run(&["line", "99", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stderr(&o).contains("out of range"), "{}", stderr(&o));
+    let o = run(&["line", "0", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("invalid line spec"), "{}", stderr(&o));
+    let o = run(&["line", "5-2", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    // A range running past the end warns and shows what exists.
+    let o = run(&["line", "8-99", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stderr(&o).contains("runs past the end"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("8 >"), "{}", stdout(&o));
+}
+
+#[test]
+fn line_context_flag_and_config() {
+    let d = TempDir::new("line-ctx");
+    let f = d.write("a.rs", LINE_RS);
+    // Flag: zero context shows only the target line.
+    let o = run(&["line", "--context", "0", "3", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("3 >"), "{out}");
+    assert!(!out.contains("2 |"), "{out}");
+    assert!(!out.contains("4 |"), "{out}");
+    // Config file via RRG_CONFIG: line_context=1, find_context=0.
+    let cfg = d.write("config.toml", "line_context = 1\nfind_context = 0\n");
+    let o = run_env(
+        &["line", "3", f.to_str().unwrap()],
+        &[("RRG_CONFIG", cfg.to_str().unwrap())],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("2 | fn alpha() {"), "{out}");
+    assert!(out.contains("4 |     let b = 2;"), "{out}");
+    assert!(!out.contains("1 |"), "{out}");
+    assert!(!out.contains("5 |"), "{out}");
+    // The flag overrides the config value.
+    let o = run_env(
+        &["line", "--context", "0", "3", f.to_str().unwrap()],
+        &[("RRG_CONFIG", cfg.to_str().unwrap())],
+    );
+    assert!(!stdout(&o).contains("2 |"), "{}", stdout(&o));
+    // find_context is separate from line_context: find uses 0.
+    let o = run_env(
+        &["find", "let a", f.to_str().unwrap()],
+        &[("RRG_CONFIG", cfg.to_str().unwrap())],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("3 >"), "{out}");
+    assert!(!out.contains("2 |"), "{out}");
+    assert!(!out.contains("4 |"), "{out}");
+}
+
+#[test]
+fn find_regex_literal_folder_and_no_match() {
+    let d = TempDir::new("find-all");
+    let a = d.write("sub/a.py", "def foo():\n    return 1\n\ndef bar():\n    return 2\n");
+    let b = d.write("sub/b.py", "x = 1\n# def not-a-def\n");
+    // Regex across a directory: matches grouped by file.
+    let o = run(&["find", "def \\w+", d.path.join("sub").to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("a.py L1, L4"), "{out}");
+    assert!(out.contains("1 > def foo():"), "{out}");
+    assert!(out.contains("4 > def bar():"), "{out}");
+    assert!(out.contains("b.py L2"), "{out}");
+    assert!(out.contains("2 > # def not-a-def"), "{out}");
+    // Literal mode: a regex metacharacter is matched exactly.
+    let o = run(&["find", "-F", "def (foo", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("no matches"), "{}", stdout(&o));
+    let _ = b;
+    // No matches: grep-style exit 1 with a clear message.
+    let o = run(&["find", "zzz-no-such-thing", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stdout(&o).contains("no matches for 'zzz-no-such-thing'"), "{}", stdout(&o));
+    // Invalid regex: usage error, exit 2, no panic.
+    let o = run(&["find", "def (", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("invalid regex"), "{}", stderr(&o));
+}
+
+#[test]
+fn showrest_on_line_marks_containing_section() {
+    let d = TempDir::new("showrest-line");
+    let f = d.write("a.rs", LINE_RS);
+    let o = run(&["line", "--showrest", "3", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("3 >     let a = 1;"), "{out}");
+    // The depth-1 outline follows, with the section holding
+    // line 3 marked ` *` and the other one unmarked.
+    assert!(out.contains("a.rs  rust  9L  tier=treesitter"), "{out}");
+    assert!(out.contains("fn alpha() {"), "{out}");
+    // The outline lines carry the `L…` ranges; the focused block
+    // above also mentions the names, so match on the range.
+    let alpha = out.lines().find(|l| l.contains("fn alpha()") && l.contains("L1-5")).unwrap();
+    assert!(alpha.contains(" *"), "{alpha}");
+    let beta = out.lines().find(|l| l.contains("fn beta()") && l.contains("L7-9")).unwrap();
+    assert!(!beta.contains(" *"), "{beta}");
+    // Without --showrest there is no outline.
+    let o = run(&["line", "3", f.to_str().unwrap()]);
+    assert!(!stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
+}
+
+#[test]
+fn showrest_on_find_marks_each_matched_file() {
+    let d = TempDir::new("showrest-find");
+    let f = d.write("a.rs", LINE_RS);
+    let o = run(&["find", "--showrest", "let c", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("8 >     let c = 3;"), "{out}");
+    assert!(out.contains("a.rs  rust  9L  tier=treesitter"), "{out}");
+    let beta = out.lines().find(|l| l.contains("fn beta()") && l.contains("L7-9")).unwrap();
+    assert!(beta.contains(" *"), "{beta}");
+    let alpha = out.lines().find(|l| l.contains("fn alpha()") && l.contains("L1-5")).unwrap();
+    assert!(!alpha.contains(" *"), "{alpha}");
 }

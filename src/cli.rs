@@ -3,6 +3,8 @@
 //! ```text
 //! rrg [OPTIONS] <PATH>... [DEPTH]      # outline
 //! rrg get [OPTIONS] <PATH> <ID>...     # fetch sections
+//! rrg line [OPTIONS] <SPEC> <PATH>     # show exact lines with context
+//! rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex with context
 //! ```
 //!
 //! Exit codes: 0 success, 1 partial success (some files failed /
@@ -129,6 +131,23 @@ pub struct GetOpts {
     pub hash: Option<String>,
 }
 
+/// Options shared by `rrg line` and `rrg find`: context lines
+/// around shown lines, and `--showrest`.
+#[derive(Debug, Args)]
+pub struct FocusOpts {
+    /// Lines of context before/after each shown line (default 2;
+    /// overrides `line_context` / `find_context` in
+    /// ~/.config/rrg/config.toml — see README).
+    #[arg(long, value_name = "N")]
+    pub context: Option<usize>,
+
+    /// Also show the rest of the file folded at root level: the
+    /// depth-1 outline, with the section containing the shown
+    /// lines marked ` *`.
+    #[arg(long)]
+    pub showrest: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Fetch sections by id (prints lines, prefixed with line numbers).
@@ -142,6 +161,29 @@ pub enum Command {
         /// (`file.rs#12`); `run_get` validates that at least one id
         /// was supplied in total.
         ids: Vec<String>,
+    },
+    /// Show exact lines with surrounding context.
+    Line {
+        #[command(flatten)]
+        opts: FocusOpts,
+        /// Line spec: a number, a range `A-B`, or comma-separated
+        /// items (`3,10-12`).
+        spec: String,
+        /// File to read lines from.
+        path: String,
+    },
+    /// Search a file or directory for a regex, showing matches
+    /// with surrounding context.
+    Find {
+        #[command(flatten)]
+        opts: FocusOpts,
+        /// Match the pattern literally instead of as a regex.
+        #[arg(long, short = 'F')]
+        fixed_strings: bool,
+        /// Regex pattern to search for.
+        pattern: String,
+        /// File or directory to search.
+        path: String,
     },
 }
 
@@ -205,10 +247,14 @@ fn print_stdout(text: &str) {
     let _ = out.flush();
 }
 
-/// Dispatch: outline (default) or `get`.
+/// Dispatch: outline (default), `get`, `line`, or `find`.
 pub fn run(args: Cli) -> ExitCode {
     match args.command {
         Some(Command::Get { opts, path, ids }) => run_get(&args.opts, opts, path, ids),
+        Some(Command::Line { opts, spec, path }) => run_line(&args.opts, opts, spec, path),
+        Some(Command::Find { opts, fixed_strings, pattern, path }) => {
+            run_find(&args.opts, opts, fixed_strings, pattern, path)
+        }
         None => run_outline(args),
     }
 }
@@ -768,6 +814,208 @@ fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args:
     }
     if !out.is_empty() {
         print_stdout(&out);
+    }
+    if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
+}
+
+// ---------------------------------------------------------------------
+// `line` and `find` commands.
+// ---------------------------------------------------------------------
+
+/// Render the depth-1 outline of already-loaded file content for
+/// `--showrest`, marking sections that contain any of `targets`
+/// with ` *`. The outline is the same root outline the outline
+/// command prints (header included); a tier-fallback note goes to
+/// stderr, as in `run_get`.
+fn showrest_outline(
+    display: &str,
+    bytes: &[u8],
+    text: &str,
+    top_opts: &OutlineOpts,
+    profiles: &crate::tier2::LazyProfiles,
+    targets: &HashSet<usize>,
+) -> String {
+    let (outline, note, _lines) = outline_loaded(display, bytes, text, top_opts, profiles);
+    if let Some(n) = note {
+        eprintln!("{n}");
+    }
+    let render_opts = RenderOpts {
+        depth: 1,
+        sig_len: top_opts.sig_len,
+        comment_len: top_opts.comment_len,
+        max_tokens: None,
+    };
+    crate::output::render_outline_text_marked(&outline, &render_opts, targets)
+}
+
+fn run_line(top_opts: &OutlineOpts, opts: FocusOpts, spec: String, path: String) -> ExitCode {
+    let targets = match crate::lines::parse_line_spec(&spec) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ERROR invalid line spec `{spec}`: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let (cfg, warning) = crate::lines::load_config();
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    let context = crate::lines::resolve_context(opts.context, cfg.line_context);
+    let (bytes, text) = match load_text_file(&path, top_opts.max_file_bytes) {
+        Ok(pair) => pair,
+        Err(LoadError::Skipped(notice)) => {
+            eprintln!("{notice}");
+            return ExitCode::from(1);
+        }
+        Err(LoadError::Failed(reason)) => {
+            eprintln!("ERROR {path} {reason}");
+            return ExitCode::from(1);
+        }
+    };
+    let lines = crate::rules::normalize_lines(&text);
+    let total = lines.len();
+    // Validate: a target past the end of the file is an error. A
+    // range whose start is in range but whose end runs past the
+    // end is clamped, with a warning — never silently.
+    let mut any_failed = false;
+    let mut target_set: HashSet<usize> = HashSet::new();
+    for t in &targets {
+        let (a, b) = t.bounds();
+        if a > total {
+            eprintln!("ERROR line {a} out of range; {path} has {total} lines");
+            any_failed = true;
+        } else if b > total {
+            eprintln!(
+                "rrg: warning: range {a}-{b} runs past the end of {path} ({total} lines); showing {a}-{total}"
+            );
+            for n in a..=total {
+                target_set.insert(n);
+            }
+        } else {
+            for n in a..=b {
+                target_set.insert(n);
+            }
+        }
+    }
+    if target_set.is_empty() {
+        return ExitCode::from(1);
+    }
+    let mut sorted: Vec<usize> = target_set.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut out = String::new();
+    for (lo, hi) in crate::lines::merge_windows(&sorted, context, total) {
+        let in_window: Vec<usize> = sorted.iter().copied().filter(|n| *n >= lo && *n <= hi).collect();
+        let label = crate::lines::label_for(&in_window);
+        out.push_str(&crate::lines::render_block(&path, &label, &lines, lo, hi, &target_set));
+    }
+    if opts.showrest {
+        let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
+        out.push_str(&showrest_outline(&path, &bytes, &text, top_opts, &profiles, &target_set));
+    }
+    if !out.is_empty() {
+        print_stdout(&out);
+    }
+    if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
+}
+
+fn run_find(
+    top_opts: &OutlineOpts,
+    opts: FocusOpts,
+    fixed_strings: bool,
+    pattern: String,
+    path: String,
+) -> ExitCode {
+    enum Matcher {
+        Regex(regex::Regex),
+        Literal(String),
+    }
+    impl Matcher {
+        fn is_match(&self, line: &str) -> bool {
+            match self {
+                Matcher::Regex(re) => re.is_match(line),
+                Matcher::Literal(lit) => line.contains(lit.as_str()),
+            }
+        }
+    }
+    let matcher = if fixed_strings {
+        Matcher::Literal(pattern.clone())
+    } else {
+        match regex::Regex::new(&pattern) {
+            Ok(re) => Matcher::Regex(re),
+            Err(e) => {
+                eprintln!("ERROR invalid regex `{pattern}`: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let (cfg, warning) = crate::lines::load_config();
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    let context = crate::lines::resolve_context(opts.context, cfg.find_context);
+    let (files, collect_errors) = collect_files(&[path.clone()]);
+    let mut any_failed = !collect_errors.is_empty();
+    let mut stderr_lines: Vec<String> = collect_errors;
+    let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
+    let mut any_match = false;
+    let mut searched_any = false;
+    let mut out = String::new();
+    for file in &files {
+        let (bytes, text) = match load_text_file(file, top_opts.max_file_bytes) {
+            Ok(pair) => pair,
+            Err(LoadError::Skipped(notice)) => {
+                stderr_lines.push(notice);
+                continue;
+            }
+            Err(LoadError::Failed(reason)) => {
+                any_failed = true;
+                stderr_lines.push(format!("ERROR {file} {reason}"));
+                continue;
+            }
+        };
+        searched_any = true;
+        let lines = crate::rules::normalize_lines(&text);
+        let total = lines.len();
+        let matches: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| matcher.is_match(l))
+            .map(|(i, _)| i + 1)
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        any_match = true;
+        let match_set: HashSet<usize> = matches.iter().copied().collect();
+        for (lo, hi) in crate::lines::merge_windows(&matches, context, total) {
+            let in_window: Vec<usize> =
+                matches.iter().copied().filter(|n| *n >= lo && *n <= hi).collect();
+            let label = crate::lines::label_for(&in_window);
+            out.push_str(&crate::lines::render_block(file, &label, &lines, lo, hi, &match_set));
+        }
+        if opts.showrest {
+            out.push_str(&showrest_outline(file, &bytes, &text, top_opts, &profiles, &match_set));
+        }
+    }
+    if !out.is_empty() {
+        print_stdout(&out);
+    }
+    for line in stderr_lines {
+        eprintln!("{line}");
+    }
+    if !any_match {
+        if searched_any {
+            println!("rrg: no matches for '{pattern}' in {path}");
+        }
+        return ExitCode::from(1);
     }
     if any_failed {
         ExitCode::from(1)
