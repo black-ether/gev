@@ -1,0 +1,788 @@
+=== [1] c redis/src/networking.c id=11 fn L93-103 :: void linkClient(client *c) {
+  -- start --
+      90         zfree(o);
+      91     }
+      92     
+      93 >>> /* This function links the client to the global linked list of clients.
+      94      * unlinkClient() does the opposite, among other things. */
+      95     void linkClient(client *c) {
+  -- end --
+     101         uint64_t id = htonu64(c->id);
+     102         raxInsert(server.clients_index,(unsigned char*)&id,sizeof(id),c,NULL);
+     103 >>> }
+     104     
+     105     /* Initialize client authentication state.
+     106      */
+
+=== [2] c redis/tests/modules/usercall.c id=7 fn L74-90 :: int get_acl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+  -- start --
+      71         return REDISMODULE_OK;
+      72     }
+      73     
+      74 >>> int get_acl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+      75         REDISMODULE_NOT_USED(argv);
+      76     
+  -- end --
+      88     
+      89         return REDISMODULE_OK;
+      90 >>> }
+      91     
+      92     /* Sets the context user via SetContextUser, retrieves it via GetContextUser,
+      93      * then returns the ACL string of that user. Tests SetContextUser + GetContextUser. */
+
+=== [3] c redis/src/connection.c id=13 fn L176-190 :: int connTypeProcessPendingData(struct aeEventLoop *el) {
+  -- start --
+     173         return ret;
+     174     }
+     175     
+     176 >>> /* walk all the connection types and process pending data for each connection type */
+     177     int connTypeProcessPendingData(struct aeEventLoop *el) {
+     178         ConnectionType *ct;
+  -- end --
+     188     
+     189         return ret;
+     190 >>> }
+     191     
+     192     sds getListensInfoString(sds info) {
+     193         for (int j = 0; j < CONN_TYPE_MAX; j++) {
+
+=== [4] c redis/src/cluster_asm.c id=25 fn L446-457 :: int asmTaskStateToEvent(asmTask *task) {
+  -- start --
+     443         zfree(task);
+     444     }
+     445     
+     446 >>> /* Convert the task state to the corresponding event. */
+     447     int asmTaskStateToEvent(asmTask *task) {
+     448         if (task->operation == ASM_IMPORT) {
+  -- end --
+     455             else return ASM_EVENT_MIGRATE_STARTED;
+     456         }
+     457 >>> }
+     458     
+     459     /* Serialize ASM task information into a string for transmission to replicas.
+     460      * Format: "task_id:source_node:dest_node:operation:state:slot_ranges"
+
+=== [5] c redis/src/evict.c id=25 fn L453-465 :: static int evictionTimeProc(
+  -- start --
+     450      * eviction cycles until the "maxmemory" condition has resolved or there are no
+     451      * more evictable items.  */
+     452     static int isEvictionProcRunning = 0;
+     453 >>> static int evictionTimeProc(
+     454             struct aeEventLoop *eventLoop, long long id, void *clientData) {
+     455         UNUSED(eventLoop);
+  -- end --
+     463         isEvictionProcRunning = 0;
+     464         return AE_NOMORE;
+     465 >>> }
+     466     
+     467     void startEvictionTimeProc(void) {
+     468         if (!isEvictionProcRunning) {
+
+=== [6] c redis/modules/vector-sets/expr.c id=44 fn L750-882 :: int exprRun(exprstate *es, char *json, size_t json_len) {
+  -- start --
+     747     
+     748     #include "fastjson.c" // JSON parser implementation used by exprRun().
+     749     
+     750 >>> /* Execute the compiled expression program. Returns 1 if the final stack value
+     751      * evaluates to true, 0 otherwise. Also returns 0 if any selector callback
+     752      * fails. */
+  -- end --
+     880         exprTokenRelease(final);
+     881         return retval;
+     882 >>> }
+     883     
+     884     /* ============================ Simple test main ============================ */
+     885     
+
+=== [7] go task/taskfile/ast/vars.go id=4 fn L25-35 :: func NewVars(els ...*VarElement) *Vars {
+  -- start --
+      22     	VarElement orderedmap.Element[string, Var]
+      23     )
+      24     
+      25 >>> // NewVars creates a new instance of Vars and initializes it with the provided
+      26     // set of elements, if any. The elements are added in the order they are passed.
+      27     func NewVars(els ...*VarElement) *Vars {
+  -- end --
+      33     	}
+      34     	return vars
+      35 >>> }
+      36     
+      37     // Len returns the number of variables in the Vars map.
+      38     func (vars *Vars) Len() int {
+
+=== [8] go task/internal/templater/templater.go id=5 method L30-32 :: func (r *Cache) Err() error {
+  -- start --
+      27     	r.cacheMap = r.Vars.ToCacheMap()
+      28     }
+      29     
+      30 >>> func (r *Cache) Err() error {
+      31     	return r.err
+      32     }
+  -- end --
+      30     func (r *Cache) Err() error {
+      31     	return r.err
+      32 >>> }
+      33     
+      34     func ResolveRef(ref string, cache *Cache) any {
+      35     	// If there is already an error, do nothing
+
+=== [9] go task/internal/logger/logger.go id=23 method L147-157 :: func (l *Logger) FOutf(w io.Writer, color Color, s string, args ...any) {
+  -- start --
+     144     	l.FOutf(l.Stdout, color, s, args...)
+     145     }
+     146     
+     147 >>> // FOutf prints stuff to the given writer.
+     148     func (l *Logger) FOutf(w io.Writer, color Color, s string, args ...any) {
+     149     	if len(args) == 0 {
+  -- end --
+     155     	print := color()
+     156     	print(w, s, args...)
+     157 >>> }
+     158     
+     159     // VerboseOutf prints stuff to STDOUT if verbose mode is enabled.
+     160     func (l *Logger) VerboseOutf(color Color, s string, args ...any) {
+
+=== [10] go task/experiments/experiments.go id=12 fn L71-76 :: func getFilePath(filename, dir string) string {
+  -- start --
+      68     	return os.Getenv(envName)
+      69     }
+      70     
+      71 >>> func getFilePath(filename, dir string) string {
+      72     	if dir != "" {
+      73     		return filepath.Join(dir, filename)
+  -- end --
+      74     	}
+      75     	return filename
+      76 >>> }
+      77     
+      78     func readDotEnv(dir string) {
+      79     	env, err := godotenv.Read(getFilePath(".env", dir))
+
+=== [11] go task/task_test.go id=60 method L405-407 :: func (fct fileContentTest) name(file string) string {
+  -- start --
+     402     	Files      map[string]string
+     403     }
+     404     
+     405 >>> func (fct fileContentTest) name(file string) string {
+     406     	return fmt.Sprintf("target=%q,file=%q", fct.Target, file)
+     407     }
+  -- end --
+     405     func (fct fileContentTest) name(file string) string {
+     406     	return fmt.Sprintf("target=%q,file=%q", fct.Target, file)
+     407 >>> }
+     408     
+     409     func (fct fileContentTest) Run(t *testing.T) {
+     410     	t.Helper()
+
+=== [12] go task/experiments/experiment.go id=11 method L90-95 :: func (x Experiment) String() string {
+  -- start --
+      87     	return nil
+      88     }
+      89     
+      90 >>> func (x Experiment) String() string {
+      91     	if x.Enabled() {
+      92     		return fmt.Sprintf("on (%d)", x.Value)
+  -- end --
+      93     	}
+      94     	return "off"
+      95 >>> }
+
+=== [13] javascript preact/test/browser/lifecycles/componentWillUnmount.test.jsx id=17 method L54-56 :: componentWillUnmount() {
+  -- start --
+      51     
+      52     		it('should only remove dom after componentWillUnmount was called', () => {
+      53     			class Foo extends Component {
+      54 >>> 				componentWillUnmount() {
+      55     					expect(document.getElementById('foo')).to.not.equal(null);
+      56     				}
+  -- end --
+      54     				componentWillUnmount() {
+      55     					expect(document.getElementById('foo')).to.not.equal(null);
+      56 >>> 				}
+      57     
+      58     				render() {
+      59     					return <div id="foo" />;
+
+=== [14] javascript preact/test/browser/keys.test.jsx id=265 class L1442-1459 :: class App extends Component {
+  -- start --
+    1439     			}
+    1440     		}
+    1441     
+    1442 >>> 		class App extends Component {
+    1443     			render() {
+    1444     				const { todos } = this.props;
+  -- end --
+    1457     				);
+    1458     			}
+    1459 >>> 		}
+    1460     
+    1461     		// Both rows expanded
+    1462     		render(
+
+=== [15] javascript preact/test/browser/context.test.jsx id=43 method L191-193 :: render() {
+  -- start --
+     188     			getChildContext() {
+     189     				return { innerContext };
+     190     			}
+     191 >>> 			render() {
+     192     				return <InnerMost />;
+     193     			}
+  -- end --
+     191     			render() {
+     192     				return <InnerMost />;
+     193 >>> 			}
+     194     		}
+     195     
+     196     		class InnerMost extends Component {
+
+=== [16] javascript preact/test/browser/lifecycles/componentDidCatch.test.jsx id=223 method L1008-1011 :: componentDidCatch(error) {
+  -- start --
+    1005     
+    1006     		it('should bubble on repeated errors', () => {
+    1007     			class Adapter extends Component {
+    1008 >>> 				componentDidCatch(error) {
+    1009     					// Try to handle the error
+    1010     					this.setState({ error });
+  -- end --
+    1009     					// Try to handle the error
+    1010     					this.setState({ error });
+    1011 >>> 				}
+    1012     				render() {
+    1013     					// But fail at doing so
+    1014     					if (this.state.error) {
+
+=== [17] javascript preact/hooks/test/browser/useImperativeHandle.test.jsx id=10 fn L41-51 :: function Comp() {
+  -- start --
+      38     		let ref;
+      39     		const unmount = vi.fn();
+      40     
+      41 >>> 		function Comp() {
+      42     			useImperativeHandle(
+      43     				r => {
+  -- end --
+      49     			);
+      50     			return <p>Test</p>;
+      51 >>> 		}
+      52     
+      53     		render(<Comp />, scratch);
+      54     		expect(ref).to.have.property('test');
+
+=== [18] javascript preact/test/browser/lifecycles/shouldComponentUpdate.test.jsx id=24 method L100-102 :: shouldComponentUpdate() {
+  -- start --
+      97     			);
+      98     
+      99     			class Bailout extends Component {
+     100 >>> 				shouldComponentUpdate() {
+     101     					return false;
+     102     				}
+  -- end --
+     100     				shouldComponentUpdate() {
+     101     					return false;
+     102 >>> 				}
+     103     
+     104     				render() {
+     105     					return <Inner />;
+
+=== [19] python flask/tests/test_basic.py id=102 fn L796-811 :: def test_teardown_request_handler_debug_mode(app, client):
+  -- start --
+     793         assert len(called) == 1
+     794     
+     795     
+     796 >>> def test_teardown_request_handler_debug_mode(app, client):
+     797         called = []
+     798     
+  -- end --
+     809         assert rv.status_code == 200
+     810         assert b"Response" in rv.data
+     811 >>>     assert len(called) == 1
+     812     
+     813     
+     814     def test_teardown_request_handler_error(app, client):
+
+=== [20] python flask/src/flask/sansio/scaffold.py id=18 fn L295-301 :: def get(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]:
+  -- start --
+     292     
+     293             return self.route(rule, methods=[method], **options)
+     294     
+     295 >>>     @setupmethod
+     296         def get(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]:
+     297             """Shortcut for :meth:`route` with ``methods=["GET"]``.
+  -- end --
+     299             .. versionadded:: 2.0
+     300             """
+     301 >>>         return self._method_route("GET", rule, options)
+     302     
+     303         @setupmethod
+     304         def query(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]:
+
+=== [21] python flask/tests/test_reqctx.py id=4 fn L29-43 :: def test_teardown_with_previous_exception(app):
+  -- start --
+      26         assert buffer == [None]
+      27     
+      28     
+      29 >>> def test_teardown_with_previous_exception(app):
+      30         buffer = []
+      31     
+  -- end --
+      41         with app.test_request_context():
+      42             assert buffer == []
+      43 >>>     assert buffer == [None]
+      44     
+      45     
+      46     def test_teardown_with_handled_exception(app):
+
+=== [22] python flask/tests/test_blueprints.py id=82 fn L525-527 :: def boolean_4(value):
+  -- start --
+     522         def boolean_3(value):
+     523             return isinstance(value, bool)
+     524     
+     525 >>>     @bp.app_template_test(name="my_boolean_custom_name_2")
+     526         def boolean_4(value):
+     527             return isinstance(value, bool)
+  -- end --
+     525         @bp.app_template_test(name="my_boolean_custom_name_2")
+     526         def boolean_4(value):
+     527 >>>         return isinstance(value, bool)
+     528     
+     529         app.register_blueprint(bp, url_prefix="/py")
+     530         assert "is_boolean" in app.jinja_env.tests.keys()
+
+=== [23] python redis/modules/vector-sets/tests/dimension_max_limit.py id=7 class L27-47 :: class DimensionMaxLimitVaddAboveLimit(TestCase):
+  -- start --
+      24             assert result == 1, "VADD with dimension at the limit should succeed"
+      25     
+      26     
+      27 >>> class DimensionMaxLimitVaddAboveLimit(TestCase):
+      28         def getname(self):
+      29             return "[regression] VADD VALUES dim > MAX_DIM rejected"
+  -- end --
+      45                 # parseVector returns NULL so caller uses the generic invalid spec error
+      46                 assert "invalid vector specification" in str(e), (
+      47 >>>                 f"Expected invalid vector specification error, got: {e}")
+      48     
+      49     
+      50     class DimensionMaxLimitVsimAtLimit(TestCase):
+
+=== [24] python redis/tools/array-bench.py id=21 fn L270-287 :: def print_dataset_summary(self) -> None:
+  -- start --
+     267                 payload += self.resp(["ARMSET", key, *pairs])
+     268             return bytes(payload)
+     269     
+     270 >>>     def print_dataset_summary(self) -> None:
+     271             summary = {
+     272                 "bench:array:dense:num": {
+  -- end --
+     285             print("dataset:")
+     286             for key, info in summary.items():
+     287 >>>             print(f"  {key}: count={info['count']} len={info['len']}")
+     288     
+     289         def selected_workloads(self) -> list[Workload]:
+     290             workloads = self.workloads()
+
+=== [25] ruby redis/src/redis-trib.rb id=6 method L44-84 :: def parse_options(cmd)
+  -- start --
+      41         "fix" => {"timeout" => 0},
+      42     }
+      43     
+      44 >>> def parse_options(cmd)
+      45         cmd = cmd.downcase
+      46         idx = 0
+  -- end --
+      82     
+      83         return options,args
+      84 >>> end
+      85     
+      86     def command_example(cmd, args, opts)
+      87         cmd = "redis-cli --cluster #{cmd}"
+
+=== [26] ruby redis/utils/generate-module-api-doc.rb id=8 method L125-131 :: def is_section_doc(src, i)
+  -- start --
+     122         return heading.gsub(' -- ', ' – ')
+     123     end
+     124     
+     125 >>> # Returns true if the line is the start of a generic documentation section. Such
+     126     # section must start with the # symbol, i.e. a markdown heading, on the first or
+     127     # the second line.
+  -- end --
+     129         return src[i] =~ /^\/\*\*? \#/ ||
+     130                (src[i] =~ /^\/\*/ && src[i+1] =~ /^ ?\* \#/)
+     131 >>> end
+     132     
+     133     def is_func_line(src, i)
+     134       line = src[i]
+
+=== [27] ruby redis/utils/hyperloglog/hll-gnuplot-graph.rb id=3 method L15-43 :: def run_experiment(r,seed,max,step)
+  -- start --
+      12     require 'redis'
+      13     require 'digest/sha1'
+      14     
+      15 >>> # Generate an array of [cardinality,relative_error] pairs
+      16     # in the 0 - max range, with the specified step.
+      17     #
+  -- end --
+      41         end
+      42         samples
+      43 >>> end
+      44     
+      45     def filter_samples(numsets,max,step,filter)
+      46         r = Redis.new
+
+=== [28] ruby ripgrep/pkg/brew/ripgrep-bin.rb id=1 class L1-23 :: class RipgrepBin < Formula
+  -- start --
+       1 >>> class RipgrepBin < Formula
+       2       version '16.0.0'
+       3       desc "Recursively search directories for a regex pattern."
+  -- end --
+      21         zsh_completion.install "complete/_rg"
+      22       end
+      23 >>> end
+
+=== [29] ruby redis/utils/redis-sha1.rb id=3 method L18-49 :: def redisSha1(opts={})
+  -- start --
+      15     require 'redis'
+      16     require 'digest/sha1'
+      17     
+      18 >>> def redisSha1(opts={})
+      19         sha1=""
+      20         r = Redis.new(opts)
+  -- end --
+      47         }
+      48         sha1
+      49 >>> end
+      50     
+      51     host = ARGV[0] || "127.0.0.1"
+      52     port = ARGV[1] || "6379"
+
+=== [30] ruby redis/utils/lru/test-lru.rb id=3 method L7-185 :: def testit(filename)
+  -- start --
+       4     $runs = []; # Remember the error rate of each run for average purposes.
+       5     $o = {};    # Options set parsing arguments
+       6     
+       7 >>> def testit(filename)
+       8         r = Redis.new
+       9         r.config("SET","maxmemory","2000000")
+  -- end --
+     183         f.write(html)
+     184         f.close
+     185 >>> end
+     186     
+     187     def print_avg
+     188         avg = ($runs.reduce {|a,b| a+b}) / $runs.length
+
+=== [31] rust ripgrep/crates/core/flags/defs.rs id=672 impl L4642-4671 :: impl Flag for NoConfig {
+  -- start --
+    4639     #[derive(Debug)]
+    4640     struct NoConfig;
+    4641     
+    4642 >>> impl Flag for NoConfig {
+    4643         fn is_switch(&self) -> bool {
+    4644             true
+  -- end --
+    4669             Ok(())
+    4670         }
+    4671 >>> }
+    4672     
+    4673     #[cfg(test)]
+    4674     #[test]
+
+=== [32] rust ripgrep/crates/ignore/src/walk.rs id=9 fn L60-63 :: pub fn metadata(&self) -> Result<Metadata, Error> {
+  -- start --
+      57             self.dent.is_stdin()
+      58         }
+      59     
+      60 >>>     /// Return the metadata for the file that this entry points to.
+      61         pub fn metadata(&self) -> Result<Metadata, Error> {
+      62             self.dent.metadata()
+  -- end --
+      61         pub fn metadata(&self) -> Result<Metadata, Error> {
+      62             self.dent.metadata()
+      63 >>>     }
+      64     
+      65         /// Return the file type for the file that this entry points to.
+      66         ///
+
+=== [33] rust ripgrep/crates/searcher/src/testutil.rs id=3 struct L24-28 :: pub(crate) struct RegexMatcher {
+  -- start --
+      21     /// this optimization is detected automatically by inspecting and possibly
+      22     /// modifying the regex itself.)
+      23     #[derive(Clone, Debug)]
+      24 >>> pub(crate) struct RegexMatcher {
+      25         regex: Regex,
+      26         line_term: Option<LineTerminator>,
+  -- end --
+      26         line_term: Option<LineTerminator>,
+      27         every_line_is_candidate: bool,
+      28 >>> }
+      29     
+      30     impl RegexMatcher {
+      31         /// Create a new regex matcher.
+
+=== [34] rust ripgrep/crates/printer/src/json.rs id=24 fn L501-520 :: pub fn sink<'s, M: Matcher>(
+  -- start --
+     498             JSONBuilder::new().build(wtr)
+     499         }
+     500     
+     501 >>>     /// Return an implementation of `Sink` for the JSON printer.
+     502         ///
+     503         /// This does not associate the printer with a file path, which means this
+  -- end --
+     518                 stats: Stats::new(),
+     519             }
+     520 >>>     }
+     521     
+     522         /// Return an implementation of `Sink` associated with a file path.
+     523         ///
+
+=== [35] rust ripgrep/crates/printer/src/standard.rs id=75 fn L954-970 :: fn sink_fast(&self) -> io::Result<()> {
+  -- start --
+     951             }
+     952         }
+     953     
+     954 >>>     /// Print matches (limited to one line) quickly by avoiding the detection
+     955         /// of each individual match in the lines reported in the given
+     956         /// `SinkMatch`.
+  -- end --
+     968             )?;
+     969             self.write_line(self.sunk.bytes())
+     970 >>>     }
+     971     
+     972         /// Print matches (possibly spanning more than one line) quickly by
+     973         /// avoiding the detection of each individual match in the lines reported
+
+=== [36] rust ripgrep/crates/ignore/src/incremental.rs id=39 fn L582-600 :: fn normalize_absolute(path: &Path) -> Option<PathBuf> {
+  -- start --
+     579         }
+     580     }
+     581     
+     582 >>> /// Return a lexically normalized absolute representation of `path`.
+     583     ///
+     584     /// This collapses `.` and `..`, but intentionally does not canonicalize or
+  -- end --
+     598         }
+     599         Some(normalized)
+     600 >>> }
+     601     
+     602     #[cfg(test)]
+     603     mod tests {
+
+=== [37] shell ripgrep/ci/utils.sh id=9 fn L72-77 :: is_x86_64() {
+  -- start --
+      69         esac
+      70     }
+      71     
+      72 >>> is_x86_64() {
+      73         case "$(architecture)" in
+      74           amd64) return 0 ;;
+  -- end --
+      75           *)          return 1 ;;
+      76         esac
+      77 >>> }
+      78     
+      79     is_arm() {
+      80         case "$(architecture)" in
+
+=== [38] shell task/website/src/public/install.sh id=7 fn L97-103 :: adjust_format() {
+  -- start --
+      94       TAG="$REALTAG"
+      95       VERSION=${TAG#v}
+      96     }
+      97 >>> adjust_format() {
+      98       # change format (tar.gz or zip) based on OS
+      99       case ${OS} in
+  -- end --
+     101       esac
+     102       true
+     103 >>> }
+     104     adjust_os() {
+     105       # adjust archive name based on OS
+     106       true
+
+=== [39] shell task/install-task.sh id=25 fn L211-229 :: uname_arch_check() {
+  -- start --
+     208       log_crit "uname_os_check '$(uname -s)' got converted to '$os' which is not a GOOS value. Please file bug at https://github.com/client9/shlib"
+     209       return 1
+     210     }
+     211 >>> uname_arch_check() {
+     212       arch=$(uname_arch)
+     213       case "$arch" in
+  -- end --
+     227       log_crit "uname_arch_check '$(uname -m)' got converted to '$arch' which is not a GOARCH value.  Please file bug report at https://github.com/client9/shlib"
+     228       return 1
+     229 >>> }
+     230     untar() {
+     231       tarball=$1
+     232       case "${tarball}" in
+
+=== [40] shell redis/scripts/lib/manifest.sh id=10 fn L171-180 :: cloned_modules() {
+  -- start --
+     168       fi
+     169     }
+     170     
+     171 >>> cloned_modules() {
+     172       local cloned=""
+     173       local name
+  -- end --
+     178       done
+     179       printf '%s\n' "$cloned" | manifest_join_words
+     180 >>> }
+     181     
+     182     # Echo the resolved module list given user input + the set of cloned modules.
+     183     # Special tokens:
+
+=== [41] shell redis/scripts/sync-redis-conf.sh id=7 fn L50-60 :: resolve_so_path() {
+  -- start --
+      47     INSTALL_MODE=0
+      48     [ -n "$PREFIX" ] && INSTALL_MODE=1
+      49     
+      50 >>> # Translate a manifest `loadmodule:` value into the path written to the
+      51     # generated conf:
+      52     #   install mode   →  $PREFIX/<basename>   (PREFIX = installed modules dir)
+  -- end --
+      58       fi
+      59       printf '%s\n' "$1"
+      60 >>> }
+      61     
+      62     # Mirror DOCKER_STRICT semantics from
+      63     # modules/docker-install-bundled-module-deps.sh so all boolean-ish env vars
+
+=== [42] shell task/testdata/completion/run.sh id=13 fn L88-92 :: run() { # LABEL COMMAND...
+  -- start --
+      85       fails=$((fails + 1))
+      86     fi
+      87     
+      88 >>> run() { # LABEL COMMAND...
+      89       echo "== $1 =="
+      90       "${@:2}" || fails=$((fails + 1))
+  -- end --
+      90       "${@:2}" || fails=$((fails + 1))
+      91       echo
+      92 >>> }
+      93     run_if() { # BIN LABEL COMMAND...
+      94       if command -v "$1" >/dev/null 2>&1; then run "${@:2}"; else skip "$2"; fi
+      95     }
+
+=== [43] typescript preact/src/internal.d.ts id=6 type L56-62 :: export type ComponentChild =
+  -- start --
+      53     	): void;
+      54     }
+      55     
+      56 >>> export type ComponentChild =
+      57     	| VNode<any>
+      58     	| string
+  -- end --
+      60     	| boolean
+      61     	| null
+      62 >>> 	| undefined;
+      63     export type ComponentChildren = ComponentChild[] | ComponentChild;
+      64     
+      65     export interface FunctionComponent<P = {}> extends preact.FunctionComponent<P> {
+
+=== [44] typescript preact/src/index.d.ts id=21 interface L108-111 :: export interface ComponentConstructor<P = {}, S = {}> extends ComponentClass<
+  -- start --
+     105     	): Partial<S> | null;
+     106     	getDerivedStateFromError?(error: any): Partial<S> | null;
+     107     }
+     108 >>> export interface ComponentConstructor<P = {}, S = {}> extends ComponentClass<
+     109     	P,
+     110     	S
+  -- end --
+     109     	P,
+     110     	S
+     111 >>> > {}
+     112     
+     113     // Type alias for a component instance considered generally, whether stateless or stateful.
+     114     export type AnyComponent<P = {}, S = {}> =
+
+=== [45] typescript preact/src/dom.d.ts id=167 interface L3228-3255 :: export interface MTableMathMLAttributes<
+  -- start --
+    3225     	superscriptshift?: Signalish<string | undefined>;
+    3226     }
+    3227     
+    3228 >>> export interface MTableMathMLAttributes<
+    3229     	T extends EventTarget
+    3230     > extends MathMLAttributes<T> {
+  -- end --
+    3253     	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#width */
+    3254     	width?: Signalish<string | undefined>;
+    3255 >>> }
+    3256     
+    3257     export interface MTdMathMLAttributes<
+    3258     	T extends EventTarget
+
+=== [46] typescript preact/src/jsx.d.ts id=13 interface L265-269 :: export interface IntrinsicElements
+  -- start --
+     262     		wbr: preact.WbrHTMLAttributes<HTMLElement>;
+     263     	}
+     264     
+     265 >>> 	export interface IntrinsicElements
+     266     		extends
+     267     			IntrinsicSVGElements,
+  -- end --
+     267     			IntrinsicSVGElements,
+     268     			IntrinsicMathMLElements,
+     269 >>> 			IntrinsicHTMLElements {}
+     270     }
+
+=== [47] typescript preact/debug/src/internal.d.ts id=6 interface L28-46 :: export interface DevtoolData {
+  -- start --
+      25     
+      26     export type NodeType = 'Composite' | 'Native' | 'Wrapper' | 'Text';
+      27     
+      28 >>> export interface DevtoolData {
+      29     	nodeType: NodeType;
+      30     	// Component type
+  -- end --
+      44     	actualStartTime: number;
+      45     	treeBaseDuration: number;
+      46 >>> }
+      47     
+      48     export type EventType =
+      49     	| 'unmount'
+
+=== [48] typescript task/website/.vitepress/config.ts id=5 fn L42-77 :: function buildBlogSidebar() {
+  -- start --
+      39     
+      40     const docsSidebar = isLatest ? latestSidebar : nextSidebar;
+      41     
+      42 >>> // Builds the "/blog/" sidebar from each blog post's frontmatter.
+      43     function buildBlogSidebar() {
+      44       const blogDir = resolve(__dirname, `../src/${channel}/blog`);
+  -- end --
+      75           items
+      76         }));
+      77 >>> }
+      78     
+      79     // Ports are the ones the dev tasks bind to; keep them in sync with
+      80     // website/Taskfile.yml. DOCS_LOCAL is set by those tasks alone, so a build can
+
+=== [49] javascript preact/test/browser/lifecycles/componentDidCatch.test.jsx id=119 method L462-466 :: render() {
+  -- start --
+     459     					componentDidMount();
+     460     				}
+     461     
+     462 >>> 				render() {
+     463     					childRenders++;
+     464     					if (!this.state.tick) this.setState({ tick: 1 });
+  -- end --
+     464     					if (!this.state.tick) this.setState({ tick: 1 });
+     465     					return null;
+     466 >>> 				}
+     467     			}
+     468     
+     469     			function Parent() {
+
+=== [50] c redis/src/gcra.c id=5 fn L70-243 :: void gcraCommand(client *c) {
+  -- start --
+      67      *
+      68      * (ASCII art adapted from https://brandur.org/rate-limiting). */
+      69     
+      70 >>> /* GCRA key max_burst tokens_per_period period [TOKENS count]
+      71      *
+      72      * key: Key related to specific rate limiting case
+  -- end --
+     241         addReplyLongLong(c, retry_after_s);
+     242         addReplyLongLong(c, reset_after_s);
+     243 >>> }
+     244     
+     245     /* GCRASETVALUE key tat
+     246      *

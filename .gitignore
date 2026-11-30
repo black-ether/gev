@@ -10,3 +10,4 @@ fuzz/artifacts/
 # of cloned repos. Added 2026-11-30 during the persistence check.
 .tmp/
 eval/corpus/
+eval/models/
