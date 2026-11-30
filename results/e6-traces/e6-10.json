@@ -1,0 +1,58 @@
+{
+ "qid": "e6-10",
+ "split": "dev",
+ "type": "where",
+ "query": "Where is isObjectRepresentableAsLongLong defined?",
+ "gt": "redis/src/object.c#72",
+ "tokens": {
+  "outline": 12058.5,
+  "ctags": 4100.2,
+  "first50": 3251.2,
+  "whole": 69746.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/object.c#72",
+   "redis/src/object.c#71",
+   "redis/src/object.c#14",
+   "redis/src/object.c#105",
+   "redis/src/object.c#25"
+  ],
+  "ctags": [
+   "redis/src/object.c#72",
+   "redis/src/object.c#71",
+   "redis/src/object.c#90",
+   "redis/src/object.c#24",
+   "redis/src/object.c#92"
+  ],
+  "first50": [
+   "redis/src/t_set.c#5",
+   "redis/src/object.c#6",
+   "redis/src/cluster_slot_stats.h#6",
+   "redis/src/object.c#3",
+   "redis/src/object.c#1"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

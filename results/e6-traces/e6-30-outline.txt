@@ -1,0 +1,327 @@
+Query: Where is authCommand defined?
+
+redis/src/acl.c#1 header /* L1-11
+redis/src/acl.c#2 imports #include "server.h" L13-17
+redis/src/acl.c#3 comment /* ============================================================================= L19-21
+redis/src/acl.c#4 code rax *Users; /* Table mapping usernames to user structures. */ L23-23
+redis/src/acl.c#5 code user *DefaultUser; /* Global reference to the default user. L25-28
+redis/src/acl.c#6 struct typedef struct aclUserConfigEntry { L30-35
+redis/src/acl.c#7 code list *UsersToLoad; /* Pending startup users, applied after modules are loaded. L37-38
+redis/src/acl.c#8 code list *ACLLog; /* Our security log, the user is able to inspect that L40-41
+redis/src/acl.c#9 code (4 items) long long ACLLogEntryCount = 0; /* Number of ACL log entries created */ L43-49
+redis/src/acl.c#10 struct struct ACLCategoryItem { L51-81
+redis/src/acl.c#11 code static struct ACLCategoryItem *ACLCommandCategories = NULL; L83-84
+redis/src/acl.c#12 fn int ACLAddCommandCategory(const char *name, uint64_t flag) { L86-105 // Implements the ability to add to the list of ACL categories at runtime.
+redis/src/acl.c#13 fn void ACLInitCommandCategories(void) { L107-115 // Initializes ACLCommandCategories with default ACL categories and allocates space for new ACL categories.
+redis/src/acl.c#14 fn void ACLCleanupCategoriesOnFailure(size_t num_acl_categories_added) { L117-129 // This function removes the specified number of categories from the trailing end of the `ACLCommandCategories` array.
+redis/src/acl.c#15 struct struct ACLUserFlag { L131-142
+redis/src/acl.c#16 struct struct ACLSelectorFlags { L144-153
+redis/src/acl.c#17 code /* ACL selectors are private and not exposed outside of acl.c. */ L155-183
+redis/src/acl.c#18 code void ACLResetFirstArgsForCommand(aclSelector *selector, unsigned long id); L185-189
+redis/src/acl.c#19 code /* The length of the string representation of a hashed password. */ L191-192
+redis/src/acl.c#20 comment /* ============================================================================= L194-196
+redis/src/acl.c#21 fn int time_independent_strcmp(char *a, char *b, int len) { L198-209 // Return zero if strings are the same, non-zero if they are not.
+redis/src/acl.c#22 fn sds ACLHashPassword(unsigned char *cleartext, size_t len) { L211-228 // Given an SDS string, returns the SHA256 hex representation as a new SDS string.
+redis/src/acl.c#23 fn int ACLCheckPasswordHash(unsigned char *hash, int hashlen) { L230-247 // Given a hash and the hash length, returns C_OK if it is a valid password hash, or C_ERR otherwise.
+redis/src/acl.c#24 comment /* ============================================================================= L249-251
+redis/src/acl.c#25 fn int ACLStringHasSpaces(const char *s, size_t len) { L253-263 // Return 1 if the specified string contains spaces or null characters.
+redis/src/acl.c#26 fn uint64_t ACLGetCommandCategoryFlagByName(const char *name) { L265-274 // Given the category name the command returns the corresponding flag, or zero if there is no match.
+redis/src/acl.c#27 fn int ACLListMatchLoadedUser(void *definition, void *user) { L276-280 // Match a queued user definition by the username in its first rule.
+redis/src/acl.c#28 fn int ACLListMatchSds(void *a, void *b) { L282-286 // Method for passwords/pattern comparison used for the user->passwords list so that we can search for items with listSearchKey().
+redis/src/acl.c#29 fn void ACLListFreeSds(void *item) { L288-291 // Method to free list elements from ACL users password/patterns lists.
+redis/src/acl.c#30 fn void *ACLListDupSds(void *item) { L293-296 // Method to duplicate list elements from ACL users password/patterns lists.
+redis/src/acl.c#31 code /* Structure used for handling key patterns with different key L298-303
+redis/src/acl.c#32 fn keyPattern *ACLKeyPatternCreate(sds pattern, int flags) { L305-311 // Create a new key pattern.
+redis/src/acl.c#33 fn void ACLKeyPatternFree(keyPattern *pattern) { L313-317 // Free a key pattern and internal structures.
+redis/src/acl.c#34 fn int ACLListMatchKeyPattern(void *a, void *b) { L319-323 // Method for passwords/pattern comparison used for the user->passwords list so that we can search for items with listSearchKey().
+redis/src/acl.c#35 fn void ACLListFreeKeyPattern(void *item) { L325-328 // Method to free list elements from ACL users password/patterns lists.
+redis/src/acl.c#36 fn void *ACLListDupKeyPattern(void *item) { L330-334 // Method to duplicate list elements from ACL users password/patterns lists.
+redis/src/acl.c#37 fn sds sdsCatPatternString(sds base, keyPattern *pat) { L336-349 // Append the string representation of a key pattern onto the provided base string.
+redis/src/acl.c#38 fn aclSelector *ACLCreateSelector(int flags) { L351-370 // Create an empty selector with the provided set of initial flags.
+redis/src/acl.c#39 fn void ACLFreeSelector(aclSelector *selector) { L372-379 // Cleanup the provided selector, including all interior structures.
+redis/src/acl.c#40 fn aclSelector *ACLCopySelector(aclSelector *src) { L381-401 // Create an exact copy of the provided selector.
+redis/src/acl.c#41 fn void ACLListFreeSelector(void *a) { L403-406 // List method for freeing a selector
+redis/src/acl.c#42 fn void *ACLListDuplicateSelector(void *src) { L408-411 // List method for duplicating a selector
+redis/src/acl.c#43 fn aclSelector *ACLUserGetRootSelector(user *u) { L413-421 // All users have an implicit root selector which provides backwards compatibility to the old ACLs- permissions.
+redis/src/acl.c#44 fn user *ACLCreateUser(const char *name, size_t namelen) { L423-450 // Create a new user with the specified name, store it in the list of users (the Users global radix tree), and returns a reference to the structure representing the user.
+redis/src/acl.c#45 fn user *ACLCreateUnlinkedUser(void) { L452-467 // This function should be called when we need an unlinked "fake" user we can use in order to validate ACL rules or for other similar reasons.
+redis/src/acl.c#46 fn void ACLFreeUser(user *u) { L469-480 // Release the memory used by the user structure.
+redis/src/acl.c#47 fn void ACLFreeUserGeneric(void *u) { L482-485 // Generic version of ACLFreeUser.
+redis/src/acl.c#48 fn void ACLFreeUserAndKillClients(user *u) { L487-510 // When a user is deleted we need to cycle the active connections in order to kill all the pending ones that are authenticated with such user.
+redis/src/acl.c#49 fn void ACLCopyUser(user *dst, user *src) { L512-529 // Copy the user ACL rules from the source user 'src' to the destination user 'dst' so that at the end of the process they'll have exactly the same rules (but the names will continue to be the original ones).
+redis/src/acl.c#50 fn void clientSetUser(client *c, user *new_user, int auth_changed) { L531-551 // Set the user that client 'c' is authenticated as, performing any necessary bookkeeping for the switch.
+redis/src/acl.c#51 fn int ACLGetCommandBitCoordinates(uint64_t id, uint64_t *word, uint64_t *bit) { L553-564 // Given a command ID, this function set by reference 'word' and 'bit' so that user->allowed_commands[word] will address the right word where the corresponding bit for the provided ID is stored, and so that user->allowed_commands[word]&bit will identify that specific bit.
+redis/src/acl.c#52 fn int ACLGetSelectorCommandBit(const aclSelector *selector, unsigned long id) { L566-577 // Check if the specified command bit is set for the specified user.
+redis/src/acl.c#53 fn int ACLSelectorCanExecuteFutureCommands(aclSelector *selector) { L579-584 // When +@all or allcommands is given, we set a reserved bit as well that we can later test, to see if the user has the right to execute "future commands", that is, commands loaded later via modules.
+redis/src/acl.c#54 fn void ACLSetSelectorCommandBit(aclSelector *selector, unsigned long id, int value) { L586-600 // Set the specified command bit for the specified user to 'value' (0 or 1).
+redis/src/acl.c#55 fn void ACLSelectorRemoveCommandRule(aclSelector *selector, sds new_rule) { L602-647 // Remove a rule from the retained command rules.
+redis/src/acl.c#56 fn void ACLUpdateCommandRules(aclSelector *selector, const char *rule, int allow) { L649-659 // This function is responsible for updating the command_rules struct so that relative ordering of commands and categories is maintained and can be reproduced without loss.
+redis/src/acl.c#57 fn void ACLChangeSelectorPerm(aclSelector *selector, struct redisCommand *cmd, int allow) { L661-677 // This function is used to allow/block a specific command.
+redis/src/acl.c#58 fn void ACLSetSelectorCommandBitsForCategory(dict *commands, aclSelector *selector, uint64_t cflag, int value) { L679-699 // This is like ACLSetSelectorCommandBit(), but instead of setting the specified ID, it will check all the commands in the category specified as argument, and will set all the bits corresponding to such commands to the specified value.
+redis/src/acl.c#59 fn void ACLRecomputeCommandBitsFromCommandRulesAllUsers(void) { L701-737 // This function is responsible for recomputing the command bits for all selectors of the existing users.
+redis/src/acl.c#60 fn int ACLSetSelectorCategory(aclSelector *selector, const char *category, int allow) { L739-748
+redis/src/acl.c#61 fn void ACLCountCategoryBitsForCommands(dict *commands, aclSelector *selector, unsigned long *on, unsigned long *off, uint64_t cflag) { L750-767
+redis/src/acl.c#62 fn int ACLCountCategoryBitsForSelector(aclSelector *selector, unsigned long *on, unsigned long *off, L769-782 // Return the number of commands allowed (on) and denied (off) for the user 'u' in the subset of commands flagged with the specified category name.
+redis/src/acl.c#63 fn sds ACLDescribeSelectorCommandRules(aclSelector *selector) { L784-844 // This function returns an SDS string representing the specified selector ACL rules related to command execution, in the same format you could set them back using ACL SETUSER.
+redis/src/acl.c#64 fn sds ACLDescribeSelector(aclSelector *selector) { L846-881
+redis/src/acl.c#65 fn robj *ACLDescribeUser(user *u) { L883-934 // This is similar to ACLDescribeSelectorCommandRules(), however instead of describing just the user command rules, everything is described: user flags, keys, passwords and finally the command rules obtained via the ACLDescribeSelectorCommandRules() function.
+redis/src/acl.c#66 fn struct redisCommand *ACLLookupCommand(const char *name) { L936-945 // Get a command from the original command table, that is not affected by the command renaming operations: we base all the ACL work from that table, so that ACLs are valid regardless of command renaming.
+redis/src/acl.c#67 fn void ACLResetFirstArgsForCommand(aclSelector *selector, unsigned long id) { L947-956 // Flush the array of allowed first-args for the specified user and command ID.
+redis/src/acl.c#68 fn void ACLResetFirstArgs(aclSelector *selector) { L958-972 // Flush the entire table of first-args.
+redis/src/acl.c#69 fn void ACLAddAllowedFirstArg(aclSelector *selector, unsigned long id, const char *sub) { L974-1002 // Add a first-arg to the list of subcommands for the user 'u' and the command id specified.
+redis/src/acl.c#70 fn aclSelector *aclCreateSelectorFromOpSet(const char *opset, size_t opsetlen) { L1004-1029 // Create an ACL selector from the given ACL operations, which should be a list of space separate ACL operations that starts and ends with parentheses.
+redis/src/acl.c#71 fn int ACLSetSelector(aclSelector *selector, const char* op, size_t oplen) { L1031-1243 // Set a selector's properties with the provided 'op'.
+  redis/src/acl.c#72 part 1/2 /* Set a selector's properties with the provided 'op'. L1031-1137
+  redis/src/acl.c#73 part 2/2 } else { L1138-1243
+redis/src/acl.c#74 fn int ACLSetUser(user *u, const char *op, ssize_t oplen) { L1245-1411 // Set user properties according to the string "op".
+  redis/src/acl.c#75 part 1/2 /* Set user properties according to the string "op". The following L1245-1328
+  redis/src/acl.c#76 part 2/2 atomicSet(u->flags, (u->flags | USER_FLAG_SANITIZE_PAYLOAD_SKIP) & ~USER_FLAG_SANITIZE_PAYLOAD); L1329-1411
+redis/src/acl.c#77 fn const char *ACLSetUserStringError(void) { L1413-1443 // Return a description of the error that occurred in ACLSetUser() according to the errno value set by the function on error.
+redis/src/acl.c#78 fn user *ACLCreateDefaultUser(void) { L1445-1454 // Create the default user, this has special permissions.
+redis/src/acl.c#79 fn void ACLInit(void) { L1456-1464 // Initialization of the ACL subsystem.
+redis/src/acl.c#80 fn int ACLCheckUserCredentials(robj *username, robj *password) { L1466-1506 // Check the username and password pair and return C_OK if they are valid, otherwise C_ERR is returned and errno is set to: EINVAL: if the username-password do not match.
+redis/src/acl.c#81 fn void addAuthErrReply(client *c, robj *err) { L1508-1517 // If `err` is provided, this is added as an error reply to the client.
+redis/src/acl.c#82 fn int checkPasswordBasedAuth(client *c, robj *username, robj *password) { L1519-1534 // This is like ACLCheckUserCredentials(), however if the user/pass are correct, the connection is put in authenticated state and the connection user reference is populated.
+redis/src/acl.c#83 fn int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err) { L1536-1550 // Attempt authenticating the user - first through module based authentication, and then, if needed, with normal password based authentication.
+redis/src/acl.c#84 fn unsigned long ACLGetCommandID(sds cmdname) { L1552-1586 // For ACL purposes, every user has a bitmap with the commands that such user is allowed to execute.
+redis/src/acl.c#85 fn void ACLClearCommandID(void) { L1588-1593 // Clear command id table and reset nextid to 0.
+redis/src/acl.c#86 fn user *ACLGetUserByName(const char *name, size_t namelen) { L1595-1600 // Return an username by its name, or NULL if the user does not exist.
+redis/src/acl.c#87 comment /* ============================================================================= L1602-1604
+redis/src/acl.c#88 fn static int ACLSelectorCheckKey(aclSelector *selector, const char *key, int keylen, int keyspec_flags) { L1606-1642 // Check if the key can be accessed by the selector.
+redis/src/acl.c#89 fn static int ACLSelectorHasUnrestrictedKeyAccess(aclSelector *selector, int flags) { L1644-1673 // Checks if the provided selector selector has access specified in flags to all keys in the keyspace.
+redis/src/acl.c#90 fn int ACLCheckChannelAgainstList(list *reference, const char *channel, int channellen, int is_pattern) { L1675-1700 // Checks a channel against a provided list of channels.
+redis/src/acl.c#91 code /* To prevent duplicate calls to getKeysResult, a cache is maintained L1702-1707
+redis/src/acl.c#92 fn void initACLKeyResultCache(aclKeyResultCache *cache) { L1709-1711
+redis/src/acl.c#93 fn void cleanupACLKeyResultCache(aclKeyResultCache *cache) { L1713-1715
+redis/src/acl.c#94 fn static int ACLSelectorCheckCmd(aclSelector *selector, struct redisCommand *cmd, robj **argv, int argc, int *keyidxptr, aclKeyResultCache *cache) { L1717-1793 // Check if the command is ready to be executed according to the ACLs associated with the specified selector.
+redis/src/acl.c#95 fn int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags) { L1795-1817 // Check if the key can be accessed by the client according to the ACLs associated with the specified user according to the keyspec access flags.
+redis/src/acl.c#96 fn int ACLUserHasUnrestrictedKeyAccess(user *u, int flags) { L1819-1839 // Return 1 if user 'u' has unrestricted access (per the keyspec 'flags', e.g.
+redis/src/acl.c#97 fn int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct redisCommand *cmd, robj **argv, int argc, int flags) { L1841-1872 // Checks if the user can execute the given command with the added restriction it must also have the access specified in flags to any key in the key space.
+redis/src/acl.c#98 fn int ACLUserCheckChannelPerm(user *u, sds channel, int is_pattern) { L1874-1899 // Check if the channel can be accessed by the client according to the ACLs associated with the specified user.
+redis/src/acl.c#99 fn int ACLCheckAllUserCommandPerm(user *u, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *key_result, int *idxptr) { L1901-1957 // Lower level API that checks if a specified user is able to execute a given command.
+redis/src/acl.c#100 fn int ACLCheckAllPerm(client *c, pendingCommand *pcmd, int *idxptr) { L1959-1971 // High level API for checking if a client can execute the queued up command.
+redis/src/acl.c#101 fn list *getUpcomingChannelList(user *new, user *original) { L1973-2028 // If 'new' can access all channels 'original' could then return NULL; Otherwise return a list of channels that the new user can access
+redis/src/acl.c#102 fn static int ACLShouldKillPubsubClient(client *c, user *owner, list *upcoming) { L2030-2036 // Return 1 if the client holds a subscription created under `owner` that is no longer in `owner`'s upcoming channel list (i.e.
+redis/src/acl.c#103 fn static void ACLKillPubsubClientsIfNeeded(user *new, user *original) { L2038-2069 // Check if the user's existing pub/sub clients violate the ACL pub/sub permissions specified via the upcoming argument, and kill them if so.
+redis/src/acl.c#104 comment /* ============================================================================= L2071-2073
+redis/src/acl.c#105 fn sds *ACLMergeSelectorArguments(sds *argv, int argc, int *merged_argc, int *invalid_idx) { L2076-2127 // Selector definitions should be sent as a single argument, however we will be lenient and try to find selector definitions spread across multiple arguments since it makes for a simpler user experience for ACL SETUSER as well as when loading from conf files.
+redis/src/acl.c#106 fn sds ACLStringSetUser(user *u, sds username, sds *argv, int argc) { L2129-2195 // takes an acl string already split on spaces and adds it to the given user if the user object is NULL, will create a user with the given username Returns an error as an sds string if the ACL string is not parsable
+redis/src/acl.c#107 fn int ACLAppendUserForLoading(sds *argv, int argc, int *argc_err, configSource source) { L2197-2264 // Given an argument vector describing a user in the form: user <username> ...
+redis/src/acl.c#108 fn int ACLLoadConfiguredUsers(void) { L2266-2313 // This function will load the configured users appended to the server configuration via ACLAppendUserForLoading().
+redis/src/acl.c#109 fn aclLoadOwnerStatus pubsubACLLoadResolveOwner(user *owner, rax *old_users, L2315-2347 // Resolve `owner` (a stamped provenance user*, or a client's current user) to its pre-load (*old_out) and post-load (*new_out) objects.
+redis/src/acl.c#110 fn sds ACLLoadFromFile(const char *filename) { L2349-2613 // This function loads the ACL from the specified filename: every line is validated and should be either empty, a comment, or in the format used to specify users in the redis.conf configuration or in the ACL file, that is: user <username> ...
+  redis/src/acl.c#111 part 1/2 /* This function loads the ACL from the specified filename: every line L2349-2481
+  redis/src/acl.c#112 part 2/2 errors = sdscatprintf(errors, L2482-2613
+redis/src/acl.c#113 fn int ACLSaveToFile(const char *filename) { L2615-2693 // Generate a copy of the ACLs currently in memory in the specified filename.
+redis/src/acl.c#114 fn void ACLLoadUsersAtStartup(void) { L2695-2726 // This function is called once the server is already running, modules are loaded, and we are ready to start, in order to load the ACLs either from the pending list of users defined in redis.conf, or from the ACL file.
+redis/src/acl.c#115 comment /* ============================================================================= L2728-2730
+redis/src/acl.c#116 code #define ACL_LOG_GROUPING_MAX_TIME_DELTA 60000 L2732-2732
+redis/src/acl.c#117 struct typedef struct ACLLogEntry { L2734-2746 // This structure defines an entry inside the ACL log.
+redis/src/acl.c#118 fn int ACLLogMatchEntry(ACLLogEntry *a, ACLLogEntry *b) { L2748-2760 // This function will check if ACL entries 'a' and 'b' are similar enough that we should actually update the existing entry in our ACL log instead of creating a new one.
+redis/src/acl.c#119 fn void ACLFreeLogEntry(void *leptr) { L2762-2769 // Release an ACL log entry.
+redis/src/acl.c#120 fn void ACLUpdateInfoMetrics(int reason){ L2771-2786 // Update the relevant counter by the reason
+redis/src/acl.c#121 fn static void trimACLLogEntriesToMaxLen(void) { L2788-2795
+redis/src/acl.c#122 fn void addACLLogEntry(client *c, int reason, int context, int argpos, sds username, sds object) { L2797-2885 // Adds a new entry in the ACL log, making sure to delete the old entry if we reach the maximum length allowed for the log.
+redis/src/acl.c#123 fn sds getAclErrorMessage(int acl_res, user *user, struct redisCommand *cmd, sds errored_val, int verbose) { L2887-2908
+redis/src/acl.c#124 comment /* ============================================================================= L2910-2912
+redis/src/acl.c#125 fn void aclCatWithFlags(client *c, dict *commands, uint64_t cflag, int *arraylen) { L2914-2931 // ACL CAT category
+redis/src/acl.c#126 fn int aclAddReplySelectorDescription(client *c, aclSelector *s) { L2933-2978 // Add the formatted response from a single selector to the ACL GETUSER response.
+redis/src/acl.c#127 fn void aclCommand(client *c) { L2980-3322 // ACL -- show and modify the configuration of ACL users.
+  redis/src/acl.c#128 part 1/3 /* ACL -- show and modify the configuration of ACL users. L2980-3094
+  redis/src/acl.c#129 part 2/3 setDeferredMapLen(c, slen, sfields); L3095-3208
+  redis/src/acl.c#130 part 3/3 addReplyArrayLen(c,count); L3209-3322
+redis/src/acl.c#131 fn void addReplyCommandCategories(client *c, struct redisCommand *cmd) { L3324-3334
+redis/src/acl.c#132 fn static void internalAuth(client *c) { L3336-3366 // When successful, initiates an internal connection, that is able to execute internal commands (see CMD_INTERNAL).
+redis/src/acl.c#133 fn void authCommand(client *c) { L3368-3419 // AUTH <password> AUTH <username> <password> (Redis >= 6.0 form) When the user is omitted it means that we are trying to authenticate against the default user.
+redis/src/acl.c#134 fn void ACLUpdateDefaultUserPassword(sds password) { L3421-3432 // Set the password for the "default" ACL user.
+redis/src/redis-benchmark.c#1 header /* Redis benchmark utility. L1-9
+redis/src/redis-benchmark.c#2 imports #include "fmacros.h" L11-28
+redis/src/redis-benchmark.c#3 code #ifdef USE_OPENSSL L29-33
+redis/src/redis-benchmark.c#4 imports #include "adlist.h" L34-41
+redis/src/redis-benchmark.c#5 code #define UNUSED(V) ((void) V) L43-52
+redis/src/redis-benchmark.c#6 code #define CLIENT_GET_EVENTLOOP(c) \ L54-55
+redis/src/redis-benchmark.c#7 code struct benchmarkThread; L57-59
+redis/src/redis-benchmark.c#8 struct static struct config { L61-108
+redis/src/redis-benchmark.c#9 struct typedef struct _client { L110-130
+redis/src/redis-benchmark.c#10 comment /* Threads. */ L132-132
+redis/src/redis-benchmark.c#11 struct typedef struct benchmarkThread { L134-138
+redis/src/redis-benchmark.c#12 struct typedef struct clusterNode { L140-159 // Cluster.
+redis/src/redis-benchmark.c#13 struct typedef struct redisConfig { L161-164
+redis/src/redis-benchmark.c#14 code /* Prototypes */ L166-182
+redis/src/redis-benchmark.c#15 code /* Dict callbacks */ L184-186
+redis/src/redis-benchmark.c#16 fn static long long ustime(void) { L188-197 // Implementation
+redis/src/redis-benchmark.c#17 fn static long long mstime(void) { L199-201
+redis/src/redis-benchmark.c#18 fn static uint64_t dictSdsHash(const void *key) { L203-205
+redis/src/redis-benchmark.c#19 fn static int dictSdsKeyCompare(dictCmpCache *cache, const void *key1, const void *key2) L207-216
+redis/src/redis-benchmark.c#20 fn static redisContext *getRedisContext(const char *ip, int port, L218-274
+redis/src/redis-benchmark.c#21 fn static redisConfig *getRedisConfig(const char *ip, int port, L278-329
+redis/src/redis-benchmark.c#22 fn static void freeRedisConfig(redisConfig *cfg) { L330-334
+redis/src/redis-benchmark.c#23 fn static void freeClient(client c) { L336-359
+redis/src/redis-benchmark.c#24 fn static void freeAllClients(void) { L361-369
+redis/src/redis-benchmark.c#25 fn static void resetClient(client c) { L371-378
+redis/src/redis-benchmark.c#26 fn static void randomizeClientKey(client c) { L380-396
+redis/src/redis-benchmark.c#27 fn static void setClusterKeyHashTag(client c) { L398-421
+redis/src/redis-benchmark.c#28 fn static void clientDone(client c) { L423-442
+redis/src/redis-benchmark.c#29 code REDIS_NO_SANITIZE_MSAN("memory") L444-444
+redis/src/redis-benchmark.c#30 fn static void readHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L445-556
+redis/src/redis-benchmark.c#31 fn static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L558-613
+redis/src/redis-benchmark.c#32 fn static client createClient(char *cmd, size_t len, client from, int thread_id) { L615-827 // Create a benchmark client, configured to send the command passed as 'cmd' of 'len' bytes.
+  redis/src/redis-benchmark.c#33 part 1/2 /* Create a benchmark client, configured to send the command passed as 'cmd' of L615-721
+  redis/src/redis-benchmark.c#34 part 2/2 (int)sdslen(config.input_dbnumstr),config.input_dbnumstr); L722-827
+redis/src/redis-benchmark.c#35 fn static void createMissingClients(client c) { L829-843
+redis/src/redis-benchmark.c#36 fn static void showLatencyReport(void) { L845-949
+redis/src/redis-benchmark.c#37 fn static void initBenchmarkThreads(void) { L951-959
+redis/src/redis-benchmark.c#38 fn static void startBenchmarkThreads(void) { L961-972
+redis/src/redis-benchmark.c#39 fn static void benchmark(const char *title, char *cmd, int len) { L974-1010
+redis/src/redis-benchmark.c#40 comment /* Thread functions. */ L1012-1012
+redis/src/redis-benchmark.c#41 fn static benchmarkThread *createBenchmarkThread(int index) { L1014-1021
+redis/src/redis-benchmark.c#42 fn static void freeBenchmarkThread(benchmarkThread *thread) { L1023-1026
+redis/src/redis-benchmark.c#43 fn static void freeBenchmarkThreads(void) { L1028-1036
+redis/src/redis-benchmark.c#44 fn static void *execBenchmarkThread(void *ptr) { L1038-1042
+redis/src/redis-benchmark.c#45 comment /* Cluster helper functions. */ L1044-1044
+redis/src/redis-benchmark.c#46 fn static clusterNode *createClusterNode(char *ip, int port) { L1046-1065
+redis/src/redis-benchmark.c#47 fn static void freeClusterNode(clusterNode *node) { L1067-1086
+redis/src/redis-benchmark.c#48 fn static void freeClusterNodes(void) { L1088-1096
+redis/src/redis-benchmark.c#49 fn static clusterNode **addClusterNode(clusterNode *node) { L1098-1105
+redis/src/redis-benchmark.c#50 fn static int fetchClusterConfiguration(void) { L1107-1274 // TODO: This should be refactored to use CLUSTER SLOTS, the migrating/importing information is anyway not used.
+  redis/src/redis-benchmark.c#51 part 1/2 /* TODO: This should be refactored to use CLUSTER SLOTS, the migrating/importing L1107-1190
+  redis/src/redis-benchmark.c#52 part 2/2 goto cleanup; L1191-1274
+redis/src/redis-benchmark.c#53 fn static int fetchClusterSlotsConfiguration(client c) { L1276-1366 // Request the current cluster slots configuration by calling CLUSTER SLOTS and atomically update the slots after a successful reply.
+redis/src/redis-benchmark.c#54 fn static void updateClusterSlotsConfiguration(void) { L1368-1387 // Atomically update the new slots configuration.
+redis/src/redis-benchmark.c#55 fn static void genBenchmarkRandomData(char *data, int count) { L1389-1398 // Generate random data for redis benchmark.
+redis/src/redis-benchmark.c#56 fn int parseOptions(int argc, char **argv) { L1400-1689 // Returns number of consumed options.
+  redis/src/redis-benchmark.c#57 part 1/2 /* Returns number of consumed options. */ L1400-1544
+  redis/src/redis-benchmark.c#58 part 2/2 if (lastarg) goto invalid; L1545-1689
+redis/src/redis-benchmark.c#59 fn int showThroughput(struct aeEventLoop *eventLoop, long long id, void *clientData) { L1691-1735
+redis/src/redis-benchmark.c#60 fn int test_is_selected(const char *name) { L1737-1749 // Return true if the named test was selected using the -t command line switch, or if all the tests are selected (no -t passed by user).
+redis/src/redis-benchmark.c#61 fn int main(int argc, char **argv) { L1751-2112
+  redis/src/redis-benchmark.c#62 part 1/3 int main(int argc, char **argv) { L1751-1871
+  redis/src/redis-benchmark.c#63 part 2/3 if (node->redis_config == NULL) { L1872-1992
+  redis/src/redis-benchmark.c#64 part 3/3 free(cmd); L1993-2112
+redis/tests/modules/moduleconfigstwo.c#1 imports #include "redismodule.h" L1-2
+redis/tests/modules/moduleconfigstwo.c#2 code /* Second module configs module, for testing. L4-6
+redis/tests/modules/moduleconfigstwo.c#3 fn int getBoolConfigCommand(const char *name, void *privdata) { L8-14
+redis/tests/modules/moduleconfigstwo.c#4 fn int setBoolConfigCommand(const char *name, int new, void *privdata, RedisModuleString **err) { L16-24
+redis/tests/modules/moduleconfigstwo.c#5 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L26-39 // No arguments are expected
+redis/modules/vector-sets/fastjson.c#1 header /* Ultra‑lightweight top‑level JSON field extractor. L1-36
+redis/modules/vector-sets/fastjson.c#2 imports #include <ctype.h> L38-39
+redis/modules/vector-sets/fastjson.c#3 code // Forward declarations. L41-43
+redis/modules/vector-sets/fastjson.c#4 fn static int jsonIsNumberChar(int c) { L45-49 // Similar to ctype.h isdigit() but covers the whole JSON number charset, including exp form.
+redis/modules/vector-sets/fastjson.c#5 comment /* ========================== Fast skipping of JSON ========================= L51-58
+redis/modules/vector-sets/fastjson.c#6 fn static inline void jsonSkipWhiteSpaces(const char **p, const char *end) { L60-63 // Advance *p consuming all the spaces.
+redis/modules/vector-sets/fastjson.c#7 fn static int jsonSkipString(const char **p, const char *end) { L65-82 // Advance *p past a JSON string.
+redis/modules/vector-sets/fastjson.c#8 fn static int jsonSkipBracketed(const char **p, const char *end, L84-125 // Skip an array or object generically using depth counter.
+redis/modules/vector-sets/fastjson.c#9 fn static int jsonSkipLiteral(const char **p, const char *end, const char *lit) { L127-134 // Skip a single JSON literal (true, null, ...) starting at *p.
+redis/modules/vector-sets/fastjson.c#10 fn static int jsonSkipNumber(const char **p, const char *end) { L136-145 // Skip number, don't check that number format is correct, just consume number-alike characters.
+redis/modules/vector-sets/fastjson.c#11 fn static int jsonSkipValue(const char **p, const char *end) { L147-160 // Skip any JSON value.
+redis/modules/vector-sets/fastjson.c#12 comment /* =========================== JSON to exprtoken ============================ L162-165
+redis/modules/vector-sets/fastjson.c#13 fn static exprtoken *jsonParseStringToken(const char **p, const char *end) { L167-212
+redis/modules/vector-sets/fastjson.c#14 fn static exprtoken *jsonParseNumberToken(const char **p, const char *end) { L214-243
+redis/modules/vector-sets/fastjson.c#15 fn static exprtoken *jsonParseLiteralToken(const char **p, const char *end, const char *lit, int type, double num) { L245-269
+redis/modules/vector-sets/fastjson.c#16 fn static exprtoken *jsonParseArrayToken(const char **p, const char *end) { L271-331
+redis/modules/vector-sets/fastjson.c#17 fn static exprtoken *jsonParseValueToken(const char **p, const char *end) { L333-353 // Turn a JSON value into an expr token.
+redis/modules/vector-sets/fastjson.c#18 comment /* ============================== Fast key seeking ========================== */ L355-355
+redis/modules/vector-sets/fastjson.c#19 fn static const char *jsonSeekField(const char *json, const char *end, L357-428 // Finds the start of the value for a given field key within a JSON object.
+redis/modules/vector-sets/fastjson.c#20 fn exprtoken *jsonExtractField(const char *json, size_t json_len, L430-442 // This is the only real API that this file conceptually exports (it is inlined, actually).
+redis/src/fwtree.c#1 header /* L1-10
+redis/src/fwtree.c#2 imports #include "server.h" L12-16
+redis/src/fwtree.c#3 struct struct _fenwickTree { L18-23
+redis/src/fwtree.c#4 fn fenwickTree *fwTreeCreate(int sizeBits) { L25-34 // Create a new Fenwick tree with 2^sizeBits elements (all initialized to 0)
+redis/src/fwtree.c#5 fn void fwTreeDestroy(fenwickTree *ft) { L36-40
+redis/src/fwtree.c#6 fn unsigned long long fwTreePrefixSum(fenwickTree *ft, int idx) { L42-56 // Query cumulative sum from index 0 to idx (inclusive, 0-based)
+redis/src/fwtree.c#7 fn void fwTreeUpdate(fenwickTree *ft, int idx, long long delta) { L58-74 // Update the tree by adding delta to the element at idx (0-based)
+redis/src/fwtree.c#8 fn int fwTreeFindIndex(fenwickTree *ft, unsigned long long target) { L76-103 // Find the 0-based index where the cumulative sum first reaches or exceeds target.
+redis/src/fwtree.c#9 fn int fwTreeFindFirstNonEmpty(fenwickTree *ft) { L105-109 // Find the first non-empty index (equivalent to fwTreeFindIndex(ft, 1))
+redis/src/fwtree.c#10 fn int fwTreeFindNextNonEmpty(fenwickTree *ft, int idx) { L111-122 // Find the next non-empty index after idx (0-based).
+redis/src/fwtree.c#11 fn void fwTreeClear(fenwickTree *ft) { L124-129 // Clear all values in the tree
+redis/src/fwtree.c#12 code #ifdef REDIS_TEST L131-132
+redis/src/fwtree.c#13 code #define TEST(name) printf("%s\n", name); L134-134
+redis/src/fwtree.c#14 fn int fwtreeTest(int argc, char *argv[], int flags) { L136-235
+redis/src/fwtree.c#15 code #endif L237-237
+redis/src/script.h#1 header /* L1-8
+redis/src/script.h#2 code #ifndef __SCRIPT_H_ L10-11
+redis/src/script.h#3 comment /* L13-29
+redis/src/script.h#4 code /* L31-38
+redis/src/script.h#5 code /* runCtx flags */ L40-48
+redis/src/script.h#6 struct struct scriptRunCtx { L50-59
+redis/src/script.h#7 code /* Scripts flags */ L61-67
+redis/src/script.h#8 struct typedef struct scriptFlag { L69-73 // Defines a script flags
+redis/src/script.h#9 code extern scriptFlag scripts_flags_def[]; L75-75
+redis/src/script.h#10 code void luaEnvInit(void); L77-93
+redis/src/script.h#11 code #endif /* __SCRIPT_H_ */ L95-95
+redis/src/memory_prefetch.c#1 header /* L1-16
+redis/src/memory_prefetch.c#2 imports #include "memory_prefetch.h" L18-20
+redis/src/memory_prefetch.c#3 comment /* -------------------------------------------------------------------------- L22-24
+redis/src/memory_prefetch.c#4 struct typedef struct dictPrefetcher { L26-40 // dictPrefetcher drives a batch of dict lookups, each one a dictPrefetchState advanced by dictPrefetchNext() (see dict.c), yielding to the next in-flight lookup each time a prefetch is issued — so one lookup's memory stall overlaps another's work.
+redis/src/memory_prefetch.c#5 fn static inline void dictPrefetchAdvance(dictPrefetcher *p, void *addr) { L42-47 // Issue a software prefetch for `addr`, then yield to the next lookup by advancing the cursor.
+redis/src/memory_prefetch.c#6 fn static inline void dictPrefetchMarkDone(dictPrefetcher *p) { L49-52
+redis/src/memory_prefetch.c#7 fn static inline dictPrefetchState *dictPrefetchNextInFlight(dictPrefetcher *p) { L54-61 // Return the next in-flight lookup that still needs work, or NULL if all done.
+redis/src/memory_prefetch.c#8 fn static void dictPrefetcherInit(dictPrefetcher *p, size_t max_keys) { L63-68 // Allocate the per-key lookup array.
+redis/src/memory_prefetch.c#9 fn static void dictPrefetcherFree(dictPrefetcher *p) { L70-74
+redis/src/memory_prefetch.c#10 fn static void dictPrefetcherReset(dictPrefetcher *p, dict **dicts, void **keys, size_t nkeys) { L76-90 // Configure the prefetcher for a single batch and seed every lookup's starting state.
+redis/src/memory_prefetch.c#11 fn static void dictPrefetcherRun(dictPrefetcher *p) { L92-114 // Drive the prefetch state machine across all dict lookups until every lookup is done.
+redis/src/memory_prefetch.c#12 fn void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys) { L116-157 // Intra-command prefetch API dictPrefetchKeys() allows a single multi-key command (e.g.
+redis/src/memory_prefetch.c#13 comment /* -------------------------------------------------------------------------- L159-161
+redis/src/memory_prefetch.c#14 struct typedef struct PrefetchCommandsBatch { L163-174 // PrefetchCommandsBatch structure holds the state of the current batch of client commands being processed.
+redis/src/memory_prefetch.c#15 code static PrefetchCommandsBatch *batch = NULL; L176-176
+redis/src/memory_prefetch.c#16 fn void freePrefetchCommandsBatch(void) { L178-190
+redis/src/memory_prefetch.c#17 fn void prefetchCommandsBatchInit(void) { L192-211
+redis/src/memory_prefetch.c#18 fn void onMaxBatchSizeChange(void) { L213-221
+redis/src/memory_prefetch.c#19 fn void resetCommandsBatch(void) { L223-238
+redis/src/memory_prefetch.c#20 fn int determinePrefetchCount(int len) { L240-254 // Prefetching in very small batches tends to be ineffective because the technique relies on a small gap—typically a few CPU cycles—between issuing the prefetch and performing the actual memory access.
+redis/src/memory_prefetch.c#21 fn void prefetchCommands(void) { L256-308 // Prefetch command-related data: 1.
+redis/src/memory_prefetch.c#22 fn int addCommandToBatch(client *c) { L310-364 // Adds the client's command to the current batch.
+redis/utils/tracking_collisions.c#1 header /* This is a small program used in order to understand the collision rate L1-25
+redis/utils/tracking_collisions.c#2 imports #include <stdlib.h> L27-32
+redis/utils/tracking_collisions.c#3 code #define TABLE_SIZE (1<<24) L34-35
+redis/utils/tracking_collisions.c#4 fn uint64_t crc64Hash(char *key, size_t len) { L37-39
+redis/utils/tracking_collisions.c#5 fn uint64_t sha1Hash(char *key, size_t len) { L41-51
+redis/utils/tracking_collisions.c#6 fn unsigned long testHashingFunction(uint64_t (*hash)(char *, size_t)) { L53-73 // Test the hashing function provided as callback and return the number of collisions found.
+redis/utils/tracking_collisions.c#7 fn int main(void) { L75-79
+redis/tests/modules/testrdb.c#1 imports #include "redismodule.h" L1-4
+redis/tests/modules/testrdb.c#2 code /* Module configuration, save aux or not? */ L6-12
+redis/tests/modules/testrdb.c#3 code /* Registered type */ L14-15
+redis/tests/modules/testrdb.c#4 code /* Global values to store and persist to aux */ L17-19
+redis/tests/modules/testrdb.c#5 code /* Global values used to keep aux from db being loaded (in case of async_loading) */ L21-23
+redis/tests/modules/testrdb.c#6 code /* Indicates whether there is an async replication in progress. L25-27
+redis/tests/modules/testrdb.c#7 code int n_aux_load_called = 0; L29-29
+redis/tests/modules/testrdb.c#8 fn void replAsyncLoadCallback(RedisModuleCtx *ctx, RedisModuleEvent e, uint64_t sub, void *data) L31-68
+redis/tests/modules/testrdb.c#9 fn void *testrdb_type_load(RedisModuleIO *rdb, int encver) { L70-87
+redis/tests/modules/testrdb.c#10 fn void testrdb_type_save(RedisModuleIO *rdb, void *value) { L89-95
+redis/tests/modules/testrdb.c#11 fn void testrdb_aux_save(RedisModuleIO *rdb, int when) { L97-116
+redis/tests/modules/testrdb.c#12 fn int testrdb_aux_load(RedisModuleIO *rdb, int encver, int when) { L118-169
+redis/tests/modules/testrdb.c#13 fn void testrdb_type_free(void *value) { L171-174
+redis/tests/modules/testrdb.c#14 fn int testrdb_set_before(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L176-189
+redis/tests/modules/testrdb.c#15 fn int testrdb_get_before(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L191-203
+redis/tests/modules/testrdb.c#16 fn int testrdb_async_loading_get_before(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L205-218 // For purpose of testing module events, expose variable state during async_loading.
+redis/tests/modules/testrdb.c#17 fn int testrdb_set_after(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L220-233
+redis/tests/modules/testrdb.c#18 fn int testrdb_get_after(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L235-247
+redis/tests/modules/testrdb.c#19 fn int testrdb_set_key(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L249-265
+redis/tests/modules/testrdb.c#20 fn int testrdb_get_key(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L267-279
+redis/tests/modules/testrdb.c#21 fn int testrdb_get_n_aux_load_called(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L281-288
+redis/tests/modules/testrdb.c#22 fn int test2rdb_aux_load(RedisModuleIO *rdb, int encver, int when) { L290-296
+redis/tests/modules/testrdb.c#23 fn void test2rdb_aux_save(RedisModuleIO *rdb, int when) { L298-301
+redis/tests/modules/testrdb.c#24 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L303-393
+redis/tests/modules/testrdb.c#25 fn int RedisModule_OnUnload(RedisModuleCtx *ctx) { L395-405
+redis/src/setproctitle.c#1 code /* ========================================================================== L1-30
+redis/src/setproctitle.c#2 imports #include <stddef.h> /* NULL size_t */ L32-39
+redis/src/setproctitle.c#3 code #if !defined(HAVE_SETPROCTITLE) L41-47
+redis/src/setproctitle.c#4 code #if !HAVE_SETPROCTITLE L50-51
+redis/src/setproctitle.c#5 code #ifdef __GLIBC__ L53-55
+redis/src/setproctitle.c#6 code extern char **environ; L57-57
+redis/src/setproctitle.c#7 code static struct { L59-61
+redis/src/setproctitle.c#8 code /* title space available */ L63-64
+redis/src/setproctitle.c#9 code /* pointer to original nul character within base */ L66-67
+redis/src/setproctitle.c#10 code _Bool reset; L69-71
+redis/src/setproctitle.c#11 code #ifndef SPT_MIN L74-76
+redis/src/setproctitle.c#12 fn static inline size_t spt_min(size_t a, size_t b) { L78-80
+redis/src/setproctitle.c#13 fn int spt_clearenv(void) { L83-102 // For discussion on the portability of the various methods, see http://lists.freebsd.org/pipermail/freebsd-stable/2008-June/043136.html
+redis/src/setproctitle.c#14 fn static int spt_copyenv(int envc, char *oldenv[]) { L105-161
+redis/src/setproctitle.c#15 fn static int spt_copyargs(int argc, char *argv[]) { L164-179
+redis/src/setproctitle.c#16 fn void spt_init(int argc, char *argv[]) { L181-268 // Initialize and populate SPT to allow a future setproctitle() call.
+redis/src/setproctitle.c#17 code #ifndef SPT_MAXTITLE L271-273
+redis/src/setproctitle.c#18 fn void setproctitle(const char *fmt, ...) { L275-316
+redis/src/setproctitle.c#19 code #endif /* __linux || __APPLE__ */ L319-320
+redis/src/setproctitle.c#20 code #ifdef SETPROCTITLE_TEST_MAIN L322-322
+redis/src/setproctitle.c#21 fn int main(int argc, char *argv[]) { L323-330
+redis/src/setproctitle.c#22 code #endif L331-331

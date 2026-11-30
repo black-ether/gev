@@ -1,0 +1,58 @@
+{
+ "qid": "e6-09",
+ "split": "dev",
+ "type": "where",
+ "query": "Where is expand_tilde defined?",
+ "gt": "ripgrep/crates/ignore/src/gitignore.rs#53",
+ "tokens": {
+  "outline": 20397.5,
+  "ctags": 4713.2,
+  "first50": 3727.2,
+  "whole": 46945.2
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/ignore/src/gitignore.rs#72",
+   "ripgrep/crates/ignore/src/gitignore.rs#73",
+   "ripgrep/crates/ignore/src/gitignore.rs#53",
+   "ripgrep/crates/ignore/src/gitignore.rs#7",
+   "ripgrep/crates/ignore/src/gitignore.rs#8"
+  ],
+  "ctags": [
+   "ripgrep/crates/ignore/src/gitignore.rs#53",
+   "ripgrep/crates/ignore/src/gitignore.rs#72",
+   "ripgrep/crates/ignore/src/gitignore.rs#73",
+   "ripgrep/crates/ignore/src/gitignore.rs#5",
+   "ripgrep/crates/ignore/src/gitignore.rs#10"
+  ],
+  "first50": [
+   "ripgrep/crates/ignore/src/gitignore.rs#7",
+   "ripgrep/crates/ignore/src/gitignore.rs#6",
+   "ripgrep/crates/regex/src/literal.rs#2",
+   "ripgrep/crates/ignore/src/gitignore.rs#5",
+   "ripgrep/crates/core/messages.rs#3"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

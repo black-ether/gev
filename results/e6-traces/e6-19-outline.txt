@@ -1,0 +1,713 @@
+Query: How does ripgrep print a match as JSON?
+
+ripgrep/crates/printer/src/json.rs#1 imports use std::{ L1-17
+ripgrep/crates/printer/src/json.rs#2 code /// The configuration for the JSON printer. L19-24
+ripgrep/crates/printer/src/json.rs#3 struct struct Config { L25-29
+ripgrep/crates/printer/src/json.rs#4 impl impl Default for Config { L31-39
+  ripgrep/crates/printer/src/json.rs#5 fn fn default() -> Config { L32-38
+ripgrep/crates/printer/src/json.rs#7 code /// A builder for a JSON lines printer. L41-53
+ripgrep/crates/printer/src/json.rs#8 struct pub struct JSONBuilder { L54-56
+ripgrep/crates/printer/src/json.rs#9 impl impl JSONBuilder { L58-113
+  ripgrep/crates/printer/src/json.rs#10 fn pub fn new() -> JSONBuilder { L59-62 // Return a new builder for configuring the JSON printer.
+  ripgrep/crates/printer/src/json.rs#11 fn pub fn build<W: io::Write>(&self, wtr: W) -> JSON<W> { L64-71 // Create a JSON printer that writes results to the given writer.
+  ripgrep/crates/printer/src/json.rs#13 fn pub fn pretty(&mut self, yes: bool) -> &mut JSONBuilder { L73-82 // Print JSON in a pretty printed format.
+  ripgrep/crates/printer/src/json.rs#14 fn pub fn always_begin_end(&mut self, yes: bool) -> &mut JSONBuilder { L84-94 // When enabled, the `begin` and `end` messages are always emitted, even when no match is found.
+  ripgrep/crates/printer/src/json.rs#15 fn pub fn replacement( L96-112 // Set the bytes that will be used to replace each occurrence of a match found.
+ripgrep/crates/printer/src/json.rs#16 comment /// The JSON printer, which emits results in a JSON lines format. L115-485
+  ripgrep/crates/printer/src/json.rs#17 part 1/3 /// The JSON printer, which emits results in a JSON lines format. L115-238
+  ripgrep/crates/printer/src/json.rs#18 part 2/3 /// * **binary_offset** - The absolute offset in the data searched L239-362
+  ripgrep/crates/printer/src/json.rs#19 part 3/3 /// * **nanos** - A fractional part of this duration represent by nanoseconds. L363-485
+ripgrep/crates/printer/src/json.rs#20 code #[derive(Clone, Debug)] L487-487
+ripgrep/crates/printer/src/json.rs#21 struct pub struct JSON<W> { L488-492
+ripgrep/crates/printer/src/json.rs#22 impl impl<W: io::Write> JSON<W> { L494-561
+  ripgrep/crates/printer/src/json.rs#23 fn pub fn new(wtr: W) -> JSON<W> { L495-499 // Return a JSON lines printer with a default configuration that writes matches to the given writer.
+  ripgrep/crates/printer/src/json.rs#24 fn pub fn sink<'s, M: Matcher>( L501-520 // Return an implementation of `Sink` for the JSON printer.
+  ripgrep/crates/printer/src/json.rs#26 fn pub fn sink_with_path<'p, 's, M, P>( L522-546 // Return an implementation of `Sink` associated with a file path.
+  ripgrep/crates/printer/src/json.rs#28 fn fn write_message( L548-560 // Write the given message followed by a new line.
+ripgrep/crates/printer/src/json.rs#29 impl impl<W> JSON<W> { L563-580
+  ripgrep/crates/printer/src/json.rs#30 fn pub fn has_written(&self) -> bool { L564-568 // Returns true if and only if this printer has written at least one byte to the underlying writer during any of the previous searches.
+  ripgrep/crates/printer/src/json.rs#31 fn pub fn get_mut(&mut self) -> &mut W { L570-573 // Return a mutable reference to the underlying writer.
+  ripgrep/crates/printer/src/json.rs#32 fn pub fn into_inner(self) -> W { L575-579 // Consume this printer and return back ownership of the underlying writer.
+ripgrep/crates/printer/src/json.rs#33 code /// An implementation of `Sink` associated with a matcher and an optional file L582-595
+ripgrep/crates/printer/src/json.rs#34 struct pub struct JSONSink<'p, 's, M: Matcher, W> { L596-606
+ripgrep/crates/printer/src/json.rs#35 impl impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> { L608-761
+  ripgrep/crates/printer/src/json.rs#36 fn pub fn has_match(&self) -> bool { L609-616 // Returns true if and only if this printer received a match in the previous search.
+  ripgrep/crates/printer/src/json.rs#37 fn pub fn match_count(&self) -> u64 { L618-623 // Return the total number of matches reported to this sink.
+  ripgrep/crates/printer/src/json.rs#38 fn pub fn binary_byte_offset(&self) -> Option<u64> { L625-637 // If binary data was found in the previous search, this returns the offset at which the binary data was first detected.
+  ripgrep/crates/printer/src/json.rs#39 fn pub fn stats(&self) -> &Stats { L639-643 // Return a reference to the stats produced by the printer for all searches executed on this sink.
+  ripgrep/crates/printer/src/json.rs#40 fn fn record_matches( L645-680 // Execute the matcher over the given bytes and record the match locations if the current configuration demands match granularity.
+  ripgrep/crates/printer/src/json.rs#41 fn fn replace( L682-705 // If the configuration specifies a replacement, then this executes the replacement, lazily allocating memory if necessary.
+  ripgrep/crates/printer/src/json.rs#42 fn fn write_begin_message(&mut self) -> io::Result<()> { L707-716 // Write the "begin" message.
+  ripgrep/crates/printer/src/json.rs#43 fn fn write_match_messages(&mut self, mat: &SinkMatch<'_>) -> io::Result<()> { L718-760 // Write one match message per group of lines connected by a submatch.
+ripgrep/crates/printer/src/json.rs#45 impl impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> { L763-872
+  ripgrep/crates/printer/src/json.rs#46 fn fn matched( L766-785
+  ripgrep/crates/printer/src/json.rs#47 fn fn context( L787-815
+  ripgrep/crates/printer/src/json.rs#49 fn fn binary_data( L817-832
+  ripgrep/crates/printer/src/json.rs#50 fn fn begin(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> { L834-845
+  ripgrep/crates/printer/src/json.rs#51 fn fn finish( L847-871
+ripgrep/crates/printer/src/json.rs#53 enum enum SubMatches<'a> { L874-883 // SubMatches represents a set of matches in a contiguous range of bytes.
+ripgrep/crates/printer/src/json.rs#54 impl impl<'a> SubMatches<'a> { L885-939
+  ripgrep/crates/printer/src/json.rs#55 fn fn new( L886-915 // Create a new set of match ranges from a set of matches and the corresponding bytes that those matches apply to.
+  ripgrep/crates/printer/src/json.rs#58 fn fn empty() -> SubMatches<'static> { L917-920 // Create an empty set of match ranges.
+  ripgrep/crates/printer/src/json.rs#59 fn fn as_slice(&self) -> &[jsont::SubMatch<'_>] { L922-929 // Return this set of match ranges as a slice.
+  ripgrep/crates/printer/src/json.rs#60 fn fn as_mut_slice(&mut self) -> &mut [jsont::SubMatch<'a>] { L931-938 // Return this set of match ranges as a mutable slice.
+ripgrep/crates/printer/src/json.rs#61 code #[cfg(test)] L941-941
+ripgrep/crates/printer/src/json.rs#62 mod mod tests { L942-1098
+  ripgrep/crates/printer/src/json.rs#63 fn fn printer_contents(printer: &mut JSON<Vec<u8>>) -> String { L958-960
+  ripgrep/crates/printer/src/json.rs#64 fn fn binary_detection() { L963-988
+  ripgrep/crates/printer/src/json.rs#65 fn fn max_matches() { L991-1002
+  ripgrep/crates/printer/src/json.rs#66 fn fn max_matches_after_context() { L1005-1034
+  ripgrep/crates/printer/src/json.rs#67 fn fn no_match() { L1037-1047
+  ripgrep/crates/printer/src/json.rs#68 fn fn always_begin_end_no_match() { L1050-1062
+  ripgrep/crates/printer/src/json.rs#69 fn fn missing_crlf() { L1065-1097
+ripgrep/crates/cli/src/escape.rs#1 imports use std::ffi::OsStr; L1-3
+ripgrep/crates/cli/src/escape.rs#2 fn pub fn escape(bytes: &[u8]) -> String { L5-28 // Escapes arbitrary bytes into a human readable string.
+ripgrep/crates/cli/src/escape.rs#3 fn pub fn escape_os(string: &OsStr) -> String { L30-35 // Escapes an OS string into a human readable string.
+ripgrep/crates/cli/src/escape.rs#4 fn pub fn unescape(s: &str) -> Vec<u8> { L37-69 // Unescapes a string.
+ripgrep/crates/cli/src/escape.rs#5 fn pub fn unescape_os(string: &OsStr) -> Vec<u8> { L71-79 // Unescapes an OS string.
+ripgrep/crates/cli/src/escape.rs#6 code #[cfg(test)] L81-81
+ripgrep/crates/cli/src/escape.rs#7 mod mod tests { L82-159
+  ripgrep/crates/cli/src/escape.rs#8 fn fn b(bytes: &'static [u8]) -> Vec<u8> { L85-87
+  ripgrep/crates/cli/src/escape.rs#9 fn fn empty() { L90-93
+  ripgrep/crates/cli/src/escape.rs#10 fn fn backslash() { L96-99
+  ripgrep/crates/cli/src/escape.rs#11 fn fn nul() { L102-106
+  ripgrep/crates/cli/src/escape.rs#12 fn fn nl() { L109-112
+  ripgrep/crates/cli/src/escape.rs#13 fn fn tab() { L115-118
+  ripgrep/crates/cli/src/escape.rs#14 fn fn carriage() { L121-124
+  ripgrep/crates/cli/src/escape.rs#15 fn fn nothing_simple() { L127-131
+  ripgrep/crates/cli/src/escape.rs#16 fn fn nothing_hex0() { L134-138
+  ripgrep/crates/cli/src/escape.rs#17 fn fn nothing_hex1() { L141-145
+  ripgrep/crates/cli/src/escape.rs#18 fn fn nothing_hex2() { L148-152
+  ripgrep/crates/cli/src/escape.rs#19 fn fn invalid_utf8() { L155-158
+ripgrep/crates/core/main.rs#1 comment /*! L1-3
+ripgrep/crates/core/main.rs#2 imports use std::{io::Write, process::ExitCode}; L5-9
+ripgrep/crates/core/main.rs#3 code #[macro_use] L11-12
+ripgrep/crates/core/main.rs#4 code mod flags; L14-17
+ripgrep/crates/core/main.rs#5 code // Since Rust no longer uses jemalloc by default, ripgrep will, by default, L19-40
+ripgrep/crates/core/main.rs#6 fn fn main() -> ExitCode { L42-66 // Then, as it was, then again it will be.
+ripgrep/crates/core/main.rs#7 fn fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<ExitCode> { L68-101 // The main entry point for ripgrep.
+ripgrep/crates/core/main.rs#8 fn fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> { L103-155 // The top-level entry point for single-threaded search.
+ripgrep/crates/core/main.rs#9 fn fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> { L157-241 // The top-level entry point for multi-threaded search.
+ripgrep/crates/core/main.rs#10 fn fn files(args: &HiArgs) -> anyhow::Result<bool> { L243-273 // The top-level entry point for file listing without searching.
+ripgrep/crates/core/main.rs#11 fn fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> { L275-338 // The top-level entry point for multi-threaded file listing without searching.
+ripgrep/crates/core/main.rs#12 fn fn types(args: &HiArgs) -> anyhow::Result<ExitCode> { L340-360 // The top-level entry point for `--type-list`.
+ripgrep/crates/core/main.rs#13 fn fn generate(mode: crate::flags::GenerateMode) -> anyhow::Result<ExitCode> { L362-382 // Implements ripgrep's "generate" modes.
+ripgrep/crates/core/main.rs#14 fn fn special(mode: crate::flags::SpecialMode) -> anyhow::Result<ExitCode> { L384-417 // Implements ripgrep's "special" modes.
+ripgrep/crates/core/main.rs#15 fn fn eprint_nothing_searched() { L419-433 // Prints a heuristic error messages when nothing is searched.
+ripgrep/crates/core/main.rs#16 fn fn print_stats<W: Write>( L435-496 // Prints the statistics given to the writer given.
+ripgrep/tests/input.rs#1 code use crate::util::{Dir, TestCommand, sort_lines}; L1-1
+ripgrep/tests/input.rs#2 comment This file tests for ripgrep's handling of input sources L3-5
+ripgrep/tests/input.rs#3 comment Tests for correct usage L7-7
+ripgrep/tests/input.rs#4 code rgtest!(positional_args, |dir: Dir, mut cmd: TestCommand| { L9-16
+  ripgrep/tests/input.rs#5 code dir.create("foo", "match"); L10-15
+ripgrep/tests/input.rs#6 code rgtest!(in_terminated, |dir: Dir, mut cmd: TestCommand| { L18-26
+  ripgrep/tests/input.rs#7 code dir.create("input", "foo\nbar\r\nbaz\n"); // Tests both LF and CRLF L19-25
+ripgrep/tests/input.rs#8 code rgtest!(in0_terminated, |dir: Dir, mut cmd: TestCommand| { L28-36
+  ripgrep/tests/input.rs#9 code dir.create("input", "foo\x00bar\x00baz\x00"); L29-35
+ripgrep/tests/input.rs#10 code rgtest!(in_unterminated, |dir: Dir, mut cmd: TestCommand| { L38-46
+  ripgrep/tests/input.rs#11 code dir.create("input", "foo\nbar\r\nbaz"); // Tests both LF and CRLF L39-45
+ripgrep/tests/input.rs#12 code rgtest!(in0_unterminated, |dir: Dir, mut cmd: TestCommand| { L48-56
+  ripgrep/tests/input.rs#13 code dir.create("input", "foo\x00bar\x00baz"); L49-55
+ripgrep/tests/input.rs#14 comment Tests specific to --in L58-58
+ripgrep/tests/input.rs#15 code rgtest!(in_with_nul_byte, |dir: Dir, mut cmd: TestCommand| { L60-66
+  ripgrep/tests/input.rs#16 code dir.create("input", "foo\x00bar"); L61-65
+ripgrep/tests/input.rs#17 comment Tests for handling of non-existing files L68-68
+ripgrep/tests/input.rs#18 code rgtest!(in_non_existing_file, |_dir: Dir, mut cmd: TestCommand| { L70-73
+  ripgrep/tests/input.rs#19 code cmd.arg("match").arg("--in").arg("does_not_exist"); L71-72
+ripgrep/tests/input.rs#20 code rgtest!(in0_non_existing_file, |_dir: Dir, mut cmd: TestCommand| { L75-78
+  ripgrep/tests/input.rs#21 code cmd.arg("match").arg("--in0").arg("does_not_exist"); L76-77
+ripgrep/tests/input.rs#22 code rgtest!(in_contains_non_existing_file, |dir: Dir, mut cmd: TestCommand| { L80-84
+  ripgrep/tests/input.rs#23 code dir.create("input", "foo"); L81-83
+ripgrep/tests/input.rs#24 code rgtest!(in0_contains_non_existing_file, |dir: Dir, mut cmd: TestCommand| { L86-90
+  ripgrep/tests/input.rs#25 code dir.create("input", "foo"); L87-89
+ripgrep/tests/input.rs#26 comment Tests for stdin consumption L92-92
+ripgrep/tests/input.rs#27 code rgtest!(arg_stdin_consumed_by_in, |_dir: Dir, mut cmd: TestCommand| { L94-99
+  ripgrep/tests/input.rs#28 code cmd.arg("match"); L95-98
+ripgrep/tests/input.rs#29 code rgtest!(arg_stdin_consumed_by_in0, |_dir: Dir, mut cmd: TestCommand| { L101-106
+  ripgrep/tests/input.rs#30 code cmd.arg("match"); L102-105
+ripgrep/tests/input.rs#31 code rgtest!(arg_stdin_consumed_by_search, |_dir: Dir, mut cmd: TestCommand| { L108-113
+  ripgrep/tests/input.rs#32 code cmd.arg("match"); L109-112
+ripgrep/tests/input.rs#33 code rgtest!(arg_stdin_consumed_by_file, |_dir: Dir, mut cmd: TestCommand| { L115-120
+  ripgrep/tests/input.rs#34 code cmd.arg("match"); L116-119
+ripgrep/tests/input.rs#35 code rgtest!(in_stdin_consumed_by_in, |_dir: Dir, mut cmd: TestCommand| { L122-127
+  ripgrep/tests/input.rs#36 code cmd.arg("match"); L123-126
+ripgrep/tests/input.rs#37 code rgtest!(in_stdin_consumed_by_in0, |_dir: Dir, mut cmd: TestCommand| { L129-134
+  ripgrep/tests/input.rs#38 code cmd.arg("match"); L130-133
+ripgrep/tests/input.rs#39 code rgtest!(in_stdin_consumed_by_search, |_dir: Dir, mut cmd: TestCommand| { L136-141
+  ripgrep/tests/input.rs#40 code cmd.arg("match"); L137-140
+ripgrep/tests/input.rs#41 code rgtest!(in_stdin_consumed_by_file, |_dir: Dir, mut cmd: TestCommand| { L143-148
+  ripgrep/tests/input.rs#42 code cmd.arg("match"); L144-147
+ripgrep/tests/input.rs#43 code rgtest!(in0_stdin_consumed_by_in, |_dir: Dir, mut cmd: TestCommand| { L150-155
+  ripgrep/tests/input.rs#44 code cmd.arg("match"); L151-154
+ripgrep/tests/input.rs#45 code rgtest!(in0_stdin_consumed_by_in0, |_dir: Dir, mut cmd: TestCommand| { L157-162
+  ripgrep/tests/input.rs#46 code cmd.arg("match"); L158-161
+ripgrep/tests/input.rs#47 code rgtest!(in0_stdin_consumed_by_search, |_dir: Dir, mut cmd: TestCommand| { L164-169
+  ripgrep/tests/input.rs#48 code cmd.arg("match"); L165-168
+ripgrep/tests/input.rs#49 code rgtest!(in0_stdin_consumed_by_file, |_dir: Dir, mut cmd: TestCommand| { L171-176
+  ripgrep/tests/input.rs#50 code cmd.arg("match"); L172-175
+ripgrep/tests/input.rs#51 code rgtest!(in_empty, |dir: Dir, mut cmd: TestCommand| { L178-186
+  ripgrep/tests/input.rs#52 code dir.create("input", ""); L179-185
+ripgrep/tests/input.rs#53 code rgtest!(in_contains_stdin_in_in0, |dir: Dir, mut cmd: TestCommand| { L188-201
+  ripgrep/tests/input.rs#54 code dir.create("input1", "-"); L189-193
+  ripgrep/tests/input.rs#55 text cmd.arg("match") L194-199
+  ripgrep/tests/input.rs#57 code cmd.assert_exit_code(2); L200-200
+ripgrep/tests/input.rs#58 code rgtest!(in_contains_stdin_in0_in, |dir: Dir, mut cmd: TestCommand| { L203-216
+  ripgrep/tests/input.rs#59 code dir.create("input1", "-"); L204-208
+  ripgrep/tests/input.rs#60 text cmd.arg("match") L209-214
+  ripgrep/tests/input.rs#62 code cmd.assert_exit_code(2); L215-215
+ripgrep/tests/input.rs#63 comment Test for input ordering L218-218
+ripgrep/tests/input.rs#64 code rgtest!(input_order, |dir: Dir, mut cmd: TestCommand| { L220-224
+  ripgrep/tests/input.rs#65 code for i in 1..=12 { L221-224 // Add a few more files than what we want to actually search.
+ripgrep/tests/input.rs#67 code dir.create("input-6-3", "file6\nfile3\n"); L226-227
+ripgrep/tests/input.rs#68 code cmd.arg("match").arg("--threads").arg("1").arg("-l"); L229-229
+ripgrep/tests/input.rs#69 code cmd.arg("file7").arg("file5"); L231-236 // Mingle the file order to exclude any potential sorting effect.
+ripgrep/tests/input.rs#70 code let expected = "\ L238-238
+ripgrep/tests/input.rs#71 code file7 L239-249
+ripgrep/tests/input.rs#72 code eqnice!(expected, &cmd.stdout()); L251-251
+ripgrep/tests/input.rs#73 code }); L252-252
+ripgrep/crates/cli/src/pattern.rs#1 imports use std::{ffi::OsStr, io, path::Path}; L1-5
+ripgrep/crates/cli/src/pattern.rs#2 code /// An error that occurs when a pattern could not be converted to valid UTF-8. L7-11
+ripgrep/crates/cli/src/pattern.rs#3 struct pub struct InvalidPatternError { L12-15
+ripgrep/crates/cli/src/pattern.rs#4 impl impl InvalidPatternError { L17-23
+  ripgrep/crates/cli/src/pattern.rs#5 fn pub fn valid_up_to(&self) -> usize { L18-22 // Returns the index in the given string up to which valid UTF-8 was verified.
+ripgrep/crates/cli/src/pattern.rs#6 code impl std::error::Error for InvalidPatternError {} L25-25
+ripgrep/crates/cli/src/pattern.rs#7 impl impl std::fmt::Display for InvalidPatternError { L27-37
+  ripgrep/crates/cli/src/pattern.rs#8 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L28-36
+ripgrep/crates/cli/src/pattern.rs#9 impl impl From<InvalidPatternError> for io::Error { L39-43
+  ripgrep/crates/cli/src/pattern.rs#10 fn fn from(paterr: InvalidPatternError) -> io::Error { L40-42
+ripgrep/crates/cli/src/pattern.rs#11 fn pub fn pattern_from_os(pattern: &OsStr) -> Result<&str, InvalidPatternError> { L45-59 // Convert an OS string into a regular expression pattern.
+ripgrep/crates/cli/src/pattern.rs#12 fn pub fn pattern_from_bytes( L61-74 // Convert arbitrary bytes into a regular expression pattern.
+  ripgrep/crates/cli/src/pattern.rs#13 struct_expression std::str::from_utf8(pattern).map_err(|err| InvalidPatternError { L70-73
+ripgrep/crates/cli/src/pattern.rs#14 fn pub fn patterns_from_path<P: AsRef<Path>>(path: P) -> io::Result<Vec<String>> { L76-96 // Read patterns from a file path, one per line.
+ripgrep/crates/cli/src/pattern.rs#15 fn pub fn patterns_from_stdin() -> io::Result<Vec<String>> { L98-110 // Read patterns from stdin, one per line.
+ripgrep/crates/cli/src/pattern.rs#16 fn pub fn patterns_from_reader<R: io::Read>(rdr: R) -> io::Result<Vec<String>> { L112-158 // Read patterns from any reader, one per line.
+ripgrep/crates/cli/src/pattern.rs#17 code #[cfg(test)] L160-160
+ripgrep/crates/cli/src/pattern.rs#18 mod mod tests { L161-181
+  ripgrep/crates/cli/src/pattern.rs#19 fn fn bytes() { L165-169
+  ripgrep/crates/cli/src/pattern.rs#20 fn fn os() { L173-180
+ripgrep/crates/ignore/examples/walk.rs#1 imports use std::{env, io::Write, path::Path}; L1-3
+ripgrep/crates/ignore/examples/walk.rs#2 fn fn main() { L5-50
+ripgrep/crates/ignore/examples/walk.rs#3 enum enum DirEntry { L52-55
+ripgrep/crates/ignore/examples/walk.rs#4 impl impl DirEntry { L57-64
+  ripgrep/crates/ignore/examples/walk.rs#5 fn fn path(&self) -> &Path { L58-63
+ripgrep/crates/grep/src/lib.rs#1 text /*! L1-2
+ripgrep/crates/grep/src/lib.rs#2 text This library is intended to provide a high level facade to the crates that L4-7
+ripgrep/crates/grep/src/lib.rs#3 text Every public API item in the constituent crates is documented, but examples L9-10
+ripgrep/crates/grep/src/lib.rs#4 text A cookbook and a guide are planned. L12-13
+ripgrep/crates/grep/src/lib.rs#5 code pub extern crate grep_cli as cli; L15-21
+ripgrep/tests/feature.rs#1 code use crate::hay::{SHERLOCK, SHERLOCK_CRLF}; L1-2
+ripgrep/tests/feature.rs#2 code rgtest!(f1_sjis, |dir: Dir, mut cmd: TestCommand| { L4-12 // See: https://github.com/BurntSushi/ripgrep/issues/1
+  ripgrep/tests/feature.rs#3 code dir.create_bytes( L6-9
+  ripgrep/tests/feature.rs#5 code cmd.arg("-Esjis").arg("Шерлок Холмс"); L10-11
+ripgrep/tests/feature.rs#6 code rgtest!(f1_utf16_auto, |dir: Dir, mut cmd: TestCommand| { L14-22 // See: https://github.com/BurntSushi/ripgrep/issues/1
+  ripgrep/tests/feature.rs#7 code dir.create_bytes( L16-19
+  ripgrep/tests/feature.rs#9 code cmd.arg("Шерлок Холмс"); L20-21
+ripgrep/tests/feature.rs#10 code rgtest!(f1_utf16_explicit, |dir: Dir, mut cmd: TestCommand| { L24-32 // See: https://github.com/BurntSushi/ripgrep/issues/1
+  ripgrep/tests/feature.rs#11 code dir.create_bytes( L26-29
+  ripgrep/tests/feature.rs#13 code cmd.arg("-Eutf-16le").arg("Шерлок Холмс"); L30-31
+ripgrep/tests/feature.rs#14 code rgtest!(f1_eucjp, |dir: Dir, mut cmd: TestCommand| { L34-42 // See: https://github.com/BurntSushi/ripgrep/issues/1
+  ripgrep/tests/feature.rs#15 code dir.create_bytes( L36-39
+  ripgrep/tests/feature.rs#17 code cmd.arg("-Eeuc-jp").arg("Шерлок Холмс"); L40-41
+ripgrep/tests/feature.rs#18 code rgtest!(f1_unknown_encoding, |_: Dir, mut cmd: TestCommand| { L44-47 // See: https://github.com/BurntSushi/ripgrep/issues/1
+  ripgrep/tests/feature.rs#19 code cmd.arg("-Efoobar").assert_non_empty_stderr(); L46-46
+ripgrep/tests/feature.rs#20 code rgtest!(f1_replacement_encoding, |_: Dir, mut cmd: TestCommand| { L49-52 // See: https://github.com/BurntSushi/ripgrep/issues/1
+  ripgrep/tests/feature.rs#21 code cmd.arg("-Ecsiso2022kr").assert_non_empty_stderr(); L51-51
+ripgrep/tests/feature.rs#22 code rgtest!(f7, |dir: Dir, mut cmd: TestCommand| { L54-57 // See: https://github.com/BurntSushi/ripgrep/issues/7
+  ripgrep/tests/feature.rs#23 code dir.create("sherlock", SHERLOCK); L56-57
+ripgrep/tests/feature.rs#24 code let expected = "\ L59-59
+ripgrep/tests/feature.rs#25 text For the Doctor Watsons of this world, as opposed to the Sherlock L60-62
+ripgrep/tests/feature.rs#26 code "; L63-65
+  ripgrep/tests/feature.rs#27 code eqnice!(expected, cmd.arg("-fpat").arg("sherlock").stdout()); L64-64
+ripgrep/tests/feature.rs#28 code rgtest!(f7_stdin, |dir: Dir, mut cmd: TestCommand| { L67-69 // See: https://github.com/BurntSushi/ripgrep/issues/7
+  ripgrep/tests/feature.rs#29 code dir.create("sherlock", SHERLOCK); L69-69
+ripgrep/tests/feature.rs#30 code let expected = "\ L71-71
+ripgrep/tests/feature.rs#31 text sherlock:For the Doctor Watsons of this world, as opposed to the Sherlock L72-73
+ripgrep/tests/feature.rs#32 code "; L74-76
+  ripgrep/tests/feature.rs#33 code eqnice!(expected, cmd.arg("-f-").pipe(b"Sherlock")); L75-75
+ripgrep/tests/feature.rs#34 code rgtest!(f20_no_filename, |dir: Dir, mut cmd: TestCommand| { L78-81 // See: https://github.com/BurntSushi/ripgrep/issues/20
+  ripgrep/tests/feature.rs#35 code dir.create("sherlock", SHERLOCK); L80-81
+ripgrep/tests/feature.rs#36 code let expected = "\ L83-83
+ripgrep/tests/feature.rs#37 text For the Doctor Watsons of this world, as opposed to the Sherlock L84-85
+ripgrep/tests/feature.rs#38 code "; L86-88
+  ripgrep/tests/feature.rs#39 code eqnice!(expected, cmd.arg("--no-filename").arg("Sherlock").stdout()); L87-87
+ripgrep/tests/feature.rs#40 code rgtest!(f34_only_matching, |dir: Dir, mut cmd: TestCommand| { L90-92 // See: https://github.com/BurntSushi/ripgrep/issues/34
+  ripgrep/tests/feature.rs#41 code dir.create("sherlock", SHERLOCK); L92-92
+ripgrep/tests/feature.rs#42 code let expected = "\ L94-94
+ripgrep/tests/feature.rs#43 text sherlock:Sherlock L95-96
+ripgrep/tests/feature.rs#44 code "; L97-99
+  ripgrep/tests/feature.rs#45 code eqnice!(expected, cmd.arg("-o").arg("Sherlock").stdout()); L98-98
+ripgrep/tests/feature.rs#46 code rgtest!(f34_only_matching_line_column, |dir: Dir, mut cmd: TestCommand| { L101-103 // See: https://github.com/BurntSushi/ripgrep/issues/34
+  ripgrep/tests/feature.rs#47 code dir.create("sherlock", SHERLOCK); L103-103
+ripgrep/tests/feature.rs#48 code let expected = "\ L105-105
+ripgrep/tests/feature.rs#49 text sherlock:1:57:Sherlock L106-107
+ripgrep/tests/feature.rs#50 code "; L108-111
+  ripgrep/tests/feature.rs#51 code cmd.arg("-o").arg("--column").arg("-n").arg("Sherlock"); L109-110
+ripgrep/tests/feature.rs#52 code rgtest!(f45_relative_cwd, |dir: Dir, mut cmd: TestCommand| { L113-125 // See: https://github.com/BurntSushi/ripgrep/issues/45
+  ripgrep/tests/feature.rs#53 code dir.create(".not-an-ignore", "foo\n/bar"); L115-125
+ripgrep/tests/feature.rs#54 code cmd.arg("-l").arg("test"); L127-127
+ripgrep/tests/feature.rs#55 code let expected = " L129-130 // First, get a baseline without applying ignore rules.
+ripgrep/tests/feature.rs#56 text bar/test L131-137
+ripgrep/tests/feature.rs#57 code "; L138-139
+  ripgrep/tests/feature.rs#58 code eqnice!(sort_lines(expected), sort_lines(&cmd.stdout())); L139-139
+ripgrep/tests/feature.rs#59 code cmd.arg("--ignore-file").arg(".not-an-ignore"); L141-143 // Now try again with the ignore file activated.
+ripgrep/tests/feature.rs#60 text baz/bar/test L144-147
+ripgrep/tests/feature.rs#61 code "; L148-149
+  ripgrep/tests/feature.rs#62 code eqnice!(sort_lines(expected), sort_lines(&cmd.stdout())); L149-149
+ripgrep/tests/feature.rs#63 code let mut cmd = dir.command(); L151-158 // Now do it again, but inside the baz directory.
+ripgrep/tests/feature.rs#64 text baz/bar/test L159-160
+ripgrep/tests/feature.rs#65 code "; L161-163
+  ripgrep/tests/feature.rs#66 code eqnice!(sort_lines(expected), sort_lines(&cmd.stdout())); L162-162
+ripgrep/tests/feature.rs#67 code rgtest!(f45_precedence_with_others, |dir: Dir, mut cmd: TestCommand| { L165-170 // See: https://github.com/BurntSushi/ripgrep/issues/45
+  ripgrep/tests/feature.rs#68 code dir.create(".not-an-ignore", "*.log"); L167-170
+ripgrep/tests/feature.rs#69 code cmd.arg("--ignore-file").arg(".not-an-ignore").arg("test"); L172-173
+ripgrep/tests/feature.rs#70 code }); L174-174
+ripgrep/tests/feature.rs#71 code rgtest!(f45_precedence_internal, |dir: Dir, mut cmd: TestCommand| { L176-181 // See: https://github.com/BurntSushi/ripgrep/issues/45
+  ripgrep/tests/feature.rs#72 code dir.create(".not-an-ignore1", "*.log"); L178-181
+ripgrep/tests/feature.rs#73 code cmd.args(&[ L183-189
+  ripgrep/tests/feature.rs#74 text "--ignore-file", L184-188
+ripgrep/tests/feature.rs#75 code eqnice!("imp.log:test\n", cmd.stdout()); L190-190
+ripgrep/tests/feature.rs#76 code }); L191-191
+ripgrep/tests/feature.rs#77 code rgtest!(f68_no_ignore_vcs, |dir: Dir, mut cmd: TestCommand| { L193-199 // See: https://github.com/BurntSushi/ripgrep/issues/68
+  ripgrep/tests/feature.rs#78 code dir.create_dir(".git"); L195-199
+ripgrep/tests/feature.rs#79 code eqnice!("foo:test\n", cmd.arg("--no-ignore-vcs").arg("test").stdout()); L201-201
+ripgrep/tests/feature.rs#80 code }); L202-202
+ripgrep/tests/feature.rs#81 code rgtest!(f70_smart_case, |dir: Dir, mut cmd: TestCommand| { L204-206 // See: https://github.com/BurntSushi/ripgrep/issues/70
+  ripgrep/tests/feature.rs#82 code dir.create("sherlock", SHERLOCK); L206-206
+ripgrep/tests/feature.rs#83 code let expected = "\ L208-208
+ripgrep/tests/feature.rs#84 text sherlock:For the Doctor Watsons of this world, as opposed to the Sherlock L209-210
+ripgrep/tests/feature.rs#85 code "; L211-213
+  ripgrep/tests/feature.rs#86 code eqnice!(expected, cmd.arg("-S").arg("sherlock").stdout()); L212-212
+ripgrep/tests/feature.rs#87 code rgtest!(f89_files_with_matches, |dir: Dir, mut cmd: TestCommand| { L215-217 // See: https://github.com/BurntSushi/ripgrep/issues/89
+  ripgrep/tests/feature.rs#88 code dir.create("sherlock", SHERLOCK); L217-217
+ripgrep/tests/feature.rs#89 code cmd.arg("--null").arg("--files-with-matches").arg("Sherlock"); L219-220
+ripgrep/tests/feature.rs#90 code }); L221-221
+ripgrep/tests/feature.rs#91 code rgtest!(f89_files_without_match, |dir: Dir, mut cmd: TestCommand| { L223-226 // See: https://github.com/BurntSushi/ripgrep/issues/89
+  ripgrep/tests/feature.rs#92 code dir.create("sherlock", SHERLOCK); L225-226
+ripgrep/tests/feature.rs#93 code cmd.arg("--null").arg("--files-without-match").arg("Sherlock"); L228-229
+ripgrep/tests/feature.rs#94 code }); L230-230
+ripgrep/tests/feature.rs#95 code rgtest!(f89_count, |dir: Dir, mut cmd: TestCommand| { L232-234 // See: https://github.com/BurntSushi/ripgrep/issues/89
+  ripgrep/tests/feature.rs#96 code dir.create("sherlock", SHERLOCK); L234-234
+ripgrep/tests/feature.rs#97 code cmd.arg("--null").arg("--count").arg("Sherlock"); L236-237
+ripgrep/tests/feature.rs#98 code }); L238-238
+ripgrep/tests/feature.rs#99 code rgtest!(f89_files, |dir: Dir, mut cmd: TestCommand| { L240-242 // See: https://github.com/BurntSushi/ripgrep/issues/89
+  ripgrep/tests/feature.rs#100 code dir.create("sherlock", SHERLOCK); L242-242
+ripgrep/tests/feature.rs#101 code eqnice!("sherlock\x00", cmd.arg("--null").arg("--files").stdout()); L244-244
+ripgrep/tests/feature.rs#102 code }); L245-245
+ripgrep/tests/feature.rs#103 code rgtest!(f89_match, |dir: Dir, mut cmd: TestCommand| { L247-249 // See: https://github.com/BurntSushi/ripgrep/issues/89
+  ripgrep/tests/feature.rs#104 code dir.create("sherlock", SHERLOCK); L249-249
+ripgrep/tests/feature.rs#105 code let expected = "\ L251-251
+ripgrep/tests/feature.rs#106 code sherlock\x00For the Doctor Watsons of this world, as opposed to the Sherlock L252-255
+ripgrep/tests/feature.rs#107 code "; L256-258
+  ripgrep/tests/feature.rs#108 code eqnice!(expected, cmd.arg("--null").arg("-C1").arg("Sherlock").stdout()); L257-257
+ripgrep/tests/feature.rs#109 code rgtest!(f109_max_depth, |dir: Dir, mut cmd: TestCommand| { L260-265 // See: https://github.com/BurntSushi/ripgrep/issues/109
+  ripgrep/tests/feature.rs#110 code dir.create_dir("one"); L262-265
+ripgrep/tests/feature.rs#111 code cmd.arg("--maxdepth").arg("2").arg("far"); L267-268
+ripgrep/tests/feature.rs#112 code }); L269-269
+ripgrep/tests/feature.rs#113 code rgtest!(f109_case_sensitive_part1, |dir: Dir, mut cmd: TestCommand| { L271-273 // See: https://github.com/BurntSushi/ripgrep/issues/124
+  ripgrep/tests/feature.rs#114 code dir.create("foo", "tEsT"); L273-273
+ripgrep/tests/feature.rs#115 code cmd.arg("--smart-case").arg("--case-sensitive").arg("test").assert_err(); L275-275
+ripgrep/tests/feature.rs#116 code }); L276-276
+ripgrep/tests/feature.rs#117 code rgtest!(f109_case_sensitive_part2, |dir: Dir, mut cmd: TestCommand| { L278-282 // See: https://github.com/BurntSushi/ripgrep/issues/124
+  ripgrep/tests/feature.rs#118 code dir.create("foo", "tEsT"); L280-281
+ripgrep/tests/feature.rs#119 code rgtest!(f129_matches, |dir: Dir, mut cmd: TestCommand| { L284-286 // See: https://github.com/BurntSushi/ripgrep/issues/129
+  ripgrep/tests/feature.rs#120 code dir.create("foo", "test\ntest abcdefghijklmnopqrstuvwxyz test"); L286-286
+ripgrep/tests/feature.rs#121 code let expected = "foo:test\nfoo:[Omitted long matching line]\n"; L288-289
+ripgrep/tests/feature.rs#122 code }); L290-290
+ripgrep/tests/feature.rs#123 code rgtest!(f129_context, |dir: Dir, mut cmd: TestCommand| { L292-294 // See: https://github.com/BurntSushi/ripgrep/issues/129
+  ripgrep/tests/feature.rs#124 code dir.create("foo", "test\nabcdefghijklmnopqrstuvwxyz"); L294-294
+ripgrep/tests/feature.rs#125 code let expected = "foo:test\nfoo-[Omitted long context line]\n"; L296-297
+ripgrep/tests/feature.rs#126 code }); L298-298
+ripgrep/tests/feature.rs#127 code rgtest!(f129_replace, |dir: Dir, mut cmd: TestCommand| { L300-302 // See: https://github.com/BurntSushi/ripgrep/issues/129
+  ripgrep/tests/feature.rs#128 code dir.create("foo", "test\ntest abcdefghijklmnopqrstuvwxyz test"); L302-302
+ripgrep/tests/feature.rs#129 code let expected = "foo:foo\nfoo:[Omitted long line with 2 matches]\n"; L304-305
+ripgrep/tests/feature.rs#130 code }); L306-306
+ripgrep/tests/feature.rs#131 code rgtest!(f159_max_count, |dir: Dir, mut cmd: TestCommand| { L308-310 // See: https://github.com/BurntSushi/ripgrep/issues/159
+  ripgrep/tests/feature.rs#132 code dir.create("foo", "test\ntest"); L310-310
+ripgrep/tests/feature.rs#133 code eqnice!("foo:test\n", cmd.arg("-m1").arg("test").stdout()); L312-312
+ripgrep/tests/feature.rs#134 code }); L313-313
+ripgrep/tests/feature.rs#135 code rgtest!(f159_max_count_zero, |dir: Dir, mut cmd: TestCommand| { L315-317 // See: https://github.com/BurntSushi/ripgrep/issues/159
+  ripgrep/tests/feature.rs#136 code dir.create("foo", "test\ntest"); L317-317
+ripgrep/tests/feature.rs#137 code cmd.arg("-m0").arg("test").assert_err(); L319-319
+ripgrep/tests/feature.rs#138 code }); L320-320
+ripgrep/tests/feature.rs#139 code rgtest!(f196_persistent_config, |dir: Dir, mut cmd: TestCommand| { L322-325 // See: https://github.com/BurntSushi/ripgrep/issues/196
+  ripgrep/tests/feature.rs#140 code dir.create("sherlock", SHERLOCK); L324-325
+ripgrep/tests/feature.rs#141 code cmd.assert_err(); L327-328 // Make sure we get no matches by default.
+ripgrep/tests/feature.rs#142 code dir.create(".ripgreprc", "--ignore-case"); L330-332 // Now add our config file, and make sure it impacts ripgrep.
+ripgrep/tests/feature.rs#143 code let expected = "\ L334-334
+ripgrep/tests/feature.rs#144 text For the Doctor Watsons of this world, as opposed to the Sherlock L335-336
+ripgrep/tests/feature.rs#145 code "; L337-339
+  ripgrep/tests/feature.rs#146 code eqnice!(expected, cmd.stdout()); L338-338
+ripgrep/tests/feature.rs#147 code rgtest!(f243_column_line, |dir: Dir, mut cmd: TestCommand| { L341-343 // See: https://github.com/BurntSushi/ripgrep/issues/243
+  ripgrep/tests/feature.rs#148 code dir.create("foo", "test"); L343-343
+ripgrep/tests/feature.rs#149 code eqnice!("foo:1:1:test\n", cmd.arg("--column").arg("test").stdout()); L345-345
+ripgrep/tests/feature.rs#150 code }); L346-346
+ripgrep/tests/feature.rs#151 code rgtest!(f263_sort_files, |dir: Dir, mut cmd: TestCommand| { L348-353 // See: https://github.com/BurntSushi/ripgrep/issues/263
+  ripgrep/tests/feature.rs#152 code dir.create("foo", "test"); L350-353
+ripgrep/tests/feature.rs#153 code let expected = "abc:test\nbar:test\nfoo:test\nzoo:test\n"; L355-356
+ripgrep/tests/feature.rs#154 code }); L357-357
+ripgrep/tests/feature.rs#155 code rgtest!(f263_sort_files_reverse, |dir: Dir, mut cmd: TestCommand| { L359-364 // See: https://github.com/BurntSushi/ripgrep/issues/263
+  ripgrep/tests/feature.rs#156 code dir.create("foo", "test"); L361-364
+ripgrep/tests/feature.rs#157 code let expected = "zoo:test\nfoo:test\nbar:test\nabc:test\n"; L366-367
+ripgrep/tests/feature.rs#158 code }); L368-368
+ripgrep/tests/feature.rs#159 code rgtest!(f275_pathsep, |dir: Dir, mut cmd: TestCommand| { L370-373 // See: https://github.com/BurntSushi/ripgrep/issues/275
+  ripgrep/tests/feature.rs#160 code dir.create_dir("foo"); L372-373
+ripgrep/tests/feature.rs#161 code cmd.arg("test").arg("--path-separator").arg("Z"); L375-376
+ripgrep/tests/feature.rs#162 code }); L377-377
+ripgrep/tests/feature.rs#163 code rgtest!(f362_dfa_size_limit, |dir: Dir, mut cmd: TestCommand| { L379-381 // See: https://github.com/BurntSushi/ripgrep/issues/362
+  ripgrep/tests/feature.rs#164 code dir.create("sherlock", SHERLOCK); L381-381
+ripgrep/tests/feature.rs#165 code cmd.arg("--dfa-size-limit").arg("10").arg(r"For\s").arg("sherlock"); L383-385 // This should fall back to the nfa engine but should still produce the expected result.
+ripgrep/tests/feature.rs#166 code let expected = "\ L387-387
+ripgrep/tests/feature.rs#167 text For the Doctor Watsons of this world, as opposed to the Sherlock L388-388
+ripgrep/tests/feature.rs#168 code "; L389-391
+  ripgrep/tests/feature.rs#169 code eqnice!(expected, cmd.stdout()); L390-390
+ripgrep/tests/feature.rs#170 code rgtest!(f362_exceeds_regex_size_limit, |dir: Dir, mut cmd: TestCommand| { L393-400 // See: https://github.com/BurntSushi/ripgrep/issues/362
+  ripgrep/tests/feature.rs#171 code if dir.is_pcre2() { L395-398 // --regex-size-limit doesn't apply to PCRE2.
+  ripgrep/tests/feature.rs#173 code cmd.arg("--regex-size-limit").arg("10K").arg(r"[0-9]\w+").assert_err(); L399-399
+ripgrep/tests/feature.rs#174 code #[cfg(target_pointer_width = "32")] L402-403 // See: https://github.com/BurntSushi/ripgrep/issues/362
+ripgrep/tests/feature.rs#175 text rgtest!( L404-411
+  ripgrep/tests/feature.rs#176 code f362_u64_to_narrow_usize_overflow, L405-411
+ripgrep/tests/feature.rs#180 code cmd.arg("--dfa-size-limit").arg("34359738368M").arg("--files"); L413-415 // 2^35 * 2^20 is ok for u64, but not for usize
+ripgrep/tests/feature.rs#181 code } L416-416
+ripgrep/tests/feature.rs#182 code ); L417-417
+ripgrep/tests/feature.rs#183 text rgtest!( L419-423 // See: https://github.com/BurntSushi/ripgrep/issues/411
+  ripgrep/tests/feature.rs#184 code f411_single_threaded_search_stats, L421-423
+ripgrep/tests/feature.rs#186 code let lines = cmd.arg("-j1").arg("--stats").arg("Sherlock").stdout(); L425-430
+ripgrep/tests/feature.rs#187 code } L431-431
+ripgrep/tests/feature.rs#188 code ); L432-432
+ripgrep/tests/feature.rs#189 code rgtest!(f411_parallel_search_stats, |dir: Dir, mut cmd: TestCommand| { L434-436
+  ripgrep/tests/feature.rs#190 code dir.create("sherlock_1", SHERLOCK); L435-436
+ripgrep/tests/feature.rs#191 code let lines = cmd.arg("-j2").arg("--stats").arg("Sherlock").stdout(); L438-442
+ripgrep/tests/feature.rs#192 code }); L443-443
+ripgrep/tests/feature.rs#193 text rgtest!( L445-448
+  ripgrep/tests/feature.rs#194 code f411_single_threaded_quiet_search_stats, L446-448
+ripgrep/tests/feature.rs#196 code let lines = cmd L450-455
+  ripgrep/tests/feature.rs#197 code .arg("--quiet") L451-455
+ripgrep/tests/feature.rs#198 code assert!(!lines.contains("Sherlock")); L456-460
+ripgrep/tests/feature.rs#199 code } L461-461
+ripgrep/tests/feature.rs#200 code ); L462-462
+ripgrep/tests/feature.rs#201 code rgtest!(f411_parallel_quiet_search_stats, |dir: Dir, mut cmd: TestCommand| { L464-466
+  ripgrep/tests/feature.rs#202 code dir.create("sherlock_1", SHERLOCK); L465-466
+ripgrep/tests/feature.rs#203 code let lines = L468-469
+  ripgrep/tests/feature.rs#204 code cmd.arg("-j2").arg("--quiet").arg("--stats").arg("Sherlock").stdout(); L469-469
+ripgrep/tests/feature.rs#205 code assert!(!lines.contains("Sherlock")); L470-474
+ripgrep/tests/feature.rs#206 code }); L475-475
+ripgrep/tests/feature.rs#207 code rgtest!(f416_crlf, |dir: Dir, mut cmd: TestCommand| { L477-480 // See: https://github.com/BurntSushi/ripgrep/issues/416
+  ripgrep/tests/feature.rs#208 code dir.create("sherlock", SHERLOCK_CRLF); L479-480
+ripgrep/tests/feature.rs#209 code let expected = "\ L482-482
+ripgrep/tests/feature.rs#210 text For the Doctor Watsons of this world, as opposed to the Sherlock\r L483-483
+ripgrep/tests/feature.rs#211 code "; L484-486
+  ripgrep/tests/feature.rs#212 code eqnice!(expected, cmd.stdout()); L485-485
+ripgrep/tests/feature.rs#213 code rgtest!(f416_crlf_multiline, |dir: Dir, mut cmd: TestCommand| { L488-491 // See: https://github.com/BurntSushi/ripgrep/issues/416
+  ripgrep/tests/feature.rs#214 code dir.create("sherlock", SHERLOCK_CRLF); L490-491
+ripgrep/tests/feature.rs#215 code let expected = "\ L493-493
+ripgrep/tests/feature.rs#216 text For the Doctor Watsons of this world, as opposed to the Sherlock\r L494-494
+ripgrep/tests/feature.rs#217 code "; L495-497
+  ripgrep/tests/feature.rs#218 code eqnice!(expected, cmd.stdout()); L496-496
+ripgrep/tests/feature.rs#219 code rgtest!(f416_crlf_only_matching, |dir: Dir, mut cmd: TestCommand| { L499-502 // See: https://github.com/BurntSushi/ripgrep/issues/416
+  ripgrep/tests/feature.rs#220 code dir.create("sherlock", SHERLOCK_CRLF); L501-502
+ripgrep/tests/feature.rs#221 code let expected = "\ L504-504
+ripgrep/tests/feature.rs#222 text Sherlock\r L505-505
+ripgrep/tests/feature.rs#223 code "; L506-508
+  ripgrep/tests/feature.rs#224 code eqnice!(expected, cmd.stdout()); L507-507
+ripgrep/tests/feature.rs#225 code rgtest!(f419_zero_as_shortcut_for_null, |dir: Dir, mut cmd: TestCommand| { L510-512 // See: https://github.com/BurntSushi/ripgrep/issues/419
+  ripgrep/tests/feature.rs#226 code dir.create("sherlock", SHERLOCK); L512-512
+ripgrep/tests/feature.rs#227 code cmd.arg("-0").arg("--count").arg("Sherlock"); L514-515
+ripgrep/tests/feature.rs#228 code }); L516-516
+ripgrep/tests/feature.rs#229 code rgtest!(f740_passthru, |dir: Dir, mut cmd: TestCommand| { L518-520
+  ripgrep/tests/feature.rs#230 code dir.create("file", "\nfoo\nbar\nfoobar\n\nbaz\n"); L519-520
+ripgrep/tests/feature.rs#231 code let common_args = &["-n", "--passthru"]; L522-526 // We can't assume that the way colour specs are translated to ANSI sequences will remain stable, and --replace doesn't currently work with pass-through, so for now we don't actually test the match sub-strings
+ripgrep/tests/feature.rs#232 code 1- L527-533
+ripgrep/tests/feature.rs#233 code cmd.args(common_args).arg("foo").arg("file"); L535-537 // With single pattern
+ripgrep/tests/feature.rs#234 code let foo_bar_expected = "\ L539-539
+ripgrep/tests/feature.rs#235 code 1- L540-546
+ripgrep/tests/feature.rs#236 code let mut cmd = dir.command(); L548-552 // With multiple -e patterns
+ripgrep/tests/feature.rs#237 code let mut cmd = dir.command(); L554-558 // With multiple -f patterns
+ripgrep/tests/feature.rs#238 code let mut cmd = dir.command(); L560-564 // -c should override
+ripgrep/tests/feature.rs#239 code let only_foo_expected = "\ L566-566
+ripgrep/tests/feature.rs#240 code 1- L567-573
+ripgrep/tests/feature.rs#241 code let mut cmd = dir.command(); L575-579 // -o should work
+ripgrep/tests/feature.rs#242 code let replace_foo_expected = "\ L581-581
+ripgrep/tests/feature.rs#243 code 1- L582-588
+ripgrep/tests/feature.rs#244 code let mut cmd = dir.command(); L590-594 // -r should work
+ripgrep/tests/feature.rs#245 code }); L595-595
+ripgrep/tests/feature.rs#246 code rgtest!(f948_exit_code_match, |dir: Dir, mut cmd: TestCommand| { L597-600 // See: https://github.com/BurntSushi/ripgrep/issues/948
+  ripgrep/tests/feature.rs#247 code dir.create("sherlock", SHERLOCK); L599-600
+ripgrep/tests/feature.rs#248 code cmd.assert_exit_code(0); L602-602
+ripgrep/tests/feature.rs#249 code }); L603-603
+ripgrep/tests/feature.rs#250 code rgtest!(f948_exit_code_no_match, |dir: Dir, mut cmd: TestCommand| { L605-608 // See: https://github.com/BurntSushi/ripgrep/issues/948
+  ripgrep/tests/feature.rs#251 code dir.create("sherlock", SHERLOCK); L607-608
+ripgrep/tests/feature.rs#252 code cmd.assert_exit_code(1); L610-610
+ripgrep/tests/feature.rs#253 code }); L611-611
+ripgrep/tests/feature.rs#254 code rgtest!(f948_exit_code_error, |dir: Dir, mut cmd: TestCommand| { L613-616 // See: https://github.com/BurntSushi/ripgrep/issues/948
+  ripgrep/tests/feature.rs#255 code dir.create("sherlock", SHERLOCK); L615-616
+ripgrep/tests/feature.rs#256 code cmd.assert_exit_code(2); L618-618
+ripgrep/tests/feature.rs#257 code }); L619-619
+ripgrep/tests/feature.rs#258 code rgtest!(f3317_ripgrep_threads_env, |dir: Dir, mut cmd: TestCommand| { L621-627 // See: https://github.com/BurntSushi/ripgrep/issues/3317
+  ripgrep/tests/feature.rs#259 code dir.create("file", "needle haystack"); L623-626
+ripgrep/tests/feature.rs#260 code rgtest!( L629-639 // See: https://github.com/BurntSushi/ripgrep/issues/3317
+  ripgrep/tests/feature.rs#261 code f3317_ripgrep_threads_env_invalid, L631-638
+ripgrep/tests/feature.rs#263 code rgtest!( L641-650 // See: https://github.com/BurntSushi/ripgrep/issues/3317
+  ripgrep/tests/feature.rs#264 code f3317_ripgrep_threads_cli_overrides_env, L643-649
+ripgrep/tests/feature.rs#266 code rgtest!(f917_trim, |dir: Dir, mut cmd: TestCommand| { L652-654 // See: https://github.com/BurntSushi/ripgrep/issues/917
+  ripgrep/tests/feature.rs#267 code const SHERLOCK: &'static str = "\ L654-654
+ripgrep/tests/feature.rs#268 text zzz L655-657
+  ripgrep/tests/feature.rs#269 text For the Doctor Watsons of this world, as opposed to the Sherlock L656-656
+  ripgrep/tests/feature.rs#270 text Holmeses, success in the province of detective work must always L657-657
+ripgrep/tests/feature.rs#271 text \tbe, to a very large extent, the result of luck. Sherlock Holmes L658-659
+  ripgrep/tests/feature.rs#272 code can extract a clew from a wisp of straw or a flake of cigar ash; L659-659
+ripgrep/tests/feature.rs#273 text but Doctor Watson has to have it taken out for him and dusted, L660-661
+  ripgrep/tests/feature.rs#274 text and exhibited clearly, with a label attached. L661-661
+ripgrep/tests/feature.rs#275 code "; L662-664
+  ripgrep/tests/feature.rs#276 code dir.create("sherlock", SHERLOCK); L663-664
+ripgrep/tests/feature.rs#277 code let expected = "\ L666-666
+ripgrep/tests/feature.rs#278 code 2-For the Doctor Watsons of this world, as opposed to the Sherlock L667-670
+ripgrep/tests/feature.rs#279 code "; L671-673
+  ripgrep/tests/feature.rs#280 code eqnice!(expected, cmd.stdout()); L672-672
+ripgrep/tests/feature.rs#281 code rgtest!(f917_trim_match, |dir: Dir, mut cmd: TestCommand| { L675-680 // See: https://github.com/BurntSushi/ripgrep/issues/917 This is like f917_trim, except this tests that trimming occurs even when the whitespace is part of a match.
+  ripgrep/tests/feature.rs#282 code const SHERLOCK: &'static str = "\ L680-680
+ripgrep/tests/feature.rs#283 text zzz L681-683
+  ripgrep/tests/feature.rs#284 text For the Doctor Watsons of this world, as opposed to the Sherlock L682-682
+  ripgrep/tests/feature.rs#285 text Holmeses, success in the province of detective work must always L683-683
+ripgrep/tests/feature.rs#286 text \tbe, to a very large extent, the result of luck. Sherlock Holmes L684-685
+  ripgrep/tests/feature.rs#287 code can extract a clew from a wisp of straw or a flake of cigar ash; L685-685
+ripgrep/tests/feature.rs#288 text but Doctor Watson has to have it taken out for him and dusted, L686-687
+  ripgrep/tests/feature.rs#289 text and exhibited clearly, with a label attached. L687-687
+ripgrep/tests/feature.rs#290 code "; L688-690
+  ripgrep/tests/feature.rs#291 code dir.create("sherlock", SHERLOCK); L689-690
+ripgrep/tests/feature.rs#292 code let expected = "\ L692-692
+ripgrep/tests/feature.rs#293 code 2-For the Doctor Watsons of this world, as opposed to the Sherlock L693-696
+ripgrep/tests/feature.rs#294 code "; L697-699
+  ripgrep/tests/feature.rs#295 code eqnice!(expected, cmd.stdout()); L698-698
+ripgrep/tests/feature.rs#296 code rgtest!(f917_trim_multi_standard, |dir: Dir, mut cmd: TestCommand| { L701-704
+  ripgrep/tests/feature.rs#297 code const HAYSTACK: &str = " 0123456789abcdefghijklmnopqrstuvwxyz"; L702-704
+ripgrep/tests/feature.rs#298 code let expected = "0123456789abcdefghijklmnopqrstuvwxyz\n"; L706-707
+ripgrep/tests/feature.rs#299 code }); L708-708
+ripgrep/tests/feature.rs#300 code rgtest!(f917_trim_max_columns_normal, |dir: Dir, mut cmd: TestCommand| { L710-719
+  ripgrep/tests/feature.rs#301 code const HAYSTACK: &str = " 0123456789abcdefghijklmnopqrstuvwxyz"; L711-712
+  ripgrep/tests/feature.rs#302 code cmd.args(&[ L713-719
+ripgrep/tests/feature.rs#304 code let expected = "01234567 [... omitted end of long line]\n"; L721-722
+ripgrep/tests/feature.rs#305 code }); L723-723
+ripgrep/tests/feature.rs#306 code rgtest!(f917_trim_max_columns_matches, |dir: Dir, mut cmd: TestCommand| { L725-736
+  ripgrep/tests/feature.rs#307 code const HAYSTACK: &str = " 0123456789abcdefghijklmnopqrstuvwxyz"; L726-727
+  ripgrep/tests/feature.rs#308 code cmd.args(&[ L728-736
+ripgrep/tests/feature.rs#310 code let expected = "01234567 [... 1 more match]\n"; L738-739
+ripgrep/tests/feature.rs#311 code }); L740-740
+ripgrep/tests/feature.rs#312 text rgtest!( L742-758
+  ripgrep/tests/feature.rs#313 code f917_trim_max_columns_multi_standard, L743-758
+ripgrep/tests/feature.rs#317 code let expected = "01234567 [... 1 more match]\n"; L760-761
+ripgrep/tests/feature.rs#318 code } L762-762
+ripgrep/tests/feature.rs#319 code ); L763-763
+ripgrep/tests/feature.rs#320 text rgtest!( L765-778
+  ripgrep/tests/feature.rs#321 code f917_trim_max_columns_multi_only_matching, L766-778
+ripgrep/tests/feature.rs#325 code let expected = "01234567 [... 0 more matches]\n"; L780-781
+ripgrep/tests/feature.rs#326 code } L782-782
+ripgrep/tests/feature.rs#327 code ); L783-783
+ripgrep/tests/feature.rs#328 text rgtest!( L785-798
+  ripgrep/tests/feature.rs#329 code f917_trim_max_columns_multi_per_match, L786-798
+ripgrep/tests/feature.rs#333 code let expected = "1:1:01234567 [... 0 more matches]\n"; L800-801
+ripgrep/tests/feature.rs#334 code } L802-802
+ripgrep/tests/feature.rs#335 code ); L803-803
+ripgrep/tests/feature.rs#336 code rgtest!(f993_null_data, |dir: Dir, mut cmd: TestCommand| { L805-808 // See: https://github.com/BurntSushi/ripgrep/issues/993
+  ripgrep/tests/feature.rs#337 code dir.create("test", "foo\x00bar\x00\x00\x00baz\x00"); L807-808
+ripgrep/tests/feature.rs#338 code let expected = "foo\x00bar\x00baz\x00"; L810-813 // If we just used -a instead of --null-data, then the result would include all NUL bytes.
+ripgrep/tests/feature.rs#339 code }); L814-814
+ripgrep/tests/feature.rs#340 code rgtest!(f1078_max_columns_preview1, |dir: Dir, mut cmd: TestCommand| { L816-825 // See: https://github.com/BurntSushi/ripgrep/issues/1078 N.B.
+  ripgrep/tests/feature.rs#341 code dir.create("sherlock", SHERLOCK); L820-820
+  ripgrep/tests/feature.rs#342 code cmd.args(&[ L821-825
+ripgrep/tests/feature.rs#344 code let expected = "\ L827-827
+ripgrep/tests/feature.rs#345 text sherlock:but Doctor Watson has to have it taken out for [... omitted end of long line] L828-829
+ripgrep/tests/feature.rs#346 code "; L830-832
+  ripgrep/tests/feature.rs#347 code eqnice!(expected, cmd.stdout()); L831-831
+ripgrep/tests/feature.rs#348 code rgtest!(f1078_max_columns_preview2, |dir: Dir, mut cmd: TestCommand| { L834-844
+  ripgrep/tests/feature.rs#349 code dir.create("sherlock", SHERLOCK); L835-835
+  ripgrep/tests/feature.rs#350 code cmd.args(&[ L836-844
+ripgrep/tests/feature.rs#352 code let expected = "\ L846-846
+ripgrep/tests/feature.rs#353 text sherlock:but Doctor Watson xxx taken out for him and [... 1 more match] L847-848
+ripgrep/tests/feature.rs#354 code "; L849-851
+  ripgrep/tests/feature.rs#355 code eqnice!(expected, cmd.stdout()); L850-850
+ripgrep/tests/feature.rs#356 code rgtest!(f1138_no_ignore_dot, |dir: Dir, mut cmd: TestCommand| { L853-861 // See: https://github.com/BurntSushi/ripgrep/issues/1138
+  ripgrep/tests/feature.rs#357 code dir.create_dir(".git"); L855-861
+ripgrep/tests/feature.rs#358 code cmd.arg("--sort").arg("path").arg("--files"); L863-866
+ripgrep/tests/feature.rs#359 code }); L867-867
+ripgrep/tests/feature.rs#360 code rgtest!(f1155_auto_hybrid_regex, |dir: Dir, mut cmd: TestCommand| { L869-874 // See: https://github.com/BurntSushi/ripgrep/issues/1155
+  ripgrep/tests/feature.rs#361 code if !dir.is_pcre2() { L871-874 // No sense in testing a hybrid regex engine with only one engine!
+ripgrep/tests/feature.rs#363 code dir.create("sherlock", SHERLOCK); L876-877
+ripgrep/tests/feature.rs#364 code let expected = "\ L879-879
+ripgrep/tests/feature.rs#365 text sherlock:For the Doctor Watsons of this world, as opposed to the Sherlock L880-880
+ripgrep/tests/feature.rs#366 code "; L881-883
+  ripgrep/tests/feature.rs#367 code eqnice!(expected, cmd.stdout()); L882-882
+ripgrep/tests/feature.rs#368 code rgtest!(f1207_auto_encoding, |dir: Dir, mut cmd: TestCommand| { L885-893 // See: https://github.com/BurntSushi/ripgrep/issues/1207 Tests if without encoding 'none' flag null bytes are consumed by automatic encoding detection.
+  ripgrep/tests/feature.rs#369 code dir.create_bytes("foo", b"\xFF\xFE\x00\x62"); L890-892
+ripgrep/tests/feature.rs#370 code rgtest!(f1207_ignore_encoding, |dir: Dir, mut cmd: TestCommand| { L895-903 // See: https://github.com/BurntSushi/ripgrep/issues/1207 Tests if encoding 'none' flag does treat file as raw bytes
+  ripgrep/tests/feature.rs#371 code if dir.is_pcre2() { L899-903 // PCRE2 chokes on this test because it can't search invalid non-UTF-8 and the point of this test is to search raw UTF-16.
+ripgrep/tests/feature.rs#373 code dir.create_bytes("foo", b"\xFF\xFE\x00\x62"); L905-907
+ripgrep/tests/feature.rs#374 code }); L908-908
+ripgrep/tests/feature.rs#375 code rgtest!(f1414_no_require_git, |dir: Dir, mut cmd: TestCommand| { L910-914 // See: https://github.com/BurntSushi/ripgrep/issues/1414
+  ripgrep/tests/feature.rs#376 code dir.create(".gitignore", "foo"); L912-914
+ripgrep/tests/feature.rs#377 code let stdout = cmd.args(&["--sort", "path", "--files"]).stdout(); L916-917
+ripgrep/tests/feature.rs#378 code let stdout = L919-920
+  ripgrep/tests/feature.rs#379 code cmd.args(&["--sort", "path", "--files", "--no-require-git"]).stdout(); L920-920
+ripgrep/tests/feature.rs#380 code eqnice!("bar\n", stdout); L921-921
+ripgrep/tests/feature.rs#381 code let stdout = cmd L923-931
+  ripgrep/tests/feature.rs#382 text .args(&[ L924-930
+  ripgrep/tests/feature.rs#384 code .stdout(); L931-931
+ripgrep/tests/feature.rs#385 code eqnice!("bar\nfoo\n", stdout); L932-932
+ripgrep/tests/feature.rs#386 code }); L933-933
+ripgrep/tests/feature.rs#387 code rgtest!(f1420_no_ignore_exclude, |dir: Dir, mut cmd: TestCommand| { L935-940 // See: https://github.com/BurntSushi/ripgrep/pull/1420
+  ripgrep/tests/feature.rs#388 code dir.create_dir(".git/info"); L937-940
+ripgrep/tests/feature.rs#389 code cmd.arg("--sort").arg("path").arg("--files"); L942-944
+ripgrep/tests/feature.rs#390 code }); L945-945
+ripgrep/tests/feature.rs#391 code rgtest!(f1466_no_ignore_files, |dir: Dir, mut cmd: TestCommand| { L947-951 // See: https://github.com/BurntSushi/ripgrep/pull/1466
+  ripgrep/tests/feature.rs#392 code dir.create(".myignore", "bar"); L949-951
+ripgrep/tests/feature.rs#393 code cmd.arg("--sort").arg("path").arg("--files"); L953-959 // Test that --no-ignore-files disables --ignore-file.
+ripgrep/tests/feature.rs#394 code let mut cmd = dir.command(); L961-966 // Test that the -u flag does not disable --ignore-file.
+ripgrep/tests/feature.rs#395 code }); L967-967
+ripgrep/tests/feature.rs#396 code rgtest!(f2361_sort_nested_files, |dir: Dir, mut cmd: TestCommand| { L969-971 // See: https://github.com/BurntSushi/ripgrep/pull/2361
+  ripgrep/tests/feature.rs#397 code use std::{thread::sleep, time::Duration}; L971-971
+ripgrep/tests/feature.rs#398 code if crate::util::is_cross() { L973-975
+  ripgrep/tests/feature.rs#399 code return; L974-974
+ripgrep/tests/feature.rs#400 code dir.create("foo", "1"); L976-980
+ripgrep/tests/feature.rs#401 code cmd.arg("--sort").arg("accessed").arg("--files"); L982-983
+ripgrep/tests/feature.rs#402 code dir.create("foo", "2"); L985-988
+ripgrep/tests/feature.rs#403 code cmd.arg("--sort").arg("accessed").arg("--files"); L990-991
+ripgrep/tests/feature.rs#404 code }); L992-992
+ripgrep/tests/feature.rs#405 code rgtest!(f1404_nothing_searched_warning, |dir: Dir, mut cmd: TestCommand| { L994-998 // See: https://github.com/BurntSushi/ripgrep/issues/1404
+  ripgrep/tests/feature.rs#406 code dir.create(".ignore", "ignored-dir/**"); L996-998
+ripgrep/tests/feature.rs#407 code cmd.arg("needle"); L1000-1003 // Test that, if ripgrep searches only ignored folders/files, then there is a non-zero exit code.
+ripgrep/tests/feature.rs#408 code let output = cmd.raw_output(); L1005-1007 // Test that we actually get an error message that we expect.
+ripgrep/tests/feature.rs#409 code let expected = "\ L1008-1011
+  ripgrep/tests/feature.rs#410 text rg: No files were searched, which means ripgrep probably applied \ L1009-1011
+ripgrep/tests/feature.rs#411 code "; L1012-1013
+ripgrep/tests/feature.rs#412 code }); L1014-1014
+ripgrep/tests/feature.rs#413 code rgtest!(f1404_nothing_searched_ignored, |dir: Dir, mut cmd: TestCommand| { L1016-1020 // See: https://github.com/BurntSushi/ripgrep/issues/1404
+  ripgrep/tests/feature.rs#414 code dir.create(".ignore", "ignored-dir/**"); L1018-1020
+ripgrep/tests/feature.rs#415 code cmd.arg("--no-messages").arg("needle"); L1022-1025 // Test that, if ripgrep searches only ignored folders/files, then there is a non-zero exit code.
+ripgrep/tests/feature.rs#416 code let output = cmd.raw_output(); L1027-1032 // But since --no-messages is given, there should not be any error message printed.
+ripgrep/tests/feature.rs#417 code }); L1033-1033
+ripgrep/tests/feature.rs#418 code rgtest!(f1842_field_context_separator, |dir: Dir, _: TestCommand| { L1035-1037 // See: https://github.com/BurntSushi/ripgrep/issues/1842
+  ripgrep/tests/feature.rs#419 code dir.create("sherlock", SHERLOCK); L1037-1037
+ripgrep/tests/feature.rs#420 code let base = &["-n", "-A1", "Doctor Watsons", "sherlock"]; L1039-1041 // Test the default.
+ripgrep/tests/feature.rs#421 text 1:For the Doctor Watsons of this world, as opposed to the Sherlock L1042-1043
+ripgrep/tests/feature.rs#422 code "; L1044-1045
+  ripgrep/tests/feature.rs#423 code eqnice!(expected, dir.command().args(base).stdout()); L1045-1045
+ripgrep/tests/feature.rs#424 code let mut args = vec!["--field-context-separator", "!"]; L1047-1050 // Test that it can be overridden.
+ripgrep/tests/feature.rs#425 text 1:For the Doctor Watsons of this world, as opposed to the Sherlock L1051-1052
+ripgrep/tests/feature.rs#426 code "; L1053-1054
+  ripgrep/tests/feature.rs#427 code eqnice!(expected, dir.command().args(&args).stdout()); L1054-1054
+ripgrep/tests/feature.rs#428 code let mut args = vec!["--field-context-separator", "!!"]; L1056-1059 // Test that it can use multiple bytes.
+ripgrep/tests/feature.rs#429 text 1:For the Doctor Watsons of this world, as opposed to the Sherlock L1060-1061
+ripgrep/tests/feature.rs#430 code "; L1062-1063
+  ripgrep/tests/feature.rs#431 code eqnice!(expected, dir.command().args(&args).stdout()); L1063-1063
+ripgrep/tests/feature.rs#432 code let mut args = vec!["--field-context-separator", r"\x7F"]; L1065-1068 // Test that unescaping works.
+ripgrep/tests/feature.rs#433 text 1:For the Doctor Watsons of this world, as opposed to the Sherlock L1069-1070
+ripgrep/tests/feature.rs#434 code "; L1071-1072
+  ripgrep/tests/feature.rs#435 code eqnice!(expected, dir.command().args(&args).stdout()); L1072-1072
+ripgrep/tests/feature.rs#436 code let mut args = vec!["--field-context-separator", r""]; L1074-1077 // Test that an empty separator is OK.
+ripgrep/tests/feature.rs#437 text 1:For the Doctor Watsons of this world, as opposed to the Sherlock L1078-1079
+ripgrep/tests/feature.rs#438 code "; L1080-1082
+  ripgrep/tests/feature.rs#439 code eqnice!(expected, dir.command().args(&args).stdout()); L1081-1081
+ripgrep/tests/feature.rs#440 code rgtest!(f1842_field_match_separator, |dir: Dir, _: TestCommand| { L1084-1086 // See: https://github.com/BurntSushi/ripgrep/issues/1842
+  ripgrep/tests/feature.rs#441 code dir.create("sherlock", SHERLOCK); L1086-1086
+ripgrep/tests/feature.rs#442 code let base = &["-n", "Doctor Watsons", "sherlock"]; L1088-1090 // Test the default.
+ripgrep/tests/feature.rs#443 text 1:For the Doctor Watsons of this world, as opposed to the Sherlock L1091-1091
+ripgrep/tests/feature.rs#444 code "; L1092-1093
+  ripgrep/tests/feature.rs#445 code eqnice!(expected, dir.command().args(base).stdout()); L1093-1093
+ripgrep/tests/feature.rs#446 code let mut args = vec!["--field-match-separator", "!"]; L1095-1098 // Test that it can be overridden.
+ripgrep/tests/feature.rs#447 text 1!For the Doctor Watsons of this world, as opposed to the Sherlock L1099-1099
+ripgrep/tests/feature.rs#448 code "; L1100-1101
+  ripgrep/tests/feature.rs#449 code eqnice!(expected, dir.command().args(&args).stdout()); L1101-1101
+ripgrep/tests/feature.rs#450 code let mut args = vec!["--field-match-separator", "!!"]; L1103-1106 // Test that it can use multiple bytes.
+ripgrep/tests/feature.rs#451 text 1!!For the Doctor Watsons of this world, as opposed to the Sherlock L1107-1107
+ripgrep/tests/feature.rs#452 code "; L1108-1109
+  ripgrep/tests/feature.rs#453 code eqnice!(expected, dir.command().args(&args).stdout()); L1109-1109
+ripgrep/tests/feature.rs#454 code let mut args = vec!["--field-match-separator", r"\x7F"]; L1111-1114 // Test that unescaping works.
+ripgrep/tests/feature.rs#455 text 1\x7FFor the Doctor Watsons of this world, as opposed to the Sherlock L1115-1115
+ripgrep/tests/feature.rs#456 code "; L1116-1117
+  ripgrep/tests/feature.rs#457 code eqnice!(expected, dir.command().args(&args).stdout()); L1117-1117
+ripgrep/tests/feature.rs#458 code let mut args = vec!["--field-match-separator", r""]; L1119-1122 // Test that an empty separator is OK.
+ripgrep/tests/feature.rs#459 text 1For the Doctor Watsons of this world, as opposed to the Sherlock L1123-1123
+ripgrep/tests/feature.rs#460 code "; L1124-1126
+  ripgrep/tests/feature.rs#461 code eqnice!(expected, dir.command().args(&args).stdout()); L1125-1125
+ripgrep/tests/feature.rs#462 code rgtest!(f2288_context_partial_override, |dir: Dir, mut cmd: TestCommand| { L1128-1133 // See: https://github.com/BurntSushi/ripgrep/issues/2288
+  ripgrep/tests/feature.rs#463 code dir.create("test", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"); L1130-1132
+ripgrep/tests/feature.rs#464 code rgtest!( L1135-1143 // See: https://github.com/BurntSushi/ripgrep/issues/2288
+  ripgrep/tests/feature.rs#465 code f2288_context_partial_override_rev, L1137-1142
+ripgrep/tests/feature.rs#467 code rgtest!(no_context_sep, |dir: Dir, mut cmd: TestCommand| { L1145-1149
+  ripgrep/tests/feature.rs#468 code dir.create("test", "foo\nctx\nbar\nctx\nfoo\nctx"); L1146-1148
+ripgrep/tests/feature.rs#469 code rgtest!(no_context_sep_overrides, |dir: Dir, mut cmd: TestCommand| { L1151-1162
+  ripgrep/tests/feature.rs#470 code dir.create("test", "foo\nctx\nbar\nctx\nfoo\nctx"); L1152-1152
+  ripgrep/tests/feature.rs#471 code cmd.args(&[ L1153-1160
+  ripgrep/tests/feature.rs#473 code eqnice!("foo\nctx\nfoo\nctx\n", cmd.stdout()); L1161-1161
+ripgrep/tests/feature.rs#474 code rgtest!(no_context_sep_overridden, |dir: Dir, mut cmd: TestCommand| { L1164-1175
+  ripgrep/tests/feature.rs#475 code dir.create("test", "foo\nctx\nbar\nctx\nfoo\nctx"); L1165-1165
+  ripgrep/tests/feature.rs#476 code cmd.args(&[ L1166-1173
+  ripgrep/tests/feature.rs#478 code eqnice!("foo\nctx\nAAA\nfoo\nctx\n", cmd.stdout()); L1174-1174
+ripgrep/tests/feature.rs#479 code rgtest!(context_sep, |dir: Dir, mut cmd: TestCommand| { L1177-1181
+  ripgrep/tests/feature.rs#480 code dir.create("test", "foo\nctx\nbar\nctx\nfoo\nctx"); L1178-1180
+ripgrep/tests/feature.rs#481 code rgtest!(context_sep_default, |dir: Dir, mut cmd: TestCommand| { L1183-1187
+  ripgrep/tests/feature.rs#482 code dir.create("test", "foo\nctx\nbar\nctx\nfoo\nctx"); L1184-1186
+ripgrep/tests/feature.rs#483 code rgtest!(context_sep_empty, |dir: Dir, mut cmd: TestCommand| { L1189-1193
+  ripgrep/tests/feature.rs#484 code dir.create("test", "foo\nctx\nbar\nctx\nfoo\nctx"); L1190-1192
+ripgrep/tests/feature.rs#485 code rgtest!(no_unicode, |dir: Dir, mut cmd: TestCommand| { L1195-1198
+  ripgrep/tests/feature.rs#486 code dir.create("test", "δ"); L1196-1197
+ripgrep/tests/feature.rs#487 code rgtest!(stop_on_nonmatch, |dir: Dir, mut cmd: TestCommand| { L1200-1205 // See: https://github.com/BurntSushi/ripgrep/issues/1790
+  ripgrep/tests/feature.rs#488 code dir.create("test", "line1\nline2\nline3\nline4\nline5"); L1202-1204
+ripgrep/tests/feature.rs#489 code rgtest!(color_background_cleanup, |dir: Dir, _: TestCommand| { L1207-1233 // See: https://github.com/BurntSushi/ripgrep/pull/3630
+  ripgrep/tests/feature.rs#490 code dir.create("one", "before me after\n"); L1209-1210
+  ripgrep/tests/feature.rs#491 code for threads in ["1", "2"] { L1211-1232
+ripgrep/crates/core/haystack.rs#1 code /*! L1-2
+ripgrep/crates/core/haystack.rs#2 code A "haystack" represents something we want to search. It encapsulates the logic L4-6
+ripgrep/crates/core/haystack.rs#3 code Effectively, a haystack wraps a directory entry and adds some light application L8-10
+ripgrep/crates/core/haystack.rs#4 imports use std::path::Path; L12-12
+ripgrep/crates/core/haystack.rs#5 code /// A builder for constructing things to search over. L14-15
+ripgrep/crates/core/haystack.rs#6 struct pub(crate) struct HaystackBuilder { L16-18
+ripgrep/crates/core/haystack.rs#7 impl impl HaystackBuilder { L20-92
+  ripgrep/crates/core/haystack.rs#8 fn pub(crate) fn new() -> HaystackBuilder { L21-24 // Return a new haystack builder with a default configuration.
+  ripgrep/crates/core/haystack.rs#9 fn pub(crate) fn build_from_result( L26-42 // Create a new haystack from a possibly missing directory entry.
+  ripgrep/crates/core/haystack.rs#10 fn fn build(&self, dent: ignore::DirEntry) -> Option<Haystack> { L44-79 // Create a new haystack using this builder's configuration.
+  ripgrep/crates/core/haystack.rs#11 fn pub(crate) fn strip_dot_prefix( L81-91 // When enabled, if the haystack's file path starts with `./` then it is stripped.
+ripgrep/crates/core/haystack.rs#12 code /// A haystack is a thing we want to search. L94-97
+ripgrep/crates/core/haystack.rs#13 struct pub(crate) struct Haystack { L98-101
+ripgrep/crates/core/haystack.rs#14 impl impl Haystack { L103-160
+  ripgrep/crates/core/haystack.rs#15 fn pub(crate) fn path(&self) -> &Path { L104-114 // Return the file path corresponding to this haystack.
+  ripgrep/crates/core/haystack.rs#16 fn pub(crate) fn is_stdin(&self) -> bool { L116-119 // Returns true if and only if this entry corresponds to stdin.
+  ripgrep/crates/core/haystack.rs#17 fn pub(crate) fn is_explicit(&self) -> bool { L121-139 // Returns true if and only if this entry corresponds to a haystack to search that was explicitly supplied by an end user.
+  ripgrep/crates/core/haystack.rs#18 fn fn is_dir(&self) -> bool { L141-154 // Returns true if and only if this haystack points to a directory after following symbolic links.
+  ripgrep/crates/core/haystack.rs#19 fn fn is_file(&self) -> bool { L156-159 // Returns true if and only if this haystack points to a file.
+ripgrep/crates/ignore/src/overrides.rs#1 code /*! L1-2
+ripgrep/crates/ignore/src/overrides.rs#2 code This provides functionality similar to `--include` or `--exclude` in command L4-6
+ripgrep/crates/ignore/src/overrides.rs#3 imports use std::path::Path; L8-13
+ripgrep/crates/ignore/src/overrides.rs#4 code /// Glob represents a single glob in an override matcher. L15-28
+ripgrep/crates/ignore/src/overrides.rs#5 code #[derive(Clone, Debug)] L30-31
+ripgrep/crates/ignore/src/overrides.rs#6 enum enum GlobInner<'a> { L32-37
+ripgrep/crates/ignore/src/overrides.rs#7 impl impl<'a> Glob<'a> { L39-43
+  ripgrep/crates/ignore/src/overrides.rs#8 fn fn unmatched() -> Glob<'a> { L40-42
+ripgrep/crates/ignore/src/overrides.rs#9 code /// Manages a set of overrides provided explicitly by the end user. L45-47
+ripgrep/crates/ignore/src/overrides.rs#10 impl impl Override { L49-111
+  ripgrep/crates/ignore/src/overrides.rs#11 fn pub fn empty() -> Override { L50-53 // Returns an empty matcher that never matches any file path.
+  ripgrep/crates/ignore/src/overrides.rs#12 fn pub fn path(&self) -> &Path { L55-60 // Returns the directory of this override set.
+  ripgrep/crates/ignore/src/overrides.rs#13 fn pub fn is_empty(&self) -> bool { L62-67 // Returns true if and only if this matcher is empty.
+  ripgrep/crates/ignore/src/overrides.rs#14 fn pub fn num_ignores(&self) -> u64 { L69-72 // Returns the total number of ignore globs.
+  ripgrep/crates/ignore/src/overrides.rs#15 fn pub fn num_whitelists(&self) -> u64 { L74-77 // Returns the total number of whitelisted globs.
+  ripgrep/crates/ignore/src/overrides.rs#16 fn pub fn matched<'a, P: AsRef<Path>>( L79-110 // Returns whether the given file path matched a pattern in this override matcher.
+ripgrep/crates/ignore/src/overrides.rs#17 code /// Builds a matcher for a set of glob overrides. L113-114
+ripgrep/crates/ignore/src/overrides.rs#18 struct pub struct OverrideBuilder { L115-117
+ripgrep/crates/ignore/src/overrides.rs#19 impl impl OverrideBuilder { L119-184
+  ripgrep/crates/ignore/src/overrides.rs#20 fn pub fn new<P: AsRef<Path>>(path: P) -> OverrideBuilder { L120-127 // Create a new override builder.
+  ripgrep/crates/ignore/src/overrides.rs#21 fn pub fn build(&self) -> Result<Override, Error> { L129-134 // Builds a new override matcher from the globs added so far.
+  ripgrep/crates/ignore/src/overrides.rs#22 fn pub fn add(&mut self, glob: &str) -> Result<&mut OverrideBuilder, Error> { L136-145 // Add a glob to the set of overrides.
+  ripgrep/crates/ignore/src/overrides.rs#23 fn pub fn case_insensitive( L147-161 // Toggle whether the globs should be matched case insensitively or not.
+  ripgrep/crates/ignore/src/overrides.rs#24 fn pub fn allow_unclosed_class(&mut self, yes: bool) -> &mut OverrideBuilder { L163-183 // Toggle whether unclosed character classes are allowed.
+ripgrep/crates/ignore/src/overrides.rs#25 code #[cfg(test)] L186-186
+ripgrep/crates/ignore/src/overrides.rs#26 mod mod tests { L187-310
+  ripgrep/crates/ignore/src/overrides.rs#27 fn fn ov(globs: &[&str]) -> Override { L192-198
+  ripgrep/crates/ignore/src/overrides.rs#28 fn fn empty() { L201-206
+  ripgrep/crates/ignore/src/overrides.rs#29 fn fn simple() { L209-217
+  ripgrep/crates/ignore/src/overrides.rs#30 fn fn only_ignores() { L220-226
+  ripgrep/crates/ignore/src/overrides.rs#31 fn fn precedence() { L229-234
+  ripgrep/crates/ignore/src/overrides.rs#32 fn fn gitignore() { L237-247
+  ripgrep/crates/ignore/src/overrides.rs#33 fn fn allow_directories() { L250-261
+  ripgrep/crates/ignore/src/overrides.rs#34 fn fn absolute_path() { L264-267
+  ripgrep/crates/ignore/src/overrides.rs#35 fn fn root_directory() { L271-284
+  ripgrep/crates/ignore/src/overrides.rs#36 fn fn case_insensitive() { L287-299
+  ripgrep/crates/ignore/src/overrides.rs#37 fn fn default_case_sensitive() { L302-309

@@ -1,0 +1,58 @@
+{
+ "qid": "e6-24",
+ "split": "test",
+ "type": "where",
+ "query": "Where is Stats defined?",
+ "gt": "ripgrep/crates/printer/src/stats.rs#30",
+ "tokens": {
+  "outline": 6400.0,
+  "ctags": 3122.2,
+  "first50": 3611.8,
+  "whole": 26379.8
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/core/flags/config.rs#2",
+   "ripgrep/crates/printer/src/stats.rs#22",
+   "ripgrep/crates/printer/src/stats.rs#21",
+   "ripgrep/crates/printer/src/stats.rs#23",
+   "ripgrep/crates/printer/src/stats.rs#27"
+  ],
+  "ctags": [
+   "ripgrep/crates/globset/src/glob.rs#24",
+   "ripgrep/crates/globset/src/glob.rs#31",
+   "ripgrep/crates/globset/src/glob.rs#25",
+   "ripgrep/crates/globset/src/glob.rs#32",
+   "ripgrep/crates/cli/src/lib.rs#30"
+  ],
+  "first50": [
+   "ripgrep/crates/core/flags/config.rs#2",
+   "ripgrep/crates/printer/src/stats.rs#5",
+   "ripgrep/crates/printer/src/stats.rs#4",
+   "ripgrep/crates/printer/src/stats.rs#3",
+   "ripgrep/crates/cli/src/lib.rs#10"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

@@ -1,0 +1,129 @@
+Query: How does Task resolve a variable reference like {{.VAR}} in a task?
+
+task/internal/templater/templater.go#1 code package templater L1-1
+task/internal/templater/templater.go#2 imports import ( L3-13
+task/internal/templater/templater.go#3 type type Cache struct { L15-24 // Cache is a help struct that allow us to call "replaceX" funcs multiple times, without having to check for error each time.
+task/internal/templater/templater.go#4 method func (r *Cache) ResetCache() { L26-28
+task/internal/templater/templater.go#5 method func (r *Cache) Err() error { L30-32
+task/internal/templater/templater.go#6 fn func ResolveRef(ref string, cache *Cache) any { L34-59
+task/internal/templater/templater.go#7 fn func Replace[T any](v T, cache *Cache) T { L61-63
+task/internal/templater/templater.go#8 fn func ReplaceWithExtra[T any](v T, cache *Cache, extra map[string]any) T { L65-112
+task/internal/templater/templater.go#9 fn func ReplaceGlobs(globs []*ast.Glob, cache *Cache) []*ast.Glob { L114-127
+task/internal/templater/templater.go#10 fn func ReplaceVar(v ast.Var, cache *Cache) ast.Var { L129-131
+task/internal/templater/templater.go#11 fn func ReplaceVarWithExtra(v ast.Var, cache *Cache, extra map[string]any) ast.Var { L133-145
+task/internal/templater/templater.go#12 fn func ReplaceVars(vars *ast.Vars, cache *Cache) *ast.Vars { L147-149
+task/internal/templater/templater.go#13 fn func ReplaceVarsWithExtra(vars *ast.Vars, cache *Cache, extra map[string]any) *ast.Vars { L151-162
+task/experiments/experiments.go#1 code package experiments L1-1
+task/experiments/experiments.go#2 imports import ( L3-13
+task/experiments/experiments.go#3 code const envPrefix = "TASK_X_" L15-15
+task/experiments/experiments.go#4 code // Active experiments. L17-21
+task/experiments/experiments.go#5 code // Inactive experiments. These are experiments that cannot be enabled, but are L23-29
+task/experiments/experiments.go#6 code // An internal list of all the initialized experiments used for iterating. L31-32
+task/experiments/experiments.go#7 fn func Parse(dir string) { L34-37
+task/experiments/experiments.go#8 fn func ParseWithConfig(dir string, config *ast.TaskRC) { L39-49
+task/experiments/experiments.go#9 fn func Validate() error { L51-60 // Validate checks if any experiments have been enabled while being inactive.
+task/experiments/experiments.go#10 fn func List() []Experiment { L62-64
+task/experiments/experiments.go#11 fn func getEnv(xName string) string { L66-69
+task/experiments/experiments.go#12 fn func getFilePath(filename, dir string) string { L71-76
+task/experiments/experiments.go#13 fn func readDotEnv(dir string) { L78-90
+task/taskfile/ast/include.go#1 code package ast L1-1
+task/taskfile/ast/include.go#2 imports import ( L3-13
+task/taskfile/ast/include.go#3 code type ( L15-15
+task/taskfile/ast/include.go#4 type Include struct { L16-29 // Include represents information about included taskfiles
+task/taskfile/ast/include.go#5 type Includes struct { L30-34 // Includes is an ordered map of namespaces to includes.
+task/taskfile/ast/include.go#6 code // An IncludeElement is a key-value pair that is used for initializing an L35-38
+task/taskfile/ast/include.go#7 method func (include *Include) isTaskExcluded(name string) bool { L40-59
+task/taskfile/ast/include.go#8 fn func NewIncludes(els ...*IncludeElement) *Includes { L61-72 // NewIncludes creates a new instance of Includes and initializes it with the provided set of elements, if any.
+task/taskfile/ast/include.go#9 method func (includes *Includes) Len() int { L74-82 // Len returns the number of includes in the Includes map.
+task/taskfile/ast/include.go#10 method func (includes *Includes) Get(key string) (*Include, bool) { L84-94 // Get returns the value the the include with the provided key and a boolean that indicates if the value was found or not.
+task/taskfile/ast/include.go#11 method func (includes *Includes) Set(key string, value *Include) bool { L96-109 // Set sets the value of the include with the provided key to the provided value.
+task/taskfile/ast/include.go#12 method func (includes *Includes) All() iter.Seq2[string, *Include] { L111-120 // All returns an iterator that loops over all task key-value pairs.
+task/taskfile/ast/include.go#13 method func (includes *Includes) Keys() iter.Seq[string] { L122-128 // Keys returns an iterator that loops over all task keys.
+task/taskfile/ast/include.go#14 method func (includes *Includes) Values() iter.Seq[*Include] { L130-136 // Values returns an iterator that loops over all task values.
+task/taskfile/ast/include.go#15 method func (includes *Includes) UnmarshalYAML(node *yaml.Node) error { L138-168 // UnmarshalYAML implements the yaml.Unmarshaler interface.
+task/taskfile/ast/include.go#16 method func (include *Include) UnmarshalYAML(node *yaml.Node) error { L170-213
+  task/taskfile/ast/include.go#17 var_spec var includedTaskfile struct { L182-192
+task/taskfile/ast/include.go#18 method func (include *Include) DeepCopy() *Include { L215-234 // DeepCopy creates a new instance of IncludedTaskfile and copies data by value from the source struct.
+task/taskrc/ast/taskrc.go#1 code package ast L1-1
+task/taskrc/ast/taskrc.go#2 imports import ( L3-10
+task/taskrc/ast/taskrc.go#3 type type TaskRC struct { L12-25
+task/taskrc/ast/taskrc.go#4 type type Remote struct { L27-38
+task/taskrc/ast/taskrc.go#5 type type RemoteHeaders struct { L40-44 // RemoteHeaders configures HTTP headers for a single host.
+task/taskrc/ast/taskrc.go#6 method func (t *TaskRC) Merge(other *TaskRC) { L46-85 // Merge combines the current TaskRC with another TaskRC, prioritizing non-nil fields from the other TaskRC.
+task/taskrc/ast/taskrc.go#7 fn func mergeHeaders(base, other []RemoteHeaders) []RemoteHeaders { L87-101 // Replace each host's headers as a whole so closer config files can drop headers.
+task/call.go#1 code package task L1-1
+task/call.go#2 imports import "github.com/go-task/task/v3/taskfile/ast" L3-3
+task/call.go#3 type type Call struct { L5-11 // Call is the parameters to a task call
+task/taskfile/ast/override.go#1 code package ast L1-1
+task/taskfile/ast/override.go#2 imports import ( L3-9
+task/taskfile/ast/override.go#3 method func (tf *Taskfile) MergeOverride(override *Taskfile) error { L11-66 // MergeOverride applies a local Taskfile override to tf.
+task/taskfile/dotenv.go#1 code package taskfile L1-1
+task/taskfile/dotenv.go#2 imports import ( L3-12
+task/taskfile/dotenv.go#3 fn func Dotenv(vars *ast.Vars, tf *ast.Taskfile, dir string) (*ast.Vars, error) { L14-41
+task/internal/complete/complete_test.go#1 code package complete_test L1-1
+task/internal/complete/complete_test.go#2 imports import ( L3-16
+task/internal/complete/complete_test.go#3 fn func newTestFlagSet() *pflag.FlagSet { L18-33
+task/internal/complete/complete_test.go#4 code const testTaskfile = `version: '3' L35-35
+task/internal/complete/complete_test.go#5 code vars: L37-41
+task/internal/complete/complete_test.go#6 code tasks: L43-56
+task/internal/complete/complete_test.go#7 code build: L58-61
+task/internal/complete/complete_test.go#8 code dynenum: L63-71
+task/internal/complete/complete_test.go#9 code docs:serve: L73-79
+task/internal/complete/complete_test.go#10 code ` L81-81
+task/internal/complete/complete_test.go#11 code const wildcardTaskfile = `version: '3' L83-83
+task/internal/complete/complete_test.go#12 code tasks: L85-88
+task/internal/complete/complete_test.go#13 code wildcard-*-*: L90-92
+task/internal/complete/complete_test.go#14 code '*-wildcard-*': L94-96
+task/internal/complete/complete_test.go#15 code matches-exactly-*: L98-100
+task/internal/complete/complete_test.go#16 code start-*: L102-106
+task/internal/complete/complete_test.go#17 code release-*: L108-117
+task/internal/complete/complete_test.go#18 code build: L119-123
+task/internal/complete/complete_test.go#19 fn func setupExecutor(t *testing.T) *task.Executor { L125-128
+task/internal/complete/complete_test.go#20 fn func setupExecutorWith(tb testing.TB, taskfile string) *task.Executor { L130-143
+task/internal/complete/complete_test.go#21 fn func TestComplete_TaskNames(t *testing.T) { L145-157
+task/internal/complete/complete_test.go#22 fn func TestComplete_WildcardTaskNames(t *testing.T) { L159-176
+task/internal/complete/complete_test.go#23 fn func TestComplete_AliasResolvesToTaskVars(t *testing.T) { L178-185
+task/internal/complete/complete_test.go#24 fn func TestComplete_StaticEnum(t *testing.T) { L187-195
+task/internal/complete/complete_test.go#25 fn func TestComplete_EnumRef(t *testing.T) { L197-203
+task/internal/complete/complete_test.go#26 fn func TestComplete_FlagValueNotConfusedWithTaskName(t *testing.T) { L205-215
+task/internal/complete/complete_test.go#27 fn func TestComplete_NamespacedTaskName(t *testing.T) { L217-224
+task/internal/complete/complete_test.go#28 fn func TestComplete_FlagValueInlineEquals(t *testing.T) { L226-234
+task/internal/complete/complete_test.go#29 fn func TestComplete_AfterDash(t *testing.T) { L236-243
+task/internal/complete/complete_test.go#30 fn func TestComplete_FlagNames(t *testing.T) { L245-257
+task/internal/complete/complete_test.go#31 fn func TestComplete_EnumFlagValue_Output(t *testing.T) { L259-266
+task/internal/complete/complete_test.go#32 fn func TestComplete_EnumFlagValue_Sort(t *testing.T) { L268-274
+task/internal/complete/complete_test.go#33 fn func TestComplete_PathFlag_Taskfile(t *testing.T) { L276-283
+task/internal/complete/complete_test.go#34 fn func TestComplete_PathFlag_Dir(t *testing.T) { L285-292
+task/internal/complete/complete_test.go#35 fn func TestComplete_PathFlag_TempDir(t *testing.T) { L294-300
+task/internal/complete/complete_test.go#36 fn func TestComplete_PathFlag_Cacert(t *testing.T) { L302-309
+task/internal/complete/complete_test.go#37 fn func TestComplete_NilExecutor(t *testing.T) { L311-317
+task/internal/complete/complete_test.go#38 fn func TestComplete_NoAliases(t *testing.T) { L319-333
+task/internal/complete/complete_test.go#39 fn func TestComplete_NoDescriptions(t *testing.T) { L335-349
+task/internal/complete/complete_test.go#40 fn func TestParseOptions(t *testing.T) { L351-376
+task/internal/complete/complete_test.go#41 fn func TestNeedsTaskfile(t *testing.T) { L378-403
+task/internal/complete/complete_test.go#42 fn func TestNeedsTaskfile_StdinEntrypoint(t *testing.T) { L405-414 // Reading the Taskfile from standard input would block until EOF, freezing the shell on a keystroke.
+task/internal/complete/complete_test.go#43 fn func TestCompletionShells(t *testing.T) { L416-429 // Keeps the shells the engine offers in step with the scripts the root package can actually serve.
+task/internal/complete/complete_test.go#44 fn func TestWrite_Format(t *testing.T) { L431-440
+task/internal/complete/complete_test.go#45 fn func TestWrite_EmptyWithDirective(t *testing.T) { L442-448
+task/internal/complete/complete_test.go#46 fn func TestComplete_TaskNamesAfterTaskWithoutRequires(t *testing.T) { L450-459 // CLI variables are global to the invocation, so once every requirement on the line is met the engine goes back to offering task names.
+task/internal/complete/complete_test.go#47 fn func TestComplete_RequiredVarsThenTaskNames(t *testing.T) { L461-478
+task/internal/complete/complete_test.go#48 fn func TestComplete_RequiredVarsUnionAcrossTasks(t *testing.T) { L480-488
+task/internal/complete/complete_test.go#49 fn func TestComplete_WildcardTaskRequiredVars(t *testing.T) { L490-498
+task/internal/complete/complete_test.go#50 fn func TestComplete_DefaultSorterFallback(t *testing.T) { L500-510 // flags.WithFlags() applies WithTaskSorter after NewExecutor set its default, so the engine must not assume a sorter is present.
+task/internal/complete/complete_test.go#51 fn func values(suggs []complete.Suggestion) []string { L512-514
+task/internal/complete/complete_test.go#52 fn func descriptions(suggs []complete.Suggestion) []string { L516-518
+task/internal/complete/complete_test.go#53 fn func TestComplete_StaticRequirementsDoNotCompileTasks(t *testing.T) { L520-551
+task/internal/complete/complete_test.go#54 fn func TestComplete_EnumRefUsesCLIGlobals(t *testing.T) { L553-595
+task/internal/complete/complete_test.go#55 fn func TestComplete_DescriptionsResolveIndependently(t *testing.T) { L597-629
+task/internal/complete/complete_test.go#56 fn func TestComplete_FlagContext(t *testing.T) { L631-657
+task/internal/hash/hash.go#1 code package hash L1-1
+task/internal/hash/hash.go#2 imports import ( L3-9
+task/internal/hash/hash.go#3 code type HashFunc func(*ast.Task) (string, error) L11-11
+task/internal/hash/hash.go#4 fn func Empty(*ast.Task) (string, error) { L13-15
+task/internal/hash/hash.go#5 fn func Name(t *ast.Task) (string, error) { L17-19
+task/internal/hash/hash.go#6 fn func Hash(t *ast.Task) (string, error) { L21-24
+task/internal/refs/refs.go#1 code // Package refs resolves the `ref` fields of a Taskfile into concrete values. L1-2
+task/internal/refs/refs.go#2 imports import ( L4-10
+task/internal/refs/refs.go#3 fn func AsList(v any) ([]any, bool) { L12-23 // Declared lists resolve to a []any, but `keys` and `splitList` return a []string.
+task/internal/refs/refs.go#4 fn func ResolveEnums(requires *ast.Requires, cache *templater.Cache) error { L25-52
+task/internal/refs/refs.go#5 fn func ResolveEnum(v *ast.VarsWithValidation, vars *ast.Vars) *ast.VarsWithValidation { L54-64 // A ref depending on dynamic vars may not resolve: the copy then has no enum value, which the interactive prompter treats as free-form input.

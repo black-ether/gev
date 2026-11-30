@@ -1,0 +1,58 @@
+{
+ "qid": "e6-31",
+ "split": "test",
+ "type": "where",
+ "query": "Where is connTLSSetReadHandler defined?",
+ "gt": "redis/src/tls.c#67",
+ "tokens": {
+  "outline": 18187.2,
+  "ctags": 6922.5,
+  "first50": 4697.0,
+  "whole": 117729.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/tls.c#67",
+   "redis/src/socket.c#19",
+   "redis/src/tls.c#66",
+   "redis/src/debug.c#5",
+   "redis/src/debug.c#64"
+  ],
+  "ctags": [
+   "redis/src/tls.c#67",
+   "redis/src/tls.c#66",
+   "redis/src/socket.c#19",
+   "redis/src/tls.c#57",
+   "redis/src/tls.c#72"
+  ],
+  "first50": [
+   "redis/src/tls.c#8",
+   "redis/src/socket.c#5",
+   "redis/src/multi.c#6",
+   "redis/src/dict.c#2",
+   "redis/src/dict.c#3"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

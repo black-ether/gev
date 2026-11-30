@@ -1,0 +1,57 @@
+{
+ "qid": "e6-28",
+ "split": "test",
+ "type": "where",
+ "query": "Where is addReplyProto defined?",
+ "gt": "redis/src/networking.c#36",
+ "tokens": {
+  "outline": 31650.8,
+  "ctags": 32494.5,
+  "first50": 4290.5,
+  "whole": 244740.0
+ },
+ "top": {
+  "outline": [
+   "redis/src/server.h#101",
+   "redis/src/networking.c#53",
+   "redis/src/util.c#62",
+   "redis/src/server.h#359",
+   "redis/src/eval.c#3"
+  ],
+  "ctags": [
+   "redis/src/networking.c#36",
+   "redis/src/server.h#27",
+   "redis/src/networking.c#34",
+   "redis/src/networking.c#35"
+  ],
+  "first50": [
+   "redis/src/eval.c#3",
+   "redis/src/sparkline.c#4",
+   "redis/src/sparkline.c#6",
+   "redis/src/t_array.c#7",
+   "redis/tests/modules/postnotifications.c#6"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

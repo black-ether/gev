@@ -1,0 +1,57 @@
+{
+ "qid": "e6-37",
+ "split": "test",
+ "type": "where",
+ "query": "Where is luaRedisPcall defined?",
+ "gt": "redis/src/script_lua.c#45",
+ "tokens": {
+  "outline": 8058.2,
+  "ctags": 4384.2,
+  "first50": 3670.2,
+  "whole": 62042.0
+ },
+ "top": {
+  "outline": [
+   "redis/src/script_lua.c#47",
+   "redis/src/script_lua.c#45",
+   "redis/src/adlist.c#20",
+   "redis/src/script_lua.c#32",
+   "redis/src/script_lua.c#34"
+  ],
+  "ctags": [
+   "redis/src/script_lua.c#45",
+   "redis/src/script_lua.c#47",
+   "redis/src/redis-benchmark.c#8",
+   "redis/src/redis-benchmark.c#60"
+  ],
+  "first50": [
+   "redis/src/script_lua.c#4",
+   "redis/src/cli_commands.h#1",
+   "redis/src/fast_float_strtod.c#1",
+   "redis/src/script_lua.c#3",
+   "redis/src/script_lua.c#2"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

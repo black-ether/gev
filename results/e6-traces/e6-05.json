@@ -1,0 +1,57 @@
+{
+ "qid": "e6-05",
+ "split": "dev",
+ "type": "where",
+ "query": "Where is ReverseMerge defined?",
+ "gt": "task/taskfile/ast/vars.go#13",
+ "tokens": {
+  "outline": 2693.5,
+  "ctags": 1489.8,
+  "first50": 3200.2,
+  "whole": 9188.2
+ },
+ "top": {
+  "outline": [
+   "task/taskfile/ast/vars.go#13",
+   "task/taskfile/ast/vars.go#12",
+   "task/internal/logger/logger.go#21",
+   "task/internal/logger/logger.go#24",
+   "task/internal/logger/logger.go#26"
+  ],
+  "ctags": [
+   "task/taskfile/ast/vars.go#13",
+   "task/taskfile/ast/vars.go#12",
+   "task/taskfile/ast/vars.go#1",
+   "task/taskfile/ast/vars.go#3"
+  ],
+  "first50": [
+   "task/internal/fingerprint/fingerprinter_test.go#3",
+   "task/internal/fingerprint/fingerprinter_test.go#4",
+   "task/taskfile/ast/vars.go#3",
+   "task/taskfile/ast/vars.go#6",
+   "task/internal/sysinfo/uid_win.go#3"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

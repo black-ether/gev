@@ -404,3 +404,35 @@ explicit, the spec wins.
     `outline-all`) are the ground truth. The `load` span's
     14 ms single-file outlier was first-touch cache warmup
     after a rebuild (steady state ~0.08 ms), not a hotspot.
+
+# P5 (2026-11-30) — evaluation
+
+63. **E1 generic `defs` rows are n/a, not 0.** The generic tier
+    never emits definition kinds, so its definitions-only
+    prediction set is empty: precision is undefined and recall is
+    genuinely 0. The first E1 run reported precision 1.0 for those
+    rows (empty-set convention); it was fixed to n/a.
+64. **E4 single-line sections print `L5`, not `L5-5`.** The first
+    E4 run's separator regex required a range and silently missed
+    2,081 single-line sections (7.3%); the run was fixed and
+    re-run (0 unfetched).
+65. **E6 mock outline tokens are chars/4, but the server counts
+    ~1.35x more.** A 967-token (chars/4) outline measured 1,363
+    real prompt tokens. The LLM leg's 5,000 chars/4 cap therefore
+    leaves ~1,400 real tokens of headroom in the 8,192 context.
+66. **E6 LLM outlines include attached comments** (matching the
+    mock input), except in `--no-comment` runs. The first LLM dev
+    run (killed by a 300 s timeout I set too low, output lost to
+    buffering) omitted comments; the rerun includes them.
+    Prompt processing on this cell is ~50–78 tok/s, so the LLM
+    leg runs in the background; a 4,600-token prompt takes ~3.5
+    minutes.
+67. **E7 no-comment/no-filler/name-only are outline-content
+    ablations, not tool flags** (see DECISION.md P5). Their deltas
+    are BM25-specific: a real LM may use comments/signatures
+    differently, which is why the LLM runs the no-comment
+    contrast.
+68. **Benchmark cold-start needs a quiet box.** The first P5
+    measure.py run overlapped the E6 model download and measured
+    p95 34.21 ms (FAIL); a clean re-run measured 13.63 ms (PASS).
+    Both are reported; the clean re-run is the P5 number.

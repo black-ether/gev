@@ -1,0 +1,58 @@
+{
+ "qid": "e6-32",
+ "split": "test",
+ "type": "where",
+ "query": "Where is createPidFile defined?",
+ "gt": "redis/src/server.c#309",
+ "tokens": {
+  "outline": 19976.5,
+  "ctags": 7320.5,
+  "first50": 4505.0,
+  "whole": 146752.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/server.c#309",
+   "redis/src/aof.c#108",
+   "redis/src/config.h#55",
+   "redis/src/server.c#63",
+   "redis/src/server.c#295"
+  ],
+  "ctags": [
+   "redis/src/server.c#309",
+   "redis/src/aof.c#37",
+   "redis/src/aof.c#68",
+   "redis/src/server.c#129",
+   "redis/src/unix.c#9"
+  ],
+  "first50": [
+   "redis/src/aof.c#4",
+   "redis/src/aof.c#5",
+   "redis/src/config.h#6",
+   "redis/src/config.h#8",
+   "redis/src/config.h#7"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

@@ -1,0 +1,58 @@
+{
+ "qid": "e6-08",
+ "split": "dev",
+ "type": "where",
+ "query": "Where is context_processor defined?",
+ "gt": "flask/src/flask/sansio/scaffold.py#32",
+ "tokens": {
+  "outline": 3319.0,
+  "ctags": 2007.5,
+  "first50": 2668.0,
+  "whole": 16080.5
+ },
+ "top": {
+  "outline": [
+   "flask/src/flask/sansio/scaffold.py#32",
+   "flask/src/flask/ctx.py#20",
+   "flask/src/flask/ctx.py#30",
+   "flask/src/flask/ctx.py#19",
+   "flask/src/flask/ctx.py#31"
+  ],
+  "ctags": [
+   "flask/src/flask/sansio/scaffold.py#32",
+   "flask/src/flask/sansio/scaffold.py#4",
+   "flask/src/flask/ctx.py#21",
+   "flask/src/flask/ctx.py#19",
+   "flask/src/flask/ctx.py#20"
+  ],
+  "first50": [
+   "flask/src/flask/sansio/scaffold.py#4",
+   "flask/src/flask/ctx.py#5",
+   "flask/tests/test_request.py#5",
+   "flask/src/flask/__init__.py#1",
+   "flask/src/flask/sansio/scaffold.py#1"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

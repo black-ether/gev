@@ -281,3 +281,99 @@ contention noise: the same files cost 17 ms summed on the
 generic run, and a single-file steady-state `load` is ~0.08 ms
 (one 14 ms outlier was first-touch page-cache warmup after a
 rebuild, not a real cost).
+
+# P5 (2026-11-30) — evaluation E1–E7 + benchmark consolidation
+
+No tool behaviour changed in P5 (no code changes at all). All
+evaluation work is Python under `eval/`; outputs in `results/`.
+
+## Evaluation decisions
+
+- **E1 pseudo-ground-truth.** Tier 1 is the reference for tier 2 /
+  tier 3 agreement, but it is not truth: 50 sections hand-checked,
+  49/50 correct. The one error is a real tier-1 bug, NOT fixed in
+  P5 (evaluation phase; snapshots would shift): a Rust struct
+  whose doc comment is followed by `#[derive(...)]` loses the doc
+  comment + attribute to a separate `code` gap section (section
+  starts at the `struct` line). Bare doc comments DO attach. P6
+  candidate fix. Recorded in `results/e1-summary.md`.
+- **E1 dropped files are the hard cases.** Of 986 candidates, 809
+  kept (all three tiers ran as forced); dropped are mostly `.h`
+  (49), `.jsx`/`.tsx` (71 combined) and shell fragments (17/28)
+  where tier 1 itself falls back. Agreement numbers describe the
+  files where all three tiers run cleanly.
+- **E2 containment is near-vacuous.** The partition invariant puts
+  every non-blank line in some section, so ctags→rrg containment
+  is 1.0000 by construction. The discriminating numbers are
+  name-matched (0.5138) and rrg→ctags (0.8639). JS/TS outliers
+  are ctags 5.9.0 gaps (no JSX method/arrow-function tags, 55
+  null-tag warnings, synthetic `AnonymousFunction<hash>` names),
+  not rrg misses.
+- **E3 gap share is narrow.** `synthetic_gap_line_share` counts
+  only `gap=true` leaves (license headers); pooled 0.0058. The
+  broader depth-1 filler share (non-blank lines in top-level
+  non-definition sections) is also reported per language (C 0.108,
+  JS 0.491, shell 0.628, data languages 1.0).
+- **E4 method.** Every section of every treesitter-tier file
+  fetched with `rrg get --raw` (28,496 sections; 508 `part k/n`
+  splits excluded as fragments by construction) and re-parsed by
+  running `rrg --json --stats` over the temp files. Clean =
+  tier stays treesitter and zero error-region lines. Sections
+  whose re-parse falls back (11,592, mostly one-line
+  comment/code leaves with nothing to section) are "not
+  parse-checked", not failures. Depth 1 is the primary number;
+  depth 2+ is fragment re-parse, not section quality.
+- **E5 file set differs from E3/E2 by design.** E5 runs `rrg` on
+  directories (2,794 files; hidden files skipped by the walk);
+  E3/E2 pass explicit file paths (2,986 files). Ratios above 1.0
+  for data files (yaml d3 1.22, html d3 1.29) are real: the
+  46-column padding makes a deep outline of short-line data
+  longer than the file.
+- **E6 candidate set.** Per query: GT file + 9 same-language
+  distractors from the same repo (seed 42). A whole-repo outline
+  does not fit a 0.5B model's 4k context, so the 10-file set is
+  the measured scope; this is within-scope selection, not
+  repo-wide retrieval. Dev 10 / test 32, never tune on test.
+  "Where" queries are auto-built from ctags with a uniqueness
+  check (symbol name in exactly one candidate file's outline);
+  "how" queries are hand-written with GT verified in the depth-2
+  outline. Mock selector is BM25 (k1=1.2, b=0.75) over outline
+  lines, with camelCase splitting.
+- **E6 LLM leg (reduced set, documented).** The 10-file depth-2
+  outlines average 12,440 chars/4 tokens (max 45,264) — they do
+  not fit an 8k context. The LLM leg therefore uses GT file +
+  first 4 distractors (5 files), depth 2, and excludes queries
+  whose 5-file outline exceeds 5,000 chars/4 tokens (~6,750 real
+  tokens). The mock selector is re-run on the same 5-file sets
+  for a matched comparison. Model: Qwen2.5-Coder-0.5B-Instruct
+  Q4_K_M (491,400,064 bytes, sha256
+  `1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32`),
+  llama.cpp b12855 server, `-c 8192 -t 2`, temperature 0,
+  max 96 completion tokens. Prompt processing on this cell is
+  ~50–78 tok/s. Output validation: parse a JSON array, keep only
+  `path#id` entries present in the candidate set, record dropped
+  entries. Prompt variants A/B are compared on dev only.
+- **E7 GT resolution.** Section ids shift across tiers and with
+  merging/splitting, so each condition's GT is resolved by range
+  overlap with the recorded GT range (prefer def kinds, then max
+  overlap, then deepest). The first E7 run used auto ids for all
+  conditions and wrongly collapsed profile/generic to ~0.07;
+  that run was discarded and re-run with per-condition GT.
+- **E7 gap-synthesis ablation.** No CLI flag exists to disable
+  gap synthesis, and the narrow `gap=true` notion is nearly
+  vacuous (license headers). "No-filler" drops every section
+  whose kind is not a definition or `imports` — the strongest
+  form of "no gap synthesis", applied at outline-text level.
+  No-comment and name-only are likewise outline-content
+  ablations; tiers, no-merge (`--merge-min 1000000`) and
+  no-split (`--max-section-lines 1000000`) use real CLI flags.
+
+## Benchmarks (P5 re-run)
+
+`bench/measure.py` re-run in full; cold-start p95 is reported
+from a clean re-run (12.95 ms mean / 13.63 ms p95, PASS) because
+the first P5 run (19.60 / 34.21 ms, FAIL) overlapped the E6
+model download. Both runs are reported in `bench/bench-p5.md`;
+the contaminated run is not hidden. Dir/RSS/get/binary numbers
+reproduce P4 within noise. Consolidated `results/benchmark.csv`
+is the file P6 should quote.

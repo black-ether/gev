@@ -1,0 +1,293 @@
+Query: Where is WithFixtureTemplateData defined?
+
+task/task_test.go#1 code package task_test L1-1
+task/task_test.go#2 imports import ( L3-35
+task/task_test.go#3 fn func init() { L37-39
+task/task_test.go#4 code type ( L41-41
+task/task_test.go#5 type TestOption interface { L42-45
+task/task_test.go#6 type TaskTest struct { L46-52
+task/task_test.go#7 code ) L53-53
+task/task_test.go#8 fn func goldenFileName(t *testing.T) string { L55-65 // goldenFileName makes the file path for fixture files safe for all well-known operating systems.
+task/task_test.go#9 method func (tt *TaskTest) writeFixture( L67-103 // writeFixture writes a fixture file for the test.
+task/task_test.go#10 method func (tt *TaskTest) writeFixtureBuffer( L105-114 // writeFixtureBuffer is a wrapper for writing the main output of the task to a fixture file.
+task/task_test.go#11 method func (tt *TaskTest) writeFixtureErrSetup( L116-125 // writeFixtureErrSetup is a wrapper for writing the output of an error during the setup phase of the task to a fixture file.
+task/task_test.go#12 comment // Functional options L127-127
+task/task_test.go#13 fn func WithName(name string) TestOption { L129-133 // WithName gives the test fixture output a name.
+task/task_test.go#14 type type nameTestOption struct { L135-137
+task/task_test.go#15 method func (opt *nameTestOption) applyToExecutorTest(t *ExecutorTest) { L139-141
+task/task_test.go#16 method func (opt *nameTestOption) applyToFormatterTest(t *FormatterTest) { L143-145
+task/task_test.go#17 fn func WithTask(task string) TestOption { L147-151 // WithTask sets the name of the task to run.
+task/task_test.go#18 type type taskTestOption struct { L153-155
+task/task_test.go#19 method func (opt *taskTestOption) applyToExecutorTest(t *ExecutorTest) { L157-159
+task/task_test.go#20 method func (opt *taskTestOption) applyToFormatterTest(t *FormatterTest) { L161-163
+task/task_test.go#21 fn func WithVar(key string, value any) TestOption { L165-169 // WithVar sets a variable to be passed to the task.
+task/task_test.go#22 type type varTestOption struct { L171-174
+task/task_test.go#23 method func (opt *varTestOption) applyToExecutorTest(t *ExecutorTest) { L176-178
+task/task_test.go#24 method func (opt *varTestOption) applyToFormatterTest(t *FormatterTest) { L180-182
+task/task_test.go#25 fn func WithExecutorOptions(executorOpts ...task.ExecutorOption) TestOption { L184-188 // WithExecutorOptions sets the [task.ExecutorOption]s to be used when creating a [task.Executor].
+task/task_test.go#26 type type executorOptionsTestOption struct { L190-192
+task/task_test.go#27 method func (opt *executorOptionsTestOption) applyToExecutorTest(t *ExecutorTest) { L194-196
+task/task_test.go#28 method func (opt *executorOptionsTestOption) applyToFormatterTest(t *FormatterTest) { L198-200
+task/task_test.go#29 fn func WithExperiment(experiment *experiments.Experiment, value int) TestOption { L202-206 // WithExperiment sets an experiment to be enabled for the test.
+task/task_test.go#30 type type experimentTestOption struct { L208-211
+task/task_test.go#31 method func (opt *experimentTestOption) applyToExecutorTest(t *ExecutorTest) { L213-215
+task/task_test.go#32 method func (opt *experimentTestOption) applyToFormatterTest(t *FormatterTest) { L217-219
+task/task_test.go#33 fn func WithPostProcessFn(fn PostProcessFn) TestOption { L221-227 // WithPostProcessFn adds a [PostProcessFn] function to the test.
+task/task_test.go#34 type type postProcessFnTestOption struct { L229-231
+task/task_test.go#35 method func (opt *postProcessFnTestOption) applyToExecutorTest(t *ExecutorTest) { L233-235
+task/task_test.go#36 method func (opt *postProcessFnTestOption) applyToFormatterTest(t *FormatterTest) { L237-239
+task/task_test.go#37 fn func WithSetupError() TestOption { L241-245 // WithSetupError sets the test to expect an error during the setup phase of the task execution.
+task/task_test.go#38 code type setupErrorTestOption struct{} L247-247
+task/task_test.go#39 method func (opt *setupErrorTestOption) applyToExecutorTest(t *ExecutorTest) { L249-251
+task/task_test.go#40 method func (opt *setupErrorTestOption) applyToFormatterTest(t *FormatterTest) { L253-255
+task/task_test.go#41 fn func WithFixtureTemplating() TestOption { L257-263 // WithFixtureTemplating enables templating for the golden fixture files with the default set of data.
+task/task_test.go#42 code type fixtureTemplatingTestOption struct{} L265-265
+task/task_test.go#43 method func (opt *fixtureTemplatingTestOption) applyToExecutorTest(t *ExecutorTest) { L267-269
+task/task_test.go#44 method func (opt *fixtureTemplatingTestOption) applyToFormatterTest(t *FormatterTest) { L271-273
+task/task_test.go#45 fn func WithFixtureTemplateData(key string, value any) TestOption { L275-280 // WithFixtureTemplateData adds data to the golden fixture file templates.
+task/task_test.go#46 type type fixtureTemplateDataTestOption struct { L282-285
+task/task_test.go#47 method func (opt *fixtureTemplateDataTestOption) applyToExecutorTest(t *ExecutorTest) { L287-290
+task/task_test.go#48 method func (opt *fixtureTemplateDataTestOption) applyToFormatterTest(t *FormatterTest) { L292-295
+task/task_test.go#49 comment // Post-processing L297-297
+task/task_test.go#50 code // A PostProcessFn is a function that can be applied to the output of a test L299-301
+task/task_test.go#51 fn func PPSortedLines(t *testing.T, b []byte) []byte { L303-311 // PPSortedLines sorts the lines of the output of the task.
+task/task_test.go#52 fn func normalizeOutput(b []byte) []byte { L313-324 // normalizeOutput normalizes cross-platform differences for byte slice comparison: Converts CRLF and CR to LF (line endings) Converts backslashes to forward slashes (Windows paths) Handles escaped backslashes in JSON (\\) by converting to single forward slash
+task/task_test.go#53 fn func normalizePathSeparators(s string) string { L326-329 // normalizePathSeparators converts backslashes to forward slashes for cross-platform path comparison.
+task/task_test.go#54 fn func NormalizedEqual(actual, expected []byte) bool { L331-335 // NormalizedEqual compares two byte slices after normalizing output.
+task/task_test.go#55 fn func TestNormalizeOutput(t *testing.T) { L337-358
+task/task_test.go#56 fn func TestNormalizePathSeparators(t *testing.T) { L360-378
+task/task_test.go#57 type type SyncBuffer struct { L380-387 // SyncBuffer is a threadsafe buffer for testing.
+task/task_test.go#58 method func (sb *SyncBuffer) Write(p []byte) (n int, err error) { L389-393
+task/task_test.go#59 type type fileContentTest struct { L395-403 // fileContentTest provides a basic reusable test-case for running a Taskfile and inspect generated files.
+task/task_test.go#60 method func (fct fileContentTest) name(file string) string { L405-407
+task/task_test.go#61 method func (fct fileContentTest) Run(t *testing.T) { L409-441
+task/task_test.go#62 fn func TestGenerates(t *testing.T) { L443-500
+task/task_test.go#63 fn func TestStatusChecksum(t *testing.T) { // nolint:paralleltest // cannot run in parallel L502-557
+task/task_test.go#64 fn func TestStatusTimestamp(t *testing.T) { // nolint:paralleltest // cannot run in parallel L559-606 // TestStatusTimestamp is a regression test for https://github.com/go-task/task/issues/1230.
+task/task_test.go#65 fn func TestStatusChecksumMissingGenerated(t *testing.T) { // nolint:paralleltest // cannot run in parallel L608-655 // TestStatusChecksumMissingGenerated is a regression test for https://github.com/go-task/task/issues/1230.
+task/task_test.go#66 fn func TestJsonListDoesNotUpdateFingerprint(t *testing.T) { // nolint:paralleltest // changes the working directory L657-736 // Listing the tasks as JSON reports whether each one is up-to-date.
+task/task_test.go#67 fn func TestFingerprintVarMethod(t *testing.T) { L738-811 // The injected fingerprint variable follows the method the up-to-date check uses, including when that method comes from the Taskfile level.
+task/task_test.go#68 fn func writeFile(t *testing.T, dir, name, content string) { L813-816
+task/task_test.go#69 type type gitignoreStep struct { L818-823 // gitignoreStep writes a set of files then runs the task once, capturing its output as a golden fixture named run.
+task/task_test.go#70 type type gitignoreSeq struct { L825-836 // gitignoreSeq drives a checksum task through a sequence of runs against a fixture dir.
+task/task_test.go#71 method func (s gitignoreSeq) run(t *testing.T) { L838-874
+task/task_test.go#72 fn func TestGitignoreChecksum(t *testing.T) { //nolint:paralleltest // shares testdata/gitignore and mutates fixture files L876-890
+task/task_test.go#73 fn func TestGitignoreNegation(t *testing.T) { //nolint:paralleltest // mutates fixture files L892-906 // TestGitignoreNegation checks that a `!pattern` in a nested .gitignore re-includes a file excluded by a parent .gitignore.
+task/task_test.go#74 fn func TestGitignoreNested(t *testing.T) { //nolint:paralleltest // mutates fixture files L908-923 // TestGitignoreNested checks that a .gitignore in a subdirectory below the task dir is honored when its files are reached by a deep glob.
+task/task_test.go#75 fn func TestGitignoreIncluded(t *testing.T) { //nolint:paralleltest // mutates fixture files L925-938 // TestGitignoreIncluded checks that a top-level use_gitignore in an included Taskfile is propagated onto its tasks during merge.
+task/task_test.go#76 fn func TestGitignoreIncludedOverride(t *testing.T) { //nolint:paralleltest // mutates fixture files L940-953 // TestGitignoreIncludedOverride checks that an explicit use_gitignore: false in an included Taskfile is preserved even when the root Taskfile sets it to true.
+task/task_test.go#77 fn func TestGitignoreTaskListFallback(t *testing.T) { //nolint:paralleltest // shares testdata/gitignore with TestGitignoreChecksum L955-976
+task/task_test.go#78 fn func TestStatusVariables(t *testing.T) { L978-1013
+task/task_test.go#79 fn func TestCmdsVariables(t *testing.T) { L1015-1048
+task/task_test.go#80 fn func TestCyclicDep(t *testing.T) { L1050-1064
+task/task_test.go#81 fn func TestTaskVersion(t *testing.T) { L1066-1099
+task/task_test.go#82 fn func TestTaskIgnoreErrors(t *testing.T) { L1101-1117
+task/task_test.go#83 fn func TestIgnoreErrorsOnTimeout(t *testing.T) { L1119-1155
+task/task_test.go#84 fn func TestExpand(t *testing.T) { L1157-1176
+task/task_test.go#85 fn func TestDry(t *testing.T) { L1178-1201
+task/task_test.go#86 fn func TestDryChecksum(t *testing.T) { L1203-1233 // TestDryChecksum tests if the checksum file is not being written to disk if the dry mode is enabled.
+task/task_test.go#87 fn func TestIncludes(t *testing.T) { L1235-1256
+task/task_test.go#88 fn func TestIncludesMultiLevel(t *testing.T) { L1258-1275
+task/task_test.go#89 fn func TestIncludesRemote(t *testing.T) { L1277-1405
+task/task_test.go#90 fn func TestIncludesRemoteOptionalOfflineCacheMiss(t *testing.T) { L1407-1455
+task/task_test.go#91 fn func TestIncludeCycle(t *testing.T) { L1457-1473
+task/task_test.go#92 fn func TestIncludesIncorrect(t *testing.T) { L1475-1491
+task/task_test.go#93 fn func TestIncludesMissingTaskfile(t *testing.T) { L1493-1510
+task/task_test.go#94 fn func TestIncludesEmptyMain(t *testing.T) { L1512-1527
+task/task_test.go#95 fn func TestIncludesHttp(t *testing.T) { L1529-1610
+task/task_test.go#96 fn func TestIncludesDependencies(t *testing.T) { L1612-1629
+task/task_test.go#97 fn func TestIncludesCallingRoot(t *testing.T) { L1631-1646
+task/task_test.go#98 fn func TestIncludesOptional(t *testing.T) { L1648-1663
+task/task_test.go#99 fn func TestIncludesOptionalImplicitFalse(t *testing.T) { L1665-1683
+task/task_test.go#100 fn func TestIncludesOptionalExplicitFalse(t *testing.T) { L1685-1703
+task/task_test.go#101 fn func TestIncludesFromCustomTaskfile(t *testing.T) { L1705-1723
+task/task_test.go#102 fn func TestIncludesRelativePath(t *testing.T) { L1725-1745
+task/task_test.go#103 fn func TestIncludesInternal(t *testing.T) { L1747-1784
+task/task_test.go#104 fn func TestIncludesFlatten(t *testing.T) { L1786-1827
+task/task_test.go#105 fn func TestIncludesInterpolation(t *testing.T) { // nolint:paralleltest // cannot run in parallel L1829-1863
+task/task_test.go#106 fn func TestIncludesWithExclude(t *testing.T) { L1865-1926
+task/task_test.go#107 fn func TestIncludedTaskfileVarMerging(t *testing.T) { L1928-1958
+task/task_test.go#108 fn func TestInternalTask(t *testing.T) { L1960-1997
+task/task_test.go#109 fn func TestIncludesShadowedDefault(t *testing.T) { L1999-2014
+task/task_test.go#110 fn func TestIncludesUnshadowedDefault(t *testing.T) { L2016-2031
+task/task_test.go#111 fn func TestSupportedFileNames(t *testing.T) { L2033-2057
+task/task_test.go#112 fn func TestSummary(t *testing.T) { L2059-2084
+task/task_test.go#113 fn func TestWhenNoDirAttributeItRunsInSameDirAsTaskfile(t *testing.T) { L2086-2106
+task/task_test.go#114 fn func TestWhenDirAttributeAndDirExistsItRunsInThatDir(t *testing.T) { L2108-2127
+task/task_test.go#115 fn func TestWhenDirAttributeItCreatesMissingAndRunsInThatDir(t *testing.T) { L2129-2158
+task/task_test.go#116 fn func TestDynamicVariablesRunOnTheNewCreatedDir(t *testing.T) { L2160-2191
+task/task_test.go#117 fn func TestDynamicVariablesShouldRunOnTheTaskDir(t *testing.T) { L2193-2211
+task/task_test.go#118 fn func TestDisplaysErrorOnVersion1Schema(t *testing.T) { L2213-2225
+task/task_test.go#119 fn func TestDisplaysErrorOnVersion2Schema(t *testing.T) { L2227-2240
+task/task_test.go#120 fn func TestShortTaskNotation(t *testing.T) { L2242-2257
+task/task_test.go#121 fn func TestDotenvShouldIncludeAllEnvFiles(t *testing.T) { L2259-2274
+task/task_test.go#122 fn func TestDotenvShouldErrorWhenIncludingDependantDotenvs(t *testing.T) { L2276-2290
+task/task_test.go#123 fn func TestDotenvShouldAllowMissingEnv(t *testing.T) { L2292-2307
+task/task_test.go#124 fn func TestDotenvHasLocalEnvInPath(t *testing.T) { L2309-2324
+task/task_test.go#125 fn func TestDotenvHasLocalVarInPath(t *testing.T) { L2326-2341
+task/task_test.go#126 fn func TestDotenvHasEnvVarInPath(t *testing.T) { // nolint:paralleltest // cannot run in parallel L2343-2355
+task/task_test.go#127 fn func TestTaskDotenvParseErrorMessage(t *testing.T) { L2357-2369
+task/task_test.go#128 fn func TestTaskDotenv(t *testing.T) { L2371-2386
+task/task_test.go#129 fn func TestTaskDotenvFail(t *testing.T) { L2388-2403
+task/task_test.go#130 fn func TestTaskDotenvOverriddenByEnv(t *testing.T) { L2405-2420
+task/task_test.go#131 fn func TestTaskDotenvWithVarName(t *testing.T) { L2422-2437
+task/task_test.go#132 fn func TestExitImmediately(t *testing.T) { L2439-2455
+task/task_test.go#133 fn func TestRunOnlyRunsJobsHashOnce(t *testing.T) { L2457-2471
+task/task_test.go#134 fn func TestRunOnlyRunsJobsHashOnceWithWildcard(t *testing.T) { L2473-2487
+task/task_test.go#135 fn func TestRunOnceSharedDeps(t *testing.T) { L2489-2509
+task/task_test.go#136 fn func TestRunOnceSharedFailurePropagates(t *testing.T) { L2511-2530
+task/task_test.go#137 fn func TestRunOnceJoinerHonorsItsOwnTimeout(t *testing.T) { L2532-2557
+task/task_test.go#138 fn func TestRunWhenChanged(t *testing.T) { L2559-2580
+task/task_test.go#139 fn func TestDeferredCmds(t *testing.T) { L2582-2610
+task/task_test.go#140 fn func TestDeferredTaskTimeout(t *testing.T) { L2612-2631
+task/task_test.go#141 fn func TestExitCodeZero(t *testing.T) { L2633-2647
+task/task_test.go#142 fn func TestExitCodeOne(t *testing.T) { L2649-2663
+task/task_test.go#143 fn func TestExitCodeTimeout(t *testing.T) { L2665-2684
+task/task_test.go#144 fn func TestIgnoreNilElements(t *testing.T) { L2686-2715
+task/task_test.go#145 fn func TestOutputGroup(t *testing.T) { L2717-2742
+task/task_test.go#146 fn func TestOutputGroupErrorOnlySwallowsOutputOnSuccess(t *testing.T) { L2744-2759
+task/task_test.go#147 fn func TestOutputGroupErrorOnlyShowsOutputOnFailure(t *testing.T) { L2761-2777
+task/task_test.go#148 fn func TestIncludedVars(t *testing.T) { L2779-2808
+task/task_test.go#149 fn func TestIncludeWithVarsInInclude(t *testing.T) { L2810-2821
+task/task_test.go#150 fn func TestIncludedVarsMultiLevel(t *testing.T) { L2823-2846
+task/task_test.go#151 fn func TestErrorCode(t *testing.T) { L2848-2888
+task/task_test.go#152 fn func TestCommandTimeout(t *testing.T) { L2890-2945
+task/task_test.go#153 fn func TestDepTimeout(t *testing.T) { L2947-2988
+task/task_test.go#154 fn func TestCommandTimeoutBoundsIfCondition(t *testing.T) { L2990-3010
+task/task_test.go#155 fn func TestCommandTimeoutAttribution(t *testing.T) { L3012-3057
+task/task_test.go#156 fn func TestEvaluateSymlinksInPaths(t *testing.T) { // nolint:paralleltest // cannot run in parallel L3059-3110
+task/task_test.go#157 fn func TestTaskfileWalk(t *testing.T) { L3112-3149
+task/task_test.go#158 fn func TestUserWorkingDirectory(t *testing.T) { L3151-3166
+task/task_test.go#159 fn func TestUserWorkingDirectoryWithIncluded(t *testing.T) { L3168-3189
+task/task_test.go#160 fn func TestPlatforms(t *testing.T) { L3191-3203
+task/task_test.go#161 fn func TestPOSIXShellOptsGlobalLevel(t *testing.T) { L3205-3219
+task/task_test.go#162 fn func TestPOSIXShellOptsTaskLevel(t *testing.T) { L3221-3235
+task/task_test.go#163 fn func TestPOSIXShellOptsCommandLevel(t *testing.T) { L3237-3251
+task/task_test.go#164 fn func TestBashShellOptsGlobalLevel(t *testing.T) { L3253-3267
+task/task_test.go#165 fn func TestBashShellOptsTaskLevel(t *testing.T) { L3269-3283
+task/task_test.go#166 fn func TestBashShellOptsCommandLevel(t *testing.T) { L3285-3299
+task/task_test.go#167 fn func TestSplitArgs(t *testing.T) { L3301-3319
+task/task_test.go#168 fn func TestAbsPath(t *testing.T) { L3321-3340
+task/task_test.go#169 fn func TestSingleCmdDep(t *testing.T) { L3342-3357
+task/task_test.go#170 fn func TestSilence(t *testing.T) { L3359-3455
+task/task_test.go#171 fn func TestForce(t *testing.T) { L3457-3505
+task/task_test.go#172 fn func TestWildcard(t *testing.T) { L3507-3594
+task/task_test.go#173 fn func enableExperimentForTest(t *testing.T, e *experiments.Experiment, val int) { L3596-3610 // enableExperimentForTest enables the experiment behind pointer e for the duration of test t and sub-tests, with the experiment being restored to its previous state when tests complete.
+task/errors/errors_taskfile.go#1 code package errors L1-1
+task/errors/errors_taskfile.go#2 imports import ( L3-10
+task/errors/errors_taskfile.go#3 type type TaskfileNotFoundError struct { L12-19 // TaskfileNotFoundError is returned when no appropriate Taskfile is found when searching the filesystem.
+task/errors/errors_taskfile.go#4 method func (err TaskfileNotFoundError) Error() string { L21-32
+task/errors/errors_taskfile.go#5 method func (err TaskfileNotFoundError) Code() int { L34-36
+task/errors/errors_taskfile.go#6 code // TaskfileAlreadyExistsError is returned on creating a Taskfile if one already L38-40
+task/errors/errors_taskfile.go#7 method func (err TaskfileAlreadyExistsError) Error() string { L42-44
+task/errors/errors_taskfile.go#8 method func (err TaskfileAlreadyExistsError) Code() int { L46-48
+task/errors/errors_taskfile.go#9 type type TaskfileInvalidError struct { L50-55 // TaskfileInvalidError is returned when the Taskfile contains syntax errors or cannot be parsed for some reason.
+task/errors/errors_taskfile.go#10 method func (err TaskfileInvalidError) Error() string { L57-59
+task/errors/errors_taskfile.go#11 method func (err TaskfileInvalidError) Code() int { L61-63
+task/errors/errors_taskfile.go#12 type type TaskfileFetchFailedError struct { L65-70 // TaskfileFetchFailedError is returned when no appropriate Taskfile is found when searching the filesystem.
+task/errors/errors_taskfile.go#13 method func (err TaskfileFetchFailedError) Error() string { L72-78
+task/errors/errors_taskfile.go#14 method func (err TaskfileFetchFailedError) Code() int { L80-82
+task/errors/errors_taskfile.go#15 type type TaskfileNotTrustedError struct { L84-88 // TaskfileNotTrustedError is returned when the user does not accept the trust prompt when downloading a remote Taskfile.
+task/errors/errors_taskfile.go#16 method func (err *TaskfileNotTrustedError) Error() string { L90-95
+task/errors/errors_taskfile.go#17 method func (err *TaskfileNotTrustedError) Code() int { L97-99
+task/errors/errors_taskfile.go#18 type type TaskfileNotSecureError struct { L101-108 // TaskfileNotSecureError is returned when the user attempts to download a remote Taskfile over an insecure connection.
+task/errors/errors_taskfile.go#19 method func (err *TaskfileNotSecureError) Error() string { L110-121
+task/errors/errors_taskfile.go#20 method func (err *TaskfileNotSecureError) Code() int { L123-125
+task/errors/errors_taskfile.go#21 type type TaskfileCacheNotFoundError struct { L127-131 // TaskfileCacheNotFoundError is returned when the user attempts to use an offline (cached) Taskfile but the files does not exist in the cache.
+task/errors/errors_taskfile.go#22 method func (err *TaskfileCacheNotFoundError) Error() string { L133-138
+task/errors/errors_taskfile.go#23 method func (err *TaskfileCacheNotFoundError) Code() int { L140-142
+task/errors/errors_taskfile.go#24 type type TaskfileVersionCheckError struct { L144-151 // TaskfileVersionCheckError is returned when the user attempts to run a Taskfile that does not contain a Taskfile schema version key or if they try to use a feature that is not supported by the schema version.
+task/errors/errors_taskfile.go#25 method func (err *TaskfileVersionCheckError) Error() string { L153-166
+task/errors/errors_taskfile.go#26 method func (err *TaskfileVersionCheckError) Code() int { L168-170
+task/errors/errors_taskfile.go#27 type type TaskfileNetworkTimeoutError struct { L172-177 // TaskfileNetworkTimeoutError is returned when the user attempts to use a remote Taskfile but a network connection could not be established within the timeout.
+task/errors/errors_taskfile.go#28 method func (err *TaskfileNetworkTimeoutError) Error() string { L179-184
+task/errors/errors_taskfile.go#29 method func (err *TaskfileNetworkTimeoutError) Code() int { L186-188
+task/errors/errors_taskfile.go#30 type type TaskfileCycleError struct { L190-195 // TaskfileCycleError is returned when we detect that a Taskfile includes a set of Taskfiles that include each other in a cycle.
+task/errors/errors_taskfile.go#31 method func (err TaskfileCycleError) Error() string { L197-202
+task/errors/errors_taskfile.go#32 method func (err TaskfileCycleError) Code() int { L204-206
+task/errors/errors_taskfile.go#33 type type TaskfileDoesNotMatchChecksum struct { L208-214 // TaskfileDoesNotMatchChecksum is returned when a Taskfile's checksum does not match the one pinned in the parent Taskfile.
+task/errors/errors_taskfile.go#34 method func (err *TaskfileDoesNotMatchChecksum) Error() string { L216-223
+task/errors/errors_taskfile.go#35 method func (err *TaskfileDoesNotMatchChecksum) Code() int { L225-227
+task/taskfile/ast/for.go#1 code package ast L1-1
+task/taskfile/ast/for.go#2 imports import ( L3-8
+task/taskfile/ast/for.go#3 type type For struct { L10-17
+task/taskfile/ast/for.go#4 method func (f *For) UnmarshalYAML(node *yaml.Node) error { L19-62
+  task/taskfile/ast/for.go#5 var_spec var forStruct struct { L39-44
+task/taskfile/ast/for.go#6 method func (f *For) DeepCopy() *For { L64-76
+task/taskfile/ast/taskfile.go#1 code package ast L1-1
+task/taskfile/ast/taskfile.go#2 imports import ( L3-11
+task/taskfile/ast/taskfile.go#3 code // NamespaceSeparator contains the character that separates namespaces L13-14
+task/taskfile/ast/taskfile.go#4 code var V3 = semver.MustParse("3") L16-16
+task/taskfile/ast/taskfile.go#5 code // ErrIncludedTaskfilesCantHaveDotenvs is returned when a included Taskfile contains dotenvs L18-19
+task/taskfile/ast/taskfile.go#6 type type Taskfile struct { L21-38 // Taskfile is the abstract syntax tree for a Taskfile
+task/taskfile/ast/taskfile.go#7 method func (t1 *Taskfile) Merge(t2 *Taskfile, include *Include) error { L40-82 // Merge merges the second Taskfile into the first
+task/taskfile/ast/taskfile.go#8 method func (tf *Taskfile) UnmarshalYAML(node *yaml.Node) error { L84-136
+  task/taskfile/ast/taskfile.go#9 var_spec var taskfile struct { L87-102
+task/internal/logger/logger.go#1 code package logger L1-1
+task/internal/logger/logger.go#2 imports import ( L3-17
+task/internal/logger/logger.go#3 code var ( L19-22
+task/internal/logger/logger.go#4 code var ( L24-38
+task/internal/logger/logger.go#5 code type ( L40-43
+task/internal/logger/logger.go#6 fn func None() PrintFunc { L45-49
+task/internal/logger/logger.go#7 fn func Default() PrintFunc { L51-53
+task/internal/logger/logger.go#8 fn func Blue() PrintFunc { L55-57
+task/internal/logger/logger.go#9 fn func Green() PrintFunc { L59-61
+task/internal/logger/logger.go#10 fn func Cyan() PrintFunc { L63-65
+task/internal/logger/logger.go#11 fn func Yellow() PrintFunc { L67-69
+task/internal/logger/logger.go#12 fn func Magenta() PrintFunc { L71-73
+task/internal/logger/logger.go#13 fn func Red() PrintFunc { L75-77
+task/internal/logger/logger.go#14 fn func BrightBlue() PrintFunc { L79-81
+task/internal/logger/logger.go#15 fn func BrightGreen() PrintFunc { L83-85
+task/internal/logger/logger.go#16 fn func BrightCyan() PrintFunc { L87-89
+task/internal/logger/logger.go#17 fn func BrightYellow() PrintFunc { L91-93
+task/internal/logger/logger.go#18 fn func BrightMagenta() PrintFunc { L95-97
+task/internal/logger/logger.go#19 fn func BrightRed() PrintFunc { L99-101
+task/internal/logger/logger.go#20 fn func envColor(name string, defaultColor color.Attribute) []color.Attribute { L103-128
+task/internal/logger/logger.go#21 type type Logger struct { L130-140 // Logger is just a wrapper that prints stuff to STDOUT or STDERR, with optional color.
+task/internal/logger/logger.go#22 method func (l *Logger) Outf(color Color, s string, args ...any) { L142-145 // Outf prints stuff to STDOUT.
+task/internal/logger/logger.go#23 method func (l *Logger) FOutf(w io.Writer, color Color, s string, args ...any) { L147-157 // FOutf prints stuff to the given writer.
+task/internal/logger/logger.go#24 method func (l *Logger) VerboseOutf(color Color, s string, args ...any) { L159-164 // VerboseOutf prints stuff to STDOUT if verbose mode is enabled.
+task/internal/logger/logger.go#25 method func (l *Logger) Errf(color Color, s string, args ...any) { L166-176 // Errf prints stuff to STDERR.
+task/internal/logger/logger.go#26 method func (l *Logger) VerboseErrf(color Color, s string, args ...any) { L178-183 // VerboseErrf prints stuff to STDERR if verbose mode is enabled.
+task/internal/logger/logger.go#27 method func (l *Logger) Warnf(message string, args ...any) { L185-187
+task/internal/logger/logger.go#28 method func (l *Logger) Prompt(color Color, prompt string, defaultValue string, continueValues ...string) error { L189-217
+task/internal/logger/logger.go#29 method func (l *Logger) PrintExperiments() error { L219-230
+task/taskfile/ast/location.go#1 code package ast L1-1
+task/taskfile/ast/location.go#2 type type Location struct { L3-7
+task/taskfile/ast/location.go#3 method func (l *Location) DeepCopy() *Location { L9-18
+task/variables_test.go#1 code package task L1-1
+task/variables_test.go#2 imports import ( L3-10
+task/variables_test.go#3 fn func TestResolveMatrixRefsDoesNotMutateInput(t *testing.T) { L12-45 // TestResolveMatrixRefsDoesNotMutateInput is a regression test for #2890.
+task/variables_test.go#4 fn func TestResolveMatrixRefsListTypes(t *testing.T) { L47-94 // TestResolveMatrixRefsListTypes is a regression test for #2544.
+task/cmd/task/task.go#1 code package main L1-1
+task/cmd/task/task.go#2 imports import ( L3-22
+task/cmd/task/task.go#3 fn func main() { L24-47
+task/cmd/task/task.go#4 fn func emitCIErrorAnnotation(err error) { L49-59 // emitCIErrorAnnotation emits an error annotation for supported CI providers.
+task/cmd/task/task.go#5 fn func run() error { L61-210
+task/formatter_test.go#1 code package task_test L1-1
+task/formatter_test.go#2 imports import ( L3-14
+task/formatter_test.go#3 code type ( L16-16
+task/formatter_test.go#4 type FormatterTestOption interface { L17-20 // A FormatterTestOption is a function that configures an [FormatterTest].
+task/formatter_test.go#5 type FormatterTest struct { L21-35 // A FormatterTest is a test wrapper around a [task.Executor] to make it easy to write tests for the task formatter.
+task/formatter_test.go#6 code ) L36-36
+task/formatter_test.go#7 fn func NewFormatterTest(t *testing.T, opts ...FormatterTestOption) { L38-68 // NewFormatterTest sets up a new [task.Executor] with the given options and runs a task with the given [FormatterTestOption]s.
+task/formatter_test.go#8 comment // Functional options L70-70
+task/formatter_test.go#9 fn func WithListOptions(opts task.ListOptions) FormatterTestOption { L72-75 // WithListOptions sets the list options for the formatter.
+task/formatter_test.go#10 type type listOptionsTestOption struct { L77-79
+task/formatter_test.go#11 method func (opt *listOptionsTestOption) applyToFormatterTest(t *FormatterTest) { L81-83
+task/formatter_test.go#12 fn func WithListError() FormatterTestOption { L85-89 // WithListError tells the test to expect an error when running the formatter.
+task/formatter_test.go#13 code type listErrorTestOption struct{} L91-91
+task/formatter_test.go#14 method func (opt *listErrorTestOption) applyToFormatterTest(t *FormatterTest) { L93-95
+task/formatter_test.go#15 comment // Helpers L97-97
+task/formatter_test.go#16 method func (tt *FormatterTest) writeFixtureErrList( L99-108 // writeFixtureErrList is a wrapper for writing the output of an error when running the formatter to a fixture file.
+task/formatter_test.go#17 method func (tt *FormatterTest) run(t *testing.T) { L110-168 // run is the main function for running the test.
+task/formatter_test.go#18 fn func TestNoLabelInList(t *testing.T) { L170-181
+task/formatter_test.go#19 fn func TestListAllShowsNoDesc(t *testing.T) { L183-195 // task -al case 1: listAll list all tasks
+task/formatter_test.go#20 fn func TestListCanListDescOnly(t *testing.T) { L197-209 // task -al case 2: !listAll list some tasks (only those with desc)
+task/formatter_test.go#21 fn func TestListDescInterpolation(t *testing.T) { L211-222
+task/formatter_test.go#22 fn func TestJsonListFormat(t *testing.T) { L224-236
+task/taskfile/ast/var.go#1 code package ast L1-1
+task/taskfile/ast/var.go#2 imports import ( L3-7
+task/taskfile/ast/var.go#3 type type Var struct { L9-17 // Var represents either a static or dynamic variable.
+task/taskfile/ast/var.go#4 method func (v *Var) UnmarshalYAML(node *yaml.Node) error { L19-67
+  task/taskfile/ast/var.go#5 var_spec var m struct { L22-28

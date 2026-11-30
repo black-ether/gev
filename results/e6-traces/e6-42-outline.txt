@@ -1,0 +1,1028 @@
+Query: Where is zbtScanReverse defined?
+
+redis/src/zset_btree.c#1 header /* zset_btree.c -- memory efficient sorted set implementation. L1-9
+redis/src/zset_btree.c#2 imports #include "server.h" L11-17
+redis/src/zset_btree.c#3 comment /*----------------------------------------------------------------------------- L19-21
+redis/src/zset_btree.c#4 comment /* A large sorted set needs to answer two different questions efficiently: L23-138
+redis/src/zset_btree.c#5 code /* Page limits. Score leaves have both a count limit and a byte limit because L140-170
+redis/src/zset_btree.c#6 code /* UINT32_MAX asks for a new leaf ID or marks the absence of a leaf. Use the L172-178
+redis/src/zset_btree.c#7 code #define ZBT_PACKED_SHORT 254 L180-188
+redis/src/zset_btree.c#8 code /* ZSCAN visits groups of this many adjacent buckets, which share one walk of L190-197
+redis/src/zset_btree.c#9 code /* Released score leaf IDs form a list in the leaf table. Allocations are L199-204
+redis/src/zset_btree.c#10 comment /* ----------------------------- Page headers ----------------------------- */ L206-206
+redis/src/zset_btree.c#11 code typedef struct zbtScoreNode zbtScoreNode; L208-210
+redis/src/zset_btree.c#12 struct struct zbtScoreNode { L212-224
+redis/src/zset_btree.c#13 struct struct zbtScoreLeaf { L226-238 // The data[] array starts with packed scores and offsets.
+redis/src/zset_btree.c#14 struct struct zbtScoreInner { L240-246 // max_score[] and child_count[] describe the child at the same index.
+redis/src/zset_btree.c#15 struct typedef struct zbtIndexBucket16 { L248-256 // Most sets use 16 bit leaf numbers, making one bucket 32 bytes.
+redis/src/zset_btree.c#16 struct typedef struct zbtIndexBucket32 { L258-262
+redis/src/zset_btree.c#17 union typedef union zbtIndexBucket { L264-267
+redis/src/zset_btree.c#18 struct typedef struct zbtIndexTable { L269-275
+redis/src/zset_btree.c#19 struct typedef struct zbtIndexRehash { L277-281
+redis/src/zset_btree.c#20 struct struct zbtreeSet { L283-302
+redis/src/zset_btree.c#21 code /* Temporary view used while a score leaf is being built. An external member L304-313
+redis/src/zset_btree.c#22 comment /* ------------------------- Packed score leaves -------------------------- */ L315-315
+redis/src/zset_btree.c#23 fn static uint64_t zbtScoreToOrdered(double score) { L317-325 // Turn an IEEE double into an unsigned integer with the same ordering.
+redis/src/zset_btree.c#24 fn static double zbtOrderedToScore(uint64_t ordered) { L327-337 // Inverse of zbtScoreToOrdered().
+redis/src/zset_btree.c#25 fn static unsigned int zbtBitsNeeded(uint64_t value) { L339-343 // Return the number of bits needed to store 'value'.
+redis/src/zset_btree.c#26 fn static size_t zbtScoreLeafScoreBytes(unsigned int count, L345-353 // Eight spare bytes let the bit readers use one unaligned 64 bit load even for the last score.
+redis/src/zset_btree.c#27 fn static inline uint16_t *zbtScoreLeafOffsets(zbtScoreLeaf *leaf) { L355-359 // Return the offset array that follows the packed scores.
+redis/src/zset_btree.c#28 fn static inline uint8_t *zbtScoreLeafHashTags(zbtScoreLeaf *leaf) { L361-364 // Return the hash-tag array that follows the offsets.
+redis/src/zset_btree.c#29 fn static inline unsigned int zbtScoreLeafPhysicalPos(zbtScoreLeaf *leaf, L366-373 // Left-edge leaves keep their arrays in reverse physical order.
+redis/src/zset_btree.c#30 fn static inline uint16_t zbtScoreLeafOffset(zbtScoreLeaf *leaf, L375-380 // Return the member record offset stored at logical position 'pos'.
+redis/src/zset_btree.c#31 fn static uint64_t zbtReadBits(const unsigned char *data, size_t bitpos, L382-404 // The packed arrays form one bit stream: bit p lives in byte p/8 at bit p%8.
+redis/src/zset_btree.c#32 fn static void zbtWriteBits(unsigned char *data, size_t bitpos, L406-430 // Replace one field in the packed bit stream.
+redis/src/zset_btree.c#33 fn static void zbtInsertScoreBits(zbtScoreLeaf *leaf, unsigned int pos, L432-450 // Insert one field in the packed score stream.
+redis/src/zset_btree.c#34 fn static void zbtDeleteScoreBits(zbtScoreLeaf *leaf, unsigned int pos) { L452-472 // Delete one field from the packed score stream.
+redis/src/zset_btree.c#35 fn static void zbtScoreLeafWriteScore(zbtScoreLeaf *leaf, unsigned int pos, L474-496 // Write one score into a zeroed packed field.
+redis/src/zset_btree.c#36 fn static double zbtScoreLeafScore(zbtScoreLeaf *leaf, unsigned int pos) { L498-518 // Decode the score at logical position 'pos'.
+redis/src/zset_btree.c#37 fn static inline uint8_t zbtScoreLeafTag(zbtScoreLeaf *leaf, unsigned int pos) { L520-523 // Return the raw hash byte stored with a member.
+redis/src/zset_btree.c#38 comment /* ---------------------------- Packed members ---------------------------- */ L525-525
+redis/src/zset_btree.c#39 fn static size_t zbtPackedLengthBytes(size_t len) { L527-537 // Most members live directly in the leaf and have only a one byte length for the common case.
+redis/src/zset_btree.c#40 fn static void zbtPackedWriteInline(unsigned char *dst, L539-554 // Write an inline member into a score leaf.
+redis/src/zset_btree.c#41 fn static uint32_t zbtExternalHash(const unsigned char *record) { L556-563 // These fields are deliberately unaligned.
+redis/src/zset_btree.c#42 fn static size_t zbtExternalLength(const unsigned char *record) { L565-571
+redis/src/zset_btree.c#43 fn static unsigned char *zbtExternalPointer(const unsigned char *record) { L573-578
+redis/src/zset_btree.c#44 fn static void zbtExternalSetPointer(unsigned char *record, unsigned char *ptr) { L580-583
+redis/src/zset_btree.c#45 fn static const unsigned char *zbtPackedData(const unsigned char *record, L585-603 // Return a member and store its length in 'len'.
+redis/src/zset_btree.c#46 fn static inline unsigned char *zbtScoreLeafRecord(zbtScoreLeaf *leaf, L605-610 // Return the record at logical position 'pos'.
+redis/src/zset_btree.c#47 fn static inline const unsigned char *zbtScoreLeafElement(zbtScoreLeaf *leaf, L612-618 // Return the member at logical position 'pos'.
+redis/src/zset_btree.c#48 fn static uint32_t zbtScoreLeafHash(zbtScoreLeaf *leaf, unsigned int pos) { L620-630 // Return the complete member hash.
+redis/src/zset_btree.c#49 fn static void zbtBuildElementFromLeaf(zbtBuildElement *ele, L632-649 // Fill a build entry from a live leaf.
+redis/src/zset_btree.c#50 fn static void zbtBuildElementFromBytes(zbtBuildElement *ele, L651-661 // Fill a build entry from bytes supplied by the caller.
+redis/src/zset_btree.c#51 fn static int zbtCompareElements(const unsigned char *a, size_t alen, L663-673 // Compare two members without constructing temporary SDS strings.
+redis/src/zset_btree.c#52 fn static inline int zbtScoreCompare(double score, L675-685 // Compare two sorted-set entries by score and then by member.
+redis/src/zset_btree.c#53 comment /* ---------------------- Allocation and score leaf IDs ------------------- */ L687-687
+redis/src/zset_btree.c#54 fn static void *zbtAlloc(zbtreeSet *zs, size_t bytes) { L689-696 // Allocate memory and add the allocator's usable size to the exact object accounting returned by MEMORY USAGE.
+redis/src/zset_btree.c#55 fn static uint32_t zbtIndexNextRevision(void) { L698-705 // Cached insertion positions use these numbers to notice that a member table changed.
+redis/src/zset_btree.c#56 fn static void zbtFreeAllocation(zbtreeSet *zs, void *ptr) { L707-712 // Free one accounted allocation.
+redis/src/zset_btree.c#57 code /* The only pointer to an external member lives unaligned inside a packed L714-724
+redis/src/zset_btree.c#58 code #ifdef ZBT_LSAN_IGNORE L726-731
+redis/src/zset_btree.c#59 fn static unsigned char *zbtExternalDup(zbtreeSet *zs, const unsigned char *src, size_t len) { L733-742 // Copy a long member into its own external allocation.
+redis/src/zset_btree.c#60 fn static int zbtBuildElementIsExternal(const zbtBuildElement *ele) { L744-749 // Return true when a build entry already refers to an external allocation or is long enough that a new one should be made.
+redis/src/zset_btree.c#61 fn static size_t zbtElementStorageBytes(const zbtBuildElement *ele) { L751-755 // Return the leaf bytes needed by one member record.
+redis/src/zset_btree.c#62 fn static size_t zbtRecordStorageBytes(const unsigned char *record) { L757-765 // Return the bytes occupied by an existing record without following an external pointer.
+redis/src/zset_btree.c#63 fn static int zbtBuildElementWrite(zbtreeSet *zs, unsigned char *record, L767-795 // Write one build entry into a leaf.
+redis/src/zset_btree.c#64 fn static void zbtBuildElementDetach(zbtBuildElement *ele) { L797-805 // Detach an external member before removing its old record.
+redis/src/zset_btree.c#65 fn static void zbtScoreLeafFreeOwned(zbtreeSet *zs, zbtScoreLeaf *leaf) { L807-820 // Free a leaf and every external member it still owns.
+redis/src/zset_btree.c#66 fn static void zbtScoreRegisterLeaf(zbtreeSet *zs, zbtScoreLeaf *leaf, uint32_t id) { L822-855 // Give 'leaf' an ID and publish its address in score_leaf_by_id.
+redis/src/zset_btree.c#67 fn static void zbtScoreReleaseLeafId(zbtreeSet *zs, uint32_t id) { L857-864 // Return an ID to the in-table free list.
+redis/src/zset_btree.c#68 comment /* --------------------------- Score tree pages --------------------------- */ L866-866
+redis/src/zset_btree.c#69 fn static const unsigned char *zbtScoreNodeMaxElement(zbtScoreNode *node, L868-880 // Return the final member below a score node.
+redis/src/zset_btree.c#70 fn static double zbtScoreNodeMaxScore(zbtScoreNode *node) { L882-890 // Return the greatest score below one score-tree node.
+redis/src/zset_btree.c#71 fn static void zbtScoreRefreshNode(zbtScoreInner *inner) { L892-906 // Recompute all derived fields of one score inner page.
+redis/src/zset_btree.c#72 fn static void zbtScoreRefreshParents(zbtScoreNode *node) { L908-916 // Recompute complete inner pages from 'node' up to the root.
+redis/src/zset_btree.c#73 fn static void zbtScoreUpdatePath(zbtScoreNode *node, long long length_change) { L918-934 // Update only the path fields affected by a local leaf edit or by replacing a leaf at the same position.
+redis/src/zset_btree.c#74 fn static void zbtScoreEncoding(unsigned int count, double *scores, int desc, L936-962 // Scores that share low bits waste those bits in every packed difference.
+redis/src/zset_btree.c#75 fn static size_t zbtScoreLeafRequestBytes(unsigned int count, double *scores, L964-979 // Return the smallest leaf allocation that holds the supplied arrays.
+redis/src/zset_btree.c#76 fn static zbtScoreLeaf *zbtScoreLeafBuild(zbtreeSet *zs, unsigned int count, L981-1051 // Build a complete score leaf from sorted arrays.
+redis/src/zset_btree.c#77 fn static zbtScoreInner *zbtScoreInnerCreate(zbtreeSet *zs) { L1053-1058 // Allocate an empty inner score-tree page.
+redis/src/zset_btree.c#78 fn static void zbtScoreReplaceLeaf(zbtreeSet *zs, zbtScoreLeaf *oldleaf, zbtScoreLeaf *newleaf) { L1060-1084 // Put a rebuilt leaf in every place that named oldleaf: parent, neighboring leaves, first/last pointers, and possibly the root.
+redis/src/zset_btree.c#79 fn static zbtScoreLeaf *zbtScoreCompactLeaf(zbtreeSet *zs, L1086-1103 // Rebuild a leaf without spare or abandoned record bytes, retaining its ID.
+redis/src/zset_btree.c#80 fn static void zbtScoreDetachNode(zbtreeSet *zs, zbtScoreNode *node) { L1105-1135 // Detach a score node from the tree.
+redis/src/zset_btree.c#81 fn static void zbtScoreRemoveLeaf(zbtreeSet *zs, zbtScoreLeaf *leaf) { L1137-1153 // Unlink and free a score leaf, including its ID.
+redis/src/zset_btree.c#82 code static void zbtScoreInsertSibling(zbtreeSet *zs, zbtScoreNode *left, zbtScoreNode *right); L1155-1155
+redis/src/zset_btree.c#83 fn static void zbtScoreSplitInner(zbtreeSet *zs, zbtScoreInner *inner, L1157-1184 // Insert one child into a full inner page, split the resulting children in half, then insert the new right page into the level above.
+redis/src/zset_btree.c#84 fn static void zbtScoreInsertSibling(zbtreeSet *zs, zbtScoreNode *left, zbtScoreNode *right) { L1186-1213 // Link 'right' immediately after 'left' at the same tree level.
+redis/src/zset_btree.c#85 fn static void zbtScoreInsertBefore(zbtreeSet *zs, zbtScoreNode *right, L1215-1244 // Same operation as zbtScoreInsertSibling(), but put 'left' immediately before the existing node 'right'.
+redis/src/zset_btree.c#86 comment /* ---------------------- Score tree search and insert -------------------- */ L1246-1246
+redis/src/zset_btree.c#87 fn static unsigned int zbtScoreChild(zbtScoreInner *inner, double score, L1248-1265 // Select the first child whose greatest (score, member) is not below the requested pair.
+redis/src/zset_btree.c#88 fn static zbtScoreLeaf *zbtScoreFindLeaf(const zbtreeSet *zs, double score, L1267-1278 // Find the score leaf where a (score, member) pair belongs.
+redis/src/zset_btree.c#89 fn static unsigned int zbtScoreLeafLowerBound(zbtScoreLeaf *leaf, double score, L1280-1297 // Return the first logical position not below (score, member).
+redis/src/zset_btree.c#90 fn static int zbtScoreLeafFindMember(zbtScoreLeaf *leaf, uint32_t hash, L1299-1340 // Look for an exact member in one score leaf.
+redis/src/zset_btree.c#91 fn static unsigned int zbtScoreChooseSplit(unsigned int count, double *scores, L1342-1391 // Choose a score-leaf split that balances bytes, not just element count.
+redis/src/zset_btree.c#92 fn static int zbtScoreInsertInPlace(zbtreeSet *zs, zbtScoreLeaf *leaf, L1393-1443 // Insert after the new score encoding has been computed, while retaining the same leaf allocation.
+redis/src/zset_btree.c#93 fn static int zbtScoreLeafPackScore(zbtScoreLeaf *leaf, double score, L1445-1468 // Return the packed representation of a score when the leaf's current base, shift and width can hold it exactly.
+redis/src/zset_btree.c#94 fn static int zbtScoreInsertFast(zbtreeSet *zs, zbtScoreLeaf *leaf, double score, L1470-1520 // Fast insertion when the current base, shift and width can encode the new score.
+redis/src/zset_btree.c#95 code static int zbtIndexMove(zbtreeSet *zs, uint32_t hash, L1522-1524
+redis/src/zset_btree.c#96 fn static zbtScoreLeaf *zbtScoreInsertEdgeLeaf(zbtreeSet *zs, L1526-1558 // Start a new leaf at one end of the tree.
+redis/src/zset_btree.c#97 fn static zbtScoreLeaf *zbtScoreInsertAt(zbtreeSet *zs, zbtScoreLeaf *oldleaf, L1560-1694 // Insert a new (score, member) pair into the score tree and return the leaf that received it.
+redis/src/zset_btree.c#98 fn static zbtScoreLeaf *zbtScoreInsert(zbtreeSet *zs, double score, L1696-1718 // Insert a new (score, member) pair anywhere in the tree: find its target leaf and position, then hand off to zbtScoreInsertAt().
+redis/src/zset_btree.c#99 fn static zbtScoreLeaf *zbtScoreInsertAppend(zbtreeSet *zs, double score, L1720-1762 // Insert a new (score, member) pair that the caller guarantees sorts after every pair already in the tree -- the shape zsetConvertAndExpand()'s BTREE-target loops produce, walking an already-sorted source (a listpack or skiplist) and inserting members known to be absent.
+redis/src/zset_btree.c#100 comment /* --------------------------- Member index ------------------------------- */ L1764-1764
+redis/src/zset_btree.c#101 fn static inline unsigned long zbtIndexSlots(const zbtIndexTable *table) { L1766-1769 // Return the number of slots in a member-index table.
+redis/src/zset_btree.c#102 fn static inline size_t zbtIndexBucketBytes(const zbtIndexTable *table) { L1771-1775 // Return the byte size of one narrow or wide bucket.
+redis/src/zset_btree.c#103 fn static inline size_t zbtIndexTableBytes(const zbtIndexTable *table) { L1777-1780 // Return the bytes occupied by all buckets in a table.
+redis/src/zset_btree.c#104 fn static inline zbtIndexBucket *zbtIndexBucketAt(const zbtIndexTable *table, L1782-1788 // Return one bucket from a table whose bucket width is selected at runtime.
+redis/src/zset_btree.c#105 fn static inline uint64_t *zbtIndexHomeTagsAt(const zbtIndexTable *table, L1790-1795 // Return the missing-member filter for one home bucket.
+redis/src/zset_btree.c#106 fn static inline uint32_t zbtIndexGetId(const zbtIndexTable *table, L1797-1805 // Read a leaf ID from either bucket form.
+redis/src/zset_btree.c#107 fn static inline uint64_t zbtIndexTags(const zbtIndexBucket *bucket) { L1807-1810 // Both bucket forms have tags as their common first field.
+redis/src/zset_btree.c#108 fn static inline void zbtIndexSetId(const zbtIndexTable *table, L1812-1824 // Store a leaf ID in either bucket form.
+redis/src/zset_btree.c#109 fn static inline uint8_t zbtIndexTag(uint32_t hash) { L1826-1830 // Fold tag zero into one because zero marks an unused table slot.
+redis/src/zset_btree.c#110 fn static inline uint64_t zbtIndexTagBits(uint8_t tag) { L1832-1838 // Three bits summarize one tag.
+redis/src/zset_btree.c#111 fn static inline void zbtIndexRecordHomeTag(zbtIndexTable *table, uint32_t hash) { L1840-1844 // Record one member in the missing-member filter of its home bucket.
+redis/src/zset_btree.c#112 fn static inline int zbtIndexHomeMayContain(const zbtIndexTable *table, L1846-1853 // Return zero only when the home bucket proves that a hash is absent.
+redis/src/zset_btree.c#113 fn static inline uint64_t zbtIndexTagMask(uint64_t tags, uint8_t tag) { L1855-1862 // Return a mask with the high bit set in every byte equal to tag.
+redis/src/zset_btree.c#114 fn static inline unsigned int zbtIndexFirstTag(uint64_t mask) { L1864-1867 // Return the first matching byte position in a non-zero tag mask.
+redis/src/zset_btree.c#115 fn static inline void zbtIndexSetTag(zbtIndexBucket *bucket, unsigned int pos, L1869-1877 // Replace one tag byte without disturbing the other seven.
+redis/src/zset_btree.c#116 fn static unsigned long zbtIndexNextPower(unsigned long size) { L1879-1884 // Round a requested bucket count up to the table's minimum power of two.
+redis/src/zset_btree.c#117 fn static unsigned long zbtIndexBucketsForElements(unsigned long elements) { L1886-1894 // Choose enough buckets to keep the requested elements below maximum load.
+redis/src/zset_btree.c#118 fn static int zbtIndexTableAlloc(zbtreeSet *zs, zbtIndexTable *table, L1896-1913 // Allocate and clear a narrow or wide member-index table.
+redis/src/zset_btree.c#119 fn static void zbtIndexTableInit(zbtreeSet *zs, zbtIndexTable *table, L1915-1920 // Allocate a member-index table, aborting on out of memory.
+redis/src/zset_btree.c#120 fn static void zbtIndexTableRelease(zbtreeSet *zs, zbtIndexTable *table) { L1922-1926 // Release a member-index table and clear its descriptor.
+redis/src/zset_btree.c#121 fn static void zbtIndexTableInsertRaw(zbtIndexTable *table, uint32_t hash, L1928-1955 // Insert an entry without checking for duplicates or changing table size.
+redis/src/zset_btree.c#122 fn int zbtIndexTableFind(zbtreeSet *zs, zbtIndexTable *table, L1957-2052 // Search one table.
+redis/src/zset_btree.c#123 fn static int zbtIndexTableFindReference(zbtIndexTable *table, uint32_t hash, L2054-2087 // Find an entry whose leaf number has to change.
+redis/src/zset_btree.c#124 fn static int zbtIndexStartResize(zbtreeSet *zs, unsigned long elements, L2089-2134 // Start copying the member index into a table sized for 'elements'.
+redis/src/zset_btree.c#125 fn static int zbtIndexLeafMigrated(const zbtreeSet *zs, L2136-2142 // Return whether a leaf has already been copied by the active resize.
+redis/src/zset_btree.c#126 fn static void zbtIndexCopyLeaf(zbtreeSet *zs, zbtScoreLeaf *leaf) { L2144-2158 // Copy one score leaf into the new table.
+redis/src/zset_btree.c#127 fn static int zbtIndexRehashStep(zbtreeSet *zs, int steps) { L2160-2196 // Copy complete score leaves to the new table.
+redis/src/zset_btree.c#128 fn static void zbtIndexReserveLeafId(zbtreeSet *zs, unsigned long add) { L2198-2221 // Call before a modification that can create a score leaf.
+redis/src/zset_btree.c#129 fn static void zbtIndexExpandIfNeeded(zbtreeSet *zs, unsigned long add) { L2223-2271 // Grow, widen, or clean the member index before adding more entries.
+redis/src/zset_btree.c#130 fn static void zbtIndexShrinkIfNeeded(zbtreeSet *zs) { L2273-2298 // Start a smaller table when deletions leave the current one mostly empty.
+redis/src/zset_btree.c#131 fn static int zbtIndexOwnsBucket(zbtIndexTable *table, L2300-2309 // Return whether a saved bucket address belongs to this table.
+redis/src/zset_btree.c#132 fn int zbtIndexFind(zbtreeSet *zs, uint32_t hash, L2311-2353 // Look in both tables and optionally return score and insertion positions.
+redis/src/zset_btree.c#133 fn static int zbtIndexFindReference(zbtreeSet *zs, uint32_t hash, L2355-2376 // Find a table entry by hash tag and leaf ID without reading its member.
+redis/src/zset_btree.c#134 fn static int zbtIndexMove(zbtreeSet *zs, uint32_t hash, L2378-2446 // Change the leaf ID named by one member entry, also during a resize.
+redis/src/zset_btree.c#135 fn static void zbtIndexDeleteAt(zbtreeSet *zs, zbtIndexBucket *bucket, L2448-2461 // Turn one occupied member-index slot into a tombstone.
+redis/src/zset_btree.c#136 fn static void zbtIndexInsert(zbtreeSet *zs, uint32_t hash, uint32_t leaf_id, L2463-2507 // Add one member, reusing a valid lookup position when possible.
+redis/src/zset_btree.c#137 comment /* ------------------------------ Deletion -------------------------------- */ L2509-2509
+redis/src/zset_btree.c#138 fn static size_t zbtScoreLeafRecordBytes(zbtScoreLeaf *leaf) { L2511-2519 // Return the bytes used by a leaf's member records.
+redis/src/zset_btree.c#139 fn static size_t zbtScoreLeafLiveBytes(zbtScoreLeaf *leaf) { L2521-2529 // Return the live bytes excluding growth reserve and allocator rounding.
+redis/src/zset_btree.c#140 fn static zbtScoreLeaf *zbtScoreMergePair(zbtreeSet *zs, zbtScoreLeaf *left, L2531-2585 // Join two adjacent leaves if the result stays within max_count elements and max_bytes, returning the merged leaf or NULL.
+redis/src/zset_btree.c#141 fn static zbtScoreLeaf *zbtScoreMerge(zbtreeSet *zs, zbtScoreLeaf *leaf, L2587-2599 // Join a small score leaf with its previous or next neighbor when the result stays within the supplied limits.
+redis/src/zset_btree.c#142 fn static void zbtScoreDeleteInPlace(zbtreeSet *zs, zbtScoreLeaf *leaf, L2601-2672 // Remove one packed score and offset.
+redis/src/zset_btree.c#143 fn static void zbtScoreLeafReverseForPop(zbtScoreLeaf *leaf) { L2674-2705 // Put the smallest score at the physical end before draining the first leaf.
+redis/src/zset_btree.c#144 fn static void zbtScoreDeleteAt(zbtreeSet *zs, zbtScoreLeaf *leaf, L2707-2744 // Delete one score-tree element.
+redis/src/zset_btree.c#145 fn static void zbtScoreDeleteRun(zbtreeSet *zs, zbtScoreLeaf *score_leaf, L2746-2816 // Remove a run of consecutive elements from one score leaf.
+redis/src/zset_btree.c#146 comment /* ------------------------- Creation and release ------------------------- */ L2818-2818
+redis/src/zset_btree.c#147 fn static void zbtScoreFreeTree(zbtreeSet *zs, zbtScoreNode *node) { L2820-2832 // Free a tree recursively.
+redis/src/zset_btree.c#148 fn zbtreeSet *zbtreeCreate(void) { L2834-2843 // Create an empty B+ tree sorted set.
+redis/src/zset_btree.c#149 fn static int zbtIndexReserve(zbtreeSet *zs, uint64_t count, int fallible) { L2845-2872 // Size the member index of a fresh set for 'count' insertions at once, so that building it starts no incremental resize.
+redis/src/zset_btree.c#150 fn void zbtreeReserve(zbtreeSet *zs, unsigned long count) { L2874-2879 // Presize a fresh set for a count the server computed itself.
+redis/src/zset_btree.c#151 fn int zbtreeTryReserve(zbtreeSet *zs, uint64_t count) { L2881-2885 // Presize a fresh set for an untrusted count, such as an RDB length.
+redis/src/zset_btree.c#152 fn void zbtreeShrinkToFit(zbtreeSet *zs) { L2887-2897 // Shrink a member index that a reservation left mostly empty, for example one presized for a ZADD whose pairs repeated members.
+redis/src/zset_btree.c#153 fn static zbtScoreNode *zbtScoreDupTree(zbtreeSet *dst, L2899-2942 // Copy a score tree while repairing every pointer between its pages.
+redis/src/zset_btree.c#154 fn static void zbtIndexDupTable(zbtreeSet *dst, zbtIndexTable *copy, L2944-2955 // The member tables contain leaf IDs rather than page pointers.
+redis/src/zset_btree.c#155 fn zbtreeSet *zbtreeDup(const zbtreeSet *source) { L2957-2986 // Duplicate an entire set without decoding and reinserting its members.
+redis/src/zset_btree.c#156 fn void zbtreeFree(zbtreeSet *zs) { L2988-3006 // Free the score tree, member index, leaf ID table, and set header.
+redis/src/zset_btree.c#157 fn unsigned long zbtreeLength(const zbtreeSet *zs) { L3008-3011 // Return the number of members.
+redis/src/zset_btree.c#158 fn size_t zbtreeAllocSize(const zbtreeSet *zs) { L3013-3016 // Return allocator usable bytes owned by this sorted set.
+redis/src/zset_btree.c#159 fn void zbtreeDismissMemory(zbtreeSet *zs) { L3018-3045 // The fork child no longer needs a sorted set after writing it.
+redis/src/zset_btree.c#160 comment /* ----------------------- Active defragmentation ------------------------- */ L3047-3047
+redis/src/zset_btree.c#161 comment /* Active defragmentation may return a new address for any allocation. Moving L3049-3069
+redis/src/zset_btree.c#162 fn static void zbtDefragAdjustSize(zbtreeSet *zs, size_t old_size, void *newptr) { L3071-3079 // Keep exact allocation accounting correct when the allocator moves an object to a size class with a different usable size.
+redis/src/zset_btree.c#163 fn static void *zbtDefragPlainAllocation( L3081-3090 // Move an allocation which has no pointers back to its own address.
+redis/src/zset_btree.c#164 fn zbtreeSet *zbtreeDefragStart(zbtreeSet *zs, L3092-3118 // The header, leaf table, and hash-table allocations have no pointers back to their old addresses, so they can move before the page scan starts.
+redis/src/zset_btree.c#165 fn void zbtreeDefragStateReset(zbtreeDefragState *state) { L3120-3123 // Forget an incremental scan.
+redis/src/zset_btree.c#166 fn static zbtScoreNode *zbtDefragScoreNode( L3125-3159 // Move one score page after saving all the places that refer to it.
+redis/src/zset_btree.c#167 fn static void zbtDefragExternalMember( L3161-3178 // Move one external member and repair its record.
+redis/src/zset_btree.c#168 fn static void zbtDefragFinishedLeaf( L3180-3194 // Move each inner page whose last leaf was reached.
+redis/src/zset_btree.c#169 fn static zbtScoreLeaf *zbtScoreLeafById(zbtreeSet *zs, uint32_t id) { L3196-3205 // Resolve a saved leaf ID, such as a defrag cursor.
+redis/src/zset_btree.c#170 fn int zbtreeDefragStep(zbtreeSet *zs, zbtreeDefragState *state, L3207-3262 // Defrag one leaf incrementally.
+redis/src/zset_btree.c#171 comment /* -------------------------- Lookup and update --------------------------- */ L3264-3264
+redis/src/zset_btree.c#172 fn int zbtreeScoreRaw(zbtreeSet *zs, const unsigned char *ele, L3266-3273 // Find a member supplied as raw bytes, without making a temporary sds.
+redis/src/zset_btree.c#173 fn uint32_t zbtreeMemberHash(const unsigned char *ele, size_t elelen) { L3275-3278 // Return the hash the member index uses for 'ele'.
+redis/src/zset_btree.c#174 fn int zbtreeScoreRawWithHash(zbtreeSet *zs, uint32_t hash, L3280-3287 // Look up a member using a hash returned by zbtreeMemberHash().
+redis/src/zset_btree.c#175 fn int zbtreeScore(zbtreeSet *zs, sds ele, double *score) { L3289-3292 // Find an sds member and optionally return its score.
+redis/src/zset_btree.c#176 fn zbtScoreLeaf *zbtIndexFirstCandidate(zbtreeSet *zs, zbtIndexTable *table, L3294-3325 // First step of a lookup, for zbtreeScoresRawWithHash(): return the score leaf of the first entry in the home bucket of 'hash' whose tag matches, or NULL.
+redis/src/zset_btree.c#177 code /* Batch results and 'want' are bitmasks in an unsigned int. */ L3327-3328
+redis/src/zset_btree.c#178 fn unsigned int zbtreeScoresRawWithHash(zbtreeSet *zs, const uint32_t *hashes, L3330-3401 // Look up a batch of raw members.
+redis/src/zset_btree.c#179 fn unsigned int zbtreeScores(zbtreeSet *zs, const sds *members, unsigned int count, L3403-3429 // Adapt SDS members to the shared raw batch lookup, prefetching their index buckets before any lookup can advance a resize.
+redis/src/zset_btree.c#180 fn int zbtreeFindForAdd(zbtreeSet *zs, sds ele, double *score, L3431-3454 // Lookup used by ZADD.
+redis/src/zset_btree.c#181 fn static unsigned long zbtScoreRank(zbtScoreLeaf *leaf, unsigned int pos) { L3456-3468 // Compute a zero-based rank by adding complete left siblings while walking from a score leaf to the root.
+redis/src/zset_btree.c#182 fn long zbtreeRank(zbtreeSet *zs, sds ele, int reverse, double *score) { L3470-3483 // Return the zero-based rank of a member, or -1 if it does not exist.
+redis/src/zset_btree.c#183 fn void zbtreeInsertNewRaw(zbtreeSet *zs, double score, const unsigned char *ele, L3485-3499 // Insert a member that is known to be absent.
+redis/src/zset_btree.c#184 fn void zbtreeInsertNew(zbtreeSet *zs, double score, sds ele, L3501-3507 // Insert an absent SDS member without taking ownership of its bytes.
+redis/src/zset_btree.c#185 fn void zbtreeInsertNewAppend(zbtreeSet *zs, double score, L3509-3520 // Like zbtreeInsertNewRaw(), but for a caller building a tree from a source that is already fully sorted (a listpack or another zset's skiplist) and inserting members it knows are absent -- zsetConvertAndExpand()'s two BTREE-target loops, the only intended callers.
+redis/src/zset_btree.c#186 fn void zbtreeInsertNewAppendWithHash(zbtreeSet *zs, double score, L3522-3537 // Same as zbtreeInsertNewAppend(), but for a caller that already computed this exact member's hash for another purpose (e.g.
+redis/src/zset_btree.c#187 struct struct zbtreeAppendBatch { L3539-3564 // zbtreeInsertNewAppend() calls zbtScoreInsertFast() once per element, which pays an O(leaf size) cost on every single insert: the offsets array grows by one entry each time, so the hash-tag array that follows it in the packed layout must shift forward and gets fully snapshotted and rebuilt on every call -- O(leaf size^2) total to fill one leaf.
+redis/src/zset_btree.c#188 code /* offsetof(zbtScoreLeaf, data) for the leaf header, plus slack for the L3566-3579
+redis/src/zset_btree.c#189 fn zbtreeAppendBatch *zbtreeAppendBatchCreate(zbtreeSet *zs) { L3581-3585
+redis/src/zset_btree.c#190 fn static void zbtreeAppendBatchFlush(zbtreeAppendBatch *b) { L3587-3665 // Build and splice one leaf from everything buffered so far.
+redis/src/zset_btree.c#191 fn void zbtreeAppendBatchAddWithHash(zbtreeAppendBatch *b, double score, L3667-3706
+redis/src/zset_btree.c#192 fn void zbtreeAppendBatchAdd(zbtreeAppendBatch *b, double score, L3708-3713
+redis/src/zset_btree.c#193 fn void zbtreeAppendBatchFinish(zbtreeAppendBatch *b) { L3715-3720 // Flush whatever remains and free the batch.
+redis/src/zset_btree.c#194 fn int zbtreeDelete(zbtreeSet *zs, sds ele) { L3722-3737 // Delete a member, returning one if it existed and zero otherwise.
+redis/src/zset_btree.c#195 fn void zbtreeDeleteEdge(zbtreeSet *zs, int reverse) { L3739-3746 // Delete an already selected end member without looking it up by name.
+redis/src/zset_btree.c#196 fn static int zbtScoreUpdateInPlace(zbtScoreLeaf *leaf, unsigned int pos, L3748-3798 // Change a score without moving the element when two conditions hold: 1.
+redis/src/zset_btree.c#197 fn static void zbtScoreLeafNoteMove(zbtScoreLeaf *leaf, unsigned int pos) { L3800-3810 // Record the page share that a score change moves out of a leaf, in 1/96 of a page by count or bytes, whichever is larger.
+redis/src/zset_btree.c#198 fn static void zbtScoreMovedOut(zbtreeSet *zs, uint32_t id) { L3812-3848 // A score change deletes the member from its old leaf without merging: the member is detached from its record at that point and its index entry still names the old leaf.
+redis/src/zset_btree.c#199 fn void zbtreeUpdateScore(zbtreeSet *zs, sds ele, double score, L3850-3896 // Update an existing member's score.
+redis/src/zset_btree.c#200 fn static void zbtScoreRenumberLeaves(zbtreeSet *zs) { L3898-3931 // Give surviving score leaves dense IDs and shrink their address table.
+redis/src/zset_btree.c#201 fn static void zbtIndexRebuild(zbtreeSet *zs) { L3933-3961 // Rebuild the hash index from the surviving score leaves.
+redis/src/zset_btree.c#202 fn unsigned long zbtreeDeleteRangeByRank(zbtreeSet *zs, unsigned long start, L3963-4008 // Delete the inclusive zero-based rank interval [start,end], returning the number removed.
+redis/src/zset_btree.c#203 fn unsigned long zbtreeDeleteRangeByScore(zbtreeSet *zs, double min, int minex, L4010-4023 // Delete all elements inside a score interval.
+redis/src/zset_btree.c#204 comment /* ------------------------------ Iterators ------------------------------- */ L4025-4025
+redis/src/zset_btree.c#205 comment /* Iterators are a score leaf plus a logical position. zbtreeIteratorNext() L4027-4035
+redis/src/zset_btree.c#206 fn int zbtreeIteratorSeekRank(const zbtreeSet *zs, unsigned long rank, L4037-4060 // Seek the element having the specified zero-based rank.
+redis/src/zset_btree.c#207 fn static unsigned int zbtScoreLeafScoreBound(zbtScoreLeaf *leaf, double score, L4062-4077 // Find the first score not below the bound.
+redis/src/zset_btree.c#208 fn int zbtreeIteratorSeekScore(const zbtreeSet *zs, double score, int exclusive, L4079-4145 // Seek a score bound.
+redis/src/zset_btree.c#209 fn int zbtreeIteratorSeekLex(const zbtreeSet *zs, sds ele, int exclusive, L4147-4219 // Seek a lexical bound.
+redis/src/zset_btree.c#210 fn int zbtreeIteratorStart(const zbtreeSet *zs, int reverse, L4221-4230 // Position an iterator at the first element, or the last when reverse is non-zero.
+redis/src/zset_btree.c#211 fn int zbtreeIteratorNext(zbtreeIterator *iter, int reverse, L4232-4268 // Return the current member and score, then advance to the next logical position.
+redis/src/zset_btree.c#212 fn static unsigned long zbtScoreRankForBound(const zbtreeSet *zs, double score, L4270-4293 // Return the rank where a score bound would be inserted.
+redis/src/zset_btree.c#213 fn unsigned long zbtreeCountByScore(const zbtreeSet *zs, double min, int minex, L4295-4306 // Count a score range as the difference between its two insertion ranks.
+redis/src/zset_btree.c#214 fn static inline uint64_t zbtLeafTagWord(const uint8_t *tags) { L4308-4316 // Load eight leaf tags so that numeric byte i is tags[i] on every host.
+redis/src/zset_btree.c#215 fn static inline unsigned int zbtLeafTagMatches(const uint8_t *tags, L4318-4348 // Store the logical positions of the leaf tags that an index tag can stand for, and return their number.
+redis/src/zset_btree.c#216 fn static unsigned long zbtIndexScanSlot(const zbtreeSet *zs, L4350-4431 // Return the members represented by one physical table slot.
+redis/src/zset_btree.c#217 fn static unsigned long zbtIndexScanGroup(const zbtreeSet *zs, L4433-4486 // Return every member represented in 'table' whose home bucket is one of the buckets of scan group 'group'.
+redis/src/zset_btree.c#218 fn static uint64_t zbtScanNext(uint64_t cursor, uint64_t mask) { L4488-4498 // Increment the bits of a cursor selected by 'mask', a run of low bits, in reverse binary order, as dictScan() does by reversing, adding one and reversing back.
+redis/src/zset_btree.c#219 fn static uint64_t zbtScanGroupMask(const zbtIndexTable *table) { L4500-4505 // Return the mask selecting a scan group of 'table'.
+redis/src/zset_btree.c#220 fn uint64_t zbtreeScan(zbtreeSet *zs, uint64_t cursor, L4507-4569 // The cursor is a dictScan() reverse binary counter over scan groups.
+redis/src/zset_btree.c#221 code #ifdef REDIS_TEST L4571-4572
+redis/src/zset_btree.c#222 code /* Scan callback for zsetBtreeTest(): members are named "member:<i>" for a L4574-4582
+redis/src/zset_btree.c#223 fn static void zbtScanTestMarkSeen(void *privdata, const unsigned char *ele, L4584-4597
+redis/src/zset_btree.c#224 fn static void zbtTestPopulateRange(zbtreeSet *zs, int from, int to) { L4599-4613 // Insert members "member:<from>".."member:<to-1>" with scores from..to-1.
+redis/src/zset_btree.c#225 fn static void zbtTestPopulate(zbtreeSet *zs, int n) { L4615-4617
+redis/src/zset_btree.c#226 fn static uint32_t zbtTestHash(const char *s) { L4619-4622 // Helpers for the same-tag ZSCAN regression test.
+redis/src/zset_btree.c#227 fn static zbtScoreLeaf *zbtTestLeafOf(zbtreeSet *zs, const char *s) { L4624-4630
+redis/src/zset_btree.c#228 fn static int zbtTestTagCount(zbtScoreLeaf *leaf, uint8_t tag) { L4632-4637
+redis/src/zset_btree.c#229 fn static int zbtTestSlotOf(zbtreeSet *zs, uint32_t hash, uint32_t id, L4639-4649
+redis/src/zset_btree.c#230 fn static uint64_t zbtScanReverse(uint64_t v) { L4651-4664 // Reverse the 64 bits of a scan cursor, the R() of the zbtreeScan() proof.
+redis/src/zset_btree.c#231 fn static int zbtTestGroupVisited(uint64_t cursor, uint64_t group) { L4666-4670 // While the table does not change, a scan cursor has visited exactly the groups whose reversed index is below its own.
+redis/src/zset_btree.c#232 fn static void zbtTestSetScore(zbtreeSet *zs, const char *s, double score) { L4672-4679
+redis/src/zset_btree.c#233 code /* One member entry or member, as (leaf ID, folded tag), for comparing the L4681-4686
+redis/src/zset_btree.c#234 fn static int zbtTestRefCompare(const void *a, const void *b) { L4688-4692
+redis/src/zset_btree.c#235 code #define ZBT_TEST_CHECK(cond, ...) do { \ L4694-4701
+redis/src/zset_btree.c#236 fn static long long zbtTestCheckNode(zbtScoreNode *node, zbtScoreInner *parent, L4703-4730 // Check one score subtree and return its element count, or -1.
+redis/src/zset_btree.c#237 fn static size_t zbtTestNodeAllocSize(zbtScoreNode *node) { L4732-4750 // Return the usable bytes of a score subtree and the external members its records own.
+redis/src/zset_btree.c#238 fn static size_t zbtTestAllocSize(zbtreeSet *zs) { L4752-4767 // Recompute alloc_size from every reachable allocation.
+redis/src/zset_btree.c#239 fn static long zbtTestTableRefs(zbtreeSet *zs, zbtIndexTable *table, L4769-4802 // Collect the entries of 'table' that stand for live members, and check the entries that do not.
+redis/src/zset_btree.c#240 fn static int zbtTestCheck(zbtreeSet *zs) { L4804-4908 // Check that the score tree, the leaf IDs and the member index agree: every member is found through the table that represents it, the live entries of each table are exactly its members, and a narrow table that receives new leaf IDs cannot be given one it is unable to store.
+redis/src/zset_btree.c#241 fn static void zbtTestSkipLeafIds(zbtreeSet *zs, uint32_t next) { L4910-4927 // Make 'next' the next new leaf ID, as if the IDs below it belonged to other leaves.
+redis/src/zset_btree.c#242 fn static uint64_t zbtTestRand(uint64_t *r) { L4929-4932
+redis/src/zset_btree.c#243 fn static size_t zbtTestMember(char *buf, int i, size_t len) { L4934-4940 // Test members: "m:<i>:" padded to a chosen length.
+redis/src/zset_btree.c#244 fn static size_t zbtTestBatchLen(int i) { L4942-4948 // Member lengths for the batch lookup test: mostly short members, some long ones, some stored outside the leaf and some on either side of that limit.
+redis/src/zset_btree.c#245 fn static void zbtTestSet(zbtreeSet *zs, const char *buf, size_t len, L4950-4962 // Insert or change one member like ZADD does.
+redis/src/zset_btree.c#246 fn static int zbtTestVerify(zbtreeSet *zs, int n, const double *ref, L4964-4979 // Return whether every member "m:<i>" with alive[i] has score ref[i].
+redis/src/zset_btree.c#247 fn static unsigned long zbtTestLeaves(zbtreeSet *zs) { L4981-4986
+redis/src/zset_btree.c#248 fn static void zbtTestRandomMoves(zbtreeSet *zs, int n, double *ref, L4988-5001 // Apply 'moves' random score changes to members 0..n-1 of an append-built set.
+redis/src/zset_btree.c#249 code /* Scan state of the bounded-churn tests: anchors are "anchor:<i>". */ L5003-5007
+redis/src/zset_btree.c#250 fn static void zbtScanTestMarkAnchor(void *privdata, const unsigned char *ele, L5009-5021
+redis/src/zset_btree.c#251 fn static uint64_t zbtTestScanGroups(zbtreeSet *zs) { L5023-5030 // Return the number of groups the smaller current table has; a returned cursor must stay below it.
+redis/src/zset_btree.c#252 fn static uint64_t zbtTestScanMaxGroups(zbtreeSet *zs) { L5032-5038 // Return the number of groups of the larger current table.
+redis/src/zset_btree.c#253 fn int zsetBtreeTest(int argc, char **argv, int flags) { L5040-6449
+  redis/src/zset_btree.c#254 part 1/10 int zsetBtreeTest(int argc, char **argv, int flags) { L5040-5180
+  redis/src/zset_btree.c#255 part 2/10 serverAssert(calls < 100000); L5181-5321
+  redis/src/zset_btree.c#256 part 3/10 const unsigned char *fele, *sele; L5322-5462
+  redis/src/zset_btree.c#257 part 4/10 zbtScanTestPrivdata pd = {seen, N}; L5463-5603
+  redis/src/zset_btree.c#258 part 5/10 int i = reverse ? 95 - k : k; L5604-5744
+  redis/src/zset_btree.c#259 part 6/10 for (int i = 0; i < U; i++) { L5745-5885
+  redis/src/zset_btree.c#260 part 7/10 moves++; L5886-6026
+  redis/src/zset_btree.c#261 part 8/10 test_cond(title, leaves <= fewest * 2 && zbtTestCheck(zs) && L6027-6167
+  redis/src/zset_btree.c#262 part 9/10 const int A = 300, T = 2000; L6168-6308
+  redis/src/zset_btree.c#263 part 10/10 char abuf[32], bbuf[32]; L6309-6449
+redis/src/zset_btree.c#264 code #endif L6450-6450
+redis/src/hotkeys.c#1 header /* Hotkey tracking related functionality L1-9
+redis/src/hotkeys.c#2 imports #include "server.h" L11-14
+redis/src/hotkeys.c#3 fn static inline int slotCompare(const void *a, const void *b) { L16-19 // Comparison function for qsort to sort slot indices
+redis/src/hotkeys.c#4 fn hotkeyStats *hotkeyStatsCreate(int count, int duration, int sample_ratio, L21-58 // Initialize the hotkeys structure and start tracking.
+redis/src/hotkeys.c#5 fn void hotkeyStatsRelease(hotkeyStats *hotkeys) { L60-68
+redis/src/hotkeys.c#6 fn static inline int isSlotSelected(hotkeyStats *hotkeys, int slot) { L70-75 // Helper function for hotkey tracking to check if a slot is in the selected slots list.
+redis/src/hotkeys.c#7 fn void hotkeyStatsPreCurrentCmd(hotkeyStats *hotkeys, client *c) { L77-103 // Preparation for updates of the hotkeyStats for the current command, f.e cache the current client and the getKeysResult.
+redis/src/hotkeys.c#8 fn void hotkeyStatsUpdateCurrentCmd(hotkeyStats *hotkeys, hotkeyMetrics metrics) { L105-167 // Update the hotkeyStats with passed metrics.
+redis/src/hotkeys.c#9 fn void hotkeyStatsPostCurrentCmd(hotkeyStats *hotkeys) { L169-179 // Some cleanup work for hotkeyStats after the command has finished execution
+redis/src/hotkeys.c#10 fn size_t hotkeysGetMemoryUsage(hotkeyStats *hotkeys) { L181-197
+redis/src/hotkeys.c#11 fn static int64_t time_diff_ms(struct timeval a, struct timeval b) { L199-209
+redis/src/hotkeys.c#12 fn static void addReplySlotRangeArray(client *c, slotRangeArray *slots) { L211-227 // Helper function to output a slotRangeArray as array of arrays.
+redis/src/hotkeys.c#13 fn static void addReplySelectedSlots(client *c, hotkeyStats *hotkeys) { L229-242 // Helper function to output selected-slots as array of arrays.
+redis/src/hotkeys.c#14 fn void hotkeysCommand(client *c) { L244-693 // HOTKEYS command implementation HOTKEYS START <METRICS count [CPU] [NET]> [COUNT k] [DURATION duration] [SAMPLE ratio] [SLOTS count slot…] HOTKEYS STOP HOTKEYS RESET HOTKEYS GET
+  redis/src/hotkeys.c#15 part 1/3 /* HOTKEYS command implementation L244-393
+  redis/src/hotkeys.c#16 part 2/3 addReplyError(c, "SLOTS parameter cannot be used in non-cluster mode"); L394-543
+  redis/src/hotkeys.c#17 part 3/3 } L544-693
+redis/src/script_lua.c#1 header /* L1-13
+redis/src/script_lua.c#2 imports #include "script_lua.h" L15-28
+redis/src/script_lua.c#3 code /* Globals that are added by the Lua libraries */ L30-41
+redis/src/script_lua.c#4 code /* Redis Lua API globals */ L43-49
+redis/src/script_lua.c#5 code /* Lua builtins */ L51-78
+redis/src/script_lua.c#6 code /* Lua builtins which are deprecated for sandboxing concerns */ L80-86
+redis/src/script_lua.c#7 code /* Lua builtins which are allowed on initialization but will be removed right after */ L88-92
+redis/src/script_lua.c#8 code /* Those allow lists was created from the globals that was L94-108
+redis/src/script_lua.c#9 code /* Deny list contains elements which we know we do not want to add to globals L110-119
+redis/src/script_lua.c#10 code static int redis_math_random (lua_State *L); L121-138
+redis/src/script_lua.c#11 fn void luaSaveOnRegistry(lua_State* lua, const char* name, void* ptr) { L140-152 // Save the give pointer on Lua registry, used to save the Lua context and function context so we can retrieve them from lua_State.
+redis/src/script_lua.c#12 fn void* luaGetFromRegistry(lua_State* lua, const char* name) { L154-175 // Get a saved pointer from registry
+redis/src/script_lua.c#13 comment /* --------------------------------------------------------------------------- L177-179
+redis/src/script_lua.c#14 comment /* Take a Redis reply in the Redis protocol format and convert it into a L181-196
+redis/src/script_lua.c#15 code static const ReplyParserCallbacks DefaultLuaTypeParserCallbacks = { L198-215
+redis/src/script_lua.c#16 fn static void redisProtocolToLuaType(lua_State *lua, char* reply) { L217-221
+redis/src/script_lua.c#17 fn static void redisProtocolToLuaType_Int(void *ctx, long long val, const char *proto, size_t proto_len) { L223-237
+redis/src/script_lua.c#18 fn static void redisProtocolToLuaType_NullBulkString(void *ctx, const char *proto, size_t proto_len) { L239-253
+redis/src/script_lua.c#19 fn static void redisProtocolToLuaType_NullArray(void *ctx, const char *proto, size_t proto_len) { L255-268
+redis/src/script_lua.c#20 fn static void redisProtocolToLuaType_BulkString(void *ctx, const char *str, size_t len, const char *proto, size_t proto_len) { L271-285
+redis/src/script_lua.c#21 fn static void redisProtocolToLuaType_Status(void *ctx, const char *str, size_t len, const char *proto, size_t proto_len) { L287-304
+redis/src/script_lua.c#22 fn static void redisProtocolToLuaType_Error(void *ctx, const char *str, size_t len, const char *proto, size_t proto_len) { L306-326
+redis/src/script_lua.c#23 fn static void redisProtocolToLuaType_Map(struct ReplyParser *parser, void *ctx, size_t len, const char *proto) { L328-347
+redis/src/script_lua.c#24 fn static void redisProtocolToLuaType_Set(struct ReplyParser *parser, void *ctx, size_t len, const char *proto) { L349-378
+redis/src/script_lua.c#25 fn static void redisProtocolToLuaType_Array(struct ReplyParser *parser, void *ctx, size_t len, const char *proto) { L380-397
+redis/src/script_lua.c#26 fn static void redisProtocolToLuaType_Attribute(struct ReplyParser *parser, void *ctx, size_t len, const char *proto) { L399-413
+redis/src/script_lua.c#27 fn static void redisProtocolToLuaType_VerbatimString(void *ctx, const char *format, const char *str, size_t len, const char *proto, size_t proto_len) { L415-438
+redis/src/script_lua.c#28 fn static void redisProtocolToLuaType_BigNumber(void *ctx, const char *str, size_t len, const char *proto, size_t proto_len) { L440-457
+redis/src/script_lua.c#29 fn static void redisProtocolToLuaType_Null(void *ctx, const char *proto, size_t proto_len) { L459-473
+redis/src/script_lua.c#30 fn static void redisProtocolToLuaType_Bool(void *ctx, int val, const char *proto, size_t proto_len) { L475-489
+redis/src/script_lua.c#31 fn static void redisProtocolToLuaType_Double(void *ctx, double d, const char *proto, size_t proto_len) { L491-508
+redis/src/script_lua.c#32 fn void luaPushErrorBuff(lua_State *lua, sds err_buffer) { L510-561 // This function is used in order to push an error on the Lua stack in the format used by redis.pcall to return errors, which is a lua table with an "err" field set to the error string including the error code.
+redis/src/script_lua.c#33 fn void luaPushError(lua_State *lua, const char *error) { L563-565
+redis/src/script_lua.c#34 fn int luaError(lua_State *lua) { L567-573 // In case the error set into the Lua stack by luaPushError() was generated by the non-error-trapping version of redis.pcall(), which is redis.call(), this function will raise the Lua error so that the execution of the script will be halted.
+redis/src/script_lua.c#35 comment /* --------------------------------------------------------------------------- L576-578
+redis/src/script_lua.c#36 fn static void luaReplyToRedisReply(client *c, client* script_client, lua_State *lua) { L580-763 // Reply to client 'c' converting the top element in the Lua stack to a Redis reply.
+  redis/src/script_lua.c#37 part 1/2 /* Reply to client 'c' converting the top element in the Lua stack to a L580-671
+  redis/src/script_lua.c#38 part 2/2 lua_rawget(lua,-2); L672-763
+redis/src/script_lua.c#39 code /* --------------------------------------------------------------------------- L765-768
+redis/src/script_lua.c#40 code /* Cached argv array across calls. */ L770-772
+redis/src/script_lua.c#41 code /* Cache of recently used small arguments to avoid malloc calls. */ L774-776
+redis/src/script_lua.c#42 fn static robj **luaArgsToRedisArgv(lua_State *lua, int *argc, int *argv_len) { L778-847
+redis/src/script_lua.c#43 fn void freeLuaRedisArgv(robj **argv, int argc, int argv_len) { L849-877
+redis/src/script_lua.c#44 fn static int luaRedisGenericCommand(lua_State *lua, int raise_error) { L879-984
+redis/src/script_lua.c#45 fn static int luaRedisPcall(lua_State *lua) { L986-1013 // Our implementation to lua pcall.
+redis/src/script_lua.c#46 fn static int luaRedisCallCommand(lua_State *lua) { L1015-1018 // redis.call()
+redis/src/script_lua.c#47 fn static int luaRedisPCallCommand(lua_State *lua) { L1020-1023 // redis.pcall()
+redis/src/script_lua.c#48 fn static int luaRedisSha1hexCommand(lua_State *lua) { L1025-1042 // This adds redis.sha1hex(string) to Lua scripts using the same hashing function used for sha1ing lua scripts.
+redis/src/script_lua.c#49 fn static int luaRedisReturnSingleFieldTable(lua_State *lua, char *field) { L1044-1062 // Returns a table with a single field 'field' set to the string value passed as argument.
+redis/src/script_lua.c#50 fn static int luaRedisErrorReplyCommand(lua_State *lua) { L1064-1081 // redis.error_reply()
+redis/src/script_lua.c#51 fn static int luaRedisStatusReplyCommand(lua_State *lua) { L1083-1086 // redis.status_reply()
+redis/src/script_lua.c#52 fn static int luaRedisSetReplCommand(lua_State *lua) { L1088-1111 // redis.set_repl() Set the propagation of write commands executed in the context of the script to on/off for AOF and slaves.
+redis/src/script_lua.c#53 fn static int luaRedisAclCheckCmdPermissionsCommand(lua_State *lua) { L1113-1149 // redis.acl_check_cmd() Checks ACL permissions for given command for the current user.
+redis/src/script_lua.c#54 fn static int luaLogCommand(lua_State *lua) { L1152-1187 // redis.log()
+redis/src/script_lua.c#55 fn static int luaSetResp(lua_State *lua) { L1189-1207 // redis.setresp()
+redis/src/script_lua.c#56 comment /* --------------------------------------------------------------------------- L1209-1211
+redis/src/script_lua.c#57 fn static void luaLoadLib(lua_State *lua, const char *libname, lua_CFunction luafunc) { L1213-1217
+redis/src/script_lua.c#58 code LUALIB_API int (luaopen_cjson) (lua_State *L); L1219-1222
+redis/src/script_lua.c#59 fn static void luaLoadLibraries(lua_State *lua) { L1224-1239
+redis/src/script_lua.c#60 fn sds luaGetStringSds(lua_State *lua, int index) { L1241-1252 // Return sds of the string value located on stack at the given index.
+redis/src/script_lua.c#61 fn static int luaProtectedTableError(lua_State *lua) { L1254-1266
+redis/src/script_lua.c#62 fn void luaSetErrorMetatable(lua_State *lua) { L1268-1280 // Set a special metatable on the table on the top of the stack.
+redis/src/script_lua.c#63 fn static int luaNewIndexAllowList(lua_State *lua) { L1282-1340
+redis/src/script_lua.c#64 fn void luaSetAllowListProtection(lua_State *lua) { L1342-1353 // Set a metatable with '__newindex' function that verify that the new index appears on our globals while list.
+redis/src/script_lua.c#65 fn void luaSetTableProtectionRecursively(lua_State *lua) { L1355-1383 // Set the readonly flag on the table located on the top of the stack and recursively call this function on each table located on the original table.
+redis/src/script_lua.c#66 fn void luaSetTableProtectionForBasicTypes(lua_State *lua) { L1385-1414 // Set the readonly flag on the metatable of basic types (string, nil etc.)
+redis/src/script_lua.c#67 fn void luaRegisterVersion(lua_State* lua) { L1416-1424
+redis/src/script_lua.c#68 fn void luaRegisterLogFunction(lua_State* lua) { L1426-1447
+redis/src/script_lua.c#69 fn void luaRegisterRedisAPI(lua_State* lua) { L1449-1539
+redis/src/script_lua.c#70 fn static void luaCreateArray(lua_State *lua, robj **elev, int elec) { L1541-1551 // Set an array of Redis String Objects as a Lua array (table) stored into a global variable.
+redis/src/script_lua.c#71 comment /* --------------------------------------------------------------------------- L1553-1555
+redis/src/script_lua.c#72 comment /* We replace math.random() with our implementation that is not affected L1557-1559
+redis/src/script_lua.c#73 fn static int redis_math_random (lua_State *L) { L1561-1589 // The following implementation is the one shipped with Lua itself but with rand() replaced by redisLrand48().
+redis/src/script_lua.c#74 fn static int redis_math_randomseed (lua_State *L) { L1591-1594
+redis/src/script_lua.c#75 fn static void luaMaskCountHook(lua_State *lua, lua_Debug *ar) { L1596-1614 // This is the Lua script "count" hook that we use to detect scripts timeout.
+redis/src/script_lua.c#76 fn void luaErrorInformationDiscard(errorInfo *err_info) { L1616-1620
+redis/src/script_lua.c#77 fn void luaExtractErrorInformation(lua_State *lua, errorInfo *err_info) { L1622-1657
+redis/src/script_lua.c#78 fn void luaCallFunction(scriptRunCtx* run_ctx, lua_State *lua, robj** keys, size_t nkeys, robj** args, size_t nargs, int debug_enabled) { L1659-1745
+redis/src/script_lua.c#79 fn unsigned long luaMemory(lua_State *lua) { L1747-1749
+redis/src/script_lua.c#80 code /* Call the Lua garbage collector from time to time to avoid a L1751-1760
+redis/src/script_lua.c#81 fn void luaGC(lua_State *lua, int *gc_count) { L1761-1767
+redis/src/dict.c#1 header /* Hash Tables Implementation. L1-20
+redis/src/dict.c#2 comment /* Representation of a dict as implemented in this file. The numbers are for L22-172
+  redis/src/dict.c#3 part 1/2 /* Representation of a dict as implemented in this file. The numbers are for L22-97
+  redis/src/dict.c#4 part 2/2 * ------ L98-172
+redis/src/dict.c#5 imports #include "fmacros.h" L174-190
+redis/src/dict.c#6 code /* Using dictSetResizeEnabled() we make possible to disable L192-204
+redis/src/dict.c#7 struct struct dictEntry { L206-215 // types -----------------------------------------
+redis/src/dict.c#8 code /* Bucket layout (64 bytes): L217-233
+redis/src/dict.c#9 struct struct dictBucket { L235-240
+redis/src/dict.c#10 code static_assert(sizeof(dictBucket) == DICT_BUCKET_BYTES, "dictBucket must be one cache line"); L242-242
+redis/src/dict.c#11 code typedef BUCKET_BITS_TYPE bucketBits; L244-244
+redis/src/dict.c#12 comment /* -------------------------- private prototypes ---------------------------- */ L246-246
+redis/src/dict.c#13 code static int _dictExpandIfNeeded(dict *d); L248-255
+redis/src/dict.c#14 code /* -------------------------- unused --------------------------- */ L257-262
+redis/src/dict.c#15 comment /* -------------------------- misc inline functions -------------------------------- */ L264-264
+redis/src/dict.c#16 code typedef int (*keyCmpFunc)(dictCmpCache *cache, const void *key1, const void *key2); L266-266
+redis/src/dict.c#17 fn static inline keyCmpFunc dictGetCmpFunc(dict *d) { L267-271
+redis/src/dict.c#18 fn static const void *dictStoredKey2Key(dict *d, const void *key __stored_key) { L273-275
+redis/src/dict.c#19 comment /* -------------------------- hash functions -------------------------------- */ L277-277
+redis/src/dict.c#20 code static uint8_t dict_hash_function_seed[16]; L279-279
+redis/src/dict.c#21 fn void dictSetHashFunctionSeed(uint8_t *seed) { L281-283
+redis/src/dict.c#22 comment /* The default hashing function uses SipHash implementation L285-286
+redis/src/dict.c#23 code uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k); L288-289
+redis/src/dict.c#24 fn uint64_t dictGenHashFunction(const void *key, size_t len) { L291-293
+redis/src/dict.c#25 fn uint64_t dictGenCaseHashFunction(const unsigned char *buf, size_t len) { L295-297
+redis/src/dict.c#26 fn uint64_t dictIdHash(uint64_t id) { L299-304 // Hash for small sequential integer ids (client ids, template ids).
+redis/src/dict.c#27 comment /* --------------------- dictEntry pointer bit tricks ---------------------- */ L306-306
+redis/src/dict.c#28 comment /* The 3 least significant bits in a pointer to a dictEntry determines what the L308-310
+redis/src/dict.c#29 code #define ENTRY_PTR_MASK 7 /* 111 */ L312-315
+redis/src/dict.c#30 fn static inline int entryIsKey(const dictEntry *de) { L317-321 // Returns 1 if the entry pointer is a pointer to a key, rather than to an allocated entry.
+redis/src/dict.c#31 fn static inline int entryIsNormal(const dictEntry *de) { L323-327 // Returns 1 if the pointer is actually a pointer to a dictEntry struct.
+redis/src/dict.c#32 fn static inline dictEntry *encodeMaskedPtr(const void *ptr, unsigned int bits) { L329-332
+redis/src/dict.c#33 fn static inline void *decodeMaskedPtr(const dictEntry *de) { L334-336
+redis/src/dict.c#34 fn static inline dictEntry *encodeEntryKey(dict *d, void *key) { L338-348 // Encode a key pointer for storage in a no_value dict bucket.
+redis/src/dict.c#35 fn static inline int entryHasValue(const dictEntry *de) { L350-353 // Returns 1 if the entry has a value field and 0 otherwise.
+redis/src/dict.c#36 comment /* ----------------------------- bucket helpers ----------------------------- */ L355-355
+redis/src/dict.c#37 fn static inline uint8_t hashTag(uint64_t hash) { L357-361 // The tag stored per slot is the top byte of the hash; the bucket index uses the low bits, so the two are independent for tables up to 2^56 buckets.
+redis/src/dict.c#38 fn static inline int numBucketPositions(const dictBucket *b) { L363-366 // Returns the number of positions of a bucket that can hold an entry.
+redis/src/dict.c#39 fn static inline int bucketIsFull(const dictBucket *b) { L368-370
+redis/src/dict.c#40 fn static inline int isPositionFilled(const dictBucket *b, int pos) { L372-374
+redis/src/dict.c#41 fn static inline int bucketHasAtMostOneEntry(const dictBucket *b) { L376-380 // Returns 1 if the bucket's own positions hold at most one entry (child buckets are not counted), 0 otherwise.
+redis/src/dict.c#42 fn static inline dictBucket *getChildBucket(const dictBucket *b) { L382-384
+redis/src/dict.c#43 fn static inline void setChildBucket(dictBucket *b, dictBucket *child) { L386-388
+redis/src/dict.c#44 fn static inline int bucketIsEmpty(const dictBucket *b) { L390-393 // A bucket with nothing in it and no child.
+redis/src/dict.c#45 fn static unsigned long chainEntries(const dictBucket *b) { L395-400 // Returns the number of entries in a bucket chain.
+redis/src/dict.c#46 fn static inline int tableIsEmpty(dict *d, int htidx) { L402-407 // Returns 1 if the table holds no entries and no child buckets, 0 otherwise.
+redis/src/dict.c#47 fn static inline bucketBits findHashMatches(const uint8_t *hashes, uint8_t tag) { L409-415 // Returns the mask of the positions whose hash tag is `tag`.
+redis/src/dict.c#48 fn static dictBucket *allocChildBucket(dict *d, int table) { L417-426 // Child buckets are allocated and freed with these functions, which keep child_buckets[] and the bucketChanged callback (which counts top-level and child buckets) in sync.
+redis/src/dict.c#49 fn static void freeChildBucket(dict *d, dictBucket *b, int table) { L428-433
+redis/src/dict.c#50 fn static void moveEntry(dictBucket *to, int pos_to, dictBucket *from, int pos_from) { L435-443 // Move an entry from one bucket position to another.
+redis/src/dict.c#51 fn static void swapEntries(dictBucket *a, int pos_a, dictBucket *b, int pos_b) { L445-454 // Exchange the entries of two filled bucket positions.
+redis/src/dict.c#52 fn static void bucketConvertToChained(dict *d, dictBucket *b, int table) { L456-466 // Converts a full bucket to a chained one, moving its last entry to a new child bucket.
+redis/src/dict.c#53 fn static void pruneLastBucket(dict *d, dictBucket *before_last, dictBucket *last, int table) { L468-482 // Frees the last bucket of a chain, which must be empty or have a single entry.
+redis/src/dict.c#54 fn static void fillBucketHole(dict *d, dictBucket *b, int pos, int table) { L484-510 // After removing an entry from a chained bucket, fill the hole with an entry from the end of the chain and free the last bucket if it becomes (nearly) empty.
+redis/src/dict.c#55 fn static void compactAfterDelete(dict *d, dictBucket *b, dictBucket *parent, int pos, int table) { L512-522 // Compact the chain after removing the entry at `pos` of bucket `b`, unless that is paused.
+redis/src/dict.c#56 fn static void compactBucketChain(dict *d, size_t bucket_index, int table) { L524-551 // Deleting entries while compaction is paused leaves holes.
+redis/src/dict.c#57 fn static dictBucket *findBucketForInsert(dict *d, uint64_t hash, int *pos_out, int *table_out) { L553-570 // Find a free position for an entry with the given hash, in the table that accepts inserts.
+redis/src/dict.c#58 fn static inline int bucketFindKey(dict *d, dictBucket *b, uint8_t tag, const void *key, L572-585 // Search a single bucket (not its child buckets) for the key.
+redis/src/dict.c#59 fn static dictBucket *findBucketForKey(dict *d, uint64_t hash, const void *key, int *pos_out, L587-616 // Find the bucket and position of a key.
+redis/src/dict.c#60 comment /* ----------------------------- API implementation ------------------------- */ L618-618
+redis/src/dict.c#61 fn static void _dictReset(dict *d, int htidx) L620-627 // Reset hash table parameters already initialized with _dictInit()
+redis/src/dict.c#62 fn dict *dictCreate(dictType *type) L629-639 // Create a new hash table
+redis/src/dict.c#63 fn void dictTypeAddMeta(dict **d, dictType *typeWithMeta) { L641-653 // Change dictType of dict to another one with metadata support Rest of dictType's values must stay the same
+redis/src/dict.c#64 fn int _dictInit(dict *d, dictType *type) L655-665 // Initialize the hash table
+redis/src/dict.c#65 fn int _dictResize(dict *d, unsigned long size, int* malloc_failed) L667-736 // Resize or create the hash table, when malloc_failed is non-NULL, it'll avoid panic if malloc fails (in which case it'll be set to 1).
+redis/src/dict.c#66 fn int _dictExpand(dict *d, unsigned long size, int* malloc_failed) { L738-745
+redis/src/dict.c#67 fn int dictExpand(dict *d, unsigned long size) { L747-750 // return DICT_ERR if expand was not performed
+redis/src/dict.c#68 fn int dictTryExpand(dict *d, unsigned long size) { L752-757 // return DICT_ERR if expand failed due to memory allocation failure
+redis/src/dict.c#69 fn int dictShrink(dict *d, unsigned long size) { L759-767 // return DICT_ERR if shrink was not performed
+redis/src/dict.c#70 fn static void rehashEntriesInBucketAtIndex(dict *d, uint64_t idx) { L769-812 // Helper function for `dictRehash` and `_dictBucketRehash` which rehashes all the keys in the bucket chain at index `idx` from the old to the new hash HT.
+redis/src/dict.c#71 fn static int dictCheckRehashingCompleted(dict *d) { L814-830 // This checks if we already rehashed the whole table and if more rehashing is required
+redis/src/dict.c#72 fn int dictRehash(dict *d, int n) { L832-879 // Performs N steps of incremental rehashing.
+redis/src/dict.c#73 fn long long timeInMilliseconds(void) { L881-886
+redis/src/dict.c#74 fn int dictRehashMicroseconds(dict *d, uint64_t us) { L888-903 // Rehash in us+"delta" microseconds.
+redis/src/dict.c#75 fn static void _dictRehashStep(dict *d) { L905-915 // This function performs just a step of rehashing, and only if hashing has not been paused for our hash table.
+redis/src/dict.c#76 fn int _dictBucketRehash(dict *d, uint64_t idx) { L917-941 // Performs rehashing on a single bucket.
+redis/src/dict.c#77 fn int dictAdd(dict *d, void *key __stored_key, void *val) L943-951 // Add an element to the target hash table
+redis/src/dict.c#78 fn int dictCompareKeys(dict *d, const void *key1, const void *key2) { L953-957
+redis/src/dict.c#79 fn dictEntry *dictAddRaw(dict *d, void *key __stored_key, dictEntry **existing) L959-1001 // Low level add or find: This function adds the entry but instead of setting a value returns the dictEntry structure to the user, that will make sure to fill the value field as they wish.
+redis/src/dict.c#80 fn static dictEntry *dictInsertKey(dict *d, uint64_t hash, void *key __stored_key, dictEntryLink *link) { L1003-1031 // Adds a key that is not in the dict yet, at a free position of the bucket chain that its hash maps to, and returns the new entry.
+redis/src/dict.c#81 fn int dictReplace(dict *d, void *key __stored_key, void *val) L1033-1060 // Add or Overwrite: Add an element, discarding the old value if the key already exists.
+redis/src/dict.c#82 fn dictEntry *dictAddOrFind(dict *d, void *key __stored_key) { L1062-1073 // Add or Find: dictAddOrFind() is simply a version of dictAddRaw() that always returns the hash entry of the specified key, even if the key already exists and can't be added (in that case the entry of the already existing key is returned.) See dictAddRaw() for more information.
+redis/src/dict.c#83 fn static dictEntry *dictGenericDelete(dict *d, const void *key, int nofree) { L1075-1106 // Search and remove an element.
+redis/src/dict.c#84 fn int dictDelete(dict *ht, const void *key) { L1108-1112 // Remove an element, returning DICT_OK on success or DICT_ERR if the element was not found.
+redis/src/dict.c#85 fn dictEntry *dictUnlink(dict *d, const void *key) { L1114-1137 // Remove an element from the table, but without actually releasing the key, value and dictionary entry.
+redis/src/dict.c#86 fn void dictFreeUnlinkedEntry(dict *d, dictEntry *he) { L1139-1146 // You need to call this function to really free the entry after a call to dictUnlink().
+redis/src/dict.c#87 fn int _dictClear(dict *d, int htidx, void(callback)(dict*)) { L1148-1184 // Destroy an entire dictionary
+redis/src/dict.c#88 fn void dictRelease(dict *d) L1186-1204 // Clear & Release the hash table
+redis/src/dict.c#89 fn static dictEntryLink dictFindLinkInternal(dict *d, const void *key, uint64_t hash, dictEntryLink *bucket) { L1206-1240 // Finds a given key.
+redis/src/dict.c#90 fn dictEntry *dictFind(dict *d, const void *key) L1242-1246
+redis/src/dict.c#91 fn dictEntry *dictFindByHashAndPtr(dict *d, const void *oldptr, const uint64_t hash) { L1248-1273 // Finds the dictEntry using pointer and pre-calculated hash.
+redis/src/dict.c#92 fn dictEntryLink dictFindLink(dict *d, const void *key, dictEntryLink *bucket) { L1275-1318 // Find a key and return its dictEntryLink reference.
+redis/src/dict.c#93 fn dictEntryLink dictFindLinkWithHash(dict *d, const void *key, uint64_t hash, dictEntryLink *bucket) { L1320-1331 // Same as dictFindLink(), but for a caller that already computed this exact key's hash (via dictGetHash(d, key)) for another purpose and wants to avoid paying for the dict type's hashFunction() a second time.
+redis/src/dict.c#94 fn void dictSetKeyAtLink(dict *d, void *key __stored_key, dictEntryLink *link, int newItem) { L1333-1374 // Set the key with link link: - When `newItem` is set, `link` points to the bucket of the key, or to NULL.
+redis/src/dict.c#95 fn void *dictFetchValue(dict *d, const void *key) { L1376-1381
+redis/src/dict.c#96 fn dictEntryLink dictTwoPhaseUnlinkFind(dict *d, const void *key, int *table_index) { L1383-1431 // Find an element from the table.
+redis/src/dict.c#97 fn void dictTwoPhaseUnlinkFree(dict *d, dictEntryLink plink, int table_index) { L1433-1451
+redis/src/dict.c#98 fn void dictSetKey(dict *d, dictEntry* de, void *key __stored_key) { L1453-1459
+redis/src/dict.c#99 fn void dictSetVal(dict *d, dictEntry *de, void *val) { L1461-1464
+redis/src/dict.c#100 fn void dictSetSignedIntegerVal(dictEntry *de, int64_t val) { L1466-1469
+redis/src/dict.c#101 fn void dictSetUnsignedIntegerVal(dictEntry *de, uint64_t val) { L1471-1474
+redis/src/dict.c#102 fn void dictSetDoubleVal(dictEntry *de, double val) { L1476-1479
+redis/src/dict.c#103 fn int64_t dictIncrSignedIntegerVal(dictEntry *de, int64_t val) { L1481-1484
+redis/src/dict.c#104 fn uint64_t dictIncrUnsignedIntegerVal(dictEntry *de, uint64_t val) { L1486-1489
+redis/src/dict.c#105 fn double dictIncrDoubleVal(dictEntry *de, double val) { L1491-1494
+redis/src/dict.c#106 fn void *dictGetKey(const dictEntry *de) { L1496-1502
+redis/src/dict.c#107 fn void *dictGetVal(const dictEntry *de) { L1504-1507
+redis/src/dict.c#108 fn int64_t dictGetSignedIntegerVal(const dictEntry *de) { L1509-1512
+redis/src/dict.c#109 fn uint64_t dictGetUnsignedIntegerVal(const dictEntry *de) { L1514-1517
+redis/src/dict.c#110 fn double dictGetDoubleVal(const dictEntry *de) { L1519-1522
+redis/src/dict.c#111 fn double *dictGetDoubleValPtr(dictEntry *de) { L1524-1528 // Returns a mutable reference to the value as a double within the entry.
+redis/src/dict.c#112 fn size_t dictMemUsage(const dict *d) { L1530-1538 // Returns the memory usage in bytes of the dict, excluding the size of the keys and values.
+redis/src/dict.c#113 fn size_t dictEntryMemUsage(int noValueDict) { L1540-1542
+redis/src/dict.c#114 fn unsigned long long dictFingerprint(dict *d) { L1544-1580 // A fingerprint is a 64 bit number that represents the state of the dictionary at a given time, it's just a few dict properties xored together.
+redis/src/dict.c#115 fn void dictInitIterator(dictIterator *iter, dict *d) L1582-1591
+redis/src/dict.c#116 fn void dictIteratorEnablePrefetch(dictIterator *iter) { L1593-1599 // Make dictNext() prefetch entries ahead.
+redis/src/dict.c#117 fn void dictInitSafeIterator(dictIterator *iter, dict *d) L1601-1605
+redis/src/dict.c#118 fn void dictResetIterator(dictIterator *iter) L1607-1615
+redis/src/dict.c#119 fn dictIterator *dictGetIterator(dict *d) L1617-1622
+redis/src/dict.c#120 fn dictIterator *dictGetSafeIterator(dict *d) { L1624-1629
+redis/src/dict.c#121 code #define DICT_ITER_PREFETCH_AHEAD 16 L1631-1631
+redis/src/dict.c#122 fn static inline void prefetchBucketEntries(const dictBucket *b) { L1633-1642 // Prefetch the entries and the child bucket of bucket `b`, which must be in cache.
+redis/src/dict.c#123 fn static inline void prefetchBucketValues(dict *d, const dictBucket *b) { L1644-1653 // Prefetch the values of the entries of bucket `b`, whose entries must be in cache.
+redis/src/dict.c#124 fn static void dictIteratorPrefetchAhead(dictIterator *iter) { L1655-1689 // Prefetch each bucket in three steps as the iterator gets closer: the bucket, its entries and their values.
+redis/src/dict.c#125 fn dictEntry *dictNext(dictIterator *iter) L1691-1769
+redis/src/dict.c#126 fn void dictReleaseIterator(dictIterator *iter) L1771-1775
+redis/src/dict.c#127 fn dictEntry *dictGetRandomKey(dict *d) L1777-1818 // Return a random entry from the hash table.
+redis/src/dict.c#128 fn unsigned int dictGetSomeKeys(dict *d, dictEntry **des, unsigned int count) { L1820-1923 // This function samples the dictionary to return a few keys from random locations.
+redis/src/dict.c#129 fn static void dictDefragBucket(dict *d, dictBucket *b, dictDefragFunctions *defragfns) { L1926-1962 // Reallocate the dictEntry, key and value allocations in a bucket using the provided allocation functions in order to defrag them.
+redis/src/dict.c#130 code /* This is like dictGetRandomKey() from the POV of the API, but will do more L1964-1975
+redis/src/dict.c#131 fn dictEntry *dictGetFairRandomKey(dict *d) { L1976-1986
+redis/src/dict.c#132 fn static unsigned long rev(unsigned long v) { L1988-1998 // Function to reverse bits.
+redis/src/dict.c#133 fn unsigned long dictScan(dict *d, L2000-2097 // dictScan() is used to iterate over the elements of a dictionary.
+redis/src/dict.c#134 fn void dictScanDefragBucket(dict *d,dictScanFunction *fn, L2099-2125
+redis/src/dict.c#135 fn unsigned long dictScanDefrag(dict *d, L2127-2196 // Like dictScan, but additionally reallocates the memory used by the dict entries and child buckets using the provided allocation function.
+redis/src/dict.c#136 comment /* ------------------------- private functions ------------------------------ */ L2198-2198
+redis/src/dict.c#137 fn static int dictTypeResizeAllowed(dict *d, size_t size) { L2200-2208 // Because we may need to allocate huge memory chunk at once when dict resizes, we will check this allocation is allowed or not if the dict type has resizeAllowed member function.
+redis/src/dict.c#138 fn int dictExpandIfNeeded(dict *d) { L2210-2240 // Returning DICT_OK indicates a successful expand or the dictionary is undergoing rehashing, and there is nothing else we need to do about this dictionary currently.
+redis/src/dict.c#139 fn static int _dictExpandIfNeeded(dict *d) { L2242-2248 // Expand the hash table if needed (OK=Expanded, ERR=Not expanded)
+redis/src/dict.c#140 fn int dictShrinkIfNeeded(dict *d) { L2250-2276 // Returning DICT_OK indicates a successful shrinking or the dictionary is undergoing rehashing, and there is nothing else we need to do about this dictionary currently.
+redis/src/dict.c#141 fn static void _dictShrinkIfNeeded(dict *d) L2278-2284
+redis/src/dict.c#142 fn static void _dictRehashStepIfNeeded(dict *d, uint64_t visitedIdx) { L2286-2299
+redis/src/dict.c#143 fn static signed char _dictNextExp(unsigned long size) L2301-2314 // Our hash table capability is a power of two number of buckets.
+redis/src/dict.c#144 fn void dictEmpty(dict *d, void(callback)(dict*)) { L2316-2331
+redis/src/dict.c#145 fn void dictSetResizeEnabled(dictResizeEnable enable) { L2333-2335
+redis/src/dict.c#146 fn uint64_t dictGetHash(dict *d, const void *key) { L2337-2340 // Compiler inlines this for internal calls within dict.c (verified with -O3).
+redis/src/dict.c#147 fn void dictRehashingInfo(dict *d, unsigned long long *from_size, unsigned long long *to_size) { L2342-2349 // Provides the old and new ht size for a given dictionary during rehashing.
+redis/src/dict.c#148 code /* ------------------------------- Debugging ---------------------------------*/ L2351-2352
+redis/src/dict.c#149 fn void dictFreeStats(dictStats *stats) { L2353-2356
+redis/src/dict.c#150 fn void dictCombineStats(dictStats *from, dictStats *into) { L2358-2368
+redis/src/dict.c#151 fn dictStats *dictGetStatsHt(dict *d, int htidx, int full) { L2370-2395
+redis/src/dict.c#152 fn size_t dictGetStatsMsg(char *buf, size_t bufsize, dictStats *stats, int full) { L2397-2440 // Generates human readable stats.
+redis/src/dict.c#153 fn void dictGetStats(char *buf, size_t bufsize, dict *d, int full) { L2442-2460
+redis/src/dict.c#154 fn static int dictDefaultCompare(dictCmpCache *cache, const void *key1, const void *key2) { L2462-2465
+redis/src/dict.c#155 comment /* ------------------------- Prefetch state machine ------------------------- */ L2467-2467
+redis/src/dict.c#156 code /* Steps of a lookup driven by dictPrefetchNext(). */ L2469-2476
+redis/src/dict.c#157 fn void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key) { L2478-2500 // Initialize the state of a prefetch lookup of `key` in `d`.
+redis/src/dict.c#158 fn void *dictPrefetchNext(dictPrefetchState *st) { L2502-2586 // Advance the lookup until it gets to an address that is worth prefetching, and return it.
+redis/src/dict.c#159 comment /* ------------------------------- Benchmark ---------------------------------*/ L2588-2588
+redis/src/dict.c#160 code #ifdef REDIS_TEST L2590-2591
+redis/src/dict.c#161 code #define UNUSED(V) ((void) V) L2593-2594
+redis/src/dict.c#162 fn uint64_t hashCallback(const void *key) { L2596-2598
+redis/src/dict.c#163 fn int compareCallback(dictCmpCache *cache, const void *key1, const void *key2) { L2600-2608
+redis/src/dict.c#164 fn void freeCallback(dict *d, void *val) { L2610-2614
+redis/src/dict.c#165 fn char *stringFromLongLong(long long value) { L2616-2626
+redis/src/dict.c#166 fn char *stringFromSubstring(void) { L2628-2652
+redis/src/dict.c#167 code dictType BenchmarkDictType = { L2654-2662
+redis/src/dict.c#168 code /* Same as BenchmarkDictType, but a no_value=1 (set-style) dict -- used to verify L2664-2671
+redis/src/dict.c#169 comment /* ------------------------- verification helpers --------------------------- */ L2673-2673
+redis/src/dict.c#170 code /* Sum of the bucketChanged() deltas of the dict under test. */ L2675-2676
+redis/src/dict.c#171 fn static void testBucketChanged(dict *d, long long delta) { L2678-2681
+redis/src/dict.c#172 fn static uint64_t constHashCallback(const void *key) { L2683-2688 // A hash function that maps every key to the same bucket chain (but still produces a valid tag), to build long bucket chains.
+redis/src/dict.c#173 fn static uint64_t fewBucketsHashCallback(const void *key) { L2690-2694 // Maps every key to one of 4 bucket indexes (but keeps the real tag), so there are several long chains instead of a single one.
+redis/src/dict.c#174 fn static uint64_t sameTagHashCallback(const void *key) { L2696-2700 // Keeps the real bucket index, but gives every key the same tag, so every entry of a bucket is a tag match.
+redis/src/dict.c#175 code static dictType verifyDictType = { L2702-2709
+redis/src/dict.c#176 code static dictType verifyDictTypeVal = { L2711-2716
+redis/src/dict.c#177 code static dictType chainDictType = { L2718-2724
+redis/src/dict.c#178 code static dictType fewBucketsDictType = { L2726-2731
+redis/src/dict.c#179 code static dictType sameTagDictType = { L2733-2739
+redis/src/dict.c#180 fn static void dictVerify(dict *d) { L2741-2787 // Checks the structural invariants of the dict: presence bits, tags, bucket indexes, chains, counters and memory accounting.
+redis/src/dict.c#181 fn static void drainRehash(dict *d) { L2789-2794 // Finish an ongoing rehashing.
+redis/src/dict.c#182 code /* Reference model for randomized tests: keys are "k<id>" strings. */ L2796-2797
+redis/src/dict.c#183 struct typedef struct modelCtx { L2799-2805
+redis/src/dict.c#184 fn static int keyId(const void *key) { L2807-2809
+redis/src/dict.c#185 fn static char *keyForId(int id) { L2811-2818
+redis/src/dict.c#186 fn static int modelAdd(modelCtx *m, dict *d, int id) { L2820-2832
+redis/src/dict.c#187 fn static int modelDel(modelCtx *m, dict *d, int id) { L2834-2846
+redis/src/dict.c#188 fn static void modelCheck(modelCtx *m, dict *d) { L2848-2868 // Verify content equals the model by iterating (safe) and by lookups.
+redis/src/dict.c#189 fn static void modelScanCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2870-2883
+redis/src/dict.c#190 struct typedef struct scanMutationCtx { L2885-2892
+redis/src/dict.c#191 fn static void scanMutationCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2894-2930
+redis/src/dict.c#192 code #define SCAN_DELETE_PREV_KEYS (3 * DICT_BUCKET_SLOTS) L2932-2932
+redis/src/dict.c#193 struct typedef struct scanDeletePrevCtx { L2934-2938
+redis/src/dict.c#194 fn static void scanDeletePrevCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2940-2955 // Deletes the entry emitted before this one, which is not the entry passed to the callback.
+redis/src/dict.c#195 code #define start_benchmark() start = timeInMilliseconds() L2957-2961
+redis/src/dict.c#196 fn static void dictRandomizedTest(dictType *type, int rounds, int ops_per_round) { L2963-3076 // Randomized test against a reference model.
+redis/src/dict.c#197 fn static void testDeleteKey(dict *d, const char *key, int deletion) { L3078-3098 // Exercise every deletion API, including the key-clearing step used by asynchronous database deletion.
+redis/src/dict.c#198 code /* The value hook of the prefetch tests: records the entry it is given, and L3100-3103
+redis/src/dict.c#199 fn static void *prefetchValueHook(const dictEntry *de) { L3105-3109
+redis/src/dict.c#200 fn static int prefetchLookupReads(dict *d, uint64_t hash, const void *addr) { L3111-3126 // Returns 1 if `addr` is a bucket that a dictFind() of a key with `hash` visits, or a tag-matching entry of such a bucket.
+redis/src/dict.c#201 fn static int prefetchCheckLookup(dict *d, const void *key, int present) { L3128-3164 // Runs a prefetch lookup of `key` to its end and checks it against dictFind(): it ends, reads only what dictFind() reads, changes nothing, and finds the same entry.
+redis/src/dict.c#202 fn static int dictPrefetchTest(dictType *type, int n, int chains, int rehashing) { L3166-3202 // Prefetch test of a dict of `type` with `n` keys: looks up each key, and as many keys that are not in the dict.
+redis/src/dict.c#203 fn int dictTest(int argc, char **argv, int flags) { L3204-4054 // ./redis-server test dict [<count> | --accurate]
+  redis/src/dict.c#204 part 1/6 /* ./redis-server test dict [<count> | --accurate] */ L3204-3345
+  redis/src/dict.c#205 part 2/6 assert(!dictIsRehashing(d)); L3346-3487
+  redis/src/dict.c#206 part 3/6 } L3488-3629
+  redis/src/dict.c#207 part 4/6 assert(dictSize(dc) == DICT_BUCKET_SLOTS + (unsigned long)additions); L3630-3771
+  redis/src/dict.c#208 part 5/6 TEST("Safe iterator compacts chains emptied before it reaches them") { L3772-3913
+  redis/src/dict.c#209 part 6/6 assert(de != NULL); L3914-4054
+redis/src/dict.c#210 code #endif L4055-4055
+redis/src/fast_float_strtod.h#1 text #ifndef __FAST_FLOAT_STRTOD_H__ L2-3
+redis/src/fast_float_strtod.h#2 code #include <stddef.h> L5-5
+redis/src/fast_float_strtod.h#3 code double fast_float_strtod(const char *nptr, size_t len, char **endptr); L7-7
+redis/src/fast_float_strtod.h#4 code #ifdef REDIS_TEST L9-11
+redis/src/fast_float_strtod.h#5 text #endif /* __FAST_FLOAT_STRTOD_H__ */ L13-13
+redis/src/cli_common.c#1 header /* CLI (command line interface) common methods L1-9
+redis/src/cli_common.c#2 imports #include "fmacros.h" L11-24
+redis/src/cli_common.c#3 code #ifdef USE_OPENSSL L25-30
+redis/src/cli_common.c#4 code #define UNUSED(V) ((void) V) L32-32
+redis/src/cli_common.c#5 code char *redisGitSHA1(void); L34-35
+redis/src/cli_common.c#6 fn const char *cliValidateExpectedPeerNames(const char *names, int *parent_domain_entries) { L37-77 // Validate a space-separated list of expected TLS peer names as given to tls-expected-peer-name, before any connection is attempted.
+redis/src/cli_common.c#7 code #if defined(USE_OPENSSL) && CLI_TLS_SUPPORTS_VERIFY_NAME L79-79
+redis/src/cli_common.c#8 fn static int cliSSLSetVerifyNames(SSL *ssl, const char *names, const char **err) { L80-118 // Bind the SSL object to the expected peer identity(-ies): the server certificate must carry one of the space-separated `names` (DNS names, or a single IP address literal; see tlsVerifyParamAddIdentity() for how each kind is matched) in addition to chaining to the trusted CA.
+redis/src/cli_common.c#9 code #endif L119-119
+redis/src/cli_common.c#10 fn int cliSecureConnection(redisContext *c, cliSSLconfig config, const char **err) { L121-280 // Wrapper around redisSecureConnection to avoid hiredis_ssl dependencies if not building with TLS support.
+  redis/src/cli_common.c#11 part 1/2 /* Wrapper around redisSecureConnection to avoid hiredis_ssl dependencies if L121-200
+  redis/src/cli_common.c#12 part 2/2 if (sni && !SSL_set_tlsext_host_name(ssl, sni)) { L201-280
+redis/src/cli_common.c#13 comment /* Wrapper around hiredis to allow arbitrary reads and writes. L282-290
+redis/src/cli_common.c#14 fn ssize_t cliWriteConn(redisContext *c, const char *buf, size_t buf_len) L292-346 // Write a raw buffer through a redisContext.
+redis/src/cli_common.c#15 fn int cliSecureInit(void) L348-358 // Wrapper around OpenSSL (libssl and libcrypto) initialisation
+redis/src/cli_common.c#16 fn sds readArgFromStdin(void) { L360-376 // Create an sds from stdin
+redis/src/cli_common.c#17 fn sds *getSdsArrayFromArgv(int argc,char **argv, int quoted) { L378-403 // Create an sds array from argv, either as-is or by dequoting every element.
+redis/src/cli_common.c#18 fn sds unquoteCString(char *str) { L405-420 // Unquote a null-terminated string and return it as a binary-safe sds.
+redis/src/cli_common.c#19 code /* URL-style percent decoding. */ L423-426
+redis/src/cli_common.c#20 fn static sds percentDecode(const char *pe, size_t len) { L428-455
+redis/src/cli_common.c#21 fn void parseRedisUri(const char *uri, const char* tool_name, cliConnInfo *connInfo, int *tls_flag) { L457-540 // Parse a URI and extract the server connection information.
+redis/src/cli_common.c#22 fn void freeCliConnInfo(cliConnInfo connInfo){ L542-546
+redis/src/cli_common.c#23 fn sds escapeJsonString(sds s, const char *p, size_t len) { L548-571 // Escape a Unicode string for JSON output (--json), following RFC 7159: https://datatracker.ietf.org/doc/html/rfc7159#section-7
+redis/src/cli_common.c#24 fn sds cliVersion(void) { L573-584
+redis/src/cli_common.c#25 fn redisContext *redisConnectWrapper(const char *ip, int port, const struct timeval tv) { L586-593 // This is a wrapper to call redisConnect or redisConnectWithTimeout.
+redis/src/cli_common.c#26 fn redisContext *redisConnectUnixWrapper(const char *path, const struct timeval tv) { L595-602 // This is a wrapper to call redisConnectUnix or redisConnectUnixWithTimeout.
+redis/tests/modules/crash.c#1 imports #include "redismodule.h" L1-5
+redis/tests/modules/crash.c#2 code #define UNUSED(V) ((void) V) L7-7
+redis/tests/modules/crash.c#3 fn void assertCrash(RedisModuleInfoCtx *ctx, int for_crash_report) { L9-13
+redis/tests/modules/crash.c#4 fn void hangCrash(RedisModuleInfoCtx *ctx, int for_crash_report) { L15-21
+redis/tests/modules/crash.c#5 fn void segfaultCrash(RedisModuleInfoCtx *ctx, int for_crash_report) { L23-31
+redis/tests/modules/crash.c#6 fn int cmd_crash(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L33-40
+redis/tests/modules/crash.c#7 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L42-322
+  redis/tests/modules/crash.c#8 part 1/2 int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L42-182
+  redis/tests/modules/crash.c#9 part 2/2 return REDISMODULE_ERR; L183-322
+redis/src/cluster_legacy.c#1 header /* L1-13
+redis/src/cluster_legacy.c#2 comment /* L15-18
+redis/src/cluster_legacy.c#3 imports #include "server.h" L20-36
+redis/src/cluster_legacy.c#4 code /* A global reference to myself is handy to make code more clear. L38-41
+redis/src/cluster_legacy.c#5 code clusterNode *createClusterNode(char *nodename, int flags); L43-100
+redis/src/cluster_legacy.c#6 fn int getNodeDefaultClientPort(clusterNode *n) { L102-104
+redis/src/cluster_legacy.c#7 fn static inline int getNodeDefaultReplicationPort(clusterNode *n) { L106-108
+redis/src/cluster_legacy.c#8 fn int clusterNodeClientPort(clusterNode *n, int use_tls) { L110-112
+redis/src/cluster_legacy.c#9 fn static inline int defaultClientPort(void) { L114-116
+redis/src/cluster_legacy.c#10 code #define isSlotUnclaimed(slot) \ L118-120
+redis/src/cluster_legacy.c#11 code #define RCVBUF_INIT_LEN 1024 L122-123
+redis/src/cluster_legacy.c#12 code /* Cluster nodes hash table, mapping nodes addresses 1.2.3.4:6379 to L125-135
+redis/src/cluster_legacy.c#13 code /* Cluster re-addition blacklist. This maps node IDs to the time L137-148
+redis/src/cluster_legacy.c#14 code /* Cluster shards hash table, mapping shard id to list of nodes */ L150-159
+redis/src/cluster_legacy.c#15 comment /* Aux fields are introduced in Redis 7.2 to support the persistence L161-167
+redis/src/cluster_legacy.c#16 code /* Aux field setter function prototype L169-175
+redis/src/cluster_legacy.c#17 code typedef int (aux_value_present) (clusterNode* n); L177-177
+redis/src/cluster_legacy.c#18 code typedef struct { L179-184
+redis/src/cluster_legacy.c#19 code /* Assign index to each aux field */ L186-193
+redis/src/cluster_legacy.c#20 code /* Note that L195-204
+redis/src/cluster_legacy.c#21 fn int auxShardIdSetter(clusterNode *n, void *value, int length) { L206-219
+redis/src/cluster_legacy.c#22 fn sds auxShardIdGetter(clusterNode *n, sds s) { L221-223
+redis/src/cluster_legacy.c#23 fn int auxShardIdPresent(clusterNode *n) { L225-227
+redis/src/cluster_legacy.c#24 fn int auxHumanNodenameSetter(clusterNode *n, void *value, int length) { L229-243
+redis/src/cluster_legacy.c#25 fn sds auxHumanNodenameGetter(clusterNode *n, sds s) { L245-247
+redis/src/cluster_legacy.c#26 fn int auxHumanNodenamePresent(clusterNode *n) { L249-251
+redis/src/cluster_legacy.c#27 fn int auxTcpPortSetter(clusterNode *n, void *value, int length) { L253-262
+redis/src/cluster_legacy.c#28 fn sds auxTcpPortGetter(clusterNode *n, sds s) { L264-266
+redis/src/cluster_legacy.c#29 fn int auxTcpPortPresent(clusterNode *n) { L268-270
+redis/src/cluster_legacy.c#30 fn int auxTlsPortSetter(clusterNode *n, void *value, int length) { L272-281
+redis/src/cluster_legacy.c#31 fn sds auxTlsPortGetter(clusterNode *n, sds s) { L283-285
+redis/src/cluster_legacy.c#32 fn int auxTlsPortPresent(clusterNode *n) { L287-289
+redis/src/cluster_legacy.c#33 code /* clusterLink send queue blocks */ L291-296
+redis/src/cluster_legacy.c#34 fn static clusterMsg *getMessageFromSendBlock(clusterMsgSendBlock *msgblock) { L298-301 // Helper function to extract a normal message from a send block.
+redis/src/cluster_legacy.c#35 comment /* ----------------------------------------------------------------------------- L303-305
+redis/src/cluster_legacy.c#36 fn int clusterLoadConfig(char *filename) { L307-671 // Load the cluster config from 'filename'.
+  redis/src/cluster_legacy.c#37 part 1/3 /* Load the cluster config from 'filename'. L307-428
+  redis/src/cluster_legacy.c#38 part 2/3 int field_argc; L429-550
+  redis/src/cluster_legacy.c#39 part 3/3 /* Get master if any. Set the master and populate master's L551-671
+redis/src/cluster_legacy.c#40 fn int clusterSaveConfig(int do_fsync) { L673-748 // Cluster node configuration is exactly the same as CLUSTER NODES output.
+redis/src/cluster_legacy.c#41 fn void clusterSaveConfigOrDie(int do_fsync) { L750-755
+redis/src/cluster_legacy.c#42 fn int clusterLockConfig(char *filename) { L757-812 // Lock the cluster config using flock(), and retain the file descriptor used to acquire the lock so that the file will be locked as long as the process is up.
+redis/src/cluster_legacy.c#43 fn void deriveAnnouncedPorts(int *announced_tcp_port, int *announced_tls_port, L814-830 // Derives our ports to be announced in the cluster bus.
+redis/src/cluster_legacy.c#44 fn void clusterUpdateMyselfFlags(void) { L832-847 // Some flags (currently just the NOFAILOVER flag) may need to be updated in the "myself" node based on the current configuration of the node, that may change at runtime via CONFIG SET.
+redis/src/cluster_legacy.c#45 fn void clusterUpdateMyselfAnnouncedPorts(void) { L850-862 // We want to take myself->port/cport/pport in sync with the cluster-announce-port/cluster-announce-bus-port/cluster-announce-tls-port option.
+redis/src/cluster_legacy.c#46 fn void clusterUpdateMyselfIp(void) { L864-891 // We want to take myself->ip in sync with the cluster-announce-ip option.
+redis/src/cluster_legacy.c#47 fn static void updateAnnouncedHostname(clusterNode *node, char *new) { L893-909 // Update the hostname for the specified node with the provided C string.
+redis/src/cluster_legacy.c#48 fn static void updateAnnouncedHumanNodename(clusterNode *node, char *new) { L911-924
+redis/src/cluster_legacy.c#49 fn static void assignShardIdToNode(clusterNode *node, const char *shard_id, int flag) { L926-931
+redis/src/cluster_legacy.c#50 fn static void updateShardId(clusterNode *node, const char *shard_id) { L933-955
+redis/src/cluster_legacy.c#51 fn void clusterUpdateMyselfHostname(void) { L957-961 // Update my hostname based on server configuration values
+redis/src/cluster_legacy.c#52 fn void clusterUpdateMyselfHumanNodename(void) { L963-966
+redis/src/cluster_legacy.c#53 fn void clusterInit(void) { L968-1050
+redis/src/cluster_legacy.c#54 fn void clusterInitLast(void) { L1052-1074
+redis/src/cluster_legacy.c#55 fn void clusterReset(int hard) { L1076-1159 // Reset a node performing a soft or hard reset: 1) All other nodes are forgotten.
+redis/src/cluster_legacy.c#56 fn static clusterMsgSendBlock *createClusterMsgSendBlock(int type, uint32_t msglen) { L1161-1172 // CLUSTER communication link
+redis/src/cluster_legacy.c#57 fn static void clusterMsgSendBlockDecrRefCount(void *node) { L1174-1182
+redis/src/cluster_legacy.c#58 fn clusterLink *createClusterLink(clusterNode *node) { L1184-1202
+redis/src/cluster_legacy.c#59 fn void freeClusterLink(clusterLink *link) { L1204-1226 // Free a cluster link, but does not free the associated node of course.
+redis/src/cluster_legacy.c#60 fn void setClusterNodeToInboundClusterLink(clusterNode *node, clusterLink *link) { L1228-1246
+redis/src/cluster_legacy.c#61 fn static void clusterConnAcceptHandler(connection *conn) { L1248-1269
+redis/src/cluster_legacy.c#62 code #define MAX_CLUSTER_ACCEPTS_PER_CALL 1000 L1271-1271
+redis/src/cluster_legacy.c#63 fn void clusterAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L1272-1342
+redis/src/cluster_legacy.c#64 fn unsigned long getClusterConnectionsCount(void) { L1344-1352 // Return the approximated number of sockets we are using in order to take the cluster bus connections.
+redis/src/cluster_legacy.c#65 comment /* ----------------------------------------------------------------------------- L1354-1356
+redis/src/cluster_legacy.c#66 fn clusterNode *createClusterNode(char *nodename, int flags) { L1358-1402 // Create a new cluster node, with the specified flags.
+redis/src/cluster_legacy.c#67 fn int clusterNodeAddFailureReport(clusterNode *failing, clusterNode *sender) { L1404-1437 // This function is called every time we get a failure report from a node.
+redis/src/cluster_legacy.c#68 fn void clusterNodeCleanupFailureReports(clusterNode *node) { L1439-1458 // Remove failure reports that are too old, where too old means reasonably older than the global node timeout.
+redis/src/cluster_legacy.c#69 fn int clusterNodeDelFailureReport(clusterNode *node, clusterNode *sender) { L1460-1489 // Remove the failing report for 'node' if it was previously considered failing by 'sender'.
+redis/src/cluster_legacy.c#70 fn int clusterNodeFailureReportsCount(clusterNode *node) { L1491-1497 // Return the number of external nodes that believe 'node' is failing, not including this node, that may have a PFAIL or FAIL state for this node as well.
+redis/src/cluster_legacy.c#71 fn int clusterNodeRemoveSlave(clusterNode *master, clusterNode *slave) { L1499-1516
+redis/src/cluster_legacy.c#72 fn int clusterNodeAddSlave(clusterNode *master, clusterNode *slave) { L1518-1530
+redis/src/cluster_legacy.c#73 fn int clusterCountNonFailingSlaves(clusterNode *n) { L1532-1538
+redis/src/cluster_legacy.c#74 fn void freeClusterNode(clusterNode *n) { L1540-1566 // Low level cleanup of the node structure.
+redis/src/cluster_legacy.c#75 fn void clusterAddNode(clusterNode *node) { L1568-1576 // Add a node to the nodes hash table
+redis/src/cluster_legacy.c#76 fn void clusterDelNode(clusterNode *delnode) { L1578-1624 // Remove a node from the cluster.
+redis/src/cluster_legacy.c#77 fn clusterNode *clusterLookupNode(const char *name, int length) { L1626-1634 // Node lookup by name
+redis/src/cluster_legacy.c#78 fn const char *clusterGetSecret(size_t *len) { L1636-1642
+redis/src/cluster_legacy.c#79 fn list *clusterGetNodesInMyShard(clusterNode *node) { L1644-1655 // Get all the nodes in my shard.
+redis/src/cluster_legacy.c#80 fn void clusterRenameNode(clusterNode *node, char *newname) { L1657-1673 // This is only used after the handshake.
+redis/src/cluster_legacy.c#81 fn void clusterAddNodeToShard(const char *shard_id, clusterNode *node) { L1675-1689
+redis/src/cluster_legacy.c#82 fn void clusterRemoveNodeFromShard(clusterNode *node) { L1691-1705
+redis/src/cluster_legacy.c#83 comment /* ----------------------------------------------------------------------------- L1707-1709
+redis/src/cluster_legacy.c#84 fn uint64_t clusterGetMaxEpoch(void) { L1711-1726 // Return the greatest configEpoch found in the cluster, or the current epoch if greater than any node configEpoch.
+redis/src/cluster_legacy.c#85 fn int clusterBumpConfigEpochWithoutConsensus(void) { L1728-1776 // If this node epoch is zero or is not already the greatest across the cluster (from the POV of the local configuration), this function will: 1) Generate a new config epoch, incrementing the current epoch.
+redis/src/cluster_legacy.c#86 fn void clusterHandleConfigEpochCollision(clusterNode *sender) { L1778-1841 // This function is called when this node is a master, and we receive from another master a configuration epoch that is equal to our configuration epoch.
+redis/src/cluster_legacy.c#87 comment /* ----------------------------------------------------------------------------- L1843-1863
+redis/src/cluster_legacy.c#88 code #define CLUSTER_BLACKLIST_TTL 60 /* 1 minute. */ L1865-1865
+redis/src/cluster_legacy.c#89 fn void clusterBlacklistCleanup(void) { L1868-1886 // Before of the addNode() or Exists() operations we always remove expired entries from the black list.
+redis/src/cluster_legacy.c#90 fn void clusterBlacklistAddNode(clusterNode *node) { L1888-1902 // Cleanup the blacklist and add a new node ID to the black list.
+redis/src/cluster_legacy.c#91 fn int clusterBlacklistExists(char *nodeid, size_t len) { L1904-1915 // Return non-zero if the specified node ID exists in the blacklist.
+redis/src/cluster_legacy.c#92 comment /* ----------------------------------------------------------------------------- L1917-1919
+redis/src/cluster_legacy.c#93 fn void markNodeAsFailingIfNeeded(clusterNode *node) { L1921-1969 // This function checks if a given node should be marked as FAIL.
+redis/src/cluster_legacy.c#94 fn void clearNodeFailureIfNeeded(clusterNode *node) { L1971-2004 // This function is called only if a node is marked as FAIL, but we are able to reach it again.
+redis/src/cluster_legacy.c#95 fn int clusterHandshakeInProgress(char *ip, int port, int cport) { L2006-2024 // Return true if we already have a node in HANDSHAKE state matching the specified ip address and port number.
+redis/src/cluster_legacy.c#96 fn int clusterStartHandshake(char *ip, int port, int cport) { L2026-2088 // Start a handshake with the specified address if there is not one already in progress.
+redis/src/cluster_legacy.c#97 fn static void getClientPortFromClusterMsg(clusterMsg *hdr, int *tls_port, int *tcp_port) { L2090-2098
+redis/src/cluster_legacy.c#98 fn static void getClientPortFromGossip(clusterMsgDataGossip *g, int *tls_port, int *tcp_port) { L2100-2108
+redis/src/cluster_legacy.c#99 fn char *getCorruptedNodeIdByteString(clusterMsgDataGossip *gossip_msg) { L2110-2125 // Returns a string with the byte representation of the node ID (i.e.
+redis/src/cluster_legacy.c#100 fn int verifyGossipSectionNodeIds(clusterMsgDataGossip *g, uint16_t count) { L2127-2143 // Returns the number of nodes in the gossip with invalid IDs.
+redis/src/cluster_legacy.c#101 fn static int isValidClusterMsgIp(const char *ip) { L2145-2178 // Validates an address field received on the cluster bus, that is hdr->myip or the ip of a gossip entry.
+redis/src/cluster_legacy.c#102 fn void clusterProcessGossipSection(clusterMsg *hdr, clusterLink *link) { L2180-2326 // Process the gossip section of PING or PONG packets.
+redis/src/cluster_legacy.c#103 fn int nodeIp2String(char *buf, clusterLink *link, char *announced_ip) { L2328-2344 // IP -> string conversion.
+redis/src/cluster_legacy.c#104 fn int nodeUpdateAddressIfNeeded(clusterNode *node, clusterLink *link, L2346-2407 // Update the node address to the IP address that can be extracted from link->fd, or if hdr->myip is non empty, to the address the node is announcing us.
+redis/src/cluster_legacy.c#105 fn void clusterSetNodeAsMaster(clusterNode *n) { L2409-2427 // Reconfigure the specified node 'n' as a master.
+redis/src/cluster_legacy.c#106 fn void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots) { L2429-2606 // This function is called when we receive a master configuration via a PING, PONG or UPDATE packet.
+  redis/src/cluster_legacy.c#107 part 1/2 /* This function is called when we receive a master configuration via a L2429-2517
+  redis/src/cluster_legacy.c#108 part 2/2 CLUSTER_TODO_FSYNC_CONFIG); L2518-2606
+redis/src/cluster_legacy.c#109 comment /* Cluster ping extensions. L2608-2615
+redis/src/cluster_legacy.c#110 fn static uint32_t getPingExtLength(clusterMsgPingExt *ext) { L2618-2621 // Returns the length of a given extension
+redis/src/cluster_legacy.c#111 fn static clusterMsgPingExt *getInitialPingExt(clusterMsg *hdr, int count) { L2623-2628 // Returns the initial position of ping extensions.
+redis/src/cluster_legacy.c#112 fn static clusterMsgPingExt *getNextPingExt(clusterMsgPingExt *ext) { L2630-2635 // Given a current ping extension, returns the start of the next extension.
+redis/src/cluster_legacy.c#113 fn uint32_t getAlignedPingExtSize(uint32_t dataSize) { L2637-2641 // All PING extensions must be 8-byte aligned
+redis/src/cluster_legacy.c#114 fn uint32_t getHostnamePingExtSize(void) { L2643-2648
+redis/src/cluster_legacy.c#115 fn uint32_t getHumanNodenamePingExtSize(void) { L2650-2655
+redis/src/cluster_legacy.c#116 fn uint32_t getShardIdPingExtSize(void) { L2657-2659
+redis/src/cluster_legacy.c#117 fn uint32_t getInternalSecretPingExtSize(void) { L2661-2663
+redis/src/cluster_legacy.c#118 fn uint32_t getForgottenNodeExtSize(void) { L2665-2667
+redis/src/cluster_legacy.c#119 fn void *preparePingExt(clusterMsgPingExt *ext, uint16_t type, uint32_t length) { L2669-2673
+redis/src/cluster_legacy.c#120 fn clusterMsgPingExt *nextPingExt(clusterMsgPingExt *ext) { L2675-2677
+redis/src/cluster_legacy.c#121 fn uint32_t writePingExt(clusterMsg *hdr, int gossipcount) { L2679-2774 // 1.
+redis/src/cluster_legacy.c#122 fn void clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link, clusterNode *sender) { L2776-2849 // We previously validated the extensions, so this function just needs to handle the extensions.
+redis/src/cluster_legacy.c#123 fn static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) { L2851-2869
+redis/src/cluster_legacy.c#124 fn int clusterProcessPacket(clusterLink *link) { L2871-3587 // When this function is called, there is a packet to process starting at link->rcvbuf.
+  redis/src/cluster_legacy.c#125 part 1/5 /* When this function is called, there is a packet to process starting L2871-3014
+  redis/src/cluster_legacy.c#126 part 2/5 explen += sizeof(clusterMsgDataPublish) - 8; L3015-3158
+  redis/src/cluster_legacy.c#127 part 3/5 clusterAddNode(node); L3159-3301
+  redis/src/cluster_legacy.c#128 part 4/5 master->configEpoch = senderConfigEpoch; L3302-3444
+  redis/src/cluster_legacy.c#129 part 5/5 /* TODO: instead of exiting the loop send every other L3445-3587
+redis/src/cluster_legacy.c#130 fn void handleLinkIOError(clusterLink *link) { L3589-3597 // This function is called when we detect the link with this node is lost.
+redis/src/cluster_legacy.c#131 fn void clusterWriteHandler(connection *conn) { L3599-3639 // Send the messages queued for the link.
+redis/src/cluster_legacy.c#132 fn void clusterLinkConnectHandler(connection *conn) { L3641-3684 // A connect handler that gets called when a connection to another node gets established.
+redis/src/cluster_legacy.c#133 fn void clusterReadHandler(connection *conn) { L3686-3771 // Read data.
+redis/src/cluster_legacy.c#134 fn void clusterSendMessage(clusterLink *link, clusterMsgSendBlock *msgblock) { L3773-3796 // Put the message block into the link's send queue.
+redis/src/cluster_legacy.c#135 fn void clusterBroadcastMessage(clusterMsgSendBlock *msgblock) { L3798-3817 // Send a message to all the nodes that are part of the cluster having a connected link.
+redis/src/cluster_legacy.c#136 fn static void clusterBuildMessageHdr(clusterMsg *hdr, int type, size_t msglen) { L3819-3885 // Build the message header.
+redis/src/cluster_legacy.c#137 fn void clusterSetGossipEntry(clusterMsg *hdr, int i, clusterNode *n) { L3887-3906 // Set the i-th entry of the gossip section in the message pointed by 'hdr' to the info of the specified node 'n'.
+redis/src/cluster_legacy.c#138 fn void clusterSendPing(clusterLink *link, int type) { L3908-4044 // Send a PING or PONG packet to the specified node, making sure to add enough gossip information.
+redis/src/cluster_legacy.c#139 code /* Send a PONG packet to every connected node that's not in handshake state L4046-4061
+redis/src/cluster_legacy.c#140 fn void clusterBroadcastPong(int target) { L4062-4081
+redis/src/cluster_legacy.c#141 code /* Create a PUBLISH message block. L4083-4089
+redis/src/cluster_legacy.c#142 fn clusterMsgSendBlock *clusterCreatePublishMsgBlock(robj *channel, robj *message, uint16_t type) { L4090-4114
+redis/src/cluster_legacy.c#143 fn void clusterSendFail(char *nodename) { L4116-4131 // Send a FAIL message to all the nodes we are able to contact.
+redis/src/cluster_legacy.c#144 fn void clusterSendUpdate(clusterLink *link, clusterNode *node) { L4133-4154 // Send an UPDATE message to the specified link carrying the specified 'node' slots configuration.
+redis/src/cluster_legacy.c#145 fn void clusterSendModule(clusterLink *link, uint64_t module_id, uint8_t type, L4156-4177 // Send a MODULE message.
+redis/src/cluster_legacy.c#146 fn int clusterSendModuleMessageToTarget(const char *target, uint64_t module_id, uint8_t type, const char *payload, uint32_t len) { L4179-4196 // This function gets a cluster node ID string as target, the same way the nodes addresses are represented in the modules side, resolves the node, and sends the message.
+redis/src/cluster_legacy.c#147 fn void clusterPropagatePublish(robj *channel, robj *message, int sharded) { L4198-4231 // CLUSTER Pub/Sub support If `sharded` is 0: For now we do very little, just propagating [S]PUBLISH messages across the whole cluster.
+redis/src/cluster_legacy.c#148 comment /* ----------------------------------------------------------------------------- L4233-4235
+redis/src/cluster_legacy.c#149 fn void clusterRequestFailoverAuth(void) { L4237-4253 // This function sends a FAILOVER_AUTH_REQUEST message to every node in order to see if there is the quorum for this slave instance to failover its failing master.
+redis/src/cluster_legacy.c#150 fn void clusterSendFailoverAuth(clusterNode *node) { L4255-4264 // Send a FAILOVER_AUTH_ACK message to the specified node.
+redis/src/cluster_legacy.c#151 fn void clusterSendMFStart(clusterNode *node) { L4266-4275 // Send a MFSTART message to the specified node.
+redis/src/cluster_legacy.c#152 fn void clusterSendFailoverAuthIfNeeded(clusterNode *node, clusterMsg *request) { L4277-4379 // Vote for the node asking for our vote if there are the conditions.
+redis/src/cluster_legacy.c#153 fn int clusterGetSlaveRank(void) { L4381-4408 // This function returns the "rank" of this instance, a slave, in the context of its master-slaves ring.
+redis/src/cluster_legacy.c#154 fn void clusterLogCantFailover(int reason) { L4410-4479 // This function is called by clusterHandleSlaveFailover() in order to let the slave log why it is not able to failover.
+redis/src/cluster_legacy.c#155 fn void clusterFailoverReplaceYourMaster(void) { L4481-4518 // This function implements the final part of automatic and manual failovers, where the slave grabs its master's hash slots, and propagates the new configuration.
+redis/src/cluster_legacy.c#156 fn void clusterHandleSlaveFailover(void) { L4520-4697 // This function is called if we are a slave node and our master serving a non-zero amount of hash slots is in FAIL state.
+  redis/src/cluster_legacy.c#157 part 1/2 /* This function is called if we are a slave node and our master serving L4520-4608
+  redis/src/cluster_legacy.c#158 part 2/2 * less updated replication offset, are penalized. */ L4609-4697
+redis/src/cluster_legacy.c#159 comment /* ----------------------------------------------------------------------------- L4699-4705
+redis/src/cluster_legacy.c#160 fn void clusterHandleSlaveMigration(int max_slaves) { L4707-4813 // This function is responsible to decide if this replica should be migrated to a different (orphaned) master.
+redis/src/cluster_legacy.c#161 comment /* ----------------------------------------------------------------------------- L4815-4842
+redis/src/cluster_legacy.c#162 fn void resetManualFailover(void) { L4844-4859 // Reset the manual failover state.
+redis/src/cluster_legacy.c#163 fn void manualFailoverCheckTimeout(void) { L4861-4867 // If a manual failover timed out, abort it.
+redis/src/cluster_legacy.c#164 fn void clusterHandleManualFailover(void) { L4869-4892 // This function is called from the cluster cron function in order to go forward with a manual failover state machine.
+redis/src/cluster_legacy.c#165 comment /* ----------------------------------------------------------------------------- L4894-4896
+redis/src/cluster_legacy.c#166 fn static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t handshake_timeout, mstime_t now) { L4898-4937 // Check if the node is disconnected and re-establish the connection.
+redis/src/cluster_legacy.c#167 fn static void freeClusterLinkOnBufferLimitReached(clusterLink *link) { L4939-4952
+redis/src/cluster_legacy.c#168 fn static void clusterNodeCronFreeLinkOnBufferLimitReached(clusterNode *node) { L4954-4958 // Free outbound link to a node if its send buffer size exceeded limit.
+redis/src/cluster_legacy.c#169 fn void clusterCron(void) { L4960-5165 // This is executed 10 times every second
+  redis/src/cluster_legacy.c#170 part 1/2 /* This is executed 10 times every second */ L4960-5062
+  redis/src/cluster_legacy.c#171 part 2/2 * timeout, reconnect the link: maybe there is a connection L5063-5165
+redis/src/cluster_legacy.c#172 fn void clusterBeforeSleep(void) { L5167-5207 // This function is called before the event handler returns to sleep for events.
+redis/src/cluster_legacy.c#173 fn void clusterDoBeforeSleep(int flags) { L5209-5211
+redis/src/cluster_legacy.c#174 comment /* ----------------------------------------------------------------------------- L5213-5215
+redis/src/cluster_legacy.c#175 fn int bitmapTestBit(unsigned char *bitmap, int pos) { L5217-5223 // Test bit 'pos' in a generic bitmap.
+redis/src/cluster_legacy.c#176 fn void bitmapSetBit(unsigned char *bitmap, int pos) { L5225-5230 // Set the bit at position 'pos' in a bitmap.
+redis/src/cluster_legacy.c#177 fn void bitmapClearBit(unsigned char *bitmap, int pos) { L5232-5237 // Clear the bit at position 'pos' in a bitmap.
+redis/src/cluster_legacy.c#178 fn int clusterMastersHaveSlaves(void) { L5239-5256 // Return non-zero if there is at least one master with slaves in the cluster.
+redis/src/cluster_legacy.c#179 fn int clusterNodeSetSlotBit(clusterNode *n, int slot) { L5258-5281 // Set the slot bit and return the old value.
+redis/src/cluster_legacy.c#180 fn int clusterNodeClearSlotBit(clusterNode *n, int slot) { L5283-5291 // Clear the slot bit and return the old value.
+redis/src/cluster_legacy.c#181 fn int clusterNodeCoversSlot(clusterNode *n, int slot) { L5293-5296 // Return the slot bit from the cluster node structure.
+redis/src/cluster_legacy.c#182 fn static int clusterNotifyTopologyChangedForSingleSlot(int slot) { L5298-5306 // Notify Redis about a topology change affecting a single slot without allocating a slotRangeArray for every call.
+redis/src/cluster_legacy.c#183 fn int clusterAddSlot(clusterNode *n, int slot) { L5308-5322 // Add the specified slot to the list of slots that node 'n' will serve.
+redis/src/cluster_legacy.c#184 fn int clusterDelSlot(int slot) { L5324-5339 // Delete the specified slot marking it as unassigned.
+redis/src/cluster_legacy.c#185 fn int clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node) { L5341-5355 // Transfer slots from `from_node` to `to_node`.
+redis/src/cluster_legacy.c#186 fn int clusterDelNodeSlots(clusterNode *node) { L5357-5369 // Delete all the slots associated with the specified node.
+redis/src/cluster_legacy.c#187 fn void clusterCloseAllSlots(void) { L5371-5378 // Clear the migrating / importing state for all the slots.
+redis/src/cluster_legacy.c#188 comment /* ----------------------------------------------------------------------------- L5380-5382
+redis/src/cluster_legacy.c#189 code /* The following are defines that are only used in the evaluation function L5384-5390
+redis/src/cluster_legacy.c#190 fn void clusterUpdateState(void) { L5392-5491
+redis/src/cluster_legacy.c#191 fn static inline void removeAllNotOwnedShardChannelSubscriptions(void) { L5493-5502 // Remove all the shard channel related information not owned by the current shard.
+redis/src/cluster_legacy.c#192 fn void clusterClaimUnassignedSlots(void) { L5504-5529 // This function is called after the node startup in order to check if there are any slots that we have keys for, but are assigned to no one.
+redis/src/cluster_legacy.c#193 comment /* ----------------------------------------------------------------------------- L5531-5533
+redis/src/cluster_legacy.c#194 fn void clusterSetMaster(clusterNode *n) { L5535-5575 // Set the specified node 'n' as master for this node.
+redis/src/cluster_legacy.c#195 comment /* ----------------------------------------------------------------------------- L5577-5579
+redis/src/cluster_legacy.c#196 struct struct redisNodeFlags { L5581-5584
+redis/src/cluster_legacy.c#197 code static struct redisNodeFlags redisNodeFlagsTable[] = { L5586-5595
+redis/src/cluster_legacy.c#198 fn sds representClusterNodeFlags(sds ci, uint16_t flags) { L5597-5610 // Concatenate the comma separated list of node flags to the given SDS string 'ci'.
+redis/src/cluster_legacy.c#199 fn sds representSlotInfo(sds ci, uint16_t *slot_info_pairs, int slot_info_pairs_count) { L5612-5626 // Concatenate the slot ownership information to the given SDS string 'ci'.
+redis/src/cluster_legacy.c#200 fn sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) { L5628-5726 // Generate a csv-alike representation of the specified cluster node.
+redis/src/cluster_legacy.c#201 fn void clusterGenNodesSlotsInfo(int filter) { L5728-5761 // Generate the slot topology for all nodes and store the string representation in the slots_info struct on the node.
+redis/src/cluster_legacy.c#202 fn void clusterFreeNodesSlotsInfo(clusterNode *n) { L5763-5767
+redis/src/cluster_legacy.c#203 fn sds clusterGenNodesDescription(client *c, int filter, int tls_primary) { L5769-5807 // Generate a csv-alike representation of the nodes we are aware of, including the "myself" node, and return an SDS string containing the representation (it is up to the caller to free it).
+redis/src/cluster_legacy.c#204 fn void addReplyClusterLinkDescription(client *c, clusterLink *link) { L5809-5844 // Add to the output buffer of the given client the description of the given cluster link.
+redis/src/cluster_legacy.c#205 fn void addReplyClusterLinksDescription(client *c) { L5846-5871 // Add to the output buffer of the given client an array of cluster link descriptions, with array entry being a description of a single current cluster link.
+redis/src/cluster_legacy.c#206 comment /* ----------------------------------------------------------------------------- L5873-5875
+redis/src/cluster_legacy.c#207 fn const char *clusterGetMessageTypeString(int type) { L5877-5892
+redis/src/cluster_legacy.c#208 fn int checkSlotAssignmentsOrReply(client *c, unsigned char *slots, int del, int start_slot, int end_slot) { L5894-5910
+redis/src/cluster_legacy.c#209 fn void clusterUpdateSlots(client *c, unsigned char *slots, int del) { L5912-5931
+redis/src/cluster_legacy.c#210 fn int clusterGetShardCount(void) { L5933-5935
+redis/src/cluster_legacy.c#211 fn void *clusterGetShardIterator(void) { L5937-5939
+redis/src/cluster_legacy.c#212 fn void *clusterNextShardHandle(void *shard_iterator) { L5941-5945
+redis/src/cluster_legacy.c#213 fn void clusterFreeShardIterator(void *shard_iterator) { L5947-5949
+redis/src/cluster_legacy.c#214 fn int clusterNodeHasSlotInfo(clusterNode *n) { L5951-5953
+redis/src/cluster_legacy.c#215 fn int clusterNodeSlotInfoCount(clusterNode *n) { L5955-5957
+redis/src/cluster_legacy.c#216 fn uint16_t clusterNodeSlotInfoEntry(clusterNode *n, int idx) { L5959-5961
+redis/src/cluster_legacy.c#217 fn int clusterGetShardNodeCount(void *shard) { L5963-5965
+redis/src/cluster_legacy.c#218 fn void *clusterShardHandleGetNodeIterator(void *shard) { L5967-5971
+redis/src/cluster_legacy.c#219 fn void clusterShardNodeIteratorFree(void *node_iterator) { L5973-5975
+redis/src/cluster_legacy.c#220 fn clusterNode *clusterShardNodeIteratorNext(void *node_iterator) { L5977-5981
+redis/src/cluster_legacy.c#221 fn clusterNode *clusterShardNodeFirst(void *shard) { L5983-5987
+redis/src/cluster_legacy.c#222 fn int clusterNodeTcpPort(clusterNode *node) { L5989-5991
+redis/src/cluster_legacy.c#223 fn int clusterNodeTlsPort(clusterNode *node) { L5993-5995
+redis/src/cluster_legacy.c#224 fn sds genClusterInfoString(void) { L5997-6075
+redis/src/cluster_legacy.c#225 fn int clusterNodeIsMyself(clusterNode *n) { L6077-6079
+redis/src/cluster_legacy.c#226 fn clusterNode *getMyClusterNode(void) { L6081-6083
+redis/src/cluster_legacy.c#227 fn int clusterManualFailoverTimeLimit(void) { L6085-6087
+redis/src/cluster_legacy.c#228 fn int getClusterSize(void) { L6089-6091
+redis/src/cluster_legacy.c#229 fn int getMyShardSlotCount(void) { L6093-6096
+redis/src/cluster_legacy.c#230 fn char **getClusterNodesList(size_t *numnodes) { L6098-6118
+redis/src/cluster_legacy.c#231 fn int clusterNodeIsMaster(clusterNode *n) { L6120-6122
+redis/src/cluster_legacy.c#232 fn int handleDebugClusterCommand(client *c) { L6124-6157
+redis/src/cluster_legacy.c#233 fn int clusterNodePending(clusterNode *node) { L6159-6161
+redis/src/cluster_legacy.c#234 fn char *clusterNodeIp(clusterNode *node) { L6163-6165
+redis/src/cluster_legacy.c#235 fn int clusterNodeIsSlave(clusterNode *node) { L6167-6169
+redis/src/cluster_legacy.c#236 fn clusterNode *clusterNodeGetSlaveof(clusterNode *node) { L6171-6173
+redis/src/cluster_legacy.c#237 fn clusterNode *clusterNodeGetMaster(clusterNode *node) { L6175-6178
+redis/src/cluster_legacy.c#238 fn char *clusterNodeGetName(clusterNode *node) { L6180-6182
+redis/src/cluster_legacy.c#239 fn int clusterNodeTimedOut(clusterNode *node) { L6184-6186
+redis/src/cluster_legacy.c#240 fn int clusterNodeIsFailing(clusterNode *node) { L6188-6190
+redis/src/cluster_legacy.c#241 fn int clusterNodeIsNoFailover(clusterNode *node) { L6192-6194
+redis/src/cluster_legacy.c#242 fn const char **clusterDebugCommandExtendedHelp(void) { L6196-6204
+redis/src/cluster_legacy.c#243 fn char *clusterNodeGetShardId(clusterNode *node) { L6206-6208
+redis/src/cluster_legacy.c#244 fn int clusterCommandSpecial(client *c) { L6210-6677
+  redis/src/cluster_legacy.c#245 part 1/4 int clusterCommandSpecial(client *c) { L6210-6326
+  redis/src/cluster_legacy.c#246 part 2/4 if ((slot = getSlotOrReply(c, c->argv[2])) == -1) return 1; L6327-6443
+  redis/src/cluster_legacy.c#247 part 3/4 * configEpoch collision resolution will fix it assigning L6444-6560
+  redis/src/cluster_legacy.c#248 part 4/4 takeover = 1; L6561-6677
+redis/src/cluster_legacy.c#249 fn const char **clusterCommandExtendedHelp(void) { L6679-6721
+redis/src/cluster_legacy.c#250 fn int clusterNodeNumSlaves(clusterNode *node) { L6723-6725
+redis/src/cluster_legacy.c#251 fn clusterNode *clusterNodeGetSlave(clusterNode *node, int slave_idx) { L6727-6729
+redis/src/cluster_legacy.c#252 fn clusterNode *getMigratingSlotDest(int slot) { L6731-6733
+redis/src/cluster_legacy.c#253 fn clusterNode *getImportingSlotSource(int slot) { L6735-6737
+redis/src/cluster_legacy.c#254 fn int isClusterHealthy(void) { L6739-6741
+redis/src/cluster_legacy.c#255 fn clusterNode *getNodeBySlot(int slot) { L6743-6745
+redis/src/cluster_legacy.c#256 fn char *clusterNodeHostname(clusterNode *node) { L6747-6749
+redis/src/cluster_legacy.c#257 fn long long clusterNodeReplOffset(clusterNode *node) { L6751-6753
+redis/src/cluster_legacy.c#258 fn const char *clusterNodePreferredEndpoint(clusterNode *n) { L6755-6766
+redis/src/cluster_legacy.c#259 fn int clusterAllowFailoverCmd(client *c) { L6768-6775
+redis/src/cluster_legacy.c#260 fn void clusterPromoteSelfToMaster(void) { L6777-6780
+redis/src/cluster_legacy.c#261 fn int clusterAsmOnEvent(const char *task_id, int event, void *arg) { L6782-6816
+redis/src/defrag.c#1 header /* L1-19
+redis/src/defrag.c#2 imports #include "server.h" L21-25
+redis/src/defrag.c#3 code #ifdef HAVE_DEFRAG L27-27
+redis/src/defrag.c#4 code #define DEFRAG_CYCLE_US 500 /* Standard duration of defrag cycle (in microseconds) */ L29-29
+redis/src/defrag.c#5 code typedef enum { DEFRAG_NOT_DONE = 0, L31-32
+redis/src/defrag.c#6 code /* L34-50
+redis/src/defrag.c#7 code /* Function pointer type for freeing context in defragmentation stages. */ L52-58
+redis/src/defrag.c#8 struct struct DefragContext { L60-75 // Globals needed for the main defrag processing logic.
+redis/src/defrag.c#9 code static struct DefragContext defrag = {0, 0, 0, 0, 1.0f}; L76-76
+redis/src/defrag.c#10 code #define ITER_SLOT_DEFRAG_LUT (-2) L78-79
+redis/src/defrag.c#11 code /* There are a number of stages which process a kvstore. To simplify this, a stage helper function L81-92
+redis/src/defrag.c#12 code /* The kvstore helper uses this function to perform tasks before continuing the iteration. For the L94-106
+redis/src/defrag.c#13 code typedef struct { L108-110
+redis/src/defrag.c#14 code /* When scanning a main kvstore, large elements are queued for later handling rather than L112-122
+redis/src/defrag.c#15 code /* Context for subexpires */ L124-130
+redis/src/defrag.c#16 code /* Context for pubsub kvstores */ L132-138
+redis/src/defrag.c#17 code typedef struct { L140-143
+redis/src/defrag.c#18 code /* this method was added to jemalloc in order to help us understand which L145-147
+redis/src/defrag.c#19 code #if !defined(DEBUG_DEFRAG_FORCE) L149-149
+redis/src/defrag.c#20 fn void* activeDefragAllocWithoutFree(void *ptr) { L150-169 // Defrag helper for generic allocations without freeing old pointer.
+redis/src/defrag.c#21 fn void activeDefragFree(void *ptr) { L171-173
+redis/src/defrag.c#22 fn void* activeDefragAlloc(void *ptr) { L175-185 // Defrag helper for generic allocations.
+redis/src/defrag.c#23 fn void *activeDefragAllocRaw(size_t size) { L187-190 // Raw memory allocation for defrag, avoid using tcache.
+redis/src/defrag.c#24 fn void activeDefragFreeRaw(void *ptr) { L192-196 // Raw memory free for defrag, avoid using tcache.
+redis/src/defrag.c#25 code #else L197-197
+redis/src/defrag.c#26 fn void *activeDefragAllocWithoutFree(void *ptr) { L198-206
+redis/src/defrag.c#27 fn void activeDefragFree(void *ptr) { L208-210
+redis/src/defrag.c#28 fn void *activeDefragAlloc(void *ptr) { L212-217
+redis/src/defrag.c#29 fn void *activeDefragAllocRaw(size_t size) { L219-221
+redis/src/defrag.c#30 fn void activeDefragFreeRaw(void *ptr) { L223-226
+redis/src/defrag.c#31 code #endif L227-227
+redis/src/defrag.c#32 fn sds activeDefragSds(sds sdsptr) { L229-243 // Defrag helper for sds strings returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#33 fn HashEntry *activeDefragEntry(HashEntry *hEntry) { L245-270 // Defrag helper for hfield (entry) strings returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#34 fn void *activeDefragHfieldAndUpdateRef(void *ptr, void *privdata) { L272-290 // Defrag helper for hfield strings and update the reference in the dict.
+redis/src/defrag.c#35 fn static void *activeDefragSetEntry(void *ptr) { L292-300 // Defrag a set member: a plain sds or a SetEntry (an sds with an ExpireMeta in front of it).
+redis/src/defrag.c#36 fn static void *activeDefragSetEntryAndUpdateRef(void *ptr, void *privdata) { L302-312 // Like activeDefragHfieldAndUpdateRef(), for the members that have an expiration, which are reached through the ebuckets of the set.
+redis/src/defrag.c#37 fn static void activeDefragSetDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L314-323 // Scan callback for the dict of a set that can hold member expirations.
+redis/src/defrag.c#38 fn static unsigned long activeDefragSetExpireBuckets(dict *d, unsigned long cursor) { L325-335 // Defrag the members that have an expiration of a set, through its ebuckets.
+redis/src/defrag.c#39 fn static void activeDefragSetExDict(dict *d) { L337-351 // Defrag a dict of a set that can hold member expirations, completely.
+redis/src/defrag.c#40 fn robj *activeDefragStringObEx(robj* ob, int expected_refcount) { L353-391 // Defrag helper for robj and/or string objects with expected refcount.
+redis/src/defrag.c#41 fn robj *activeDefragStringOb(robj* ob) { L393-400 // Defrag helper for robj and/or string objects returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#42 fn luaScript *activeDefragLuaScript(luaScript *script) { L402-420 // Defrag helper for lua scripts returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#43 fn dict *dictDefragTables(dict *d) { L422-447 // Defrag helper for dict main allocations (dict struct, and hash tables).
+redis/src/defrag.c#44 fn void zslUpdateNode(zskiplist *zsl, zskiplistNode *oldnode, zskiplistNode *newnode, zskiplistNode **update) { L449-464 // Internal function used by activeDefragZsetNode
+redis/src/defrag.c#45 fn void activeDefragZsetNode(zset *zs, dictEntry *de, dictEntryLink plink) { L466-500 // Defrag a single zset node, update dictEntry and skiplist struct
+redis/src/defrag.c#46 code #define DEFRAG_SDS_DICT_NO_VAL 0 L502-506
+redis/src/defrag.c#47 fn void activeDefragSdsDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L508-512
+redis/src/defrag.c#48 fn void activeDefragLuaScriptDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L514-523
+redis/src/defrag.c#49 fn void activeDefragHfieldDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L525-538
+redis/src/defrag.c#50 fn void activeDefragSdsDict(dict* d, int val_type) { L540-558 // Defrag a dict with sds key and optional value (either ptr, sds or robj string)
+redis/src/defrag.c#51 fn void activeDefragHfieldDict(dict *d) { L560-585 // Defrag a dict with hfield key (no separate value - value is part of entry).
+redis/src/defrag.c#52 fn void activeDefragQuickListNode(quicklist *ql, quicklistNode **node_ref) { L587-604 // Defrag a list of ptr, sds or robj string values
+redis/src/defrag.c#53 fn void activeDefragQuickListNodes(quicklist *ql) { L606-612
+redis/src/defrag.c#54 fn void defragLater(defragKeysCtx *ctx, kvobj *kv) { L614-625 // when the value has lots of elements, we want to handle it later and not as part of the main dictionary scan.
+redis/src/defrag.c#55 fn long scanLaterList(robj *ob, unsigned long *cursor, monotime endtime) { L627-668 // returns 0 if no more work needs to be been done, and 1 if time is up and more work is needed.
+redis/src/defrag.c#56 code typedef struct { L670-672
+redis/src/defrag.c#57 fn void scanZsetCallback(void *privdata, const dictEntry *_de, dictEntryLink plink) { L674-679
+redis/src/defrag.c#58 fn void scanLaterZset(robj *ob, unsigned long *cursor) { L681-688
+redis/src/defrag.c#59 fn void scanCallbackCountScanned(void *privdata, const dictEntry *de, dictEntryLink plink) { L690-696 // Used as scan callback when all the work is done in the dictDefragFunctions.
+redis/src/defrag.c#60 fn void scanLaterSet(robj *ob, unsigned long *cursor) { L698-731
+redis/src/defrag.c#61 fn void scanLaterHash(robj *ob, unsigned long *cursor) { L733-776
+redis/src/defrag.c#62 fn void defragQuicklist(defragKeysCtx *ctx, kvobj *kv) { L778-787
+redis/src/defrag.c#63 fn void defragZsetSkiplist(defragKeysCtx *ctx, kvobj *ob) { L789-818
+redis/src/defrag.c#64 fn void defragZsetBtree(defragKeysCtx *ctx, kvobj *ob) { L820-838 // Defragment a B+ tree now, or schedule its pages for incremental work.
+redis/src/defrag.c#65 fn void defragHash(defragKeysCtx *ctx, kvobj *ob) { L840-851
+redis/src/defrag.c#66 fn void defragSet(defragKeysCtx *ctx, kvobj *ob) { L853-866
+redis/src/defrag.c#67 fn void defragArray(defragKeysCtx *ctx, kvobj *ob) { L868-892 // Arrays can be expensive to defrag in one shot because they may contain many independently allocated slices.
+redis/src/defrag.c#68 fn void defragBitmapObject(defragKeysCtx *ctx, kvobj *ob) { L894-903
+redis/src/defrag.c#69 fn void defragTmplArray(defragKeysCtx *ctx, kvobj *ob) { L905-919 // Defrag a TMPL_ARRAY hash: small in one shot, large incrementally (like the hashtable/set/array paths) so a wide template hash can't stall defrag.
+redis/src/defrag.c#70 fn long scanLaterTmplArray(robj *ob, unsigned long *cursor, monotime endtime) { L921-940 // Incremental defrag of a TMPL_ARRAY's values; cursor = next index.
+redis/src/defrag.c#71 fn int defragRaxNode(raxNode **noderef, void *privdata) { L942-952 // Defrag callback for radix tree iterator, called for each node, used in order to defrag the nodes allocations.
+redis/src/defrag.c#72 fn int scanLaterStreamListpacks(robj *ob, unsigned long *cursor, monotime endtime) { L954-1011 // returns 0 if no more work needs to be been done, and 1 if time is up and more work is needed.
+redis/src/defrag.c#73 code /* optional callback used defrag each rax element (not including the element pointer itself) */ L1013-1014
+redis/src/defrag.c#74 fn void defragRadixTree(rax **raxref, int defrag_data, raxDefragFunction *element_cb, void *element_cb_data) { L1016-1041 // defrag radix tree including: 1) rax struct 2) rax nodes 3) rax entry data (only if defrag_data is specified) 4) call a callback per element, and allow the callback to return a new pointer for the element
+redis/src/defrag.c#75 fn void* defragStreamConsumerPendingEntry(raxIterator *ri, void *privdata) { L1043-1052
+redis/src/defrag.c#76 fn void* defragStreamCGPendingEntry(raxIterator *ri, void *privdata) { L1054-1085
+redis/src/defrag.c#77 fn void* defragStreamConsumer(raxIterator *ri, void *privdata) { L1087-1103
+redis/src/defrag.c#78 fn void* defragStreamConsumerGroup(raxIterator *ri, void *privdata) { L1105-1121
+redis/src/defrag.c#79 fn static void defragIdmpProducer(idmpProducer *producer) { L1123-1152 // Defrag a single idmpProducer's dict and linked list entries.
+redis/src/defrag.c#80 fn static void* defragIdmpProducerCallback(raxIterator *ri, void *privdata) { L1154-1163
+redis/src/defrag.c#81 fn void defragStream(defragKeysCtx *ctx, kvobj *ob) { L1165-1199
+redis/src/defrag.c#82 fn void defragModule(defragKeysCtx *ctx, redisDb *db, kvobj *kv) { L1201-1210 // Defrag a module key.
+redis/src/defrag.c#83 fn robj *activeDefragKvobj(kvobj* kv, int without_free) { L1212-1257 // Defrag a kvobj structure, taking into account optional preceding metadata.
+redis/src/defrag.c#84 fn void defragKey(defragKeysCtx *ctx, dictEntry *de, dictEntryLink link) { L1259-1386 // for each key we scan in the main dict, this function will attempt to defrag all the various pointers it has.
+redis/src/defrag.c#85 fn static void dbKeysScanCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L1388-1397 // Defrag scan callback for the main db dictionary.
+redis/src/defrag.c#86 code #if !defined(DEBUG_DEFRAG_FORCE) L1399-1399
+redis/src/defrag.c#87 fn float getAllocatorFragmentation(size_t *out_frag_bytes) { L1400-1432 // Utility function to get the fragmentation ratio from jemalloc.
+redis/src/defrag.c#88 code #else L1433-1433
+redis/src/defrag.c#89 fn float getAllocatorFragmentation(size_t *out_frag_bytes) { L1434-1438
+redis/src/defrag.c#90 code #endif L1439-1439
+redis/src/defrag.c#91 fn void defragPubsubScanCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L1441-1477 // Defrag scan callback for the pubsub dictionary.
+redis/src/defrag.c#92 fn int defragLaterItem(defragKeysCtx *ctx, kvobj *ob, monotime endtime) { L1479-1531 // returns 0 more work may or may not be needed (see non-zero cursor), and 1 if time is up and more work is needed.
+redis/src/defrag.c#93 fn static int defragIsRunning(void) { L1533-1535
+redis/src/defrag.c#94 fn static doneStatus defragLaterStep(void *ctx, monotime endtime) { L1537-1583 // A kvstoreHelperPreContinueFn
+redis/src/defrag.c#95 code #define INTERPOLATE(x, x1, x2, y1, y2) ( (y1) + ((x)-(x1)) * ((y2)-(y1)) / ((x2)-(x1)) ) L1585-1586
+redis/src/defrag.c#96 fn void defragFragCachePut(size_t frag_bytes, size_t allocated) { L1588-1596 // Publish (Lua-subtracted) frag values with the current cronloops stamp.
+redis/src/defrag.c#97 fn int defragFragCacheTake(float *out_frag_pct, size_t *out_frag_bytes) { L1598-1605
+redis/src/defrag.c#98 fn void computeDefragCycles(void) { L1607-1664 // decide if defrag is needed, and at what CPU effort to invest in it
+redis/src/defrag.c#99 fn static doneStatus defragStageKvstoreHelper(monotime endtime, L1666-1718 // This helper function handles most of the work for iterating over a kvstore.
+redis/src/defrag.c#100 fn static doneStatus defragStageDbKeys(void *ctx, monotime endtime) { L1720-1738
+redis/src/defrag.c#101 fn static doneStatus defragStageExpiresKvstore(void *ctx, monotime endtime) { L1740-1755
+redis/src/defrag.c#102 fn static doneStatus defragStageBlessedKvstore(void *ctx, monotime endtime) { L1757-1774
+redis/src/defrag.c#103 fn void *activeDefragSubexpiresOB(void *ptr, void *privdata) { L1776-1805 // Defrag (hash) object with subexpiry and update its reference in the DB keys.
+redis/src/defrag.c#104 fn static doneStatus defragStageSubexpires(void *ctx, monotime endtime) { L1807-1854
+redis/src/defrag.c#105 fn static doneStatus defragStagePubsubKvstore(void *ctx, monotime endtime) { L1856-1865
+redis/src/defrag.c#106 fn static doneStatus defragLuaScripts(void *ctx, monotime endtime) { L1867-1872
+redis/src/defrag.c#107 fn static void defragTmplRegistryCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L1874-1878
+redis/src/defrag.c#108 fn static doneStatus defragRegistryDict(dict **dref, unsigned long *cursor, L1880-1907 // Defrag a registry lookup dict, invoking 'scan_fn' per entry, the way defragStageKvstoreHelper() does.
+redis/src/defrag.c#109 fn static doneStatus defragStageHashTemplatesByFields(void *ctx, monotime endtime) { L1909-1912
+redis/src/defrag.c#110 fn static doneStatus defragStageHashTemplatesByFieldsLp(void *ctx, monotime endtime) { L1914-1917
+redis/src/defrag.c#111 fn static doneStatus defragStageHashTemplatesById(void *ctx, monotime endtime) { L1919-1930
+redis/src/defrag.c#112 fn static doneStatus defragModuleGlobals(void *ctx, monotime endtime) { L1932-1958 // Handles defragmentation of module global data.
+redis/src/defrag.c#113 fn static void freeDefragKeysContext(void *ctx) { L1960-1966
+redis/src/defrag.c#114 fn static void freeDefragModelContext(void *ctx) { L1968-1972
+redis/src/defrag.c#115 fn static void freeDefragContext(void *ptr) { L1974-1979
+redis/src/defrag.c#116 fn static void addDefragStage(defragStageFn stage_fn, defragStageContextFreeFn ctx_free_fn, void *ctx) { L1981-1987
+redis/src/defrag.c#117 fn static void updateDefragDecayRate(float frag_pct) { L1989-2008 // Updates the defrag decay rate based on the observed effectiveness of the defrag process.
+redis/src/defrag.c#118 fn static void endDefragCycle(int normal_termination) { L2010-2045 // Called at the end of a complete defrag cycle, or when defrag is terminated
+redis/src/defrag.c#119 fn static int computeDefragCycleUs(void) { L2047-2103 // Must be called at the start of the timeProc as it measures the delay from the end of the previous timeProc invocation when performing the computation.
+redis/src/defrag.c#120 fn static int computeDelayMs(monotime intendedEndtime) { L2105-2129 // Must be called at the end of the timeProc as it records the timeproc_end_time for use in the next computeDefragCycleUs computation.
+redis/src/defrag.c#121 fn static int activeDefragTimeProc(struct aeEventLoop *eventLoop, long long id, void *clientData) { L2131-2191 // An independent time proc for defrag.
+redis/src/defrag.c#122 fn void defragWhileBlocked(void) { L2193-2215 // During long running scripts, or while loading, there is a periodic function for handling other actions.
+redis/src/defrag.c#123 fn static void beginDefragCycle(void) { L2217-2300
+redis/src/defrag.c#124 fn void activeDefragCycle(void) { L2302-2312
+redis/src/defrag.c#125 code #else /* HAVE_DEFRAG */ L2314-2314
+redis/src/defrag.c#126 fn void activeDefragCycle(void) { L2316-2318
+redis/src/defrag.c#127 fn void *activeDefragAlloc(void *ptr) { L2320-2323
+redis/src/defrag.c#128 fn void *activeDefragAllocRaw(size_t size) { L2325-2328
+redis/src/defrag.c#129 fn void activeDefragFreeRaw(void *ptr) { L2330-2333
+redis/src/defrag.c#130 fn robj *activeDefragStringOb(robj *ob) { L2335-2338
+redis/src/defrag.c#131 fn sds activeDefragSds(sds sdsptr) { L2340-2343
+redis/src/defrag.c#132 fn void defragWhileBlocked(void) { L2345-2346
+redis/src/defrag.c#133 fn void defragFragCachePut(size_t frag_bytes, size_t allocated) { L2348-2350
+redis/src/defrag.c#134 fn int defragFragCacheTake(float *out_frag_pct, size_t *out_frag_bytes) { L2352-2355
+redis/src/defrag.c#135 code #endif L2357-2357
+redis/src/rax.h#1 header /* Rax -- A radix tree implementation. L1-9
+redis/src/rax.h#2 code #ifndef RAX_H L11-12
+redis/src/rax.h#3 code #include <stdint.h> L14-14
+redis/src/rax.h#4 comment /* Representation of a radix tree as implemented in this file, that contains L16-85
+redis/src/rax.h#5 code #define RAX_NODE_MAX_SIZE ((1<<29)-1) L87-87
+redis/src/rax.h#6 struct typedef struct raxNode { L88-121
+redis/src/rax.h#7 struct typedef struct rax { L123-136
+redis/src/rax.h#8 code /* Stack data structure used by raxLowWalk() in order to, optionally, return L138-141
+redis/src/rax.h#9 struct typedef struct raxStack { L142-149
+redis/src/rax.h#10 code /* Optional callback used for iterators and be notified on each rax node, L151-164
+redis/src/rax.h#11 code /* Radix tree iterator state is encapsulated into this data structure. */ L166-167
+redis/src/rax.h#12 struct typedef struct raxIterator { L168-195 // Iterator was just seeked.
+redis/src/rax.h#13 struct typedef struct raxNodeLink { L197-231 // Result of a rax walk, used to commit a find-then-insert pair without re-walking the tree.
+redis/src/rax.h#14 code /* Exported API. */ L233-239
+redis/src/rax.h#15 code int raxFindLink(rax *rax, unsigned char *s, size_t len, L241-244
+redis/src/rax.h#16 code void raxFree(rax *rax); L246-263
+redis/src/rax.h#17 code #ifdef REDIS_TEST L265-267
+redis/src/rax.h#18 code #endif L269-269

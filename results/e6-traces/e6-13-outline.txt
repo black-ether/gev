@@ -1,0 +1,400 @@
+Query: How does a Redis cluster node process a gossip packet from a peer?
+
+redis/src/cluster_legacy.c#1 header /* L1-13
+redis/src/cluster_legacy.c#2 comment /* L15-18
+redis/src/cluster_legacy.c#3 imports #include "server.h" L20-36
+redis/src/cluster_legacy.c#4 code /* A global reference to myself is handy to make code more clear. L38-41
+redis/src/cluster_legacy.c#5 code clusterNode *createClusterNode(char *nodename, int flags); L43-100
+redis/src/cluster_legacy.c#6 fn int getNodeDefaultClientPort(clusterNode *n) { L102-104
+redis/src/cluster_legacy.c#7 fn static inline int getNodeDefaultReplicationPort(clusterNode *n) { L106-108
+redis/src/cluster_legacy.c#8 fn int clusterNodeClientPort(clusterNode *n, int use_tls) { L110-112
+redis/src/cluster_legacy.c#9 fn static inline int defaultClientPort(void) { L114-116
+redis/src/cluster_legacy.c#10 code #define isSlotUnclaimed(slot) \ L118-120
+redis/src/cluster_legacy.c#11 code #define RCVBUF_INIT_LEN 1024 L122-123
+redis/src/cluster_legacy.c#12 code /* Cluster nodes hash table, mapping nodes addresses 1.2.3.4:6379 to L125-135
+redis/src/cluster_legacy.c#13 code /* Cluster re-addition blacklist. This maps node IDs to the time L137-148
+redis/src/cluster_legacy.c#14 code /* Cluster shards hash table, mapping shard id to list of nodes */ L150-159
+redis/src/cluster_legacy.c#15 comment /* Aux fields are introduced in Redis 7.2 to support the persistence L161-167
+redis/src/cluster_legacy.c#16 code /* Aux field setter function prototype L169-175
+redis/src/cluster_legacy.c#17 code typedef int (aux_value_present) (clusterNode* n); L177-177
+redis/src/cluster_legacy.c#18 code typedef struct { L179-184
+redis/src/cluster_legacy.c#19 code /* Assign index to each aux field */ L186-193
+redis/src/cluster_legacy.c#20 code /* Note that L195-204
+redis/src/cluster_legacy.c#21 fn int auxShardIdSetter(clusterNode *n, void *value, int length) { L206-219
+redis/src/cluster_legacy.c#22 fn sds auxShardIdGetter(clusterNode *n, sds s) { L221-223
+redis/src/cluster_legacy.c#23 fn int auxShardIdPresent(clusterNode *n) { L225-227
+redis/src/cluster_legacy.c#24 fn int auxHumanNodenameSetter(clusterNode *n, void *value, int length) { L229-243
+redis/src/cluster_legacy.c#25 fn sds auxHumanNodenameGetter(clusterNode *n, sds s) { L245-247
+redis/src/cluster_legacy.c#26 fn int auxHumanNodenamePresent(clusterNode *n) { L249-251
+redis/src/cluster_legacy.c#27 fn int auxTcpPortSetter(clusterNode *n, void *value, int length) { L253-262
+redis/src/cluster_legacy.c#28 fn sds auxTcpPortGetter(clusterNode *n, sds s) { L264-266
+redis/src/cluster_legacy.c#29 fn int auxTcpPortPresent(clusterNode *n) { L268-270
+redis/src/cluster_legacy.c#30 fn int auxTlsPortSetter(clusterNode *n, void *value, int length) { L272-281
+redis/src/cluster_legacy.c#31 fn sds auxTlsPortGetter(clusterNode *n, sds s) { L283-285
+redis/src/cluster_legacy.c#32 fn int auxTlsPortPresent(clusterNode *n) { L287-289
+redis/src/cluster_legacy.c#33 code /* clusterLink send queue blocks */ L291-296
+redis/src/cluster_legacy.c#34 fn static clusterMsg *getMessageFromSendBlock(clusterMsgSendBlock *msgblock) { L298-301 // Helper function to extract a normal message from a send block.
+redis/src/cluster_legacy.c#35 comment /* ----------------------------------------------------------------------------- L303-305
+redis/src/cluster_legacy.c#36 fn int clusterLoadConfig(char *filename) { L307-671 // Load the cluster config from 'filename'.
+  redis/src/cluster_legacy.c#37 part 1/3 /* Load the cluster config from 'filename'. L307-428
+  redis/src/cluster_legacy.c#38 part 2/3 int field_argc; L429-550
+  redis/src/cluster_legacy.c#39 part 3/3 /* Get master if any. Set the master and populate master's L551-671
+redis/src/cluster_legacy.c#40 fn int clusterSaveConfig(int do_fsync) { L673-748 // Cluster node configuration is exactly the same as CLUSTER NODES output.
+redis/src/cluster_legacy.c#41 fn void clusterSaveConfigOrDie(int do_fsync) { L750-755
+redis/src/cluster_legacy.c#42 fn int clusterLockConfig(char *filename) { L757-812 // Lock the cluster config using flock(), and retain the file descriptor used to acquire the lock so that the file will be locked as long as the process is up.
+redis/src/cluster_legacy.c#43 fn void deriveAnnouncedPorts(int *announced_tcp_port, int *announced_tls_port, L814-830 // Derives our ports to be announced in the cluster bus.
+redis/src/cluster_legacy.c#44 fn void clusterUpdateMyselfFlags(void) { L832-847 // Some flags (currently just the NOFAILOVER flag) may need to be updated in the "myself" node based on the current configuration of the node, that may change at runtime via CONFIG SET.
+redis/src/cluster_legacy.c#45 fn void clusterUpdateMyselfAnnouncedPorts(void) { L850-862 // We want to take myself->port/cport/pport in sync with the cluster-announce-port/cluster-announce-bus-port/cluster-announce-tls-port option.
+redis/src/cluster_legacy.c#46 fn void clusterUpdateMyselfIp(void) { L864-891 // We want to take myself->ip in sync with the cluster-announce-ip option.
+redis/src/cluster_legacy.c#47 fn static void updateAnnouncedHostname(clusterNode *node, char *new) { L893-909 // Update the hostname for the specified node with the provided C string.
+redis/src/cluster_legacy.c#48 fn static void updateAnnouncedHumanNodename(clusterNode *node, char *new) { L911-924
+redis/src/cluster_legacy.c#49 fn static void assignShardIdToNode(clusterNode *node, const char *shard_id, int flag) { L926-931
+redis/src/cluster_legacy.c#50 fn static void updateShardId(clusterNode *node, const char *shard_id) { L933-955
+redis/src/cluster_legacy.c#51 fn void clusterUpdateMyselfHostname(void) { L957-961 // Update my hostname based on server configuration values
+redis/src/cluster_legacy.c#52 fn void clusterUpdateMyselfHumanNodename(void) { L963-966
+redis/src/cluster_legacy.c#53 fn void clusterInit(void) { L968-1050
+redis/src/cluster_legacy.c#54 fn void clusterInitLast(void) { L1052-1074
+redis/src/cluster_legacy.c#55 fn void clusterReset(int hard) { L1076-1159 // Reset a node performing a soft or hard reset: 1) All other nodes are forgotten.
+redis/src/cluster_legacy.c#56 fn static clusterMsgSendBlock *createClusterMsgSendBlock(int type, uint32_t msglen) { L1161-1172 // CLUSTER communication link
+redis/src/cluster_legacy.c#57 fn static void clusterMsgSendBlockDecrRefCount(void *node) { L1174-1182
+redis/src/cluster_legacy.c#58 fn clusterLink *createClusterLink(clusterNode *node) { L1184-1202
+redis/src/cluster_legacy.c#59 fn void freeClusterLink(clusterLink *link) { L1204-1226 // Free a cluster link, but does not free the associated node of course.
+redis/src/cluster_legacy.c#60 fn void setClusterNodeToInboundClusterLink(clusterNode *node, clusterLink *link) { L1228-1246
+redis/src/cluster_legacy.c#61 fn static void clusterConnAcceptHandler(connection *conn) { L1248-1269
+redis/src/cluster_legacy.c#62 code #define MAX_CLUSTER_ACCEPTS_PER_CALL 1000 L1271-1271
+redis/src/cluster_legacy.c#63 fn void clusterAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L1272-1342
+redis/src/cluster_legacy.c#64 fn unsigned long getClusterConnectionsCount(void) { L1344-1352 // Return the approximated number of sockets we are using in order to take the cluster bus connections.
+redis/src/cluster_legacy.c#65 comment /* ----------------------------------------------------------------------------- L1354-1356
+redis/src/cluster_legacy.c#66 fn clusterNode *createClusterNode(char *nodename, int flags) { L1358-1402 // Create a new cluster node, with the specified flags.
+redis/src/cluster_legacy.c#67 fn int clusterNodeAddFailureReport(clusterNode *failing, clusterNode *sender) { L1404-1437 // This function is called every time we get a failure report from a node.
+redis/src/cluster_legacy.c#68 fn void clusterNodeCleanupFailureReports(clusterNode *node) { L1439-1458 // Remove failure reports that are too old, where too old means reasonably older than the global node timeout.
+redis/src/cluster_legacy.c#69 fn int clusterNodeDelFailureReport(clusterNode *node, clusterNode *sender) { L1460-1489 // Remove the failing report for 'node' if it was previously considered failing by 'sender'.
+redis/src/cluster_legacy.c#70 fn int clusterNodeFailureReportsCount(clusterNode *node) { L1491-1497 // Return the number of external nodes that believe 'node' is failing, not including this node, that may have a PFAIL or FAIL state for this node as well.
+redis/src/cluster_legacy.c#71 fn int clusterNodeRemoveSlave(clusterNode *master, clusterNode *slave) { L1499-1516
+redis/src/cluster_legacy.c#72 fn int clusterNodeAddSlave(clusterNode *master, clusterNode *slave) { L1518-1530
+redis/src/cluster_legacy.c#73 fn int clusterCountNonFailingSlaves(clusterNode *n) { L1532-1538
+redis/src/cluster_legacy.c#74 fn void freeClusterNode(clusterNode *n) { L1540-1566 // Low level cleanup of the node structure.
+redis/src/cluster_legacy.c#75 fn void clusterAddNode(clusterNode *node) { L1568-1576 // Add a node to the nodes hash table
+redis/src/cluster_legacy.c#76 fn void clusterDelNode(clusterNode *delnode) { L1578-1624 // Remove a node from the cluster.
+redis/src/cluster_legacy.c#77 fn clusterNode *clusterLookupNode(const char *name, int length) { L1626-1634 // Node lookup by name
+redis/src/cluster_legacy.c#78 fn const char *clusterGetSecret(size_t *len) { L1636-1642
+redis/src/cluster_legacy.c#79 fn list *clusterGetNodesInMyShard(clusterNode *node) { L1644-1655 // Get all the nodes in my shard.
+redis/src/cluster_legacy.c#80 fn void clusterRenameNode(clusterNode *node, char *newname) { L1657-1673 // This is only used after the handshake.
+redis/src/cluster_legacy.c#81 fn void clusterAddNodeToShard(const char *shard_id, clusterNode *node) { L1675-1689
+redis/src/cluster_legacy.c#82 fn void clusterRemoveNodeFromShard(clusterNode *node) { L1691-1705
+redis/src/cluster_legacy.c#83 comment /* ----------------------------------------------------------------------------- L1707-1709
+redis/src/cluster_legacy.c#84 fn uint64_t clusterGetMaxEpoch(void) { L1711-1726 // Return the greatest configEpoch found in the cluster, or the current epoch if greater than any node configEpoch.
+redis/src/cluster_legacy.c#85 fn int clusterBumpConfigEpochWithoutConsensus(void) { L1728-1776 // If this node epoch is zero or is not already the greatest across the cluster (from the POV of the local configuration), this function will: 1) Generate a new config epoch, incrementing the current epoch.
+redis/src/cluster_legacy.c#86 fn void clusterHandleConfigEpochCollision(clusterNode *sender) { L1778-1841 // This function is called when this node is a master, and we receive from another master a configuration epoch that is equal to our configuration epoch.
+redis/src/cluster_legacy.c#87 comment /* ----------------------------------------------------------------------------- L1843-1863
+redis/src/cluster_legacy.c#88 code #define CLUSTER_BLACKLIST_TTL 60 /* 1 minute. */ L1865-1865
+redis/src/cluster_legacy.c#89 fn void clusterBlacklistCleanup(void) { L1868-1886 // Before of the addNode() or Exists() operations we always remove expired entries from the black list.
+redis/src/cluster_legacy.c#90 fn void clusterBlacklistAddNode(clusterNode *node) { L1888-1902 // Cleanup the blacklist and add a new node ID to the black list.
+redis/src/cluster_legacy.c#91 fn int clusterBlacklistExists(char *nodeid, size_t len) { L1904-1915 // Return non-zero if the specified node ID exists in the blacklist.
+redis/src/cluster_legacy.c#92 comment /* ----------------------------------------------------------------------------- L1917-1919
+redis/src/cluster_legacy.c#93 fn void markNodeAsFailingIfNeeded(clusterNode *node) { L1921-1969 // This function checks if a given node should be marked as FAIL.
+redis/src/cluster_legacy.c#94 fn void clearNodeFailureIfNeeded(clusterNode *node) { L1971-2004 // This function is called only if a node is marked as FAIL, but we are able to reach it again.
+redis/src/cluster_legacy.c#95 fn int clusterHandshakeInProgress(char *ip, int port, int cport) { L2006-2024 // Return true if we already have a node in HANDSHAKE state matching the specified ip address and port number.
+redis/src/cluster_legacy.c#96 fn int clusterStartHandshake(char *ip, int port, int cport) { L2026-2088 // Start a handshake with the specified address if there is not one already in progress.
+redis/src/cluster_legacy.c#97 fn static void getClientPortFromClusterMsg(clusterMsg *hdr, int *tls_port, int *tcp_port) { L2090-2098
+redis/src/cluster_legacy.c#98 fn static void getClientPortFromGossip(clusterMsgDataGossip *g, int *tls_port, int *tcp_port) { L2100-2108
+redis/src/cluster_legacy.c#99 fn char *getCorruptedNodeIdByteString(clusterMsgDataGossip *gossip_msg) { L2110-2125 // Returns a string with the byte representation of the node ID (i.e.
+redis/src/cluster_legacy.c#100 fn int verifyGossipSectionNodeIds(clusterMsgDataGossip *g, uint16_t count) { L2127-2143 // Returns the number of nodes in the gossip with invalid IDs.
+redis/src/cluster_legacy.c#101 fn static int isValidClusterMsgIp(const char *ip) { L2145-2178 // Validates an address field received on the cluster bus, that is hdr->myip or the ip of a gossip entry.
+redis/src/cluster_legacy.c#102 fn void clusterProcessGossipSection(clusterMsg *hdr, clusterLink *link) { L2180-2326 // Process the gossip section of PING or PONG packets.
+redis/src/cluster_legacy.c#103 fn int nodeIp2String(char *buf, clusterLink *link, char *announced_ip) { L2328-2344 // IP -> string conversion.
+redis/src/cluster_legacy.c#104 fn int nodeUpdateAddressIfNeeded(clusterNode *node, clusterLink *link, L2346-2407 // Update the node address to the IP address that can be extracted from link->fd, or if hdr->myip is non empty, to the address the node is announcing us.
+redis/src/cluster_legacy.c#105 fn void clusterSetNodeAsMaster(clusterNode *n) { L2409-2427 // Reconfigure the specified node 'n' as a master.
+redis/src/cluster_legacy.c#106 fn void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots) { L2429-2606 // This function is called when we receive a master configuration via a PING, PONG or UPDATE packet.
+  redis/src/cluster_legacy.c#107 part 1/2 /* This function is called when we receive a master configuration via a L2429-2517
+  redis/src/cluster_legacy.c#108 part 2/2 CLUSTER_TODO_FSYNC_CONFIG); L2518-2606
+redis/src/cluster_legacy.c#109 comment /* Cluster ping extensions. L2608-2615
+redis/src/cluster_legacy.c#110 fn static uint32_t getPingExtLength(clusterMsgPingExt *ext) { L2618-2621 // Returns the length of a given extension
+redis/src/cluster_legacy.c#111 fn static clusterMsgPingExt *getInitialPingExt(clusterMsg *hdr, int count) { L2623-2628 // Returns the initial position of ping extensions.
+redis/src/cluster_legacy.c#112 fn static clusterMsgPingExt *getNextPingExt(clusterMsgPingExt *ext) { L2630-2635 // Given a current ping extension, returns the start of the next extension.
+redis/src/cluster_legacy.c#113 fn uint32_t getAlignedPingExtSize(uint32_t dataSize) { L2637-2641 // All PING extensions must be 8-byte aligned
+redis/src/cluster_legacy.c#114 fn uint32_t getHostnamePingExtSize(void) { L2643-2648
+redis/src/cluster_legacy.c#115 fn uint32_t getHumanNodenamePingExtSize(void) { L2650-2655
+redis/src/cluster_legacy.c#116 fn uint32_t getShardIdPingExtSize(void) { L2657-2659
+redis/src/cluster_legacy.c#117 fn uint32_t getInternalSecretPingExtSize(void) { L2661-2663
+redis/src/cluster_legacy.c#118 fn uint32_t getForgottenNodeExtSize(void) { L2665-2667
+redis/src/cluster_legacy.c#119 fn void *preparePingExt(clusterMsgPingExt *ext, uint16_t type, uint32_t length) { L2669-2673
+redis/src/cluster_legacy.c#120 fn clusterMsgPingExt *nextPingExt(clusterMsgPingExt *ext) { L2675-2677
+redis/src/cluster_legacy.c#121 fn uint32_t writePingExt(clusterMsg *hdr, int gossipcount) { L2679-2774 // 1.
+redis/src/cluster_legacy.c#122 fn void clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link, clusterNode *sender) { L2776-2849 // We previously validated the extensions, so this function just needs to handle the extensions.
+redis/src/cluster_legacy.c#123 fn static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) { L2851-2869
+redis/src/cluster_legacy.c#124 fn int clusterProcessPacket(clusterLink *link) { L2871-3587 // When this function is called, there is a packet to process starting at link->rcvbuf.
+  redis/src/cluster_legacy.c#125 part 1/5 /* When this function is called, there is a packet to process starting L2871-3014
+  redis/src/cluster_legacy.c#126 part 2/5 explen += sizeof(clusterMsgDataPublish) - 8; L3015-3158
+  redis/src/cluster_legacy.c#127 part 3/5 clusterAddNode(node); L3159-3301
+  redis/src/cluster_legacy.c#128 part 4/5 master->configEpoch = senderConfigEpoch; L3302-3444
+  redis/src/cluster_legacy.c#129 part 5/5 /* TODO: instead of exiting the loop send every other L3445-3587
+redis/src/cluster_legacy.c#130 fn void handleLinkIOError(clusterLink *link) { L3589-3597 // This function is called when we detect the link with this node is lost.
+redis/src/cluster_legacy.c#131 fn void clusterWriteHandler(connection *conn) { L3599-3639 // Send the messages queued for the link.
+redis/src/cluster_legacy.c#132 fn void clusterLinkConnectHandler(connection *conn) { L3641-3684 // A connect handler that gets called when a connection to another node gets established.
+redis/src/cluster_legacy.c#133 fn void clusterReadHandler(connection *conn) { L3686-3771 // Read data.
+redis/src/cluster_legacy.c#134 fn void clusterSendMessage(clusterLink *link, clusterMsgSendBlock *msgblock) { L3773-3796 // Put the message block into the link's send queue.
+redis/src/cluster_legacy.c#135 fn void clusterBroadcastMessage(clusterMsgSendBlock *msgblock) { L3798-3817 // Send a message to all the nodes that are part of the cluster having a connected link.
+redis/src/cluster_legacy.c#136 fn static void clusterBuildMessageHdr(clusterMsg *hdr, int type, size_t msglen) { L3819-3885 // Build the message header.
+redis/src/cluster_legacy.c#137 fn void clusterSetGossipEntry(clusterMsg *hdr, int i, clusterNode *n) { L3887-3906 // Set the i-th entry of the gossip section in the message pointed by 'hdr' to the info of the specified node 'n'.
+redis/src/cluster_legacy.c#138 fn void clusterSendPing(clusterLink *link, int type) { L3908-4044 // Send a PING or PONG packet to the specified node, making sure to add enough gossip information.
+redis/src/cluster_legacy.c#139 code /* Send a PONG packet to every connected node that's not in handshake state L4046-4061
+redis/src/cluster_legacy.c#140 fn void clusterBroadcastPong(int target) { L4062-4081
+redis/src/cluster_legacy.c#141 code /* Create a PUBLISH message block. L4083-4089
+redis/src/cluster_legacy.c#142 fn clusterMsgSendBlock *clusterCreatePublishMsgBlock(robj *channel, robj *message, uint16_t type) { L4090-4114
+redis/src/cluster_legacy.c#143 fn void clusterSendFail(char *nodename) { L4116-4131 // Send a FAIL message to all the nodes we are able to contact.
+redis/src/cluster_legacy.c#144 fn void clusterSendUpdate(clusterLink *link, clusterNode *node) { L4133-4154 // Send an UPDATE message to the specified link carrying the specified 'node' slots configuration.
+redis/src/cluster_legacy.c#145 fn void clusterSendModule(clusterLink *link, uint64_t module_id, uint8_t type, L4156-4177 // Send a MODULE message.
+redis/src/cluster_legacy.c#146 fn int clusterSendModuleMessageToTarget(const char *target, uint64_t module_id, uint8_t type, const char *payload, uint32_t len) { L4179-4196 // This function gets a cluster node ID string as target, the same way the nodes addresses are represented in the modules side, resolves the node, and sends the message.
+redis/src/cluster_legacy.c#147 fn void clusterPropagatePublish(robj *channel, robj *message, int sharded) { L4198-4231 // CLUSTER Pub/Sub support If `sharded` is 0: For now we do very little, just propagating [S]PUBLISH messages across the whole cluster.
+redis/src/cluster_legacy.c#148 comment /* ----------------------------------------------------------------------------- L4233-4235
+redis/src/cluster_legacy.c#149 fn void clusterRequestFailoverAuth(void) { L4237-4253 // This function sends a FAILOVER_AUTH_REQUEST message to every node in order to see if there is the quorum for this slave instance to failover its failing master.
+redis/src/cluster_legacy.c#150 fn void clusterSendFailoverAuth(clusterNode *node) { L4255-4264 // Send a FAILOVER_AUTH_ACK message to the specified node.
+redis/src/cluster_legacy.c#151 fn void clusterSendMFStart(clusterNode *node) { L4266-4275 // Send a MFSTART message to the specified node.
+redis/src/cluster_legacy.c#152 fn void clusterSendFailoverAuthIfNeeded(clusterNode *node, clusterMsg *request) { L4277-4379 // Vote for the node asking for our vote if there are the conditions.
+redis/src/cluster_legacy.c#153 fn int clusterGetSlaveRank(void) { L4381-4408 // This function returns the "rank" of this instance, a slave, in the context of its master-slaves ring.
+redis/src/cluster_legacy.c#154 fn void clusterLogCantFailover(int reason) { L4410-4479 // This function is called by clusterHandleSlaveFailover() in order to let the slave log why it is not able to failover.
+redis/src/cluster_legacy.c#155 fn void clusterFailoverReplaceYourMaster(void) { L4481-4518 // This function implements the final part of automatic and manual failovers, where the slave grabs its master's hash slots, and propagates the new configuration.
+redis/src/cluster_legacy.c#156 fn void clusterHandleSlaveFailover(void) { L4520-4697 // This function is called if we are a slave node and our master serving a non-zero amount of hash slots is in FAIL state.
+  redis/src/cluster_legacy.c#157 part 1/2 /* This function is called if we are a slave node and our master serving L4520-4608
+  redis/src/cluster_legacy.c#158 part 2/2 * less updated replication offset, are penalized. */ L4609-4697
+redis/src/cluster_legacy.c#159 comment /* ----------------------------------------------------------------------------- L4699-4705
+redis/src/cluster_legacy.c#160 fn void clusterHandleSlaveMigration(int max_slaves) { L4707-4813 // This function is responsible to decide if this replica should be migrated to a different (orphaned) master.
+redis/src/cluster_legacy.c#161 comment /* ----------------------------------------------------------------------------- L4815-4842
+redis/src/cluster_legacy.c#162 fn void resetManualFailover(void) { L4844-4859 // Reset the manual failover state.
+redis/src/cluster_legacy.c#163 fn void manualFailoverCheckTimeout(void) { L4861-4867 // If a manual failover timed out, abort it.
+redis/src/cluster_legacy.c#164 fn void clusterHandleManualFailover(void) { L4869-4892 // This function is called from the cluster cron function in order to go forward with a manual failover state machine.
+redis/src/cluster_legacy.c#165 comment /* ----------------------------------------------------------------------------- L4894-4896
+redis/src/cluster_legacy.c#166 fn static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t handshake_timeout, mstime_t now) { L4898-4937 // Check if the node is disconnected and re-establish the connection.
+redis/src/cluster_legacy.c#167 fn static void freeClusterLinkOnBufferLimitReached(clusterLink *link) { L4939-4952
+redis/src/cluster_legacy.c#168 fn static void clusterNodeCronFreeLinkOnBufferLimitReached(clusterNode *node) { L4954-4958 // Free outbound link to a node if its send buffer size exceeded limit.
+redis/src/cluster_legacy.c#169 fn void clusterCron(void) { L4960-5165 // This is executed 10 times every second
+  redis/src/cluster_legacy.c#170 part 1/2 /* This is executed 10 times every second */ L4960-5062
+  redis/src/cluster_legacy.c#171 part 2/2 * timeout, reconnect the link: maybe there is a connection L5063-5165
+redis/src/cluster_legacy.c#172 fn void clusterBeforeSleep(void) { L5167-5207 // This function is called before the event handler returns to sleep for events.
+redis/src/cluster_legacy.c#173 fn void clusterDoBeforeSleep(int flags) { L5209-5211
+redis/src/cluster_legacy.c#174 comment /* ----------------------------------------------------------------------------- L5213-5215
+redis/src/cluster_legacy.c#175 fn int bitmapTestBit(unsigned char *bitmap, int pos) { L5217-5223 // Test bit 'pos' in a generic bitmap.
+redis/src/cluster_legacy.c#176 fn void bitmapSetBit(unsigned char *bitmap, int pos) { L5225-5230 // Set the bit at position 'pos' in a bitmap.
+redis/src/cluster_legacy.c#177 fn void bitmapClearBit(unsigned char *bitmap, int pos) { L5232-5237 // Clear the bit at position 'pos' in a bitmap.
+redis/src/cluster_legacy.c#178 fn int clusterMastersHaveSlaves(void) { L5239-5256 // Return non-zero if there is at least one master with slaves in the cluster.
+redis/src/cluster_legacy.c#179 fn int clusterNodeSetSlotBit(clusterNode *n, int slot) { L5258-5281 // Set the slot bit and return the old value.
+redis/src/cluster_legacy.c#180 fn int clusterNodeClearSlotBit(clusterNode *n, int slot) { L5283-5291 // Clear the slot bit and return the old value.
+redis/src/cluster_legacy.c#181 fn int clusterNodeCoversSlot(clusterNode *n, int slot) { L5293-5296 // Return the slot bit from the cluster node structure.
+redis/src/cluster_legacy.c#182 fn static int clusterNotifyTopologyChangedForSingleSlot(int slot) { L5298-5306 // Notify Redis about a topology change affecting a single slot without allocating a slotRangeArray for every call.
+redis/src/cluster_legacy.c#183 fn int clusterAddSlot(clusterNode *n, int slot) { L5308-5322 // Add the specified slot to the list of slots that node 'n' will serve.
+redis/src/cluster_legacy.c#184 fn int clusterDelSlot(int slot) { L5324-5339 // Delete the specified slot marking it as unassigned.
+redis/src/cluster_legacy.c#185 fn int clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node) { L5341-5355 // Transfer slots from `from_node` to `to_node`.
+redis/src/cluster_legacy.c#186 fn int clusterDelNodeSlots(clusterNode *node) { L5357-5369 // Delete all the slots associated with the specified node.
+redis/src/cluster_legacy.c#187 fn void clusterCloseAllSlots(void) { L5371-5378 // Clear the migrating / importing state for all the slots.
+redis/src/cluster_legacy.c#188 comment /* ----------------------------------------------------------------------------- L5380-5382
+redis/src/cluster_legacy.c#189 code /* The following are defines that are only used in the evaluation function L5384-5390
+redis/src/cluster_legacy.c#190 fn void clusterUpdateState(void) { L5392-5491
+redis/src/cluster_legacy.c#191 fn static inline void removeAllNotOwnedShardChannelSubscriptions(void) { L5493-5502 // Remove all the shard channel related information not owned by the current shard.
+redis/src/cluster_legacy.c#192 fn void clusterClaimUnassignedSlots(void) { L5504-5529 // This function is called after the node startup in order to check if there are any slots that we have keys for, but are assigned to no one.
+redis/src/cluster_legacy.c#193 comment /* ----------------------------------------------------------------------------- L5531-5533
+redis/src/cluster_legacy.c#194 fn void clusterSetMaster(clusterNode *n) { L5535-5575 // Set the specified node 'n' as master for this node.
+redis/src/cluster_legacy.c#195 comment /* ----------------------------------------------------------------------------- L5577-5579
+redis/src/cluster_legacy.c#196 struct struct redisNodeFlags { L5581-5584
+redis/src/cluster_legacy.c#197 code static struct redisNodeFlags redisNodeFlagsTable[] = { L5586-5595
+redis/src/cluster_legacy.c#198 fn sds representClusterNodeFlags(sds ci, uint16_t flags) { L5597-5610 // Concatenate the comma separated list of node flags to the given SDS string 'ci'.
+redis/src/cluster_legacy.c#199 fn sds representSlotInfo(sds ci, uint16_t *slot_info_pairs, int slot_info_pairs_count) { L5612-5626 // Concatenate the slot ownership information to the given SDS string 'ci'.
+redis/src/cluster_legacy.c#200 fn sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) { L5628-5726 // Generate a csv-alike representation of the specified cluster node.
+redis/src/cluster_legacy.c#201 fn void clusterGenNodesSlotsInfo(int filter) { L5728-5761 // Generate the slot topology for all nodes and store the string representation in the slots_info struct on the node.
+redis/src/cluster_legacy.c#202 fn void clusterFreeNodesSlotsInfo(clusterNode *n) { L5763-5767
+redis/src/cluster_legacy.c#203 fn sds clusterGenNodesDescription(client *c, int filter, int tls_primary) { L5769-5807 // Generate a csv-alike representation of the nodes we are aware of, including the "myself" node, and return an SDS string containing the representation (it is up to the caller to free it).
+redis/src/cluster_legacy.c#204 fn void addReplyClusterLinkDescription(client *c, clusterLink *link) { L5809-5844 // Add to the output buffer of the given client the description of the given cluster link.
+redis/src/cluster_legacy.c#205 fn void addReplyClusterLinksDescription(client *c) { L5846-5871 // Add to the output buffer of the given client an array of cluster link descriptions, with array entry being a description of a single current cluster link.
+redis/src/cluster_legacy.c#206 comment /* ----------------------------------------------------------------------------- L5873-5875
+redis/src/cluster_legacy.c#207 fn const char *clusterGetMessageTypeString(int type) { L5877-5892
+redis/src/cluster_legacy.c#208 fn int checkSlotAssignmentsOrReply(client *c, unsigned char *slots, int del, int start_slot, int end_slot) { L5894-5910
+redis/src/cluster_legacy.c#209 fn void clusterUpdateSlots(client *c, unsigned char *slots, int del) { L5912-5931
+redis/src/cluster_legacy.c#210 fn int clusterGetShardCount(void) { L5933-5935
+redis/src/cluster_legacy.c#211 fn void *clusterGetShardIterator(void) { L5937-5939
+redis/src/cluster_legacy.c#212 fn void *clusterNextShardHandle(void *shard_iterator) { L5941-5945
+redis/src/cluster_legacy.c#213 fn void clusterFreeShardIterator(void *shard_iterator) { L5947-5949
+redis/src/cluster_legacy.c#214 fn int clusterNodeHasSlotInfo(clusterNode *n) { L5951-5953
+redis/src/cluster_legacy.c#215 fn int clusterNodeSlotInfoCount(clusterNode *n) { L5955-5957
+redis/src/cluster_legacy.c#216 fn uint16_t clusterNodeSlotInfoEntry(clusterNode *n, int idx) { L5959-5961
+redis/src/cluster_legacy.c#217 fn int clusterGetShardNodeCount(void *shard) { L5963-5965
+redis/src/cluster_legacy.c#218 fn void *clusterShardHandleGetNodeIterator(void *shard) { L5967-5971
+redis/src/cluster_legacy.c#219 fn void clusterShardNodeIteratorFree(void *node_iterator) { L5973-5975
+redis/src/cluster_legacy.c#220 fn clusterNode *clusterShardNodeIteratorNext(void *node_iterator) { L5977-5981
+redis/src/cluster_legacy.c#221 fn clusterNode *clusterShardNodeFirst(void *shard) { L5983-5987
+redis/src/cluster_legacy.c#222 fn int clusterNodeTcpPort(clusterNode *node) { L5989-5991
+redis/src/cluster_legacy.c#223 fn int clusterNodeTlsPort(clusterNode *node) { L5993-5995
+redis/src/cluster_legacy.c#224 fn sds genClusterInfoString(void) { L5997-6075
+redis/src/cluster_legacy.c#225 fn int clusterNodeIsMyself(clusterNode *n) { L6077-6079
+redis/src/cluster_legacy.c#226 fn clusterNode *getMyClusterNode(void) { L6081-6083
+redis/src/cluster_legacy.c#227 fn int clusterManualFailoverTimeLimit(void) { L6085-6087
+redis/src/cluster_legacy.c#228 fn int getClusterSize(void) { L6089-6091
+redis/src/cluster_legacy.c#229 fn int getMyShardSlotCount(void) { L6093-6096
+redis/src/cluster_legacy.c#230 fn char **getClusterNodesList(size_t *numnodes) { L6098-6118
+redis/src/cluster_legacy.c#231 fn int clusterNodeIsMaster(clusterNode *n) { L6120-6122
+redis/src/cluster_legacy.c#232 fn int handleDebugClusterCommand(client *c) { L6124-6157
+redis/src/cluster_legacy.c#233 fn int clusterNodePending(clusterNode *node) { L6159-6161
+redis/src/cluster_legacy.c#234 fn char *clusterNodeIp(clusterNode *node) { L6163-6165
+redis/src/cluster_legacy.c#235 fn int clusterNodeIsSlave(clusterNode *node) { L6167-6169
+redis/src/cluster_legacy.c#236 fn clusterNode *clusterNodeGetSlaveof(clusterNode *node) { L6171-6173
+redis/src/cluster_legacy.c#237 fn clusterNode *clusterNodeGetMaster(clusterNode *node) { L6175-6178
+redis/src/cluster_legacy.c#238 fn char *clusterNodeGetName(clusterNode *node) { L6180-6182
+redis/src/cluster_legacy.c#239 fn int clusterNodeTimedOut(clusterNode *node) { L6184-6186
+redis/src/cluster_legacy.c#240 fn int clusterNodeIsFailing(clusterNode *node) { L6188-6190
+redis/src/cluster_legacy.c#241 fn int clusterNodeIsNoFailover(clusterNode *node) { L6192-6194
+redis/src/cluster_legacy.c#242 fn const char **clusterDebugCommandExtendedHelp(void) { L6196-6204
+redis/src/cluster_legacy.c#243 fn char *clusterNodeGetShardId(clusterNode *node) { L6206-6208
+redis/src/cluster_legacy.c#244 fn int clusterCommandSpecial(client *c) { L6210-6677
+  redis/src/cluster_legacy.c#245 part 1/4 int clusterCommandSpecial(client *c) { L6210-6326
+  redis/src/cluster_legacy.c#246 part 2/4 if ((slot = getSlotOrReply(c, c->argv[2])) == -1) return 1; L6327-6443
+  redis/src/cluster_legacy.c#247 part 3/4 * configEpoch collision resolution will fix it assigning L6444-6560
+  redis/src/cluster_legacy.c#248 part 4/4 takeover = 1; L6561-6677
+redis/src/cluster_legacy.c#249 fn const char **clusterCommandExtendedHelp(void) { L6679-6721
+redis/src/cluster_legacy.c#250 fn int clusterNodeNumSlaves(clusterNode *node) { L6723-6725
+redis/src/cluster_legacy.c#251 fn clusterNode *clusterNodeGetSlave(clusterNode *node, int slave_idx) { L6727-6729
+redis/src/cluster_legacy.c#252 fn clusterNode *getMigratingSlotDest(int slot) { L6731-6733
+redis/src/cluster_legacy.c#253 fn clusterNode *getImportingSlotSource(int slot) { L6735-6737
+redis/src/cluster_legacy.c#254 fn int isClusterHealthy(void) { L6739-6741
+redis/src/cluster_legacy.c#255 fn clusterNode *getNodeBySlot(int slot) { L6743-6745
+redis/src/cluster_legacy.c#256 fn char *clusterNodeHostname(clusterNode *node) { L6747-6749
+redis/src/cluster_legacy.c#257 fn long long clusterNodeReplOffset(clusterNode *node) { L6751-6753
+redis/src/cluster_legacy.c#258 fn const char *clusterNodePreferredEndpoint(clusterNode *n) { L6755-6766
+redis/src/cluster_legacy.c#259 fn int clusterAllowFailoverCmd(client *c) { L6768-6775
+redis/src/cluster_legacy.c#260 fn void clusterPromoteSelfToMaster(void) { L6777-6780
+redis/src/cluster_legacy.c#261 fn int clusterAsmOnEvent(const char *task_id, int event, void *arg) { L6782-6816
+redis/src/rand.c#1 header /* Pseudo random number generation functions derived from the drand48() L1-42
+redis/src/rand.c#2 imports #include <stdint.h> L44-44
+redis/src/rand.c#3 code #define N 16 L46-66
+redis/src/rand.c#4 code static uint32_t x[3] = { X0, X1, X2 }, a[3] = { A0, A1, A2 }, c = C; L68-69
+redis/src/rand.c#5 fn int32_t redisLrand48(void) { L71-74
+redis/src/rand.c#6 fn void redisSrand48(int32_t seedval) { L76-78
+redis/src/rand.c#7 fn static void next(void) { L80-93
+redis/tests/modules/keyspecs.c#1 imports #include "redismodule.h" L1-1
+redis/tests/modules/keyspecs.c#2 code #define UNUSED(V) ((void) V) L3-3
+redis/tests/modules/keyspecs.c#3 fn int kspec_impl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L5-21 // This function implements all commands in this module.
+redis/tests/modules/keyspecs.c#4 fn int createKspecNone(RedisModuleCtx *ctx) { L23-28
+redis/tests/modules/keyspecs.c#5 fn int createKspecNoneWithGetkeys(RedisModuleCtx *ctx) { L30-35
+redis/tests/modules/keyspecs.c#6 fn int createKspecTwoRanges(RedisModuleCtx *ctx) { L37-68
+redis/tests/modules/keyspecs.c#7 fn int createKspecTwoRangesWithGap(RedisModuleCtx *ctx) { L70-101
+redis/tests/modules/keyspecs.c#8 fn int createKspecKeyword(RedisModuleCtx *ctx) { L103-127
+redis/tests/modules/keyspecs.c#9 fn int createKspecComplex1(RedisModuleCtx *ctx) { L129-164
+redis/tests/modules/keyspecs.c#10 fn int createKspecComplex2(RedisModuleCtx *ctx) { L166-219
+redis/tests/modules/keyspecs.c#11 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L221-236
+redis/src/tracking.c#1 header /* tracking.c - Client side caching: keys tracking and invalidation L1-9
+redis/src/tracking.c#2 imports #include "server.h" L11-11
+redis/src/tracking.c#3 code /* The tracking table is constituted by a radix tree of keys, each pointing L13-30
+redis/src/tracking.c#4 struct typedef struct bcastState { L32-39 // This is the structure that we have as value of the PrefixTable, and represents the list of keys modified, and the list of clients that need to be notified, for a given prefix.
+redis/src/tracking.c#5 fn void disableTracking(client *c) { L41-82 // Remove the tracking state from the client 'c'.
+redis/src/tracking.c#6 fn static int stringCheckPrefix(unsigned char *s1, size_t s1_len, unsigned char *s2, size_t s2_len) { L84-87
+redis/src/tracking.c#7 fn int checkPrefixCollisionsOrReply(client *c, robj **prefixes, size_t numprefix) { L89-133 // Check if any of the provided prefixes collide with one another or with an existing prefix for the client.
+redis/src/tracking.c#8 fn void enableBcastTrackingForPrefix(client *c, char *prefix, size_t plen) { L135-157 // Set the client 'c' to track the prefix 'prefix'.
+redis/src/tracking.c#9 fn void enableTracking(client *c, uint64_t redirect_to, uint64_t options, robj **prefix, size_t numprefix) { L159-195 // Enable the tracking state for the client 'c', and as a side effect allocates the tracking table if needed.
+redis/src/tracking.c#10 fn void trackingRememberKeys(client *tracking, client *executing) { L197-245 // This function is called after the execution of a readonly command in the case the client 'c' has keys tracking enabled and the tracking is not in BCAST mode.
+redis/src/tracking.c#11 fn void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) { L247-332 // Given a key name, this function sends an invalidation message in the proper channel (depending on RESP version: PubSub or Push message) and to the proper client (in case of redirection), in the context of the client 'c' with tracking enabled.
+redis/src/tracking.c#12 fn void trackingRememberKeyToBroadcast(client *c, char *keyname, size_t keylen) { L334-356 // This function is called when a key is modified in Redis and in the case we have at least one client with the BCAST mode enabled.
+redis/src/tracking.c#13 fn void trackingInvalidateKey(client *c, robj *keyobj, int bcast) { L358-431 // This function is called from keyModified() or other places in Redis when a key changes value.
+redis/src/tracking.c#14 fn void trackingHandlePendingKeyInvalidations(void) { L433-459
+redis/src/tracking.c#15 fn void freeTrackingRadixTreeCallback(void *rt) { L461-470 // This function is called when one or all the Redis databases are flushed.
+redis/src/tracking.c#16 fn void freeTrackingRadixTree(rax *rt) { L472-474
+redis/src/tracking.c#17 fn void trackingInvalidateKeysOnFlush(int async) { L476-505 // A RESP NULL is sent to indicate that all keys are invalid
+redis/src/tracking.c#18 fn void trackingLimitUsedSlots(void) { L507-554 // Tracking forces Redis to remember information about which client may have certain keys.
+redis/src/tracking.c#19 fn sds trackingBuildBroadcastReply(user *u, client *noloop_client, rax *keys) { L556-617 // Build the RESP array of invalidated key names in 'keys', filtered by: ACL key permissions of user 'u' (NULL means all keys are permitted).
+redis/src/tracking.c#20 fn static void trackingBcastInvalidationsForPrefix(bcastState *bs) { L619-675 // Send the pending BCAST invalidation messages accumulated in a single prefix's bcastState to every client subscribed to that prefix, then reset bs->keys so only keys accumulated from now on are tracked.
+redis/src/tracking.c#21 fn static int bcastStateHasUser(bcastState *bs, user *u) { L677-693 // Return 1 if at least one client subscribed to 'bs' is authenticated as user 'u', 0 otherwise.
+redis/src/tracking.c#22 fn void trackingBroadcastFlushClientPrefixes(client *c) { L695-718 // Flush the pending BCAST invalidation messages for every prefix that client 'c' subscribes to, so the keys accumulated so far are delivered under c's CURRENT ACL identity.
+redis/src/tracking.c#23 fn void trackingBroadcastInvalidationMessages(user *u) { L720-745 // This function will run the prefixes of clients in BCAST mode and keys that were modified about each prefix, and will send the notifications to each client in each prefix.
+redis/src/tracking.c#24 fn uint64_t trackingGetTotalItems(void) { L747-751 // This is just used in order to access the amount of used slots in the tracking table.
+redis/src/tracking.c#25 fn uint64_t trackingGetTotalKeys(void) { L753-756
+redis/src/tracking.c#26 fn uint64_t trackingGetTotalPrefixes(void) { L758-761
+redis/src/hyperloglog.h#1 header hyperloglog.h -- Redis HyperLogLog probabilistic cardinality approximation. L1-9
+redis/src/hyperloglog.h#2 text #ifndef HYPERLOGLOG_H L11-12
+redis/src/hyperloglog.h#3 code #include <stdint.h> L14-16
+redis/src/hyperloglog.h#4 code typedef struct hllhdr hllhdr; L18-18
+redis/src/hyperloglog.h#5 code robj *createHLLObject(void); L20-22
+redis/src/hyperloglog.h#6 text #endif /* HYPERLOGLOG_H */ L24-24
+redis/src/endianconv.h#1 header See endianconv.c top comments for more information L1-11
+redis/src/endianconv.h#2 text #ifndef __ENDIANCONV_H L13-14
+redis/src/endianconv.h#3 code #include "config.h" L16-17
+redis/src/endianconv.h#4 comment -------------------------------------------------------------------------- L19-21
+redis/src/endianconv.h#5 text #if defined(__GNUC__) || defined(__clang__) L23-28 // For GCC, Clang — use builtins that compile to a single instruction
+redis/src/endianconv.h#6 code void memrev16(void *p); L30-35
+redis/src/endianconv.h#7 text #if (BYTE_ORDER == LITTLE_ENDIAN) L37-53 // variants of the function doing the actual conversion only if the target host is big endian
+redis/src/endianconv.h#8 text #if (BYTE_ORDER == BIG_ENDIAN) L55-63 // The functions htonu64() and ntohu64() convert the specified value to network byte ordering and back.
+redis/src/endianconv.h#9 code #ifdef REDIS_TEST L65-67
+redis/src/endianconv.h#10 text #endif L69-69
+redis/src/threads_mngr.c#1 header /* L1-8
+redis/src/threads_mngr.c#2 imports #include "threads_mngr.h" L10-10
+redis/src/threads_mngr.c#3 code /* Anti-warning macro... */ L11-12
+redis/src/threads_mngr.c#4 code #ifdef __linux__ L14-16
+redis/src/threads_mngr.c#5 code #include <signal.h> L18-20
+redis/src/threads_mngr.c#6 code #define IN_PROGRESS 1 L22-23
+redis/src/threads_mngr.c#7 comment /*================================= Globals ================================= */ L25-25
+redis/src/threads_mngr.c#8 code static redisAtomic run_on_thread_cb g_callback = NULL; L27-29
+redis/src/threads_mngr.c#9 code /* This flag is set while ThreadsManager_runOnThreads is running */ L31-32
+redis/src/threads_mngr.c#10 comment /*============================ Internal prototypes ========================== */ L34-34
+redis/src/threads_mngr.c#11 code static void invoke_callback(int sig); L36-42
+redis/src/threads_mngr.c#12 comment /*============================ API functions implementations ========================== */ L44-44
+redis/src/threads_mngr.c#13 fn void ThreadsManager_init(void) { L46-56
+redis/src/threads_mngr.c#14 fn int ThreadsManager_runOnThreads(pid_t *tids, size_t tids_len, run_on_thread_cb callback) { L58-89
+redis/src/threads_mngr.c#15 comment /*============================ Internal functions implementations ========================== */ L91-91
+redis/src/threads_mngr.c#16 fn static int test_and_start(void) { L94-101
+redis/src/threads_mngr.c#17 fn static void invoke_callback(int sig) { L103-115
+redis/src/threads_mngr.c#18 fn static void wait_threads(void) { L117-146
+redis/src/threads_mngr.c#19 fn static void ThreadsManager_cleanups(void) { L148-156
+redis/src/threads_mngr.c#20 code #else L157-157
+redis/src/threads_mngr.c#21 fn void ThreadsManager_init(void) { L159-161
+redis/src/threads_mngr.c#22 fn int ThreadsManager_runOnThreads(pid_t *tids, size_t tids_len, run_on_thread_cb callback) { L163-169
+redis/src/threads_mngr.c#23 code #endif /* __linux__ */ L171-171
+redis/src/crc16.c#1 imports #include "server.h" L1-1
+redis/src/crc16.c#2 comment /* L3-30
+redis/src/crc16.c#3 comment /* CRC16 implementation according to CCITT standards. L32-45
+redis/src/crc16.c#4 code static const uint16_t crc16tab[256]= { L47-80
+redis/src/crc16.c#5 fn uint16_t crc16(const char *buf, int len) { L82-88
+redis/src/lolwut.c#1 header /* L1-14
+redis/src/lolwut.c#2 imports #include "server.h" L16-18
+redis/src/lolwut.c#3 code void lolwut5Command(client *c); L20-22
+redis/src/lolwut.c#4 fn void lolwutUnstableCommand(client *c) { L24-32 // The default target for LOLWUT if no matching version was found.
+redis/src/lolwut.c#5 fn void lolwutCommand(client *c) { L34-69 // LOLWUT [VERSION <version>] [...
+redis/src/lolwut.c#6 comment /* ========================== LOLWUT Canvas =============================== L71-74
+redis/src/lolwut.c#7 fn lwCanvas *lwCreateCanvas(int width, int height, int bgcolor) { L76-84 // Allocate and return a new canvas of the specified size.
+redis/src/lolwut.c#8 fn void lwFreeCanvas(lwCanvas *canvas) { L86-90 // Free the canvas created by lwCreateCanvas().
+redis/src/lolwut.c#9 fn void lwDrawPixel(lwCanvas *canvas, int x, int y, int color) { L92-100 // Set a pixel to the specified color.
+redis/src/lolwut.c#10 fn int lwGetPixel(lwCanvas *canvas, int x, int y) { L102-107 // Return the value of the specified pixel on the canvas.
+redis/src/lolwut.c#11 fn void lwDrawLine(lwCanvas *canvas, int x1, int y1, int x2, int y2, int color) { L109-130 // Draw a line from x1,y1 to x2,y2 using the Bresenham algorithm.
+redis/src/lolwut.c#12 fn void lwDrawSquare(lwCanvas *canvas, int x, int y, float size, float angle, int color) { L132-172 // Draw a square centered at the specified x,y coordinates, with the specified rotation angle and size.
+redis/src/intset.c#1 header /* L1-29
+redis/src/intset.c#2 imports #include <stdio.h> L31-37
+redis/src/intset.c#3 code /* Note that these encodings are ordered, so: L39-43
+redis/src/intset.c#4 fn static uint8_t _intsetValueEncoding(int64_t v) { L45-53 // Return the required encoding for the provided value.
+redis/src/intset.c#5 fn static int64_t _intsetGetEncoded(intset *is, int pos, uint8_t enc) { L55-74 // Return the value at pos, given an encoding.
+redis/src/intset.c#6 fn static int64_t _intsetGet(intset *is, int pos) { L76-79 // Return the value at pos, using the configured encoding.
+redis/src/intset.c#7 fn static void _intsetSet(intset *is, int pos, int64_t value) { L81-95 // Set the value at pos, using the configured encoding.
+redis/src/intset.c#8 fn intset *intsetNew(void) { L97-103 // Create an empty intset.
+redis/src/intset.c#9 fn size_t intsetAllocSize(intset *is) { L105-109
+redis/src/intset.c#10 fn static intset *intsetResize(intset *is, uint32_t len) { L111-117 // Resize the intset
+redis/src/intset.c#11 fn static uint8_t intsetSearch(intset *is, int64_t value, uint32_t *pos) { L119-162 // Search for the position of "value".
+redis/src/intset.c#12 fn static intset *intsetUpgradeAndAdd(intset *is, int64_t value) { L164-188 // Upgrades the intset to a larger encoding and inserts the given integer.
+redis/src/intset.c#13 fn static void intsetMoveTail(intset *is, uint32_t from, uint32_t to) { L190-209
+redis/src/intset.c#14 fn intset *intsetAdd(intset *is, int64_t value, uint8_t *success) { L211-239 // Insert an integer in the intset
+redis/src/intset.c#15 fn intset *intsetRemove(intset *is, int64_t value, int *success) { L241-259 // Delete integer from intset
+redis/src/intset.c#16 fn uint8_t intsetFind(intset *is, int64_t value) { L261-265 // Determine whether a value belongs to this set
+redis/src/intset.c#17 fn int64_t intsetRandom(intset *is) { L267-272 // Return random member
+redis/src/intset.c#18 fn int64_t intsetMax(intset *is) { L274-278 // Return the largest member.
+redis/src/intset.c#19 fn int64_t intsetMin(intset *is) { L280-283 // Return the smallest member.
+redis/src/intset.c#20 fn uint8_t intsetGet(intset *is, uint32_t pos, int64_t *value) { L285-293 // Get the value at the given position.
+redis/src/intset.c#21 fn uint32_t intsetLen(const intset *is) { L295-298 // Return intset length
+redis/src/intset.c#22 fn size_t intsetBlobLen(intset *is) { L300-303 // Return intset blob size in bytes.
+redis/src/intset.c#23 fn int intsetValidateIntegrity(const unsigned char *p, size_t size, int deep) { L305-349 // Validate the integrity of the data structure.
+redis/src/intset.c#24 code #ifdef REDIS_TEST L351-353
+redis/src/intset.c#25 code #if 0 L355-355
+redis/src/intset.c#26 fn static void intsetRepr(intset *is) { L356-361
+redis/src/intset.c#27 fn static void error(char *err) { L363-366
+redis/src/intset.c#28 code #endif L367-367
+redis/src/intset.c#29 fn static void ok(void) { L369-371
+redis/src/intset.c#30 fn static long long usec(void) { L373-377
+redis/src/intset.c#31 fn static intset *createSet(int bits, int size) { L379-393
+redis/src/intset.c#32 fn static void checkConsistency(intset *is) { L395-410
+redis/src/intset.c#33 code #define UNUSED(x) (void)(x) L412-412
+redis/src/intset.c#34 fn int intsetTest(int argc, char **argv, int flags) { L413-565
+  redis/src/intset.c#35 part 1/2 int intsetTest(int argc, char **argv, int flags) { L413-489
+  redis/src/intset.c#36 part 2/2 assert(intrev32ifbe(is->encoding) == INTSET_ENC_INT16); L490-565
+redis/src/intset.c#37 code #endif L566-566

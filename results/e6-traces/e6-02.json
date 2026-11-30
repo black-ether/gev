@@ -1,0 +1,58 @@
+{
+ "qid": "e6-02",
+ "split": "dev",
+ "type": "how",
+ "query": "How does Flask dispatch a request URL to a view function?",
+ "gt": "flask/src/flask/app.py#31",
+ "tokens": {
+  "outline": 3684.0,
+  "ctags": 1902.5,
+  "first50": 2033.8,
+  "whole": 25181.5
+ },
+ "top": {
+  "outline": [
+   "flask/src/flask/app.py#30",
+   "flask/src/flask/sansio/blueprints.py#6",
+   "flask/src/flask/app.py#19",
+   "flask/src/flask/app.py#32",
+   "flask/src/flask/sansio/blueprints.py#42"
+  ],
+  "ctags": [
+   "flask/src/flask/app.py#30",
+   "flask/src/flask/app.py#31",
+   "flask/tests/test_converters.py#3",
+   "flask/src/flask/app.py#11",
+   "flask/tests/test_apps/cliapp/inner1/inner2/flask.py#2"
+  ],
+  "first50": [
+   "flask/tests/test_converters.py#1",
+   "flask/tests/test_converters.py#2",
+   "flask/src/flask/sansio/blueprints.py#3",
+   "flask/tests/test_converters.py#3",
+   "flask/tests/test_converters.py#7"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

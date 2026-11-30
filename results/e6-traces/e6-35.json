@@ -1,0 +1,57 @@
+{
+ "qid": "e6-35",
+ "split": "test",
+ "type": "where",
+ "query": "Where is isTableElement defined?",
+ "gt": "preact/debug/src/debug.js#12",
+ "tokens": {
+  "outline": 32146.2,
+  "ctags": 1151.0,
+  "first50": 2522.8,
+  "whole": 50204.5
+ },
+ "top": {
+  "outline": [
+   "preact/debug/src/debug.js#12",
+   "preact/compat/test/browser/suspense.test.jsx#601",
+   "preact/compat/test/browser/elementPropsRef.test.jsx#11",
+   "preact/compat/test/browser/elementPropsRef.test.jsx#14",
+   "preact/compat/test/browser/elementPropsRef.test.jsx#19"
+  ],
+  "ctags": [
+   "preact/debug/src/debug.js#12",
+   "preact/debug/src/util.js#2",
+   "preact/debug/src/debug.js#2",
+   "preact/compat/test/browser/elementPropsRef.test.jsx#16"
+  ],
+  "first50": [
+   "preact/debug/src/util.js#2",
+   "preact/debug/src/debug.js#2",
+   "preact/debug/src/debug.js#1",
+   "preact/compat/test/browser/elementPropsRef.test.jsx#2",
+   "preact/debug/src/debug.js#4"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

@@ -1,0 +1,186 @@
+Query: Where is loads defined?
+
+flask/src/flask/json/provider.py#1 imports from __future__ import annotations L1-11
+flask/src/flask/json/provider.py#2 code if t.TYPE_CHECKING: # pragma: no cover L13-14
+flask/src/flask/json/provider.py#3 code from ..sansio.app import App L16-16
+flask/src/flask/json/provider.py#4 class class JSONProvider: L19-105 // A standard set of JSON operations for an application.
+  flask/src/flask/json/provider.py#5 fn def __init__(self, app: App) -> None: L38-39
+  flask/src/flask/json/provider.py#6 fn def dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L41-47 // Serialize data as JSON.
+  flask/src/flask/json/provider.py#7 fn def dump(self, obj: t.Any, fp: t.IO[str], **kwargs: t.Any) -> None: L49-57 // Serialize data as JSON and write to a file.
+  flask/src/flask/json/provider.py#8 fn def loads(self, s: str | bytes, **kwargs: t.Any) -> t.Any: L59-65 // Deserialize data as JSON.
+  flask/src/flask/json/provider.py#9 fn def load(self, fp: t.IO[t.AnyStr], **kwargs: t.Any) -> t.Any: L67-73 // Deserialize data as JSON read from a file.
+  flask/src/flask/json/provider.py#10 fn def _prepare_response_obj( L75-87
+  flask/src/flask/json/provider.py#11 fn def response(self, *args: t.Any, **kwargs: t.Any) -> Response: L89-105 // Serialize the given arguments as JSON, and return a :class:`~flask.Response` object with the ``application/json`` mimetype.
+flask/src/flask/json/provider.py#12 fn def _default(o: t.Any) -> t.Any: L108-121
+flask/src/flask/json/provider.py#13 class class DefaultJSONProvider(JSONProvider): L124-215 // Provide JSON operations using Python's built-in :mod:`json` library.
+  flask/src/flask/json/provider.py#14 fn def dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L166-179 // Serialize data as JSON to a string.
+  flask/src/flask/json/provider.py#15 fn def loads(self, s: str | bytes, **kwargs: t.Any) -> t.Any: L181-187 // Deserialize data as JSON from a string or bytes.
+  flask/src/flask/json/provider.py#16 fn def response(self, *args: t.Any, **kwargs: t.Any) -> Response: L189-215 // Serialize the given arguments as JSON, and return a :class:`~flask.Response` object with it.
+flask/src/flask/wrappers.py#1 imports from __future__ import annotations L1-12
+flask/src/flask/wrappers.py#2 code if t.TYPE_CHECKING: # pragma: no cover L14-15
+flask/src/flask/wrappers.py#3 class class Request(RequestBase): L18-219 // The request object used by default in Flask.
+  flask/src/flask/wrappers.py#4 fn def max_content_length(self) -> int | None: L59-86 // The maximum number of bytes that will be read during this request.
+  flask/src/flask/wrappers.py#5 fn def max_content_length(self, value: int | None) -> None: L88-90
+  flask/src/flask/wrappers.py#6 fn def max_form_memory_size(self) -> int | None: L92-113 // The maximum size in bytes any non-file form field may be in a ``multipart/form-data`` body.
+  flask/src/flask/wrappers.py#7 fn def max_form_memory_size(self, value: int | None) -> None: L115-117
+  flask/src/flask/wrappers.py#8 fn def max_form_parts(self) -> int | None: L119-140 // The maximum number of fields that may be present in a ``multipart/form-data`` body.
+  flask/src/flask/wrappers.py#9 fn def max_form_parts(self, value: int | None) -> None: L142-144
+  flask/src/flask/wrappers.py#10 fn def endpoint(self) -> str | None: L146-159 // The endpoint that matched the request URL.
+  flask/src/flask/wrappers.py#11 fn def blueprint(self) -> str | None: L161-178 // The registered name of the current blueprint.
+  flask/src/flask/wrappers.py#12 fn def blueprints(self) -> list[str]: L180-195 // The registered names of the current blueprint upwards through parent blueprints.
+  flask/src/flask/wrappers.py#13 fn def _load_form_data(self) -> None: L197-210
+  flask/src/flask/wrappers.py#14 fn def on_json_loading_failed(self, e: ValueError | None) -> t.Any: L212-219
+flask/src/flask/wrappers.py#15 class class Response(ResponseBase): L222-255 // The response object that is used by default in Flask.
+  flask/src/flask/wrappers.py#16 fn def max_cookie_size(self) -> int: # type: ignore L244-255 // Read-only view of the :data:`MAX_COOKIE_SIZE` config key.
+flask/tests/test_apps/cliapp/inner1/__init__.py#1 code from flask import Flask L1-1
+flask/tests/test_apps/cliapp/inner1/__init__.py#2 code application = Flask(__name__) L3-3
+flask/tests/test_helpers.py#1 imports import io L1-8
+flask/tests/test_helpers.py#2 class class FakePath: L11-22 // Fake object to represent a ``PathLike object``.
+  flask/tests/test_helpers.py#3 fn def __init__(self, path): L18-19
+  flask/tests/test_helpers.py#4 fn def __fspath__(self): L21-22
+flask/tests/test_helpers.py#5 class class PyBytesIO: L25-30
+  flask/tests/test_helpers.py#6 fn def __init__(self, *args, **kwargs): L26-27
+  flask/tests/test_helpers.py#7 fn def __getattr__(self, name): L29-30
+flask/tests/test_helpers.py#8 class class TestSendfile: L33-91
+  flask/tests/test_helpers.py#9 fn def test_send_file(self, app, req_ctx): L34-42
+  flask/tests/test_helpers.py#10 fn def test_static_file(self, app, req_ctx): L44-82
+  flask/tests/test_helpers.py#13 fn def test_send_from_directory(self, app, req_ctx): L84-91
+flask/tests/test_helpers.py#14 class class TestUrlFor: L94-161
+  flask/tests/test_helpers.py#15 fn def test_url_for_with_anchor(self, app, req_ctx): L95-100
+  flask/tests/test_helpers.py#17 fn def test_url_for_with_scheme(self, app, req_ctx): L102-110
+  flask/tests/test_helpers.py#19 fn def test_url_for_with_scheme_not_external(self, app, req_ctx): L112-121
+  flask/tests/test_helpers.py#20 fn def test_url_for_with_alternating_schemes(self, app, req_ctx): L123-133
+  flask/tests/test_helpers.py#22 fn def test_url_with_method(self, app, req_ctx): L135-154
+  flask/tests/test_helpers.py#26 fn def test_url_for_with_self(self, app, req_ctx): L156-161
+flask/tests/test_helpers.py#28 fn def test_redirect_no_app(): L164-167
+flask/tests/test_helpers.py#29 fn def test_redirect_with_app(app): L170-177
+  flask/tests/test_helpers.py#30 fn def redirect(location, code=302): L171-172
+flask/tests/test_helpers.py#31 fn def test_abort_no_app(): L180-185
+flask/tests/test_helpers.py#32 fn def test_app_aborter_class(): L188-196
+  flask/tests/test_helpers.py#33 class class MyAborter(werkzeug.exceptions.Aborter): L189-190
+  flask/tests/test_helpers.py#34 class class MyFlask(flask.Flask): L192-193
+flask/tests/test_helpers.py#35 fn def test_abort_with_app(app): L199-206
+  flask/tests/test_helpers.py#36 class class My900Error(werkzeug.exceptions.HTTPException): L200-201
+flask/tests/test_helpers.py#37 class class TestNoImports: L209-225 // Test Flasks are created without import.
+  flask/tests/test_helpers.py#38 fn def test_name_with_import_error(self, modules_tmp_path): L220-225
+flask/tests/test_helpers.py#39 class class TestStreaming: L228-324
+  flask/tests/test_helpers.py#40 fn def test_streaming_with_context(self, app, client): L229-240
+  flask/tests/test_helpers.py#43 fn def test_streaming_with_context_as_decorator(self, app, client): L242-254
+  flask/tests/test_helpers.py#46 fn def test_streaming_with_context_and_custom_close(self, app, client): L256-285
+  flask/tests/test_helpers.py#54 fn def test_stream_keeps_session(self, app, client): L287-299
+  flask/tests/test_helpers.py#57 fn def test_async_view(self, app, client): L301-324
+flask/tests/test_helpers.py#60 class class TestHelpers: L327-352
+  flask/tests/test_helpers.py#61 fn def test_get_debug_flag(self, monkeypatch, debug, expect): L328-340
+  flask/tests/test_helpers.py#62 fn def test_make_response(self): L342-352
+flask/tests/test_helpers.py#63 fn def test_open_resource(mode): L355-360
+flask/tests/test_helpers.py#64 fn def test_open_resource_exceptions(mode): L363-368
+flask/tests/test_helpers.py#65 fn def test_open_resource_with_encoding(tmp_path, encoding): L371-377
+flask/tests/type_check/typing_error_handler.py#1 imports from __future__ import annotations L1-8
+flask/tests/type_check/typing_error_handler.py#2 code app = Flask(__name__) L10-10
+flask/tests/type_check/typing_error_handler.py#3 fn def handle_400(e: BadRequest) -> str: L13-17
+flask/tests/type_check/typing_error_handler.py#4 fn def handle_custom(e: ValueError) -> str: L20-22
+flask/tests/type_check/typing_error_handler.py#5 fn def handle_accept_base(e: Exception) -> str: L25-27
+flask/tests/type_check/typing_error_handler.py#6 fn def handle_multiple(e: BadRequest | NotFound) -> str: L30-33
+flask/examples/tutorial/flaskr/db.py#1 imports import sqlite3 L1-6
+flask/examples/tutorial/flaskr/db.py#2 fn def get_db(): L9-20 // Connect to the application's configured database.
+flask/examples/tutorial/flaskr/db.py#3 fn def close_db(e=None): L23-30 // If this request connected to the database, close the connection.
+flask/examples/tutorial/flaskr/db.py#4 fn def init_db(): L33-38 // Clear existing data and create new tables.
+flask/examples/tutorial/flaskr/db.py#5 fn def init_db_command(): L41-45 // Clear existing data and create new tables.
+flask/examples/tutorial/flaskr/db.py#6 code sqlite3.register_converter("timestamp", lambda v: datetime.fromisoformat(v.decode())) L48-48
+flask/examples/tutorial/flaskr/db.py#7 fn def init_app(app): L51-56 // Register database functions with the Flask app.
+flask/src/flask/testing.py#1 imports from __future__ import annotations L1-18
+flask/src/flask/testing.py#2 code if t.TYPE_CHECKING: # pragma: no cover L20-22
+flask/src/flask/testing.py#3 code from .app import Flask L24-24
+flask/src/flask/testing.py#4 class class EnvironBuilder(werkzeug.test.EnvironBuilder): L27-94 // An :class:`~werkzeug.test.EnvironBuilder`, that takes defaults from the application.
+  flask/src/flask/testing.py#5 fn def __init__( L49-86
+  flask/src/flask/testing.py#6 fn def json_dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L88-94 // Serialize ``obj`` to a JSON-formatted string.
+flask/src/flask/testing.py#7 code _werkzeug_version = "" L97-97
+flask/src/flask/testing.py#8 fn def _get_werkzeug_version() -> str: L100-106
+flask/src/flask/testing.py#9 class class FlaskClient(Client): L109-262 // Works like a regular Werkzeug test client, with additional behavior for Flask.
+  flask/src/flask/testing.py#10 fn def __init__(self, *args: t.Any, **kwargs: t.Any) -> None: L125-133
+  flask/src/flask/testing.py#11 fn def session_transaction( L135-183 // When used in combination with a ``with`` statement this opens a session transaction.
+  flask/src/flask/testing.py#12 fn def _copy_environ(self, other: WSGIEnvironment) -> WSGIEnvironment: L185-191
+  flask/src/flask/testing.py#13 fn def _request_from_builder_args( L193-202
+  flask/src/flask/testing.py#14 fn def open( L204-247
+  flask/src/flask/testing.py#15 fn def __enter__(self) -> FlaskClient: L249-253
+  flask/src/flask/testing.py#16 fn def __exit__( L255-262
+flask/src/flask/testing.py#17 class class FlaskCliRunner(CliRunner): L265-298 // A :class:`~click.testing.CliRunner` for testing a Flask app's CLI commands.
+  flask/src/flask/testing.py#18 fn def __init__(self, app: Flask, **kwargs: t.Any) -> None: L271-273
+  flask/src/flask/testing.py#19 fn def invoke( # type: ignore L275-298 // Invokes a CLI command in an isolated environment.
+flask/examples/javascript/js_example/__init__.py#1 code from flask import Flask L1-1
+flask/examples/javascript/js_example/__init__.py#2 code app = Flask(__name__) L3-3
+flask/examples/javascript/js_example/__init__.py#3 code from js_example import views # noqa: F401 L5-5
+flask/src/flask/typing.py#1 code from __future__ import annotations L1-1
+flask/src/flask/typing.py#2 code import collections.abc as cabc L3-4
+flask/src/flask/typing.py#3 code if t.TYPE_CHECKING: # pragma: no cover L6-9
+  flask/src/flask/typing.py#4 code from _typeshed.wsgi import WSGIApplication # noqa: F401 L7-9
+flask/src/flask/typing.py#5 code ResponseValue = t.Union[ L11-23 // The possible types that are directly convertible or are a Response object.
+  flask/src/flask/typing.py#6 text "Response", L13-22
+flask/src/flask/typing.py#7 code HeaderValue = str | list[str] | tuple[str, ...] L25-26 // the possible types for an individual HTTP header
+flask/src/flask/typing.py#8 code HeadersValue = t.Union[ L28-33 // the possible types for HTTP headers
+  flask/src/flask/typing.py#9 text "Headers", L30-32
+flask/src/flask/typing.py#10 code ResponseReturnValue = t.Union[ L35-42 // The possible types returned by a route function.
+  flask/src/flask/typing.py#11 text ResponseValue, L37-41
+flask/src/flask/typing.py#12 code ResponseClass = t.TypeVar("ResponseClass", bound="Response") L44-47 // Allow any subclass of werkzeug.Response, such as the one from Flask, as a callback argument.
+flask/src/flask/typing.py#13 code AppOrBlueprintKey = str | None # The App key is None, whereas blueprints are named L49-49
+flask/src/flask/typing.py#14 code AfterRequestCallable = ( L50-53
+  flask/src/flask/typing.py#15 text t.Callable[[ResponseClass], ResponseClass] L51-52
+flask/src/flask/typing.py#16 code BeforeFirstRequestCallable = t.Callable[[], None] | t.Callable[[], t.Awaitable[None]] L54-54
+flask/src/flask/typing.py#17 code BeforeRequestCallable = ( L55-58
+  flask/src/flask/typing.py#18 text t.Callable[[], ResponseReturnValue | None] L56-57
+flask/src/flask/typing.py#19 code ShellContextProcessorCallable = t.Callable[[], dict[str, t.Any]] L59-59
+flask/src/flask/typing.py#20 code TeardownCallable = ( L60-63
+  flask/src/flask/typing.py#21 text t.Callable[[BaseException | None], None] L61-62
+flask/src/flask/typing.py#22 code TemplateContextProcessorCallable = ( L64-66
+  flask/src/flask/typing.py#23 text t.Callable[[], dict[str, t.Any]] | t.Callable[[], t.Awaitable[dict[str, t.Any]]] L65-65
+flask/src/flask/typing.py#24 code TemplateFilterCallable = t.Callable[..., t.Any] L67-71
+flask/src/flask/typing.py#25 code ErrorHandlerCallable = ( L73-82 // This should take Exception, but that either breaks typing the argument with a specific exception, or decorating multiple times with different exceptions (and using a union type on the argument).
+  flask/src/flask/typing.py#26 text t.Callable[[t.Any], ResponseReturnValue] L80-81
+flask/src/flask/typing.py#27 code RouteCallable = ( L84-87
+  flask/src/flask/typing.py#28 text t.Callable[..., ResponseReturnValue] L85-86
+flask/tests/test_user_error_handler.py#1 imports import pytest L1-7
+flask/tests/test_user_error_handler.py#2 fn def test_error_handler_no_match(app, client): L10-58
+  flask/tests/test_user_error_handler.py#3 class class CustomException(Exception): L11-12
+  flask/tests/test_user_error_handler.py#4 fn def custom_exception_handler(e): L14-17
+  flask/tests/test_user_error_handler.py#5 fn def handle_500(e): L29-36
+  flask/tests/test_user_error_handler.py#6 fn def custom_test(): L43-45
+  flask/tests/test_user_error_handler.py#7 fn def key_error(): L47-49
+  flask/tests/test_user_error_handler.py#8 fn def do_abort(): L51-53
+flask/tests/test_user_error_handler.py#9 fn def test_error_handler_subclass(app): L61-97
+  flask/tests/test_user_error_handler.py#10 class class ParentException(Exception): L62-63
+  flask/tests/test_user_error_handler.py#11 class class ChildExceptionUnregistered(ParentException): L65-66
+  flask/tests/test_user_error_handler.py#12 class class ChildExceptionRegistered(ParentException): L68-69
+  flask/tests/test_user_error_handler.py#13 fn def parent_exception_handler(e): L71-74
+  flask/tests/test_user_error_handler.py#14 fn def child_exception_handler(e): L76-79
+  flask/tests/test_user_error_handler.py#15 fn def parent_test(): L81-83
+  flask/tests/test_user_error_handler.py#16 fn def unregistered_test(): L85-87
+  flask/tests/test_user_error_handler.py#17 fn def registered_test(): L89-91
+flask/tests/test_user_error_handler.py#18 fn def test_error_handler_http_subclass(app): L100-133
+  flask/tests/test_user_error_handler.py#19 class class ForbiddenSubclassRegistered(Forbidden): L101-102
+  flask/tests/test_user_error_handler.py#20 class class ForbiddenSubclassUnregistered(Forbidden): L104-105
+  flask/tests/test_user_error_handler.py#21 fn def code_exception_handler(e): L107-110
+  flask/tests/test_user_error_handler.py#22 fn def subclass_exception_handler(e): L112-115
+  flask/tests/test_user_error_handler.py#23 fn def forbidden_test(): L117-119
+  flask/tests/test_user_error_handler.py#24 fn def registered_test(): L121-123
+  flask/tests/test_user_error_handler.py#25 fn def unregistered_test(): L125-127
+flask/tests/test_user_error_handler.py#26 fn def test_error_handler_blueprint(app): L136-160
+  flask/tests/test_user_error_handler.py#27 fn def bp_exception_handler(e): L139-141
+  flask/tests/test_user_error_handler.py#28 fn def bp_test(): L143-145
+  flask/tests/test_user_error_handler.py#29 fn def app_exception_handler(e): L147-149
+  flask/tests/test_user_error_handler.py#30 fn def app_test(): L151-153
+flask/tests/test_user_error_handler.py#31 fn def test_default_error_handler(): L163-214
+  flask/tests/test_user_error_handler.py#32 fn def bp_exception_handler(e): L166-170
+  flask/tests/test_user_error_handler.py#33 fn def bp_forbidden_handler(e): L172-175
+  flask/tests/test_user_error_handler.py#34 fn def bp_registered_test(): L177-179
+  flask/tests/test_user_error_handler.py#35 fn def bp_forbidden_test(): L181-183
+  flask/tests/test_user_error_handler.py#36 fn def catchall_exception_handler(e): L187-191
+  flask/tests/test_user_error_handler.py#37 fn def catchall_forbidden_handler(e): L193-196
+  flask/tests/test_user_error_handler.py#38 fn def forbidden(): L198-200
+  flask/tests/test_user_error_handler.py#39 fn def slash(): L202-204
+flask/tests/test_user_error_handler.py#40 class class TestGenericHandlers: L217-295 // Test how very generic handlers are dispatched to.
+  flask/tests/test_user_error_handler.py#41 class class Custom(Exception): L220-221
+  flask/tests/test_user_error_handler.py#42 fn def app(self, app): L223-242
+  flask/tests/test_user_error_handler.py#47 fn def report_error(self, e): L244-250
+  flask/tests/test_user_error_handler.py#48 fn def test_handle_class_or_code(self, app, client, to_handle): L252-267 // ``InternalServerError`` and ``500`` are aliases, they should have the same behavior.
+  flask/tests/test_user_error_handler.py#50 fn def test_handle_generic_http(self, app, client): L269-281 // ``HTTPException`` should only receive ``HTTPException`` subclasses.
+  flask/tests/test_user_error_handler.py#52 fn def test_handle_generic(self, app, client): L283-295 // Generic ``Exception`` will handle all exceptions directly, including ``HTTPExceptions``.

@@ -1,0 +1,58 @@
+{
+ "qid": "e6-42",
+ "split": "test",
+ "type": "where",
+ "query": "Where is zbtScanReverse defined?",
+ "gt": "redis/src/zset_btree.c#230",
+ "tokens": {
+  "outline": 34696.0,
+  "ctags": 13454.0,
+  "first50": 4227.5,
+  "whole": 235539.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/zset_btree.c#230",
+   "redis/src/zset_btree.c#220",
+   "redis/src/defrag.c#19",
+   "redis/src/defrag.c#86",
+   "redis/src/zset_btree.c#218"
+  ],
+  "ctags": [
+   "redis/src/zset_btree.c#230",
+   "redis/src/zset_btree.c#143",
+   "redis/src/zset_btree.c#218",
+   "redis/src/zset_btree.c#9",
+   "redis/src/zset_btree.c#60"
+  ],
+  "first50": [
+   "redis/src/zset_btree.c#4",
+   "redis/src/rax.h#4",
+   "redis/src/dict.c#2",
+   "redis/src/dict.c#3",
+   "redis/src/defrag.c#6"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

@@ -1,0 +1,58 @@
+{
+ "qid": "e6-12",
+ "split": "test",
+ "type": "how",
+ "query": "How does Flask register a URL route on the app?",
+ "gt": "flask/src/flask/sansio/scaffold.py#26",
+ "tokens": {
+  "outline": 4575.5,
+  "ctags": 2033.2,
+  "first50": 2687.0,
+  "whole": 19823.0
+ },
+ "top": {
+  "outline": [
+   "flask/src/flask/sansio/scaffold.py#24",
+   "flask/src/flask/sessions.py#16",
+   "flask/src/flask/sansio/scaffold.py#14",
+   "flask/src/flask/sansio/scaffold.py#33",
+   "flask/src/flask/sessions.py#24"
+  ],
+  "ctags": [
+   "flask/examples/celery/make_celery.py#2",
+   "flask/src/flask/sessions.py#8",
+   "flask/src/flask/sansio/scaffold.py#4",
+   "flask/src/flask/sansio/scaffold.py#24",
+   "flask/src/flask/sansio/scaffold.py#37"
+  ],
+  "first50": [
+   "flask/src/flask/sansio/scaffold.py#4",
+   "flask/examples/tutorial/flaskr/blog.py#3",
+   "flask/src/flask/json/provider.py#4",
+   "flask/examples/tutorial/flaskr/blog.py#1",
+   "flask/tests/conftest.py#2"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

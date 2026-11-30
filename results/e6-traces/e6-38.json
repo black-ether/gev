@@ -1,0 +1,58 @@
+{
+ "qid": "e6-38",
+ "split": "test",
+ "type": "where",
+ "query": "Where is parseSimpleString defined?",
+ "gt": "redis/src/resp_parser.c#5",
+ "tokens": {
+  "outline": 7354.5,
+  "ctags": 4258.0,
+  "first50": 5648.2,
+  "whole": 41544.0
+ },
+ "top": {
+  "outline": [
+   "redis/src/resp_parser.c#5",
+   "redis/src/util.c#62",
+   "redis/src/function_lua.c#4",
+   "redis/src/resp_parser.c#9",
+   "redis/src/resp_parser.c#17"
+  ],
+  "ctags": [
+   "redis/src/resp_parser.c#5",
+   "redis/src/resp_parser.c#9",
+   "redis/src/util.c#29",
+   "redis/src/util.c#41",
+   "redis/src/util.c#21"
+  ],
+  "first50": [
+   "redis/tests/modules/cmdintrospection.c#3",
+   "redis/src/function_lua.c#4",
+   "redis/src/resp_parser.c#4",
+   "redis/src/resp_parser.c#2",
+   "redis/src/monotonic.h#6"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

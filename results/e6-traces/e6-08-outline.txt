@@ -1,0 +1,121 @@
+Query: Where is context_processor defined?
+
+flask/src/flask/sansio/scaffold.py#1 imports from __future__ import annotations L1-19
+flask/src/flask/sansio/scaffold.py#2 code if t.TYPE_CHECKING: # pragma: no cover L21-22
+flask/src/flask/sansio/scaffold.py#3 code # a singleton sentinel value for parameter defaults L24-25
+flask/src/flask/sansio/scaffold.py#4 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L27-39
+flask/src/flask/sansio/scaffold.py#5 fn def setupmethod(f: F) -> F: L42-49
+  flask/src/flask/sansio/scaffold.py#6 fn def wrapper_func(self: Scaffold, *args: t.Any, **kwargs: t.Any) -> t.Any: L45-47
+flask/src/flask/sansio/scaffold.py#7 class class Scaffold: L52-706 // Common behavior shared between :class:`~flask.Flask` and :class:`~flask.blueprints.Blueprint`.
+  flask/src/flask/sansio/scaffold.py#8 fn def __init__( L75-215
+  flask/src/flask/sansio/scaffold.py#9 fn def __repr__(self) -> str: L217-218
+  flask/src/flask/sansio/scaffold.py#10 fn def _check_setup_finished(self, f_name: str) -> None: L220-221
+  flask/src/flask/sansio/scaffold.py#11 fn def static_folder(self) -> str | None: L223-231 // The absolute path to the configured static folder.
+  flask/src/flask/sansio/scaffold.py#12 fn def static_folder(self, value: str | os.PathLike[str] | None) -> None: L233-238
+  flask/src/flask/sansio/scaffold.py#13 fn def has_static_folder(self) -> bool: L240-246 // ``True`` if :attr:`static_folder` is set.
+  flask/src/flask/sansio/scaffold.py#14 fn def static_url_path(self) -> str | None: L248-262 // The URL prefix that the static route will be accessible from.
+  flask/src/flask/sansio/scaffold.py#15 fn def static_url_path(self, value: str | None) -> None: L264-269
+  flask/src/flask/sansio/scaffold.py#16 fn def jinja_loader(self) -> BaseLoader | None: L271-282 // The Jinja loader for this object's templates.
+  flask/src/flask/sansio/scaffold.py#17 fn def _method_route( L284-293
+  flask/src/flask/sansio/scaffold.py#18 fn def get(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L295-301 // Shortcut for :meth:`route` with ``methods=["GET"]``.
+  flask/src/flask/sansio/scaffold.py#19 fn def query(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L303-309 // Shortcut for :meth:`route` with ``methods=["QUERY"]``.
+  flask/src/flask/sansio/scaffold.py#20 fn def post(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L311-317 // Shortcut for :meth:`route` with ``methods=["POST"]``.
+  flask/src/flask/sansio/scaffold.py#21 fn def put(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L319-325 // Shortcut for :meth:`route` with ``methods=["PUT"]``.
+  flask/src/flask/sansio/scaffold.py#22 fn def delete(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L327-333 // Shortcut for :meth:`route` with ``methods=["DELETE"]``.
+  flask/src/flask/sansio/scaffold.py#23 fn def patch(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L335-341 // Shortcut for :meth:`route` with ``methods=["PATCH"]``.
+  flask/src/flask/sansio/scaffold.py#24 fn def route(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L343-373 // Decorate a view function to register it with the given URL rule and options.
+  flask/src/flask/sansio/scaffold.py#26 fn def add_url_rule( L375-441 // Register a rule for routing incoming requests and building URLs.
+  flask/src/flask/sansio/scaffold.py#27 fn def endpoint(self, endpoint: str) -> t.Callable[[F], F]: L443-465 // Decorate a view function to register it for the given endpoint.
+  flask/src/flask/sansio/scaffold.py#29 fn def before_request(self, f: T_before_request) -> T_before_request: L467-492 // Register a function to run before each request.
+  flask/src/flask/sansio/scaffold.py#30 fn def after_request(self, f: T_after_request) -> T_after_request: L494-513 // Register a function to run after each request to this object.
+  flask/src/flask/sansio/scaffold.py#31 fn def teardown_request(self, f: T_teardown) -> T_teardown: L515-547 // Register a function to be called when the request context is popped.
+  flask/src/flask/sansio/scaffold.py#32 fn def context_processor( L549-564 // Registers a template context processor function.
+  flask/src/flask/sansio/scaffold.py#33 fn def url_value_preprocessor( L566-589 // Register a URL value preprocessor function for all view functions in the application.
+  flask/src/flask/sansio/scaffold.py#34 fn def url_defaults(self, f: T_url_defaults) -> T_url_defaults: L591-603 // Callback function for URL defaults for all view functions of the application.
+  flask/src/flask/sansio/scaffold.py#35 fn def errorhandler( L605-647 // Register a function to handle errors by code or exception class.
+  flask/src/flask/sansio/scaffold.py#37 fn def register_error_handler( L649-662 // Alternative error attach function to the :meth:`errorhandler` decorator that is more straightforward to use for non decorator usage.
+  flask/src/flask/sansio/scaffold.py#38 fn def _get_exc_class_and_code( L664-706 // Get the exception class being handled.
+flask/src/flask/sansio/scaffold.py#39 fn def _endpoint_from_view_func(view_func: ft.RouteCallable) -> str: L709-714 // Internal helper that returns the default endpoint for a given function.
+flask/src/flask/sansio/scaffold.py#40 fn def _find_package_path(import_name: str) -> str: L717-759 // Find the path that contains the package or module.
+flask/src/flask/sansio/scaffold.py#41 fn def find_package(import_name: str) -> tuple[str | None, str]: L762-800 // Find the prefix that a package is installed under, and the path that it would be imported from.
+flask/examples/tutorial/tests/conftest.py#1 imports import os L1-8
+flask/examples/tutorial/tests/conftest.py#2 code # read in SQL for populating test data L10-12
+flask/examples/tutorial/tests/conftest.py#3 fn def app(): L15-32 // Create and configure a new app instance for each test.
+flask/examples/tutorial/tests/conftest.py#4 fn def client(app): L35-38 // A test client for the app.
+flask/examples/tutorial/tests/conftest.py#5 fn def runner(app): L41-44 // A test runner for the app's Click commands.
+flask/examples/tutorial/tests/conftest.py#6 class class AuthActions: L47-57
+  flask/examples/tutorial/tests/conftest.py#7 fn def __init__(self, client): L48-49
+  flask/examples/tutorial/tests/conftest.py#8 fn def login(self, username="test", password="test"): L51-54
+  flask/examples/tutorial/tests/conftest.py#9 fn def logout(self): L56-57
+flask/examples/tutorial/tests/conftest.py#10 fn def auth(client): L60-62
+flask/tests/test_apps/blueprintapp/apps/admin/__init__.py#1 imports from flask import Blueprint L1-2
+flask/tests/test_apps/blueprintapp/apps/admin/__init__.py#2 code admin = Blueprint( L4-10
+flask/tests/test_apps/blueprintapp/apps/admin/__init__.py#3 fn def index(): L13-15
+flask/tests/test_apps/blueprintapp/apps/admin/__init__.py#4 fn def index2(): L18-20
+flask/src/flask/ctx.py#1 imports from __future__ import annotations L1-15
+flask/src/flask/ctx.py#2 code if t.TYPE_CHECKING: L17-19
+flask/src/flask/ctx.py#3 code from .app import Flask L21-23
+flask/src/flask/ctx.py#4 code # a singleton sentinel value for parameter defaults L26-27
+flask/src/flask/ctx.py#5 class class _AppCtxGlobals: L30-115 // A plain object.
+  flask/src/flask/ctx.py#6 fn def __getattr__(self, name: str) -> t.Any: L53-57
+  flask/src/flask/ctx.py#7 fn def __setattr__(self, name: str, value: t.Any) -> None: L59-60
+  flask/src/flask/ctx.py#8 fn def __delattr__(self, name: str) -> None: L62-66
+  flask/src/flask/ctx.py#9 fn def get(self, name: str, default: t.Any | None = None) -> t.Any: L68-77 // Get an attribute by name, or a default value.
+  flask/src/flask/ctx.py#10 fn def pop(self, name: str, default: t.Any = _sentinel) -> t.Any: L79-91 // Get and remove an attribute by name.
+  flask/src/flask/ctx.py#11 fn def setdefault(self, name: str, default: t.Any = None) -> t.Any: L93-103 // Get the value of an attribute if it is present, otherwise set and return a default value.
+  flask/src/flask/ctx.py#12 fn def __contains__(self, item: str) -> bool: L105-106
+  flask/src/flask/ctx.py#13 fn def __iter__(self) -> t.Iterator[str]: L108-109
+  flask/src/flask/ctx.py#14 fn def __repr__(self) -> str: L111-115
+flask/src/flask/ctx.py#15 fn def after_this_request( L118-148 // Decorate a function to run after the current request.
+flask/src/flask/ctx.py#16 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L151-151
+flask/src/flask/ctx.py#17 fn def copy_current_request_context(f: F) -> F: L154-206 // Decorate a function to run inside the current request context.
+  flask/src/flask/ctx.py#18 fn def wrapper(*args: t.Any, **kwargs: t.Any) -> t.Any: L201-204
+flask/src/flask/ctx.py#19 fn def has_request_context() -> bool: L209-232 // Test if an app context is active and if it has request information.
+flask/src/flask/ctx.py#20 fn def has_app_context() -> bool: L235-257 // Test if an app context is active.
+flask/src/flask/ctx.py#21 class class AppContext: L260-525 // An app context contains information about an app, and about the request when handling a request.
+  flask/src/flask/ctx.py#22 fn def __init__( L300-337
+  flask/src/flask/ctx.py#23 fn def from_environ(cls, app: Flask, environ: WSGIEnvironment, /) -> te.Self: L339-348 // Create an app context with request data from the given WSGI environ.
+  flask/src/flask/ctx.py#24 fn def has_request(self) -> bool: L350-353 // True if this context was created with request data.
+  flask/src/flask/ctx.py#25 fn def copy(self) -> te.Self: L355-368 // Create a new context with the same data objects as this context.
+  flask/src/flask/ctx.py#26 fn def request(self) -> Request: L370-379 // The request object associated with this context.
+  flask/src/flask/ctx.py#27 fn def _get_session(self) -> SessionMixin: L381-393 // Open the session if it is not already open for this request context.
+  flask/src/flask/ctx.py#28 fn def session(self) -> SessionMixin: L395-403 // The session object associated with this context.
+  flask/src/flask/ctx.py#29 fn def match_request(self) -> None: L405-414 // Apply routing to the current request, storing either the matched endpoint and args, or a routing exception.
+  flask/src/flask/ctx.py#30 fn def push(self) -> None: L416-444 // Push this context so that it is the active context.
+  flask/src/flask/ctx.py#31 fn def pop(self, exc: BaseException | None = None) -> None: L446-504 // Pop this context so that it is no longer the active context.
+  flask/src/flask/ctx.py#32 fn def __enter__(self) -> te.Self: L506-508
+  flask/src/flask/ctx.py#33 fn def __exit__( L510-516
+  flask/src/flask/ctx.py#34 fn def __repr__(self) -> str: L518-525
+flask/src/flask/ctx.py#35 fn def __getattr__(name: str) -> t.Any: L528-540
+flask/tests/test_apps/helloworld/hello.py#1 imports from flask import Flask L1-1
+flask/tests/test_apps/helloworld/hello.py#2 code app = Flask(__name__) L3-3
+flask/tests/test_apps/helloworld/hello.py#3 fn def hello(): L6-8
+flask/tests/test_logging.py#1 imports import logging L1-9
+flask/tests/test_logging.py#2 fn def reset_logging(pytestconfig): L12-33
+flask/tests/test_logging.py#3 fn def test_logger(app): L36-39
+flask/tests/test_logging.py#4 fn def test_logger_debug(app): L42-45
+flask/tests/test_logging.py#5 fn def test_existing_handler(app): L48-51
+flask/tests/test_logging.py#6 fn def test_wsgi_errors_stream(app, client): L54-67
+  flask/tests/test_logging.py#7 fn def index(): L55-58
+flask/tests/test_logging.py#8 fn def test_has_level_handler(): L70-83
+flask/tests/test_logging.py#9 fn def test_log_view_exception(app, client): L86-98
+  flask/tests/test_logging.py#10 fn def index(): L87-89
+flask/src/flask/__main__.py#1 code from .cli import main L1-1
+flask/src/flask/__main__.py#2 text main() L3-3
+flask/tests/test_request.py#1 imports from __future__ import annotations L1-6
+flask/tests/test_request.py#2 fn def test_max_content_length(app: Flask, client: FlaskClient) -> None: L9-22
+  flask/tests/test_request.py#3 fn def index(): L12-15
+  flask/tests/test_request.py#4 fn def catcher(error): L17-19
+flask/tests/test_request.py#5 fn def test_limit_config(app: Flask): L25-54
+flask/tests/test_request.py#6 fn def test_trusted_hosts_config(app: Flask) -> None: L57-70
+  flask/tests/test_request.py#7 fn def index() -> str: L60-62
+flask/src/flask/views.py#1 imports from __future__ import annotations L1-7
+flask/src/flask/views.py#2 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L9-9
+flask/src/flask/views.py#3 code http_method_funcs = frozenset( L11-13
+flask/src/flask/views.py#4 class class View: L16-135 // Subclass this class and override :meth:`dispatch_request` to create a generic class-based view.
+  flask/src/flask/views.py#5 fn def dispatch_request(self) -> ft.ResponseReturnValue: L78-83 // The actual view function behavior.
+  flask/src/flask/views.py#6 fn def as_view( L85-135 // Convert the class into a view function that can be registered for a route.
+flask/src/flask/views.py#9 class class MethodView(View): L138-191 // Dispatches request methods to the corresponding instance methods.
+  flask/src/flask/views.py#10 fn def __init_subclass__(cls, **kwargs: t.Any) -> None: L165-180
+  flask/src/flask/views.py#11 fn def dispatch_request(self, **kwargs: t.Any) -> ft.ResponseReturnValue: L182-191
+flask/src/flask/__init__.py#1 code from . import json as json L1-39

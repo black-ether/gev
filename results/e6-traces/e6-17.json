@@ -1,0 +1,58 @@
+{
+ "qid": "e6-17",
+ "split": "test",
+ "type": "how",
+ "query": "How does Redis save an RDB snapshot in the background?",
+ "gt": "redis/src/rdb.c#70",
+ "tokens": {
+  "outline": 23327.0,
+  "ctags": 9263.5,
+  "first50": 4055.5,
+  "whole": 186572.5
+ },
+ "top": {
+  "outline": [
+   "redis/src/rdb.c#140",
+   "redis/src/rdb.c#136",
+   "redis/src/rdb.c#70",
+   "redis/src/rdb.c#138",
+   "redis/src/rdb.c#139"
+  ],
+  "ctags": [
+   "redis/src/rdb.c#70",
+   "redis/src/rdb.c#140",
+   "redis/src/rdb.c#138",
+   "redis/src/rdb.c#139",
+   "redis/src/rdb.c#69"
+  ],
+  "first50": [
+   "redis/src/rdb.c#4",
+   "redis/src/sparsearray.c#6",
+   "redis/src/rdb.c#3",
+   "redis/src/script_lua.h#3",
+   "redis/src/rdb.c#5"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}
