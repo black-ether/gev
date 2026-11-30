@@ -286,10 +286,18 @@ fn tier_flag_treesitter_works_and_profile_notices() {
     assert_eq!(o.status.code(), Some(0));
     assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
     assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
-    // The profile tier is P3: still a notice plus a generic fallback.
+    // P3: the profile tier is implemented — no notice, tier is
+    // profile.
     let o = run(&["--tier", "profile", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
-    assert!(stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    // `--tier profile` on a language with no profile notes it once
+    // and falls back to generic.
+    let g2 = d.write("c.json", "{\"a\": 1}\n");
+    let o = run(&["--tier", "profile", g2.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("has no profile for 'json'"), "{}", stderr(&o));
     assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
     // `--tier generic` is explicit and silent.
     let o = run(&["--tier", "generic", f.to_str().unwrap()]);
@@ -465,11 +473,13 @@ fn broken_pipe_exits_quietly_not_panic() {
         .spawn()
         .unwrap();
     // Read one line, then close the pipe: the child must exit
-    // quietly (0), not panic on EPIPE (101).
+    // quietly (0), not panic on EPIPE (101). The header tier is
+    // profile here: 2,000 single-line fns yield zero tier-1
+    // sections, so the tier-1 fallback routes to the Rust profile.
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert!(line.contains("tier=generic"));
+    assert!(line.contains("tier=profile"));
     drop(reader);
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0), "exit was {status:?}");
@@ -513,4 +523,64 @@ fn outline_fixtures_do_not_error() {
         assert_eq!(o.status.code(), Some(0), "{rel}: {}", stderr(&o));
         assert!(stdout(&o).contains("[1]"), "{rel}: {}", stdout(&o));
     }
+}
+
+#[test]
+fn profile_dir_loads_custom_profile_and_skips_malformed() {
+    let d = TempDir::new("profiledir");
+    let pdir = d.path.join("profiles");
+    fs::create_dir_all(&pdir).unwrap();
+    fs::write(
+        pdir.join("klingon.toml"),
+        "id = \"klingon\"\nextensions = [\"klingon\"]\nblock_style = \"braces\"\n[[declaration]]\nkind = \"fn\"\npattern = \"^Qapla' (?P<name>[A-Za-z]+)\"\nname_group = \"name\"\n",
+    )
+    .unwrap();
+    fs::write(pdir.join("broken.toml"), "id = \n").unwrap();
+    let f = d.write("a.klingon", "Qapla' greet {\n    print 1;\n}\n");
+    let o = Command::new(rrg_bin())
+        .args(["--tier", "profile", "--profile-dir", pdir.to_str().unwrap(), f.to_str().unwrap()])
+        .output()
+        .expect("rrg binary must run");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    // Malformed profile is reported on stderr and skipped, no panic.
+    assert!(stderr(&o).contains("skipping malformed profile"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("broken.toml"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("Qapla' greet {"), "{}", stdout(&o));
+}
+
+#[test]
+fn user_profile_dir_loads_profiles() {
+    // A fake HOME with .config/rrg/profiles/klingon.toml; the child
+    // process inherits only this HOME, so the real home is untouched.
+    let d = TempDir::new("userprofiles");
+    let home = d.path.join("home");
+    let pdir = home.join(".config").join("rrg").join("profiles");
+    fs::create_dir_all(&pdir).unwrap();
+    fs::write(
+        pdir.join("klingon.toml"),
+        "id = \"klingon\"\nextensions = [\"klingon\"]\nblock_style = \"braces\"\n[[declaration]]\nkind = \"fn\"\npattern = \"^Qapla' (?P<name>[A-Za-z]+)\"\nname_group = \"name\"\n",
+    )
+    .unwrap();
+    let f = d.write("a.klingon", "Qapla' greet {\n    print 1;\n}\n");
+    let o = Command::new(rrg_bin())
+        .env("HOME", &home)
+        .args(["--tier", "profile", f.to_str().unwrap()])
+        .output()
+        .expect("rrg binary must run");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+}
+
+#[test]
+fn auto_tier_uses_profile_for_perl_and_treesitter_for_rust() {
+    let d = TempDir::new("autotier");
+    let pl = d.write("a.pl", "sub greet {\n    print 1;\n}\n");
+    let o = run(&[pl.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("sub greet {"), "{}", stdout(&o));
+    let rs = d.write("a.rs", "fn a() {\n    x();\n}\n");
+    let o = run(&[rs.to_str().unwrap()]);
+    assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
 }

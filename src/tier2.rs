@@ -1615,14 +1615,14 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn embedded_profiles_load_all_nineteen() {
+    fn embedded_profiles_load_all_eighteen() {
         let set = embedded_profiles();
         assert!(set.errors.is_empty(), "embedded profile errors: {:?}", set.errors);
         assert_eq!(
             set.ids(),
             vec![
                 "c", "clojure", "cpp", "dockerfile", "go", "hcl", "java", "javascript",
-                "julia", "kotlin", "make", "markdown", "perl", "protobuf", "python",
+                "julia", "kotlin", "make", "perl", "protobuf", "python",
                 "ruby", "rust", "shell", "typescript",
             ]
         );
@@ -1805,6 +1805,37 @@ mod tests {
     }
 
     #[test]
+    fn headings_style_nests_by_level() {
+        let toml = r#"
+id = "md-test"
+extensions = ["md"]
+block_style = "headings"
+[[declaration]]
+kind = "heading"
+pattern = '^(?P<name>#{1,6})\s+.*$'
+name_group = "name"
+level_group = "name"
+"#;
+        let profile = CompiledProfile::compile(toml).unwrap();
+        let src = "# Title\n\nintro\n\n## One\n\nbody one\n\n### Deep\n\ndeep body\n\n## Two\n\nbody two\n";
+        let o = outline_profile(src, &profile, &opts("md-test"));
+        check_ok(&o, src);
+        assert_eq!(o.tier, Tier::Profile);
+        assert_eq!(o.sections.len(), 1);
+        assert_eq!(o.sections[0].description, "# Title");
+        assert_eq!((o.sections[0].start_line, o.sections[0].end_line), (1, 15));
+        let subs: Vec<&Section> =
+            o.sections[0].children.iter().filter(|s| s.kind == "heading").collect();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].description, "## One");
+        assert_eq!(subs[1].description, "## Two");
+        let deep: Vec<&Section> =
+            subs[0].children.iter().filter(|s| s.kind == "heading").collect();
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0].description, "### Deep");
+    }
+
+    #[test]
     fn tags_style_matches_open_and_close_tags() {
         let toml = r#"
 id = "html-test"
@@ -1924,7 +1955,6 @@ name_group = "name"
         ("dockerfile", "Dockerfile", &["instruction"], "RUN cargo fetch"),
         ("hcl", "sample.tf", &["block"], "resource \"aws_s3_bucket\" \"data\" {"),
         ("protobuf", "sample.proto", &["message", "service", "rpc"], "rpc Greet(GreetRequest)"),
-        ("markdown", "sample.md", &["heading"], "# Project Notes"),
     ];
 
     #[test]

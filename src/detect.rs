@@ -40,10 +40,16 @@ pub enum LangKind {
 }
 
 fn detected(lang: &str, kind: LangKind) -> Detected {
-    // P2: the tier a language gets under `--tier auto` is the
-    // tree-sitter tier when a grammar is linked for it, else the
-    // generic tier (profiles land in P3).
-    let tier = if crate::tier1::has_grammar(lang) { Tier::Treesitter } else { Tier::Generic };
+    // P3: the tier a language gets under `--tier auto` is the
+    // tree-sitter tier when a grammar is linked for it, the profile
+    // tier when a TOML profile exists for it, else the generic tier.
+    let tier = if crate::tier1::has_grammar(lang) {
+        Tier::Treesitter
+    } else if crate::tier2::embedded_profiles().has_profile(lang) {
+        Tier::Profile
+    } else {
+        Tier::Generic
+    };
     Detected { lang: lang.to_string(), kind, tier }
 }
 
@@ -57,7 +63,8 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
             LangKind::Grammar
         }
         "json" | "yaml" | "toml" | "markdown" | "sql" | "html" | "css" | "make" | "xml"
-        | "ini" | "dockerfile" | "cmake" | "text" => LangKind::ProfileOnly,
+        | "ini" | "dockerfile" | "cmake" | "text" | "julia" | "hcl" | "terraform"
+        | "protobuf" | "graphql" => LangKind::ProfileOnly,
         _ => return None,
     };
     // Canonical id is the input itself (already lowercased, matches the
@@ -100,6 +107,11 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "dockerfile" => "dockerfile",
         "cmake" => "cmake",
         "text" => "text",
+        "julia" => "julia",
+        "terraform" => "hcl",
+        "hcl" => "hcl",
+        "protobuf" => "protobuf",
+        "graphql" => "graphql",
         _ => unreachable!(),
     };
     Some((canonical, kind))
@@ -143,6 +155,10 @@ fn from_extension(ext: &str) -> Option<Detected> {
         "ex" | "exs" => ("elixir", LangKind::Grammar),
         "erl" | "hrl" => ("erlang", LangKind::Grammar),
         "clj" | "cljs" | "edn" => ("clojure", LangKind::Grammar),
+        "jl" => ("julia", LangKind::ProfileOnly),
+        "tf" | "tfvars" | "hcl" => ("hcl", LangKind::ProfileOnly),
+        "proto" => ("protobuf", LangKind::ProfileOnly),
+        "graphql" | "gql" => ("graphql", LangKind::ProfileOnly),
         "json" | "jsonc" | "ipynb" => ("json", LangKind::ProfileOnly),
         "yaml" | "yml" => ("yaml", LangKind::ProfileOnly),
         "toml" => ("toml", LangKind::ProfileOnly),
@@ -203,6 +219,7 @@ fn shebang_lang(first_line: &str) -> Option<Detected> {
         b if b.starts_with("deno") => ("typescript", LangKind::Grammar),
         b if b.starts_with("ruby") => ("ruby", LangKind::Grammar),
         b if b.starts_with("perl") => ("perl", LangKind::Grammar),
+        b if b.starts_with("julia") => ("julia", LangKind::ProfileOnly),
         b if b.starts_with("php") => ("php", LangKind::Grammar),
         b if b.starts_with("lua") => ("lua", LangKind::Grammar),
         b if b.starts_with("Rscript") => ("r", LangKind::Grammar),
@@ -323,6 +340,10 @@ mod tests {
             ("a.html", "html", LangKind::ProfileOnly),
             ("a.css", "css", LangKind::ProfileOnly),
             ("a.txt", "text", LangKind::ProfileOnly),
+            ("a.jl", "julia", LangKind::ProfileOnly),
+            ("a.tf", "hcl", LangKind::ProfileOnly),
+            ("a.proto", "protobuf", LangKind::ProfileOnly),
+            ("a.graphql", "graphql", LangKind::ProfileOnly),
         ];
         for (path, lang, kind) in cases {
             let d = detect(path);
@@ -380,6 +401,21 @@ mod tests {
             "yaml"
         );
         assert_eq!(detect_with_content("data", "just some prose\n").lang, "unknown");
+    }
+
+    #[test]
+    fn auto_tier_prefers_profile_over_generic() {
+        // Grammar languages stay treesitter; profile-only languages
+        // resolve to the profile tier; unknown stays generic.
+        assert_eq!(detect("a.rs").tier, Tier::Treesitter);
+        assert_eq!(detect("a.pl").tier, Tier::Profile);
+        assert_eq!(detect("a.jl").tier, Tier::Profile);
+        assert_eq!(detect("a.tf").tier, Tier::Profile);
+        // No markdown profile ships (the profile tier would drop
+        // prose between headings); markdown stays generic.
+        assert_eq!(detect("a.md").tier, Tier::Generic);
+        assert_eq!(detect("a.zzz").tier, Tier::Generic);
+        assert_eq!(from_name("terraform").lang, "hcl");
     }
 
     #[test]

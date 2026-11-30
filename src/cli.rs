@@ -27,7 +27,7 @@ use ignore::{DirEntry, WalkBuilder};
 use rayon::prelude::*;
 
 use crate::detect::{detect_with_content, from_name, Detected};
-use crate::model::{FileOutline, Stats, Tier};
+use crate::model::{FileOutline, Section, Stats, Tier};
 use crate::output::{
     render_outline_json, render_outline_text, render_stats_line, render_stats_total, RenderOpts,
 };
@@ -69,6 +69,11 @@ pub struct OutlineOpts {
     /// Which extraction tier to use.
     #[arg(long, value_enum, default_value_t = TierOpt::Auto)]
     pub tier: TierOpt,
+
+    /// Directory of extra TOML profiles (overrides embedded and
+    /// `~/.config/rrg/profiles/` profiles by id).
+    #[arg(long, value_name = "DIR")]
+    pub profile_dir: Option<std::path::PathBuf>,
 
     /// Force a language (e.g. `rust`, `python`) instead of detecting it.
     #[arg(long, value_name = "NAME")]
@@ -171,15 +176,6 @@ pub fn parse() -> Cli {
     Cli::parse()
 }
 
-/// Print the once-per-run notice for a tier that is not implemented
-/// yet. P2 implements the tree-sitter tier; only the profile tier
-/// (P3) still falls back with a notice.
-fn tier_notice(tier: TierOpt) {
-    if tier == TierOpt::Profile {
-        eprintln!("rrg: note: tier 'profile' is not yet implemented (P3); falling back to generic");
-    }
-}
-
 /// Print text to stdout. A closed downstream pipe (`rrg … | head`)
 /// exits quietly instead of panicking on EPIPE the way `print!`
 /// does.
@@ -263,14 +259,29 @@ fn read_bytes(path: &Path, size: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// Outline already-loaded file content, resolving the tier:
-/// `--tier auto` (default) uses tree-sitter when a grammar is
-/// linked for the language, else generic; `--tier treesitter`
-/// uses tree-sitter and notes (once per language, via the returned
-/// note) when a language has no grammar; `--tier generic` and
-/// `--tier profile` (P3) always use generic. Panics inside a tier
-/// are isolated per file (spec: never crash). Returns the outline
-/// plus the per-file fallback note, if any.
-fn outline_loaded(display: &str, bytes: &[u8], text: &str, opts: &OutlineOpts) -> (FileOutline, Option<String>) {
+///
+/// * `--tier auto` (default): tree-sitter when a grammar is linked
+///   for the language, the TOML profile tier when a profile exists,
+///   else generic.
+/// * `--tier treesitter`: tree-sitter, falling back to the profile
+///   tier when a profile exists, else generic (noted once per run).
+/// * `--tier profile`: the profile tier, falling back to generic
+///   with a note when no profile matches the language.
+/// * `--tier generic`: always generic.
+///
+/// A tree-sitter health-check fallback (error share, no sections,
+/// parse timeout) first tries the profile tier when a profile
+/// exists for the file's language, and only then keeps the generic
+/// fallback. Panics inside a tier are isolated per file (spec:
+/// never crash). Returns the outline plus the per-file fallback
+/// note, if any.
+fn outline_loaded(
+    display: &str,
+    bytes: &[u8],
+    text: &str,
+    opts: &OutlineOpts,
+    profiles: &crate::tier2::ProfileSet,
+) -> (FileOutline, Option<String>) {
     let detected: Detected = match &opts.lang {
         Some(name) => from_name(name),
         None => detect_with_content(display, text),
@@ -287,36 +298,74 @@ fn outline_loaded(display: &str, bytes: &[u8], text: &str, opts: &OutlineOpts) -
         merge_run_min: opts.merge_min,
         ..crate::tier1::Tier1Options::default()
     };
-    let use_treesitter = match opts.tier {
-        TierOpt::Auto => crate::tier1::has_grammar(&detected.lang),
-        TierOpt::Treesitter => crate::tier1::has_grammar(&detected.lang),
-        TierOpt::Generic | TierOpt::Profile => false,
+    let t2opts = crate::tier2::Tier2Options {
+        lang: detected.lang.clone(),
+        max_section_lines: opts.max_section_lines,
+        merge_run_min: opts.merge_min,
     };
-    let note = if opts.tier == TierOpt::Treesitter && !crate::tier1::has_grammar(&detected.lang) {
+    let profile = profiles.for_lang(&detected.lang).or_else(|| profiles.for_path(display));
+    let has_grammar = crate::tier1::has_grammar(&detected.lang);
+    let use_treesitter = matches!(opts.tier, TierOpt::Auto | TierOpt::Treesitter) && has_grammar;
+    let started = Instant::now();
+
+    // Generic tier, panic-isolated.
+    let generic = |note: Option<String>| -> (Vec<Section>, usize, usize, Tier, usize, Option<String>) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| outline_generic(text, &t3opts))) {
+            Ok(o) => (o.sections, o.splits, o.merges, Tier::Generic, 0, note),
+            Err(_) => (Vec::new(), 0, 0, Tier::Generic, 0, note),
+        }
+    };
+    // Profile tier, panic-isolated. `None` when there is no profile
+    // or the tier panicked (the caller then falls back to generic).
+    let try_profile = |note: Option<String>| -> Option<(Vec<Section>, usize, usize, Tier, usize, Option<String>)> {
+        let p = profile.as_ref()?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::tier2::outline_profile(text, p, &t2opts)
+        })) {
+            Ok(t2) => Some((t2.sections, t2.splits, t2.merges, t2.tier, 0, note)),
+            Err(_) => None,
+        }
+    };
+
+    let (sections, splits, merges, tier, error_lines, note) = if use_treesitter {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::tier1::outline_treesitter(text, &t1opts)
+        })) {
+            Ok(o) if !o.fallback => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, None),
+            Ok(o) => {
+                // Tier-1 health-check fallback: prefer tier 2 when
+                // a profile exists for this language.
+                match try_profile(None) {
+                    Some(t2) if t2.3 == Tier::Profile => t2,
+                    _ => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, None),
+                }
+            }
+            Err(_) => generic(None),
+        }
+    } else if opts.tier == TierOpt::Generic {
+        generic(None)
+    } else if let Some(t2) = try_profile(if opts.tier == TierOpt::Treesitter {
         Some(format!(
-            "rrg: note: tier 'treesitter' has no grammar for '{}'; falling back to generic",
+            "rrg: note: tier 'treesitter' has no grammar for '{}'; falling back to profile",
             detected.lang
         ))
     } else {
         None
-    };
-    let started = Instant::now();
-    let (sections, splits, merges, tier, error_lines) = if use_treesitter {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::tier1::outline_treesitter(text, &t1opts)
-        }));
-        match outcome {
-            Ok(o) => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines),
-            Err(_) => (Vec::new(), 0, 0, Tier::Generic, 0),
-        }
+    }) {
+        t2
     } else {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            outline_generic(text, &t3opts)
-        }));
-        match outcome {
-            Ok(o) => (o.sections, o.splits, o.merges, Tier::Generic, 0),
-            Err(_) => (Vec::new(), 0, 0, Tier::Generic, 0),
-        }
+        let note = match opts.tier {
+            TierOpt::Profile => Some(format!(
+                "rrg: note: tier 'profile' has no profile for '{}'; falling back to generic",
+                detected.lang
+            )),
+            TierOpt::Treesitter => Some(format!(
+                "rrg: note: tier 'treesitter' has no grammar for '{}'; falling back to generic",
+                detected.lang
+            )),
+            _ => None,
+        };
+        generic(note)
     };
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     let stats = Stats::compute(&sections, &lines, splits, merges, tier, error_lines, parse_ms);
@@ -335,10 +384,10 @@ fn outline_loaded(display: &str, bytes: &[u8], text: &str, opts: &OutlineOpts) -
 }
 
 /// Process one file end to end (load + outline).
-fn process_file(display: &str, opts: &OutlineOpts) -> FileOutcome {
+fn process_file(display: &str, opts: &OutlineOpts, profiles: &crate::tier2::ProfileSet) -> FileOutcome {
     match load_text_file(display, opts.max_file_bytes) {
         Ok((bytes, text)) => {
-            let (outline, note) = outline_loaded(display, &bytes, &text, opts);
+            let (outline, note) = outline_loaded(display, &bytes, &text, opts, profiles);
             FileOutcome::Outlined(outline, note)
         }
         Err(LoadError::Skipped(notice)) => FileOutcome::Skipped(notice),
@@ -426,10 +475,13 @@ fn run_outline(args: Cli) -> ExitCode {
         eprintln!("rrg: usage: rrg [OPTIONS] <PATH>... [DEPTH] | rrg get [OPTIONS] <PATH> <ID>...");
         return ExitCode::from(2);
     }
-    tier_notice(args.opts.tier);
-    let (files, mut stderr_lines) = collect_files(&resolved.paths);
+    let profiles = crate::tier2::load_all_profiles(args.opts.profile_dir.as_deref());
+    let (files, collect_errors) = collect_files(&resolved.paths);
     // A collection error (e.g. nonexistent path) is a failure too.
-    let mut any_failed = !stderr_lines.is_empty();
+    // (Profile warnings never fail the run.)
+    let mut any_failed = !collect_errors.is_empty();
+    let mut stderr_lines: Vec<String> = profiles.errors.clone();
+    stderr_lines.extend(collect_errors);
     let opts = &args.opts;
     let render_opts = RenderOpts {
         depth: resolved.depth,
@@ -441,7 +493,7 @@ fn run_outline(args: Cli) -> ExitCode {
     // output stays deterministic.
     let outcomes: Vec<(String, FileOutcome)> = files
         .par_iter()
-        .map(|f| (f.clone(), process_file(f, opts)))
+        .map(|f| (f.clone(), process_file(f, opts, &profiles)))
         .collect();
     let mut stdout_text = String::new();
     let mut outlined: Vec<&FileOutline> = Vec::new();
@@ -545,7 +597,10 @@ fn split_path_id(arg: &str) -> (String, Option<String>) {
 }
 
 fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args: Vec<String>) -> ExitCode {
-    tier_notice(top_opts.tier);
+    let profiles = crate::tier2::load_all_profiles(top_opts.profile_dir.as_deref());
+    for e in &profiles.errors {
+        eprintln!("{e}");
+    }
     // The path argument may itself carry an id (`file.rs#12`).
     let (main_path, first_id) = split_path_id(&path_arg);
     let mut raw_ids: Vec<String> = Vec::new();
@@ -575,7 +630,7 @@ fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args:
     // tree, independent of depth).
     let (outline, lines) = match load_text_file(&main_path, top_opts.max_file_bytes) {
         Ok((bytes, text)) => {
-            let (outline, note) = outline_loaded(&main_path, &bytes, &text, top_opts);
+            let (outline, note) = outline_loaded(&main_path, &bytes, &text, top_opts, &profiles);
             if let Some(n) = note {
                 eprintln!("{n}");
             }
@@ -723,14 +778,16 @@ mod tests {
             comment_len: 80,
             json: false,
             tier: TierOpt::Auto,
+            profile_dir: None,
             lang: Some("rust".to_string()),
             stats: false,
             max_file_bytes: 2_000_000,
             max_section_lines: 150,
             merge_min: 4,
         };
-        let (o1, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts);
-        let (o2, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts);
+        let profiles = crate::tier2::embedded_profiles();
+        let (o1, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
+        let (o2, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
         let ids1: Vec<usize> = {
             let mut f = Vec::new();
             crate::model::flatten(&o1.sections, &mut f);
@@ -749,5 +806,83 @@ mod tests {
         // Hash is deterministic and independent of the path label.
         assert_eq!(o1.hash, o2.hash);
         assert_eq!(o1.hash.len(), 6);
+    }
+
+    fn outline_opts(tier: TierOpt, lang: &str) -> OutlineOpts {
+        OutlineOpts {
+            depth: None,
+            max_tokens: None,
+            sig_len: 100,
+            comment_len: 80,
+            json: false,
+            tier,
+            profile_dir: None,
+            lang: Some(lang.to_string()),
+            stats: false,
+            max_file_bytes: 2_000_000,
+            max_section_lines: 150,
+            merge_min: 4,
+        }
+    }
+
+    #[test]
+    fn tier_profile_forces_profile_tier() {
+        let text = "fn a() {\n    x();\n}\n";
+        let (o, note) = outline_loaded(
+            "a.rs",
+            text.as_bytes(),
+            text,
+            &outline_opts(TierOpt::Profile, "rust"),
+            crate::tier2::embedded_profiles(),
+        );
+        assert_eq!(o.tier, Tier::Profile);
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn tier_auto_precedence_grammar_then_profile_then_generic() {
+        let profiles = crate::tier2::embedded_profiles();
+        let rust = "fn a() {\n    x();\n}\n";
+        let (o, _) =
+            outline_loaded("a.rs", rust.as_bytes(), rust, &outline_opts(TierOpt::Auto, "rust"), profiles);
+        assert_eq!(o.tier, Tier::Treesitter);
+        let perl = "sub greet {\n    print 1;\n}\n";
+        let (o, _) =
+            outline_loaded("a.pl", perl.as_bytes(), perl, &outline_opts(TierOpt::Auto, "perl"), profiles);
+        assert_eq!(o.tier, Tier::Profile);
+        let txt = "hello world\n";
+        let (o, _) =
+            outline_loaded("a.zzz", txt.as_bytes(), txt, &outline_opts(TierOpt::Auto, "klingon"), profiles);
+        assert_eq!(o.tier, Tier::Generic);
+    }
+
+    #[test]
+    fn tier_profile_without_profile_falls_back_to_generic_with_note() {
+        let text = "{\"a\": 1}\n";
+        let (o, note) = outline_loaded(
+            "a.json",
+            text.as_bytes(),
+            text,
+            &outline_opts(TierOpt::Profile, "json"),
+            crate::tier2::embedded_profiles(),
+        );
+        assert_eq!(o.tier, Tier::Generic);
+        assert!(note.unwrap().contains("no profile"));
+    }
+
+    #[test]
+    fn tier1_health_check_fallback_routes_to_profile() {
+        // Mostly-broken Rust: the error share is above the 0.25
+        // threshold, so tier 1 falls back — and the Rust profile
+        // picks the file up instead of generic.
+        let text = "fn broken( {\n    this is not rust {{\n    nor is this }}\n    {{{ garbage\n    }}} more garbage\n    fn also broken( {\n}\n";
+        let (o, _) = outline_loaded(
+            "a.rs",
+            text.as_bytes(),
+            text,
+            &outline_opts(TierOpt::Auto, "rust"),
+            crate::tier2::embedded_profiles(),
+        );
+        assert_eq!(o.tier, Tier::Profile);
     }
 }
