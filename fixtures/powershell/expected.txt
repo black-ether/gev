@@ -3,11 +3,11 @@ fixtures/powershell/sample.ps1  powershell  48L  tier=profile  @362586
 [2] param param(                              L9-15
 [3] fn function Get-Greeting {                L17-26
   [4] param param([string]$Who)               L18
-  [5] if if ($Loud) {                         L19-20
-  [6] elseif } elseif ($Who -eq "World") {    L21-22
+  [5] if ($Loud) {                            L19-20
+  [6] elseif ($Who -eq "World") {             L21-22
   [7] else } else {                           L23-25
 [8] code $text = @"                           L28-30
-[9] switch switch ($Name) {                   L32-42
+[9] switch ($Name) {                          L32-42
   [10] case 'add' {                           L33-35
   [11] case 'list' {                          L36-38
   [12] case default {                         L39-41

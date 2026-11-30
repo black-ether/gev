@@ -1,6 +1,6 @@
 fixtures/c/sample.c  c  24L  tier=treesitter  @5b4309
 [1] comment // Sample C fixture for rrg tier-1 tests. L1
 [2] imports #include <stdio.h>                L2-4
-[3] struct struct Parser {                    L6-10   // A tiny parser state holder.
+[3] struct Parser {                           L6-10   // A tiny parser state holder.
 [4] fn struct Parser *parser_new(const char *src) { L12-18   // Create a new parser over src.
 [5] fn int main(void) {                       L20-24

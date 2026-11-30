@@ -3,12 +3,12 @@ fixtures/python/sample.py  python  63L  tier=treesitter  @fa68f6
 [2] code Covers imports, module constants, a class with methods, and a free L4-6
 [3] imports import os                         L8-10
 [4] code VERSION = "1.0.0"                    L12-13
-[5] class class Parser:                       L16-30   // A tiny parser state holder.
+[5] class Parser:                             L16-30   // A tiny parser state holder.
   [6] fn def __init__(self, src):             L19-22
   [7] fn def next_token(self):                L24-30   // Return the next token, or None at end of input.
 [8] fn def main():                            L33-40   // Entry point: parse stdin and print tokens.
 [9] code if __name__ == "__main__":           L43-44
 [10] fn def logged(fn):                       L47-49   // Wrap fn with logging.
 [11] fn def greet(name):                      L52-55   // Greet somebody by name.
-[12] class class Greeter:                     L58-63   // Greets people.
+[12] class Greeter:                           L58-63   // Greets people.
   [13] fn def __init__(self, name):           L62-63

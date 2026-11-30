@@ -91,6 +91,99 @@ fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> St
     out
 }
 
+/// First whitespace-delimited token of `s` and the trimmed rest.
+fn first_token(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+/// Strip a redundant leading kind keyword from a description, for
+/// text rendering only. The stored model, JSON output, and `get`
+/// are unaffected: they keep the full description.
+///
+/// Rules (generic across tiers; no per-language keywords beyond
+/// the kind-equality check and the small modifier list):
+/// * a leading `}` (else/elseif/catch chains) is skipped;
+/// * a leading visibility qualifier is skipped: `pub`, or
+///   `pub(...)`, possibly spanning tokens (`pub(in crate::x)`);
+/// * for kind `fn`, the modifiers `async`, `const`, `unsafe`,
+///   `extern` (any order) are skipped, plus an ABI string after
+///   `extern` (e.g. `"C"`);
+/// * if the next token then equals the kind exactly, it is stripped
+///   — but only when the remainder still contains a letter, so a bare
+///   `param(` (remainder `(`) is left alone, and so is a statement
+///   that merely starts with a word equal to its kind (e.g. kind
+///   `code`, description `code = 5`, which would otherwise mangle
+///   to `= 5`). The brief specified an alphanumeric remainder check;
+///   the letter check is a deliberate strengthening of it for this
+///   case, recorded in ASSUMPTIONS.md.
+/// Otherwise the description is returned unchanged.
+fn dedup_kind_prefix(kind: &str, desc: &str) -> String {
+    let mut rest = desc;
+    // Leading closing brace of an else/elseif/catch chain.
+    let (tok, after) = first_token(rest);
+    if tok == "}" {
+        rest = after;
+    }
+    // Visibility qualifiers.
+    loop {
+        let (tok, after) = first_token(rest);
+        if tok == "pub" {
+            rest = after;
+        } else if tok.starts_with("pub(") {
+            if tok.ends_with(')') {
+                rest = after;
+            } else {
+                // `pub(in ...)` spans tokens until the closing paren.
+                let mut r = after;
+                let mut closed = false;
+                while !r.is_empty() {
+                    let (t, a) = first_token(r);
+                    r = a;
+                    if t.ends_with(')') {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return desc.to_string();
+                }
+                rest = r;
+            }
+        } else {
+            break;
+        }
+    }
+    // `fn` modifiers.
+    if kind == "fn" {
+        loop {
+            let (tok, after) = first_token(rest);
+            match tok {
+                "async" | "const" | "unsafe" => rest = after,
+                "extern" => {
+                    rest = after;
+                    // `extern "C" fn ...`: skip the ABI string too.
+                    let (t, a) = first_token(rest);
+                    if t.starts_with('"') {
+                        rest = a;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    // The kind keyword itself.
+    let (tok, after) = first_token(rest);
+    if tok == kind && after.chars().any(|c| c.is_alphabetic()) {
+        after.to_string()
+    } else {
+        desc.to_string()
+    }
+}
+
 /// Render sections pre-order at a depth limit. Iterative
 /// (explicit stack): the old version recursed once per depth level,
 /// so rendering a very deep tree at a large `-d` could overflow.
@@ -111,7 +204,7 @@ fn render_sections(
             continue;
         }
         let indent = "  ".repeat(d - 1);
-        let desc = truncate(&s.description, opts.sig_len);
+        let desc = truncate(&dedup_kind_prefix(&s.kind, &s.description), opts.sig_len);
         let left = format!("{}[{}] {} {}", indent, s.id, s.kind, desc);
         let left_width = left.chars().count();
         let mut line = if left_width < RANGE_COLUMN {
@@ -323,9 +416,12 @@ mod tests {
         let r = render_outline_text(&o, &opts(1));
         assert!(r.text.starts_with("src/main.rs  rust  11L  tier=generic  @9f3a1c\n"));
         // Depth 1: both top-level sections, first folded with (+2).
-        assert!(r.text.contains("[1] fn fn main() {"));
+        // The kind keyword is de-duplicated in text rendering:
+        // `fn fn main() {` would repeat the kind, so it renders
+        // as `fn main() {`.
+        assert!(r.text.contains("[1] fn main() {"));
         assert!(r.text.contains("(+2)"));
-        assert!(r.text.contains("[4] fn fn other() {}"));
+        assert!(r.text.contains("[4] fn other() {}"));
         assert!(!r.text.contains("let x = 1;"));
         let r2 = render_outline_text(&o, &opts(2));
         assert!(r2.text.contains("  [2] code let x = 1;"));
@@ -334,6 +430,45 @@ mod tests {
         let r3 = render_outline_text(&o, &opts(3));
         assert!(r3.text.contains("nested"));
         assert!(!r3.text.contains("(+"));
+    }
+
+    #[test]
+    fn dedup_kind_prefix_strips_leading_keyword() {
+        // (kind, description) -> rendered description.
+        let cases: &[(&str, &str, &str)] = &[
+            ("fn", "pub fn parse() -> Cli {", "parse() -> Cli {"),
+            ("fn", "fn main() {", "main() {"),
+            ("fn", "pub async fn fetch() {", "fetch() {"),
+            ("fn", "pub unsafe extern \"C\" fn f() {", "f() {"),
+            ("fn", "const fn make() -> u8 {", "make() -> u8 {"),
+            ("enum", "pub enum TierOpt {", "TierOpt {"),
+            ("struct", "pub struct OutlineOpts {", "OutlineOpts {"),
+            ("struct", "pub(crate) struct Foo {", "Foo {"),
+            ("struct", "pub(in crate::x) struct Bar {", "Bar {"),
+            ("mod", "mod tests {", "tests {"),
+            ("switch", "switch ($Command.ToLower()) {", "($Command.ToLower()) {"),
+            ("if", "if ($configFilePath -and (Test-Path $configFilePath)) {", "($configFilePath -and (Test-Path $configFilePath)) {"),
+            ("elseif", "} elseif (Test-Path $x) {", "(Test-Path $x) {"),
+            ("else", "} else {", "} else {"),
+            // Guard: bare `param(` must not become `(`.
+            ("param", "param(", "param("),
+            // Bare kind alone is unchanged.
+            ("fn", "fn", "fn"),
+            // Kinds whose descriptions never start with the keyword.
+            ("comment", "// hello", "// hello"),
+            ("comment", "#region T1|0.2 Initial Setup", "#region T1|0.2 Initial Setup"),
+            ("code", "let x = 1;", "let x = 1;"),
+            ("code", "code = 5", "code = 5"),
+            ("imports", "use std::collections::HashSet;", "use std::collections::HashSet;"),
+            // Kind word later in the line, not first: unchanged.
+            ("fn", "x fn y", "x fn y"),
+            ("fn", "call_fn(x)", "call_fn(x)"),
+            // Unbalanced `pub(`: give up, return unchanged.
+            ("struct", "pub(incomplete struct Foo", "pub(incomplete struct Foo"),
+        ];
+        for (kind, desc, want) in cases {
+            assert_eq!(dedup_kind_prefix(kind, desc), *want, "kind={kind} desc={desc}");
+        }
     }
 
     #[test]

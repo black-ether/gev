@@ -592,3 +592,21 @@ explicit, the spec wins.
     renders as just its opener (`@"`). The fold ignores openers
     inside strings and strips a leading `}`. Blank separator lines
     go between top-level groups only, never between bare sections.
+82. **Text renderer de-duplicates the kind keyword:** the numbered
+    text output used to print `[3] enum pub enum TierOpt {` — the
+    kind column plus a description that itself starts with the
+    keyword. `output.rs` now strips the redundant leading keyword
+    in the text renderer only (`dedup_kind_prefix`): a leading `}`
+    (else/elseif/catch chains), `pub` / `pub(...)` (possibly
+    spanning tokens), `fn` modifiers `async`/`const`/`unsafe`/
+    `extern` (+ an ABI string after `extern`), then the kind token
+    itself when it matches exactly. The stored model, JSON output,
+    and `get` are byte-identical (21 JSON outputs compared, modulo
+    the run-varying `parse_time_ms`). The remainder guard is a
+    letter check, not the alphanumeric check in the brief: a
+    statement like `code = 5` (kind `code`) would otherwise mangle
+    to `= 5`. `param(` stays duplicated (`[6] param param(`) by
+    that guard — stripping would leave just `(`; a param-specific
+    rendering would be a separate change. E1/E2 read JSON
+    descriptions (`rrg_json`), so their numbers are unaffected by
+    this text-only change; E1 was not re-run.

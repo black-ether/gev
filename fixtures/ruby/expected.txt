@@ -1,7 +1,7 @@
 fixtures/ruby/sample.rb  ruby  25L  tier=treesitter  @027b04
 [1] code # Sample Ruby fixture for rrg tier-1 tests. L1-2
-[2] class class Parser                        L4-18   // A tiny parser state holder.
+[2] class Parser                              L4-18   // A tiny parser state holder.
   [3] method def initialize(src)              L6-9
   [4] method def next_token                   L11-17   // Return the next token, or nil at end of input.
-[5] module module Helpers                     L20-25
+[5] module Helpers                            L20-25
   [6] method def self.double(n)               L21-24   // Double a number.
