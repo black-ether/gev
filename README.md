@@ -4,7 +4,7 @@
 ranges — so a small language model (0.3B–2B) can navigate code it cannot
 read whole. A second command fetches a section by number.
 
-**Status: P4 complete.** Tier 1 (tree-sitter) covers 21 languages (see
+**Status: P6 complete (final).** Tier 1 (tree-sitter) covers 21 languages (see
 below) and Tier 2 (TOML profiles, `profiles/`) covers 18, of which 10
 overlap with tier 1 and 8 have no grammar in this build. `--tier auto`
 prefers tree-sitter, then profile, then generic; `--tier profile`
@@ -16,8 +16,13 @@ fully iterative (10,000-level indentation no longer overflows),
 hardened every tier against panics on untrusted input (per-file
 isolation, `ERROR path reason`, run continues), and added
 property tests (`tests/property.rs`, proptest) plus a coverage-guided
-fuzz target (`fuzz/`, cargo-fuzz on nightly). Benchmarks live in
-`bench/` with results in `results/` (see `bench/bench-p4.md`).
+fuzz target (`fuzz/`, cargo-fuzz on nightly). P5 evaluated the tool
+end to end (E1–E7; see `results/` and `bench/bench-p5.md`). P6 fixed
+the one real tier-1 error evaluation found (a Rust doc comment
+orphaned by a `#[derive]` attribute) and wrote the final report
+(`REPORT.md`). Benchmarks live in
+`bench/` with results in `results/` (see `bench/bench-p5.md` and
+`results/benchmark.csv`).
 
 ## Tier 1 languages (tree-sitter)
 
@@ -102,7 +107,7 @@ merges runs of one-line same-kind sections.
 ./target/release/rrg get fixtures/python/sample.py 2
 ./target/release/rrg get fixtures/python/sample.py#2        # PATH#ID form
 ./target/release/rrg get --raw --context 2 file.py 2 4      # raw lines, context, several ids
-./target/release/rrg get --hash 9f3a1c file.py 2             # warns if the file changed
+./target/release/rrg get --hash fa68f6 fixtures/python/sample.py 2   # warns if the file changed
 ```
 
 Prints each requested section's lines (descendants included) with
@@ -114,7 +119,7 @@ exit 1 if any id fails.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test        # 139 tests: 96 unit + 38 CLI integration + 4 proptest
+cargo test        # 140 tests: 97 unit + 38 CLI integration + 4 proptest
                   # property tests (1,000 + 256 + 256 + 256 cases) + 1 snapshot
 ```
 
@@ -154,7 +159,7 @@ Markdown, YAML, TOML, JSON, plain text, Makefile, and the 7 new
 tier-2-only languages (perl, kotlin, clojure, julia, dockerfile,
 hcl, protobuf).
 
-## Benchmarks and fuzzing (P4)
+## Benchmarks and fuzzing (P4–P5; final numbers in REPORT.md §5)
 
 ```sh
 python3 bench/measure.py     # hyperfine-based: cold start, 100k LOC dir
@@ -193,6 +198,7 @@ src/
   tier3.rs    generic fallback tier (indentation tree + paragraphs + headings)
   detect.rs   language detection (extension/filename/shebang/content sniff)
   output.rs   text/JSON rendering, depth folding, stats lines
+  timing.rs   manual timing spans (RRG_TIMING=1); samply/perf unavailable here
 tests/cli.rs  CLI integration tests (process spawning)
 tests/snapshots.rs  golden snapshot tests (18 languages, expected files)
 fixtures/     sample files per language (34 dirs: 21 tier-1 grammars
@@ -231,6 +237,8 @@ ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
 ## Hardware note
 
 Built and tested on a 1.5-core shared cell with a 6 GiB memory cap
-(`nproc` reports 4 shared CPUs), 138 GB disk free. Release build takes
-~9 s on this cell. Outlining the whole eval corpus (2,794 files)
-takes ~1.6 s; a single 8,829-line C file takes ~30 ms.
+(`nproc` reports 4 shared CPUs), 138 GB disk free. A clean release
+build takes ~2m 15s on this cell (measured P6, clean checkout);
+an incremental rebuild after a small change takes ~18 s. Outlining
+the whole eval corpus (2,794 files) takes ~6 s (5.7–7.0 s over
+three runs, P6); a single 8,829-line C file takes ~100 ms.
