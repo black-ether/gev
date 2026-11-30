@@ -436,3 +436,31 @@ explicit, the spec wins.
     measure.py run overlapped the E6 model download and measured
     p95 34.21 ms (FAIL); a clean re-run measured 13.63 ms (PASS).
     Both are reported; the clean re-run is the P5 number.
+
+69. **E6 LLM: variant A failed structurally, variant B skipped.**
+    Free-form JSON (A) gave 5/5 dev queries with no valid output
+    (enumeration + basename truncation + token-cap truncation).
+    One-shot (B) was not run — the failure was not wording.
+    Variant C (GBNF grammar over candidate ids) gives 27/27
+    valid parses. A `json_schema` response_format test did NOT
+    enforce an array (returned an object); the grammar did.
+70. **E6 LLM: GT file must not come first.** The model returns
+    the first file's first sections on every query, so a GT-first
+    outline leaks a positional hit (dev h@5 0.167, artifact).
+    Reported runs shuffle file order (seed 7); the GT-first run
+    is preserved separately and not reported.
+71. **E6 LLM: 0/20 is a model-capability finding.** Qwen2.5-
+    Coder-0.5B-Instruct cannot rank outline sections by relevance
+    in this setup (first-file-first-5 on every query, with or
+    without comments). BM25 on the same outlines gets h@1
+    0.50–0.67, so the outline carries the signal. Do not read the
+    LLM 0 as an outline-quality score.
+72. **E6 token cap is real tokens, 6,800, via /tokenize.**
+    chars/4 underestimates by up to ~2x on comment-heavy
+    outlines. 18/32 test queries exceed the cap as 5-file
+    depth-2 outlines — that candidate-set size does not fit an
+    8k-context 0.5B model. The cap was kept identical across
+    dev/test for comparability.
+73. **E6 LLM: grammar allows duplicate ids.** e6-11 returned
+    `call.go#1` twice (parsed 4, dropped 0). Duplicates are
+    deduped by the parser, not counted as dropped.

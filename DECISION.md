@@ -359,6 +359,35 @@ evaluation work is Python under `eval/`; outputs in `results/`.
   overlap, then deepest). The first E7 run used auto ids for all
   conditions and wrongly collapsed profile/generic to ~0.07;
   that run was discarded and re-run with per-condition GT.
+- **E6 LLM variant C (grammar).** Variant A (free-form JSON)
+  failed on dev 5/5 — the model enumerates ids in file order,
+  truncates them to bare basenames, and hits the token cap before
+  closing the array. Variant B (one-shot) was NOT run: the failure
+  was structural, not wording. Variant C constrains the output with
+  a GBNF grammar (array of 1–5 ids from the candidate set only);
+  27/27 parses valid. The model still chooses which ids.
+- **E6 GT-first leak fixed by shuffling.** The first C dev run
+  listed the GT file first; the model returns the first file's
+  first sections, so h@5 = 0.167 was a positional artifact. All
+  reported LLM runs shuffle file order (seed 7, sections in file
+  order). The GT-first run is preserved as
+  `results/e6-llm-C-dev-gtfirst.json` and is not the reported
+  number.
+- **E6 LLM result: 0/20.** Qwen2.5-Coder-0.5B-Instruct scores
+  0/20 unique included queries at every k (dev 6 + test 14;
+  no-comment re-uses 7 dev queries, also 0). It returns the first
+  file's first sections on every query — pure position bias, no
+  relevance ranking. BM25 on the same outlines gets h@1 0.50–0.67,
+  so this is a model-capability finding, not an outline defect.
+  The no-comment contrast (E7's most informative for the LLM) was
+  run on dev only and is also 0 — comments are not the cause.
+- **E6 exclusion rate is a finding.** 18/32 test queries (56%)
+  exceed the 6,800-real-token cap as 5-file depth-2 outlines, so
+  that candidate-set size does not fit an 8k-context 0.5B model.
+  The cap was kept identical across dev/test; raising it to ~7,900
+  would admit only e6-15 and e6-18 and was not done mid-run.
+
+## Benchmarks (P5 re-run)
 - **E7 gap-synthesis ablation.** No CLI flag exists to disable
   gap synthesis, and the narrow `gap=true` notion is nearly
   vacuous (license headers). "No-filler" drops every section
