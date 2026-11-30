@@ -1,0 +1,32 @@
+[package]
+name = "rrg"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, language-agnostic code outline CLI (folded, numbered sections for small language models)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rrg"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned exactly (=x.y.z) so builds are reproducible; see DECISION.md.
+# Tree-sitter core + one grammar to start (Rust). Grammar/core compatibility
+# was verified by building, not assumed.
+tree-sitter = "=0.27.2"
+tree-sitter-rust = "=0.24.2"
+clap = { version = "=4.6.10", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+rayon = "=1.12.0"
+ignore = "=0.4.35"
+toml = "=1.2.3"
+memchr = "=2.8.3"
+memmap2 = "=0.9.12"
+anyhow = "=1.0.105"
+
+[profile.release]
+# Fast startup matters: rrg is called on every query. Keep codegen lean
+# but not at the cost of huge build times on a 1.5-core cell.
+opt-level = 2
+debug = false

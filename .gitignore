@@ -1,0 +1,4 @@
+/target/
+**/*.rs.bk
+# NOTE: Cargo.lock is intentionally NOT ignored — pinned deps must reproduce.
+# Keep Cargo.lock committed.
