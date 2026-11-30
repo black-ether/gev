@@ -464,3 +464,44 @@ explicit, the spec wins.
 73. **E6 LLM: grammar allows duplicate ids.** e6-11 returned
     `call.go#1` twice (parsed 4, dropped 0). Duplicates are
     deduped by the parser, not counted as dropped.
+
+# P6 (2026-11-30) — final report + the E1 attribute bug
+
+74. **E1 hand-check bug FIXED in P6 (was: document-only).**
+    Reproduced with the P5 binary on
+    `eval/corpus/ripgrep/crates/searcher/src/testutil.rs`: the
+    doc comment L16–22 + `#[derive(Clone, Debug)]` L23 sat as a
+    `code` gap leaf while `struct RegexMatcher` started at L24.
+    Root cause: tree-sitter keeps a Rust `attribute_item` as a
+    sibling of its item (not a wrapper, not a candidate), so
+    `attach_comment` looked for a comment ending exactly at
+    `start_line - 1` and found the attribute line instead of the
+    comment. Fix (small, in `src/tier1.rs::attach_comment` only):
+    skip contiguous single-line attribute lines (`#[...]`,
+    `#![...]` excluded) immediately above a candidate before the
+    comment-block walk, and extend the section range to the first
+    attribute line even when no comment precedes it. Verified on
+    the real file: `RegexMatcher` L16–28 with its comment,
+    `TesterConfig` L680–687 (was L681), `mod tests` L726–797
+    (was L727). One regression test added
+    (`rust_doc_comment_with_derive_attribute_attaches`); full
+    suite now 140 tests, all passing; golden snapshots unchanged
+    (no fixture uses `#[derive]`). Limitations, accepted:
+    multi-line attributes (a `]` not on the `#[` line) are not
+    skipped; a single-line tuple struct such as `KitchenSink`
+    (`struct KitchenSink(Vec<u8>);`, one line) is still not a
+    section at all under the standing single-line rule (33), so
+    its doc comment + derive remain a gap leaf by design, not by
+    this bug. E1 agreement numbers in `results/` were measured
+    with the pre-fix binary; the fix moves a small number of
+    tier-1 boundaries on attribute-bearing files, so a re-run
+    would shift a few E1 rows slightly (direction: toward the
+    hand-check).
+75. **REPORT.md numbers trace to files, not memory.** Every
+    number in REPORT.md cites its source file under `results/`,
+    `bench/`, or a P6 run performed while writing it (cargo test
+    counts, clean-checkout verification). The E6 per-language
+    mock table in REPORT.md §6 was recomputed in P6 from
+    `results/e6-traces/*.json` + `eval/e6-queries.json`
+    (h@1 24/42 = 0.571 and h@5 34/42 = 0.810 reproduce the
+    published E6 totals exactly).

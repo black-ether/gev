@@ -931,9 +931,34 @@ fn attach_comment(
     source: &str,
     lines: &[String],
 ) -> (Option<String>, Option<usize>) {
+    // 0. Attribute lines between a comment block and the section
+    // (Rust `#[derive(...)]` / `#[cfg(...)]`: tree-sitter keeps the
+    // attribute_item as a sibling of the item, so the comment block
+    // ends one or more lines above the section start and the
+    // attribute line itself would be orphaned as a gap leaf).
+    // Skip contiguous single-line attribute lines immediately
+    // above the section; the comment walk below then starts above
+    // them, and if no comment is found the section range still
+    // extends to the first attribute line (so `#[cfg(test)]`
+    // stays with its `mod tests`). Inner attributes (`#![...]`,
+    // crate-level) are excluded — they belong to the enclosing
+    // module, not the item below. Multi-line attributes (one whose
+    // `]` is not on the `#[` line) are not skipped: limitation,
+    // see ASSUMPTIONS.md.
+    let mut attr_first: Option<usize> = None;
+    let mut above = candidate.start_line.saturating_sub(1);
+    while above >= 1 {
+        let t = lines.get(above - 1).map(|l| l.trim()).unwrap_or("");
+        if t.starts_with("#[") && !t.starts_with("#!") && t.contains(']') {
+            attr_first = Some(above);
+            above -= 1;
+        } else {
+            break;
+        }
+    }
     // 1. Preceding comment block (adjacent lines, no blank gap).
     let mut block: Vec<&CommentNode> = Vec::new();
-    let mut want_end = candidate.start_line.saturating_sub(1);
+    let mut want_end = above;
     loop {
         let found = comments
             .iter()
@@ -956,14 +981,14 @@ fn attach_comment(
         if !joined.is_empty() && !looks_like_license(&joined) {
             return (comment_block_sentence(&[joined]), Some(block[0].start_line));
         }
-        return (None, None);
+        return (None, attr_first);
     }
     // 2. Docstring: first statement of the body is a string literal.
     if let Some(doc) = docstring_of(candidate.node, source) {
         if !looks_like_license(&doc) {
-            return (Some(first_sentence(&doc)), None);
+            return (Some(first_sentence(&doc)), attr_first);
         }
-        return (None, None);
+        return (None, attr_first);
     }
     // 3. Inner docs: `//!` comments at the top of the body.
     let mut inner: Vec<String> = Vec::new();
@@ -979,11 +1004,10 @@ fn attach_comment(
     if !inner.is_empty() {
         let joined = inner.join(" ");
         if !looks_like_license(&joined) {
-            return (comment_block_sentence(&[joined]), None);
+            return (comment_block_sentence(&[joined]), attr_first);
         }
     }
-    let _ = lines;
-    (None, None)
+    (None, attr_first)
 }
 
 /// The docstring of a section, if the first statement of its body
@@ -1586,6 +1610,34 @@ mod tests {
         assert_eq!(o.sections[0].kind, "header");
         assert_eq!(o.sections[1].description, "int main() {");
         assert_eq!(o.sections[1].comment, None);
+    }
+
+    #[test]
+    fn rust_doc_comment_with_derive_attribute_attaches() {
+        // P6 regression test for the E1 hand-check error #33
+        // (ripgrep testutil.rs, struct RegexMatcher): a doc comment
+        // followed by `#[derive(...)]` was orphaned as a `code` gap
+        // leaf because the attribute line sat between the comment
+        // block and the struct. The section must start at the doc
+        // comment and carry its first sentence.
+        let src = "/// A simple regex matcher.\n///\n/// More detail here.\n#[derive(Clone, Debug)]\npub struct RegexMatcher {\n    x: i32,\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert!(true);\n    }\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let strukt = flat.iter().find(|s| s.kind == "struct").expect("struct");
+        assert_eq!(strukt.start_line, 1, "struct must start at its doc comment");
+        assert_eq!(strukt.comment.as_deref(), Some("A simple regex matcher."));
+        // No orphaned gap leaf for the doc comment / attribute lines.
+        assert!(
+            !flat.iter().any(|s| s.kind == "code" && s.start_line == 1),
+            "doc comment + derive must not be a gap leaf"
+        );
+        // An attribute with no comment still joins its item's range.
+        let module = flat.iter().find(|s| s.kind == "mod").expect("mod tests");
+        assert_eq!(module.start_line, 9, "mod must start at its #[cfg(test)] line");
+        let test_fn = flat.iter().find(|s| s.description == "fn it_works() {").expect("test fn");
+        assert_eq!(test_fn.start_line, 11, "fn must start at its #[test] line");
     }
 
     // -----------------------------------------------------------------
