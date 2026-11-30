@@ -1,0 +1,658 @@
+# ASSUMPTIONS.md — rrg P0 (ambiguities resolved while building)
+
+Every choice below was made unilaterally where the spec left room, so P1
+can challenge it. Nothing here overrides the spec; where the spec is
+explicit, the spec wins.
+
+1. **Exact version pins, not ranges.** All dependencies are `=x.y.z` and
+   Cargo.lock is committed, so a later build reproduces P0 exactly.
+   Trade-off: bumps are manual. (DECISION.md records the rule.)
+2. **Tree-sitter core is the latest (0.27.2), not the 0.25-era pairing
+   the spec anticipated.** The spec warned grammar crates "frequently
+   conflict with the core crate version" — 0.27.2 + tree-sitter-rust
+   0.24.2 was verified to build and parse cleanly, so latest was kept.
+3. **CLI parsing via clap derive.** The depth positional shorthand
+   (`rrg path/to/file.rs 3`) is resolved after parsing, not by clap:
+   the last path is treated as depth iff it parses as an unsigned int
+   AND does not exist as a path. An explicit `-d/--depth` always wins
+   and the shorthand arg then stays a path. Covered by unit tests in
+   `src/cli.rs` (including a numeric directory name staying a path).
+4. **`get` ids are parsed as strings** (`Vec<String>`) in the CLI struct;
+   numeric validation and the "unknown id, valid range is ..." error land
+   in P1 with the section lookup.
+5. **P0 stubs exit 2 with a stderr message** ("not implemented yet (P1)")
+   for both outline and `get`. This is deliberate: P0 proves the CLI
+   parses and the grammar works; it does not fake output. `--help` and
+   `--version` work fully.
+6. **Section model fields are as specced**, with `hidden_descendants`
+   computed at render time (serde-skipped), not stored by producers —
+   producers cannot know the requested depth.
+7. **Fixture scope.** `fixtures/rust/sample.rs` covers one `use`, one
+   struct with doc comments, one `impl` with two methods, and `main`
+   with a line comment — enough to assert the four node kinds P1 will
+   map first. More fixtures arrive with P1's mapping.
+8. **No LICENSE file yet.** The spec does not name one; left for the
+   parent/Jo to decide (same open question as context-prep).
+9. **Release `opt-level = 2`, not 3.** Build time on the 1.5-core cell
+   vs. runtime gain; revisit with benchmarks.
+10. **`anyhow` added** although not in the spec's expected-needs list
+    (see DECISION.md) — uniform error plumbing for `main`/`run`.
+11. **Pre-existing `eval/corpus/` directory left untouched.** It was
+    already present (empty) when P0 started; P0 added nothing under it.
+12. **`.gitignore` ignores `target/` only; Cargo.lock is committed.**
+    (An early draft accidentally listed Cargo.lock as ignored; fixed
+    before the first commit.)
+13. **Unused-dependency warnings left as-is in P0** rather than silenced
+    or trimmed — the crates are P1 foundation, and removing them would
+    just re-add them next phase.
+
+# P1 (2026-11-30) — data model, tier 3, CLI outline and `get`, core tests
+
+14. **Partition invariant, refined.** The spec's literal reading
+    ("every non-blank line belongs to exactly one leaf section") is
+    unsatisfiable together with nesting: a section's own declaration
+    and closing lines belong to the section, not to any leaf. P1
+    verifies the refined invariant (`rules::verify_tree`): every
+    non-blank line is covered exactly once — by a leaf section, or as
+    a header/trailer line of the nearest ancestor section (a line
+    inside a section's range but in no child's range). Blank lines
+    inside a section's range are covered at most once. Verified on
+    the whole eval corpus (2,794 files, 0 violations).
+15. **Content hash is FNV-1a, first 6 hex chars** (`rules::fnv1a_hex`),
+    computed over the raw file bytes. std's `DefaultHasher` is
+    randomly seeded per process and is never used for `@hash`.
+16. **Section model additions.** `synthetic` (gap sections, `part
+    k/n` splits, merged groups) and `gap` (gap sections only, used
+    for `synthetic_gap_line_share`; serde-skipped). `Stats` per spec
+    §4 plus the raw counts the shares derive from
+    (`synthetic_gap_lines`, `error_region_lines`). `splits` counts
+    `part k/n` sections created; `merges` counts groups formed.
+    `Stats::aggregate`'s median is a median-of-medians approximation;
+    the CLI total recomputes the exact pooled median from the trees.
+17. **Heading detection is language-gated** (`tier3::heading_styles_for`):
+    ATX `#` / setext / `[section]` / standalone `===` apply to
+    Markdown, plain text and unknown files; `[section]` only to
+    TOML/INI/Make/Dockerfile/CMake; nothing to code languages — in
+    Python `#` is a comment and `[x]` is an expression, not a heading.
+18. **`--tier auto` silently uses generic in P1** (the tree-sitter
+    mapping lands in P2, profiles in P3). Explicit `--tier
+    treesitter|profile` print one stderr notice per run and fall back
+    to generic. `Detected.tier` records what auto resolves to now;
+    `Detected.kind` (`Grammar`/`ProfileOnly`/`Unknown`) records the
+    planned class for P2/P3 hookup.
+19. **Depth reduction.** `--max-tokens` estimates tokens as chars/4
+    of the rendered text (excluding the note line), reduces depth
+    until it fits or depth 0, and prints `# depth reduced 3 -> 1 to
+    fit 800 tokens` as the first stdout line (text) or a `depth_note`
+    field (JSON). JSON is one object per file (JSONL), with full
+    (untruncated) descriptions/comments, sections pruned to the used
+    depth, and stats always included.
+20. **`get` details.** A separator `--- path#id L40-92 ---` is printed
+    before *every* requested block (including the first), so each
+    block is self-identifying. `--hash` compares case-insensitively
+    after stripping a leading `@`. `PATH#ID` splits on the last `#`
+    only when the suffix is all digits, so paths containing `#` work.
+    `get` reuses the top-level `--max-section-lines` / `--merge-min` /
+    `--lang` / `--tier` for outlining; depth/max-tokens/sig-len do
+    not apply. `ids` is optional at the clap level (a path may carry
+    the only id); `run_get` enforces "at least one id" with exit 2.
+21. **Skips are not failures.** Binary (NUL) and over-`--max-file-bytes`
+    files print a `NOTICE … skipped: …` line to stderr and exit 0 for
+    the run; nonexistent/unreadable files print `ERROR path reason`
+    and exit 1 if any file failed. Empty files outline to a header
+    line only, exit 0.
+22. **Minified threshold is 2,000 chars per line** (paragraph becomes
+    one opaque `minified` section). Measured on the eval corpus:
+    longest legitimate code line in 2,943 text files is 1,926 chars
+    (a Tcl test); minified lodash.js is 4,143; single-line SVGs are
+    3,400–10,600.
+23. **Clamps.** `--max-section-lines` clamps to ≥ 1,
+    `--merge-min` to ≥ 2 (a value of 1 would merge singletons into
+    `kind (1 items)`). `--sig-len`/`--comment-len` truncate to N
+    Unicode scalar values and append `…` (total N+1 scalars).
+24. **Text layout.** The left part (`indent + [id] + kind +
+    description`) is padded to 46 columns before the `L…` range;
+    longer lines get one space. Comment renders as `   // …`
+    regardless of language. A closed downstream pipe (`rrg … | head`)
+    exits quietly with 0 instead of panicking on EPIPE.
+25. **Directory walk.** `ignore` crate with `require_git(false)` so
+    `.gitignore` is respected outside git repos too; hidden files are
+    skipped; symlinks are not followed, plus a visited-inode guard,
+    so symlink loops cannot hang. Direct file args bypass gitignore.
+    Multiple files are outlined in parallel (rayon) and collected in
+    input order, so output stays deterministic.
+26. **Comments.** A shebang line is never attached as a comment (it
+    is skipped for the description search). A license-looking leading
+    comment block becomes its own synthetic `header` leaf only when
+    it is its own paragraph at the top of the file; attached to a
+    real declaration it is dropped as a comment but the range is
+    kept. Multi-line `/* … */` / `<!-- … -->` blocks are tracked via
+    effective indents (continuation lines inherit the opener's
+    indent); a blank line inside such a block still splits
+    paragraphs (P1 limitation).
+27. **Generic-tier limitations (tree-sitter tiers will do better).**
+    Multi-line signatures put continuation lines in the body, not
+    the header. `else:` / `} else {` blocks become siblings of their
+    `if`, not children. A comment block does not move across a
+    heading boundary to attach to the heading below it.
+28. **Unused crates in P1.** `anyhow` is no longer used (main returns
+    `ExitCode` directly) and `toml` is still unused (P3); both stay
+    pinned per P0 — removing them would just re-add them. The
+    remaining build warnings are dead code for P2/P3 foundation
+    (`tier1`/`tier2` functions, `verify_tree`, `descendant_count`).
+29. **Tests use plain process spawning** (no `assert_cmd` dep — one
+    less dependency for a test-only need). The suite runs as root, so
+    the unreadable-file case is covered with a dangling symlink
+    instead of permission bits.
+30. **A file literally named `get`** cannot be outlined as `rrg get`
+    (clap reads it as the subcommand); use `rrg ./get`.
+
+# P2 (2026-11-30) — tier 1: tree-sitter, override table, comment attachment, snapshots
+
+31. **Parse timeout is 5 s** (`Tier1Options::parse_timeout_micros`
+    default 5,000,000), implemented via the tree-sitter 0.27
+    progress callback — `set_timeout_micros` no longer exists
+    (see DECISION.md). A timed-out parse falls back to generic.
+32. **Error-share threshold is 0.25** (`DEFAULT_ERROR_SHARE_FALLBACK`):
+    if more than a quarter of a file's lines sit inside ERROR/MISSING
+    nodes, the whole file falls back to generic. A partially broken
+    file (a few error lines) stays tier 1 and reports the error lines
+    in stats.
+33. **A named node is a section only if it spans more than one line**
+    and has a name plus a body-like field or block child. Single-line
+    definitions (`fn f() {}` on one line) are not sections; their
+    lines become gap leaves. This is the spec's policy, applied
+    generically — not a per-language exception.
+34. **Zero sections from a grammar falls back to generic**
+    (reason `no-sections`), so a file of one-line definitions still
+    outlines instead of printing nothing.
+35. **`.tsx` uses the TypeScript grammar** (`LANGUAGE_TYPESCRIPT`).
+    The crate also exposes `LANGUAGE_TSX`; it is unused because
+    detection maps `.tsx` to lang id `typescript` and one grammar per
+    lang id keeps `language_for` simple. JSX-heavy `.tsx` may fall
+    back to generic via the health check.
+36. **Clause-level sections.** Erlang functions become one section
+    per `function_clause` (same name repeated); Haskell top-level
+    functions are `bind` nodes (one per match); R assignments
+    `f <- function(...)` are sections via the `binary_operator`
+    override, and the bare `function_definition`'s `name` field
+    (which holds the `function` keyword token) is rejected as a name
+    so it does not double-count.
+37. **Comment ranges extend sections.** An attached preceding comment
+    block (or docstring / inner doc) extends the section's start line
+    to the comment's first line, so comment lines are the section's
+    header lines, not stray gap leaves. Precedence: preceding block
+    → docstring → inner doc (`//!`, `/*!`). License-looking text
+    never attaches (P1 rule, verified under tier 1 for Rust and C).
+38. **Imports group into one synthetic `imports` section** when they
+    are consecutive top-level imports separated only by blank or
+    comment lines; only direct children of the root are collected
+    (an import clause inside an import statement is not a second
+    import).
+39. **Snapshots are plain committed expected files, not `insta`.**
+    `tests/snapshots.rs` runs the binary at `-d 3` on 18 fixtures
+    and compares stdout byte-for-byte with
+    `fixtures/<lang>/expected.txt`. `insta` would add a dependency
+    and an interactive review workflow for a need plain files meet;
+    regeneration is a documented shell loop, with the diff reviewed
+    before committing. Paths are passed relative to the crate root so
+    the header line (including the deterministic content hash) is
+    identical on every machine.
+40. **Tier-3 deep-indentation recursion is out of scope.** Tier 1
+    (and `rules.rs`/`output.rs`/`model.rs`) are now iterative, so
+    10,000-level nesting does not overflow. Tier 3's
+    `build_indent`/`finalize_list` are still recursive; a very deeply
+    indented file that falls back to tier 3 could overflow. Rewriting
+    tier 3 is P3-or-later work, not P2.
+41. **Python module docstrings surface as `code` gap leaves.**
+    A `"""…"""` docstring is string-literal content, not a comment
+    node, so `gap_kind` does not label it `comment`; a blank line
+    inside it also splits it into two gap leaves. The partition is
+    valid (every line covered); only the kind label is plain.
+42. **Fallback reasons are internal.** `Tier1Outcome` records
+    `fallback`/`fallback_reason` (`parse-timeout-or-no-grammar`,
+    `error-share`, `no-sections`), but the CLI only surfaces the
+    resulting tier and `error_region_lines` in stats — a fallback
+    prints no notice (it is normal operation, not an error), except
+    `--tier treesitter` on a language with no grammar at all, which
+    notes once per language.
+43. **The override table is data, not code.** `src/overrides.toml`
+    (embedded with `include_str!`, parsed once via `OnceLock`)
+    carries per-language name/body fields, extra-section rules
+    (JS/TS arrow consts, Elixir `def` calls, Zig struct/test decls,
+    R function assignments) and the tier-3 document kinds
+    (Markdown headings, JSON/YAML/TOML top-level keys) as
+    documentation of what P3 profiles own. No grammar behaviour
+    lives in it beyond field/rule selection.
+44. **`Stats::aggregate` tier is common-or-`Mixed`.** P1 hardcoded
+    `Tier::Generic` in the run total, which was invisible while
+    everything was generic. Once tier 1 landed, a `--stats` run
+    over treesitter files printed `tier=generic` on the total line
+    (caught during the P2 release check). The total now reports the
+    common tier when all files agree, else `Tier::Mixed` (label
+    `mixed`); no single file is ever `Mixed`.
+
+## P3 — tier 2 profiles
+
+45. **Tier precedence is auto = treesitter, then profile, then generic.**
+    `--tier profile` forces tier 2 and falls back to generic with one
+    stderr notice per file when no profile matches. `--tier treesitter`
+    falls back to profile (noted) then generic. `--tier generic` is
+    always generic. The tier-1 health-check fallback (error share or
+    no sections) now tries tier 2 first when a profile exists for the
+    file's language, else generic. `FileOutline.tier` records the tier
+    actually used; there is no per-region mixed tier inside one file.
+46. **Profiles are embedded at build time via `build.rs`.**
+    `build.rs` discovers `profiles/*.toml` and emits an
+    `EMBEDDED_PROFILE_SOURCES` table (`include_str!` per file);
+    `tier2.rs` parses them once into a `OnceLock<ProfileSet>`.
+    Precedence by profile `id` (later wins): embedded, then
+    `~/.config/rrg/profiles/` (silently skipped if absent), then
+    `--profile-dir`. Profile loading is validated (bad TOML, bad regex,
+    unknown block style, bad capture-group reference, two-char
+    bracket, no declarations, empty id); a malformed profile is
+    reported on stderr and skipped, never a panic.
+47. **Declaration regexes are Rust `regex` syntax, tried in file order.**
+    No look-around. The rendered description is the source line
+    itself; `name_group` only feeds reserved-word filtering. A
+    declaration line must be a *declaration start*: not inside a
+    multi-line string/comment/heredoc and not a continuation of the
+    previous line — but bracket depth does *not* disqualify it, so a
+    method inside a class body is a declaration. (A separate
+    `logical_start` flag, which also excludes bracket depth, gates
+    indent block ends.)
+48. **Continuation lines end in `,` `\` `+` `-` `&` `|` `^` `->` `=>`.**
+    Deliberately *not* `/`, `=`, `%`, `*`, `.`, `>`, `<`: those end
+    non-continuation lines in the fixtures (`COPY ... /`, `ENV FOO=`,
+    globs, `template <typename T>`, `<div>`). A trailing-operator
+    continuation is a heuristic, not a parser.
+49. **Lexer blanks string/comment content, keeping delimiters.**
+    Regex matching and bracket/keyword counting run on cleaned lines;
+    descriptions use original lines. Raw strings (`r#"..."#`,
+    C++ `R"delim(...)delim"`), template-literal `${...}` interpolation
+    (treated as code), nested block comments (when the profile says
+    so), and heredocs are handled. A heredoc opener is `<<` followed
+    by an uppercase, dashed, or quoted marker — Ruby `arr << item`
+    (lowercase append) is *not* a heredoc.
+50. **End-keyword counting rules.** At most one opener per line (so
+    Ruby `while x do` opens one block); an `end` counts only as the
+    first word, after `;`, or sharing a line with an opener — `echo
+    done` does not close, but `if x then y end` does. Words after
+    `.`/`:` are method calls/symbols, not keywords. A declaration
+    line with net `{` > 0, or a `{` alone on the next line, delegates
+    to brace matching (K&R / shell functions). An endless/blockless
+    definition is guarded only when `=` occurs outside parentheses on
+    the declaration line (`def foo = 42`, Julia `f(x) = ...`); a
+    Julia `struct` inside an unindented `module` is therefore not
+    mistaken for a sibling.
+51. **Single-line declarations are sections in tier 2.**
+    Unlike tier 1 (which requires a multi-line span), `fn f() {}` or
+    `sub greet {}` outline as leaves. Consequence: a file of 2,000
+    single-line fns routes tier-1 no-sections → tier 2, not generic.
+52. **No shipped Markdown profile, and no shipped `tags` profile.**
+    The profile tier fills only top-level gaps (like tier 1), so a
+    Markdown profile would drop all prose between headings — generic
+    keeps it as text/code leaves and is better for `.md`. The
+    `headings` and `tags` block styles are implemented and unit-tested
+    with synthetic inline profiles for future use.
+53. **Known tier-2 limitations (accepted).** Shell functions need `{`
+    on the declaration line (or K&R `{` alone on the next line).
+    Multi-line C signatures are missed (same as the P1 limitation).
+    A Julia `if` inside a comprehension counts as a block opener
+    (`block_open_anywhere` is Julia-only). GraphQL was considered and
+    not shipped; 18 profiles (10 with grammars, 8 without) exceed the
+    spec's 16.
+
+# P4 (2026-11-30) — robustness, fuzzing, performance
+
+54. **Tier-3 iterative rewrite preserves output exactly.** The old
+    recursive `build_indent`/`finalize_list` were converted to an
+    explicit-stack form with the same call/return order (a frame is
+    completed before its parent resumes), so the produced trees are
+    identical — the golden snapshots and all prior tests pass
+    unchanged. The 10,000-level regression test exercises
+    `build_indent`/`finalize_list` directly with synthetic indent
+    widths (lines stay short): the end-to-end path cannot reach
+    10,000 indent levels through one paragraph, because such a
+    chain necessarily has a line over 2,000 chars and becomes one
+    `minified` section — that is correct behaviour, not a bug
+    (the first version of the test asserted the wrong count and
+    caught exactly this). The deepest end-to-end indent chain is
+    1,900 levels (longest line 1,908 chars), covered with a full
+    partition check. `verify_tree` is O(depth x lines) and takes
+    minutes in debug at 10,000 levels, so it is omitted from the
+    10k test itself.
+55. **Other recursion removed in P4.** `output.rs` `hidden_map`'s
+    inner walk and `render_sections` (which recursed once per depth
+    level, so `-d 10000` on a deep tree could overflow) and
+    `model.rs` `descendant_count` are now iterative. `tier3`
+    `build_heading` still recurses, but heading nesting is bounded
+    by levels 1–6 (a parent heading always has a strictly lower
+    level), so its depth is at most 6. `tier1` `wrapper_child` still
+    recurses with a depth cap of 16. Both are documented, not
+    rewritten: bounded recursion is not the hazard the task names.
+    `build_heading`'s parent lookup is O(n²) in the heading count
+    (each heading scans for its parent); a 2,000-heading document
+    took 192 s in debug, so the regression test uses 200 headings
+    (~2 s) — realistic documents have tens of headings, and the
+    scaling is accepted, not fixed, in P4.
+56. **Panic isolation is now two layers.** Each tier call was
+    already `catch_unwind`-isolated in `cli.rs`; P4 adds an outer
+    net around the whole `outline_loaded` call in `process_file`
+    (covering `Stats::compute` and anything between the tier calls),
+    so a panic in one file reports `ERROR path …` and the run
+    continues with exit 1. The remaining `expect`/`unwrap` in
+    non-test code are on internal invariants (arena indices,
+    dense ids) and are now defensive `filter_map`/skip fallbacks
+    instead of panics, except test-only asserts. `Stats::compute`
+    clamps gap-line slices instead of indexing directly, so a
+    malformed tree (start line 0, end past the file) cannot panic
+    stats. Allocation failure on a corrupt id (a `usize::MAX` id
+    forcing a huge `resize`) is not defended: producers assign
+    dense ids via `assign_ids`, and no input can inject an id.
+57. **Fuzzing: both cargo-fuzz and proptest.** Nightly
+    1.102.0 is installed (synced 2026-11-30), so cargo-fuzz is the
+    coverage-guided route per the task; proptest runs on stable
+    inside `cargo test` so the same invariants are checked every
+    run. Counts: proptest tier 3 = 1,000 cases, tier 1 / random
+    bytes / rendering = 256 each. The fuzz target is bounded
+    (`-max_total_time=120 -max_len=4096`); record execs per run.
+    The `[lib]` target exists only so the fuzz target can call the
+    tiers; the binary is unchanged in behaviour.
+58. **Benchmark method.** hyperfine (fresh process per iteration,
+    warmup + 30 runs, p95 from the exported JSON times) for
+    cold-start and `get`; 10 runs for the 100k LOC directory.
+    Peak RSS via a Python `wait4`/`ru_maxrss` wrapper because
+    `/usr/bin/time` is not installed. The 100k LOC set is
+    flask+preact from `eval/corpus/` as actually walked by `rrg`
+    (files from the output headers; bytes/lines stat'ed from those
+    paths). The 20 ms cold-start target is judged on this 1.5-core
+    shared cell with its noise reported as spread, not hidden.
+    Thread scaling is reported only for the thread counts actually
+    measured (1/2/4 via `RAYON_NUM_THREADS`); no dedicated-core
+    scaling is claimed.
+59. **50 MB single-line test.** The unit test builds the 50 MB
+    string in memory; the CLI test writes a 50 MB file with
+    `--max-file-bytes 60000000` (the default 2 MB would skip it —
+    that skip is itself already covered by the oversized test).
+60. **No observable CLI behaviour changed in P4** except the
+    robustness fixes themselves and one deliberate perf change:
+    a file that previously would have crashed the run now
+    reports `ERROR` and the run continues, and deep trees that
+    previously overflowed now outline. Output format, tier
+    selection, exit codes and notices are unchanged — except
+    malformed-profile notices now print on first profile use
+    instead of at startup (see 61).
+61. **Lazy profile loading (P4 hotspot fix).** `LazyProfiles`
+    (`tier2.rs`) defers parsing the 18 embedded TOML profiles
+    and compiling their regexes (~10 ms/run) until a profile is
+    actually consulted. A grammar-language run that stays on
+    tier 1 never pays it (detection short-circuits on
+    `has_grammar`); a profile-tier run or a tier-1 fallback
+    pays it once, exactly as before. Consequence: `--tier
+    profile` and fallback runs see the same malformed-profile
+    notices as before; runs that never need a profile no longer
+    print them. `rrg get` uses the same lazy set.
+62. **Profiling on this box.** samply is installed but cannot
+    run (`perf_event_paranoid` is 4, `/proc` read-only); per
+    the parent steer no system setting may be touched, so perf
+    is unavailable and profiling is by manual spans
+    (`src/timing.rs`, `RRG_TIMING=1`). Span times are wall
+    time per file and include thread-descheduling on this
+    shared 1.5-core cell, so summed spans overstate CPU time
+    under rayon parallelism; wall times (`run-outline`,
+    `outline-all`) are the ground truth. The `load` span's
+    14 ms single-file outlier was first-touch cache warmup
+    after a rebuild (steady state ~0.08 ms), not a hotspot.
+
+# P5 (2026-11-30) — evaluation
+
+63. **E1 generic `defs` rows are n/a, not 0.** The generic tier
+    never emits definition kinds, so its definitions-only
+    prediction set is empty: precision is undefined and recall is
+    genuinely 0. The first E1 run reported precision 1.0 for those
+    rows (empty-set convention); it was fixed to n/a.
+64. **E4 single-line sections print `L5`, not `L5-5`.** The first
+    E4 run's separator regex required a range and silently missed
+    2,081 single-line sections (7.3%); the run was fixed and
+    re-run (0 unfetched).
+65. **E6 mock outline tokens are chars/4, but the server counts
+    ~1.35x more.** A 967-token (chars/4) outline measured 1,363
+    real prompt tokens. The LLM leg's 5,000 chars/4 cap therefore
+    leaves ~1,400 real tokens of headroom in the 8,192 context.
+66. **E6 LLM outlines include attached comments** (matching the
+    mock input), except in `--no-comment` runs. The first LLM dev
+    run (killed by a 300 s timeout I set too low, output lost to
+    buffering) omitted comments; the rerun includes them.
+    Prompt processing on this cell is ~50–78 tok/s, so the LLM
+    leg runs in the background; a 4,600-token prompt takes ~3.5
+    minutes.
+67. **E7 no-comment/no-filler/name-only are outline-content
+    ablations, not tool flags** (see DECISION.md P5). Their deltas
+    are BM25-specific: a real LM may use comments/signatures
+    differently, which is why the LLM runs the no-comment
+    contrast.
+68. **Benchmark cold-start needs a quiet box.** The first P5
+    measure.py run overlapped the E6 model download and measured
+    p95 34.21 ms (FAIL); a clean re-run measured 13.63 ms (PASS).
+    Both are reported; the clean re-run is the P5 number.
+
+69. **E6 LLM: variant A failed structurally, variant B skipped.**
+    Free-form JSON (A) gave 5/5 dev queries with no valid output
+    (enumeration + basename truncation + token-cap truncation).
+    One-shot (B) was not run — the failure was not wording.
+    Variant C (GBNF grammar over candidate ids) gives 27/27
+    valid parses. A `json_schema` response_format test did NOT
+    enforce an array (returned an object); the grammar did.
+70. **E6 LLM: GT file must not come first.** The model returns
+    the first file's first sections on every query, so a GT-first
+    outline leaks a positional hit (dev h@5 0.167, artifact).
+    Reported runs shuffle file order (seed 7); the GT-first run
+    is preserved separately and not reported.
+71. **E6 LLM: 0/20 is a model-capability finding.** Qwen2.5-
+    Coder-0.5B-Instruct cannot rank outline sections by relevance
+    in this setup (first-file-first-5 on every query, with or
+    without comments). BM25 on the same outlines gets h@1
+    0.50–0.67, so the outline carries the signal. Do not read the
+    LLM 0 as an outline-quality score.
+72. **E6 token cap is real tokens, 6,800, via /tokenize.**
+    chars/4 underestimates by up to ~2x on comment-heavy
+    outlines. 18/32 test queries exceed the cap as 5-file
+    depth-2 outlines — that candidate-set size does not fit an
+    8k-context 0.5B model. The cap was kept identical across
+    dev/test for comparability.
+73. **E6 LLM: grammar allows duplicate ids.** e6-11 returned
+    `call.go#1` twice (parsed 4, dropped 0). Duplicates are
+    deduped by the parser, not counted as dropped.
+
+# P6 (2026-11-30) — final report + the E1 attribute bug
+
+74. **E1 hand-check bug FIXED in P6 (was: document-only).**
+    Reproduced with the P5 binary on
+    `eval/corpus/ripgrep/crates/searcher/src/testutil.rs`: the
+    doc comment L16–22 + `#[derive(Clone, Debug)]` L23 sat as a
+    `code` gap leaf while `struct RegexMatcher` started at L24.
+    Root cause: tree-sitter keeps a Rust `attribute_item` as a
+    sibling of its item (not a wrapper, not a candidate), so
+    `attach_comment` looked for a comment ending exactly at
+    `start_line - 1` and found the attribute line instead of the
+    comment. Fix (small, in `src/tier1.rs::attach_comment` only):
+    skip contiguous single-line attribute lines (`#[...]`,
+    `#![...]` excluded) immediately above a candidate before the
+    comment-block walk, and extend the section range to the first
+    attribute line even when no comment precedes it. Verified on
+    the real file: `RegexMatcher` L16–28 with its comment,
+    `TesterConfig` L680–687 (was L681), `mod tests` L726–797
+    (was L727). One regression test added
+    (`rust_doc_comment_with_derive_attribute_attaches`); full
+    suite now 140 tests, all passing; golden snapshots unchanged
+    (no fixture uses `#[derive]`). Limitations, accepted:
+    multi-line attributes (a `]` not on the `#[` line) are not
+    skipped; a single-line tuple struct such as `KitchenSink`
+    (`struct KitchenSink(Vec<u8>);`, one line) is still not a
+    section at all under the standing single-line rule (33), so
+    its doc comment + derive remain a gap leaf by design, not by
+    this bug. E1 agreement numbers in `results/` were measured
+    with the pre-fix binary; the fix moves a small number of
+    tier-1 boundaries on attribute-bearing files, so a re-run
+    would shift a few E1 rows slightly (direction: toward the
+    hand-check).
+75. **REPORT.md numbers trace to files, not memory.** Every
+    number in REPORT.md cites its source file under `results/`,
+    `bench/`, or a P6 run performed while writing it (cargo test
+    counts, clean-checkout verification). The E6 per-language
+    mock table in REPORT.md §6 was recomputed in P6 from
+    `results/e6-traces/*.json` + `eval/e6-queries.json`
+    (h@1 24/42 = 0.571 and h@5 34/42 = 0.810 reproduce the
+    published E6 totals exactly).
+
+76. **Windows build (fixed 2026-11-30, post-P6):** `src/cli.rs` used
+    `std::os::unix::fs::MetadataExt` (`dev()`/`ino()`) for the
+    symlink-loop guard, so the crate did not compile on Windows
+    (E0433/E0599). Fixed by keying the guard on the canonical
+    directory path instead — portable, and the same code path the
+    Linux symlink-loop test exercises. The obvious Windows
+    alternative (`volume_serial_number()`/`file_index()`) is
+    nightly-only (`windows_by_handle`, rust-lang/rust#63010), so it
+    cannot be used on stable. Verified: 140 tests pass on Linux;
+    the exact function type-checks for `x86_64-pc-windows-msvc`
+    in a scratch crate under `.tmp/wincheck/` (full cross-compile
+    of rrg itself is blocked on this Linux box by the missing MSVC
+    `lib.exe` for the tree-sitter C build, so Jo's Windows build
+    is the final check).
+
+77. **PowerShell experiment (branch `experiment/powershell-root-outline`,
+    2026-11-30, post-P6):** open ambiguities, recorded not resolved.
+    (a) The target was codecore's 32-line shape (rrg is a structure
+    outline tool), with codegos's 14-line comment outline as the
+    reference for what the author's own markers say matters — Jo has
+    not said which count rrg should aim for, and the branch lands at
+    27 sections, between the two. (b) pp.ps1's `/* */` comments
+    (two of them, not valid PowerShell — should be `<# #>`) are
+    treated as code by all three tools and by the new profile's
+    lexer, which only blanks `#` and `<# #>`; whether they should
+    count as comments is undecided. (c) The `brace_end` shared-line
+    rule has a known edge: a pathological line like `} {} {`
+    (a closer, an empty block, then an opener) may end the block at
+    the previous line instead of on it; no real code in the corpus
+    hits it. (d) A blockless declaration line ending in a trailing
+    operator after a balanced bracket group (e.g. `foo(a) +`)
+    loses its continuation lines under `blockless_end`; no profile
+    declaration has that shape. (e) The license-header block stays
+    5 gap/comment nodes in rrg vs 0 in codecore (codecore drops
+    comments entirely); rrg deliberately keeps comment nodes as
+    `comment` sections. (f) This branch does NOT re-run E1, so the
+    published E1 numbers still describe the pre-fix binary; the
+    `brace_end` changes could move tier-2 numbers slightly.
+    DECISION.md / REPORT.md / bench/ are frozen P6 records and were
+    left untouched; only README.md counts were updated (18 → 19
+    profiles). Full write-up:
+    `results/powershell-root-outline-experiment.md`.
+
+78. **Tree output mode (branch `experiment/powershell-root-outline`,
+    2026-11-30, follow-up):** a new `--tree` flag renders the same
+    outline without `[N]` ids (`src/tree.rs`). The default numbered
+    format, ids, and `rrg get` are untouched — tree mode is the
+    ID-free reading view, the default mode is the one `get` addresses
+    (Jo noticed `get` exists mid-task; the split is deliberate, not a
+    workaround). `--json` wins over `--tree` when both are given.
+    Jo's hand-drawn example is a reference, not an exact spec
+    (confirmed 2026-11-30 22:13 CST): the renderer reproduces its
+    shape and structure by rule, and where the reference is loose or
+    approximate the rule's honest output wins, with the difference
+    listed in the write-up. The reference's underivable items
+    (its title wording, param "(6 children)", "(3 children)" on a
+    2-child node, "(6 children)" on 7 switch cases, "~1,380 lines"
+    for a 2,376-line span, semantic branch paraphrases, the `=`/`→`
+    split, lowercased titles) are listed there, not faked.
+79. **Tree mode, description line:** the file title uses the leading
+    comment block's `Purpose:` text verbatim (one trailing `.`
+    stripped), falling back to the block's first content line, else
+    the basename alone. A shebang line is never the description.
+    The header summary is `© <rest>` from `Copyright` plus
+    `<name> <version>` from `Licensed under …`, else the first
+    content line; the header block stops at a group-marker line, so
+    pp.ps1's header is L1-18, not L1-19.
+80. **Tree mode, groups:** only unindented (column-0) `#region` /
+    `#T<digits>|` lines create groups; indented `#region` lines
+    inside a block (e.g. inside a `switch`) are nested regions, not
+    top-level groups. `#endregion` never moves a group boundary.
+    Groups tile by openers only. Comment-headed sections are detected
+    from the source lines, not the model's `gap` flag (profile
+    sections are not gap leaves).
+81. **Tree mode, statement summaries:** assignments render as
+    `$x → <rhs>` uniformly (the reference mixes `=` and `→` with no
+    rule); Join-Path resolves `$PSScriptRoot` to `<script dir>` and
+    `$PWD` to `<$PWD>`, other `$var` resolve through the per-leaf var
+    map when assigned earlier in the same leaf; `$X in 'a', 'b', 'c'`
+    renders as `X in a / b / c`; a bare-identifier assignment
+    (`VERSION = "1.0.0"`) renders the same way, with `let`/`const`/
+    `var`/`final`/`mut` skipped. A control-flow header renders as
+    the header with its trailing `:`/`{` stripped. A here-string RHS
+    renders as just its opener (`@"`). The fold ignores openers
+    inside strings and strips a leading `}`. Blank separator lines
+    go between top-level groups only, never between bare sections.
+82. **Text renderer de-duplicates the kind keyword:** the numbered
+    text output used to print `[3] enum pub enum TierOpt {` — the
+    kind column plus a description that itself starts with the
+    keyword. `output.rs` now strips the redundant leading keyword
+    in the text renderer only (`dedup_kind_prefix`): a leading `}`
+    (else/elseif/catch chains), `pub` / `pub(...)` (possibly
+    spanning tokens), `fn` modifiers `async`/`const`/`unsafe`/
+    `extern` (+ an ABI string after `extern`), then the kind token
+    itself when it matches exactly. The stored model, JSON output,
+    and `get` are byte-identical (21 JSON outputs compared, modulo
+    the run-varying `parse_time_ms`). The remainder guard is a
+    letter check, not the alphanumeric check in the brief: a
+    statement like `code = 5` (kind `code`) would otherwise mangle
+    to `= 5`. `param(` stays duplicated (`[6] param param(`) by
+    that guard — stripping would leave just `(`; a param-specific
+    rendering would be a separate change. E1/E2 read JSON
+    descriptions (`rrg_json`), so their numbers are unaffected by
+    this text-only change; E1 was not re-run.
+83. **`--standalone-comments` flag:** comments that would attach
+    to a following declaration become their own `comment` sections
+    instead of a trailing `// ...` annotation. Section-or-annotation
+    rule: a comment is either a section or an annotation, never both,
+    so with the flag on the items below lose their annotations
+    entirely (verified: 0 annotations on cli.rs and pp.ps1, down
+    from 18 and 3). Default (flag off) is byte-identical to the
+    pre-flag output — verified on cli.rs and pp.ps1 in default,
+    `--tree`, and `--json` modes (JSON modulo the run-varying
+    `parse_time_ms` and the path label). The flag covers the
+    tree-sitter tier (`attach_comment` returns before the comment
+    walk, but the `#[derive]`-style attribute walk still runs, so
+    a struct still starts at its attribute line) and the profile
+    tier (same shape: decorator loop still runs, comment walk
+    skipped), and `--tree` mode, which renders from the same
+    section tree. The generic tier is out of scope: its
+    leading-comment annotation is produced intra-section in
+    `finalize_one`, so splitting it out would need re-splitting
+    sections; its `postprocess` call passes `false`. Two
+    consequences of the no-attach path, both implemented in
+    standalone mode only: (a) gap runs are split at comment/code
+    boundaries (`tier1::gap_leaves` / `tier2::gap_leaves`), so a
+    comment contiguous with uncovered code above it becomes its
+    own section instead of being swallowed into a `code` gap leaf
+    (e.g. pp.ps1 `#0.3| Set Configuration` L130, previously the
+    `if`'s annotation inside a code run); a line counts as a
+    comment when it is a line comment for the language, or a line
+    of a multi-line block comment with no code on it (tier1:
+    tree-sitter `CommentNode` text; tier2: lexer `block_spans`
+    plus the profile's block delimiters — the `<#` opener would
+    otherwise be misclassified). (b) `mergeable_kind` excludes
+    `comment` leaves when standalone is on, so 4+ consecutive
+    one-line comment sections stay separate instead of merging
+    into `comment (N items)`; a file with many lone comments
+    therefore grows more top-level sections (cli.rs 30 -> 48,
+    pp.ps1 27 -> 36). Comments that already become sections
+    (file headers, blank-line-separated separators) are
+    unaffected. A `clean_title` fix rides along: tree mode
+    stripped only one `//`, so a `///` doc comment rendered as
+    `/ Tier selection...`; it now strips all leading slashes
+    after the `//` strip (default tree output unaffected — `///`
+    comments never reached it as sections). E1 was not re-run
+    (default model unchanged; flag-on model is a different
+    outline, not a re-measurement of the same one).
+
+84. **`line` / `find` subcommands and `--showrest` (2026-12-01):** `rrg line <spec> <file>` shows exact lines with 2 lines of context each side; spec is a number, a range `A-B`, or comma-separated items (`3,10-12`); `rrg find <regex> <path>` searches a file or a directory (recursive, gitignore-respecting, sorted — the `collect_files` walk) with the same display. Rendering follows `get`: `  42 | code` lines, `>` on requested/matching lines, `|` on context lines, one `--- path L… ---` header per block (labels collapse consecutive targets to ranges, e.g. `L3, L10-12`); overlapping or touching context windows merge so no line prints twice. A target past the end of the file is an error (exit 1); a range whose start is in range but whose end runs past the end is clamped with a stderr warning, never silently. `0`, reversed ranges and non-numeric specs are errors (exit 1). Context: `--context N` flag wins, then the config file, then default 2; the config file is `~/.config/rrg/config.toml` (`$RRG_CONFIG` overrides the path, for tests), keys `line_context` and `find_context` kept separate deliberately; a missing file is fine, an unreadable/invalid one warns on stderr and defaults apply. `find` uses the `regex` crate (already a dependency — no new crates); `-F/--fixed-strings` is literal `str::contains`. Invalid regex is a usage error (exit 2); no matches prints `rrg: no matches for '<pattern>' in <path>` on stdout and exits 1 (grep convention). `--showrest` (both commands) appends the file's depth-1 outline exactly as the outline command prints it (header included), with sections containing shown lines marked ` *` after their range (implemented as `render_outline_text_marked` in `output.rs`; the normal path passes `None` and is unchanged — golden snapshots unmodified, default output byte-identical). With `find`, each matched file gets its own outline after its matches, marked with that file's match lines. File loading reuses `load_text_file` with `--max-file-bytes` (default 2 MB) and the NUL/binary guard; `line` needs no outline unless `--showrest` is given. E1 was not re-run (no model change). No new dependencies were added.

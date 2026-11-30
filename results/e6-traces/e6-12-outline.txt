@@ -1,0 +1,145 @@
+Query: How does Flask register a URL route on the app?
+
+flask/src/flask/sansio/scaffold.py#1 imports from __future__ import annotations L1-19
+flask/src/flask/sansio/scaffold.py#2 code if t.TYPE_CHECKING: # pragma: no cover L21-22
+flask/src/flask/sansio/scaffold.py#3 code # a singleton sentinel value for parameter defaults L24-25
+flask/src/flask/sansio/scaffold.py#4 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L27-39
+flask/src/flask/sansio/scaffold.py#5 fn def setupmethod(f: F) -> F: L42-49
+  flask/src/flask/sansio/scaffold.py#6 fn def wrapper_func(self: Scaffold, *args: t.Any, **kwargs: t.Any) -> t.Any: L45-47
+flask/src/flask/sansio/scaffold.py#7 class class Scaffold: L52-706 // Common behavior shared between :class:`~flask.Flask` and :class:`~flask.blueprints.Blueprint`.
+  flask/src/flask/sansio/scaffold.py#8 fn def __init__( L75-215
+  flask/src/flask/sansio/scaffold.py#9 fn def __repr__(self) -> str: L217-218
+  flask/src/flask/sansio/scaffold.py#10 fn def _check_setup_finished(self, f_name: str) -> None: L220-221
+  flask/src/flask/sansio/scaffold.py#11 fn def static_folder(self) -> str | None: L223-231 // The absolute path to the configured static folder.
+  flask/src/flask/sansio/scaffold.py#12 fn def static_folder(self, value: str | os.PathLike[str] | None) -> None: L233-238
+  flask/src/flask/sansio/scaffold.py#13 fn def has_static_folder(self) -> bool: L240-246 // ``True`` if :attr:`static_folder` is set.
+  flask/src/flask/sansio/scaffold.py#14 fn def static_url_path(self) -> str | None: L248-262 // The URL prefix that the static route will be accessible from.
+  flask/src/flask/sansio/scaffold.py#15 fn def static_url_path(self, value: str | None) -> None: L264-269
+  flask/src/flask/sansio/scaffold.py#16 fn def jinja_loader(self) -> BaseLoader | None: L271-282 // The Jinja loader for this object's templates.
+  flask/src/flask/sansio/scaffold.py#17 fn def _method_route( L284-293
+  flask/src/flask/sansio/scaffold.py#18 fn def get(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L295-301 // Shortcut for :meth:`route` with ``methods=["GET"]``.
+  flask/src/flask/sansio/scaffold.py#19 fn def query(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L303-309 // Shortcut for :meth:`route` with ``methods=["QUERY"]``.
+  flask/src/flask/sansio/scaffold.py#20 fn def post(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L311-317 // Shortcut for :meth:`route` with ``methods=["POST"]``.
+  flask/src/flask/sansio/scaffold.py#21 fn def put(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L319-325 // Shortcut for :meth:`route` with ``methods=["PUT"]``.
+  flask/src/flask/sansio/scaffold.py#22 fn def delete(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L327-333 // Shortcut for :meth:`route` with ``methods=["DELETE"]``.
+  flask/src/flask/sansio/scaffold.py#23 fn def patch(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L335-341 // Shortcut for :meth:`route` with ``methods=["PATCH"]``.
+  flask/src/flask/sansio/scaffold.py#24 fn def route(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L343-373 // Decorate a view function to register it with the given URL rule and options.
+  flask/src/flask/sansio/scaffold.py#26 fn def add_url_rule( L375-441 // Register a rule for routing incoming requests and building URLs.
+  flask/src/flask/sansio/scaffold.py#27 fn def endpoint(self, endpoint: str) -> t.Callable[[F], F]: L443-465 // Decorate a view function to register it for the given endpoint.
+  flask/src/flask/sansio/scaffold.py#29 fn def before_request(self, f: T_before_request) -> T_before_request: L467-492 // Register a function to run before each request.
+  flask/src/flask/sansio/scaffold.py#30 fn def after_request(self, f: T_after_request) -> T_after_request: L494-513 // Register a function to run after each request to this object.
+  flask/src/flask/sansio/scaffold.py#31 fn def teardown_request(self, f: T_teardown) -> T_teardown: L515-547 // Register a function to be called when the request context is popped.
+  flask/src/flask/sansio/scaffold.py#32 fn def context_processor( L549-564 // Registers a template context processor function.
+  flask/src/flask/sansio/scaffold.py#33 fn def url_value_preprocessor( L566-589 // Register a URL value preprocessor function for all view functions in the application.
+  flask/src/flask/sansio/scaffold.py#34 fn def url_defaults(self, f: T_url_defaults) -> T_url_defaults: L591-603 // Callback function for URL defaults for all view functions of the application.
+  flask/src/flask/sansio/scaffold.py#35 fn def errorhandler( L605-647 // Register a function to handle errors by code or exception class.
+  flask/src/flask/sansio/scaffold.py#37 fn def register_error_handler( L649-662 // Alternative error attach function to the :meth:`errorhandler` decorator that is more straightforward to use for non decorator usage.
+  flask/src/flask/sansio/scaffold.py#38 fn def _get_exc_class_and_code( L664-706 // Get the exception class being handled.
+flask/src/flask/sansio/scaffold.py#39 fn def _endpoint_from_view_func(view_func: ft.RouteCallable) -> str: L709-714 // Internal helper that returns the default endpoint for a given function.
+flask/src/flask/sansio/scaffold.py#40 fn def _find_package_path(import_name: str) -> str: L717-759 // Find the path that contains the package or module.
+flask/src/flask/sansio/scaffold.py#41 fn def find_package(import_name: str) -> tuple[str | None, str]: L762-800 // Find the prefix that a package is installed under, and the path that it would be imported from.
+flask/src/flask/config.py#1 imports from __future__ import annotations L1-9
+flask/src/flask/config.py#2 code if t.TYPE_CHECKING: L11-12
+flask/src/flask/config.py#3 code from .sansio.app import App L14-14
+flask/src/flask/config.py#4 code T = t.TypeVar("T") L17-17
+flask/src/flask/config.py#5 class class ConfigAttribute(t.Generic[T]): L20-47 // Makes an attribute forward to the config
+  flask/src/flask/config.py#6 fn def __init__( L23-27
+  flask/src/flask/config.py#7 fn def __get__(self, obj: App | None, owner: type[App] | None = None) -> T | te.Self: L35-44
+  flask/src/flask/config.py#8 fn def __set__(self, obj: App, value: t.Any) -> None: L46-47
+flask/src/flask/config.py#9 class class Config(dict): # type: ignore[type-arg] L50-367 // Works exactly like a dict but provides ways to fill it from files or special dictionaries.
+  flask/src/flask/config.py#10 fn def __init__( L94-100
+  flask/src/flask/config.py#11 fn def from_envvar(self, variable_name: str, silent: bool = False) -> bool: L102-124 // Loads a configuration from an environment variable pointing to a configuration file.
+  flask/src/flask/config.py#12 fn def from_prefixed_env( L126-185 // Load any environment variables that start with ``FLASK_``, dropping the prefix from the env key for the config key.
+  flask/src/flask/config.py#13 fn def from_pyfile( L187-216 // Updates the values in the config from a Python file.
+  flask/src/flask/config.py#14 fn def from_object(self, obj: object | str) -> None: L218-254 // Updates the values from the given object.
+  flask/src/flask/config.py#15 fn def from_file( L256-302 // Update the values in the config from a file that is loaded using the ``load`` parameter.
+  flask/src/flask/config.py#16 fn def from_mapping( L304-321 // Updates the config like :meth:`update` ignoring items with non-upper keys.
+  flask/src/flask/config.py#17 fn def get_namespace( L323-364 // Returns a dictionary containing a subset of configuration options that match the specified namespace/prefix.
+  flask/src/flask/config.py#18 fn def __repr__(self) -> str: L366-367
+flask/examples/javascript/tests/test_js_example.py#1 imports import pytest L1-2
+flask/examples/javascript/tests/test_js_example.py#2 fn def test_index(app, client, path, template_name): L5-19
+  flask/examples/javascript/tests/test_js_example.py#3 fn def check(sender, template, context): L15-16
+flask/examples/javascript/tests/test_js_example.py#4 fn def test_add(client, a, b, result): L22-27
+flask/examples/celery/make_celery.py#1 code from task_app import create_app L1-1
+flask/examples/celery/make_celery.py#2 code flask_app = create_app() L3-4
+flask/src/flask/sessions.py#1 imports from __future__ import annotations L1-14
+flask/src/flask/sessions.py#2 code if t.TYPE_CHECKING: # pragma: no cover L16-17
+flask/src/flask/sessions.py#3 code from .app import Flask L19-21
+flask/src/flask/sessions.py#4 class class SessionMixin(MutableMapping[str, t.Any]): L24-54 // Expands a basic dictionary with session attributes.
+  flask/src/flask/sessions.py#5 fn def permanent(self) -> bool: L27-30 // This reflects the ``'_permanent'`` key in the dict.
+  flask/src/flask/sessions.py#6 fn def permanent(self, value: bool) -> None: L32-34
+flask/src/flask/sessions.py#7 class class SecureCookieSession(CallbackDict[str, t.Any], SessionMixin): L57-80 // Base class for sessions based on signed cookies.
+  flask/src/flask/sessions.py#8 fn def __init__( L73-80
+flask/src/flask/sessions.py#10 class class NullSession(SecureCookieSession): L83-97 // Class used to generate nicer error messages if sessions are not available.
+  flask/src/flask/sessions.py#11 fn def _fail(self, *args: t.Any, **kwargs: t.Any) -> t.NoReturn: L89-94
+flask/src/flask/sessions.py#12 class class SessionInterface: L100-270 // The basic interface you have to implement in order to replace the default session interface which uses werkzeug's securecookie implementation.
+  flask/src/flask/sessions.py#13 fn def make_null_session(self, app: Flask) -> NullSession: L150-160 // Creates a null session which acts as a replacement object if the real session support could not be loaded due to a configuration error.
+  flask/src/flask/sessions.py#14 fn def is_null_session(self, obj: object) -> bool: L162-169 // Checks if a given object is a null session.
+  flask/src/flask/sessions.py#15 fn def get_cookie_name(self, app: Flask) -> str: L171-173 // The name of the session cookie.
+  flask/src/flask/sessions.py#16 fn def get_cookie_domain(self, app: Flask) -> str | None: L175-185 // The value of the ``Domain`` parameter on the session cookie.
+  flask/src/flask/sessions.py#17 fn def get_cookie_path(self, app: Flask) -> str: L187-193 // Returns the path for which the cookie should be valid.
+  flask/src/flask/sessions.py#18 fn def get_cookie_httponly(self, app: Flask) -> bool: L195-200 // Returns True if the session cookie should be httponly.
+  flask/src/flask/sessions.py#19 fn def get_cookie_secure(self, app: Flask) -> bool: L202-206 // Returns True if the cookie should be secure.
+  flask/src/flask/sessions.py#20 fn def get_cookie_samesite(self, app: Flask) -> str | None: L208-213 // Return ``'Strict'`` or ``'Lax'`` if the cookie should use the ``SameSite`` attribute.
+  flask/src/flask/sessions.py#21 fn def get_cookie_partitioned(self, app: Flask) -> bool: L215-221 // Returns True if the cookie should be partitioned.
+  flask/src/flask/sessions.py#22 fn def get_expiration_time(self, app: Flask, session: SessionMixin) -> datetime | None: L223-231 // A helper method that returns an expiration date for the session or ``None`` if the session is linked to the browser session.
+  flask/src/flask/sessions.py#23 fn def should_set_cookie(self, app: Flask, session: SessionMixin) -> bool: L233-247 // Used by session backends to determine if a ``Set-Cookie`` header should be set for this session cookie for this response.
+  flask/src/flask/sessions.py#24 fn def open_session(self, app: Flask, request: Request) -> SessionMixin | None: L249-261 // This is called at the beginning of each request, after pushing the request context, before matching the URL.
+  flask/src/flask/sessions.py#25 fn def save_session( L263-270 // This is called at the end of each request, after generating a response, before removing the request context.
+flask/src/flask/sessions.py#26 code session_json_serializer = TaggedJSONSerializer() L273-273
+flask/src/flask/sessions.py#27 fn def _lazy_sha1(string: bytes = b"") -> t.Any: L276-281 // Don't access ``hashlib.sha1`` until runtime.
+flask/src/flask/sessions.py#28 class class SecureCookieSessionInterface(SessionInterface): L284-385 // The default session interface that stores sessions in signed cookies through the :mod:`itsdangerous` module.
+  flask/src/flask/sessions.py#29 fn def get_signing_serializer(self, app: Flask) -> URLSafeTimedSerializer | None: L303-321
+  flask/src/flask/sessions.py#30 fn def open_session(self, app: Flask, request: Request) -> SecureCookieSession | None: L323-335
+  flask/src/flask/sessions.py#31 fn def save_session( L337-385
+flask/examples/javascript/js_example/__init__.py#1 code from flask import Flask L1-1
+flask/examples/javascript/js_example/__init__.py#2 code app = Flask(__name__) L3-3
+flask/examples/javascript/js_example/__init__.py#3 code from js_example import views # noqa: F401 L5-5
+flask/tests/conftest.py#1 imports import os L1-7
+flask/tests/conftest.py#2 fn def _standard_os_environ(monkeypatch): L10-24 // Set up ``os.environ`` at the start of every test to have standard values.
+flask/tests/conftest.py#3 fn def app(): L27-34
+flask/tests/conftest.py#4 fn def app_ctx(app): L37-40
+flask/tests/conftest.py#5 fn def req_ctx(app): L43-46
+flask/tests/conftest.py#6 fn def client(app): L49-51
+flask/tests/conftest.py#7 fn def test_apps(monkeypatch): L54-64
+flask/tests/conftest.py#8 fn def leak_detector(): L67-79 // Fails if any app contexts are still pushed when a test ends.
+flask/tests/conftest.py#9 fn def modules_tmp_path(tmp_path, monkeypatch): L82-88 // A temporary directory added to sys.path.
+flask/tests/conftest.py#10 fn def modules_tmp_path_prefix(modules_tmp_path, monkeypatch): L91-94
+flask/tests/conftest.py#11 fn def site_packages(modules_tmp_path, monkeypatch): L97-104 // Create a fake site-packages.
+flask/tests/conftest.py#12 fn def purge_module(request): L107-112
+  flask/tests/conftest.py#13 fn def inner(name): L109-110
+flask/src/flask/json/provider.py#1 imports from __future__ import annotations L1-11
+flask/src/flask/json/provider.py#2 code if t.TYPE_CHECKING: # pragma: no cover L13-14
+flask/src/flask/json/provider.py#3 code from ..sansio.app import App L16-16
+flask/src/flask/json/provider.py#4 class class JSONProvider: L19-105 // A standard set of JSON operations for an application.
+  flask/src/flask/json/provider.py#5 fn def __init__(self, app: App) -> None: L38-39
+  flask/src/flask/json/provider.py#6 fn def dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L41-47 // Serialize data as JSON.
+  flask/src/flask/json/provider.py#7 fn def dump(self, obj: t.Any, fp: t.IO[str], **kwargs: t.Any) -> None: L49-57 // Serialize data as JSON and write to a file.
+  flask/src/flask/json/provider.py#8 fn def loads(self, s: str | bytes, **kwargs: t.Any) -> t.Any: L59-65 // Deserialize data as JSON.
+  flask/src/flask/json/provider.py#9 fn def load(self, fp: t.IO[t.AnyStr], **kwargs: t.Any) -> t.Any: L67-73 // Deserialize data as JSON read from a file.
+  flask/src/flask/json/provider.py#10 fn def _prepare_response_obj( L75-87
+  flask/src/flask/json/provider.py#11 fn def response(self, *args: t.Any, **kwargs: t.Any) -> Response: L89-105 // Serialize the given arguments as JSON, and return a :class:`~flask.Response` object with the ``application/json`` mimetype.
+flask/src/flask/json/provider.py#12 fn def _default(o: t.Any) -> t.Any: L108-121
+flask/src/flask/json/provider.py#13 class class DefaultJSONProvider(JSONProvider): L124-215 // Provide JSON operations using Python's built-in :mod:`json` library.
+  flask/src/flask/json/provider.py#14 fn def dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L166-179 // Serialize data as JSON to a string.
+  flask/src/flask/json/provider.py#15 fn def loads(self, s: str | bytes, **kwargs: t.Any) -> t.Any: L181-187 // Deserialize data as JSON from a string or bytes.
+  flask/src/flask/json/provider.py#16 fn def response(self, *args: t.Any, **kwargs: t.Any) -> Response: L189-215 // Serialize the given arguments as JSON, and return a :class:`~flask.Response` object with it.
+flask/src/flask/debughelpers.py#1 imports from __future__ import annotations L1-10
+flask/src/flask/debughelpers.py#2 code if t.TYPE_CHECKING: L12-14
+flask/src/flask/debughelpers.py#3 class class UnexpectedUnicodeError(AssertionError, UnicodeError): L17-20 // Raised in places where we want some better error reporting for unexpected unicode or binary data.
+flask/src/flask/debughelpers.py#4 class class DebugFilesKeyError(KeyError, AssertionError): L23-47 // Raised from request.files during debugging.
+  flask/src/flask/debughelpers.py#5 fn def __init__(self, request: Request, key: str) -> None: L28-44
+  flask/src/flask/debughelpers.py#6 fn def __str__(self) -> str: L46-47
+flask/src/flask/debughelpers.py#7 class class FormDataRoutingRedirect(AssertionError): L50-78 // This exception is raised in debug mode if a routing redirect would cause the browser to drop the method or body.
+  flask/src/flask/debughelpers.py#8 fn def __init__(self, request: Request) -> None: L57-78
+flask/src/flask/debughelpers.py#9 fn def attach_enctype_error_multidict(request: Request) -> None: L81-104 // Patch ``request.files.__getitem__`` to raise a descriptive error about ``enctype=multipart/form-data``.
+  flask/src/flask/debughelpers.py#10 class class newcls(oldcls): # type: ignore[valid-type, misc] L90-100
+flask/src/flask/debughelpers.py#12 fn def _dump_loader_info(loader: BaseLoader) -> t.Iterator[str]: L107-121
+flask/src/flask/debughelpers.py#13 fn def explain_template_loading_attempts( L124-179 // This should help developers understand what failed
+flask/examples/tutorial/flaskr/blog.py#1 imports from flask import Blueprint L1-11
+flask/examples/tutorial/flaskr/blog.py#2 code bp = Blueprint("blog", __name__) L13-13
+flask/examples/tutorial/flaskr/blog.py#3 fn def index(): L16-25 // Show all the posts, most recent first.
+flask/examples/tutorial/flaskr/blog.py#4 fn def get_post(id, check_author=True): L28-57 // Get a post and its author by id.
+flask/examples/tutorial/flaskr/blog.py#5 fn def create(): L60-83 // Create a new post for the current user.
+flask/examples/tutorial/flaskr/blog.py#6 fn def update(id): L86-110 // Update a post if the current user is the author.
+flask/examples/tutorial/flaskr/blog.py#7 fn def delete(id): L113-125 // Delete a post.

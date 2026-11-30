@@ -1,0 +1,42 @@
+id = "python"
+language = "Python"
+extensions = ["py", "pyi", "pyw"]
+line_comment = "#"
+decorator_prefixes = ["@"]
+block_style = "indent"
+
+[[string]]
+open = "\"\"\""
+close = "\"\"\""
+escape = "\\"
+multiline = true
+raw_prefix = "r"
+
+[[string]]
+open = "'''"
+close = "'''"
+escape = "\\"
+multiline = true
+raw_prefix = "r"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+raw_prefix = "r"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+raw_prefix = "r"
+
+[[declaration]]
+kind = "class"
+pattern = '^\s*class\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:async\s+)?def\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\('
+name_group = "name"

@@ -1,0 +1,44 @@
+id = "java"
+language = "Java"
+extensions = ["java"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+decorator_prefixes = ["@"]
+block_style = "braces"
+reserved_words = ["if", "for", "while", "switch", "return", "new", "else", "do", "catch"]
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[declaration]]
+kind = "class"
+pattern = '^\s*(?:(?:public|private|protected|abstract|final|sealed|static)\s+)*class\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "interface"
+pattern = '^\s*(?:(?:public|private|protected|abstract|static)\s+)*interface\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "enum"
+pattern = '^\s*(?:(?:public|private|protected|static)\s+)*enum\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "record"
+pattern = '^\s*(?:(?:public|private|protected|static)\s+)*record\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "method"
+pattern = '^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native)\s+)+(?:[A-Za-z_][A-Za-z0-9_<>\[\],\s]*?\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:throws\s+[A-Za-z_][A-Za-z0-9_,\s]+)?\{?\s*$'
+name_group = "name"

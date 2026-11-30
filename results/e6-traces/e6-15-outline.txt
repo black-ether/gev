@@ -1,0 +1,321 @@
+Query: How does ripgrep decide whether a path matches a gitignore rule?
+
+ripgrep/crates/ignore/src/gitignore.rs#1 code /*! L1-3
+ripgrep/crates/ignore/src/gitignore.rs#2 code Note that this module implements the specification as described in the L5-8
+ripgrep/crates/ignore/src/gitignore.rs#3 imports use std::{ L10-25
+ripgrep/crates/ignore/src/gitignore.rs#4 code /// Glob represents a single glob in a gitignore file. L27-31
+ripgrep/crates/ignore/src/gitignore.rs#5 struct pub struct Glob { L32-43
+ripgrep/crates/ignore/src/gitignore.rs#6 impl impl Glob { L45-76
+  ripgrep/crates/ignore/src/gitignore.rs#7 fn pub fn from(&self) -> Option<&Path> { L46-49 // Returns the file path that defined this glob.
+  ripgrep/crates/ignore/src/gitignore.rs#8 fn pub fn original(&self) -> &str { L51-54 // The original glob as it was defined in a gitignore file.
+  ripgrep/crates/ignore/src/gitignore.rs#9 fn pub fn actual(&self) -> &str { L56-60 // The actual glob that was compiled to respect gitignore semantics.
+  ripgrep/crates/ignore/src/gitignore.rs#10 fn pub fn is_whitelist(&self) -> bool { L62-65 // Whether this was a whitelisted glob or not.
+  ripgrep/crates/ignore/src/gitignore.rs#11 fn pub fn is_only_dir(&self) -> bool { L67-70 // Whether this glob must match a directory or not.
+  ripgrep/crates/ignore/src/gitignore.rs#12 fn fn has_doublestar_prefix(&self) -> bool { L72-75 // Returns true if and only if this glob has a `**/` prefix.
+ripgrep/crates/ignore/src/gitignore.rs#13 code /// Gitignore is a matcher for the globs in one or more gitignore files L78-80
+ripgrep/crates/ignore/src/gitignore.rs#14 struct pub struct Gitignore { L81-88
+ripgrep/crates/ignore/src/gitignore.rs#15 impl impl Gitignore { L90-334
+  ripgrep/crates/ignore/src/gitignore.rs#16 fn pub fn new<P: AsRef<Path>>( L91-118 // Creates a new gitignore matcher from the gitignore file path given.
+  ripgrep/crates/ignore/src/gitignore.rs#17 fn pub fn global() -> (Gitignore, Option<Error>) { L120-146 // Creates a new gitignore matcher from the global ignore file, if one exists.
+  ripgrep/crates/ignore/src/gitignore.rs#18 fn pub fn empty() -> Gitignore { L148-153 // Creates a new empty gitignore matcher that never matches anything.
+  ripgrep/crates/ignore/src/gitignore.rs#19 fn fn empty_with_root(root: PathBuf) -> Gitignore { L155-166 // Creates a new empty gitignore matcher with the given root that never matches anything.
+  ripgrep/crates/ignore/src/gitignore.rs#21 fn pub fn path(&self) -> &Path { L168-173 // Returns the directory containing this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#22 fn pub fn is_empty(&self) -> bool { L175-179 // Returns true if and only if this gitignore has zero globs, and therefore never matches any file path.
+  ripgrep/crates/ignore/src/gitignore.rs#23 fn pub fn len(&self) -> usize { L181-185 // Returns the total number of globs, which should be equivalent to `num_ignores + num_whitelists`.
+  ripgrep/crates/ignore/src/gitignore.rs#24 fn pub fn num_ignores(&self) -> u64 { L187-190 // Returns the total number of ignore globs.
+  ripgrep/crates/ignore/src/gitignore.rs#25 fn pub fn num_whitelists(&self) -> u64 { L192-195 // Returns the total number of whitelisted globs.
+  ripgrep/crates/ignore/src/gitignore.rs#26 fn pub fn matched<P: AsRef<Path>>( L197-223 // Returns whether the given path (file or directory) matched a pattern in this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#27 fn pub fn matched_path_or_any_parents<P: AsRef<Path>>( L225-274 // Returns whether the given path (file or directory, and expected to be under the root) or any of its parent directories (up to the root) matched a pattern in this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#28 fn fn matched_stripped<P: AsRef<Path>>( L276-300 // Like matched, but takes a path that has already been stripped.
+  ripgrep/crates/ignore/src/gitignore.rs#29 fn fn strip<'a, P: 'a + AsRef<Path> + ?Sized>( L302-333 // Strips the given path such that it's suitable for matching with this gitignore matcher.
+ripgrep/crates/ignore/src/gitignore.rs#30 fn fn trim_trailing_unescaped_spaces(line: &str) -> &str { L336-362
+ripgrep/crates/ignore/src/gitignore.rs#31 code /// Builds a matcher for a single set of globs from a .gitignore file. L364-365
+ripgrep/crates/ignore/src/gitignore.rs#32 struct pub struct GitignoreBuilder { L366-372
+ripgrep/crates/ignore/src/gitignore.rs#33 impl impl GitignoreBuilder { L374-634
+  ripgrep/crates/ignore/src/gitignore.rs#34 fn pub fn new<P: AsRef<Path>>(root: P) -> GitignoreBuilder { L375-390 // Create a new builder for a gitignore file.
+  ripgrep/crates/ignore/src/gitignore.rs#36 fn pub fn build(&self) -> Result<Gitignore, Error> { L392-415 // Builds a new matcher from the globs added so far.
+  ripgrep/crates/ignore/src/gitignore.rs#38 fn pub fn build_global(mut self) -> (Gitignore, Option<Error>) { L417-445 // Build a global gitignore matcher using the configuration in this builder.
+  ripgrep/crates/ignore/src/gitignore.rs#39 fn pub fn add<P: AsRef<Path>>(&mut self, path: P) -> Option<Error> { L447-487 // Add each glob from the file path given.
+  ripgrep/crates/ignore/src/gitignore.rs#40 fn fn add_str( L496-505
+  ripgrep/crates/ignore/src/gitignore.rs#41 fn pub fn add_line( L507-597 // Add a line from a gitignore file to this builder.
+  ripgrep/crates/ignore/src/gitignore.rs#44 fn pub fn case_insensitive( L599-613 // Toggle whether the globs should be matched case insensitively or not.
+  ripgrep/crates/ignore/src/gitignore.rs#45 fn pub fn allow_unclosed_class( L615-633 // Toggle whether unclosed character classes are allowed.
+ripgrep/crates/ignore/src/gitignore.rs#46 fn pub fn gitconfig_excludes_path() -> Option<PathBuf> { L636-658 // Return the file path of the current environment's global gitignore file.
+ripgrep/crates/ignore/src/gitignore.rs#47 fn fn gitconfig_global_env_contents() -> Option<Vec<u8>> { L660-670 // Returns the file contents of git's global config file from the path specified by the `GIT_CONFIG_GLOBAL` environment variable.
+ripgrep/crates/ignore/src/gitignore.rs#48 fn fn gitconfig_system_contents() -> Option<Vec<u8>> { L672-683 // Returns the file contents of git's system-level config file.
+ripgrep/crates/ignore/src/gitignore.rs#49 fn fn gitconfig_home_contents() -> Option<Vec<u8>> { L685-692 // Returns the file contents of git's global config file, if one exists, in the user's home directory.
+ripgrep/crates/ignore/src/gitignore.rs#50 fn fn gitconfig_xdg_contents() -> Option<Vec<u8>> { L694-705 // Returns the file contents of git's global config file, if one exists, in the user's XDG_CONFIG_HOME directory.
+ripgrep/crates/ignore/src/gitignore.rs#51 fn fn excludes_file_default() -> Option<PathBuf> { L707-716 // Returns the default file path for a global .gitignore file.
+ripgrep/crates/ignore/src/gitignore.rs#52 fn fn parse_excludes_file(data: &[u8]) -> Option<PathBuf> { L718-743 // Extract git's `core.excludesfile` config setting from the raw file contents given.
+ripgrep/crates/ignore/src/gitignore.rs#53 fn fn expand_tilde(path: &str) -> String { L745-761 // Expands a leading ~ in file paths to the value of $HOME.
+ripgrep/crates/ignore/src/gitignore.rs#54 fn fn home_dir() -> Option<PathBuf> { L763-769 // Returns the location of the user's home directory.
+ripgrep/crates/ignore/src/gitignore.rs#55 code #[cfg(test)] L771-771
+ripgrep/crates/ignore/src/gitignore.rs#56 mod mod tests { L772-1091
+  ripgrep/crates/ignore/src/gitignore.rs#57 fn fn gi_from_str<P: AsRef<Path>>(root: P, s: &str) -> Gitignore { L778-782
+  ripgrep/crates/ignore/src/gitignore.rs#58 fn fn invalid_utf8_preserves_later_patterns() { L785-802
+  ripgrep/crates/ignore/src/gitignore.rs#59 fn fn root_directory() { L834-849
+  ripgrep/crates/ignore/src/gitignore.rs#60 fn fn test_issue_2745() { L932-946
+  ripgrep/crates/ignore/src/gitignore.rs#61 fn fn bytes(s: &str) -> Vec<u8> { L948-950
+  ripgrep/crates/ignore/src/gitignore.rs#62 fn fn path_string<P: AsRef<Path>>(path: P) -> String { L952-954
+  ripgrep/crates/ignore/src/gitignore.rs#63 fn fn trailing_spaces_after_escaped_space() { L957-962
+  ripgrep/crates/ignore/src/gitignore.rs#64 fn fn trailing_unescaped_spaces() { L965-969
+  ripgrep/crates/ignore/src/gitignore.rs#65 fn fn trailing_escaped_space() { L972-976
+  ripgrep/crates/ignore/src/gitignore.rs#66 fn fn parse_excludes_file1() { L979-983
+  ripgrep/crates/ignore/src/gitignore.rs#67 fn fn parse_excludes_file2() { L986-990
+  ripgrep/crates/ignore/src/gitignore.rs#68 fn fn parse_excludes_file3() { L993-996
+  ripgrep/crates/ignore/src/gitignore.rs#69 fn fn parse_excludes_file4() { L999-1006
+  ripgrep/crates/ignore/src/gitignore.rs#70 fn fn parse_excludes_file5() { L1009-1012
+  ripgrep/crates/ignore/src/gitignore.rs#71 fn fn parse_excludes_file6() { L1015-1019
+  ripgrep/crates/ignore/src/gitignore.rs#72 fn fn expand_tilde_leading() { L1022-1034
+  ripgrep/crates/ignore/src/gitignore.rs#73 fn fn expand_tilde_not_leading() { L1037-1048
+  ripgrep/crates/ignore/src/gitignore.rs#74 fn fn regression_106() { L1052-1054
+  ripgrep/crates/ignore/src/gitignore.rs#75 fn fn case_insensitive() { L1057-1069
+  ripgrep/crates/ignore/src/gitignore.rs#76 fn fn empty_builder_preserves_root() { L1082-1090
+ripgrep/crates/ignore/src/incremental.rs#1 imports use std::{ L1-10
+ripgrep/crates/ignore/src/incremental.rs#2 code /// A cached matcher for checking paths against hierarchical ignore files. L12-57
+ripgrep/crates/ignore/src/incremental.rs#3 struct pub struct IncrementalIgnore { L58-70
+ripgrep/crates/ignore/src/incremental.rs#4 code /// The options for a matcher, mostly meant to duplicate as much as we can from L72-74
+ripgrep/crates/ignore/src/incremental.rs#5 struct pub(crate) struct IncrementalIgnoreOptions { L75-81
+ripgrep/crates/ignore/src/incremental.rs#6 code #[derive(Clone, Debug)] L83-83
+ripgrep/crates/ignore/src/incremental.rs#7 enum enum RootIgnore { L84-89
+ripgrep/crates/ignore/src/incremental.rs#8 code /// Cached traversal state for a directory relative to the configured root. L91-95
+ripgrep/crates/ignore/src/incremental.rs#9 enum enum CachedDir { L96-105
+ripgrep/crates/ignore/src/incremental.rs#10 code /// Returns a parent key for the directory cache, provided the final component L107-111
+ripgrep/crates/ignore/src/incremental.rs#11 fn fn parent_key(relative: &Path) -> Option<&OsStr> { L112-146
+ripgrep/crates/ignore/src/incremental.rs#12 impl impl IncrementalIgnore { L148-479
+  ripgrep/crates/ignore/src/incremental.rs#13 fn pub(crate) fn new( L149-174
+  ripgrep/crates/ignore/src/incremental.rs#15 fn pub fn root(&self) -> &Path { L176-179 // Return the root that paths matched by this matcher are relative to.
+  ripgrep/crates/ignore/src/incremental.rs#16 fn pub fn normalize<P: AsRef<Path>>(&self, path: P) -> Option<PathBuf> { L181-208 // Normalize `path` and return it relative to this matcher's root.
+  ripgrep/crates/ignore/src/incremental.rs#17 fn pub fn matched<P: AsRef<Path>>( L210-247 // Match a root-relative path against ignore files in its directory and all relevant parent directories.
+  ripgrep/crates/ignore/src/incremental.rs#18 fn pub fn matched_with_errors<P: AsRef<Path>>( L249-265 // Match a root-relative path and return errors encountered while loading ignore files.
+  ripgrep/crates/ignore/src/incremental.rs#19 fn fn matched_with_errors_impl( L267-351
+  ripgrep/crates/ignore/src/incremental.rs#20 fn fn matched_with_errors_ignore( L353-436
+  ripgrep/crates/ignore/src/incremental.rs#21 fn fn match_path( L438-456
+  ripgrep/crates/ignore/src/incremental.rs#22 fn fn root_ignore( L458-478
+ripgrep/crates/ignore/src/incremental.rs#23 code /// The result of an incremental match. L481-493
+ripgrep/crates/ignore/src/incremental.rs#24 struct pub struct IncrementalMatch { L494-498
+ripgrep/crates/ignore/src/incremental.rs#25 impl impl IncrementalMatch { L500-580
+  ripgrep/crates/ignore/src/incremental.rs#26 fn fn none(is_dir: bool) -> IncrementalMatch { L501-507
+  ripgrep/crates/ignore/src/incremental.rs#28 fn fn ignore() -> IncrementalMatch { L509-515
+  ripgrep/crates/ignore/src/incremental.rs#30 fn fn from_match(mat: Match<()>, is_dir: bool) -> IncrementalMatch { L517-520
+  ripgrep/crates/ignore/src/incremental.rs#31 fn fn no_descent(self) -> IncrementalMatch { L522-524
+  ripgrep/crates/ignore/src/incremental.rs#32 fn fn not_within_depth(self) -> IncrementalMatch { L526-528
+  ripgrep/crates/ignore/src/incremental.rs#33 fn pub fn is_none(&self) -> bool { L530-533 // Returns true if the match result didn't match anything.
+  ripgrep/crates/ignore/src/incremental.rs#34 fn pub fn is_ignore(&self) -> bool { L535-538 // Returns true if the match result implies the path should be ignored.
+  ripgrep/crates/ignore/src/incremental.rs#35 fn pub fn is_whitelist(&self) -> bool { L540-544 // Returns true if the match result implies the path should be whitelisted.
+  ripgrep/crates/ignore/src/incremental.rs#36 fn pub fn should_descend(&self) -> bool { L546-560 // Returns true only when this match corresponds to a directory *and whether the caller should look inside this directory for additional results.
+  ripgrep/crates/ignore/src/incremental.rs#37 fn pub fn is_within_depth(&self) -> bool { L562-573 // Returns true only when this result corresponds to an entry that is within the depth filter.
+  ripgrep/crates/ignore/src/incremental.rs#38 fn pub fn invert(self) -> IncrementalMatch { L575-579 // Inverts the match so that `Ignore` becomes `Whitelist` and `Whitelist` becomes `Ignore`.
+ripgrep/crates/ignore/src/incremental.rs#39 fn fn normalize_absolute(path: &Path) -> Option<PathBuf> { L582-600 // Return a lexically normalized absolute representation of `path`.
+ripgrep/crates/ignore/src/incremental.rs#40 code #[cfg(test)] L602-602
+ripgrep/crates/ignore/src/incremental.rs#41 mod mod tests { L603-1363
+  ripgrep/crates/ignore/src/incremental.rs#42 fn fn wfile<P: AsRef<Path>>(path: P, contents: &str) { L617-620
+  ripgrep/crates/ignore/src/incremental.rs#43 fn fn mkdirp<P: AsRef<Path>>(path: P) { L622-624
+  ripgrep/crates/ignore/src/incremental.rs#44 fn fn tmpdir() -> TempDir { L626-628
+  ripgrep/crates/ignore/src/incremental.rs#45 fn fn builder<P: AsRef<Path>>(path: P) -> WalkBuilder { L630-634
+  ripgrep/crates/ignore/src/incremental.rs#46 fn fn one_matcher(builder: &WalkBuilder) -> IncrementalIgnore { L636-640
+  ripgrep/crates/ignore/src/incremental.rs#47 fn fn builders<I: IntoIterator<Item = P>, P: AsRef<Path>>( L642-648
+  ripgrep/crates/ignore/src/incremental.rs#48 fn fn matchers(builder: &WalkBuilder) -> Vec<IncrementalIgnore> { L650-652
+  ripgrep/crates/ignore/src/incremental.rs#49 fn fn matchedf<P: AsRef<Path>>( L654-661
+  ripgrep/crates/ignore/src/incremental.rs#50 fn fn matchedd<P: AsRef<Path>>( L663-670
+  ripgrep/crates/ignore/src/incremental.rs#51 fn fn nested_parent_gitignores() { L674-688
+  ripgrep/crates/ignore/src/incremental.rs#52 fn fn anchored_child_rule_uses_child_root() { L693-702
+  ripgrep/crates/ignore/src/incremental.rs#53 fn fn leading_dot_slash_impacts_matching() { L707-720
+  ripgrep/crates/ignore/src/incremental.rs#54 fn fn parent_ignore_and_custom_ignore() { L724-740
+  ripgrep/crates/ignore/src/incremental.rs#55 fn fn glob_overrides_are_applied() { L744-757
+  ripgrep/crates/ignore/src/incremental.rs#56 fn fn glob_overrides_apply_to_ancestors() { L762-774
+  ripgrep/crates/ignore/src/incremental.rs#57 fn fn file_types_are_applied() { L779-793
+  ripgrep/crates/ignore/src/incremental.rs#58 fn fn directly_ignored_directory_is_not_descended() { L796-806
+  ripgrep/crates/ignore/src/incremental.rs#59 fn fn ignored_ancestor_wins() { L812-828
+  ripgrep/crates/ignore/src/incremental.rs#60 fn fn respects_git_repository_boundaries() { L833-851
+  ripgrep/crates/ignore/src/incremental.rs#61 fn fn compiled_matchers_are_reused() { L856-875
+  ripgrep/crates/ignore/src/incremental.rs#62 fn fn cached_allowed_parent_matches_children() { L878-900
+  ripgrep/crates/ignore/src/incremental.rs#63 fn fn cached_ignored_parent_matches_children() { L903-915
+  ripgrep/crates/ignore/src/incremental.rs#64 fn fn cached_parent_matcher_is_used_for_directory() { L918-934
+  ripgrep/crates/ignore/src/incremental.rs#65 fn fn compiled_multi_matchers_are_reused() { L938-955
+  ripgrep/crates/ignore/src/incremental.rs#66 fn fn compiled_multi_child_matchers_are_not_reused() { L958-993
+  ripgrep/crates/ignore/src/incremental.rs#67 fn fn partial_errors_keep_valid_rules() { L998-1010
+  ripgrep/crates/ignore/src/incremental.rs#68 fn fn parent_loading_can_be_disabled() { L1015-1033
+  ripgrep/crates/ignore/src/incremental.rs#69 fn fn paths_are_relative_to_the_root() { L1038-1061
+  ripgrep/crates/ignore/src/incremental.rs#70 fn fn multiple_roots_keep_their_own_context() { L1066-1089
+  ripgrep/crates/ignore/src/incremental.rs#71 fn fn dot_dash_root_is_not_stdin() { L1093-1097
+  ripgrep/crates/ignore/src/incremental.rs#72 fn fn stdin_is_inert_with_depth_limits() { L1100-1115
+  ripgrep/crates/ignore/src/incremental.rs#73 fn fn symlink_path_stays_under_lexical_root() { L1121-1135
+  ripgrep/crates/ignore/src/incremental.rs#74 fn fn depth_limits() { L1138-1167
+  ripgrep/crates/ignore/src/incremental.rs#75 fn fn depth_limits_apply_to_root() { L1170-1192
+  ripgrep/crates/ignore/src/incremental.rs#76 fn fn max_filesize() { L1195-1213
+  ripgrep/crates/ignore/src/incremental.rs#77 fn fn max_filesize_does_not_stat_ignored_file() { L1216-1226
+  ripgrep/crates/ignore/src/incremental.rs#78 fn fn max_filesize_respects_follow_links() { L1230-1248
+  ripgrep/crates/ignore/src/incremental.rs#79 fn fn hidden_files_and_directories() { L1251-1275
+  ripgrep/crates/ignore/src/incremental.rs#80 fn fn gitignore_whitelist_overrides_hidden_filter() { L1278-1290
+  ripgrep/crates/ignore/src/incremental.rs#81 fn fn descendants_of_hidden_directories_are_ignored() { L1293-1307
+  ripgrep/crates/ignore/src/incremental.rs#82 fn fn whitelisted_hidden_directory_allows_descendants() { L1310-1322
+  ripgrep/crates/ignore/src/incremental.rs#83 fn fn hidden_directories_outside_depth_limits() { L1325-1342
+  ripgrep/crates/ignore/src/incremental.rs#84 fn fn empty_directories_preserve_repository_boundaries() { L1344-1362
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#1 text #![no_main] L1-1
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#2 code use std::str::FromStr; L3-3
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#3 code use globset::Glob; L5-5
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#4 code libfuzzer_sys::fuzz_target!(|glob_str: &str| { L7-10
+  ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#5 code let Ok(glob) = Glob::new(glob_str) else { L8-10
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#7 code let Ok(glob2) = Glob::from_str(glob_str) else { L12-14
+  ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#8 code return; L13-13
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#9 code assert_eq!(glob, glob2); L16-18 // Verify that a `Glob` constructed with `new` is the same as a `Glob`` constructed with `from_str`.
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#10 code assert_eq!(glob.glob(), glob_str); L20-21 // Verify that `Glob::glob` produces the same string as the original.
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#11 code }); L22-22
+ripgrep/crates/printer/src/path.rs#1 imports use std::{io, path::Path}; L1-9
+ripgrep/crates/printer/src/path.rs#2 code /// A configuration for describing how paths should be written. L11-12
+ripgrep/crates/printer/src/path.rs#3 struct struct Config { L13-19
+ripgrep/crates/printer/src/path.rs#4 impl impl Default for Config { L21-31
+  ripgrep/crates/printer/src/path.rs#5 fn fn default() -> Config { L22-30
+ripgrep/crates/printer/src/path.rs#7 code /// A builder for a printer that emits file paths. L33-34
+ripgrep/crates/printer/src/path.rs#8 struct pub struct PathPrinterBuilder { L35-37
+ripgrep/crates/printer/src/path.rs#9 impl impl PathPrinterBuilder { L39-131
+  ripgrep/crates/printer/src/path.rs#10 fn pub fn new() -> PathPrinterBuilder { L40-43 // Return a new path printer builder with a default configuration.
+  ripgrep/crates/printer/src/path.rs#11 fn pub fn build<W: WriteColor>(&self, wtr: W) -> PathPrinter<W> { L45-51 // Create a new path printer with the current configuration that writes paths to the given writer.
+  ripgrep/crates/printer/src/path.rs#12 fn pub fn color_specs( L53-78 // Set the user color specifications to use for coloring in this printer.
+  ripgrep/crates/printer/src/path.rs#13 fn pub fn hyperlink( L80-97 // Set the configuration to use for hyperlinks output by this printer.
+  ripgrep/crates/printer/src/path.rs#14 fn pub fn separator(&mut self, sep: Option<u8>) -> &mut PathPrinterBuilder { L99-113 // Set the path separator used when printing file paths.
+  ripgrep/crates/printer/src/path.rs#15 fn pub fn escape(&mut self, yes: bool) -> &mut PathPrinterBuilder { L115-119 // Replace control characters in printed file paths with U+FFFD.
+  ripgrep/crates/printer/src/path.rs#16 fn pub fn terminator(&mut self, terminator: u8) -> &mut PathPrinterBuilder { L121-130 // Set the path terminator used.
+ripgrep/crates/printer/src/path.rs#17 code /// A printer file paths, with optional color and hyperlink support. L133-149
+ripgrep/crates/printer/src/path.rs#18 struct pub struct PathPrinter<W> { L150-154
+ripgrep/crates/printer/src/path.rs#19 impl impl<W: WriteColor> PathPrinter<W> { L156-185
+  ripgrep/crates/printer/src/path.rs#20 fn pub fn write(&mut self, path: &Path) -> io::Result<()> { L157-172 // Write the given path to the underlying writer.
+  ripgrep/crates/printer/src/path.rs#21 fn fn start_hyperlink( L174-184 // Starts a hyperlink span when applicable.
+ripgrep/crates/core/haystack.rs#1 code /*! L1-2
+ripgrep/crates/core/haystack.rs#2 code A "haystack" represents something we want to search. It encapsulates the logic L4-6
+ripgrep/crates/core/haystack.rs#3 code Effectively, a haystack wraps a directory entry and adds some light application L8-10
+ripgrep/crates/core/haystack.rs#4 imports use std::path::Path; L12-12
+ripgrep/crates/core/haystack.rs#5 code /// A builder for constructing things to search over. L14-15
+ripgrep/crates/core/haystack.rs#6 struct pub(crate) struct HaystackBuilder { L16-18
+ripgrep/crates/core/haystack.rs#7 impl impl HaystackBuilder { L20-92
+  ripgrep/crates/core/haystack.rs#8 fn pub(crate) fn new() -> HaystackBuilder { L21-24 // Return a new haystack builder with a default configuration.
+  ripgrep/crates/core/haystack.rs#9 fn pub(crate) fn build_from_result( L26-42 // Create a new haystack from a possibly missing directory entry.
+  ripgrep/crates/core/haystack.rs#10 fn fn build(&self, dent: ignore::DirEntry) -> Option<Haystack> { L44-79 // Create a new haystack using this builder's configuration.
+  ripgrep/crates/core/haystack.rs#11 fn pub(crate) fn strip_dot_prefix( L81-91 // When enabled, if the haystack's file path starts with `./` then it is stripped.
+ripgrep/crates/core/haystack.rs#12 code /// A haystack is a thing we want to search. L94-97
+ripgrep/crates/core/haystack.rs#13 struct pub(crate) struct Haystack { L98-101
+ripgrep/crates/core/haystack.rs#14 impl impl Haystack { L103-160
+  ripgrep/crates/core/haystack.rs#15 fn pub(crate) fn path(&self) -> &Path { L104-114 // Return the file path corresponding to this haystack.
+  ripgrep/crates/core/haystack.rs#16 fn pub(crate) fn is_stdin(&self) -> bool { L116-119 // Returns true if and only if this entry corresponds to stdin.
+  ripgrep/crates/core/haystack.rs#17 fn pub(crate) fn is_explicit(&self) -> bool { L121-139 // Returns true if and only if this entry corresponds to a haystack to search that was explicitly supplied by an end user.
+  ripgrep/crates/core/haystack.rs#18 fn fn is_dir(&self) -> bool { L141-154 // Returns true if and only if this haystack points to a directory after following symbolic links.
+  ripgrep/crates/core/haystack.rs#19 fn fn is_file(&self) -> bool { L156-159 // Returns true if and only if this haystack points to a file.
+ripgrep/crates/core/flags/complete/fish.rs#1 comment /*! L1-3
+ripgrep/crates/core/flags/complete/fish.rs#2 imports use crate::flags::{CompletionType, defs::FLAGS}; L5-5
+ripgrep/crates/core/flags/complete/fish.rs#3 code const TEMPLATE: &'static str = "complete -c rg !SHORT! -l !LONG! -d '!DOC!'"; L7-8
+ripgrep/crates/core/flags/complete/fish.rs#4 fn pub(crate) fn generate() -> String { L10-75 // Generate completions for Fish.
+ripgrep/crates/regex/src/ast.rs#1 imports use regex_syntax::ast::{self, Ast}; L1-1
+ripgrep/crates/regex/src/ast.rs#2 code /// The results of analyzing AST of a regular expression (e.g., for supporting L3-5
+ripgrep/crates/regex/src/ast.rs#3 struct pub(crate) struct AstAnalysis { L6-11
+ripgrep/crates/regex/src/ast.rs#4 impl impl AstAnalysis { L13-144
+  ripgrep/crates/regex/src/ast.rs#5 fn pub(crate) fn from_pattern(pattern: &str) -> Option<AstAnalysis> { L19-24
+  ripgrep/crates/regex/src/ast.rs#6 fn pub(crate) fn from_ast(ast: &Ast) -> AstAnalysis { L26-31 // Perform an AST analysis given the AST.
+  ripgrep/crates/regex/src/ast.rs#7 fn pub(crate) fn any_uppercase(&self) -> bool { L33-41 // Returns true if and only if a literal uppercase character occurs in the pattern.
+  ripgrep/crates/regex/src/ast.rs#8 fn pub(crate) fn any_literal(&self) -> bool { L43-49 // Returns true if and only if the regex contains any literal at all.
+  ripgrep/crates/regex/src/ast.rs#9 fn fn new() -> AstAnalysis { L51-54 // Creates a new `AstAnalysis` value with an initial configuration.
+  ripgrep/crates/regex/src/ast.rs#10 fn fn from_ast_impl(&mut self, ast: &Ast) { L56-90
+  ripgrep/crates/regex/src/ast.rs#11 fn fn from_ast_class_set(&mut self, ast: &ast::ClassSet) { L92-105
+  ripgrep/crates/regex/src/ast.rs#12 fn fn from_ast_class_set_item(&mut self, ast: &ast::ClassSetItem) { L107-132
+  ripgrep/crates/regex/src/ast.rs#13 fn fn from_ast_literal(&mut self, ast: &ast::Literal) { L134-137
+  ripgrep/crates/regex/src/ast.rs#14 fn fn done(&self) -> bool { L139-143 // Returns true if and only if the attributes can never change no matter what other AST it might see.
+ripgrep/crates/regex/src/ast.rs#15 code #[cfg(test)] L146-146
+ripgrep/crates/regex/src/ast.rs#16 mod mod tests { L147-216
+  ripgrep/crates/regex/src/ast.rs#17 fn fn analysis(pattern: &str) -> AstAnalysis { L150-152
+  ripgrep/crates/regex/src/ast.rs#18 fn fn various() { L155-215
+ripgrep/crates/globset/src/pathutil.rs#1 imports use std::borrow::Cow; L1-3
+ripgrep/crates/globset/src/pathutil.rs#2 fn pub(crate) fn file_name<'a>(path: &Cow<'a, [u8]>) -> Option<Cow<'a, [u8]>> { L5-22 // The final component of the path, if it is a normal file.
+ripgrep/crates/globset/src/pathutil.rs#3 fn pub(crate) fn file_name_ext<'a>( L24-54 // Return a file extension given a path's file name.
+ripgrep/crates/globset/src/pathutil.rs#4 code /// Normalizes a path to use `/` as a separator everywhere, even on platforms L56-58
+ripgrep/crates/globset/src/pathutil.rs#5 fn pub(crate) fn normalize_path(path: Cow<'_, [u8]>) -> Cow<'_, [u8]> { L59-62
+ripgrep/crates/globset/src/pathutil.rs#6 code /// Normalizes a path to use `/` as a separator everywhere, even on platforms L64-66
+ripgrep/crates/globset/src/pathutil.rs#7 fn pub(crate) fn normalize_path(mut path: Cow<[u8]>) -> Cow<[u8]> { L67-77
+ripgrep/crates/globset/src/pathutil.rs#8 code #[cfg(test)] L79-79
+ripgrep/crates/globset/src/pathutil.rs#9 mod mod tests { L80-141
+ripgrep/tests/json.rs#1 imports use std::time; L1-7
+ripgrep/tests/json.rs#2 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L9-11
+ripgrep/tests/json.rs#3 enum enum Message { L12-18
+ripgrep/tests/json.rs#4 impl impl Message { L20-55
+  ripgrep/tests/json.rs#5 fn fn unwrap_begin(&self) -> Begin { L21-26
+  ripgrep/tests/json.rs#6 fn fn unwrap_end(&self) -> End { L28-33
+  ripgrep/tests/json.rs#7 fn fn unwrap_match(&self) -> Match { L35-40
+  ripgrep/tests/json.rs#8 fn fn unwrap_context(&self) -> Context { L42-47
+  ripgrep/tests/json.rs#9 fn fn unwrap_summary(&self) -> Summary { L49-54
+ripgrep/tests/json.rs#10 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L57-58
+ripgrep/tests/json.rs#11 struct struct Begin { L59-61
+ripgrep/tests/json.rs#12 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L63-64
+ripgrep/tests/json.rs#13 struct struct End { L65-69
+ripgrep/tests/json.rs#14 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L71-72
+ripgrep/tests/json.rs#15 struct struct Summary { L73-76
+ripgrep/tests/json.rs#16 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L78-79
+ripgrep/tests/json.rs#17 struct struct Match { L80-86
+ripgrep/tests/json.rs#18 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L88-89
+ripgrep/tests/json.rs#19 struct struct Context { L90-96
+ripgrep/tests/json.rs#20 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L98-99
+ripgrep/tests/json.rs#21 struct struct SubMatch { L100-106
+ripgrep/tests/json.rs#22 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L108-109
+ripgrep/tests/json.rs#23 enum enum Data { L110-115
+ripgrep/tests/json.rs#24 impl impl Data { L117-124
+  ripgrep/tests/json.rs#25 fn fn text(s: &str) -> Data { L118-120
+  ripgrep/tests/json.rs#26 fn fn bytes(s: &str) -> Data { L121-123
+ripgrep/tests/json.rs#27 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L126-127
+ripgrep/tests/json.rs#28 struct struct Stats { L128-136
+ripgrep/tests/json.rs#29 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L138-139
+ripgrep/tests/json.rs#30 struct struct Duration { L140-144
+ripgrep/tests/json.rs#31 fn fn json_decode(jsonlines: &str) -> Vec<Message> { L146-153 // Decode JSON Lines into a Vec<Message>.
+ripgrep/tests/json.rs#32 code // See: https://github.com/BurntSushi/ripgrep/issues/1983 L155-183
+ripgrep/tests/json.rs#33 code // See: https://github.com/BurntSushi/ripgrep/issues/3364 L185-217
+ripgrep/tests/json.rs#34 code rgtest!(multiline_match_groups, |dir: Dir, _: TestCommand| { L219-281
+ripgrep/tests/json.rs#35 code rgtest!(multiline_line_terminators, |dir: Dir, _: TestCommand| { L283-327
+ripgrep/tests/json.rs#36 code rgtest!(multiline_empty_matches, |dir: Dir, mut cmd: TestCommand| { L329-352
+ripgrep/tests/json.rs#37 code rgtest!(basic, |dir: Dir, mut cmd: TestCommand| { L354-356
+ripgrep/tests/json.rs#38 code let msgs = json_decode(&cmd.stdout()); L358-358
+ripgrep/tests/json.rs#39 code assert_eq!( L360-399
+ripgrep/tests/json.rs#40 code rgtest!(replacement, |dir: Dir, mut cmd: TestCommand| { L401-407
+ripgrep/tests/json.rs#41 code let msgs = json_decode(&cmd.stdout()); L409-409
+ripgrep/tests/json.rs#42 code assert_eq!( L411-450
+ripgrep/tests/json.rs#43 code rgtest!(quiet_stats, |dir: Dir, mut cmd: TestCommand| { L452-458
+ripgrep/tests/json.rs#44 code let msgs = json_decode(&cmd.stdout()); L460-463
+ripgrep/tests/json.rs#45 code #[cfg(unix)] L465-468
+ripgrep/tests/json.rs#46 code // This test does not work with PCRE2 because PCRE2 does not support the L470-478
+ripgrep/tests/json.rs#47 code let name = &b"foo\xFFbar"[..]; L480-481
+ripgrep/tests/json.rs#48 code // APFS does not support creating files with invalid UTF-8 bytes, so just L483-490
+ripgrep/tests/json.rs#49 code let msgs = json_decode(&cmd.stdout()); L492-492
+ripgrep/tests/json.rs#50 code assert_eq!( L494-513
+ripgrep/tests/json.rs#51 code rgtest!(notutf8_file, |dir: Dir, mut cmd: TestCommand| { L515-516
+ripgrep/tests/json.rs#52 code // This test does not work with PCRE2 because PCRE2 does not support the L518-522
+ripgrep/tests/json.rs#53 code let name = "foo"; L524-525
+ripgrep/tests/json.rs#54 code // APFS does not support creating files with invalid UTF-8 bytes, so just L527-532
+ripgrep/tests/json.rs#55 code let msgs = json_decode(&cmd.stdout()); L534-534
+ripgrep/tests/json.rs#56 code assert_eq!( L536-555
+ripgrep/tests/json.rs#57 code // See: https://github.com/BurntSushi/ripgrep/issues/416 L557-564
+ripgrep/tests/json.rs#58 code let msgs = json_decode(&cmd.stdout()); L566-566
+ripgrep/tests/json.rs#59 code assert_eq!( L568-577
+ripgrep/tests/json.rs#60 code // See: https://github.com/BurntSushi/ripgrep/issues/1095 L579-584
+ripgrep/tests/json.rs#61 code // Check without --crlf flag. L586-589
+ripgrep/tests/json.rs#62 code // Now check with --crlf flag. L591-595
+ripgrep/tests/json.rs#63 code // See: https://github.com/BurntSushi/ripgrep/issues/1095 L597-602
+ripgrep/tests/json.rs#64 code for flag in ["--no-crlf", "--crlf"] { L604-616
+ripgrep/tests/json.rs#65 code // See: https://github.com/BurntSushi/ripgrep/issues/1412 L618-623
+ripgrep/tests/json.rs#66 code dir.create("test", "foo\nbar\n"); L625-625
+ripgrep/tests/json.rs#67 code let msgs = json_decode( L627-630
+ripgrep/tests/json.rs#68 code let m = msgs[1].unwrap_match(); L632-635
+ripgrep/crates/matcher/src/interpolate.rs#1 imports use memchr::memchr; L1-1
+ripgrep/crates/matcher/src/interpolate.rs#2 code /// Interpolate capture references in `replacement` and write the interpolation L3-13
+ripgrep/crates/matcher/src/interpolate.rs#3 fn pub fn interpolate<A, N>( L14-56
+ripgrep/crates/matcher/src/interpolate.rs#4 code /// `CaptureRef` represents a reference to a capture group inside some text. L58-63
+ripgrep/crates/matcher/src/interpolate.rs#5 struct struct CaptureRef<'a> { L64-67
+ripgrep/crates/matcher/src/interpolate.rs#6 code /// A reference to a capture group in some text. L69-72
+ripgrep/crates/matcher/src/interpolate.rs#7 enum enum Ref<'a> { L73-76
+ripgrep/crates/matcher/src/interpolate.rs#8 impl impl<'a> From<&'a str> for Ref<'a> { L78-83
+  ripgrep/crates/matcher/src/interpolate.rs#9 fn fn from(x: &'a str) -> Ref<'a> { L80-82
+ripgrep/crates/matcher/src/interpolate.rs#10 impl impl From<usize> for Ref<'static> { L85-90
+  ripgrep/crates/matcher/src/interpolate.rs#11 fn fn from(x: usize) -> Ref<'static> { L87-89
+ripgrep/crates/matcher/src/interpolate.rs#12 code /// Parses a possible reference to a capture group name in the given text, L92-96
+ripgrep/crates/matcher/src/interpolate.rs#13 fn fn find_cap_ref(replacement: &[u8]) -> Option<CaptureRef<'_>> { L97-134
+  ripgrep/crates/matcher/src/interpolate.rs#14 struct_expression Some(CaptureRef { L127-133
+ripgrep/crates/matcher/src/interpolate.rs#15 code /// Returns true if and only if the given byte is allowed in a capture name. L136-137
+ripgrep/crates/matcher/src/interpolate.rs#16 fn fn is_valid_cap_letter(b: &u8) -> bool { L138-143
+ripgrep/crates/matcher/src/interpolate.rs#17 code #[cfg(test)] L145-145
+ripgrep/crates/matcher/src/interpolate.rs#18 mod mod tests { L146-331
+  ripgrep/crates/matcher/src/interpolate.rs#19 fn fn interpolate_string( L184-209 // A convenience routine for using interpolate's unwieldy but flexible API.

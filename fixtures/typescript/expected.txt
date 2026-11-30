@@ -1,0 +1,9 @@
+fixtures/typescript/sample.ts  typescript  32L  tier=treesitter  @fffd19
+[1] comment // Sample TypeScript fixture for rrg tier-1 tests. L1
+[2] imports import { Parser } from "./parser"; L3
+[3] interface export interface User {         L5-9   // A user record.
+[4] type export type Status =                 L11-14   // A string union type.
+[5] enum export enum Fruit {                  L16-20   // Kinds of fruit.
+[6] class export class Store {                L22-28
+  [7] method add(user: User): void {          L25-27
+[8] fn export const greet = (name: string): string => { L30-32

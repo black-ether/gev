@@ -1,0 +1,238 @@
+Query: Where is parseSimpleString defined?
+
+redis/src/resp_parser.c#1 header /* L1-8
+redis/src/resp_parser.c#2 comment /* ---------------------------------------------------------------------------------------- L10-36
+redis/src/resp_parser.c#3 imports #include "fast_float_strtod.h" L38-40
+redis/src/resp_parser.c#4 fn static int parseBulk(ReplyParser *parser, void *p_ctx) { L42-59
+redis/src/resp_parser.c#5 fn static int parseSimpleString(ReplyParser *parser, void *p_ctx) { L61-67
+redis/src/resp_parser.c#6 fn static int parseError(ReplyParser *parser, void *p_ctx) { L69-75
+redis/src/resp_parser.c#7 fn static int parseLong(ReplyParser *parser, void *p_ctx) { L77-85
+redis/src/resp_parser.c#8 fn static int parseAttributes(ReplyParser *parser, void *p_ctx) { L87-96
+redis/src/resp_parser.c#9 fn static int parseVerbatimString(ReplyParser *parser, void *p_ctx) { L98-109
+redis/src/resp_parser.c#10 fn static int parseBigNumber(ReplyParser *parser, void *p_ctx) { L111-117
+redis/src/resp_parser.c#11 fn static int parseNull(ReplyParser *parser, void *p_ctx) { L119-125
+redis/src/resp_parser.c#12 fn static int parseDouble(ReplyParser *parser, void *p_ctx) { L127-140
+redis/src/resp_parser.c#13 fn static int parseBool(ReplyParser *parser, void *p_ctx) { L142-148
+redis/src/resp_parser.c#14 fn static int parseArray(ReplyParser *parser, void *p_ctx) { L150-163
+redis/src/resp_parser.c#15 fn static int parseSet(ReplyParser *parser, void *p_ctx) { L165-174
+redis/src/resp_parser.c#16 fn static int parseMap(ReplyParser *parser, void *p_ctx) { L176-185
+redis/src/resp_parser.c#17 fn int parseReply(ReplyParser *parser, void *p_ctx) { L187-206 // Parse a reply pointed to by parser->curr_location.
+redis/src/util.c#1 header /* L1-29
+redis/src/util.c#2 imports #include "fmacros.h" L31-54
+redis/src/util.c#3 code #define UNUSED(x) ((void)(x)) L56-56
+redis/src/util.c#4 code /* Selectively define static_assert. Attempt to avoid include server.h in this file. */ L58-61
+redis/src/util.c#5 code static_assert(UINTPTR_MAX == 0xffffffffffffffff || UINTPTR_MAX == 0xffffffff, "Unsupported pointer size"); L63-63
+redis/src/util.c#6 fn static int stringmatchlen_impl(const char *pattern, int patternLen, L65-200 // Glob-style pattern matching.
+redis/src/util.c#7 fn int prefixmatch(const char *pattern, int patternLen, L202-236 // glob-style pattern matching to check if a given pattern fully includes the prefix of a string.
+redis/src/util.c#8 fn int stringmatchlen(const char *pattern, int patternLen, L238-243 // Glob-style pattern matching to a string.
+redis/src/util.c#9 fn int stringmatch(const char *pattern, const char *string, int nocase) { L245-247
+redis/src/util.c#10 fn int stringmatchlen_fuzz_test(void) { L249-263 // Fuzz stringmatchlen() trying to crash it with bad input.
+redis/src/util.c#11 fn unsigned long long memtoull(const char *p, int *err) { L266-328 // Convert a string representing an amount of memory into the number of bytes, so for instance memtoull("1Gb") will return 1073741824 that is (1024*1024*1024).
+redis/src/util.c#12 fn const char *mempbrk(const char *s, size_t len, const char *chars, size_t charslen) { L330-340 // Search a memory buffer for any set of bytes, like strpbrk().
+redis/src/util.c#13 fn char *memmapchars(char *s, size_t len, const char *from, const char *to, size_t setlen) { L342-355 // Modify the buffer replacing all occurrences of chars from the 'from' set with the corresponding char in the 'to' set.
+redis/src/util.c#14 fn uint32_t digits10(uint64_t v) { L357-377 // Return the number of digits of 'v' when converted to string in radix 10.
+redis/src/util.c#15 fn uint32_t sdigits10(int64_t v) { L379-389 // Like digits10() but for signed values.
+redis/src/util.c#16 fn int ll2string(char *dst, size_t dstlen, long long svalue) { L391-426 // Convert a long long into a string.
+redis/src/util.c#17 fn int ull2string(char *dst, size_t dstlen, unsigned long long value) { L428-473 // Convert a unsigned long long into a string.
+redis/src/util.c#18 fn int string2ll(const char *s, size_t slen, long long *value) { L475-551 // Convert a string into a long long.
+redis/src/util.c#19 fn int string2ull(const char *s, unsigned long long *value) { L553-571 // Helper function to convert a string to an unsigned long long value.
+redis/src/util.c#20 fn int string2l(const char *s, size_t slen, long *lval) { L573-587 // Convert a string into a long.
+redis/src/util.c#21 fn static int safe_is_c_in_range(char c, char start, char end) { L589-593 // return 1 if c>= start && c <= end, 0 otherwise
+redis/src/util.c#22 fn static int base_16_char_type(char c) { L595-600
+redis/src/util.c#23 fn int string2ul_base16_async_signal_safe(const char *src, size_t slen, unsigned long *result_output) { L602-624 // This is an async-signal safe version of string2l to convert unsigned long to string.
+redis/src/util.c#24 fn int string2ld(const char *s, size_t slen, long double *dp) { L626-654 // Convert a string into a double.
+redis/src/util.c#25 fn int string2d(const char *s, size_t slen, double *dp) { L656-681 // Convert a string into a double.
+redis/src/util.c#26 fn int double2ll(double d, long long *out) { L683-711 // Returns 1 if the double value can safely be represented in long long without precision loss, in which case the corresponding long long is stored in the out variable.
+redis/src/util.c#27 fn int d2string(char *buf, size_t len, double value) { L713-749 // Convert a double to a string representation.
+redis/src/util.c#28 fn int fixedpoint_d2string(char *dst, size_t dstlen, double dvalue, int fractional_digits) { L751-860 // Convert a double into a string with 'fractional_digits' digits after the dot precision.
+redis/src/util.c#29 fn int trimDoubleString(char *buf, size_t len) { L862-874 // Trims off trailing zeros from a string representing a double.
+redis/src/util.c#30 fn int ld2string(char *buf, size_t len, long double value, ld2string_mode mode) { L876-948 // Create a string object from a long double.
+redis/src/util.c#31 fn void getRandomBytes(unsigned char *p, size_t len) { L950-1017 // Get random bytes, attempts to get an initial seed from /dev/urandom and the uses a one way hash function in counter mode to generate a random stream.
+redis/src/util.c#32 fn void getRandomHexChars(char *p, size_t len) { L1019-1029 // Generate the Redis "Run ID", a SHA1-sized random number that identifies a given execution of Redis, so that if you are talking with an instance having run_id == A, and you reconnect and it has run_id == B, you can be sure that it is either a different instance or it was restarted.
+redis/src/util.c#33 fn sds getAbsolutePath(char *filename) { L1031-1081 // Given the filename, return the absolute path as an SDS string, or NULL if it fails for some reason.
+redis/src/util.c#34 fn long getTimeZone(void) { L1083-1097 // Gets the proper timezone in a more portable fashion i.e timezone variables are linux specific.
+redis/src/util.c#35 fn int pathIsBaseName(char *path) { L1099-1105 // Return true if the specified path is just a file basename without any relative or absolute path.
+redis/src/util.c#36 fn char *getFileExtension(char *path) { L1107-1113
+redis/src/util.c#37 fn char *getFileBaseName(char *path) { L1115-1120
+redis/src/util.c#38 fn sds getFilePath(char *path) { L1122-1127
+redis/src/util.c#39 fn int fileExist(char *filename) { L1129-1132
+redis/src/util.c#40 fn int dirExists(char *dname) { L1134-1137
+redis/src/util.c#41 fn int dirIsEmpty(char *dname) { L1139-1156 // Returns true when the directory is missing or contains no entries.
+redis/src/util.c#42 fn int dirCreateIfMissing(char *dname) { L1158-1168
+redis/src/util.c#43 fn int dirRemove(char *dname) { L1170-1219
+redis/src/util.c#44 fn sds makePath(char *path, char *filename) { L1221-1223
+redis/src/util.c#45 fn int copyFile(char *source, char *destination) { L1225-1279 // Copy source to a newly created destination and sync its contents.
+redis/src/util.c#46 fn int fsyncFileDir(const char *filename) { L1281-1327 // Given the filename, sync the corresponding directory.
+redis/src/util.c#47 fn int reclaimFilePageCache(int fd, size_t offset, size_t length) { L1329-1344 // free OS pages backed by file
+redis/src/util.c#48 fn char *fgets_async_signal_safe(char *dest, int buff_size, int fd) { L1346-1368 // An async signal safe version of fgets().
+redis/src/util.c#49 code static const char HEX[] = "0123456789abcdef"; L1370-1370
+redis/src/util.c#50 fn static char *u2string_async_signal_safe(int _base, uint64_t val, char *buf) { L1372-1379
+redis/src/util.c#51 fn static char *i2string_async_signal_safe(int base, int64_t val, char *buf) { L1381-1431
+redis/src/util.c#52 fn static const char *check_longlong_async_signal_safe(const char *fmt, int32_t *have_longlong) { L1433-1445
+redis/src/util.c#53 fn int vsnprintf_async_signal_safe(char *to, size_t size, const char *format, va_list ap) { L1447-1524
+redis/src/util.c#54 fn int snprintf_async_signal_safe(char *to, size_t n, const char *fmt, ...) { L1526-1533
+redis/src/util.c#55 code #ifdef REDIS_TEST L1535-1538
+redis/src/util.c#56 fn static void test_string2ll(void) { L1540-1593
+redis/src/util.c#57 fn static void test_string2l(void) { L1595-1642
+redis/src/util.c#58 fn static void test_string2d(void) { L1644-1699
+redis/src/util.c#59 fn static void test_ll2string(void) { L1701-1740
+redis/src/util.c#60 fn static void test_ld2string(void) { L1742-1751
+redis/src/util.c#61 fn static void test_fixedpoint_d2string(void) { L1753-1812
+redis/src/util.c#62 code #if defined(__linux__) L1814-1814
+redis/src/util.c#63 fn static int cache_exist(int fd) { L1815-1826 // Since fadvise and mincore is only supported in specific platforms like Linux, we only verify the fadvise mechanism works in Linux
+redis/src/util.c#64 fn static void test_reclaimFilePageCache(void) { L1828-1851
+redis/src/util.c#65 code #endif L1852-1852
+redis/src/util.c#66 fn int utilTest(int argc, char **argv, int flags) { L1854-1872
+redis/src/util.c#67 code #endif L1873-1873
+redis/src/intset.h#1 header /* L1-29
+redis/src/intset.h#2 code #ifndef __INTSET_H L31-33
+redis/src/intset.h#3 struct typedef struct intset { L35-39
+redis/src/intset.h#4 code intset *intsetNew(void); L41-52
+redis/src/intset.h#5 code #ifdef REDIS_TEST L54-56
+redis/src/intset.h#6 code #endif // __INTSET_H L58-58
+redis/src/mt19937-64.h#1 text /* L1-3
+redis/src/mt19937-64.h#2 text This is a 64-bit version of Mersenne Twister pseudorandom number L5-6
+redis/src/mt19937-64.h#3 text Before using, initialize the state by using init_genrand64(seed) L8-9
+redis/src/mt19937-64.h#4 text Copyright (C) 2004, Makoto Matsumoto and Takuji Nishimura, L11-12
+redis/src/mt19937-64.h#5 code Redistribution and use in source and binary forms, with or without L14-16
+redis/src/mt19937-64.h#6 text 1. Redistributions of source code must retain the above copyright L18-19
+redis/src/mt19937-64.h#7 text 2. Redistributions in binary form must reproduce the above copyright L21-23
+redis/src/mt19937-64.h#8 text 3. The names of its contributors may not be used to endorse or promote L25-27
+redis/src/mt19937-64.h#9 text THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS L29-39
+redis/src/mt19937-64.h#10 code References: L41-49
+redis/src/mt19937-64.h#11 text Any feedback is very welcome. L51-54
+redis/src/mt19937-64.h#12 text #ifndef __MT19937_64_H L56-57
+redis/src/mt19937-64.h#13 code void init_genrand64(unsigned long long seed); L59-60 // initializes mt[NN] with a seed
+redis/src/mt19937-64.h#14 text void init_by_array64(unsigned long long init_key[], L62-66 // initialize by an array with array-length init_key is the array for initializing keys key_length is its length
+  redis/src/mt19937-64.h#15 code unsigned long long key_length); L66-66
+redis/src/mt19937-64.h#16 code unsigned long long genrand64_int64(void); L68-69 // generates a random number on [0, 2^64-1]-interval
+redis/src/mt19937-64.h#17 code long long genrand64_int63(void); L72-73 // generates a random number on [0, 2^63-1]-interval
+redis/src/mt19937-64.h#18 code double genrand64_real1(void); L75-76 // generates a random number on [0,1]-real-interval
+redis/src/mt19937-64.h#19 code double genrand64_real2(void); L78-79 // generates a random number on [0,1)-real-interval
+redis/src/mt19937-64.h#20 code double genrand64_real3(void); L81-82 // generates a random number on (0,1)-real-interval
+redis/src/mt19937-64.h#21 code double genrand64_real4(void); L84-85 // generates a random number on (0,1]-real-interval
+redis/src/mt19937-64.h#22 text #endif L87-87
+redis/src/fmtargs.h#1 code #ifndef FMTARGS_H L1-26
+redis/src/fmtargs.h#2 text #define NARG(...) NARG_I(__VA_ARGS__,RSEQ_N()) L28-30 // A macro to count the number of arguments.
+redis/src/fmtargs.h#3 text #define VFUNC_N_(name, n) name##n L32-36 // Define a macro which will call an arbitrary macro appended with a number indicating the number of arguments it has.
+redis/src/fmtargs.h#4 text #define COMPACT_FMT(...) VFUNC(COMPACT_FMT_, __VA_ARGS__) L38-42 // Macros to extract the formats and the arguments from the fmt-arg pairs and then combine them again with all formats first and the arguments last.
+redis/src/fmtargs.h#5 comment Everything below this line is automatically generated by L44-45
+redis/src/fmtargs.h#6 text #define ARG_N(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, _27, _28, _29, _30, _31, _32, _33, _34, _35, _36, _37, _38, _39, _40, _41, _42, _43, _44, _45, _46, _47, _48, _49, _50, _51, _52, _53, _54, _55, _56, _57, _58, _59, _60, _61, _62, _63, _64, _65, _66, _67, _68, _69, _70, _71, _72, _73, _74, _75, _76, _77, _78, _79, _80, _81, _82, _83, _84, _85, _86, _87, _88, _89, _90, _91, _92, _93, _94, _95, _96, _97, _98, _99, _100, _101, _102, _103, _104, _105, _106, _107, _108, _109, _110, _111, _112, _113, _114, _115, _116, _117, _118, _119, _120, _121, _122, _123, _124, _125, _126, _127, _128, _129, _130, _131, _132, _133, _134, _135, _136, _137, _138, _139, _140, _141, _142, _143, _144, _145, _146, _147, _148, _149, _150, _151, _152, _153, _154, _155, _156, _157, _158, _159, _160, N, ...) N L47-47
+redis/src/fmtargs.h#7 text #define RSEQ_N() 160, 159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146, 145, 144, 143, 142, 141, 140, 139, 138, 137, 136, 135, 134, 133, 132, 131, 130, 129, 128, 127, 126, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 110, 109, 108, 107, 106, 105, 104, 103, 102, 101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84, 83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 73, 72, 71, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 L49-49
+redis/src/fmtargs.h#8 text #define COMPACT_FMT_2(fmt, value) fmt L51-130
+redis/src/fmtargs.h#9 text #define COMPACT_VALUES_2(fmt, value) value L132-211
+redis/src/fmtargs.h#10 text #endif L213-213
+redis/src/function_lua.c#1 header /* L1-8
+redis/src/function_lua.c#2 comment /* L10-20
+redis/src/function_lua.c#3 imports #include "functions.h" L22-26
+redis/src/function_lua.c#4 code #if defined(USE_JEMALLOC) L27-29
+redis/src/function_lua.c#5 code #define LUA_ENGINE_NAME "LUA" L31-36
+redis/src/function_lua.c#6 code static int gc_count = 0; /* Counter for the number of GC requests, reset after each GC execution */ L38-38
+redis/src/function_lua.c#7 struct typedef struct luaEngineCtx { L40-43 // Lua engine ctx
+redis/src/function_lua.c#8 struct typedef struct luaFunctionCtx { L45-49 // Lua function ctx
+redis/src/function_lua.c#9 struct typedef struct loadCtx { L51-55
+redis/src/function_lua.c#10 struct typedef struct registerFunctionArgs { L57-62
+redis/src/function_lua.c#11 fn static void luaEngineLoadHook(lua_State *lua, lua_Debug *ar) { L64-79 // Hook for FUNCTION LOAD execution.
+redis/src/function_lua.c#12 fn static int luaEngineCreate(void *engine_ctx, functionLibInfo *li, sds blob, size_t timeout, sds *err) { L81-142 // Compile a given blob and save it on the registry.
+redis/src/function_lua.c#13 fn static void luaEngineCall(scriptRunCtx *run_ctx, L144-170 // Invoke the given function with the given keys and args
+redis/src/function_lua.c#14 fn static size_t luaEngineGetUsedMemory(void *engine_ctx) { L172-175
+redis/src/function_lua.c#15 fn static size_t luaEngineFunctionMemoryOverhead(void *compiled_function) { L177-179
+redis/src/function_lua.c#16 fn static size_t luaEngineMemoryOverhead(void *engine_ctx) { L181-184
+redis/src/function_lua.c#17 fn static void luaEngineFreeFunction(void *engine_ctx, void *compiled_function) { L186-192
+redis/src/function_lua.c#18 fn static void luaEngineFreeCtx(void *engine_ctx) { L194-209
+redis/src/function_lua.c#19 fn static void luaRegisterFunctionArgsInitialize(registerFunctionArgs *register_f_args, L211-223
+redis/src/function_lua.c#20 fn static void luaRegisterFunctionArgsDispose(lua_State *lua, registerFunctionArgs *register_f_args) { L225-230
+redis/src/function_lua.c#21 fn static int luaRegisterFunctionReadFlags(lua_State *lua, uint64_t *flags) { L232-274 // Read function flags located on the top of the Lua stack.
+redis/src/function_lua.c#22 fn static int luaRegisterFunctionReadNamedArgs(lua_State *lua, registerFunctionArgs *register_f_args) { L276-356
+redis/src/function_lua.c#23 fn static int luaRegisterFunctionReadPositionalArgs(lua_State *lua, registerFunctionArgs *register_f_args) { L358-387
+redis/src/function_lua.c#24 fn static int luaRegisterFunctionReadArgs(lua_State *lua, registerFunctionArgs *register_f_args) { L389-401
+redis/src/function_lua.c#25 fn static int luaRegisterFunction(lua_State *lua) { L403-425
+redis/src/function_lua.c#26 fn int luaEngineInitEngine(void) { L427-513 // Initialize Lua engine, should be called once on start.
+redis/tests/modules/cmdintrospection.c#1 imports #include "redismodule.h" L1-1
+redis/tests/modules/cmdintrospection.c#2 code #define UNUSED(V) ((void) V) L3-3
+redis/tests/modules/cmdintrospection.c#3 fn int cmd_xadd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L5-10
+redis/tests/modules/cmdintrospection.c#4 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L12-212
+  redis/tests/modules/cmdintrospection.c#5 part 1/2 int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L12-112
+  redis/tests/modules/cmdintrospection.c#6 part 2/2 }, L113-212
+redis/tests/modules/datatype2.c#1 comment /* This module is used to test a use case of a module that stores information L1-73
+redis/tests/modules/datatype2.c#2 imports #include "redismodule.h" L75-80
+redis/tests/modules/datatype2.c#3 code static RedisModuleType *MemAllocType; L82-82
+redis/tests/modules/datatype2.c#4 code #define MAX_DB 16 L84-85
+redis/tests/modules/datatype2.c#5 struct typedef struct MemAllocObject { L86-90
+redis/tests/modules/datatype2.c#6 fn MemAllocObject *createMemAllocObject(void) { L92-95
+redis/tests/modules/datatype2.c#7 code /*---------------------------- mem block apis ------------------------------------*/ L97-98
+redis/tests/modules/datatype2.c#8 struct struct MemBlock { L99-102
+redis/tests/modules/datatype2.c#9 fn void MemBlockFree(struct MemBlock *head) { L104-114
+redis/tests/modules/datatype2.c#10 fn struct MemBlock *MemBlockCreate(long long num) { L115-128
+redis/tests/modules/datatype2.c#11 fn long long MemBlockNum(const struct MemBlock *head) { L130-139
+redis/tests/modules/datatype2.c#12 fn size_t MemBlockWrite(struct MemBlock *head, long long block_index, const char *data, size_t size) { L141-155
+redis/tests/modules/datatype2.c#13 fn int MemBlockRead(struct MemBlock *head, long long block_index, char *data, size_t size) { L157-171
+redis/tests/modules/datatype2.c#14 fn void MemPoolFreeDb(RedisModuleCtx *ctx, int dbid) { L173-183
+redis/tests/modules/datatype2.c#15 fn struct MemBlock *MemBlockClone(const struct MemBlock *head) { L185-201
+redis/tests/modules/datatype2.c#16 fn void swapDbCallback(RedisModuleCtx *ctx, RedisModuleEvent e, uint64_t sub, void *data) { L203-215 // event handler ------------------------------------
+redis/tests/modules/datatype2.c#17 fn void flushdbCallback(RedisModuleCtx *ctx, RedisModuleEvent e, uint64_t sub, void *data) { L217-234
+redis/tests/modules/datatype2.c#18 comment /*---------------------------- command implementation ------------------------------------*/ L236-236
+redis/tests/modules/datatype2.c#19 fn int MemAlloc_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L238-275 // MEM.ALLOC key block_num
+redis/tests/modules/datatype2.c#20 fn int MemFree_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L277-314 // MEM.FREE key
+redis/tests/modules/datatype2.c#21 fn int MemWrite_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L316-360 // MEM.WRITE key block_index data
+redis/tests/modules/datatype2.c#22 fn int MemRead_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L362-402 // MEM.READ key block_index
+redis/tests/modules/datatype2.c#23 fn int MemUsage_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L404-447 // MEM.USAGE dbid
+redis/tests/modules/datatype2.c#24 fn int MemAllocAndWrite_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L449-498 // MEM.ALLOCANDWRITE key block_num block_index data block_index data ...
+redis/tests/modules/datatype2.c#25 comment /*---------------------------- type callbacks ------------------------------------*/ L500-500
+redis/tests/modules/datatype2.c#26 fn void *MemAllocRdbLoad(RedisModuleIO *rdb, int encver) { L502-537
+redis/tests/modules/datatype2.c#27 fn void MemAllocRdbSave(RedisModuleIO *rdb, void *value) { L539-559
+redis/tests/modules/datatype2.c#28 fn void MemAllocAofRewrite(RedisModuleIO *aof, RedisModuleString *key, void *value) { L561-586
+redis/tests/modules/datatype2.c#29 fn void MemAllocFree(void *value) { L588-590
+redis/tests/modules/datatype2.c#30 fn void MemAllocUnlink(RedisModuleString *key, const void *value) { L592-598
+redis/tests/modules/datatype2.c#31 fn void MemAllocUnlink2(RedisModuleKeyOptCtx *ctx, const void *value) { L600-612
+redis/tests/modules/datatype2.c#32 fn void MemAllocDigest(RedisModuleDigest *md, void *value) { L614-634
+redis/tests/modules/datatype2.c#33 fn void *MemAllocCopy2(RedisModuleKeyOptCtx *ctx, const void *value) { L636-658
+redis/tests/modules/datatype2.c#34 fn size_t MemAllocMemUsage2(RedisModuleKeyOptCtx *ctx, const void *value, size_t sample_size) { L660-670
+redis/tests/modules/datatype2.c#35 fn size_t MemAllocMemFreeEffort2(RedisModuleKeyOptCtx *ctx, const void *value) { L672-676
+redis/tests/modules/datatype2.c#36 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L678-739
+redis/tests/modules/test_keymeta.c#1 comment /* An example module for attaching metadata to keys. L1-48
+redis/tests/modules/test_keymeta.c#2 imports #include "redismodule.h" L50-53
+redis/tests/modules/test_keymeta.c#3 code /* Virtualize class IDs for testing. Values: 0 unused, 1..7 used, -1 released */ L55-56
+redis/tests/modules/test_keymeta.c#4 code /* Mapping from 4-char-id to class-id */ L58-63
+redis/tests/modules/test_keymeta.c#5 code #define MAX_CLASS_MAPPINGS 8 L65-67
+redis/tests/modules/test_keymeta.c#6 fn static const char* lookupClassName(int callback_ordinal) { L69-77 // Reverse lookup: given an AOF callback ordinal, find the 4-char-id name
+redis/tests/modules/test_keymeta.c#7 code /* Track active metadata instances (not yet freed) */ L79-80
+redis/tests/modules/test_keymeta.c#8 comment /* Helper functions for class mapping */ L82-82
+redis/tests/modules/test_keymeta.c#9 fn static int addClassMapping(const char *name, RedisModuleKeyMetaClassId class_id, int callback_ordinal) { L84-95 // Add a mapping from 4-char-id to class-id
+redis/tests/modules/test_keymeta.c#10 fn static RedisModuleKeyMetaClassId lookupClassId(const char *name) { L97-105 // Lookup class-id by 4-char-id.
+redis/tests/modules/test_keymeta.c#11 fn static int removeClassMapping(const char *name) { L107-120 // Remove a mapping by 4-char-id
+redis/tests/modules/test_keymeta.c#12 comment /* Callback functions for metadata lifecycle */ L122-122
+redis/tests/modules/test_keymeta.c#13 fn static int KeyMetaCopyCallback(RedisModuleKeyOptCtx *ctx, uint64_t *meta) { L124-135 // Copy callback - called when a key is copied
+redis/tests/modules/test_keymeta.c#14 fn static int KeyMetaRenameDiscardCallback(RedisModuleKeyOptCtx *ctx, uint64_t *meta) { L137-142 // Rename callback - called when a key is renamed.
+redis/tests/modules/test_keymeta.c#15 fn static void KeyMetaUnlinkCallback(RedisModuleKeyOptCtx *ctx, uint64_t *meta) { L144-155 // Unlink callback - called when a key is unlinked
+redis/tests/modules/test_keymeta.c#16 fn static void KeyMetaFreeCallback(const char *keyname, uint64_t meta) { L157-166 // Free callback - called when metadata needs to be freed
+redis/tests/modules/test_keymeta.c#17 fn static int KeyMetaMoveDiscardCallback(RedisModuleKeyOptCtx *ctx, uint64_t *meta) { L168-172
+redis/tests/modules/test_keymeta.c#18 fn static void KeyMetaRDBSaveCallback(RedisModuleIO *rdb, void *reserved, uint64_t *meta) { L174-197 // RDB Save Callback - Serialize metadata to RDB This callback is invoked during RDB save to write the metadata value.
+redis/tests/modules/test_keymeta.c#19 fn static int KeyMetaRDBLoadCallback(RedisModuleIO *rdb, uint64_t *meta, int encver) { L199-250 // RDB Load Callback - Deserialize metadata from RDB This callback is invoked during RDB load to read the metadata value.
+redis/tests/modules/test_keymeta.c#20 fn static void KeyMetaAOFRewriteCallback_Class(RedisModuleIO *aof, void *reserved, uint64_t meta, int callback_ordinal) { L252-291 // AOF Rewrite Callback - Common implementation for all classes This callback is invoked during AOF rewrite to emit commands that will recreate the metadata when the AOF is loaded.
+redis/tests/modules/test_keymeta.c#21 fn static void KeyMetaAOFRewriteCb1(RedisModuleIO *aof, void *reserved, uint64_t meta) { L293-297 // Individual AOF rewrite callbacks for each class (1-7) Each callback wraps the common implementation with its specific class ID
+redis/tests/modules/test_keymeta.c#22 fn static void KeyMetaAOFRewriteCb2(RedisModuleIO *aof, void *reserved, uint64_t meta) { L299-301
+redis/tests/modules/test_keymeta.c#23 fn static void KeyMetaAOFRewriteCb3(RedisModuleIO *aof, void *reserved, uint64_t meta) { L303-305
+redis/tests/modules/test_keymeta.c#24 fn static void KeyMetaAOFRewriteCb4(RedisModuleIO *aof, void *reserved, uint64_t meta) { L307-309
+redis/tests/modules/test_keymeta.c#25 fn static void KeyMetaAOFRewriteCb5(RedisModuleIO *aof, void *reserved, uint64_t meta) { L311-313
+redis/tests/modules/test_keymeta.c#26 fn static void KeyMetaAOFRewriteCb6(RedisModuleIO *aof, void *reserved, uint64_t meta) { L315-317
+redis/tests/modules/test_keymeta.c#27 fn static void KeyMetaAOFRewriteCb7(RedisModuleIO *aof, void *reserved, uint64_t meta) { L319-321
+redis/tests/modules/test_keymeta.c#28 fn static int KeyMetaRegister_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L323-402 // KEYMETA.REGISTER <4-char-id> <version> [KEEPONCOPY:KEEPONRENAME:UNLINKFREE:ALLOWIGNORE:RDBLOAD:RDBSAVE:NOAOF]
+redis/tests/modules/test_keymeta.c#29 fn static int KeyMetaSet_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L404-460 // KEYMETA.SET <9-byte-id> <key> <string-value>
+redis/tests/modules/test_keymeta.c#30 fn static int KeyMetaGet_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L462-501 // KEYMETA.GET <9-byte-id> <key>
+redis/tests/modules/test_keymeta.c#31 fn static int KeyMetaUnregister_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L503-530 // KEYMETA.UNREGISTER <9-byte-id>
+redis/tests/modules/test_keymeta.c#32 fn static int KeyMetaActive_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L532-543 // KEYMETA.ACTIVE Returns the total number of active metadata instances that haven't been freed yet.
+redis/tests/modules/test_keymeta.c#33 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L545-581 // Module initialization
+redis/tests/modules/test_keymeta.c#34 fn int RedisModule_OnUnload(RedisModuleCtx *ctx) { L583-591
+redis/src/monotonic.h#1 code #ifndef __MONOTONIC_H L1-12
+redis/src/monotonic.h#2 code #include "fmacros.h" L14-16
+redis/src/monotonic.h#3 code /* A counter in micro-seconds. The 'monotime' type is provided for variables L18-22
+redis/src/monotonic.h#4 code /* Retrieve counter of micro-seconds relative to an arbitrary point in time. */ L24-25
+redis/src/monotonic.h#5 enum typedef enum monotonic_clock_type { L27-30
+redis/src/monotonic.h#6 code /* Call once at startup to initialize the monotonic clock. Though this only L32-42
+redis/src/monotonic.h#7 code /* Return a string indicating the type of monotonic clock being used. */ L44-45
+redis/src/monotonic.h#8 code /* Return the type of monotonic clock being used. */ L47-48
+redis/src/monotonic.h#9 fn static inline void elapsedStart(monotime *start_time) { L50-57 // Functions to measure elapsed time.
+redis/src/monotonic.h#10 fn static inline uint64_t elapsedUs(monotime start_time) { L59-61
+redis/src/monotonic.h#11 fn static inline uint64_t elapsedMs(monotime start_time) { L63-65
+redis/src/monotonic.h#12 code #endif L67-67

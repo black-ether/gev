@@ -1,0 +1,497 @@
+{
+  "generated": "2026-11-30",
+  "total_files": 3018,
+  "total_loc": 717858,
+  "repos": [
+    {
+      "repo": "flask",
+      "url": "https://github.com/pallets/flask",
+      "sha": "49943b5a94413a530761350f04e896f76e8d620e",
+      "commit_date": "2026-10-30 08:05:20 -0700",
+      "languages": {
+        "Python": {
+          "files": 83,
+          "loc": 18392
+        },
+        "reStructuredText": {
+          "files": 79,
+          "loc": 14648
+        },
+        "other:.png": {
+          "files": 5,
+          "loc": 1899
+        },
+        "other:.lock": {
+          "files": 1,
+          "loc": 1644
+        },
+        "TOML": {
+          "files": 5,
+          "loc": 379
+        },
+        "HTML": {
+          "files": 20,
+          "loc": 362
+        },
+        "YAML": {
+          "files": 8,
+          "loc": 248
+        },
+        "Text": {
+          "files": 10,
+          "loc": 155
+        },
+        "Markdown": {
+          "files": 6,
+          "loc": 153
+        },
+        "CSS": {
+          "files": 2,
+          "loc": 135
+        },
+        "other:noext": {
+          "files": 7,
+          "loc": 76
+        },
+        "other:.svg": {
+          "files": 3,
+          "loc": 55
+        },
+        "other:.bat": {
+          "files": 1,
+          "loc": 35
+        },
+        "other:.sql": {
+          "files": 2,
+          "loc": 28
+        },
+        "JSON": {
+          "files": 2,
+          "loc": 21
+        },
+        "Shell": {
+          "files": 1,
+          "loc": 7
+        },
+        "other:.typed": {
+          "files": 1,
+          "loc": 0
+        }
+      },
+      "file_count": 236,
+      "loc": 38237,
+      "size_bytes": 2636751
+    },
+    {
+      "repo": "preact",
+      "url": "https://github.com/preactjs/preact",
+      "sha": "320ee883917a6a0d7529970470143204457609aa",
+      "commit_date": "2026-11-29 20:27:59 +0100",
+      "languages": {
+        "JSX": {
+          "files": 132,
+          "loc": 45389
+        },
+        "JavaScript": {
+          "files": 75,
+          "loc": 7691
+        },
+        "TypeScript": {
+          "files": 22,
+          "loc": 5225
+        },
+        "YAML": {
+          "files": 10,
+          "loc": 5169
+        },
+        "TSX": {
+          "files": 21,
+          "loc": 2040
+        },
+        "JSON": {
+          "files": 22,
+          "loc": 736
+        },
+        "CSS": {
+          "files": 8,
+          "loc": 650
+        },
+        "Markdown": {
+          "files": 5,
+          "loc": 512
+        },
+        "other:noext": {
+          "files": 12,
+          "loc": 181
+        },
+        "other:.bak": {
+          "files": 1,
+          "loc": 103
+        },
+        "HTML": {
+          "files": 1,
+          "loc": 13
+        }
+      },
+      "file_count": 309,
+      "loc": 67709,
+      "size_bytes": 2321316
+    },
+    {
+      "repo": "redis",
+      "url": "https://github.com/redis/redis",
+      "sha": "4d2141a2615e0e17c5eb165c4311d1e3e841cebc",
+      "commit_date": "2026-11-30 09:05:38 +0200",
+      "languages": {
+        "C": {
+          "files": 197,
+          "loc": 240131
+        },
+        "Tcl": {
+          "files": 247,
+          "loc": 125328
+        },
+        "JSON": {
+          "files": 481,
+          "loc": 31402
+        },
+        "C header": {
+          "files": 91,
+          "loc": 18029
+        },
+        "other:.def": {
+          "files": 1,
+          "loc": 13834
+        },
+        "Python": {
+          "files": 49,
+          "loc": 6306
+        },
+        "other:.conf": {
+          "files": 5,
+          "loc": 3346
+        },
+        "Markdown": {
+          "files": 18,
+          "loc": 2943
+        },
+        "Shell": {
+          "files": 22,
+          "loc": 2545
+        },
+        "YAML": {
+          "files": 13,
+          "loc": 2264
+        },
+        "other:noext": {
+          "files": 31,
+          "loc": 1814
+        },
+        "Text": {
+          "files": 4,
+          "loc": 1543
+        },
+        "Ruby": {
+          "files": 9,
+          "loc": 817
+        },
+        "other:.mk": {
+          "files": 2,
+          "loc": 203
+        },
+        "other:.service": {
+          "files": 2,
+          "loc": 80
+        },
+        "TOML": {
+          "files": 1,
+          "loc": 73
+        },
+        "other:.sup": {
+          "files": 2,
+          "loc": 63
+        },
+        "other:.noble": {
+          "files": 1,
+          "loc": 57
+        },
+        "other:.tpl": {
+          "files": 1,
+          "loc": 44
+        },
+        "other:.rdb": {
+          "files": 10,
+          "loc": 43
+        },
+        "JavaScript": {
+          "files": 1,
+          "loc": 31
+        },
+        "other:.aof": {
+          "files": 1,
+          "loc": 13
+        },
+        "other:.acl": {
+          "files": 3,
+          "loc": 8
+        }
+      },
+      "file_count": 1192,
+      "loc": 450917,
+      "size_bytes": 24119382
+    },
+    {
+      "repo": "ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep",
+      "sha": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "commit_date": "2026-11-24 09:57:01 -0500",
+      "languages": {
+        "Rust": {
+          "files": 105,
+          "loc": 58530
+        },
+        "Markdown": {
+          "files": 23,
+          "loc": 5392
+        },
+        "other:.csv": {
+          "files": 12,
+          "loc": 5371
+        },
+        "other:noext": {
+          "files": 45,
+          "loc": 4124
+        },
+        "Text": {
+          "files": 1,
+          "loc": 2133
+        },
+        "YAML": {
+          "files": 6,
+          "loc": 813
+        },
+        "other:.lock": {
+          "files": 2,
+          "loc": 777
+        },
+        "other:.zsh": {
+          "files": 1,
+          "loc": 713
+        },
+        "TOML": {
+          "files": 14,
+          "loc": 566
+        },
+        "other:.1": {
+          "files": 1,
+          "loc": 438
+        },
+        "other:.gitignore": {
+          "files": 2,
+          "loc": 218
+        },
+        "other:.setup": {
+          "files": 2,
+          "loc": 186
+        },
+        "Shell": {
+          "files": 2,
+          "loc": 136
+        },
+        "other:.help": {
+          "files": 2,
+          "loc": 99
+        },
+        "other:.fish": {
+          "files": 1,
+          "loc": 31
+        },
+        "XML": {
+          "files": 1,
+          "loc": 28
+        },
+        "Ruby": {
+          "files": 1,
+          "loc": 23
+        },
+        "Lua": {
+          "files": 1,
+          "loc": 12
+        },
+        "other:.lz4": {
+          "files": 1,
+          "loc": 7
+        },
+        "other:.zst": {
+          "files": 1,
+          "loc": 5
+        },
+        "other:.lzma": {
+          "files": 1,
+          "loc": 3
+        },
+        "other:.xz": {
+          "files": 1,
+          "loc": 3
+        },
+        "other:.br": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.bz2": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.gz": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.z": {
+          "files": 1,
+          "loc": 1
+        }
+      },
+      "file_count": 230,
+      "loc": 79615,
+      "size_bytes": 4116956
+    },
+    {
+      "repo": "task",
+      "url": "https://github.com/go-task/task",
+      "sha": "ea020256975b0315f43049c93daa157f744fbbc2",
+      "commit_date": "2026-11-29 12:06:16 +0100",
+      "languages": {
+        "Go": {
+          "files": 163,
+          "loc": 26839
+        },
+        "Markdown": {
+          "files": 124,
+          "loc": 26699
+        },
+        "YAML": {
+          "files": 275,
+          "loc": 15985
+        },
+        "other:.vue": {
+          "files": 11,
+          "loc": 2555
+        },
+        "JSON": {
+          "files": 10,
+          "loc": 2253
+        },
+        "TypeScript": {
+          "files": 17,
+          "loc": 1728
+        },
+        "Shell": {
+          "files": 3,
+          "loc": 885
+        },
+        "JavaScript": {
+          "files": 6,
+          "loc": 579
+        },
+        "other:.golden": {
+          "files": 240,
+          "loc": 472
+        },
+        "other:noext": {
+          "files": 57,
+          "loc": 464
+        },
+        "other:.png": {
+          "files": 7,
+          "loc": 446
+        },
+        "other:.lock": {
+          "files": 2,
+          "loc": 402
+        },
+        "other:.sum": {
+          "files": 1,
+          "loc": 311
+        },
+        "CSS": {
+          "files": 1,
+          "loc": 292
+        },
+        "other:.ps1": {
+          "files": 2,
+          "loc": 186
+        },
+        "other:.nu": {
+          "files": 2,
+          "loc": 180
+        },
+        "other:.bash": {
+          "files": 2,
+          "loc": 175
+        },
+        "other:.fish": {
+          "files": 2,
+          "loc": 162
+        },
+        "other:.mod": {
+          "files": 1,
+          "loc": 134
+        },
+        "other:.svg": {
+          "files": 28,
+          "loc": 128
+        },
+        "other:.zsh": {
+          "files": 1,
+          "loc": 105
+        },
+        "Text": {
+          "files": 58,
+          "loc": 91
+        },
+        "other:.env": {
+          "files": 26,
+          "loc": 52
+        },
+        "other:.patch": {
+          "files": 1,
+          "loc": 39
+        },
+        "TOML": {
+          "files": 2,
+          "loc": 32
+        },
+        "XML": {
+          "files": 1,
+          "loc": 17
+        },
+        "other:.ext": {
+          "files": 1,
+          "loc": 16
+        },
+        "other:.testing": {
+          "files": 3,
+          "loc": 3
+        },
+        "other:.ico": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.local": {
+          "files": 1,
+          "loc": 1
+        }
+      },
+      "file_count": 1049,
+      "loc": 81233,
+      "size_bytes": 3591900
+    }
+  ],
+  "extras": [
+    {
+      "path": "corpus/_extras/minified/lodash.min.js",
+      "source": "https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js",
+      "note": "Single minified file; no cloned repo checks in a minified JS build."
+    }
+  ]
+}

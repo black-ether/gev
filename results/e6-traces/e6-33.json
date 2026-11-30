@@ -1,0 +1,58 @@
+{
+ "qid": "e6-33",
+ "split": "test",
+ "type": "where",
+ "query": "Where is dictGetDoubleValPtr defined?",
+ "gt": "redis/src/dict.c#111",
+ "tokens": {
+  "outline": 13529.0,
+  "ctags": 5160.5,
+  "first50": 4737.8,
+  "whole": 73680.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/dict.c#111",
+   "redis/src/dict.c#110",
+   "redis/src/dict.c#105",
+   "redis/src/dict.c#102",
+   "redis/src/dict.c#107"
+  ],
+  "ctags": [
+   "redis/src/dict.c#111",
+   "redis/src/dict.c#110",
+   "redis/src/dict.c#102",
+   "redis/src/dict.c#105",
+   "redis/src/dict.c#107"
+  ],
+  "first50": [
+   "redis/src/dict.c#2",
+   "redis/src/dict.c#3",
+   "redis/tests/modules/zset.c#3",
+   "redis/src/memory_prefetch.h#6",
+   "redis/src/memory_prefetch.h#4"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

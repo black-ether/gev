@@ -1,0 +1,35 @@
+// Sample Protocol Buffers fixture for rrg tier-2 tests.
+syntax = "proto3";
+
+package example.greeter;
+
+// A greeting request.
+message GreetRequest {
+  string name = 1;
+  int32 age = 2;
+
+  // Nested message.
+  message Meta {
+    string trace_id = 1;
+  }
+
+  Meta meta = 3;
+}
+
+enum Mood {
+  MOOD_UNSPECIFIED = 0;
+  MOOD_HAPPY = 1;
+  MOOD_SAD = 2;
+}
+
+service Greeter {
+  // Greet somebody by name.
+  rpc Greet(GreetRequest) returns (GreetReply);
+  rpc Farewell(GreetRequest) returns (GreetReply);
+}
+
+message GreetReply {
+  string text = 1;
+  // A brace inside a string must not open a block: "{ }"
+  string note = 2;
+}

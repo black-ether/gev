@@ -1,0 +1,98 @@
+[L:20]   [CmdletBinding(DefaultParameterSetName = 'Default')]
+[L:21]   param(
+[L:23]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'AddDefault')]
+[L:24]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'AddWithName')]
+[L:25]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'AddCommand')]
+[L:26]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'List')]
+[L:27]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'Remove')]
+[L:28]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'Rename')]
+[L:29]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'RunCommand')]
+[L:30]     [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'Set')]
+[L:31]     [Parameter(Mandatory = $false, Position = 0, ParameterSetName = 'Default')]
+[L:32]     [ValidateSet('Add', 'List', 'Remove', 'Rename','Run','Set', 'Help', 'ls', IgnoreCase = $true)]
+[L:33]     [string]$Command,
+[L:36]     [Parameter(Mandatory = $false, Position = 1, ParameterSetName = 'AddDefault')]
+[L:37]     [Parameter(Mandatory = $true, Position = 1, ParameterSetName = 'AddWithName')][Alias('p')]
+[L:38]     [string]$Path = $PWD.Path,
+[L:40]     [Parameter(Mandatory = $true, ParameterSetName = 'Set')]
+[L:41]     [Parameter(Mandatory = $true, Position = 2, ParameterSetName = 'AddWithName')]
+[L:42]     [Parameter(Mandatory = $true, ParameterSetName = 'AddCommand')] [Alias("N")][string]$Name,
+[L:44]     [Parameter(Mandatory = $true, ParameterSetName = 'AddCommand')][Alias('c')][scriptblock]$CommandScript,
+[L:46]     [Parameter(Mandatory = $false, ParameterSetName = 'AddCommand')]
+[L:47]     [Parameter(Mandatory = $false, ParameterSetName = 'AddDefault')]
+[L:48]     [Parameter(Mandatory = $false, ParameterSetName = 'AddWithName')]
+[L:49]     [Parameter(Mandatory = $false, ParameterSetName = 'Set')][Alias('g')][string]$Group,
+[L:52]     [Parameter(Mandatory = $true, Position = 1, ParameterSetName = 'Remove')]
+[L:53]     [Parameter(Mandatory = $true, Position = 1, ParameterSetName = 'Rename')][int]$Index,
+[L:54]     [Parameter(Mandatory = $true, Position = 2, ParameterSetName = 'Rename')][string]$NewName,
+[L:57]     [Parameter(Mandatory = $false, ParameterSetName = 'List')][Alias('a')][switch]$All,
+[L:58]     [Parameter(Mandatory = $false, ParameterSetName = 'List')][Alias('lc')][switch]$ListCommands,
+[L:59]     [Parameter(Mandatory = $false, ParameterSetName = 'List')][Alias('cg')][string]$CommandGroupFilter,
+[L:60]     [Parameter(Mandatory = $false, ParameterSetName = 'List')][ValidateSet(1, 2, 3)][int]$ColorMode,
+[L:63]     [Parameter(Mandatory = $false, ParameterSetName = 'RunCommand')][ValidateNotNullOrEmpty()][Alias('cmd')]
+[L:64]     [string[]]$CmdListName,
+[L:66]     [Parameter(Mandatory = $false, ParameterSetName = 'RunCommand')][Alias('b')][switch]$BreakOnError,
+[L:67]     [Parameter(Mandatory = $false, ParameterSetName = 'RunCommand')][Alias('pll')][switch]$Parallel,
+[L:68]     [Parameter(Mandatory = $false, ParameterSetName = 'RunCommand')][Alias('gva')][switch]$GlobalVariableAccess,
+[L:69]     [Parameter(Mandatory = $false, ParameterSetName = 'RunCommand')][Alias('i')][int]$RunTimeIteration,
+[L:70]     [Parameter(Mandatory = $true, ParameterSetName = 'Set')][AllowEmptyString()][Alias('when')][string]$Condition,
+[L:73]     [Parameter(Mandatory = $true, ParameterSetName = 'HelpSwitch')][Alias('h')][switch]$Help,
+[L:76]     [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs
+[L:79]   Write-Debug "DEBUG Post-Param: Set=[$($PSCmdlet.ParameterSetName)]"
+[L:80]   Write-Debug "DEBUG Post-Param: Name Bound?=[$($PSBoundParameters.ContainsKey('Name'))], Value=[$Name]"
+[L:81]   Write-Debug "DEBUG Post-Param: CommandScript Bound?=[$($PSBoundParameters.ContainsKey('CommandScript'))], IsNull?=[$($nu…
+[L:86]   $helpModuleDir = Join-Path -Path $PSScriptRoot -ChildPath 'Lib\help'
+[L:87]   $helpModulePath = Join-Path -Path $helpModuleDir -ChildPath 'PP.Help.psm1'
+[L:88]   $executionModuleDir = Join-Path -Path $PSScriptRoot -ChildPath 'Lib\PowerPath'
+[L:89]   $executionModulePath = Join-Path -Path $executionModuleDir -ChildPath 'PP.Execution.psm1'
+[L:90]   Import-Module -Name $helpModulePath -Force -ErrorAction Continue
+[L:91]   Import-Module -Name $executionModulePath -Force -Scope Global -ErrorAction Stop
+[L:94]   . (Join-Path -Path $PSScriptRoot -ChildPath 'pp_globals.ps1')
+[L:95]   $global:powerpathMappings = Get-PowerPathMappings
+[L:96]   $script:StopPPRun = $false
+[L:103]  $configFileName = "pp_settings.json"
+[L:104]  $scriptConfPath = Join-Path -Path $PSScriptRoot -ChildPath ".config"
+[L:105]  $scriptConfPath = Join-Path -Path $scriptConfPath -ChildPath $configFileName
+[L:106]  $currentDirConfPath = Join-Path -Path $PWD -ChildPath ".config"
+[L:107]  $currentDirConfPath = Join-Path -Path $currentDirConfPath -ChildPath $configFileName
+[L:108]  $powerpathConfig = $null
+[L:111]  $configFilePath = if (Test-Path $scriptConfPath) {
+[L:112]    $scriptConfPath
+[L:113]  } elseif (Test-Path $currentDirConfPath) {
+[L:114]    $currentDirConfPath
+[L:115]  } else {
+[L:116]    Write-Warning "Configuration file '$configFileName' not found in script dir or current dir .config subfolder."
+[L:117]    $null
+[L:120]  $defaultConfig = [PSCustomObject]@{
+[L:121]    ColorMode    = 1
+[L:122]    DisplaySize  = $true
+[L:123]    DisplayPath  = $true
+[L:124]    SimpleColors = [PSCustomObject]@{ EvenRow = '30;106'; OddRow = '7;30;46' }
+[L:125]    AdvancedColors = [PSCustomObject]@{ … (2 more)
+[L:131]  if ($configFilePath -and (Test-Path $configFilePath)) {
+[L:132]    try { … (8 more)
+[L:146]    } catch { … (2 more)
+[L:154]  if ($PSCmdlet.ParameterSetName -eq 'HelpSwitch') {
+[L:155]    if ($RemainingArgs -and $RemainingArgs[0] -eq 'web') { … (2 more)
+[L:158]    } else { … (2 more)
+[L:163]  if ($PSCmdlet.ParameterSetName -eq 'Default' -and -not $PSBoundParameters.ContainsKey('Command')) {
+[L:164]    Show-MinimalHelp
+[L:165]    exit
+[L:167]  if ($PSBoundParameters.ContainsKey('Command') -and $Command -eq 'ls') {
+[L:168]    $Command = 'List'
+[L:170]  if (-not (Test-Path variable:global:PowerPathSizeCache)) {
+[L:171]    Write-Verbose "Initializing GLOBAL PowerPathSizeCache for the first time in this session."
+[L:172]    $global:PowerPathSizeCache = @{}
+[L:174]  if ($Command -eq 'Add' -and $PSCmdlet.ParameterSetName -eq 'AddCommand') {
+[L:175]    if (-not (Test-Path $Global:PowerPath_CommandDataDir)) { … (6 more)
+[L:185]  if (($Command -in 'add', 'remove', 'rename') -and (-not ($env:PP_IS_NESTED_RUN -eq 'true'))) {
+[L:186]    Write-Verbose "Updating loader script for $Command"
+[L:187]    Update-PowerPathLoaderScript -StorageDirParam $Global:PowerPath_StorageDir -LoaderScriptPathParam $Global:PowerPath_Load…
+[L:192]  switch ($Command.ToLower()) {
+[L:193]    'add' { … (188 more)
+[L:496]    'list' { … (220 more)
+[L:878]    'remove' { … (194 more)
+[L:1229]   'rename' { … (247 more)
+[L:1640]   'run' { … (462 more)
+[L:2452]   'set' { … (61 more)
+[L:2562]   'help' { … (2 more)

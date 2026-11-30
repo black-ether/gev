@@ -1,0 +1,21 @@
+# Sample YAML fixture for rrg tier-3 tests.
+app:
+  name: rrg-demo
+  version: 1.0.0
+  debug: false
+
+server:
+  host: localhost
+  port: 8080
+  timeouts:
+    connect: 5
+    read: 30
+
+features:
+  - outlines
+  - search
+  - export
+
+logging:
+  level: info
+  file: /var/log/rrg.log

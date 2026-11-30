@@ -1,0 +1,1134 @@
+Query: Where is Suspender defined?
+
+preact/compat/test/browser/suspense.test.jsx#1 imports import { act, setupRerender } from 'preact/test-utils'; L1-21
+preact/compat/test/browser/suspense.test.jsx#2 code const h = React.createElement; L23-24
+preact/compat/test/browser/suspense.test.jsx#3 class class Catcher extends Component { L26-47
+  preact/compat/test/browser/suspense.test.jsx#4 method constructor(props) { L27-30
+  preact/compat/test/browser/suspense.test.jsx#5 method componentDidCatch(e) { L32-38
+  preact/compat/test/browser/suspense.test.jsx#6 method render(props, state) { L40-46
+preact/compat/test/browser/suspense.test.jsx#7 code describe('suspense', () => { L49-53
+preact/compat/test/browser/suspense.test.jsx#8 fn function onUnhandledRejection(event) { L55-57
+preact/compat/test/browser/suspense.test.jsx#9 code beforeEach(() => { L59-61
+preact/compat/test/browser/suspense.test.jsx#10 code unhandledEvents = []; L63-67
+preact/compat/test/browser/suspense.test.jsx#11 code afterEach(() => { L69-70
+preact/compat/test/browser/suspense.test.jsx#12 code if ('onunhandledrejection' in window) { L72-73
+preact/compat/test/browser/suspense.test.jsx#13 code if (unhandledEvents.length) { L75-79
+preact/compat/test/browser/suspense.test.jsx#14 code it('should support lazy', () => { L81-82
+preact/compat/test/browser/suspense.test.jsx#15 code /** @type {() => Promise<void>} */ L84-92
+preact/compat/test/browser/suspense.test.jsx#16 code return p; L94-95
+preact/compat/test/browser/suspense.test.jsx#17 code render( L97-103
+preact/compat/test/browser/suspense.test.jsx#18 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L105-105
+preact/compat/test/browser/suspense.test.jsx#19 code return resolve().then(() => { L107-111
+preact/compat/test/browser/suspense.test.jsx#20 code it('should not materialize undefined DOM props when suspense resumes', () => { L113-114
+preact/compat/test/browser/suspense.test.jsx#21 code /** @type {() => Promise<void>} */ L116-124
+preact/compat/test/browser/suspense.test.jsx#22 code return p; L126-127
+preact/compat/test/browser/suspense.test.jsx#23 code render( L129-139
+preact/compat/test/browser/suspense.test.jsx#24 code expect(scratch.innerHTML).to.eql(`<span>Loading</span>`); L141-141
+preact/compat/test/browser/suspense.test.jsx#25 code return resolve().then(() => { L143-144
+preact/compat/test/browser/suspense.test.jsx#26 code const input = scratch.querySelector('#test-input'); L146-148
+preact/compat/test/browser/suspense.test.jsx#27 code const textarea = scratch.querySelector('#test-textarea'); L150-154
+preact/compat/test/browser/suspense.test.jsx#28 code it('should handle lazy component that rejects without returning a component', async () => { L156-158
+preact/compat/test/browser/suspense.test.jsx#29 code let resolve; L160-160
+preact/compat/test/browser/suspense.test.jsx#30 fn function fakeImport() { L161-169
+preact/compat/test/browser/suspense.test.jsx#31 code const SomeComponent = lazy(() => L171-176
+preact/compat/test/browser/suspense.test.jsx#32 fn const App = () => { L178-192
+preact/compat/test/browser/suspense.test.jsx#33 code render(<App />, scratch); L194-195
+preact/compat/test/browser/suspense.test.jsx#34 code expect(scratch.innerHTML).to.contain('loading'); L197-197
+preact/compat/test/browser/suspense.test.jsx#35 fn const assert = () => { L199-204
+preact/compat/test/browser/suspense.test.jsx#36 code resolve().then(assert).catch(assert); L206-207
+preact/compat/test/browser/suspense.test.jsx#37 code it('should reset hooks when a component subtree suspends during mount', async () => { L209-219
+preact/compat/test/browser/suspense.test.jsx#38 fn function App() { L221-225
+preact/compat/test/browser/suspense.test.jsx#39 code render( L227-234
+preact/compat/test/browser/suspense.test.jsx#40 code await resolve(); L236-240
+preact/compat/test/browser/suspense.test.jsx#41 code it('should preserve hooks of mounted components', () => { L242-246
+preact/compat/test/browser/suspense.test.jsx#42 code /** @type {() => Promise<void>} */ L248-256
+preact/compat/test/browser/suspense.test.jsx#43 code return p; L258-259
+preact/compat/test/browser/suspense.test.jsx#44 fn const Parent = ({ children }) => { L261-274
+preact/compat/test/browser/suspense.test.jsx#45 code render( L276-284
+preact/compat/test/browser/suspense.test.jsx#46 code set(true); L286-287
+preact/compat/test/browser/suspense.test.jsx#47 code expect(scratch.innerHTML).to.eql('<div>Suspended...</div>'); L289-289
+preact/compat/test/browser/suspense.test.jsx#48 code return resolve().then(() => { L291-297
+preact/compat/test/browser/suspense.test.jsx#49 code it('should call effect cleanups and setups when hiding and revealing', async () => { L299-308
+preact/compat/test/browser/suspense.test.jsx#50 code /** @type {() => Promise<void>} */ L310-318
+preact/compat/test/browser/suspense.test.jsx#51 code return p; L320-321
+preact/compat/test/browser/suspense.test.jsx#52 fn const Parent = ({ children }) => { L323-349
+preact/compat/test/browser/suspense.test.jsx#53 code render( L351-360
+preact/compat/test/browser/suspense.test.jsx#54 code set(true); L362-364
+preact/compat/test/browser/suspense.test.jsx#55 code expect(effectSetupSpy).toHaveBeenCalledOnce(); L366-369
+preact/compat/test/browser/suspense.test.jsx#56 code await resolve(); L371-382
+preact/compat/test/browser/suspense.test.jsx#57 code it('should run a layout effect with changed deps once when revealed', async () => { L384-389
+preact/compat/test/browser/suspense.test.jsx#58 fn function App() { L390-402
+preact/compat/test/browser/suspense.test.jsx#59 code render( L404-410
+preact/compat/test/browser/suspense.test.jsx#60 code set(1); L412-415
+preact/compat/test/browser/suspense.test.jsx#61 code await promise; L417-422
+preact/compat/test/browser/suspense.test.jsx#62 code it('should handle a promise thrown from a layout effect', () => { L424-425
+preact/compat/test/browser/suspense.test.jsx#63 fn function App() { L426-434
+preact/compat/test/browser/suspense.test.jsx#64 code render( L436-443
+preact/compat/test/browser/suspense.test.jsx#65 code it('should support a call to setState before rendering the fallback', () => { L445-446
+preact/compat/test/browser/suspense.test.jsx#66 code /** @type {() => Promise<void>} */ L448-456
+preact/compat/test/browser/suspense.test.jsx#67 code return p; L458-459
+preact/compat/test/browser/suspense.test.jsx#68 code /** @type {(Object) => void} */ L461-462
+preact/compat/test/browser/suspense.test.jsx#69 class class App extends Component { L463-478
+  preact/compat/test/browser/suspense.test.jsx#70 method constructor(props) { L464-468
+  preact/compat/test/browser/suspense.test.jsx#71 method render(props, state) { L469-477
+preact/compat/test/browser/suspense.test.jsx#72 code render(<App />, scratch); // Render initial state L480-480
+preact/compat/test/browser/suspense.test.jsx#73 code setState({ foo: 'bar' }); L482-483
+preact/compat/test/browser/suspense.test.jsx#74 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L485-485
+preact/compat/test/browser/suspense.test.jsx#75 code return resolve().then(() => { L487-491
+preact/compat/test/browser/suspense.test.jsx#76 code it('lazy should forward refs', () => { L493-495
+preact/compat/test/browser/suspense.test.jsx#77 code /** @type {() => Promise<void>} */ L497-505
+preact/compat/test/browser/suspense.test.jsx#78 code return p; L507-508
+preact/compat/test/browser/suspense.test.jsx#79 code render( L510-516
+preact/compat/test/browser/suspense.test.jsx#80 code return resolve().then(() => { L518-522
+preact/compat/test/browser/suspense.test.jsx#81 code it('should not duplicate DOM when suspending while rendering', () => { L524-525
+preact/compat/test/browser/suspense.test.jsx#82 code const [Lazy, resolve] = createLazy(); L527-535
+preact/compat/test/browser/suspense.test.jsx#83 code return resolve(() => <div>Hello</div>).then(() => { L537-541
+preact/compat/test/browser/suspense.test.jsx#84 code it('should suspend when a promise is thrown', () => { L543-543
+preact/compat/test/browser/suspense.test.jsx#85 class class ClassWrapper extends Component { L544-548
+  preact/compat/test/browser/suspense.test.jsx#86 method render(props) { L545-547
+preact/compat/test/browser/suspense.test.jsx#87 code const FuncWrapper = props => <div id="func-wrapper">{props.children}</div>; L550-550
+preact/compat/test/browser/suspense.test.jsx#88 code const [Suspender, suspend] = createSuspender(() => ( L552-554
+preact/compat/test/browser/suspense.test.jsx#89 code render( L556-565
+preact/compat/test/browser/suspense.test.jsx#90 code expect(scratch.innerHTML).to.eql( L567-569
+preact/compat/test/browser/suspense.test.jsx#91 code const [resolve] = suspend(); L571-572
+preact/compat/test/browser/suspense.test.jsx#92 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L574-574
+preact/compat/test/browser/suspense.test.jsx#93 code return resolve(() => <div id="resolved-contents">Hello2</div>).then(() => { L576-582
+preact/compat/test/browser/suspense.test.jsx#94 code it('should properly call lifecycle methods of an initially suspending component', () => { L584-594
+preact/compat/test/browser/suspense.test.jsx#95 class class LifecycleSuspender extends Component { L596-607
+  preact/compat/test/browser/suspense.test.jsx#96 method render() { L597-602
+preact/compat/test/browser/suspense.test.jsx#97 code const lifecycles = LifecycleSuspender.prototype; L609-613
+preact/compat/test/browser/suspense.test.jsx#98 code render( L615-620
+preact/compat/test/browser/suspense.test.jsx#99 code expect(scratch.innerHTML).to.eql(``); L622-626
+preact/compat/test/browser/suspense.test.jsx#100 code rerender(); L628-628
+preact/compat/test/browser/suspense.test.jsx#101 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L630-634
+preact/compat/test/browser/suspense.test.jsx#102 code return resolve().then(() => { L636-638
+preact/compat/test/browser/suspense.test.jsx#103 code expect(lifecycles.componentWillMount).toHaveBeenCalledOnce(); L640-646
+preact/compat/test/browser/suspense.test.jsx#104 code it('should properly call lifecycle methods and maintain state of a delayed suspending component', () => { L648-650
+preact/compat/test/browser/suspense.test.jsx#105 code /** @type {() => Promise<void>} */ L652-661
+preact/compat/test/browser/suspense.test.jsx#106 class class LifecycleSuspender extends Component { L663-685
+  preact/compat/test/browser/suspense.test.jsx#107 method constructor(props) { L664-669
+  preact/compat/test/browser/suspense.test.jsx#108 method render() { L670-680
+preact/compat/test/browser/suspense.test.jsx#109 code const lifecycles = LifecycleSuspender.prototype; L687-691
+preact/compat/test/browser/suspense.test.jsx#110 code render( L693-698
+preact/compat/test/browser/suspense.test.jsx#111 code expect(scratch.innerHTML).to.eql(`<p>Count: 0</p>`); L700-704
+preact/compat/test/browser/suspense.test.jsx#112 code increment(); L706-707
+preact/compat/test/browser/suspense.test.jsx#113 code expect(scratch.innerHTML).to.eql(`<p>Count: 1</p>`); L709-713
+preact/compat/test/browser/suspense.test.jsx#114 code increment(); L715-716
+preact/compat/test/browser/suspense.test.jsx#115 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L718-722
+preact/compat/test/browser/suspense.test.jsx#116 code return resolve().then(() => { L724-725
+preact/compat/test/browser/suspense.test.jsx#117 code expect(scratch.innerHTML).to.eql(`<p>Count: 2</p>`); L727-737
+preact/compat/test/browser/suspense.test.jsx#118 code it('should not call lifecycle methods when a sibling suspends', () => { L739-739
+preact/compat/test/browser/suspense.test.jsx#119 class class LifecycleLogger extends Component { L740-748
+  preact/compat/test/browser/suspense.test.jsx#120 method render() { L741-743
+preact/compat/test/browser/suspense.test.jsx#121 code const lifecycles = LifecycleLogger.prototype; L750-754
+preact/compat/test/browser/suspense.test.jsx#122 code const [Suspender, suspend] = createSuspender(() => <div>Suspense</div>); L756-756
+preact/compat/test/browser/suspense.test.jsx#123 code render( L758-764
+preact/compat/test/browser/suspense.test.jsx#124 code expect(scratch.innerHTML).to.eql(`<div>Suspense</div><div>Lifecycle</div>`); L766-770
+preact/compat/test/browser/suspense.test.jsx#125 code const [resolve] = suspend(); L772-772
+preact/compat/test/browser/suspense.test.jsx#126 code rerender(); L774-774
+preact/compat/test/browser/suspense.test.jsx#127 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L776-780
+preact/compat/test/browser/suspense.test.jsx#128 code return resolve(() => <div>Suspense 2</div>).then(() => { L782-786
+preact/compat/test/browser/suspense.test.jsx#129 code expect(lifecycles.componentWillMount).toHaveBeenCalledOnce(); L788-793
+preact/compat/test/browser/suspense.test.jsx#130 code it("should call fallback's lifecycle methods when suspending", () => { L795-795
+preact/compat/test/browser/suspense.test.jsx#131 class class LifecycleLogger extends Component { L796-803
+  preact/compat/test/browser/suspense.test.jsx#132 method render() { L797-799
+preact/compat/test/browser/suspense.test.jsx#133 code const lifecycles = LifecycleLogger.prototype; L805-808
+preact/compat/test/browser/suspense.test.jsx#134 code const [Suspender, suspend] = createSuspender(() => <div>Suspense</div>); L810-810
+preact/compat/test/browser/suspense.test.jsx#135 code render( L812-817
+preact/compat/test/browser/suspense.test.jsx#136 code expect(scratch.innerHTML).to.eql(`<div>Suspense</div>`); L819-822
+preact/compat/test/browser/suspense.test.jsx#137 code const [resolve] = suspend(); L824-824
+preact/compat/test/browser/suspense.test.jsx#138 code rerender(); L826-826
+preact/compat/test/browser/suspense.test.jsx#139 code expect(scratch.innerHTML).to.eql(`<div>Lifecycle</div>`); L828-831
+preact/compat/test/browser/suspense.test.jsx#140 code return resolve(() => <div>Suspense 2</div>).then(() => { L833-835
+preact/compat/test/browser/suspense.test.jsx#141 code expect(lifecycles.componentWillMount).toHaveBeenCalledOnce(); L837-841
+preact/compat/test/browser/suspense.test.jsx#142 code it('should keep state of siblings when suspending', () => { L843-845
+preact/compat/test/browser/suspense.test.jsx#143 class class Stateful extends Component { L846-855
+  preact/compat/test/browser/suspense.test.jsx#144 method constructor(props) { L847-851
+  preact/compat/test/browser/suspense.test.jsx#145 method render(props, state) { L852-854
+preact/compat/test/browser/suspense.test.jsx#146 code const [Suspender, suspend] = createSuspender(() => <div>Suspense</div>); L857-857
+preact/compat/test/browser/suspense.test.jsx#147 code render( L859-865
+preact/compat/test/browser/suspense.test.jsx#148 code expect(scratch.innerHTML).to.eql( L867-869
+preact/compat/test/browser/suspense.test.jsx#149 code setState({ s: 'first' }); L871-872
+preact/compat/test/browser/suspense.test.jsx#150 code expect(scratch.innerHTML).to.eql( L874-876
+preact/compat/test/browser/suspense.test.jsx#151 code const [resolve] = suspend(); L878-878
+preact/compat/test/browser/suspense.test.jsx#152 code rerender(); L880-880
+preact/compat/test/browser/suspense.test.jsx#153 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L882-882
+preact/compat/test/browser/suspense.test.jsx#154 code return resolve(() => <div>Suspense 2</div>).then(() => { L884-890
+preact/compat/test/browser/suspense.test.jsx#155 code it('should allow children to update state while suspending', () => { L892-894
+preact/compat/test/browser/suspense.test.jsx#156 class class Stateful extends Component { L895-904
+  preact/compat/test/browser/suspense.test.jsx#157 method constructor(props) { L896-900
+  preact/compat/test/browser/suspense.test.jsx#158 method render(props, state) { L901-903
+preact/compat/test/browser/suspense.test.jsx#159 code const [Suspender, suspend] = createSuspender(() => <div>Suspense</div>); L906-906
+preact/compat/test/browser/suspense.test.jsx#160 code render( L908-914
+preact/compat/test/browser/suspense.test.jsx#161 code expect(scratch.innerHTML).to.eql( L916-918
+preact/compat/test/browser/suspense.test.jsx#162 code setState({ s: 'first' }); L920-921
+preact/compat/test/browser/suspense.test.jsx#163 code expect(scratch.innerHTML).to.eql( L923-925
+preact/compat/test/browser/suspense.test.jsx#164 code const [resolve] = suspend(); L927-928
+preact/compat/test/browser/suspense.test.jsx#165 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L930-930
+preact/compat/test/browser/suspense.test.jsx#166 code setState({ s: 'second' }); L932-933
+preact/compat/test/browser/suspense.test.jsx#167 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L935-935
+preact/compat/test/browser/suspense.test.jsx#168 code return resolve(() => <div>Suspense 2</div>).then(() => { L937-943
+preact/compat/test/browser/suspense.test.jsx#169 code it('should allow siblings of Suspense to update state while suspending', () => { L945-947
+preact/compat/test/browser/suspense.test.jsx#170 class class Stateful extends Component { L948-957
+  preact/compat/test/browser/suspense.test.jsx#171 method constructor(props) { L949-953
+  preact/compat/test/browser/suspense.test.jsx#172 method render(props, state) { L954-956
+preact/compat/test/browser/suspense.test.jsx#173 code const [Suspender, suspend] = createSuspender(() => <div>Suspense</div>); L959-959
+preact/compat/test/browser/suspense.test.jsx#174 code render( L961-969
+preact/compat/test/browser/suspense.test.jsx#175 code expect(scratch.innerHTML).to.eql( L971-973
+preact/compat/test/browser/suspense.test.jsx#176 code setState({ s: 'first' }); L975-976
+preact/compat/test/browser/suspense.test.jsx#177 code expect(scratch.innerHTML).to.eql( L978-980
+preact/compat/test/browser/suspense.test.jsx#178 code const [resolve] = suspend(); L982-982
+preact/compat/test/browser/suspense.test.jsx#179 code rerender(); L984-984
+preact/compat/test/browser/suspense.test.jsx#180 code expect(scratch.innerHTML).to.eql( L986-988
+preact/compat/test/browser/suspense.test.jsx#181 code setState({ s: 'second' }); L990-991
+preact/compat/test/browser/suspense.test.jsx#182 code expect(scratch.innerHTML).to.eql( L993-995
+preact/compat/test/browser/suspense.test.jsx#183 code return resolve(() => <div>Suspense 2</div>).then(() => { L997-1003
+preact/compat/test/browser/suspense.test.jsx#184 code it('should mount DOM in a parked component without throwing and keep its refs (#5251)', () => { L1005-1009
+preact/compat/test/browser/suspense.test.jsx#185 fn function Slot() { L1011-1018
+preact/compat/test/browser/suspense.test.jsx#186 code const [Suspender, suspend] = createSuspender(() => ( L1020-1022
+preact/compat/test/browser/suspense.test.jsx#187 code render( L1024-1034
+preact/compat/test/browser/suspense.test.jsx#188 code // 1. Park the subtree L1036-1039
+preact/compat/test/browser/suspense.test.jsx#189 code // 2. Mount new DOM while parked: the insertion reference is a sibling L1041-1050
+preact/compat/test/browser/suspense.test.jsx#190 code // 3. Any further update while parked must not re-run mount work L1052-1054
+preact/compat/test/browser/suspense.test.jsx#191 code // 4. Resolve: the new DOM is restored at the right position L1056-1070
+preact/compat/test/browser/suspense.test.jsx#192 code render( L1072-1079
+preact/compat/test/browser/suspense.test.jsx#193 code expect(scratch.innerHTML).to.eql(`<div>within error boundary</div>`); L1081-1081
+preact/compat/test/browser/suspense.test.jsx#194 code const [resolve] = suspend(); L1083-1084
+preact/compat/test/browser/suspense.test.jsx#195 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1086-1086
+preact/compat/test/browser/suspense.test.jsx#196 code return resolve(() => <div>within error boundary 2</div>).then(() => { L1088-1092
+preact/compat/test/browser/suspense.test.jsx#197 code it('should allow multiple sibling children to suspend', () => { L1094-1100
+preact/compat/test/browser/suspense.test.jsx#198 code render( L1102-1110
+preact/compat/test/browser/suspense.test.jsx#199 code expect(scratch.innerHTML).to.eql( L1112-1116
+preact/compat/test/browser/suspense.test.jsx#200 code const [resolve1] = suspend1(); L1118-1121
+preact/compat/test/browser/suspense.test.jsx#201 code rerender(); L1123-1123
+preact/compat/test/browser/suspense.test.jsx#202 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1125-1127
+preact/compat/test/browser/suspense.test.jsx#203 code return resolve1(() => <div>Hello first 2</div>).then(() => { L1129-1133
+preact/compat/test/browser/suspense.test.jsx#204 code return resolve2(() => <div>Hello second 2</div>).then(() => { L1135-1144
+preact/compat/test/browser/suspense.test.jsx#205 code it('should call multiple nested sibling suspending components render in one go', () => { L1146-1152
+preact/compat/test/browser/suspense.test.jsx#206 code render( L1154-1164
+preact/compat/test/browser/suspense.test.jsx#207 code expect(scratch.innerHTML).to.eql( L1166-1170
+preact/compat/test/browser/suspense.test.jsx#208 code const [resolve1] = suspend1(); L1172-1175
+preact/compat/test/browser/suspense.test.jsx#209 code rerender(); L1177-1177
+preact/compat/test/browser/suspense.test.jsx#210 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1179-1181
+preact/compat/test/browser/suspense.test.jsx#211 code return resolve1(() => <div>Hello first 2</div>).then(() => { L1183-1187
+preact/compat/test/browser/suspense.test.jsx#212 code return resolve2(() => <div>Hello second 2</div>).then(() => { L1189-1198
+preact/compat/test/browser/suspense.test.jsx#213 code it('should support text directly under Suspense', () => { L1200-1201
+preact/compat/test/browser/suspense.test.jsx#214 code render( L1203-1210
+preact/compat/test/browser/suspense.test.jsx#215 code expect(scratch.innerHTML).to.eql(`Text<div>Hello</div>`); L1212-1212
+preact/compat/test/browser/suspense.test.jsx#216 code const [resolve] = suspend(); L1214-1215
+preact/compat/test/browser/suspense.test.jsx#217 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1217-1217
+preact/compat/test/browser/suspense.test.jsx#218 code return resolve(() => <div>Hello 2</div>).then(() => { L1219-1223
+preact/compat/test/browser/suspense.test.jsx#219 code it('should support to change DOM tag directly under suspense', () => { L1225-1227
+preact/compat/test/browser/suspense.test.jsx#220 class class StatefulComp extends Component { L1228-1239
+  preact/compat/test/browser/suspense.test.jsx#221 method constructor(props) { L1229-1235
+  preact/compat/test/browser/suspense.test.jsx#222 method render(props, { tag: Tag }) { L1236-1238
+preact/compat/test/browser/suspense.test.jsx#223 code const [Suspender, suspend] = createSuspender(() => <div>Hello</div>); L1241-1241
+preact/compat/test/browser/suspense.test.jsx#224 code render( L1243-1249
+preact/compat/test/browser/suspense.test.jsx#225 code expect(scratch.innerHTML).to.eql(`<div>Stateful</div><div>Hello</div>`); L1251-1251
+preact/compat/test/browser/suspense.test.jsx#226 code const [resolve] = suspend(); L1253-1254
+preact/compat/test/browser/suspense.test.jsx#227 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1256-1256
+preact/compat/test/browser/suspense.test.jsx#228 code setState({ tag: 'article' }); L1258-1258
+preact/compat/test/browser/suspense.test.jsx#229 code return resolve(() => <div>Hello 2</div>).then(() => { L1260-1266
+preact/compat/test/browser/suspense.test.jsx#230 code it('should only suspend the most inner Suspend', () => { L1268-1269
+preact/compat/test/browser/suspense.test.jsx#231 code render( L1271-1281
+preact/compat/test/browser/suspense.test.jsx#232 code expect(scratch.innerHTML).to.eql(`Not suspended...<div>Hello</div>`); L1283-1283
+preact/compat/test/browser/suspense.test.jsx#233 code const [resolve] = suspend(); L1285-1286
+preact/compat/test/browser/suspense.test.jsx#234 code expect(scratch.innerHTML).to.eql( L1288-1290
+preact/compat/test/browser/suspense.test.jsx#235 code return resolve(() => <div>Hello 2</div>).then(() => { L1292-1296
+preact/compat/test/browser/suspense.test.jsx#236 code it('should throw when missing Suspense', () => { L1298-1299
+preact/compat/test/browser/suspense.test.jsx#237 code render( L1301-1308
+preact/compat/test/browser/suspense.test.jsx#238 code suspend(); L1310-1313
+preact/compat/test/browser/suspense.test.jsx#239 code [null, undefined].forEach(value => { L1315-1317
+preact/compat/test/browser/suspense.test.jsx#240 class class Boundary extends Component { L1318-1327
+  preact/compat/test/browser/suspense.test.jsx#241 method componentDidCatch(error) { L1319-1322
+  preact/compat/test/browser/suspense.test.jsx#242 method render(props, state) { L1324-1326
+preact/compat/test/browser/suspense.test.jsx#243 fn function Thrower() { L1329-1331
+preact/compat/test/browser/suspense.test.jsx#244 code render( L1333-1341
+preact/compat/test/browser/suspense.test.jsx#245 code expect(caught).to.deep.equal([value]); L1343-1346
+preact/compat/test/browser/suspense.test.jsx#246 code it("should throw when lazy's loader throws", () => { L1348-1357
+preact/compat/test/browser/suspense.test.jsx#247 code return prom; L1359-1360
+preact/compat/test/browser/suspense.test.jsx#248 code render( L1362-1370
+preact/compat/test/browser/suspense.test.jsx#249 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1372-1372
+preact/compat/test/browser/suspense.test.jsx#250 code return reject().then( L1374-1385
+preact/compat/test/browser/suspense.test.jsx#251 code it('should support null fallback', () => { L1387-1388
+preact/compat/test/browser/suspense.test.jsx#252 code render( L1390-1402
+preact/compat/test/browser/suspense.test.jsx#253 code const [resolve] = suspend(); L1404-1406
+preact/compat/test/browser/suspense.test.jsx#254 code return resolve(() => <div>Hello2</div>).then(() => { L1408-1414
+preact/compat/test/browser/suspense.test.jsx#255 code it('should support suspending multiple times', () => { L1416-1420
+preact/compat/test/browser/suspense.test.jsx#256 code render( L1422-1427
+preact/compat/test/browser/suspense.test.jsx#257 code expect(scratch.innerHTML).to.eql(`<div>initial render</div>`); L1429-1429
+preact/compat/test/browser/suspense.test.jsx#258 code let [resolve] = suspend(); L1431-1432
+preact/compat/test/browser/suspense.test.jsx#259 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1434-1434
+preact/compat/test/browser/suspense.test.jsx#260 code return resolve(() => <div>Hello1</div>) L1436-1440
+preact/compat/test/browser/suspense.test.jsx#261 code // suspend again L1442-1444
+preact/compat/test/browser/suspense.test.jsx#262 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1446-1446
+preact/compat/test/browser/suspense.test.jsx#263 code return resolve(() => <div>Hello2</div>); L1448-1455
+preact/compat/test/browser/suspense.test.jsx#264 code it("should correctly render when a suspended component's child also suspends", () => { L1457-1459
+preact/compat/test/browser/suspense.test.jsx#265 code render( L1461-1466
+preact/compat/test/browser/suspense.test.jsx#266 code expect(scratch.innerHTML).to.equal(`<div>Hello1</div>`); L1468-1468
+preact/compat/test/browser/suspense.test.jsx#267 code let [resolve1] = suspend1(); L1470-1472
+preact/compat/test/browser/suspense.test.jsx#268 code return resolve1(() => <LazyChild />) L1474-1477
+preact/compat/test/browser/suspense.test.jsx#269 code return resolveChild(() => <div>All done!</div>); L1479-1485
+preact/compat/test/browser/suspense.test.jsx#270 code it('should correctly render nested Suspense components', () => { L1487-1489
+preact/compat/test/browser/suspense.test.jsx#271 code const [Lazy1, resolve1] = createLazy(); L1491-1493
+preact/compat/test/browser/suspense.test.jsx#272 code const Loading = () => <div>Suspended...</div>; L1495-1496
+preact/compat/test/browser/suspense.test.jsx#273 code render( L1498-1511
+preact/compat/test/browser/suspense.test.jsx#274 code expect(scratch.innerHTML).to.equal(loadingHtml); L1513-1513
+preact/compat/test/browser/suspense.test.jsx#275 code return resolve1(() => <b>1</b>) L1515-1518
+preact/compat/test/browser/suspense.test.jsx#276 code return resolve3(() => <b>3</b>); L1520-1526
+preact/compat/test/browser/suspense.test.jsx#277 code return resolve2(() => <b>2</b>); L1528-1536
+preact/compat/test/browser/suspense.test.jsx#278 code it('should correctly render nested Suspense components without intermediate DOM #2747', () => { L1538-1540
+preact/compat/test/browser/suspense.test.jsx#279 fn function ProfilePage() { L1542-1551
+preact/compat/test/browser/suspense.test.jsx#280 code render(<ProfilePage />, scratch); L1553-1554
+preact/compat/test/browser/suspense.test.jsx#281 code expect(scratch.innerHTML).to.equal('<h1>Loading profile...</h1>'); L1556-1556
+preact/compat/test/browser/suspense.test.jsx#282 code return resolveDetails(() => <h1>Ringo Starr</h1>) L1558-1563
+preact/compat/test/browser/suspense.test.jsx#283 code return resolveTimeline(() => <p>Timeline details</p>); L1565-1573
+preact/compat/test/browser/suspense.test.jsx#284 code it('should correctly render Suspense components inside Fragments', () => { L1575-1576
+preact/compat/test/browser/suspense.test.jsx#285 code const [Lazy1, resolve1] = createLazy(); L1578-1580
+preact/compat/test/browser/suspense.test.jsx#286 code const Loading = () => <div>Suspended...</div>; L1582-1583
+preact/compat/test/browser/suspense.test.jsx#287 code render( L1585-1600
+preact/compat/test/browser/suspense.test.jsx#288 code rerender(); L1602-1605
+preact/compat/test/browser/suspense.test.jsx#289 code return resolve2(() => <span>2</span>) L1607-1624
+preact/compat/test/browser/suspense.test.jsx#290 code it('should not render any of the children if one child suspends', () => { L1626-1627
+preact/compat/test/browser/suspense.test.jsx#291 code const Loading = () => <div>Suspended...</div>; L1629-1630
+preact/compat/test/browser/suspense.test.jsx#292 code render( L1632-1640
+preact/compat/test/browser/suspense.test.jsx#293 code return resolve(() => <div>Hello</div>).then(() => { L1642-1646
+preact/compat/test/browser/suspense.test.jsx#294 code it('should render correctly when multiple children suspend with the same promise', () => { L1648-1658
+preact/compat/test/browser/suspense.test.jsx#295 fn const Child = props => { L1660-1665
+preact/compat/test/browser/suspense.test.jsx#296 code const Loading = () => <div>Suspended...</div>; L1667-1668
+preact/compat/test/browser/suspense.test.jsx#297 code render( L1670-1682
+preact/compat/test/browser/suspense.test.jsx#298 code return resolve().then(() => { L1684-1689
+preact/compat/test/browser/suspense.test.jsx#299 code it('should un-suspend when suspender unmounts', () => { L1691-1692
+preact/compat/test/browser/suspense.test.jsx#300 code /** @type {() => void} */ L1694-1695
+preact/compat/test/browser/suspense.test.jsx#301 class class Conditional extends Component { L1697-1715
+  preact/compat/test/browser/suspense.test.jsx#302 method constructor(props) { L1698-1705
+  preact/compat/test/browser/suspense.test.jsx#303 method render(props, { show }) { L1707-1714
+preact/compat/test/browser/suspense.test.jsx#304 code render( L1717-1722
+preact/compat/test/browser/suspense.test.jsx#305 code expect(scratch.innerHTML).to.eql( L1724-1727
+preact/compat/test/browser/suspense.test.jsx#306 code suspend(); L1729-1730
+preact/compat/test/browser/suspense.test.jsx#307 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1732-1732
+preact/compat/test/browser/suspense.test.jsx#308 code hide(); L1734-1735
+preact/compat/test/browser/suspense.test.jsx#309 code expect(scratch.innerHTML).to.eql(`<div>conditional hide</div>`); L1737-1738
+preact/compat/test/browser/suspense.test.jsx#310 code it('should allow suspended multiple times', async () => { L1740-1746
+preact/compat/test/browser/suspense.test.jsx#311 code /** @type {() => void} */ L1748-1749
+preact/compat/test/browser/suspense.test.jsx#312 class class Conditional extends Component { L1751-1774
+  preact/compat/test/browser/suspense.test.jsx#313 method constructor(props) { L1752-1759
+  preact/compat/test/browser/suspense.test.jsx#314 method render(props, { show }) { L1761-1773
+preact/compat/test/browser/suspense.test.jsx#315 code render(<Conditional />, scratch); L1776-1779
+preact/compat/test/browser/suspense.test.jsx#316 code resolve = suspend1()[0]; L1781-1783
+preact/compat/test/browser/suspense.test.jsx#317 code await resolve(() => <div>Done 1</div>); L1785-1789
+preact/compat/test/browser/suspense.test.jsx#318 code resolve = suspend2()[0]; L1791-1793
+preact/compat/test/browser/suspense.test.jsx#319 code await resolve(() => <div>Done 2</div>); L1795-1799
+preact/compat/test/browser/suspense.test.jsx#320 code hide(); L1801-1804
+preact/compat/test/browser/suspense.test.jsx#321 code it('should allow same component to be suspended multiple times', async () => { L1806-1807
+preact/compat/test/browser/suspense.test.jsx#322 fn function Lazy({ value }) { L1808-1815
+preact/compat/test/browser/suspense.test.jsx#323 code /** @type {() => void} */ L1817-1820
+preact/compat/test/browser/suspense.test.jsx#324 class class Conditional extends Component { L1822-1847
+  preact/compat/test/browser/suspense.test.jsx#325 method constructor(props) { L1823-1833
+  preact/compat/test/browser/suspense.test.jsx#326 method render(props, { show, value }) { L1835-1846
+preact/compat/test/browser/suspense.test.jsx#327 code render(<Conditional />, scratch); L1849-1852
+preact/compat/test/browser/suspense.test.jsx#328 code setValue('2'); L1854-1855
+preact/compat/test/browser/suspense.test.jsx#329 code expect(scratch.innerHTML).to.eql('<div>conditional showSuspended</div>'); L1857-1857
+preact/compat/test/browser/suspense.test.jsx#330 code await cache[2](); L1859-1860
+preact/compat/test/browser/suspense.test.jsx#331 code expect(scratch.innerHTML).to.eql( L1862-1864
+preact/compat/test/browser/suspense.test.jsx#332 code setValue('3'); L1866-1867
+preact/compat/test/browser/suspense.test.jsx#333 code expect(scratch.innerHTML).to.eql('<div>conditional showSuspended</div>'); L1869-1869
+preact/compat/test/browser/suspense.test.jsx#334 code await cache[3](); L1871-1875
+preact/compat/test/browser/suspense.test.jsx#335 code hide(); L1877-1880
+preact/compat/test/browser/suspense.test.jsx#336 code it('should allow resolve suspense promise after unmounts', async () => { L1882-1883
+preact/compat/test/browser/suspense.test.jsx#337 code /** @type {() => void} */ L1885-1886
+preact/compat/test/browser/suspense.test.jsx#338 class class Conditional extends Component { L1888-1910
+  preact/compat/test/browser/suspense.test.jsx#339 method constructor(props) { L1889-1896
+  preact/compat/test/browser/suspense.test.jsx#340 method render(props, { show }) { L1898-1909
+preact/compat/test/browser/suspense.test.jsx#341 code render(<Conditional />, scratch); L1912-1915
+preact/compat/test/browser/suspense.test.jsx#342 code resolve = suspend()[0]; L1917-1919
+preact/compat/test/browser/suspense.test.jsx#343 code hide(); L1921-1923
+preact/compat/test/browser/suspense.test.jsx#344 code await resolve(() => <div>Done</div>); L1925-1928
+preact/compat/test/browser/suspense.test.jsx#345 code it('should support updating state while suspended', async () => { L1930-1931
+preact/compat/test/browser/suspense.test.jsx#346 code /** @type {() => void} */ L1933-1934
+preact/compat/test/browser/suspense.test.jsx#347 class class Updater extends Component { L1936-1954
+  preact/compat/test/browser/suspense.test.jsx#348 method constructor(props) { L1937-1944
+  preact/compat/test/browser/suspense.test.jsx#349 method render(props, { i }) { L1946-1953
+preact/compat/test/browser/suspense.test.jsx#350 code render( L1956-1961
+preact/compat/test/browser/suspense.test.jsx#351 code expect(scratch.innerHTML).to.eql(`<div>i: 0<div>Suspender</div></div>`); L1963-1964
+preact/compat/test/browser/suspense.test.jsx#352 code const [resolve] = suspend(); L1966-1967
+preact/compat/test/browser/suspense.test.jsx#353 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1969-1969
+preact/compat/test/browser/suspense.test.jsx#354 code increment(); L1971-1972
+preact/compat/test/browser/suspense.test.jsx#355 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L1974-1974
+preact/compat/test/browser/suspense.test.jsx#356 code await resolve(() => <div>Resolved</div>); L1976-1977
+preact/compat/test/browser/suspense.test.jsx#357 code expect(scratch.innerHTML).to.equal(`<div>i: 1<div>Resolved</div></div>`); L1979-1979
+preact/compat/test/browser/suspense.test.jsx#358 code increment(); L1981-1982
+preact/compat/test/browser/suspense.test.jsx#359 code expect(scratch.innerHTML).to.equal(`<div>i: 2<div>Resolved</div></div>`); L1984-1985
+preact/compat/test/browser/suspense.test.jsx#360 code [false, true].forEach(bailout => { L1987-1993
+preact/compat/test/browser/suspense.test.jsx#361 fn function Child() { L1995-2003
+preact/compat/test/browser/suspense.test.jsx#362 fn function Suspender({ suspend }) { L2005-2008
+preact/compat/test/browser/suspense.test.jsx#363 fn function Layout({ children }) { L2010-2014
+preact/compat/test/browser/suspense.test.jsx#364 fn const App = ({ suspend }) => ( L2016-2024
+preact/compat/test/browser/suspense.test.jsx#365 code render(<App suspend={false} />, scratch); L2026-2027
+preact/compat/test/browser/suspense.test.jsx#366 code render(<App suspend={true} />, scratch); L2029-2031
+preact/compat/test/browser/suspense.test.jsx#367 code if (bailout) { L2033-2039
+preact/compat/test/browser/suspense.test.jsx#368 code childThrows = true; L2041-2044
+preact/compat/test/browser/suspense.test.jsx#369 code resolve(); L2046-2051
+preact/compat/test/browser/suspense.test.jsx#370 code [false, true].forEach(innerBoundary => { L2053-2059
+preact/compat/test/browser/suspense.test.jsx#371 fn function Child() { L2061-2069
+preact/compat/test/browser/suspense.test.jsx#372 class class Suspender extends Component { L2071-2077
+  preact/compat/test/browser/suspense.test.jsx#373 method render() { L2072-2076
+preact/compat/test/browser/suspense.test.jsx#374 code const suspender = innerBoundary ? ( L2079-2090
+preact/compat/test/browser/suspense.test.jsx#375 code suspend = true; L2092-2095
+preact/compat/test/browser/suspense.test.jsx#376 code const didCatch = vi.spyOn(Catcher.prototype, 'componentDidCatch'); L2097-2110
+preact/compat/test/browser/suspense.test.jsx#377 code [ L2112-2119
+preact/compat/test/browser/suspense.test.jsx#378 class class Suspender extends Component { L2121-2127
+  preact/compat/test/browser/suspense.test.jsx#379 method render() { L2122-2126
+preact/compat/test/browser/suspense.test.jsx#380 fn function B() { L2129-2133
+preact/compat/test/browser/suspense.test.jsx#381 code render( L2135-2144
+preact/compat/test/browser/suspense.test.jsx#382 code suspend = true; L2146-2151
+preact/compat/test/browser/suspense.test.jsx#383 code setB(true); L2153-2157
+preact/compat/test/browser/suspense.test.jsx#384 code suspend = false; L2159-2167
+preact/compat/test/browser/suspense.test.jsx#385 code it('should reveal a parked subtree after its boundary bailed out', async () => { L2169-2172
+preact/compat/test/browser/suspense.test.jsx#386 fn function Suspender() { L2174-2177
+preact/compat/test/browser/suspense.test.jsx#387 fn function Layout({ children }) { L2179-2183
+preact/compat/test/browser/suspense.test.jsx#388 code let forceSuspender; L2185-2185
+preact/compat/test/browser/suspense.test.jsx#389 class class Wrapper extends Component { L2186-2191
+  preact/compat/test/browser/suspense.test.jsx#390 method render() { L2187-2190
+preact/compat/test/browser/suspense.test.jsx#391 code render( L2193-2201
+preact/compat/test/browser/suspense.test.jsx#392 code suspend = true; L2203-2206
+preact/compat/test/browser/suspense.test.jsx#393 code updateLayout(); L2208-2210
+preact/compat/test/browser/suspense.test.jsx#394 code suspend = false; L2212-2216
+preact/compat/test/browser/suspense.test.jsx#395 code updateLayout(); L2218-2223
+preact/compat/test/browser/suspense.test.jsx#396 code it('should call componentWillUnmount on a suspended component', () => { L2225-2226
+preact/compat/test/browser/suspense.test.jsx#397 class class Suspender extends Component { L2228-2242 // eslint-disable-next-line react/require-render-return
+  preact/compat/test/browser/suspense.test.jsx#398 method constructor(props) { L2230-2238
+  preact/compat/test/browser/suspense.test.jsx#399 method render() { L2239-2241
+preact/compat/test/browser/suspense.test.jsx#400 code Suspender.prototype.componentWillUnmount = cWUSpy; L2244-2244
+preact/compat/test/browser/suspense.test.jsx#401 code /** @type {() => void} */ L2246-2247
+preact/compat/test/browser/suspense.test.jsx#402 code let suspender = null; L2249-2249
+preact/compat/test/browser/suspense.test.jsx#403 fn let suspenderRef = s => { L2250-2255
+preact/compat/test/browser/suspense.test.jsx#404 class class Conditional extends Component { L2257-2275
+  preact/compat/test/browser/suspense.test.jsx#405 method constructor(props) { L2258-2265
+  preact/compat/test/browser/suspense.test.jsx#406 method render(props, { show }) { L2267-2274
+preact/compat/test/browser/suspense.test.jsx#407 code render( L2277-2282
+preact/compat/test/browser/suspense.test.jsx#408 code expect(scratch.innerHTML).to.eql(`<div>conditional show</div>`); L2284-2285
+preact/compat/test/browser/suspense.test.jsx#409 code hide(); L2287-2288
+preact/compat/test/browser/suspense.test.jsx#410 code expect(cWUSpy).toHaveBeenCalledOnce(); L2290-2295
+preact/compat/test/browser/suspense.test.jsx#411 code it('should support sCU=false when un-suspending', () => { L2297-2299
+preact/compat/test/browser/suspense.test.jsx#412 code render( L2301-2308
+preact/compat/test/browser/suspense.test.jsx#413 code expect(scratch.innerHTML).to.eql(`Text<div>Hello</div>`); L2310-2310
+preact/compat/test/browser/suspense.test.jsx#414 code const [resolve] = suspend(); L2312-2313
+preact/compat/test/browser/suspense.test.jsx#415 code expect(scratch.innerHTML).to.eql(`<div>Suspended...</div>`); L2315-2315
+preact/compat/test/browser/suspense.test.jsx#416 code Suspender.prototype.shouldComponentUpdate = () => false; L2317-2317
+preact/compat/test/browser/suspense.test.jsx#417 code return resolve(() => <div>Hello 2</div>).then(() => { L2319-2323
+preact/compat/test/browser/suspense.test.jsx#418 code // TODO: Revisit later. Consider using an "options.commit" plugin to detect L2325-2329
+preact/compat/test/browser/suspense.test.jsx#419 class class Logger extends Component { L2330-2340
+  preact/compat/test/browser/suspense.test.jsx#420 method constructor(props) { L2331-2334
+  preact/compat/test/browser/suspense.test.jsx#421 method render({ children }) { L2336-2339
+preact/compat/test/browser/suspense.test.jsx#422 code /** @type {Suspender} */ L2342-2343
+preact/compat/test/browser/suspense.test.jsx#423 class class Suspender extends Component { L2344-2362
+  preact/compat/test/browser/suspense.test.jsx#424 method constructor(props) { L2345-2349
+  preact/compat/test/browser/suspense.test.jsx#425 method unsuspend() { L2351-2353
+  preact/compat/test/browser/suspense.test.jsx#426 method render() { L2355-2361
+preact/compat/test/browser/suspense.test.jsx#427 code render( L2364-2372
+preact/compat/test/browser/suspense.test.jsx#428 code expect(log).to.eql(['construct', 'render']); L2374-2375
+preact/compat/test/browser/suspense.test.jsx#429 code // this rerender is needed because of Suspense issuing a forceUpdate itself L2377-2379
+preact/compat/test/browser/suspense.test.jsx#430 code suspender.unsuspend(); L2381-2381
+preact/compat/test/browser/suspense.test.jsx#431 code rerender(); L2383-2383
+preact/compat/test/browser/suspense.test.jsx#432 code expect(log).to.eql(['construct', 'render', 'render']); L2385-2389
+preact/compat/test/browser/suspense.test.jsx#433 code // TODO: Revisit later. Consider using an "options.commit" plugin to detect L2391-2394
+preact/compat/test/browser/suspense.test.jsx#434 fn function createSuspender() { L2395-2417
+  preact/compat/test/browser/suspense.test.jsx#435 class class Suspender extends Component { L2397-2415
+preact/compat/test/browser/suspense.test.jsx#439 code const [unsuspender1, Suspender1] = createSuspender(); L2419-2420
+preact/compat/test/browser/suspense.test.jsx#440 code render( L2422-2432
+preact/compat/test/browser/suspense.test.jsx#441 code expect(scratch.innerHTML).to.eql('<section><div></div></section>'); L2434-2434
+preact/compat/test/browser/suspense.test.jsx#442 code // this rerender is needed because of Suspense issuing a forceUpdate itself L2436-2438
+preact/compat/test/browser/suspense.test.jsx#443 code unsuspender1( L2440-2445
+preact/compat/test/browser/suspense.test.jsx#444 code rerender(); L2447-2448
+preact/compat/test/browser/suspense.test.jsx#445 code unsuspender2(<div>Suspender 2</div>); L2450-2450
+preact/compat/test/browser/suspense.test.jsx#446 code rerender(); L2452-2456
+preact/compat/test/browser/suspense.test.jsx#447 code // TODO: Revisit later. Consider using an "options.commit" plugin to detect L2458-2461
+preact/compat/test/browser/suspense.test.jsx#448 fn function Suspender({ promise, content }) { L2462-2467
+preact/compat/test/browser/suspense.test.jsx#449 code /** @type {Component} */ L2469-2470
+preact/compat/test/browser/suspense.test.jsx#450 class class Parent extends Component { L2471-2485
+  preact/compat/test/browser/suspense.test.jsx#451 method constructor(props) { L2472-2476
+  preact/compat/test/browser/suspense.test.jsx#452 method render() { L2478-2484
+preact/compat/test/browser/suspense.test.jsx#453 code render( L2487-2494
+preact/compat/test/browser/suspense.test.jsx#454 code expect(scratch.innerHTML).to.eql('<section></section>'); L2496-2496
+preact/compat/test/browser/suspense.test.jsx#455 code // this rerender is needed because of Suspense issuing a forceUpdate itself L2498-2500
+preact/compat/test/browser/suspense.test.jsx#456 code // hide the <Suspender /> thus unsuspends L2502-2503
+preact/compat/test/browser/suspense.test.jsx#457 code rerender(); L2505-2506
+preact/compat/test/browser/suspense.test.jsx#458 code // show the <Suspender /> thus re-suspends L2508-2510
+preact/compat/test/browser/suspense.test.jsx#459 code expect(scratch.innerHTML).to.eql('<section><div>fallback</div></section>'); L2512-2512
+preact/compat/test/browser/suspense.test.jsx#460 code // update state so that <Suspender /> no longer suspends L2514-2516
+preact/compat/test/browser/suspense.test.jsx#461 code expect(scratch.innerHTML).to.eql('<section><div>Content</div></section>'); L2518-2518
+preact/compat/test/browser/suspense.test.jsx#462 code // hide the <Suspender /> again L2520-2522
+preact/compat/test/browser/suspense.test.jsx#463 code expect(scratch.innerHTML).to.eql('<section><div>Parent</div></section>'); L2524-2525
+preact/compat/test/browser/suspense.test.jsx#464 code it('should render delayed lazy components through components using shouldComponentUpdate', () => { L2527-2529
+preact/compat/test/browser/suspense.test.jsx#465 class class Blocker extends Component { L2531-2544
+  preact/compat/test/browser/suspense.test.jsx#466 method shouldComponentUpdate() { L2532-2534
+  preact/compat/test/browser/suspense.test.jsx#467 method render(props) { L2535-2543
+preact/compat/test/browser/suspense.test.jsx#468 code render( L2546-2557
+preact/compat/test/browser/suspense.test.jsx#469 code const [resolve1] = suspend1(); L2559-2562
+preact/compat/test/browser/suspense.test.jsx#470 code return resolve1(() => <i>b</i>) L2564-2567
+preact/compat/test/browser/suspense.test.jsx#471 code return resolve2(() => <i>c</i>); L2569-2577
+preact/compat/test/browser/suspense.test.jsx#472 code it('should render initially lazy components through components using shouldComponentUpdate', () => { L2579-2581
+preact/compat/test/browser/suspense.test.jsx#473 class class Blocker extends Component { L2583-2596
+  preact/compat/test/browser/suspense.test.jsx#474 method shouldComponentUpdate() { L2584-2586
+  preact/compat/test/browser/suspense.test.jsx#475 method render(props) { L2587-2595
+preact/compat/test/browser/suspense.test.jsx#476 code render( L2598-2608
+preact/compat/test/browser/suspense.test.jsx#477 code return resolve1(() => <i>b</i>) L2610-2613
+preact/compat/test/browser/suspense.test.jsx#478 code return resolve2(() => <i>c</i>); L2615-2623
+preact/compat/test/browser/suspense.test.jsx#479 code it('should render initially lazy components through createContext', () => { L2625-2627
+preact/compat/test/browser/suspense.test.jsx#480 code const suspense = ( L2629-2635
+preact/compat/test/browser/suspense.test.jsx#481 code render(suspense, scratch); L2637-2639
+preact/compat/test/browser/suspense.test.jsx#482 code return resolve(props => <div>{props.value}</div>).then(() => { L2641-2645
+preact/compat/test/browser/suspense.test.jsx#483 code it('should render delayed lazy components through createContext', () => { L2647-2651
+preact/compat/test/browser/suspense.test.jsx#484 code const suspense = ( L2653-2659
+preact/compat/test/browser/suspense.test.jsx#485 code render(suspense, scratch); L2661-2662
+preact/compat/test/browser/suspense.test.jsx#486 code const [resolve] = suspend(); L2664-2666
+preact/compat/test/browser/suspense.test.jsx#487 code return resolve(props => <div>{props.value}</div>).then(() => { L2668-2672
+preact/compat/test/browser/suspense.test.jsx#488 code it('should not crash due to suspending a component with useState', () => { L2674-2678
+preact/compat/test/browser/suspense.test.jsx#489 code const suspense = ( L2680-2684
+preact/compat/test/browser/suspense.test.jsx#490 code render(suspense, scratch); L2686-2687
+preact/compat/test/browser/suspense.test.jsx#491 code const [resolve] = suspend(); L2689-2691
+preact/compat/test/browser/suspense.test.jsx#492 code return resolve(() => <p>hello new world</p>).then(() => { L2693-2697
+preact/compat/test/browser/suspense.test.jsx#493 code it('should not crash when suspended child updates after unmount', () => { L2699-2701
+preact/compat/test/browser/suspense.test.jsx#494 class class ThrowingChild extends Component { L2703-2716
+  preact/compat/test/browser/suspense.test.jsx#495 method constructor(props) { L2704-2708
+  preact/compat/test/browser/suspense.test.jsx#496 method render(props, state) { L2710-2715
+preact/compat/test/browser/suspense.test.jsx#497 code render( L2718-2723
+preact/compat/test/browser/suspense.test.jsx#498 code expect(scratch.innerHTML).to.equal('<div>value:0</div>'); L2725-2725
+preact/compat/test/browser/suspense.test.jsx#499 code childInstance.setState({ suspend: true }); L2727-2729
+preact/compat/test/browser/suspense.test.jsx#500 code render(null, scratch); L2731-2732
+preact/compat/test/browser/suspense.test.jsx#501 code childInstance.setState({ value: 1 }); L2734-2735
+preact/compat/test/browser/suspense.test.jsx#502 code expect(scratch.innerHTML).to.equal(''); L2737-2738
+preact/compat/test/browser/suspense.test.jsx#503 code it('should not crash when suspended child updates after diffed unmount', () => { L2740-2742
+preact/compat/test/browser/suspense.test.jsx#504 class class ThrowingChild extends Component { L2744-2757
+  preact/compat/test/browser/suspense.test.jsx#505 method constructor(props) { L2745-2749
+  preact/compat/test/browser/suspense.test.jsx#506 method render(props, state) { L2751-2756
+preact/compat/test/browser/suspense.test.jsx#507 code const HelloWorld = () => <p>Hello world</p>; L2759-2759
+preact/compat/test/browser/suspense.test.jsx#508 code let set; L2761-2761
+preact/compat/test/browser/suspense.test.jsx#509 fn const App = () => { L2762-2772
+preact/compat/test/browser/suspense.test.jsx#510 code render(<App />, scratch); L2774-2774
+preact/compat/test/browser/suspense.test.jsx#511 code expect(scratch.innerHTML).to.equal('<div>value:0</div>'); L2776-2776
+preact/compat/test/browser/suspense.test.jsx#512 code childInstance.setState({ suspend: true }); L2778-2780
+preact/compat/test/browser/suspense.test.jsx#513 code set(false); L2782-2784
+preact/compat/test/browser/suspense.test.jsx#514 code childInstance.setState({ value: 1 }); L2786-2787
+preact/compat/test/browser/suspense.test.jsx#515 code expect(scratch.innerHTML).to.equal('<p>Hello world</p>'); L2789-2790
+preact/compat/test/browser/suspense.test.jsx#516 code it('should not crash when suspended child resolves after unmount', async () => { L2792-2797
+preact/compat/test/browser/suspense.test.jsx#517 class class ThrowingChild extends Component { L2799-2812
+  preact/compat/test/browser/suspense.test.jsx#518 method constructor(props) { L2800-2804
+  preact/compat/test/browser/suspense.test.jsx#519 method render(props, state) { L2806-2811
+preact/compat/test/browser/suspense.test.jsx#520 code render( L2814-2819
+preact/compat/test/browser/suspense.test.jsx#521 code expect(scratch.innerHTML).to.equal('<div>value:0</div>'); L2821-2821
+preact/compat/test/browser/suspense.test.jsx#522 code childInstance.setState({ suspend: true }); L2823-2825
+preact/compat/test/browser/suspense.test.jsx#523 code render(null, scratch); L2827-2828
+preact/compat/test/browser/suspense.test.jsx#524 code res(); L2830-2835
+preact/compat/test/browser/suspense.test.jsx#525 code it('should not crash when suspended child resolves after diffed unmount', async () => { L2837-2842
+preact/compat/test/browser/suspense.test.jsx#526 class class ThrowingChild extends Component { L2844-2857
+  preact/compat/test/browser/suspense.test.jsx#527 method constructor(props) { L2845-2849
+  preact/compat/test/browser/suspense.test.jsx#528 method render(props, state) { L2851-2856
+preact/compat/test/browser/suspense.test.jsx#529 code const HelloWorld = () => <p>Hello world</p>; L2859-2859
+preact/compat/test/browser/suspense.test.jsx#530 code let set; L2861-2861
+preact/compat/test/browser/suspense.test.jsx#531 fn const App = () => { L2862-2872
+preact/compat/test/browser/suspense.test.jsx#532 code render(<App />, scratch); L2874-2874
+preact/compat/test/browser/suspense.test.jsx#533 code expect(scratch.innerHTML).to.equal('<div>value:0</div>'); L2876-2876
+preact/compat/test/browser/suspense.test.jsx#534 code childInstance.setState({ suspend: true }); L2878-2880
+preact/compat/test/browser/suspense.test.jsx#535 code set(false); L2882-2884
+preact/compat/test/browser/suspense.test.jsx#536 code res(); L2886-2891
+preact/compat/test/browser/suspense.test.jsx#537 code it('should not crash when suspense promise resolves after unmount', () => { L2893-2897
+preact/compat/test/browser/suspense.test.jsx#538 class class ThrowingChild extends Component { L2899-2903
+  preact/compat/test/browser/suspense.test.jsx#539 method render() { L2900-2902
+preact/compat/test/browser/suspense.test.jsx#540 code render( L2905-2911
+preact/compat/test/browser/suspense.test.jsx#541 code expect(scratch.innerHTML).to.equal('<div>Suspended...</div>'); L2913-2913
+preact/compat/test/browser/suspense.test.jsx#542 code render(null, scratch); L2915-2916
+preact/compat/test/browser/suspense.test.jsx#543 code resolve(); L2918-2918
+preact/compat/test/browser/suspense.test.jsx#544 code return promise.then(() => { L2920-2924
+preact/compat/test/browser/suspense.test.jsx#545 code it('should not crash when useContext is used in a suspending component', () => { L2926-2932
+preact/compat/test/browser/suspense.test.jsx#546 fn function ContextUser() { L2934-2940
+preact/compat/test/browser/suspense.test.jsx#547 code render( L2942-2949
+preact/compat/test/browser/suspense.test.jsx#548 code expect(scratch.innerHTML).to.equal('<div>Context: test-value</div>'); L2951-2951
+preact/compat/test/browser/suspense.test.jsx#549 code shouldSuspend = true; L2953-2962
+preact/compat/test/browser/suspense.test.jsx#550 code expect(scratch.innerHTML).to.equal('<div>Suspended...</div>'); L2964-2964
+preact/compat/test/browser/suspense.test.jsx#551 code shouldSuspend = false; L2966-2967
+preact/compat/test/browser/suspense.test.jsx#552 code return promise.then(() => { L2969-2973
+preact/compat/test/browser/suspense.test.jsx#553 code it('should not crash if fallback has same DOM as suspended nodes', () => { L2975-2976
+preact/compat/test/browser/suspense.test.jsx#554 fn const App = () => { L2978-2989
+preact/compat/test/browser/suspense.test.jsx#555 code render(<App />, scratch); L2991-2993
+preact/compat/test/browser/suspense.test.jsx#556 code return resolveLazy(() => <p>hello world</p>).then(() => { L2995-2999
+preact/compat/test/browser/suspense.test.jsx#557 code it('should re-execute descendant memoed component effect when lazy boundary resolves', async () => { L3001-3008
+preact/compat/test/browser/suspense.test.jsx#558 fn const NormalComp = () => { L3010-3016
+preact/compat/test/browser/suspense.test.jsx#559 code /** @type {() => Promise<void>} */ L3018-3026
+preact/compat/test/browser/suspense.test.jsx#560 code return p; L3028-3029
+preact/compat/test/browser/suspense.test.jsx#561 code render( L3031-3039
+preact/compat/test/browser/suspense.test.jsx#562 code (4 items) rerender(); L3041-3047
+preact/compat/test/browser/suspense.test.jsx#563 code return expect(scratch.innerHTML).to.eql( L3049-3052
+preact/compat/test/browser/suspense.test.jsx#564 code it('should not schedule renders for setState on suspended component', async () => { L3054-3056
+preact/compat/test/browser/suspense.test.jsx#565 class class Suspender extends Component { L3058-3072
+  preact/compat/test/browser/suspense.test.jsx#566 method constructor(props) { L3059-3063
+  preact/compat/test/browser/suspense.test.jsx#567 method render(props, state) { L3065-3071
+preact/compat/test/browser/suspense.test.jsx#568 code let resolve; L3074-3077
+preact/compat/test/browser/suspense.test.jsx#569 code act(() => { L3079-3086
+preact/compat/test/browser/suspense.test.jsx#570 code rerender(); L3088-3088
+preact/compat/test/browser/suspense.test.jsx#571 code expect(scratch.innerHTML).to.equal('<div>Loading...</div>'); L3090-3091
+preact/compat/test/browser/suspense.test.jsx#572 code // Call setState on the suspended component multiple times L3093-3097
+preact/compat/test/browser/suspense.test.jsx#573 code // Render count should not have increased - setState should not trigger re-renders while suspended L3099-3101
+preact/compat/test/browser/suspense.test.jsx#574 code // Resolve the suspension L3103-3105
+preact/compat/test/browser/suspense.test.jsx#575 code render( L3107-3113
+preact/compat/test/browser/suspense.test.jsx#576 code // After resolving, the state should have been buffered and applied L3115-3117
+preact/compat/test/browser/suspense.test.jsx#577 code it('should not schedule renders for forceUpdate on suspended component', () => { L3119-3121
+preact/compat/test/browser/suspense.test.jsx#578 class class Suspender extends Component { L3123-3136
+  preact/compat/test/browser/suspense.test.jsx#579 method constructor(props) { L3124-3127
+  preact/compat/test/browser/suspense.test.jsx#580 method render(props) { L3129-3135
+preact/compat/test/browser/suspense.test.jsx#581 code const promise = new Promise(() => {}); L3138-3138
+preact/compat/test/browser/suspense.test.jsx#582 code act(() => { L3140-3147
+preact/compat/test/browser/suspense.test.jsx#583 code rerender(); L3149-3149
+preact/compat/test/browser/suspense.test.jsx#584 code expect(scratch.innerHTML).to.equal('<div>Loading...</div>'); L3151-3152
+preact/compat/test/browser/suspense.test.jsx#585 code // Call forceUpdate on the suspended component L3154-3157
+preact/compat/test/browser/suspense.test.jsx#586 code // Render count should not have increased L3159-3162
+preact/compat/test/browser/suspense.test.jsx#587 code it('should detach DOM refs while parked and attach them again on reveal', async () => { L3164-3175
+preact/compat/test/browser/suspense.test.jsx#588 code const [resolve] = suspend(); L3177-3180
+preact/compat/test/browser/suspense.test.jsx#589 code await resolve(() => <p>resolved</p>); L3182-3187
+preact/compat/test/browser/suspense.test.jsx#590 code it('should call a ref cleanup once when parked and once more on unmount', async () => { L3189-3191
+preact/compat/test/browser/suspense.test.jsx#591 fn const ref = el => { L3192-3195
+preact/compat/test/browser/suspense.test.jsx#592 code render( L3196-3202
+preact/compat/test/browser/suspense.test.jsx#593 code const [resolve] = suspend(); L3204-3206
+preact/compat/test/browser/suspense.test.jsx#594 code await resolve(() => <p>resolved</p>); L3208-3210
+preact/compat/test/browser/suspense.test.jsx#595 code render(null, scratch); L3212-3219
+preact/compat/test/browser/suspense.test.jsx#596 code it('should not detach a parked ref again when it changes before the reveal', async () => { L3221-3224
+preact/compat/test/browser/suspense.test.jsx#597 fn function App() { L3225-3241
+preact/compat/test/browser/suspense.test.jsx#598 code render(<App />, scratch); L3242-3242
+preact/compat/test/browser/suspense.test.jsx#599 code const [resolve] = suspend(); L3244-3248
+preact/compat/test/browser/suspense.test.jsx#600 code await resolve(() => <p>resolved</p>); L3250-3253
+preact/compat/test/browser/suspense.test.jsx#601 code it('should not detach a parked ref again when its element is removed', async () => { L3255-3257
+preact/compat/test/browser/suspense.test.jsx#602 fn const ref = el => { L3258-3261
+preact/compat/test/browser/suspense.test.jsx#603 fn function App({ show }) { L3262-3269
+preact/compat/test/browser/suspense.test.jsx#604 code render(<App show />, scratch); L3270-3270
+preact/compat/test/browser/suspense.test.jsx#605 code const [resolve] = suspend(); L3272-3278
+preact/compat/test/browser/suspense.test.jsx#606 code it('should not run a child ref cleanup for a parked class ref', async () => { L3280-3282
+preact/compat/test/browser/suspense.test.jsx#607 fn const classRef = () => { L3283-3286
+preact/compat/test/browser/suspense.test.jsx#608 fn const hostRef = () => { L3287-3290
+preact/compat/test/browser/suspense.test.jsx#609 class class Host extends Component { L3291-3295
+  preact/compat/test/browser/suspense.test.jsx#610 method render() { L3292-3294
+preact/compat/test/browser/suspense.test.jsx#611 code render( L3296-3302
+preact/compat/test/browser/suspense.test.jsx#612 code const [resolve] = suspend(); L3304-3306
+preact/compat/test/browser/suspense.test.jsx#613 code await resolve(() => <p>resolved</p>); L3308-3319
+preact/compat/test/browser/suspense.test.jsx#614 code it('should unmount a parked subtree when the boundary unmounts', () => { L3321-3324
+preact/compat/test/browser/suspense.test.jsx#615 class class Host extends Component { L3325-3336
+  preact/compat/test/browser/suspense.test.jsx#616 method componentDidMount() { L3326-3328
+  preact/compat/test/browser/suspense.test.jsx#617 method componentWillUnmount() { L3329-3331
+  preact/compat/test/browser/suspense.test.jsx#618 method render() { L3332-3335
+preact/compat/test/browser/suspense.test.jsx#619 fn const ref = () => { L3337-3340
+preact/compat/test/browser/suspense.test.jsx#620 code render( L3341-3347
+preact/compat/test/browser/suspense.test.jsx#621 code suspend(); L3349-3351
+preact/compat/test/browser/suspense.test.jsx#622 code render(null, scratch); L3353-3354
+preact/compat/test/browser/suspense.test.jsx#623 code host.forceUpdate(); L3356-3359
+preact/compat/test/browser/suspense.test.jsx#624 code it('should unmount each instance once when the boundary suspends during a parent update', () => { L3361-3364
+preact/compat/test/browser/suspense.test.jsx#625 class class Host extends Component { L3365-3376
+  preact/compat/test/browser/suspense.test.jsx#626 method componentDidMount() { L3366-3369
+  preact/compat/test/browser/suspense.test.jsx#627 method componentWillUnmount() { L3370-3372
+  preact/compat/test/browser/suspense.test.jsx#628 method render() { L3373-3375
+preact/compat/test/browser/suspense.test.jsx#629 fn function App() { L3377-3386
+preact/compat/test/browser/suspense.test.jsx#630 code render(<App />, scratch); L3388-3391
+preact/compat/test/browser/suspense.test.jsx#631 code render(null, scratch); L3393-3395
+preact/compat/test/browser/suspense.test.jsx#632 code it('should bubble events through listeners revealed after re-suspending', async () => { L3397-3401
+preact/compat/test/browser/suspense.test.jsx#633 fn function App() { L3402-3413
+preact/compat/test/browser/suspense.test.jsx#634 code render(<App />, scratch); L3415-3418
+preact/compat/test/browser/suspense.test.jsx#635 code const [Lazy2, resolve2] = createLazy(); L3420-3425
+preact/compat/test/browser/suspense.test.jsx#636 code const errors = []; L3427-3427
+preact/compat/test/browser/suspense.test.jsx#637 fn const onError = e => { L3428-3431
+preact/compat/test/browser/suspense.test.jsx#638 code window.addEventListener('error', onError); L3432-3443
+preact/compat/test/browser/suspense.test.jsx#639 code describe('portals', () => { L3445-3447
+preact/compat/test/browser/suspense.test.jsx#640 code beforeEach(() => { L3449-3452
+preact/compat/test/browser/suspense.test.jsx#641 code afterEach(() => { L3454-3456
+preact/compat/test/browser/suspense.test.jsx#642 code it('should hide and restore a portal sibling of a suspender', async () => { L3458-3469
+preact/compat/test/browser/suspense.test.jsx#643 code const [resolve] = suspend(); L3471-3474
+preact/compat/test/browser/suspense.test.jsx#644 code await resolve(() => <p>resolved</p>); L3476-3481
+preact/compat/test/browser/suspense.test.jsx#645 code it('should hide and restore a portal whose child suspends', async () => { L3483-3501
+preact/compat/test/browser/suspense.test.jsx#646 code const [resolve] = suspend(); L3503-3506
+preact/compat/test/browser/suspense.test.jsx#647 code await resolve(() => <p>resolved</p>); L3508-3514
+preact/compat/test/browser/suspense.test.jsx#648 code it('should restore a portal nested in a host element and keep updating it', async () => { L3516-3518
+preact/compat/test/browser/suspense.test.jsx#649 fn function Counter() { L3519-3523
+preact/compat/test/browser/suspense.test.jsx#650 code render( L3524-3533
+preact/compat/test/browser/suspense.test.jsx#651 code const [resolve] = suspend(); L3535-3538
+preact/compat/test/browser/suspense.test.jsx#652 code await resolve(() => <p>resolved</p>); L3540-3543
+preact/compat/test/browser/suspense.test.jsx#653 code update(); L3545-3549
+preact/compat/test/browser/suspense.test.jsx#654 code describe('unmounting a suspender while a sibling is pending', () => { L3551-3552
+preact/compat/test/browser/suspense.test.jsx#655 fn const Box = ({ children }) => { L3553-3557
+preact/compat/test/browser/suspense.test.jsx#656 code it('should not re-render a resolved suspender unmounted before the boundary completes', async () => { L3559-3572
+preact/compat/test/browser/suspense.test.jsx#657 code await resolveA(() => <p>a</p>); L3574-3578
+preact/compat/test/browser/suspense.test.jsx#658 code await resolveB(() => <p>b</p>); L3580-3583
+preact/compat/test/browser/suspense.test.jsx#659 code it('should not re-render a pending suspender unmounted before the boundary completes', async () => { L3585-3600
+preact/compat/test/browser/suspense.test.jsx#660 code await resolveB(() => <p>b</p>); L3602-3604
+preact/compat/test/browser/suspense.test.jsx#661 code await resolveA(() => <p>a</p>); L3606-3612
+preact/compat/test/browser/suspense.test.jsx#662 code it('should complete the boundary when the last pending suspender unmounts', async () => { L3614-3632
+preact/compat/test/browser/suspense.test.jsx#663 code await resolveA(() => <p>a</p>); L3634-3637
+preact/compat/test/browser/suspense.test.jsx#664 code it('should not re-render an unmounted suspender when suspending on update', async () => { L3639-3641
+preact/compat/test/browser/suspense.test.jsx#665 fn const App = () => { L3642-3651
+preact/compat/test/browser/suspense.test.jsx#666 code render(<App />, scratch); L3652-3653
+preact/compat/test/browser/suspense.test.jsx#667 code setOn(true); L3655-3657
+preact/compat/test/browser/suspense.test.jsx#668 code await resolveA(() => <p>a</p>); L3659-3663
+preact/compat/test/browser/suspense.test.jsx#669 code await resolveB(() => <p>b</p>); L3665-3668
+preact/compat/test/browser/suspense.test.jsx#670 code it('should not re-render a mounted component that re-suspended and was unmounted', async () => { L3670-3678
+preact/compat/test/browser/suspense.test.jsx#671 fn const A = () => { L3679-3684
+preact/compat/test/browser/suspense.test.jsx#672 fn const B = () => { L3685-3690
+preact/compat/test/browser/suspense.test.jsx#673 code render( L3691-3700
+preact/compat/test/browser/suspense.test.jsx#674 code suspendA = suspendB = true; L3702-3706
+preact/compat/test/browser/suspense.test.jsx#675 code suspendA = false; L3708-3714
+preact/compat/test/browser/suspense.test.jsx#676 code suspendB = false; L3716-3721
+preact/compat/test/browser/suspense.test.jsx#677 code it('should render a new instance mounted in place of an unmounted suspender', async () => { L3723-3725
+preact/compat/test/browser/suspense.test.jsx#678 fn const Keyed = () => { L3726-3732 // Same DOM parent as its sibling: restoring suspenders that live in different DOM parents is a separate issue.
+preact/compat/test/browser/suspense.test.jsx#679 code render( L3733-3743
+preact/compat/test/browser/suspense.test.jsx#680 code await resolveA(() => <p>a</p>); L3745-3747
+preact/compat/test/browser/suspense.test.jsx#681 code await resolveB(() => <p>b</p>); L3749-3754
+preact/compat/test/browser/suspense.test.jsx#682 code describe('suspense resuming into existing DOM', () => { L3756-3758
+preact/compat/test/browser/suspense.test.jsx#683 code beforeEach(() => { L3760-3763
+preact/compat/test/browser/suspense.test.jsx#684 code afterEach(() => { L3765-3767
+preact/compat/test/browser/suspense.test.jsx#685 code it('should reuse DOM kept while suspended when rendering into a non-empty container', async () => { L3769-3771
+preact/compat/test/browser/suspense.test.jsx#686 code const [Lazy, resolve] = createLazy(); L3773-3784
+preact/compat/test/browser/suspense.test.jsx#687 code await resolve(() => <button class="real">real</button>); L3786-3790
+preact/compat/test/browser/suspense.test.jsx#688 code it('should remove DOM kept while suspended that the resumed render does not use', async () => { L3792-3793
+preact/compat/test/browser/suspense.test.jsx#689 code const [Lazy, resolve] = createLazy(); L3795-3803
+preact/compat/test/browser/suspense.test.jsx#690 code await resolve(() => <div>real</div>); L3805-3809
+preact/hooks/test/browser/errorBoundary.test.jsx#1 imports import { Component, Fragment, createElement, render } from 'preact'; L1-5
+preact/hooks/test/browser/errorBoundary.test.jsx#2 code describe('errorBoundary', () => { L7-9
+preact/hooks/test/browser/errorBoundary.test.jsx#3 code beforeEach(() => { L11-14
+preact/hooks/test/browser/errorBoundary.test.jsx#4 code afterEach(() => { L16-18
+preact/hooks/test/browser/errorBoundary.test.jsx#5 code it('catches errors', () => { L20-22
+preact/hooks/test/browser/errorBoundary.test.jsx#6 fn const Throws = () => { L23-25
+preact/hooks/test/browser/errorBoundary.test.jsx#7 fn const App = props => { L27-31
+preact/hooks/test/browser/errorBoundary.test.jsx#8 code render(<App />, scratch); L33-35
+preact/hooks/test/browser/errorBoundary.test.jsx#9 code success = true; L37-41
+preact/hooks/test/browser/errorBoundary.test.jsx#10 code it('calls the errorBoundary callback', () => { L43-45
+preact/hooks/test/browser/errorBoundary.test.jsx#11 fn const Throws = () => { L46-48
+preact/hooks/test/browser/errorBoundary.test.jsx#12 fn const App = props => { L50-53
+preact/hooks/test/browser/errorBoundary.test.jsx#13 code render(<App />, scratch); L55-60
+preact/hooks/test/browser/errorBoundary.test.jsx#14 code it('returns error', () => { L62-63
+preact/hooks/test/browser/errorBoundary.test.jsx#15 fn const Throws = () => { L64-66
+preact/hooks/test/browser/errorBoundary.test.jsx#16 code let returned; L68-68
+preact/hooks/test/browser/errorBoundary.test.jsx#17 fn const App = () => { L69-73
+preact/hooks/test/browser/errorBoundary.test.jsx#18 code render(<App />, scratch); L75-78
+preact/hooks/test/browser/errorBoundary.test.jsx#19 code it('does not leave a stale closure', () => { L80-84
+preact/hooks/test/browser/errorBoundary.test.jsx#20 fn const Throws = () => { L85-87
+preact/hooks/test/browser/errorBoundary.test.jsx#21 fn const App = props => { L89-93
+preact/hooks/test/browser/errorBoundary.test.jsx#22 code render(<App onError={spy} />, scratch); L95-99
+preact/hooks/test/browser/errorBoundary.test.jsx#23 code resetErr(); L101-108
+preact/hooks/test/browser/errorBoundary.test.jsx#24 code it('does not invoke old effects when a cleanup callback throws an error and is handled', () => { L110-118
+preact/hooks/test/browser/errorBoundary.test.jsx#25 fn function EffectThrowsError() { L120-123
+preact/hooks/test/browser/errorBoundary.test.jsx#26 fn function Child({ children }) { L125-128
+preact/hooks/test/browser/errorBoundary.test.jsx#27 fn function App() { L130-139
+preact/hooks/test/browser/errorBoundary.test.jsx#28 code render(<App />, scratch); L141-144
+preact/hooks/test/browser/errorBoundary.test.jsx#29 code throwErr = true; L146-153
+preact/hooks/test/browser/errorBoundary.test.jsx#30 code describe('layout effect errors', () => { L155-157
+preact/hooks/test/browser/errorBoundary.test.jsx#31 code beforeEach(() => { L159-161
+preact/hooks/test/browser/errorBoundary.test.jsx#32 class class Boundary extends Component { L163-183
+  preact/hooks/test/browser/errorBoundary.test.jsx#33 method constructor(props) { L164-167
+  preact/hooks/test/browser/errorBoundary.test.jsx#34 method static getDerivedStateFromError(error) { L168-170
+  preact/hooks/test/browser/errorBoundary.test.jsx#35 method componentDidCatch(error) { L171-173
+  preact/hooks/test/browser/errorBoundary.test.jsx#36 method render() { L174-182
+preact/hooks/test/browser/errorBoundary.test.jsx#37 fn function Logged({ name, children }) { L185-191
+preact/hooks/test/browser/errorBoundary.test.jsx#38 class class ClassLogged extends Component { L193-206
+  preact/hooks/test/browser/errorBoundary.test.jsx#39 method componentDidMount() { L194-196
+  preact/hooks/test/browser/errorBoundary.test.jsx#40 method componentDidUpdate() { L197-199
+  preact/hooks/test/browser/errorBoundary.test.jsx#41 method componentWillUnmount() { L200-202
+  preact/hooks/test/browser/errorBoundary.test.jsx#42 method render() { L203-205
+preact/hooks/test/browser/errorBoundary.test.jsx#43 code it('runs layout effects and lifecycles of other components when one layout effect throws', () => { L208-208
+preact/hooks/test/browser/errorBoundary.test.jsx#44 fn function Bad() { L209-223
+preact/hooks/test/browser/errorBoundary.test.jsx#45 code render( L225-239
+preact/hooks/test/browser/errorBoundary.test.jsx#46 code expect(log).to.deep.equal([ L241-251
+preact/hooks/test/browser/errorBoundary.test.jsx#47 code log = []; L253-262
+preact/hooks/test/browser/errorBoundary.test.jsx#48 code log = []; L264-270
+preact/hooks/test/browser/errorBoundary.test.jsx#49 code it('skips the remaining layout effects of a component whose layout cleanup throws', () => { L272-273
+preact/hooks/test/browser/errorBoundary.test.jsx#50 fn function Bad() { L274-291
+preact/hooks/test/browser/errorBoundary.test.jsx#51 fn const App = () => ( L293-302
+preact/hooks/test/browser/errorBoundary.test.jsx#52 code render(<App />, scratch); L304-305
+preact/hooks/test/browser/errorBoundary.test.jsx#53 code shouldThrow = true; L307-318
+preact/hooks/test/browser/errorBoundary.test.jsx#54 code shouldThrow = false; L320-330
+preact/hooks/test/browser/errorBoundary.test.jsx#55 code it('routes every throwing layout effect of a commit to its own boundary', () => { L332-332
+preact/hooks/test/browser/errorBoundary.test.jsx#56 fn function Bad({ id }) { L333-339
+preact/hooks/test/browser/errorBoundary.test.jsx#57 code render( L341-353
+preact/hooks/test/browser/errorBoundary.test.jsx#58 code expect(log).to.deep.equal([ L355-363
+preact/hooks/test/browser/errorBoundary.test.jsx#59 code log = []; L365-371
+preact/hooks/test/browser/errorBoundary.test.jsx#60 code it('routes layout effect errors to useErrorBoundary without dropping sibling effects', () => { L373-374
+preact/hooks/test/browser/errorBoundary.test.jsx#61 fn function Bad() { L376-381
+preact/hooks/test/browser/errorBoundary.test.jsx#62 fn function App() { L383-386
+preact/hooks/test/browser/errorBoundary.test.jsx#63 code render( L388-396
+preact/hooks/test/browser/errorBoundary.test.jsx#64 code rerender(); L398-400
+preact/hooks/test/browser/errorBoundary.test.jsx#65 code it('does not run a layout effect twice after an uncaught layout effect error', () => { L402-403
+preact/hooks/test/browser/errorBoundary.test.jsx#66 fn function Bad() { L404-409
+preact/hooks/test/browser/errorBoundary.test.jsx#67 code let count = 0; L411-411
+preact/hooks/test/browser/errorBoundary.test.jsx#68 fn function After({ value }) { L412-419
+preact/hooks/test/browser/errorBoundary.test.jsx#69 code expect(() => L421-430
+preact/hooks/test/browser/errorBoundary.test.jsx#70 code shouldThrow = false; L432-441
+preact/hooks/test/browser/errorBoundary.test.jsx#71 code log = []; L443-447
+preact/hooks/test/browser/errorBoundary.test.jsx#72 code it('should not duplicate in lists where an item throws and the parent catches and returns a differing type', () => { L449-454
+preact/hooks/test/browser/errorBoundary.test.jsx#73 fn function TodoList() { L456-479
+preact/hooks/test/browser/errorBoundary.test.jsx#74 fn function TodoItem(props) { L481-489
+preact/hooks/test/browser/errorBoundary.test.jsx#75 code let set; L490-490
+preact/hooks/test/browser/errorBoundary.test.jsx#76 fn function TodoItemInner({ todo, index, toggleTodo }) { L491-512
+preact/hooks/test/browser/errorBoundary.test.jsx#77 code render(<TodoList />, scratch); L514-517
+preact/hooks/test/browser/errorBoundary.test.jsx#78 code set(); L519-525
+preact/config/compat-entries.js#1 code const path = require('path'); L1-3
+preact/config/compat-entries.js#2 code const pkgFiles = new Set(require('../package.json').files); L5-7
+preact/config/compat-entries.js#3 code let missing = 0; L9-9
+preact/config/compat-entries.js#4 code for (const file of files) { L10-13
+  preact/config/compat-entries.js#5 code const expected = 'compat/' + file; L11-11
+  preact/config/compat-entries.js#6 code if (/\.(js|mjs)$/.test(file) && !pkgFiles.has(expected)) { L12-13
+preact/config/compat-entries.js#8 code const filePath = kl.cyan('compat/' + file); L15-16
+preact/config/compat-entries.js#9 code console.error( L17-21
+  preact/config/compat-entries.js#10 text `${label} File ${filePath} is missing in "files" entry in package.json` L18-18
+preact/config/compat-entries.js#11 code if (missing > 0) { L23-25
+  preact/config/compat-entries.js#12 code process.exit(1); L24-24
+preact/debug/src/index.js#1 code import { initDebug } from './debug'; L1-2
+preact/debug/src/index.js#2 code initDebug(); L4-4
+preact/debug/src/index.js#3 code export { resetPropWarnings } from './check-props'; L6-6
+preact/debug/src/index.js#4 code export { L8-14
+  preact/debug/src/index.js#5 text captureOwnerStack, L9-13
+preact/demo/styled-components.jsx#1 imports import { createElement } from 'preact'; L1-2
+preact/demo/styled-components.jsx#2 code const Button = styled.button` L4-10
+preact/demo/styled-components.jsx#3 code ${props => L12-18
+preact/demo/styled-components.jsx#4 code const Container = styled.div` L20-22
+preact/demo/styled-components.jsx#5 fn export default function StyledComp() { L24-31
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#1 imports import { setupRerender } from 'preact/test-utils'; L1-4
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#2 code describe('Lifecycle methods', () => { L6-7
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#3 code /** @type {HTMLDivElement} */ L9-10
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#4 code /** @type {() => void} */ L12-13
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#5 code beforeEach(() => { L15-18
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#6 code afterEach(() => { L20-22
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#7 code describe('#getDerivedStateFromError', () => { L24-26
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#8 code /** @type {typeof import('../../../').Component} */ L28-29
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#9 code let thrower; L31-31
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#10 class class Receiver extends Component { L33-42
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#11 method static getDerivedStateFromError(error) { L34-36
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#12 method render() { L37-41
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#13 code vi.spyOn(Receiver, 'getDerivedStateFromError'); L44-45
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#14 fn function throwExpectedError() { L47-49
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#15 code beforeEach(() => { L51-51
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#16 class ThrowErr = class ThrowErr extends Component { L52-65
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#17 method constructor(props) { L53-56
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#18 method static getDerivedStateFromError() { L58-61
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#19 method render() { L62-64
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#20 code vi.spyOn(ThrowErr, 'getDerivedStateFromError'); L66-66
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#21 code expectedError = undefined; L68-68
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#22 code Receiver.getDerivedStateFromError.mockClear(); L70-72
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#23 code afterEach(() => { L74-80
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#24 code it('should be called when child fails in constructor', () => { L82-82
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#25 class class ThrowErr extends Component { L83-95
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#26 method constructor(props, context) { L84-87
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#27 method static getDerivedStateFromError() { L88-91
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#28 method render() { L92-94
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#29 code render( L97-103
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#30 code expect(Receiver.getDerivedStateFromError).toHaveBeenCalledWith( L105-108
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#31 code // https://github.com/preactjs/preact/issues/1570 L110-111
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#32 fn const Child = ({ i }) => { L112-114
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#33 fn const fn = () => L116-124
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#34 code expect(fn).to.not.throw(); L125-125
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#35 code rerender(); L127-129
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#36 code it('should be called when child fails in componentWillMount', () => { L131-132
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#37 code render( L134-143
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#38 code it('should be called when child fails in render', () => { L145-146
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#39 code render( L148-157
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#40 code it('should be called when child fails in componentDidMount', () => { L159-160
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#41 code render( L162-171
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#42 code it('should be called when child fails in getDerivedStateFromProps', () => { L173-174
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#43 code vi.spyOn(ThrowErr.prototype, 'render'); L176-182
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#44 code expect(Receiver.getDerivedStateFromError).toHaveBeenCalledWith( L184-188
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#45 code it('should be called when child fails in getSnapshotBeforeUpdate', () => { L190-191
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#46 code render( L193-200
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#47 code expect(Receiver.getDerivedStateFromError).toHaveBeenCalledWith( L202-205
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#48 code it('should be called when child fails in componentDidUpdate', () => { L207-208
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#49 code render( L210-215
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#50 code thrower.forceUpdate(); L217-222
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#51 code it('should be called when child fails in componentWillUpdate', () => { L224-225
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#52 code render( L227-232
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#53 code thrower.forceUpdate(); L234-239
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#54 code it('should be called when child fails in componentWillReceiveProps', () => { L241-242
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#55 code let receiver; L244-244
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#56 class class Receiver extends Component { L245-261
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#57 method constructor() { L246-250
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#58 method static getDerivedStateFromError(error) { L251-253
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#59 method render() { L254-260
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#60 code vi.spyOn(Receiver, 'getDerivedStateFromError'); L263-264
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#61 code receiver.setState({ foo: 'baz' }); L266-271
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#62 code it('should be called when child fails in shouldComponentUpdate', () => { L273-274
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#63 code let receiver; L276-276
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#64 class class Receiver extends Component { L277-293
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#65 method constructor() { L278-282
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#66 method static getDerivedStateFromError(error) { L283-285
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#67 method render() { L286-292
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#68 code vi.spyOn(Receiver, 'getDerivedStateFromError'); L295-296
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#69 code receiver.setState({ foo: 'baz' }); L298-299
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#70 code expect(Receiver.getDerivedStateFromError).toHaveBeenCalledWith( L301-304
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#71 code it('should be called when child fails in componentWillUnmount', () => { L306-307
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#72 code render( L309-324
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#73 code it('should be called when applying a Component ref', () => { L326-327
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#74 fn const ref = value => { L329-333
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#75 class class Receiver extends Component { L335-348 // In React, an error boundary handles it's own refs: https://codesandbox.io/s/react-throwing-refs-lk958
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#76 method static getDerivedStateFromError(error) { L338-340
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#77 method render() { L341-347
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#78 code vi.spyOn(Receiver, 'getDerivedStateFromError'); L350-355
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#79 code it('should be called when applying a DOM ref', () => { L357-357
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#80 fn const ref = value => { L358-362
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#81 class class Receiver extends Component { L364-377 // In React, an error boundary handles it's own refs: https://codesandbox.io/s/react-throwing-refs-lk958
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#82 method static getDerivedStateFromError(error) { L367-369
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#83 method render() { L370-376
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#84 code vi.spyOn(Receiver, 'getDerivedStateFromError'); L379-389
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#85 code it('should be called when unmounting a ref', () => { L391-391
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#86 fn const ref = value => { L392-396
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#87 code ThrowErr.prototype.render = () => <div ref={ref} />; L398-398
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#88 code render( L400-416
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#89 code it('should be called when functional child fails', () => { L418-418
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#90 fn function ThrowErr() { L419-421
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#91 code render( L423-432
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#92 code it('should re-render with new content', () => { L434-434
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#93 class class ThrowErr extends Component { L435-442
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#94 method componentWillMount() { L436-438
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#95 method render() { L439-441
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#96 code render( L444-452
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#97 code it('should be able to adapt and rethrow errors', () => { L454-455
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#98 class class Adapter extends Component { L456-466
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#99 method static getDerivedStateFromError(error) { L457-462
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#100 method render() { L463-465
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#101 fn function ThrowErr() { L468-470
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#102 code vi.spyOn(Adapter, 'getDerivedStateFromError'); L472-480
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#103 code expect(Adapter.getDerivedStateFromError).toHaveBeenCalledWith( L482-487
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#104 code rerender(); L489-491
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#105 code it('should bubble on repeated errors', () => { L493-493
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#106 class class Adapter extends Component { L494-505
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#107 method static getDerivedStateFromError(error) { L495-497
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#108 method render() { L498-504
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#109 fn function ThrowErr() { L507-509
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#110 code vi.spyOn(Adapter, 'getDerivedStateFromError'); L511-511
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#111 code render( L513-521
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#112 code expect(Adapter.getDerivedStateFromError).toHaveBeenCalledWith( L523-530
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#113 code it('should bubble on ignored errors', () => { L532-532
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#114 class class Adapter extends Component { L533-541
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#115 method static getDerivedStateFromError(error) { L534-537
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#116 method render() { L538-540
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#117 fn function ThrowErr() { L543-545
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#118 code vi.spyOn(Adapter, 'getDerivedStateFromError'); L547-547
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#119 code render( L549-557
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#120 code expect(Adapter.getDerivedStateFromError).toHaveBeenCalled(); L559-562
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#121 code it('should not bubble on caught errors', () => { L564-564
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#122 class class TopReceiver extends Component { L565-578
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#123 method static getDerivedStateFromError(error) { L566-568
+  preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#124 method render() { L569-577
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#125 fn function ThrowErr() { L580-582
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#126 code vi.spyOn(TopReceiver, 'getDerivedStateFromError'); L584-584
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#127 code render( L586-594
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#128 code expect(TopReceiver.getDerivedStateFromError).not.toHaveBeenCalled(); L596-601
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#129 code it('should be called through non-component parent elements', () => { L603-604
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#130 code render( L606-617
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#131 code it('should bubble up when ref throws on component that is not an error boundary', () => { L619-619
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#132 fn const ref = value => { L620-624
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#133 fn function ThrowErr() { L626-628
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#134 code render( L630-639
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#135 code it.skip('should successfully unmount constantly throwing ref', () => { L641-642
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#136 fn function ThrowErr() { L644-646
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#137 code render( L648-654
+preact/test/browser/lifecycles/getDerivedStateFromError.test.jsx#138 code expect(scratch.innerHTML).to.equal('<div>Error: Error!</div>'); L656-659
+preact/src/constants.js#1 code export const MODE_HYDRATE = 1 << 5; L1-11 // Vnode._flags Normal hydration that attaches to a DOM tree but does not diff it.
+preact/src/constants.js#2 code export const COMPONENT_PROCESSING_EXCEPTION = 1 << 0; L13-21 // component._bits Component is processing an exception
+preact/src/constants.js#3 code export const RESET_MODE = ~(MODE_HYDRATE | MODE_SUSPENDED); L23-24 // Reset all mode flags
+preact/src/constants.js#4 code export const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'; L26-28
+preact/src/constants.js#5 code export const NULL = null; L30-34
+preact/src/constants.js#6 code export const MATHML_TOKEN_ELEMENTS = /^m(i|n|o|s|text|space)$/; L36-36
+preact/src/constants.js#7 code export const LIS_CANDIDATE = 1 << 4; L38-39 // Matched new vnode eligible for the longest increasing subsequence.
+preact/compat/jsx-runtime.js#1 code require('preact/compat'); L1-1
+preact/compat/jsx-runtime.js#2 code module.exports = require('preact/jsx-runtime'); L3-3
+preact/debug/test/browser/debug.test.jsx#1 imports import { L1-15
+preact/debug/test/browser/debug.test.jsx#2 code const h = createElement; L17-17
+preact/debug/test/browser/debug.test.jsx#3 code describe('debug', () => { L19-24
+preact/debug/test/browser/debug.test.jsx#4 code beforeEach(() => { L26-33
+preact/debug/test/browser/debug.test.jsx#5 code afterEach(() => { L35-40
+preact/debug/test/browser/debug.test.jsx#6 code it('should initialize devtools', () => { L42-44
+preact/debug/test/browser/debug.test.jsx#7 code it('should print an error on rendering on undefined parent', () => { L46-49
+preact/debug/test/browser/debug.test.jsx#8 code [null, undefined].forEach(value => { L51-53
+preact/debug/test/browser/debug.test.jsx#9 class class Boundary extends Component { L54-63
+  preact/debug/test/browser/debug.test.jsx#10 method componentDidCatch(error) { L55-58
+  preact/debug/test/browser/debug.test.jsx#11 method render() { L60-62
+preact/debug/test/browser/debug.test.jsx#12 fn function Thrower() { L65-67
+preact/debug/test/browser/debug.test.jsx#13 code render( L69-75
+preact/debug/test/browser/debug.test.jsx#14 code expect(caught).to.deep.equal([value]); L77-81
+preact/debug/test/browser/debug.test.jsx#15 code it('should print an error on rendering on invalid parent', () => { L83-87
+preact/debug/test/browser/debug.test.jsx#16 code it('should print an error with (function) component name when available', () => { L89-93
+preact/debug/test/browser/debug.test.jsx#17 code fn = () => render(<App />, {}); L95-97
+preact/debug/test/browser/debug.test.jsx#18 code fn = () => render(<Fragment />, 'badroot'); L99-102
+preact/debug/test/browser/debug.test.jsx#19 code it('should print an error with (class) component name when available', () => { L104-104
+preact/debug/test/browser/debug.test.jsx#20 class class App extends Component { L105-109
+  preact/debug/test/browser/debug.test.jsx#21 method render() { L106-108
+preact/debug/test/browser/debug.test.jsx#22 code let fn = () => render(<App />, 6); L110-112
+preact/debug/test/browser/debug.test.jsx#23 code it('should print an error on undefined component', () => { L114-117
+preact/debug/test/browser/debug.test.jsx#24 code it('should print an error on invalid object component', () => { L119-122
+preact/debug/test/browser/debug.test.jsx#25 code it('should print an error when component is an array', () => { L124-127
+preact/debug/test/browser/debug.test.jsx#26 code it('should print an error on double jsx conversion', () => { L129-133
+preact/debug/test/browser/debug.test.jsx#27 code it('should add __source to the vnode in debug mode.', () => { L135-147
+preact/debug/test/browser/debug.test.jsx#28 code it('should add __self to the vnode in debug mode.', () => { L149-155
+preact/debug/test/browser/debug.test.jsx#29 code it('should warn when accessing certain attributes', () => { L157-158
+preact/debug/test/browser/debug.test.jsx#30 code // Push into an array to avoid empty statements being dead code eliminated L160-171
+preact/debug/test/browser/debug.test.jsx#31 code // Should only warn once L173-179
+preact/debug/test/browser/debug.test.jsx#32 code vnode.attributes = {}; L181-186
+preact/debug/test/browser/debug.test.jsx#33 code // Should only warn once L188-194
+preact/debug/test/browser/debug.test.jsx#34 code // Mark res as used, otherwise it will be dead code eliminated L196-198
+preact/debug/test/browser/debug.test.jsx#35 code it('should warn when calling setState inside the constructor', () => { L200-200
+preact/debug/test/browser/debug.test.jsx#36 class class Foo extends Component { L201-209
+  preact/debug/test/browser/debug.test.jsx#37 method constructor(props) { L202-205
+  preact/debug/test/browser/debug.test.jsx#38 method render() { L206-208
+preact/debug/test/browser/debug.test.jsx#39 code render(<Foo />, scratch); L211-214
+preact/debug/test/browser/debug.test.jsx#40 code it('should NOT warn when calling setState inside the cWM', () => { L216-216
+preact/debug/test/browser/debug.test.jsx#41 class class Foo extends Component { L217-224
+  preact/debug/test/browser/debug.test.jsx#42 method componentWillMount() { L218-220
+  preact/debug/test/browser/debug.test.jsx#43 method render() { L221-223
+preact/debug/test/browser/debug.test.jsx#44 code render(<Foo />, scratch); L226-228
+preact/debug/test/browser/debug.test.jsx#45 code it('should warn when calling forceUpdate inside the constructor', () => { L230-230
+preact/debug/test/browser/debug.test.jsx#46 class class Foo extends Component { L231-239
+  preact/debug/test/browser/debug.test.jsx#47 method constructor(props) { L232-235
+  preact/debug/test/browser/debug.test.jsx#48 method render() { L236-238
+preact/debug/test/browser/debug.test.jsx#49 code render(<Foo />, scratch); L241-244
+preact/debug/test/browser/debug.test.jsx#50 code it('should warn when calling forceUpdate on an unmounted Component', () => { L246-247
+preact/debug/test/browser/debug.test.jsx#51 class class Foo extends Component { L249-257
+  preact/debug/test/browser/debug.test.jsx#52 method constructor(props) { L250-253
+  preact/debug/test/browser/debug.test.jsx#53 method render() { L254-256
+preact/debug/test/browser/debug.test.jsx#54 code render(<Foo />, scratch); L259-261
+preact/debug/test/browser/debug.test.jsx#55 code render(null, scratch); L263-263
+preact/debug/test/browser/debug.test.jsx#56 code forceUpdate(); L265-268
+preact/debug/test/browser/debug.test.jsx#57 code it('should print an error when child is a plain object', () => { L270-273
+preact/debug/test/browser/debug.test.jsx#58 code it('should print an error on invalid refs', () => { L275-278
+preact/debug/test/browser/debug.test.jsx#59 code it('should not print for null as a handler', () => { L280-283
+preact/debug/test/browser/debug.test.jsx#60 code it('should not print for undefined as a handler', () => { L285-288
+preact/debug/test/browser/debug.test.jsx#61 code it('should not print for attributes starting with on for Components', () => { L290-294
+preact/debug/test/browser/debug.test.jsx#62 code it('should print an error on invalid handler', () => { L296-299
+preact/debug/test/browser/debug.test.jsx#63 code it('should NOT print an error on valid refs', () => { L301-303
+preact/debug/test/browser/debug.test.jsx#64 code let ref = createRef(); L305-308
+preact/debug/test/browser/debug.test.jsx#65 code it('throws an error if a component rerenders too many times', () => { L310-311
+preact/debug/test/browser/debug.test.jsx#66 fn function TestComponent({ loop = false }) { L312-326
+preact/debug/test/browser/debug.test.jsx#67 code expect(() => { L328-339
+preact/debug/test/browser/debug.test.jsx#68 code it('does not throw an error if a component renders many times in different cycles', () => { L341-342
+preact/debug/test/browser/debug.test.jsx#69 fn function TestComponent() { L343-347
+preact/debug/test/browser/debug.test.jsx#70 code render(<TestComponent />, scratch); L349-355
+preact/debug/test/browser/debug.test.jsx#71 code describe('duplicate keys', () => { L357-359
+preact/debug/test/browser/debug.test.jsx#72 code it('should print an error on duplicate keys with DOM nodes', () => { L361-370
+preact/debug/test/browser/debug.test.jsx#73 code it('should allow distinct object keys', () => { L372-383
+preact/debug/test/browser/debug.test.jsx#74 code it('should print an error for duplicate object keys', () => { L385-395
+preact/debug/test/browser/debug.test.jsx#75 code it('should print an error on duplicate keys with Components', () => { L397-397
+preact/debug/test/browser/debug.test.jsx#76 fn function App() { L398-407
+preact/debug/test/browser/debug.test.jsx#77 code render(<App />, scratch); L409-411
+preact/debug/test/browser/debug.test.jsx#78 code it('should print an error on duplicate keys with Fragments', () => { L413-413
+preact/debug/test/browser/debug.test.jsx#79 fn function App() { L414-431
+preact/debug/test/browser/debug.test.jsx#80 code render(<App />, scratch); L433-436
+preact/debug/test/browser/debug.test.jsx#81 code describe('table markup', () => { L438-439
+preact/debug/test/browser/debug.test.jsx#82 fn const Table = () => ( L440-446
+preact/debug/test/browser/debug.test.jsx#83 code render(<Table />, scratch); L447-449
+preact/debug/test/browser/debug.test.jsx#84 code it('missing <table> with <thead>', () => { L451-451
+preact/debug/test/browser/debug.test.jsx#85 fn const Table = () => ( L452-460
+preact/debug/test/browser/debug.test.jsx#86 code render(<Table />, scratch); L461-463
+preact/debug/test/browser/debug.test.jsx#87 code it('missing <table> with <tbody>', () => { L465-465
+preact/debug/test/browser/debug.test.jsx#88 fn const Table = () => ( L466-474
+preact/debug/test/browser/debug.test.jsx#89 code render(<Table />, scratch); L475-477
+preact/debug/test/browser/debug.test.jsx#90 code it('missing <table> with <tfoot>', () => { L479-479
+preact/debug/test/browser/debug.test.jsx#91 fn const Table = () => ( L480-488
+preact/debug/test/browser/debug.test.jsx#92 code render(<Table />, scratch); L489-491
+preact/debug/test/browser/debug.test.jsx#93 code it('missing <tr>', () => { L493-493
+preact/debug/test/browser/debug.test.jsx#94 fn const Table = () => ( L494-500
+preact/debug/test/browser/debug.test.jsx#95 code render(<Table />, scratch); L501-503
+preact/debug/test/browser/debug.test.jsx#96 code it('missing <tr> with td component', () => { L505-506
+preact/debug/test/browser/debug.test.jsx#97 fn const Table = () => ( L507-513
+preact/debug/test/browser/debug.test.jsx#98 code render(<Table />, scratch); L514-516
+preact/debug/test/browser/debug.test.jsx#99 code it('missing <tr> with th component', () => { L518-519
+preact/debug/test/browser/debug.test.jsx#100 fn const Table = () => ( L520-526
+preact/debug/test/browser/debug.test.jsx#101 code render(<Table />, scratch); L527-529
+preact/debug/test/browser/debug.test.jsx#102 code it('Should accept <td> instead of <th> in <thead>', () => { L531-531
+preact/debug/test/browser/debug.test.jsx#103 fn const Table = () => ( L532-540
+preact/debug/test/browser/debug.test.jsx#104 code render(<Table />, scratch); L541-543
+preact/debug/test/browser/debug.test.jsx#105 code it('Accepts well formed table with TD components', () => { L545-546
+preact/debug/test/browser/debug.test.jsx#106 fn const Table = () => ( L547-565
+preact/debug/test/browser/debug.test.jsx#107 code render(<Table />, scratch); L566-568
+preact/debug/test/browser/debug.test.jsx#108 code it('Accepts well formed table', () => { L570-570
+preact/debug/test/browser/debug.test.jsx#109 fn const Table = () => ( L571-589
+preact/debug/test/browser/debug.test.jsx#110 code render(<Table />, scratch); L590-592
+preact/debug/test/browser/debug.test.jsx#111 code it('Accepts minimal well formed table', () => { L594-594
+preact/debug/test/browser/debug.test.jsx#112 fn const Table = () => ( L595-606
+preact/debug/test/browser/debug.test.jsx#113 code render(<Table />, scratch); L607-609
+preact/debug/test/browser/debug.test.jsx#114 code it('should include DOM parents outside of root node', () => { L611-611
+preact/debug/test/browser/debug.test.jsx#115 fn const Table = () => ( L612-616
+preact/debug/test/browser/debug.test.jsx#116 code const table = document.createElement('table'); L618-622
+preact/debug/test/browser/debug.test.jsx#117 code it('should warn for improper nested table', () => { L624-624
+preact/debug/test/browser/debug.test.jsx#118 fn const Table = () => ( L625-633
+preact/debug/test/browser/debug.test.jsx#119 code render(<Table />, scratch); L635-637
+preact/debug/test/browser/debug.test.jsx#120 code it('accepts valid nested tables', () => { L639-639
+preact/debug/test/browser/debug.test.jsx#121 fn const Table = () => ( L640-664
+preact/debug/test/browser/debug.test.jsx#122 code render(<Table />, scratch); L666-669
+preact/debug/test/browser/debug.test.jsx#123 code describe('paragraph nesting', () => { L671-673
+preact/debug/test/browser/debug.test.jsx#124 code render(<Paragraph />, scratch); L675-677
+preact/debug/test/browser/debug.test.jsx#125 code it('should not crash for an empty pragraph', () => { L679-680
+preact/debug/test/browser/debug.test.jsx#126 code render(<Paragraph />, scratch); L682-684
+preact/debug/test/browser/debug.test.jsx#127 code it('should warn for nesting illegal dom-nodes under a paragraph', () => { L686-686
+preact/debug/test/browser/debug.test.jsx#128 fn const Paragraph = () => ( L687-691
+preact/debug/test/browser/debug.test.jsx#129 code render(<Paragraph />, scratch); L693-695
+preact/debug/test/browser/debug.test.jsx#130 code it('should warn for deeply nesting illegal dom-nodes under a paragraph', () => { L697-697
+preact/debug/test/browser/debug.test.jsx#131 fn const Paragraph = () => ( L698-704
+preact/debug/test/browser/debug.test.jsx#132 code render(<Paragraph />, scratch); L706-708
+preact/debug/test/browser/debug.test.jsx#133 code it('should warn for nesting illegal dom-nodes under a paragraph with a parent', () => { L710-710
+preact/debug/test/browser/debug.test.jsx#134 fn const Paragraph = () => ( L711-717
+preact/debug/test/browser/debug.test.jsx#135 code render(<Paragraph />, scratch); L719-721
+preact/debug/test/browser/debug.test.jsx#136 code it('should warn for nesting illegal dom-nodes under a paragraph as func', () => { L723-724
+preact/debug/test/browser/debug.test.jsx#137 fn const Paragraph = () => ( L725-729
+preact/debug/test/browser/debug.test.jsx#138 code render(<Paragraph />, scratch); L731-733
+preact/debug/test/browser/debug.test.jsx#139 code it('should not warn for nesting span under a paragraph', () => { L735-735
+preact/debug/test/browser/debug.test.jsx#140 fn const Paragraph = () => ( L736-740
+preact/debug/test/browser/debug.test.jsx#141 code render(<Paragraph />, scratch); L742-745
+preact/debug/test/browser/debug.test.jsx#142 code describe('button nesting', () => { L747-749
+preact/debug/test/browser/debug.test.jsx#143 code render(<Button />, scratch); L751-753
+preact/debug/test/browser/debug.test.jsx#144 code it('should warn for nesting illegal dom-nodes under a button', () => { L755-755
+preact/debug/test/browser/debug.test.jsx#145 fn const Button = () => ( L756-760
+preact/debug/test/browser/debug.test.jsx#146 code render(<Button />, scratch); L762-764
+preact/debug/test/browser/debug.test.jsx#147 code it('should warn for deeply nesting illegal dom-nodes under a button', () => { L766-766
+preact/debug/test/browser/debug.test.jsx#148 fn const Button = () => ( L767-773
+preact/debug/test/browser/debug.test.jsx#149 code render(<Button />, scratch); L775-777
+preact/debug/test/browser/debug.test.jsx#150 code it('should warn for nesting illegal dom-nodes under a button as func', () => { L779-780
+preact/debug/test/browser/debug.test.jsx#151 fn const Button = () => ( L781-785
+preact/debug/test/browser/debug.test.jsx#152 code render(<Button />, scratch); L787-789
+preact/debug/test/browser/debug.test.jsx#153 code it('should not warn for nesting non-interactive content under a button', () => { L791-791
+preact/debug/test/browser/debug.test.jsx#154 fn const Button = () => ( L792-797
+preact/debug/test/browser/debug.test.jsx#155 code render(<Button />, scratch); L799-802
+preact/debug/test/browser/debug.test.jsx#156 code describe('anchor nesting', () => { L804-806
+preact/debug/test/browser/debug.test.jsx#157 code render(<Anchor />, scratch); L808-810
+preact/debug/test/browser/debug.test.jsx#158 code it('should warn for nesting illegal dom-nodes under an anchor', () => { L812-812
+preact/debug/test/browser/debug.test.jsx#159 fn const Anchor = () => ( L813-817
+preact/debug/test/browser/debug.test.jsx#160 code render(<Anchor />, scratch); L819-821
+preact/debug/test/browser/debug.test.jsx#161 code it('should warn for deeply nesting illegal dom-nodes under an anchor', () => { L823-823
+preact/debug/test/browser/debug.test.jsx#162 fn const Anchor = () => ( L824-830
+preact/debug/test/browser/debug.test.jsx#163 code render(<Anchor />, scratch); L832-834
+preact/debug/test/browser/debug.test.jsx#164 code it('should warn for nesting illegal dom-nodes under an anchor as func', () => { L836-837
+preact/debug/test/browser/debug.test.jsx#165 fn const Anchor = () => ( L838-842
+preact/debug/test/browser/debug.test.jsx#166 code render(<Anchor />, scratch); L844-846
+preact/debug/test/browser/debug.test.jsx#167 code it('should not warn for nesting non-interactive content under an anchor', () => { L848-848
+preact/debug/test/browser/debug.test.jsx#168 fn const Anchor = () => ( L849-854
+preact/debug/test/browser/debug.test.jsx#169 code render(<Anchor />, scratch); L856-859
+preact/debug/test/browser/debug.test.jsx#170 code describe('nesting across portals', () => { L861-861
+preact/debug/test/browser/debug.test.jsx#171 fn const createTbody = () => L862-865
+preact/debug/test/browser/debug.test.jsx#172 code it('should validate table markup against the portal container', () => { L867-893
+preact/debug/test/browser/debug.test.jsx#173 code it('should warn for improper table markup inside a portal', () => { L895-912
+preact/debug/test/browser/debug.test.jsx#174 code it('should validate against the innermost portal container', () => { L914-916
+preact/debug/test/browser/debug.test.jsx#175 fn const Row = () => ( L917-923
+preact/debug/test/browser/debug.test.jsx#176 code render( L924-930
+preact/debug/test/browser/debug.test.jsx#177 code it('should warn for improper table markup inside a nested portal', () => { L932-934
+preact/debug/test/browser/debug.test.jsx#178 fn const Row = () => ( L935-939
+preact/debug/test/browser/debug.test.jsx#179 code render( L940-948
+preact/debug/test/browser/debug.test.jsx#180 code it('should not treat portalled content as children of a paragraph', () => { L950-964
+preact/debug/test/browser/debug.test.jsx#181 code it('should not treat portalled content as children of interactive content', () => { L966-988
+preact/debug/test/browser/debug.test.jsx#182 code it('should skip table validation for containers without a localName', () => { L990-1007
+preact/debug/test/browser/debug.test.jsx#183 code it('should validate portalled content on rerender', () => { L1009-1011
+preact/debug/test/browser/debug.test.jsx#184 fn const Row = () => { L1012-1020
+preact/debug/test/browser/debug.test.jsx#185 code render(<div>{createPortal(<Row />, tbody)}</div>, scratch); L1021-1027
+preact/debug/test/browser/debug.test.jsx#186 code describe('Hydration mismatches', () => { L1029-1031
+preact/debug/test/browser/debug.test.jsx#187 fn const App = () => ( L1032-1036
+preact/debug/test/browser/debug.test.jsx#188 code hydrate(<App />, scratch); L1037-1044
+preact/debug/test/browser/debug.test.jsx#189 code it('Should not warn for a text-node mismatch', () => { L1046-1047
+preact/debug/test/browser/debug.test.jsx#190 fn const App = () => ( L1048-1052
+preact/debug/test/browser/debug.test.jsx#191 code hydrate(<App />, scratch); L1053-1055
+preact/debug/test/browser/debug.test.jsx#192 code it('Should not warn for a well-formed tree', () => { L1057-1058
+preact/debug/test/browser/debug.test.jsx#193 fn const App = () => ( L1059-1064
+preact/debug/test/browser/debug.test.jsx#194 code hydrate(<App />, scratch); L1065-1069
+preact/compat/server.browser.mjs#1 code import { renderToString } from 'preact-render-to-string'; L1-1
+preact/compat/server.browser.mjs#2 code export { L3-6
+  preact/compat/server.browser.mjs#3 text renderToString, L4-5
+preact/compat/server.browser.mjs#4 code export default { L8-11
+  preact/compat/server.browser.mjs#5 text renderToString, L9-10

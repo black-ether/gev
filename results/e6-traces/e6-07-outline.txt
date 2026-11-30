@@ -1,0 +1,335 @@
+Query: Where is __call__ defined?
+
+flask/src/flask/app.py#1 imports from __future__ import annotations L1-53
+flask/src/flask/app.py#2 code if t.TYPE_CHECKING: # pragma: no cover L55-57
+flask/src/flask/app.py#3 code from .testing import FlaskClient L59-61
+flask/src/flask/app.py#4 code T_shell_context_processor = t.TypeVar( L63-69
+flask/src/flask/app.py#5 fn def _make_timedelta(value: timedelta | int | None) -> timedelta | None: L72-76
+flask/src/flask/app.py#6 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L79-79
+flask/src/flask/app.py#7 fn def remove_ctx(f: F) -> F: L82-91 // Other methods may call the overridden method with the new ctx arg.
+  flask/src/flask/app.py#8 fn def wrapper(self: Flask, *args: t.Any, **kwargs: t.Any) -> t.Any: L85-89
+flask/src/flask/app.py#9 fn def add_ctx(f: F) -> F: L94-105 // The overridden method may call super().base_method without the new ctx arg.
+  flask/src/flask/app.py#10 fn def wrapper(self: Flask, *args: t.Any, **kwargs: t.Any) -> t.Any: L97-103
+flask/src/flask/app.py#11 class class Flask(App): L108-1686 // The flask object implements a WSGI application and acts as the central object.
+  flask/src/flask/app.py#12 fn def __init_subclass__(cls, **kwargs: t.Any) -> None: L251-306
+  flask/src/flask/app.py#13 fn def __init__( L308-361
+  flask/src/flask/app.py#14 fn def get_send_file_max_age(self, filename: str | None) -> int | None: L363-388 // Used by :func:`send_file` to determine the ``max_age`` cache value for a given file path if it wasn't passed.
+  flask/src/flask/app.py#15 fn def send_static_file(self, filename: str) -> Response: L390-410 // The view function used to serve files from :attr:`static_folder`.
+  flask/src/flask/app.py#16 fn def open_resource( L412-443 // Open a resource file relative to :attr:`root_path` for reading.
+  flask/src/flask/app.py#17 fn def open_instance_resource( L445-465 // Open a resource file relative to the application's instance folder :attr:`instance_path`.
+  flask/src/flask/app.py#18 fn def create_jinja_environment(self) -> Environment: L467-505 // Create the Jinja environment based on :attr:`jinja_options` and the various Jinja-related methods of the app.
+  flask/src/flask/app.py#19 fn def create_url_adapter(self, request: Request | None) -> MapAdapter | None: L507-564 // Creates a URL adapter for the given request.
+  flask/src/flask/app.py#20 fn def raise_routing_exception(self, request: Request) -> t.NoReturn: L566-592 // Intercept routing exceptions and possibly do something else.
+  flask/src/flask/app.py#21 fn def update_template_context( L594-627 // Update the template context with some commonly used variables.
+  flask/src/flask/app.py#22 fn def make_shell_context(self) -> dict[str, t.Any]: L629-639 // Returns the shell context for an interactive shell for this application.
+  flask/src/flask/app.py#23 fn def run( L641-764 // Runs the application on a local development server.
+  flask/src/flask/app.py#24 fn def test_client(self, use_cookies: bool = True, **kwargs: t.Any) -> FlaskClient: L766-822 // Creates a test client for this application.
+  flask/src/flask/app.py#25 fn def test_cli_runner(self, **kwargs: t.Any) -> FlaskCliRunner: L824-839 // Create a CLI runner for testing CLI commands.
+  flask/src/flask/app.py#26 fn def handle_http_exception( L841-878 // Handles an HTTP exception.
+  flask/src/flask/app.py#27 fn def handle_user_exception( L880-914 // This method is called whenever an exception occurs that should be handled.
+  flask/src/flask/app.py#28 fn def handle_exception(self, ctx: AppContext, e: Exception) -> Response: L916-971 // Handle an exception that did not have an error handler associated with it, or that was raised from an error handler.
+  flask/src/flask/app.py#29 fn def log_exception( L973-991 // Logs an exception.
+  flask/src/flask/app.py#30 fn def dispatch_request(self, ctx: AppContext) -> ft.ResponseReturnValue: L993-1021 // Does the request dispatching.
+  flask/src/flask/app.py#31 fn def full_dispatch_request(self, ctx: AppContext) -> Response: L1023-1054 // Dispatches the request and on top of that performs request pre and postprocessing as well as HTTP exception catching and error handling.
+  flask/src/flask/app.py#32 fn def finalize_request( L1056-1090 // Given the return value from a view function this finalizes the request by converting it into a response and invoking the postprocessing functions.
+  flask/src/flask/app.py#33 fn def make_default_options_response(self, ctx: AppContext) -> Response: L1092-1106 // This method is called to create the default ``OPTIONS`` response.
+  flask/src/flask/app.py#34 fn def ensure_sync(self, func: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]: L1108-1120 // Ensure that the function is synchronous for WSGI workers.
+  flask/src/flask/app.py#35 fn def async_to_sync( L1122-1143 // Return a sync function that will run the coroutine function.
+  flask/src/flask/app.py#36 fn def url_for( L1145-1265 // Generate a URL to the given endpoint with the given values.
+  flask/src/flask/app.py#37 fn def make_response(self, rv: ft.ResponseReturnValue) -> Response: L1267-1407 // Convert the return value from a view function to an instance of :attr:`response_class`.
+  flask/src/flask/app.py#38 fn def preprocess_request(self, ctx: AppContext) -> ft.ResponseReturnValue | None: L1409-1439 // Called before the request is dispatched.
+  flask/src/flask/app.py#39 fn def process_response(self, ctx: AppContext, response: Response) -> Response: L1441-1469 // Can be overridden in order to modify the response object before it's sent to the WSGI server.
+  flask/src/flask/app.py#40 fn def do_teardown_request( L1471-1507 // Called after the request is dispatched and the response is finalized, right before the request context is popped.
+  flask/src/flask/app.py#41 fn def do_teardown_appcontext( L1509-1540 // Called right before the application context is popped.
+  flask/src/flask/app.py#42 fn def app_context(self) -> AppContext: L1542-1560 // Create an :class:`.AppContext`.
+  flask/src/flask/app.py#43 fn def request_context(self, environ: WSGIEnvironment) -> AppContext: L1562-1576 // Create an :class:`.AppContext` with request information representing the given WSGI environment.
+  flask/src/flask/app.py#44 fn def test_request_context(self, *args: t.Any, **kwargs: t.Any) -> AppContext: L1578-1625 // Create an :class:`.AppContext` with request information created from the given arguments.
+  flask/src/flask/app.py#45 fn def wsgi_app( L1627-1677 // The actual WSGI application.
+  flask/src/flask/app.py#46 fn def __call__( L1679-1686 // The WSGI server calls the Flask application object as the WSGI application.
+flask/tests/test_blueprints.py#1 imports import pytest L1-4
+flask/tests/test_blueprints.py#2 fn def test_blueprint_specific_error_handling(app, client): L7-42
+  flask/tests/test_blueprints.py#3 fn def frontend_forbidden(e): L12-14
+  flask/tests/test_blueprints.py#4 fn def frontend_no(): L16-18
+  flask/tests/test_blueprints.py#5 fn def backend_forbidden(e): L20-22
+  flask/tests/test_blueprints.py#6 fn def backend_no(): L24-26
+  flask/tests/test_blueprints.py#7 fn def sideend_no(): L28-30
+  flask/tests/test_blueprints.py#8 fn def app_forbidden(e): L36-38
+flask/tests/test_blueprints.py#9 fn def test_blueprint_specific_user_error_handling(app, client): L45-76
+  flask/tests/test_blueprints.py#10 class class MyDecoratorException(Exception): L46-47
+  flask/tests/test_blueprints.py#11 class class MyFunctionException(Exception): L49-50
+  flask/tests/test_blueprints.py#12 fn def my_decorator_exception_handler(e): L54-57
+  flask/tests/test_blueprints.py#13 fn def my_function_exception_handler(e): L59-61
+  flask/tests/test_blueprints.py#14 fn def blue_deco_test(): L65-67
+  flask/tests/test_blueprints.py#15 fn def blue_func_test(): L69-71
+flask/tests/test_blueprints.py#16 fn def test_blueprint_app_error_handling(app, client): L79-100
+  flask/tests/test_blueprints.py#17 fn def forbidden_handler(e): L82-84
+  flask/tests/test_blueprints.py#18 fn def app_forbidden(): L86-88
+  flask/tests/test_blueprints.py#19 fn def bp_forbidden(): L92-94
+flask/tests/test_blueprints.py#20 fn def test_blueprint_prefix_slash(app, client, prefix, rule, url): L103-127
+  flask/tests/test_blueprints.py#21 fn def index(): L122-124
+flask/tests/test_blueprints.py#22 fn def test_blueprint_url_defaults(app, client): L130-147
+  flask/tests/test_blueprints.py#23 fn def foo(bar, baz): L133-135
+  flask/tests/test_blueprints.py#24 fn def bar(bar): L137-139
+flask/tests/test_blueprints.py#25 fn def test_blueprint_url_processors(app, client): L150-172
+  flask/tests/test_blueprints.py#26 fn def add_language_code(endpoint, values): L153-155
+  flask/tests/test_blueprints.py#27 fn def pull_lang_code(endpoint, values): L157-159
+  flask/tests/test_blueprints.py#28 fn def index(): L161-163
+  flask/tests/test_blueprints.py#29 fn def about(): L165-167
+flask/tests/test_blueprints.py#30 fn def test_templates_and_static(test_apps): L175-218
+flask/tests/test_blueprints.py#31 fn def test_default_static_max_age(app: flask.Flask) -> None: L221-232
+  flask/tests/test_blueprints.py#32 class class MyBlueprint(flask.Blueprint): L222-224
+flask/tests/test_blueprints.py#34 fn def test_templates_list(test_apps): L235-239
+flask/tests/test_blueprints.py#35 fn def test_dotted_name_not_allowed(app, client): L242-244
+flask/tests/test_blueprints.py#36 fn def test_empty_name_not_allowed(app, client): L247-249
+flask/tests/test_blueprints.py#37 fn def test_dotted_names_from_app(app, client): L252-266
+  flask/tests/test_blueprints.py#38 fn def app_index(): L255-257
+  flask/tests/test_blueprints.py#39 fn def index(): L259-261
+flask/tests/test_blueprints.py#40 fn def test_empty_url_defaults(app, client): L269-280
+  flask/tests/test_blueprints.py#41 fn def something(page): L272-275
+flask/tests/test_blueprints.py#42 fn def test_route_decorator_custom_endpoint(app, client): L283-312
+  flask/tests/test_blueprints.py#43 fn def foo(): L286-288
+  flask/tests/test_blueprints.py#44 fn def foo_bar(): L290-292
+  flask/tests/test_blueprints.py#45 fn def foo_bar_foo(): L294-296
+  flask/tests/test_blueprints.py#46 fn def bar_foo(): L298-300
+  flask/tests/test_blueprints.py#47 fn def index(): L304-306
+flask/tests/test_blueprints.py#48 fn def test_route_decorator_custom_endpoint_with_dots(app, client): L315-330
+  flask/tests/test_blueprints.py#49 fn def view(): L324-325
+flask/tests/test_blueprints.py#50 fn def test_endpoint_decorator(app, client): L333-347
+  flask/tests/test_blueprints.py#51 fn def foobar(): L340-342
+flask/tests/test_blueprints.py#52 fn def test_template_filter(app): L350-384
+  flask/tests/test_blueprints.py#53 fn def my_reverse(s): L353-355
+  flask/tests/test_blueprints.py#54 fn def my_reverse_2(s): L357-359
+  flask/tests/test_blueprints.py#55 fn def my_reverse_3(s): L361-363
+  flask/tests/test_blueprints.py#56 fn def my_reverse_4(s): L365-367
+flask/tests/test_blueprints.py#57 fn def test_add_template_filter(app): L387-397
+  flask/tests/test_blueprints.py#58 fn def my_reverse(s): L390-391
+flask/tests/test_blueprints.py#59 fn def test_template_filter_with_name(app): L400-410
+  flask/tests/test_blueprints.py#60 fn def my_reverse(s): L403-405
+flask/tests/test_blueprints.py#61 fn def test_add_template_filter_with_name(app): L413-423
+  flask/tests/test_blueprints.py#62 fn def my_reverse(s): L416-417
+flask/tests/test_blueprints.py#63 fn def test_template_filter_with_template(app, client): L426-440
+  flask/tests/test_blueprints.py#64 fn def super_reverse(s): L429-431
+  flask/tests/test_blueprints.py#65 fn def index(): L435-437
+flask/tests/test_blueprints.py#66 fn def test_template_filter_after_route_with_template(app, client): L443-456
+  flask/tests/test_blueprints.py#67 fn def index(): L444-446
+  flask/tests/test_blueprints.py#68 fn def super_reverse(s): L450-452
+flask/tests/test_blueprints.py#69 fn def test_add_template_filter_with_template(app, client): L459-473
+  flask/tests/test_blueprints.py#70 fn def super_reverse(s): L462-463
+  flask/tests/test_blueprints.py#71 fn def index(): L468-470
+flask/tests/test_blueprints.py#72 fn def test_template_filter_with_name_and_template(app, client): L476-490
+  flask/tests/test_blueprints.py#73 fn def my_reverse(s): L479-481
+  flask/tests/test_blueprints.py#74 fn def index(): L485-487
+flask/tests/test_blueprints.py#75 fn def test_add_template_filter_with_name_and_template(app, client): L493-507
+  flask/tests/test_blueprints.py#76 fn def my_reverse(s): L496-497
+  flask/tests/test_blueprints.py#77 fn def index(): L502-504
+flask/tests/test_blueprints.py#78 fn def test_template_test(app): L510-544
+  flask/tests/test_blueprints.py#79 fn def is_boolean(value): L513-515
+  flask/tests/test_blueprints.py#80 fn def boolean_2(value): L517-519
+  flask/tests/test_blueprints.py#81 fn def boolean_3(value): L521-523
+  flask/tests/test_blueprints.py#82 fn def boolean_4(value): L525-527
+flask/tests/test_blueprints.py#83 fn def test_add_template_test(app): L547-557
+  flask/tests/test_blueprints.py#84 fn def is_boolean(value): L550-551
+flask/tests/test_blueprints.py#85 fn def test_template_test_with_name(app): L560-570
+  flask/tests/test_blueprints.py#86 fn def is_boolean(value): L563-565
+flask/tests/test_blueprints.py#87 fn def test_add_template_test_with_name(app): L573-583
+  flask/tests/test_blueprints.py#88 fn def is_boolean(value): L576-577
+flask/tests/test_blueprints.py#89 fn def test_template_test_with_template(app, client): L586-600
+  flask/tests/test_blueprints.py#90 fn def boolean(value): L589-591
+  flask/tests/test_blueprints.py#91 fn def index(): L595-597
+flask/tests/test_blueprints.py#92 fn def test_template_test_after_route_with_template(app, client): L603-616
+  flask/tests/test_blueprints.py#93 fn def index(): L604-606
+  flask/tests/test_blueprints.py#94 fn def boolean(value): L610-612
+flask/tests/test_blueprints.py#95 fn def test_add_template_test_with_template(app, client): L619-633
+  flask/tests/test_blueprints.py#96 fn def boolean(value): L622-623
+  flask/tests/test_blueprints.py#97 fn def index(): L628-630
+flask/tests/test_blueprints.py#98 fn def test_template_test_with_name_and_template(app, client): L636-650
+  flask/tests/test_blueprints.py#99 fn def is_boolean(value): L639-641
+  flask/tests/test_blueprints.py#100 fn def index(): L645-647
+flask/tests/test_blueprints.py#101 fn def test_add_template_test_with_name_and_template(app, client): L653-667
+  flask/tests/test_blueprints.py#102 fn def is_boolean(value): L656-657
+  flask/tests/test_blueprints.py#103 fn def index(): L662-664
+flask/tests/test_blueprints.py#104 fn def test_context_processing(app, client): L670-708
+  flask/tests/test_blueprints.py#105 fn def template_string(): L673-677
+  flask/tests/test_blueprints.py#106 fn def not_answer_context_processor(): L679-682 // App global context processor
+  flask/tests/test_blueprints.py#107 fn def answer_context_processor(): L684-687 // Blueprint local context processor
+  flask/tests/test_blueprints.py#108 fn def bp_page(): L689-692 // Setup endpoints for testing
+  flask/tests/test_blueprints.py#109 fn def app_page(): L694-696
+flask/tests/test_blueprints.py#110 fn def test_template_global(app): L711-762
+  flask/tests/test_blueprints.py#111 fn def get_answer(): L714-716
+  flask/tests/test_blueprints.py#112 fn def get_stuff_1(): L718-720
+  flask/tests/test_blueprints.py#113 fn def get_stuff_2(): L722-724
+  flask/tests/test_blueprints.py#114 fn def get_stuff_3(): L726-728
+flask/tests/test_blueprints.py#115 fn def test_request_processing(app, client): L765-793
+  flask/tests/test_blueprints.py#116 fn def before_bp(): L769-771
+  flask/tests/test_blueprints.py#117 fn def after_bp(response): L773-777
+  flask/tests/test_blueprints.py#118 fn def teardown_bp(exc): L779-781
+  flask/tests/test_blueprints.py#119 fn def bp_endpoint(): L783-786 // Setup routes for testing
+flask/tests/test_blueprints.py#120 fn def test_app_request_processing(app, client): L796-832
+  flask/tests/test_blueprints.py#121 fn def before_app(): L800-802
+  flask/tests/test_blueprints.py#122 fn def after_app(response): L804-808
+  flask/tests/test_blueprints.py#123 fn def teardown_app(exc): L810-812
+  flask/tests/test_blueprints.py#124 fn def bp_endpoint(): L816-819 // Setup routes for testing
+flask/tests/test_blueprints.py#125 fn def test_app_url_processors(app, client): L835-859
+  flask/tests/test_blueprints.py#126 fn def add_language_code(endpoint, values): L838-841 // Register app-wide url defaults and preprocessor on blueprint
+  flask/tests/test_blueprints.py#127 fn def pull_lang_code(endpoint, values): L843-845
+  flask/tests/test_blueprints.py#128 fn def index(): L847-850 // Register route rules at the app level
+  flask/tests/test_blueprints.py#129 fn def about(): L852-854
+flask/tests/test_blueprints.py#130 fn def test_nested_blueprint(app, client): L862-908
+  flask/tests/test_blueprints.py#131 fn def forbidden(e): L867-869
+  flask/tests/test_blueprints.py#132 fn def parent_index(): L871-873
+  flask/tests/test_blueprints.py#133 fn def parent_no(): L875-877
+  flask/tests/test_blueprints.py#134 fn def child_index(): L879-881
+  flask/tests/test_blueprints.py#135 fn def child_no(): L883-885
+  flask/tests/test_blueprints.py#136 fn def grandchild_forbidden(e): L887-889
+  flask/tests/test_blueprints.py#137 fn def grandchild_index(): L891-893
+  flask/tests/test_blueprints.py#138 fn def grandchild_no(): L895-897
+flask/tests/test_blueprints.py#139 fn def test_nested_callback_order(app, client): L911-988
+  flask/tests/test_blueprints.py#140 fn def app_before1(): L915-917
+  flask/tests/test_blueprints.py#141 fn def app_teardown1(e=None): L919-921
+  flask/tests/test_blueprints.py#142 fn def app_before2(): L923-925
+  flask/tests/test_blueprints.py#143 fn def app_teardown2(e=None): L927-929
+  flask/tests/test_blueprints.py#144 fn def app_ctx(): L931-933
+  flask/tests/test_blueprints.py#145 fn def parent_before1(): L935-937
+  flask/tests/test_blueprints.py#146 fn def parent_teardown1(e=None): L939-941
+  flask/tests/test_blueprints.py#147 fn def parent_before2(): L943-945
+  flask/tests/test_blueprints.py#148 fn def parent_teardown2(e=None): L947-949
+  flask/tests/test_blueprints.py#149 fn def parent_ctx(): L951-953
+  flask/tests/test_blueprints.py#150 fn def child_before1(): L955-957
+  flask/tests/test_blueprints.py#151 fn def child_teardown1(e=None): L959-961
+  flask/tests/test_blueprints.py#152 fn def child_before2(): L963-965
+  flask/tests/test_blueprints.py#153 fn def child_teardown2(e=None): L967-969
+  flask/tests/test_blueprints.py#154 fn def child_ctx(): L971-973
+  flask/tests/test_blueprints.py#155 fn def a(): L975-977
+  flask/tests/test_blueprints.py#156 fn def b(): L979-981
+flask/tests/test_blueprints.py#157 fn def test_nesting_url_prefixes( L991-1019
+  flask/tests/test_blueprints.py#158 fn def index(): L1011-1013
+flask/tests/test_blueprints.py#159 fn def test_nesting_subdomains(app, client) -> None: L1022-1038
+  flask/tests/test_blueprints.py#160 fn def index(): L1030-1032
+flask/tests/test_blueprints.py#161 fn def test_child_and_parent_subdomain(app, client) -> None: L1041-1060
+  flask/tests/test_blueprints.py#162 fn def index(): L1049-1051
+flask/tests/test_blueprints.py#163 fn def test_unique_blueprint_names(app, client) -> None: L1063-1077
+flask/tests/test_blueprints.py#164 fn def test_self_registration(app, client) -> None: L1080-1083
+flask/tests/test_blueprints.py#165 fn def test_blueprint_renaming(app, client) -> None: L1086-1115
+  flask/tests/test_blueprints.py#166 fn def index(): L1090-1092
+  flask/tests/test_blueprints.py#167 fn def error(): L1094-1096
+  flask/tests/test_blueprints.py#168 fn def forbidden(_: Exception): L1098-1100
+  flask/tests/test_blueprints.py#169 fn def index2(): L1102-1104
+flask/examples/javascript/tests/test_js_example.py#1 imports import pytest L1-2
+flask/examples/javascript/tests/test_js_example.py#2 fn def test_index(app, client, path, template_name): L5-19
+  flask/examples/javascript/tests/test_js_example.py#3 fn def check(sender, template, context): L15-16
+flask/examples/javascript/tests/test_js_example.py#4 fn def test_add(client, a, b, result): L22-27
+flask/examples/javascript/js_example/views.py#1 imports from flask import jsonify L1-5
+flask/examples/javascript/js_example/views.py#2 fn def index(js): L8-11
+flask/examples/javascript/js_example/views.py#3 fn def add(): L14-18
+flask/examples/celery/src/task_app/tasks.py#1 imports import time L1-4
+flask/examples/celery/src/task_app/tasks.py#2 fn def add(a: int, b: int) -> int: L7-9
+flask/examples/celery/src/task_app/tasks.py#3 fn def block() -> None: L12-14
+flask/examples/celery/src/task_app/tasks.py#4 fn def process(self: Task, total: int) -> object: L17-23
+flask/src/flask/typing.py#1 code from __future__ import annotations L1-1
+flask/src/flask/typing.py#2 code import collections.abc as cabc L3-4
+flask/src/flask/typing.py#3 code if t.TYPE_CHECKING: # pragma: no cover L6-9
+  flask/src/flask/typing.py#4 code from _typeshed.wsgi import WSGIApplication # noqa: F401 L7-9
+flask/src/flask/typing.py#5 code ResponseValue = t.Union[ L11-23 // The possible types that are directly convertible or are a Response object.
+  flask/src/flask/typing.py#6 text "Response", L13-22
+flask/src/flask/typing.py#7 code HeaderValue = str | list[str] | tuple[str, ...] L25-26 // the possible types for an individual HTTP header
+flask/src/flask/typing.py#8 code HeadersValue = t.Union[ L28-33 // the possible types for HTTP headers
+  flask/src/flask/typing.py#9 text "Headers", L30-32
+flask/src/flask/typing.py#10 code ResponseReturnValue = t.Union[ L35-42 // The possible types returned by a route function.
+  flask/src/flask/typing.py#11 text ResponseValue, L37-41
+flask/src/flask/typing.py#12 code ResponseClass = t.TypeVar("ResponseClass", bound="Response") L44-47 // Allow any subclass of werkzeug.Response, such as the one from Flask, as a callback argument.
+flask/src/flask/typing.py#13 code AppOrBlueprintKey = str | None # The App key is None, whereas blueprints are named L49-49
+flask/src/flask/typing.py#14 code AfterRequestCallable = ( L50-53
+  flask/src/flask/typing.py#15 text t.Callable[[ResponseClass], ResponseClass] L51-52
+flask/src/flask/typing.py#16 code BeforeFirstRequestCallable = t.Callable[[], None] | t.Callable[[], t.Awaitable[None]] L54-54
+flask/src/flask/typing.py#17 code BeforeRequestCallable = ( L55-58
+  flask/src/flask/typing.py#18 text t.Callable[[], ResponseReturnValue | None] L56-57
+flask/src/flask/typing.py#19 code ShellContextProcessorCallable = t.Callable[[], dict[str, t.Any]] L59-59
+flask/src/flask/typing.py#20 code TeardownCallable = ( L60-63
+  flask/src/flask/typing.py#21 text t.Callable[[BaseException | None], None] L61-62
+flask/src/flask/typing.py#22 code TemplateContextProcessorCallable = ( L64-66
+  flask/src/flask/typing.py#23 text t.Callable[[], dict[str, t.Any]] | t.Callable[[], t.Awaitable[dict[str, t.Any]]] L65-65
+flask/src/flask/typing.py#24 code TemplateFilterCallable = t.Callable[..., t.Any] L67-71
+flask/src/flask/typing.py#25 code ErrorHandlerCallable = ( L73-82 // This should take Exception, but that either breaks typing the argument with a specific exception, or decorating multiple times with different exceptions (and using a union type on the argument).
+  flask/src/flask/typing.py#26 text t.Callable[[t.Any], ResponseReturnValue] L80-81
+flask/src/flask/typing.py#27 code RouteCallable = ( L84-87
+  flask/src/flask/typing.py#28 text t.Callable[..., ResponseReturnValue] L85-86
+flask/src/flask/debughelpers.py#1 imports from __future__ import annotations L1-10
+flask/src/flask/debughelpers.py#2 code if t.TYPE_CHECKING: L12-14
+flask/src/flask/debughelpers.py#3 class class UnexpectedUnicodeError(AssertionError, UnicodeError): L17-20 // Raised in places where we want some better error reporting for unexpected unicode or binary data.
+flask/src/flask/debughelpers.py#4 class class DebugFilesKeyError(KeyError, AssertionError): L23-47 // Raised from request.files during debugging.
+  flask/src/flask/debughelpers.py#5 fn def __init__(self, request: Request, key: str) -> None: L28-44
+  flask/src/flask/debughelpers.py#6 fn def __str__(self) -> str: L46-47
+flask/src/flask/debughelpers.py#7 class class FormDataRoutingRedirect(AssertionError): L50-78 // This exception is raised in debug mode if a routing redirect would cause the browser to drop the method or body.
+  flask/src/flask/debughelpers.py#8 fn def __init__(self, request: Request) -> None: L57-78
+flask/src/flask/debughelpers.py#9 fn def attach_enctype_error_multidict(request: Request) -> None: L81-104 // Patch ``request.files.__getitem__`` to raise a descriptive error about ``enctype=multipart/form-data``.
+  flask/src/flask/debughelpers.py#10 class class newcls(oldcls): # type: ignore[valid-type, misc] L90-100
+flask/src/flask/debughelpers.py#12 fn def _dump_loader_info(loader: BaseLoader) -> t.Iterator[str]: L107-121
+flask/src/flask/debughelpers.py#13 fn def explain_template_loading_attempts( L124-179 // This should help developers understand what failed
+flask/src/flask/globals.py#1 imports from __future__ import annotations L1-6
+flask/src/flask/globals.py#2 code if t.TYPE_CHECKING: # pragma: no cover L8-13
+flask/src/flask/globals.py#3 code T = t.TypeVar("T", covariant=True) L15-15
+flask/src/flask/globals.py#4 class class ProxyMixin(t.Protocol[T]): L17-18
+flask/src/flask/globals.py#5 code # These subclasses inform type checkers that the proxy objects look like the L20-22
+flask/src/flask/globals.py#6 code (4 items) class AppContextProxy(ProxyMixin[AppContext], AppContext): ... L24-30
+flask/src/flask/globals.py#7 code _no_app_msg = """\ L33-34
+flask/src/flask/globals.py#8 code Attempted to use functionality that expected a current application to be set. To L36-49
+flask/src/flask/globals.py#9 code _no_req_msg = """\ L51-52
+flask/src/flask/globals.py#10 code Attempted to use functionality that expected an active HTTP request. See the L54-62
+flask/src/flask/globals.py#11 fn def __getattr__(name: str) -> t.Any: L65-77
+flask/src/flask/json/tag.py#1 comment """ L1-3
+flask/src/flask/json/tag.py#2 code A compact representation for lossless serialization of non-standard JSON L5-8
+flask/src/flask/json/tag.py#3 code .. autoclass:: TaggedJSONSerializer L10-11
+flask/src/flask/json/tag.py#4 code .. autoclass:: JSONTag L13-14
+flask/src/flask/json/tag.py#5 code Let's see an example that adds support for L16-22
+flask/src/flask/json/tag.py#6 code .. code-block:: python L24-24
+flask/src/flask/json/tag.py#7 code from flask.json.tag import JSONTag L26-26
+flask/src/flask/json/tag.py#8 code class TagOrderedDict(JSONTag): L28-30
+flask/src/flask/json/tag.py#9 code def check(self, value): L32-33
+flask/src/flask/json/tag.py#10 code def to_json(self, value): L35-36
+flask/src/flask/json/tag.py#11 code def to_python(self, value): L38-39
+flask/src/flask/json/tag.py#12 code app.session_interface.serializer.register(TagOrderedDict, index=0) L41-42
+flask/src/flask/json/tag.py#13 imports from __future__ import annotations L44-57
+flask/src/flask/json/tag.py#14 class class JSONTag: L60-90 // Base class for defining type tags for :class:`TaggedJSONSerializer`.
+  flask/src/flask/json/tag.py#15 fn def __init__(self, serializer: TaggedJSONSerializer) -> None: L69-71 // Create a tagger for the given serializer.
+  flask/src/flask/json/tag.py#16 fn def check(self, value: t.Any) -> bool: L73-75 // Check if the given value should be tagged by this tag.
+  flask/src/flask/json/tag.py#17 fn def to_json(self, value: t.Any) -> t.Any: L77-80 // Convert the Python object to an object that is a valid JSON type.
+  flask/src/flask/json/tag.py#18 fn def to_python(self, value: t.Any) -> t.Any: L82-85 // Convert the JSON representation back to the correct type.
+  flask/src/flask/json/tag.py#19 fn def tag(self, value: t.Any) -> dict[str, t.Any]: L87-90 // Convert the value to a valid JSON type and add the tag structure around it.
+flask/src/flask/json/tag.py#20 class class TagDict(JSONTag): L93-116 // Tag for 1-item dicts whose only key matches a registered tag.
+  flask/src/flask/json/tag.py#21 fn def check(self, value: t.Any) -> bool: L103-108
+  flask/src/flask/json/tag.py#22 fn def to_json(self, value: t.Any) -> t.Any: L110-112
+  flask/src/flask/json/tag.py#23 fn def to_python(self, value: t.Any) -> t.Any: L114-116
+flask/src/flask/json/tag.py#24 class class PassDict(JSONTag): L119-130
+  flask/src/flask/json/tag.py#25 fn def check(self, value: t.Any) -> bool: L122-123
+  flask/src/flask/json/tag.py#26 fn def to_json(self, value: t.Any) -> t.Any: L125-128
+flask/src/flask/json/tag.py#27 class class TagTuple(JSONTag): L133-144
+  flask/src/flask/json/tag.py#28 fn def check(self, value: t.Any) -> bool: L137-138
+  flask/src/flask/json/tag.py#29 fn def to_json(self, value: t.Any) -> t.Any: L140-141
+  flask/src/flask/json/tag.py#30 fn def to_python(self, value: t.Any) -> t.Any: L143-144
+flask/src/flask/json/tag.py#31 class class PassList(JSONTag): L147-156
+  flask/src/flask/json/tag.py#32 fn def check(self, value: t.Any) -> bool: L150-151
+  flask/src/flask/json/tag.py#33 fn def to_json(self, value: t.Any) -> t.Any: L153-154
+flask/src/flask/json/tag.py#34 class class TagBytes(JSONTag): L159-170
+  flask/src/flask/json/tag.py#35 fn def check(self, value: t.Any) -> bool: L163-164
+  flask/src/flask/json/tag.py#36 fn def to_json(self, value: t.Any) -> t.Any: L166-167
+  flask/src/flask/json/tag.py#37 fn def to_python(self, value: t.Any) -> t.Any: L169-170
+flask/src/flask/json/tag.py#38 class class TagMarkup(JSONTag): L173-188 // Serialize anything matching the :class:`~markupsafe.Markup` API by having a ``__html__`` method to the result of that method.
+  flask/src/flask/json/tag.py#39 fn def check(self, value: t.Any) -> bool: L181-182
+  flask/src/flask/json/tag.py#40 fn def to_json(self, value: t.Any) -> t.Any: L184-185
+  flask/src/flask/json/tag.py#41 fn def to_python(self, value: t.Any) -> t.Any: L187-188
+flask/src/flask/json/tag.py#42 class class TagUUID(JSONTag): L191-202
+  flask/src/flask/json/tag.py#43 fn def check(self, value: t.Any) -> bool: L195-196
+  flask/src/flask/json/tag.py#44 fn def to_json(self, value: t.Any) -> t.Any: L198-199
+  flask/src/flask/json/tag.py#45 fn def to_python(self, value: t.Any) -> t.Any: L201-202
+flask/src/flask/json/tag.py#46 class class TagDateTime(JSONTag): L205-216
+  flask/src/flask/json/tag.py#47 fn def check(self, value: t.Any) -> bool: L209-210
+  flask/src/flask/json/tag.py#48 fn def to_json(self, value: t.Any) -> t.Any: L212-213
+  flask/src/flask/json/tag.py#49 fn def to_python(self, value: t.Any) -> t.Any: L215-216
+flask/src/flask/json/tag.py#50 class class TaggedJSONSerializer: L219-327 // Serializer that uses a tag system to compactly represent objects that are not JSON types.
+  flask/src/flask/json/tag.py#51 fn def __init__(self) -> None: L249-254
+  flask/src/flask/json/tag.py#52 fn def register( L256-287 // Register a new tag with this serializer.
+  flask/src/flask/json/tag.py#53 fn def tag(self, value: t.Any) -> t.Any: L289-295 // Convert a value to a tagged representation if necessary.
+  flask/src/flask/json/tag.py#54 fn def untag(self, value: dict[str, t.Any]) -> t.Any: L297-307 // Convert a tagged representation back to the original type.
+  flask/src/flask/json/tag.py#55 fn def _untag_scan(self, value: t.Any) -> t.Any: L309-319
+  flask/src/flask/json/tag.py#56 fn def dumps(self, value: t.Any) -> str: L321-323 // Tag the value and dump it to a compact JSON string.
+  flask/src/flask/json/tag.py#57 fn def loads(self, value: str) -> t.Any: L325-327 // Load data from a JSON string and deserialized any tagged objects.

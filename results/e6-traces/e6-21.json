@@ -1,0 +1,58 @@
+{
+ "qid": "e6-21",
+ "split": "test",
+ "type": "where",
+ "query": "Where is ColorError defined?",
+ "gt": "ripgrep/crates/printer/src/color.rs#8",
+ "tokens": {
+  "outline": 15443.2,
+  "ctags": 8542.5,
+  "first50": 4260.0,
+  "whole": 61731.5
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/searcher/src/lib.rs#4",
+   "ripgrep/crates/printer/src/color.rs#5",
+   "ripgrep/crates/printer/src/color.rs#7",
+   "ripgrep/crates/printer/src/color.rs#6",
+   "ripgrep/crates/printer/src/color.rs#4"
+  ],
+  "ctags": [
+   "ripgrep/crates/printer/src/color.rs#4",
+   "ripgrep/crates/printer/src/color.rs#5",
+   "ripgrep/crates/printer/src/color.rs#6",
+   "ripgrep/crates/printer/src/color.rs#8",
+   "ripgrep/crates/printer/src/color.rs#7"
+  ],
+  "first50": [
+   "ripgrep/crates/printer/src/color.rs#6",
+   "ripgrep/crates/printer/src/color.rs#7",
+   "ripgrep/crates/printer/src/color.rs#4",
+   "ripgrep/crates/printer/src/color.rs#5",
+   "ripgrep/crates/printer/src/color.rs#1"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": false,
+   "3": false,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

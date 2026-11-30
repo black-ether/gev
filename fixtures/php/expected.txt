@@ -1,0 +1,7 @@
+fixtures/php/sample.php  php  31L  tier=treesitter  @80a489
+[1] code <?php                                L1-2
+[2] code namespace Sample;                    L4
+[3] class Parser {                            L6-26   // A tiny parser state holder.
+  [4] method public function __construct(string $src) { L13-15
+  [5] method public function nextToken(): ?string { L17-25   // Return the next token, or null at end of input.
+[6] fn function double(int $n): int {         L28-31   // A plain function.

@@ -1,0 +1,13 @@
+/target/
+fuzz/target/
+fuzz/artifacts/
+**/*.rs.bk
+# NOTE: Cargo.lock is intentionally NOT ignored — pinned deps must reproduce.
+# Keep Cargo.lock committed.
+# Downloaded tool binaries and cloned corpora live on disk under home
+# (persistent across VM resets) but must never be committed:
+# .tmp/tools/ holds ~100M of llama.cpp/ctags downloads, eval/corpus/ ~44M
+# of cloned repos. Added 2026-11-30 during the persistence check.
+.tmp/
+eval/corpus/
+eval/models/

@@ -1,0 +1,13 @@
+fixtures/rust/sample.rs  rust  59L  tier=treesitter  @62d350
+[1] comment // Sample Rust fixture for the P0 tree-sitter smoke test. L1-3
+[2] imports use std::collections::HashMap;    L5
+[3] struct Parser {                           L7-12   // A tiny parser state holder.
+[4] impl Parser {                             L14-31   // Line comment attached to the impl below.
+  [5] fn new(src: String) -> Self {           L16-19   // Create a new parser over `src`.
+  [6] fn next_token(&mut self) -> Option<String> { L21-30
+[7] fn main() {                               L33-40
+[8] trait Parsable {                          L42-46   // A trait for parsing.
+[9] impl Parsable for Parser {                L48-52
+  [10] fn parse(&mut self) -> Option<String> { L49-51
+[11] mod helpers {                            L54-59
+  [12] fn double(n: i32) -> i32 {             L55-58   // Double a number.

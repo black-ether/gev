@@ -1,0 +1,58 @@
+{
+ "qid": "e6-25",
+ "split": "test",
+ "type": "where",
+ "query": "Where is TestGitignoreNegation defined?",
+ "gt": "task/task_test.go#73",
+ "tokens": {
+  "outline": 6209.2,
+  "ctags": 3204.0,
+  "first50": 2375.5,
+  "whole": 31048.0
+ },
+ "top": {
+  "outline": [
+   "task/task_test.go#73",
+   "task/task_test.go#75",
+   "task/task_test.go#74",
+   "task/task_test.go#76",
+   "task/task_test.go#77"
+  ],
+  "ctags": [
+   "task/task_test.go#73",
+   "task/errors/errors.go#9",
+   "task/task_test.go#69",
+   "task/task_test.go#70",
+   "task/task_test.go#72"
+  ],
+  "first50": [
+   "task/internal/fingerprint/fingerprinter_test.go#3",
+   "task/internal/fingerprint/fingerprinter_test.go#4",
+   "task/task_test.go#5",
+   "task/task_test.go#1",
+   "task/internal/refs/refs_test.go#1"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

@@ -1,0 +1,27 @@
+id = "go"
+language = "Go"
+extensions = ["go"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+block_style = "braces"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "`"
+close = "`"
+multiline = true
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*func\s+(?:\([^)]*\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "type"
+pattern = '^\s*type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b'
+name_group = "name"

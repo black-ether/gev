@@ -1,0 +1,58 @@
+{
+ "qid": "e6-04",
+ "split": "dev",
+ "type": "where",
+ "query": "Where is CommandReaderBuilder defined?",
+ "gt": "ripgrep/crates/cli/src/process.rs#19",
+ "tokens": {
+  "outline": 18915.5,
+  "ctags": 10763.5,
+  "first50": 3496.0,
+  "whole": 86719.5
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/cli/src/process.rs#19",
+   "ripgrep/crates/cli/src/process.rs#18",
+   "ripgrep/crates/cli/src/process.rs#20",
+   "ripgrep/crates/cli/src/process.rs#25",
+   "ripgrep/crates/cli/src/process.rs#22"
+  ],
+  "ctags": [
+   "ripgrep/crates/cli/src/process.rs#18",
+   "ripgrep/crates/cli/src/process.rs#19",
+   "ripgrep/crates/cli/src/process.rs#24",
+   "ripgrep/crates/cli/src/process.rs#25",
+   "ripgrep/crates/cli/src/process.rs#28"
+  ],
+  "first50": [
+   "ripgrep/crates/cli/src/decompress.rs#1",
+   "ripgrep/crates/cli/src/process.rs#11",
+   "ripgrep/crates/cli/src/process.rs#6",
+   "ripgrep/crates/cli/src/process.rs#12",
+   "ripgrep/crates/printer/src/standard.rs#2"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

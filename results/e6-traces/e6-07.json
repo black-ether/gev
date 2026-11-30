@@ -1,0 +1,58 @@
+{
+ "qid": "e6-07",
+ "split": "dev",
+ "type": "where",
+ "query": "Where is __call__ defined?",
+ "gt": "flask/src/flask/app.py#46",
+ "tokens": {
+  "outline": 7876.5,
+  "ctags": 4319.5,
+  "first50": 2728.2,
+  "whole": 30396.5
+ },
+ "top": {
+  "outline": [
+   "flask/src/flask/app.py#40",
+   "flask/src/flask/app.py#46",
+   "flask/src/flask/app.py#7",
+   "flask/src/flask/app.py#9",
+   "flask/tests/test_blueprints.py#79"
+  ],
+  "ctags": [
+   "flask/src/flask/app.py#46",
+   "flask/tests/test_blueprints.py#79",
+   "flask/tests/test_blueprints.py#84",
+   "flask/tests/test_blueprints.py#86",
+   "flask/tests/test_blueprints.py#88"
+  ],
+  "first50": [
+   "flask/src/flask/debughelpers.py#3",
+   "flask/tests/test_blueprints.py#7",
+   "flask/src/flask/typing.py#6",
+   "flask/src/flask/typing.py#13",
+   "flask/src/flask/typing.py#5"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

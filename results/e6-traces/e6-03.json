@@ -1,0 +1,58 @@
+{
+ "qid": "e6-03",
+ "split": "dev",
+ "type": "how",
+ "query": "How does Redis pick a victim key when memory is full?",
+ "gt": "redis/src/evict.c#29",
+ "tokens": {
+  "outline": 8247.2,
+  "ctags": 3266.2,
+  "first50": 4390.8,
+  "whole": 43235.2
+ },
+ "top": {
+  "outline": [
+   "redis/tests/modules/reply.c#6",
+   "redis/src/rio.c#48",
+   "redis/src/geo.c#29",
+   "redis/src/evict.c#30",
+   "redis/src/evict.c#23"
+  ],
+  "ctags": [
+   "redis/src/evict.c#5",
+   "redis/src/evict.c#21",
+   "redis/src/evict.c#24",
+   "redis/src/evict.c#27",
+   "redis/src/config.h#7"
+  ],
+  "first50": [
+   "redis/src/evict.c#4",
+   "redis/tests/modules/keyspecs.c#3",
+   "redis/tests/modules/reply.c#6",
+   "redis/tests/modules/keyspecs.c#6",
+   "redis/src/evict.c#5"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

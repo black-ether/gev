@@ -1,0 +1,27 @@
+id = "shell"
+language = "Shell"
+extensions = ["sh", "bash", "zsh", "fish"]
+line_comment = "#"
+heredoc = true
+block_style = "end-keyword"
+end_keywords = ["fi", "done", "esac"]
+block_open_keywords = ["if", "for", "while", "until", "case", "select"]
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*\{?'
+name_group = "name"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*function\s+(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\b'
+name_group = "name"

@@ -1,0 +1,58 @@
+{
+ "qid": "e6-06",
+ "split": "dev",
+ "type": "where",
+ "query": "Where is Suspender defined?",
+ "gt": "preact/compat/test/browser/suspense.test.jsx#362",
+ "tokens": {
+  "outline": 28952.0,
+  "ctags": 1131.2,
+  "first50": 1941.2,
+  "whole": 36872.8
+ },
+ "top": {
+  "outline": [
+   "preact/compat/test/browser/suspense.test.jsx#654",
+   "preact/compat/test/browser/suspense.test.jsx#88",
+   "preact/compat/test/browser/suspense.test.jsx#186",
+   "preact/hooks/test/browser/errorBoundary.test.jsx#72",
+   "preact/compat/test/browser/suspense.test.jsx#122"
+  ],
+  "ctags": [
+   "preact/compat/test/browser/suspense.test.jsx#362",
+   "preact/compat/test/browser/suspense.test.jsx#435",
+   "preact/compat/test/browser/suspense.test.jsx#434",
+   "preact/compat/test/browser/suspense.test.jsx#2",
+   "preact/compat/test/browser/suspense.test.jsx#3"
+  ],
+  "first50": [
+   "preact/config/compat-entries.js#10",
+   "preact/config/compat-entries.js#9",
+   "preact/src/constants.js#2",
+   "preact/compat/test/browser/suspense.test.jsx#1",
+   "preact/compat/test/browser/suspense.test.jsx#2"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

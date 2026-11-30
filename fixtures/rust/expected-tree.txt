@@ -1,0 +1,10 @@
+sample.rs: Sample Rust fixture for the P0 tree-sitter smoke test.
+│  L1-3  Header: Sample Rust fixture for the P0 tree-sitter smoke test.
+│
+├── use std::collections::HashMap;  L5
+├── pub struct Parser { … }         L8
+├── impl Parser { … }               L15 (2 children)
+├── fn main() { … }                 L33
+├── pub trait Parsable { … }        L43
+├── impl Parsable for Parser { … }  L48 (1 child)
+└── mod helpers { … }               L54 (1 child)

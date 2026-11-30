@@ -1,0 +1,16 @@
+Comment tree: pp.ps1 (powershell, 2566 lines)
+
+     1-19 | ├── File: PowerPath.ps1 Purpose: A script for managing command and path bookmarks with conditional execution in PowerShell. Copyright 2025 Black-Ether (JoJo) Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License. T1|0.1 Parameter Definition (6 children) [block 1-82]
+       83 | ├── region T1|0.2 Initial Setup [block 83-84]
+       85 | ├── 1. Import required modules [block 85-92]
+       93 | ├── 2. Initialize global and script variables [block 93-97]
+       98 | ├── endregion [block 98-99]
+      100 | ├── region T1|0.3 Configuration [block 100-101]
+      102 | ├── 0.1| Set Configuration Variables [block 102-109]
+      110 | ├── 0.2 Check for Configuration File |(Validation) [block 110-118]
+      119 | ├── Prepare Default Configuration Object |(Setup)#Config [block 119-129]
+      130 | ├── 0.3| Set Configuration (3 children) [block 130-150]
+      151 | ├── endregion [block 151-152]
+      153 | ├── region T1|1 Parameter Handling [block 153-188]
+      189 | ├── endregion [block 189-190]
+      191 | └── T1|2 Main Command Processing (6 children) [block 191-2566]

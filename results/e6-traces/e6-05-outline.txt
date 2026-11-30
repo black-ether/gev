@@ -1,0 +1,102 @@
+Query: Where is ReverseMerge defined?
+
+task/taskfile/ast/vars.go#1 code package ast L1-1
+task/taskfile/ast/vars.go#2 imports import ( L3-12
+task/taskfile/ast/vars.go#3 type Vars struct { L14-23
+task/taskfile/ast/vars.go#4 fn func NewVars(els ...*VarElement) *Vars { L25-35 // NewVars creates a new instance of Vars and initializes it with the provided set of elements, if any.
+task/taskfile/ast/vars.go#5 method func (vars *Vars) Len() int { L37-45 // Len returns the number of variables in the Vars map.
+task/taskfile/ast/vars.go#6 method func (vars *Vars) Get(key string) (Var, bool) { L47-57 // Get returns the value the the variable with the provided key and a boolean that indicates if the value was found or not.
+task/taskfile/ast/vars.go#7 method func (vars *Vars) Set(key string, value Var) bool { L59-72 // Set sets the value of the variable with the provided key to the provided value.
+task/taskfile/ast/vars.go#8 method func (vars *Vars) All() iter.Seq2[string, Var] { L74-80 // All returns an iterator that loops over all task key-value pairs.
+task/taskfile/ast/vars.go#9 method func (vars *Vars) Keys() iter.Seq[string] { L82-88 // Keys returns an iterator that loops over all task keys.
+task/taskfile/ast/vars.go#10 method func (vars *Vars) Values() iter.Seq[Var] { L90-96 // Values returns an iterator that loops over all task values.
+task/taskfile/ast/vars.go#11 method func (vars *Vars) ToCacheMap() (m map[string]any) { L98-120 // ToCacheMap converts Vars to an unordered map containing only the static variables
+task/taskfile/ast/vars.go#12 method func (vars *Vars) Merge(other *Vars, include *Include) { L122-137 // Merge loops over other and merges it values with the variables in vars.
+task/taskfile/ast/vars.go#13 method func (vars *Vars) ReverseMerge(other *Vars, include *Include) { L139-166 // ReverseMerge merges other variables with the existing variables in vars, but keeps the other variables first in order.
+task/taskfile/ast/vars.go#14 method func (vs *Vars) DeepCopy() *Vars { L168-177
+task/taskfile/ast/vars.go#15 method func (vs *Vars) UnmarshalYAML(node *yaml.Node) error { L179-206
+task/taskfile/http_headers.go#1 code package taskfile L1-1
+task/taskfile/http_headers.go#2 imports import ( L3-14
+task/taskfile/http_headers.go#3 code // HeadersByHost configures HTTP headers per host for remote Taskfiles. L16-18
+task/taskfile/http_headers.go#4 type type headersTransport struct { L20-25
+task/taskfile/http_headers.go#5 method func (t *headersTransport) RoundTrip(req *http.Request) (*http.Response, error) { L27-39
+task/taskfile/http_headers.go#6 method func (node *HTTPNode) clientWithHeaders() (*http.Client, error) { L41-51 // Resolve headers only when downloading, so cached runs need no credentials.
+task/taskfile/http_headers.go#7 fn func withHeaders(client *http.Client, origin *url.URL, headers map[string]string) *http.Client { L53-63
+task/taskfile/http_headers.go#8 fn func resolveHeaders(headersByHost HeadersByHost, host string) (map[string]string, error) { L65-89
+task/taskfile/http_headers.go#9 fn func validateHeaderName(name string) error { L91-97 // Validate names here because ReadContext hides transport errors.
+task/taskfile/http_headers.go#10 fn func hostMatches(pattern, host string) bool { L99-102 // Match the host and port exactly for both headers and trusted hosts.
+task/internal/output/prefixed.go#1 code package output L1-1
+task/internal/output/prefixed.go#2 imports import ( L3-12
+task/internal/output/prefixed.go#3 type type Prefixed struct { L14-19
+task/internal/output/prefixed.go#4 fn func NewPrefixed(logger *logger.Logger) *Prefixed { L21-29
+task/internal/output/prefixed.go#5 method func (p *Prefixed) WrapWriter(stdOut, _ io.Writer, prefix string, _ *templater.Cache) (io.Writer, io.Writer, CloseFunc) { L31-34
+task/internal/output/prefixed.go#6 type type prefixWriter struct { L36-41
+task/internal/output/prefixed.go#7 method func (pw *prefixWriter) Write(p []byte) (int, error) { L43-50
+task/internal/output/prefixed.go#8 method func (pw *prefixWriter) close() error { L52-54
+task/internal/output/prefixed.go#9 method func (pw *prefixWriter) writeOutputLines(force bool) error { L56-75
+task/internal/output/prefixed.go#10 code var PrefixColorSequence = []logger.Color{ L77-80
+task/internal/output/prefixed.go#11 method func (pw *prefixWriter) writeLine(line string) error { L82-115
+task/internal/sort/sorter_test.go#1 code package sort L1-1
+task/internal/sort/sorter_test.go#2 imports import ( L3-7
+task/internal/sort/sorter_test.go#3 fn func TestAlphaNumericWithRootTasksFirst_Sort(t *testing.T) { L9-49
+task/internal/sort/sorter_test.go#4 fn func TestAlphaNumeric_Sort(t *testing.T) { L51-81
+task/internal/sort/sorter_test.go#5 fn func TestNoSort_Sort(t *testing.T) { L83-113
+task/internal/sysinfo/uid_win.go#1 comment //go:build windows L1-1
+task/internal/sysinfo/uid_win.go#2 code package sysinfo L3-3
+task/internal/sysinfo/uid_win.go#3 fn func Owner(path string) (int, error) { L5-9 // NOTE: This always returns -1 since there is currently no easy way to get file owner information on Windows.
+task/internal/summary/summary_test.go#1 code package summary_test L1-1
+task/internal/summary/summary_test.go#2 imports import ( L3-13
+task/internal/summary/summary_test.go#3 fn func TestPrintsDependenciesIfPresent(t *testing.T) { L15-30
+task/internal/summary/summary_test.go#4 fn func createDummyLogger() (*bytes.Buffer, logger.Logger) { L32-40
+task/internal/summary/summary_test.go#5 fn func TestDoesNotPrintDependenciesIfMissing(t *testing.T) { L42-53
+task/internal/summary/summary_test.go#6 fn func TestPrintTaskName(t *testing.T) { L55-66
+task/internal/summary/summary_test.go#7 fn func TestPrintTaskCommandsIfPresent(t *testing.T) { L68-86
+task/internal/summary/summary_test.go#8 fn func TestDoesNotPrintCommandIfMissing(t *testing.T) { L88-99
+task/internal/summary/summary_test.go#9 fn func TestLayout(t *testing.T) { L101-119
+task/internal/summary/summary_test.go#10 fn func expectedOutput() string { L121-135
+task/internal/summary/summary_test.go#11 fn func TestPrintDescriptionAsFallback(t *testing.T) { L137-164
+task/internal/summary/summary_test.go#12 fn func TestPrintAllWithSpaces(t *testing.T) { L166-188
+task/internal/fingerprint/fingerprinter_test.go#1 code package fingerprint L1-1
+task/internal/fingerprint/fingerprinter_test.go#2 imports import ( L3-14
+task/internal/fingerprint/fingerprinter_test.go#3 fn func TestFingerprinterUpToDate(t *testing.T) { L16-177 // TruthTable | Status up-to-date | Sources up-to-date | Task is up-to-date | | ----------------- | ------------------ | ------------------ | | not set | not set | false | | not set | true | true | | not set | false | false | | true | not set | true | | true | true | true | | true | false | false | | false | not set | false | | false | true | false | | false | false | false |
+  task/internal/fingerprint/fingerprinter_test.go#4 part 1/2 // TruthTable L16-96
+  task/internal/fingerprint/fingerprinter_test.go#5 part 2/2 expected: true, L97-177
+task/internal/fingerprint/fingerprinter_test.go#6 fn func TestFingerprinterMethodResolution(t *testing.T) { L179-239 // The task's own method wins over the Taskfile default, for the injected variable as much as for the up-to-date check.
+task/internal/fingerprint/fingerprinter_test.go#7 fn func TestFingerprinterInvalidMethod(t *testing.T) { L241-258 // Only the entry points that need a checker reject an invalid method; Kind tolerates it, so that --force runs still compile.
+task/internal/gitignore/pattern_test.go#1 header // Test cases ported from go-git: github.com/go-git/go-git/v5 v5.19.1, L1-4
+task/internal/gitignore/pattern_test.go#2 code package gitignore L6-6
+task/internal/gitignore/pattern_test.go#3 imports import "testing" L8-8
+task/internal/gitignore/pattern_test.go#4 fn func TestParsePattern_Match(t *testing.T) { L10-80
+task/internal/sysinfo/uid.go#1 comment //go:build !windows L1-1
+task/internal/sysinfo/uid.go#2 code package sysinfo L3-3
+task/internal/sysinfo/uid.go#3 imports import ( L5-8
+task/internal/sysinfo/uid.go#4 fn func Owner(path string) (int, error) { L10-22
+task/internal/logger/logger.go#1 code package logger L1-1
+task/internal/logger/logger.go#2 imports import ( L3-17
+task/internal/logger/logger.go#3 code var ( L19-22
+task/internal/logger/logger.go#4 code var ( L24-38
+task/internal/logger/logger.go#5 code type ( L40-43
+task/internal/logger/logger.go#6 fn func None() PrintFunc { L45-49
+task/internal/logger/logger.go#7 fn func Default() PrintFunc { L51-53
+task/internal/logger/logger.go#8 fn func Blue() PrintFunc { L55-57
+task/internal/logger/logger.go#9 fn func Green() PrintFunc { L59-61
+task/internal/logger/logger.go#10 fn func Cyan() PrintFunc { L63-65
+task/internal/logger/logger.go#11 fn func Yellow() PrintFunc { L67-69
+task/internal/logger/logger.go#12 fn func Magenta() PrintFunc { L71-73
+task/internal/logger/logger.go#13 fn func Red() PrintFunc { L75-77
+task/internal/logger/logger.go#14 fn func BrightBlue() PrintFunc { L79-81
+task/internal/logger/logger.go#15 fn func BrightGreen() PrintFunc { L83-85
+task/internal/logger/logger.go#16 fn func BrightCyan() PrintFunc { L87-89
+task/internal/logger/logger.go#17 fn func BrightYellow() PrintFunc { L91-93
+task/internal/logger/logger.go#18 fn func BrightMagenta() PrintFunc { L95-97
+task/internal/logger/logger.go#19 fn func BrightRed() PrintFunc { L99-101
+task/internal/logger/logger.go#20 fn func envColor(name string, defaultColor color.Attribute) []color.Attribute { L103-128
+task/internal/logger/logger.go#21 type type Logger struct { L130-140 // Logger is just a wrapper that prints stuff to STDOUT or STDERR, with optional color.
+task/internal/logger/logger.go#22 method func (l *Logger) Outf(color Color, s string, args ...any) { L142-145 // Outf prints stuff to STDOUT.
+task/internal/logger/logger.go#23 method func (l *Logger) FOutf(w io.Writer, color Color, s string, args ...any) { L147-157 // FOutf prints stuff to the given writer.
+task/internal/logger/logger.go#24 method func (l *Logger) VerboseOutf(color Color, s string, args ...any) { L159-164 // VerboseOutf prints stuff to STDOUT if verbose mode is enabled.
+task/internal/logger/logger.go#25 method func (l *Logger) Errf(color Color, s string, args ...any) { L166-176 // Errf prints stuff to STDERR.
+task/internal/logger/logger.go#26 method func (l *Logger) VerboseErrf(color Color, s string, args ...any) { L178-183 // VerboseErrf prints stuff to STDERR if verbose mode is enabled.
+task/internal/logger/logger.go#27 method func (l *Logger) Warnf(message string, args ...any) { L185-187
+task/internal/logger/logger.go#28 method func (l *Logger) Prompt(color Color, prompt string, defaultValue string, continueValues ...string) error { L189-217
+task/internal/logger/logger.go#29 method func (l *Logger) PrintExperiments() error { L219-230

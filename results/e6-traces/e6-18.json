@@ -1,0 +1,58 @@
+{
+ "qid": "e6-18",
+ "split": "test",
+ "type": "how",
+ "query": "How does Redis rewrite the append-only file in the background?",
+ "gt": "redis/src/aof.c#106",
+ "tokens": {
+  "outline": 8059.8,
+  "ctags": 2686.8,
+  "first50": 4644.0,
+  "whole": 60046.5
+ },
+ "top": {
+  "outline": [
+   "redis/src/aof.c#106",
+   "redis/src/aof.c#45",
+   "redis/src/aof.c#136",
+   "redis/src/aof.c#137",
+   "redis/src/aof.c#103"
+  ],
+  "ctags": [
+   "redis/src/aof.c#106",
+   "redis/src/aof.c#104",
+   "redis/src/aof.c#103",
+   "redis/src/aof.c#61",
+   "redis/src/aof.c#66"
+  ],
+  "first50": [
+   "redis/src/aof.c#3",
+   "redis/src/aof.c#4",
+   "redis/src/redisassert.h#1",
+   "redis/tests/modules/keymeta_notify.c#1",
+   "redis/src/ae_evport.c#4"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

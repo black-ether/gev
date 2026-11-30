@@ -1,0 +1,694 @@
+Query: How does Redis save an RDB snapshot in the background?
+
+redis/src/rdb.c#1 header /* L1-13
+redis/src/rdb.c#2 imports #include "server.h" L15-37
+redis/src/rdb.c#3 code /* This macro is called when the internal RDB structure is corrupt */ L39-42
+redis/src/rdb.c#4 code /* This macro tells if we are in the context of a RESTORE command, and not loading an RDB or AOF. */ L44-46
+redis/src/rdb.c#5 code char* rdbFileBeingLoaded = NULL; /* used for rdb checking on read error */ L48-48
+redis/src/rdb.c#6 code extern int rdbCheckMode; L50-52
+redis/src/rdb.c#7 code #ifdef __GNUC__ L54-56
+redis/src/rdb.c#8 fn void rdbReportError(int corruption_error, int linenum, char *reason, ...) { L57-99
+redis/src/rdb.c#9 fn ssize_t rdbWriteRaw(rio *rdb, void *p, size_t len) { L101-105
+redis/src/rdb.c#10 fn static inline int rdbIsDumpPayload(const rio *rdb) { L107-111
+redis/src/rdb.c#11 fn int rdbSaveType(rio *rdb, unsigned char type) { L113-115
+redis/src/rdb.c#12 fn int rdbLoadType(rio *rdb) { L117-124 // Load a "type" in RDB format, that is a one byte unsigned integer.
+redis/src/rdb.c#13 fn time_t rdbLoadTime(rio *rdb) { L126-135 // This is only used to load old databases stored with the RDB_OPCODE_EXPIRETIME opcode.
+redis/src/rdb.c#14 fn ssize_t rdbSaveSignedInteger(rio *rdb, int64_t val) { L137-141 // Save a signed 64-bit integer in little-endian format.
+redis/src/rdb.c#15 fn int64_t rdbLoadSignedInteger(rio *rdb, int rdbver) { L143-164 // This function loads a signed 64-bit integer from the RDB file.
+redis/src/rdb.c#16 fn ssize_t rdbSaveMillisecondTime(rio *rdb, long long t) { L166-169 // Wrappers for millisecond time - these just call the signed integer functions
+redis/src/rdb.c#17 fn long long rdbLoadMillisecondTime(rio *rdb, int rdbver) { L171-173
+redis/src/rdb.c#18 fn int rdbSaveLen(rio *rdb, uint64_t len) { L175-209 // Saves an encoded length.
+redis/src/rdb.c#19 fn int rdbLoadLenByRef(rio *rdb, int *isencoded, uint64_t *lenptr) { L212-255 // Load an encoded length.
+redis/src/rdb.c#20 fn uint64_t rdbLoadLen(rio *rdb, int *isencoded) { L257-266 // This is like rdbLoadLenByRef() but directly returns the value read from the RDB stream, signaling an error by returning RDB_LENERR (since it is a too large count to be applicable in any Redis data structure).
+redis/src/rdb.c#21 fn int rdbEncodeInteger(long long value, unsigned char *enc) { L268-292 // Encodes the "value" argument as integer when it fits in the supported ranges for encoded types.
+redis/src/rdb.c#22 fn void *rdbLoadIntegerObject(rio *rdb, int enctype, int flags, size_t *lenptr, size_t *usable) { L294-344 // Loads an integer-encoded object with the specified encoding type "enctype".
+redis/src/rdb.c#23 fn int rdbTryIntegerEncoding(char *s, size_t len, unsigned char *enc) { L346-356 // String objects in the form "2391" "-100" without any space and with a range of values that can fit in an 8, 16 or 32 bit signed value can be encoded as integers to save space
+redis/src/rdb.c#24 fn ssize_t rdbSaveLzfBlob(rio *rdb, void *data, size_t compress_len, L358-381
+redis/src/rdb.c#25 fn ssize_t rdbSaveLzfStringObject(rio *rdb, unsigned char *s, size_t len) { L383-399
+redis/src/rdb.c#26 fn void *rdbLoadLzfStringObject(rio *rdb, int flags, size_t *lenptr, size_t *usable) { L401-455 // Load an LZF compressed string in RDB format.
+redis/src/rdb.c#27 fn ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len) { L457-489 // Save a string object as [len][data] on disk.
+redis/src/rdb.c#28 fn ssize_t rdbSaveLongLongAsStringObject(rio *rdb, long long value) { L491-508 // Save a long long value as either an encoded string or a string.
+redis/src/rdb.c#29 fn ssize_t rdbSaveStringObject(rio *rdb, robj *obj) { L510-520 // Like rdbSaveRawString() gets a Redis object instead.
+redis/src/rdb.c#30 fn void *rdbGenericLoadStringObjectUsable(rio *rdb, int flags, size_t *lenptr, size_t *usable) { L522-599 // Load a string object from an RDB file according to flags: RDB_LOAD_NONE (no flags): load an RDB object, unencoded.
+redis/src/rdb.c#31 fn void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr) { L601-603
+redis/src/rdb.c#32 fn robj *rdbLoadStringObject(rio *rdb) { L605-607
+redis/src/rdb.c#33 fn robj *rdbLoadEncodedStringObject(rio *rdb) { L609-611
+redis/src/rdb.c#34 fn ssize_t rdbSaveDoubleValue(rio *rdb, double val) { L613-644 // Save a double value.
+redis/src/rdb.c#35 fn int rdbLoadDoubleValue(rio *rdb, double *val) { L646-662 // For information about double serialization check rdbSaveDoubleValue()
+redis/src/rdb.c#36 fn int rdbSaveBinaryDoubleValue(rio *rdb, double val) { L664-672 // Saves a double for RDB 8 or greater, where IE754 binary64 format is assumed.
+redis/src/rdb.c#37 fn int rdbLoadBinaryDoubleValue(rio *rdb, double *val) { L674-680 // Loads a double from RDB 8 or greater.
+redis/src/rdb.c#38 fn int rdbSaveBinaryFloatValue(rio *rdb, float val) { L682-686 // Like rdbSaveBinaryDoubleValue() but single precision.
+redis/src/rdb.c#39 fn int rdbLoadBinaryFloatValue(rio *rdb, float *val) { L688-693 // Like rdbLoadBinaryDoubleValue() but single precision.
+redis/src/rdb.c#40 fn int rdbSaveObjectType(rio *rdb, robj *o) { L695-770 // Save the object type of object "o".
+redis/src/rdb.c#41 fn int rdbLoadObjectType(rio *rdb) { L772-779 // Use rdbLoadType() to load a TYPE in RDB format, but returns -1 if the type is not specifically a valid Object Type.
+redis/src/rdb.c#42 fn ssize_t rdbSaveStreamPEL(rio *rdb, rax *pel, int nacks) { L781-827 // This helper function serializes a consumer group Pending Entries List (PEL) into the RDB file.
+redis/src/rdb.c#43 fn ssize_t rdbSaveStreamIdmpEntries(rio *rdb, stream *s) { L829-904 // Serialize the IDMP entries for a stream into the RDB file.
+redis/src/rdb.c#44 fn int rdbLoadStreamIdmpEntries(rio *rdb, stream *s) { L906-1032 // Load IDMP entries for a stream from the RDB file.
+redis/src/rdb.c#45 fn size_t rdbSaveStreamConsumers(rio *rdb, streamCG *cg) { L1034-1084 // Serialize the consumers of a stream consumer group into the RDB.
+redis/src/rdb.c#46 fn static ssize_t rdbSaveArrayElement(rio *rdb, uint64_t idx, void *v) { L1086-1121 // Save a Redis object.
+redis/src/rdb.c#47 fn static ssize_t rdbSaveArraySlice(rio *rdb, arSlice *s, uint64_t slice_id, L1123-1148
+redis/src/rdb.c#48 fn static ssize_t rdbSaveBitmapObject(rio *rdb, const robj *o) { L1150-1175 // OBJ_BITMAP persistence (RDB_TYPE_BITMAP): the bitmap's logical byte length, then an RDB string holding CRoaring's 64-bit portable serialization (RoaringFormatSpec, canonical little-endian fields on every architecture).
+redis/src/rdb.c#49 fn static robj *rdbLoadBitmapObject(rio *rdb) { L1177-1211 // Load a RDB_TYPE_BITMAP value.
+redis/src/rdb.c#50 fn ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) { L1213-1799
+  redis/src/rdb.c#51 part 1/4 ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) { L1213-1359
+  redis/src/rdb.c#52 part 2/4 size_t len; L1360-1506
+  redis/src/rdb.c#53 part 3/4 /* save all hash fields */ L1507-1653
+  redis/src/rdb.c#54 part 4/4 /* Save the consumers of this group. */ L1654-1799
+redis/src/rdb.c#55 fn size_t rdbSavedObjectLen(robj *o, robj *key, int dbid) { L1801-1809 // Return the length the object will have on disk if saved with the rdbSaveObject() function.
+redis/src/rdb.c#56 fn int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid) { L1811-1863 // Save a key-value pair, with expire time, type, key, value.
+redis/src/rdb.c#57 fn ssize_t rdbSaveAuxField(rio *rdb, void *key, size_t keylen, void *val, size_t vallen) { L1865-1875 // Save an AUX field.
+redis/src/rdb.c#58 fn ssize_t rdbSaveAuxFieldStrStr(rio *rdb, char *key, char *val) { L1877-1881 // Wrapper for rdbSaveAuxField() used when key/val length can be obtained with strlen().
+redis/src/rdb.c#59 fn ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val) { L1883-1888 // Wrapper for strlen(key) + integer type (up to long long range).
+redis/src/rdb.c#60 fn int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) { L1890-1922 // Save a few default AUX fields with information about the RDB generated.
+redis/src/rdb.c#61 fn ssize_t rdbSaveSingleModuleAux(rio *rdb, int when, moduleType *mt) { L1924-1985
+redis/src/rdb.c#62 fn ssize_t rdbSaveFunctions(rio *rdb) { L1987-2008
+redis/src/rdb.c#63 fn ssize_t rdbSaveHashTemplates(rio *rdb) { L2010-2048 // RDB save path (not DUMP): Save the hash template registry (id -> field names) so REF-encoded hashes, which store only [id][values...], can resolve their fields at load time.
+redis/src/rdb.c#64 fn ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter, unsigned long long *skipped) { L2050-2146
+redis/src/rdb.c#65 fn int rdbSaveRio(int req, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) { L2148-2206 // Produces a dump of the database in RDB format sending it to the specified Redis I/O channel.
+redis/src/rdb.c#66 fn int rdbSaveRioWithEOFMark(int req, rio *rdb, int *error, rdbSaveInfo *rsi) { L2208-2236 // This helper function is only used for diskless replication.
+redis/src/rdb.c#67 fn static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int rdbflags) { L2238-2290
+redis/src/rdb.c#68 fn int rdbSaveToFile(const char *filename) { L2292-2306 // Save DB to the file.
+redis/src/rdb.c#69 fn int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) { L2308-2350 // Save the DB on disk.
+redis/src/rdb.c#70 fn int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) { L2352-2386
+redis/src/rdb.c#71 fn void rdbRemoveTempFile(pid_t childpid, int from_signal) { L2388-2411 // Note that we may call this function in signal handle 'sigShutdownHandler', so we need guarantee all functions we call are async-signal-safe.
+redis/src/rdb.c#72 fn robj *rdbLoadCheckModuleValue(rio *rdb, char *modulename, int null_on_error) { L2413-2467 // This function is called by rdbLoadObject() when the code is in RDB-check mode and we find a module value of type 2 that can be parsed without the need of the actual module.
+redis/src/rdb.c#73 fn int rdbResolveKeyType(rio *rdb, int *type, int dbid, kvSpec *spec) { L2469-2498 // Load object type and optional key metadata (into `spec`) from RDB stream.
+redis/src/rdb.c#74 fn static int _ziplistPairsEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) { L2500-2540 // callback for hashZiplistConvertAndValidateIntegrity.
+redis/src/rdb.c#75 fn int ziplistPairsConvertAndValidateIntegrity(unsigned char *zl, size_t size, unsigned char **lp) { L2542-2562 // Validate the integrity of the data structure while converting it to listpack and storing it at 'lp'.
+redis/src/rdb.c#76 fn static int _ziplistEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) { L2564-2581 // callback for ziplistValidateIntegrity.
+redis/src/rdb.c#77 fn static int _listZiplistEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) { L2583-2601 // callback for ziplistValidateIntegrity.
+redis/src/rdb.c#78 code typedef struct { L2603-2610
+redis/src/rdb.c#79 fn static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *userdata) { L2612-2663 // Validate tuple fields after lpValidateIntegrity checked the entry.
+redis/src/rdb.c#80 fn static int lpValidateIntegrityAndDupsEx(unsigned char *lp, size_t size, L2665-2689 // Validate the integrity of the listpack structure.
+redis/src/rdb.c#81 fn int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int deep, int tuple_len) { L2691-2693
+redis/src/rdb.c#82 comment /* ---- shared SDS-array helpers ---- */ L2695-2695
+redis/src/rdb.c#83 fn static void rdbFreeSdsArray(sds *v, uint64_t count) { L2697-2702 // Free 'count' SDS strings and the array holding them.
+redis/src/rdb.c#84 fn static sds *rdbLoadSdsArray(rio *rdb, uint64_t count, const char *ctx) { L2704-2731 // Load 'count' SDS strings into a fresh array; NULL on failure ('ctx' names it).
+redis/src/rdb.c#85 comment /* ---- RDB file template section (REF-encoded hashes) ---- */ L2733-2733
+redis/src/rdb.c#86 code /* Used during loading, mapping a saved template ID to the loaded template's L2735-2737
+redis/src/rdb.c#87 fn static uint64_t rdbTmplIdHash(const void *key) { L2739-2741
+redis/src/rdb.c#88 fn static int rdbTmplIdCompare(dictCmpCache *cache, const void *k1, const void *k2) { L2743-2746
+redis/src/rdb.c#89 code /* Dict for saved template ID to the loaded template's registry id. */ L2748-2757
+redis/src/rdb.c#90 fn int rdbLoadHashTemplate(rio *rdb) { L2759-2815 // RDB-file load path (not RESTORE): load one hash template record from the RDB template section (one RDB_OPCODE_HASH_TEMPLATE opcode), where templates are stored once by id and REF-encoded hashes reference them.
+redis/src/rdb.c#91 fn static hashTemplate *rdbGetHashTemplateById(uint64_t id) { L2817-2822 // Get template by saved ID (for loading keys).
+redis/src/rdb.c#92 fn void rdbClearHashTemplates(void) { L2824-2834 // Clear RDB template map after load.
+redis/src/rdb.c#93 code /* RDB versions that may hold the compact boundary backlen written by L2836-2839
+redis/src/rdb.c#94 fn static inline unsigned char *rdbUpgradeListpack(unsigned char *lp, size_t *len, int rdbver) { L2841-2848 // Rewrite a listpack just loaded from an RDB of version 'rdbver' in the backlen width the rest of the code reads.
+redis/src/rdb.c#95 comment /* ---- DUMP/RESTORE self-contained payloads ---- */ L2850-2850
+redis/src/rdb.c#96 code /* Converts plain hashes into template-encoded hashes while loading a legacy RDB. L2852-2854
+redis/src/rdb.c#97 fn static unsigned char *rdbLoadTmplLpBlob(rio *rdb, int deep, int rdbver, long long *id_out) { L2856-2891 // Load and validate a TMPL_LP listpack blob whose first entry is a template ID.
+redis/src/rdb.c#98 fn static int rdbCheckTmplLpCount(unsigned char *lp, unsigned long long field_count) { L2893-2901 // A TMPL_LP values listpack must hold one entry per field plus the leading template-id entry.
+redis/src/rdb.c#99 fn static robj *rdbFinalizeTmplLp(unsigned char *lp, hashTemplate *tmpl) { L2903-2915 // Rewrite the leading template-ID entry of 'lp' to tmpl's local id, bump the key ref and wrap the listpack in a TMPL_LP hash object.
+redis/src/rdb.c#100 code /* Field names parsed from a template hash in a RESTORE payload. Either the L2917-2926
+redis/src/rdb.c#101 fn static int rdbLoadTemplateFields(rio *rdb, int deep, int rdbver, rdbTmplFields *out) { L2928-3023 // Read the fields_fmt byte and the field-names section of a template RESTORE payload, filling 'out'.
+redis/src/rdb.c#102 fn static hashTemplate *rdbCreateTemplateFromFields(rdbTmplFields *out) { L3025-3040 // Build the template from parsed fields, called after the values load cleanly.
+redis/src/rdb.c#103 fn static void rdbDiscardTemplateFields(rdbTmplFields *out) { L3042-3048 // Free rdbTmplFields.
+redis/src/rdb.c#104 fn robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *error) L3050-4785 // Load a Redis object of the specified type from the specified file.
+  redis/src/rdb.c#105 part 1/12 /* Load a Redis object of the specified type from the specified file. L3050-3194
+  redis/src/rdb.c#106 part 2/12 rdbReportCorruptRDB("Duplicate set members detected"); L3195-3339
+  redis/src/rdb.c#107 part 3/12 * later when the ziplist is converted to a dict. L3340-3484
+  redis/src/rdb.c#108 part 4/12 } L3485-3629
+  redis/src/rdb.c#109 part 5/12 if (fieldSds == NULL) { L3630-3774
+  redis/src/rdb.c#110 part 6/12 } L3775-3919
+  redis/src/rdb.c#111 part 7/12 o->ptr = NULL; L3920-4064
+  redis/src/rdb.c#112 part 8/12 o->ptr = lp; L4065-4209
+  redis/src/rdb.c#113 part 9/12 /* Insert the key in the radix tree. */ L4210-4353
+  redis/src/rdb.c#114 part 10/12 streamNACK *nack = streamCreateNACK(s, NULL, &nack_id); L4354-4497
+  redis/src/rdb.c#115 part 11/12 } L4498-4641
+  redis/src/rdb.c#116 part 12/12 if (ptr) { L4642-4785
+redis/src/rdb.c#117 fn void startLoading(size_t size, int rdbflags, int async) { L4787-4792 // Mark that we are loading in the global state and setup the fields needed to provide loading stats.
+redis/src/rdb.c#118 fn void loadingSetFlags(char *filename, size_t size, int async) { L4794-4806 // Initialize stats, set loading flags and filename if provided.
+redis/src/rdb.c#119 fn void loadingFireEvent(int rdbflags) { L4808-4818
+redis/src/rdb.c#120 fn void startLoadingFile(size_t size, char* filename, int rdbflags) { L4820-4826 // Mark that we are loading in the global state and setup the fields needed to provide loading stats.
+redis/src/rdb.c#121 fn void loadingAbsProgress(off_t pos) { L4828-4832 // Refresh the absolute loading progress info
+redis/src/rdb.c#122 fn void loadingIncrProgress(off_t size) { L4834-4838 // Refresh the incremental loading progress info
+redis/src/rdb.c#123 fn void updateLoadingFileName(char* filename) { L4840-4843 // Update the file name currently being loaded
+redis/src/rdb.c#124 fn void stopLoading(int success) { L4845-4859 // Loading finished
+redis/src/rdb.c#125 fn void startSaving(int rdbflags) { L4861-4873
+redis/src/rdb.c#126 fn void stopSaving(int success) { L4875-4882
+redis/src/rdb.c#127 fn void rdbLoadProgressCallback(rio *r, const void *buf, size_t len) { L4884-4904 // Track loading progress in order to serve client's from time to time and if needed calculate rdb checksum
+redis/src/rdb.c#128 fn int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx* lib_ctx, int rdbflags, sds *err) { L4906-4947 // Save the given functions_ctx to the rdb.
+redis/src/rdb.c#129 fn int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi) { L4949-4956 // Load an RDB file from the rio stream 'rdb'.
+redis/src/rdb.c#130 fn static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadingCtx *rdb_loading_ctx) { L4958-5387 // Load an RDB file from the rio stream 'rdb'.
+  redis/src/rdb.c#131 part 1/3 /* Load an RDB file from the rio stream 'rdb'. On success C_OK is returned, L4958-5101
+  redis/src/rdb.c#132 part 2/3 } else if (!strcasecmp(auxkey->ptr,"repl-stream-db")) { L5102-5244
+  redis/src/rdb.c#133 part 3/3 /* Check if the key already expired. This function is used when loading L5245-5387
+redis/src/rdb.c#134 fn int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadingCtx *rdb_loading_ctx) { L5389-5411 // Public entry point for all load paths, so the load-time template registry (rdb_tmpls) is always released here regardless of success or failure.
+redis/src/rdb.c#135 fn int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) { L5413-5415
+redis/src/rdb.c#136 code int slotSnapshotSaveRio(int req, rio *rdb, int *error); L5417-5417
+redis/src/rdb.c#137 fn int rdbLoadWithEmptyFunc(char *filename, rdbSaveInfo *rsi, int rdbflags, void (*emptyDbFunc)(void)) { L5419-5482 // Like rdbLoadRio() but takes a filename instead of a rio stream.
+redis/src/rdb.c#138 fn static void backgroundSaveDoneHandlerDisk(int exitcode, int bysignal, time_t save_end) { L5484-5514 // A background saving child (BGSAVE) terminated its work.
+redis/src/rdb.c#139 fn static void backgroundSaveDoneHandlerSocket(int exitcode, int bysignal) { L5516-5544 // A background saving child (BGSAVE) terminated its work.
+redis/src/rdb.c#140 fn void backgroundSaveDoneHandler(int exitcode, int bysignal) { L5546-5571 // When a background RDB saving/transfer terminates, call the right handler.
+redis/src/rdb.c#141 fn void killRDBChild(void) { L5573-5590 // Kill the RDB saving child using SIGUSR1 (so that the parent will know the child did not exit for an error, but because we wanted), and performs the cleanup needed.
+redis/src/rdb.c#142 fn int rdbSaveToSlavesSockets(int req, rdbSaveInfo *rsi) { L5592-5761 // Spawn an RDB child that writes the RDB to the sockets of the slaves that are currently in SLAVE_STATE_WAIT_BGSAVE_START state.
+  redis/src/rdb.c#143 part 1/2 /* Spawn an RDB child that writes the RDB to the sockets of the slaves L5592-5676
+  redis/src/rdb.c#144 part 2/2 /* Disable RDB compression and checksum in the fork child if requested. L5677-5761
+redis/src/rdb.c#145 fn void saveCommand(client *c) { L5763-5778
+redis/src/rdb.c#146 fn void bgsaveCommand(client *c) { L5780-5815 // BGSAVE [SCHEDULE]
+redis/src/rdb.c#147 fn rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) { L5817-5864 // Populate the rdbSaveInfo structure used to persist the replication information inside the RDB file.
+redis/modules/vector-sets/fastjson_test.c#1 comment /* fastjson_test.c - Stress test for fastjson.c L1-6
+redis/modules/vector-sets/fastjson_test.c#2 imports #include <stdio.h> L8-18
+redis/modules/vector-sets/fastjson_test.c#3 code /* Page size constant - typically 4096 or 16k bytes (Apple Silicon). L20-27
+redis/modules/vector-sets/fastjson_test.c#4 code /* Test state tracking */ L29-37
+redis/modules/vector-sets/fastjson_test.c#5 code /* Test metadata for tracking */ L39-46
+redis/modules/vector-sets/fastjson_test.c#6 code /* Forward declarations for test JSON generation */ L48-56
+redis/modules/vector-sets/fastjson_test.c#7 fn static void sigsegv_handler(int sig) { L58-63 // Signal handler for segmentation violations
+redis/modules/vector-sets/fastjson_test.c#8 fn exprtoken *safe_extract_field(const char *json, size_t json_len, L65-75 // Wrapper for jsonExtractField to check for boundary violations
+redis/modules/vector-sets/fastjson_test.c#9 fn void setup_test_memory(void) { L77-105 // Setup two adjacent memory pages - one readable/writable, one inaccessible
+redis/modules/vector-sets/fastjson_test.c#10 fn void cleanup_test_memory(void) { L107-113
+redis/modules/vector-sets/fastjson_test.c#11 fn void generate_random_string(char *buffer, size_t max_len) { L115-124 // Generate random strings with proper escaping for JSON
+redis/modules/vector-sets/fastjson_test.c#12 fn void generate_random_number(char *buffer, size_t max_len) { L126-135 // Generate random numbers as strings
+redis/modules/vector-sets/fastjson_test.c#13 fn void generate_random_field(char *field, size_t *field_len) { L137-141 // Generate a random field name
+redis/modules/vector-sets/fastjson_test.c#14 fn char *generate_random_json(size_t *len, char *field, size_t *field_len, int *has_field) { L143-232 // Generate a random JSON object with fields
+redis/modules/vector-sets/fastjson_test.c#15 fn void corrupt_json(char *json, size_t len) { L234-245 // Corrupt JSON by replacing random characters
+redis/modules/vector-sets/fastjson_test.c#16 fn void run_normal_tests(void) { L247-286 // Run standard parser tests with generated valid JSON
+redis/modules/vector-sets/fastjson_test.c#17 fn void run_corruption_tests(void) { L288-329 // Run tests with corrupted JSON
+redis/modules/vector-sets/fastjson_test.c#18 fn void run_boundary_tests(void) { L331-369 // Run tests at memory boundaries
+redis/modules/vector-sets/fastjson_test.c#19 fn void print_test_summary(void) { L371-384 // Print summary of test results
+redis/modules/vector-sets/fastjson_test.c#20 fn void run_fastjson_test(void) { L386-406 // Entry point for fastjson parser test
+redis/src/script_lua.h#1 header /* L1-8
+redis/src/script_lua.h#2 code #ifndef __SCRIPT_LUA_H_ L10-11
+redis/src/script_lua.h#3 comment /* L13-29
+redis/src/script_lua.h#4 code #include "server.h" L31-35
+redis/src/script_lua.h#5 code #define REGISTRY_RUN_CTX_NAME "__RUN_CTX__" L37-39
+redis/src/script_lua.h#6 struct typedef struct errorInfo { L41-46
+redis/src/script_lua.h#7 code void luaRegisterRedisAPI(lua_State* lua); L48-66
+redis/src/script_lua.h#8 code #endif /* __SCRIPT_LUA_H_ */ L68-68
+redis/src/cluster_legacy.c#1 header /* L1-13
+redis/src/cluster_legacy.c#2 comment /* L15-18
+redis/src/cluster_legacy.c#3 imports #include "server.h" L20-36
+redis/src/cluster_legacy.c#4 code /* A global reference to myself is handy to make code more clear. L38-41
+redis/src/cluster_legacy.c#5 code clusterNode *createClusterNode(char *nodename, int flags); L43-100
+redis/src/cluster_legacy.c#6 fn int getNodeDefaultClientPort(clusterNode *n) { L102-104
+redis/src/cluster_legacy.c#7 fn static inline int getNodeDefaultReplicationPort(clusterNode *n) { L106-108
+redis/src/cluster_legacy.c#8 fn int clusterNodeClientPort(clusterNode *n, int use_tls) { L110-112
+redis/src/cluster_legacy.c#9 fn static inline int defaultClientPort(void) { L114-116
+redis/src/cluster_legacy.c#10 code #define isSlotUnclaimed(slot) \ L118-120
+redis/src/cluster_legacy.c#11 code #define RCVBUF_INIT_LEN 1024 L122-123
+redis/src/cluster_legacy.c#12 code /* Cluster nodes hash table, mapping nodes addresses 1.2.3.4:6379 to L125-135
+redis/src/cluster_legacy.c#13 code /* Cluster re-addition blacklist. This maps node IDs to the time L137-148
+redis/src/cluster_legacy.c#14 code /* Cluster shards hash table, mapping shard id to list of nodes */ L150-159
+redis/src/cluster_legacy.c#15 comment /* Aux fields are introduced in Redis 7.2 to support the persistence L161-167
+redis/src/cluster_legacy.c#16 code /* Aux field setter function prototype L169-175
+redis/src/cluster_legacy.c#17 code typedef int (aux_value_present) (clusterNode* n); L177-177
+redis/src/cluster_legacy.c#18 code typedef struct { L179-184
+redis/src/cluster_legacy.c#19 code /* Assign index to each aux field */ L186-193
+redis/src/cluster_legacy.c#20 code /* Note that L195-204
+redis/src/cluster_legacy.c#21 fn int auxShardIdSetter(clusterNode *n, void *value, int length) { L206-219
+redis/src/cluster_legacy.c#22 fn sds auxShardIdGetter(clusterNode *n, sds s) { L221-223
+redis/src/cluster_legacy.c#23 fn int auxShardIdPresent(clusterNode *n) { L225-227
+redis/src/cluster_legacy.c#24 fn int auxHumanNodenameSetter(clusterNode *n, void *value, int length) { L229-243
+redis/src/cluster_legacy.c#25 fn sds auxHumanNodenameGetter(clusterNode *n, sds s) { L245-247
+redis/src/cluster_legacy.c#26 fn int auxHumanNodenamePresent(clusterNode *n) { L249-251
+redis/src/cluster_legacy.c#27 fn int auxTcpPortSetter(clusterNode *n, void *value, int length) { L253-262
+redis/src/cluster_legacy.c#28 fn sds auxTcpPortGetter(clusterNode *n, sds s) { L264-266
+redis/src/cluster_legacy.c#29 fn int auxTcpPortPresent(clusterNode *n) { L268-270
+redis/src/cluster_legacy.c#30 fn int auxTlsPortSetter(clusterNode *n, void *value, int length) { L272-281
+redis/src/cluster_legacy.c#31 fn sds auxTlsPortGetter(clusterNode *n, sds s) { L283-285
+redis/src/cluster_legacy.c#32 fn int auxTlsPortPresent(clusterNode *n) { L287-289
+redis/src/cluster_legacy.c#33 code /* clusterLink send queue blocks */ L291-296
+redis/src/cluster_legacy.c#34 fn static clusterMsg *getMessageFromSendBlock(clusterMsgSendBlock *msgblock) { L298-301 // Helper function to extract a normal message from a send block.
+redis/src/cluster_legacy.c#35 comment /* ----------------------------------------------------------------------------- L303-305
+redis/src/cluster_legacy.c#36 fn int clusterLoadConfig(char *filename) { L307-671 // Load the cluster config from 'filename'.
+  redis/src/cluster_legacy.c#37 part 1/3 /* Load the cluster config from 'filename'. L307-428
+  redis/src/cluster_legacy.c#38 part 2/3 int field_argc; L429-550
+  redis/src/cluster_legacy.c#39 part 3/3 /* Get master if any. Set the master and populate master's L551-671
+redis/src/cluster_legacy.c#40 fn int clusterSaveConfig(int do_fsync) { L673-748 // Cluster node configuration is exactly the same as CLUSTER NODES output.
+redis/src/cluster_legacy.c#41 fn void clusterSaveConfigOrDie(int do_fsync) { L750-755
+redis/src/cluster_legacy.c#42 fn int clusterLockConfig(char *filename) { L757-812 // Lock the cluster config using flock(), and retain the file descriptor used to acquire the lock so that the file will be locked as long as the process is up.
+redis/src/cluster_legacy.c#43 fn void deriveAnnouncedPorts(int *announced_tcp_port, int *announced_tls_port, L814-830 // Derives our ports to be announced in the cluster bus.
+redis/src/cluster_legacy.c#44 fn void clusterUpdateMyselfFlags(void) { L832-847 // Some flags (currently just the NOFAILOVER flag) may need to be updated in the "myself" node based on the current configuration of the node, that may change at runtime via CONFIG SET.
+redis/src/cluster_legacy.c#45 fn void clusterUpdateMyselfAnnouncedPorts(void) { L850-862 // We want to take myself->port/cport/pport in sync with the cluster-announce-port/cluster-announce-bus-port/cluster-announce-tls-port option.
+redis/src/cluster_legacy.c#46 fn void clusterUpdateMyselfIp(void) { L864-891 // We want to take myself->ip in sync with the cluster-announce-ip option.
+redis/src/cluster_legacy.c#47 fn static void updateAnnouncedHostname(clusterNode *node, char *new) { L893-909 // Update the hostname for the specified node with the provided C string.
+redis/src/cluster_legacy.c#48 fn static void updateAnnouncedHumanNodename(clusterNode *node, char *new) { L911-924
+redis/src/cluster_legacy.c#49 fn static void assignShardIdToNode(clusterNode *node, const char *shard_id, int flag) { L926-931
+redis/src/cluster_legacy.c#50 fn static void updateShardId(clusterNode *node, const char *shard_id) { L933-955
+redis/src/cluster_legacy.c#51 fn void clusterUpdateMyselfHostname(void) { L957-961 // Update my hostname based on server configuration values
+redis/src/cluster_legacy.c#52 fn void clusterUpdateMyselfHumanNodename(void) { L963-966
+redis/src/cluster_legacy.c#53 fn void clusterInit(void) { L968-1050
+redis/src/cluster_legacy.c#54 fn void clusterInitLast(void) { L1052-1074
+redis/src/cluster_legacy.c#55 fn void clusterReset(int hard) { L1076-1159 // Reset a node performing a soft or hard reset: 1) All other nodes are forgotten.
+redis/src/cluster_legacy.c#56 fn static clusterMsgSendBlock *createClusterMsgSendBlock(int type, uint32_t msglen) { L1161-1172 // CLUSTER communication link
+redis/src/cluster_legacy.c#57 fn static void clusterMsgSendBlockDecrRefCount(void *node) { L1174-1182
+redis/src/cluster_legacy.c#58 fn clusterLink *createClusterLink(clusterNode *node) { L1184-1202
+redis/src/cluster_legacy.c#59 fn void freeClusterLink(clusterLink *link) { L1204-1226 // Free a cluster link, but does not free the associated node of course.
+redis/src/cluster_legacy.c#60 fn void setClusterNodeToInboundClusterLink(clusterNode *node, clusterLink *link) { L1228-1246
+redis/src/cluster_legacy.c#61 fn static void clusterConnAcceptHandler(connection *conn) { L1248-1269
+redis/src/cluster_legacy.c#62 code #define MAX_CLUSTER_ACCEPTS_PER_CALL 1000 L1271-1271
+redis/src/cluster_legacy.c#63 fn void clusterAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L1272-1342
+redis/src/cluster_legacy.c#64 fn unsigned long getClusterConnectionsCount(void) { L1344-1352 // Return the approximated number of sockets we are using in order to take the cluster bus connections.
+redis/src/cluster_legacy.c#65 comment /* ----------------------------------------------------------------------------- L1354-1356
+redis/src/cluster_legacy.c#66 fn clusterNode *createClusterNode(char *nodename, int flags) { L1358-1402 // Create a new cluster node, with the specified flags.
+redis/src/cluster_legacy.c#67 fn int clusterNodeAddFailureReport(clusterNode *failing, clusterNode *sender) { L1404-1437 // This function is called every time we get a failure report from a node.
+redis/src/cluster_legacy.c#68 fn void clusterNodeCleanupFailureReports(clusterNode *node) { L1439-1458 // Remove failure reports that are too old, where too old means reasonably older than the global node timeout.
+redis/src/cluster_legacy.c#69 fn int clusterNodeDelFailureReport(clusterNode *node, clusterNode *sender) { L1460-1489 // Remove the failing report for 'node' if it was previously considered failing by 'sender'.
+redis/src/cluster_legacy.c#70 fn int clusterNodeFailureReportsCount(clusterNode *node) { L1491-1497 // Return the number of external nodes that believe 'node' is failing, not including this node, that may have a PFAIL or FAIL state for this node as well.
+redis/src/cluster_legacy.c#71 fn int clusterNodeRemoveSlave(clusterNode *master, clusterNode *slave) { L1499-1516
+redis/src/cluster_legacy.c#72 fn int clusterNodeAddSlave(clusterNode *master, clusterNode *slave) { L1518-1530
+redis/src/cluster_legacy.c#73 fn int clusterCountNonFailingSlaves(clusterNode *n) { L1532-1538
+redis/src/cluster_legacy.c#74 fn void freeClusterNode(clusterNode *n) { L1540-1566 // Low level cleanup of the node structure.
+redis/src/cluster_legacy.c#75 fn void clusterAddNode(clusterNode *node) { L1568-1576 // Add a node to the nodes hash table
+redis/src/cluster_legacy.c#76 fn void clusterDelNode(clusterNode *delnode) { L1578-1624 // Remove a node from the cluster.
+redis/src/cluster_legacy.c#77 fn clusterNode *clusterLookupNode(const char *name, int length) { L1626-1634 // Node lookup by name
+redis/src/cluster_legacy.c#78 fn const char *clusterGetSecret(size_t *len) { L1636-1642
+redis/src/cluster_legacy.c#79 fn list *clusterGetNodesInMyShard(clusterNode *node) { L1644-1655 // Get all the nodes in my shard.
+redis/src/cluster_legacy.c#80 fn void clusterRenameNode(clusterNode *node, char *newname) { L1657-1673 // This is only used after the handshake.
+redis/src/cluster_legacy.c#81 fn void clusterAddNodeToShard(const char *shard_id, clusterNode *node) { L1675-1689
+redis/src/cluster_legacy.c#82 fn void clusterRemoveNodeFromShard(clusterNode *node) { L1691-1705
+redis/src/cluster_legacy.c#83 comment /* ----------------------------------------------------------------------------- L1707-1709
+redis/src/cluster_legacy.c#84 fn uint64_t clusterGetMaxEpoch(void) { L1711-1726 // Return the greatest configEpoch found in the cluster, or the current epoch if greater than any node configEpoch.
+redis/src/cluster_legacy.c#85 fn int clusterBumpConfigEpochWithoutConsensus(void) { L1728-1776 // If this node epoch is zero or is not already the greatest across the cluster (from the POV of the local configuration), this function will: 1) Generate a new config epoch, incrementing the current epoch.
+redis/src/cluster_legacy.c#86 fn void clusterHandleConfigEpochCollision(clusterNode *sender) { L1778-1841 // This function is called when this node is a master, and we receive from another master a configuration epoch that is equal to our configuration epoch.
+redis/src/cluster_legacy.c#87 comment /* ----------------------------------------------------------------------------- L1843-1863
+redis/src/cluster_legacy.c#88 code #define CLUSTER_BLACKLIST_TTL 60 /* 1 minute. */ L1865-1865
+redis/src/cluster_legacy.c#89 fn void clusterBlacklistCleanup(void) { L1868-1886 // Before of the addNode() or Exists() operations we always remove expired entries from the black list.
+redis/src/cluster_legacy.c#90 fn void clusterBlacklistAddNode(clusterNode *node) { L1888-1902 // Cleanup the blacklist and add a new node ID to the black list.
+redis/src/cluster_legacy.c#91 fn int clusterBlacklistExists(char *nodeid, size_t len) { L1904-1915 // Return non-zero if the specified node ID exists in the blacklist.
+redis/src/cluster_legacy.c#92 comment /* ----------------------------------------------------------------------------- L1917-1919
+redis/src/cluster_legacy.c#93 fn void markNodeAsFailingIfNeeded(clusterNode *node) { L1921-1969 // This function checks if a given node should be marked as FAIL.
+redis/src/cluster_legacy.c#94 fn void clearNodeFailureIfNeeded(clusterNode *node) { L1971-2004 // This function is called only if a node is marked as FAIL, but we are able to reach it again.
+redis/src/cluster_legacy.c#95 fn int clusterHandshakeInProgress(char *ip, int port, int cport) { L2006-2024 // Return true if we already have a node in HANDSHAKE state matching the specified ip address and port number.
+redis/src/cluster_legacy.c#96 fn int clusterStartHandshake(char *ip, int port, int cport) { L2026-2088 // Start a handshake with the specified address if there is not one already in progress.
+redis/src/cluster_legacy.c#97 fn static void getClientPortFromClusterMsg(clusterMsg *hdr, int *tls_port, int *tcp_port) { L2090-2098
+redis/src/cluster_legacy.c#98 fn static void getClientPortFromGossip(clusterMsgDataGossip *g, int *tls_port, int *tcp_port) { L2100-2108
+redis/src/cluster_legacy.c#99 fn char *getCorruptedNodeIdByteString(clusterMsgDataGossip *gossip_msg) { L2110-2125 // Returns a string with the byte representation of the node ID (i.e.
+redis/src/cluster_legacy.c#100 fn int verifyGossipSectionNodeIds(clusterMsgDataGossip *g, uint16_t count) { L2127-2143 // Returns the number of nodes in the gossip with invalid IDs.
+redis/src/cluster_legacy.c#101 fn static int isValidClusterMsgIp(const char *ip) { L2145-2178 // Validates an address field received on the cluster bus, that is hdr->myip or the ip of a gossip entry.
+redis/src/cluster_legacy.c#102 fn void clusterProcessGossipSection(clusterMsg *hdr, clusterLink *link) { L2180-2326 // Process the gossip section of PING or PONG packets.
+redis/src/cluster_legacy.c#103 fn int nodeIp2String(char *buf, clusterLink *link, char *announced_ip) { L2328-2344 // IP -> string conversion.
+redis/src/cluster_legacy.c#104 fn int nodeUpdateAddressIfNeeded(clusterNode *node, clusterLink *link, L2346-2407 // Update the node address to the IP address that can be extracted from link->fd, or if hdr->myip is non empty, to the address the node is announcing us.
+redis/src/cluster_legacy.c#105 fn void clusterSetNodeAsMaster(clusterNode *n) { L2409-2427 // Reconfigure the specified node 'n' as a master.
+redis/src/cluster_legacy.c#106 fn void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots) { L2429-2606 // This function is called when we receive a master configuration via a PING, PONG or UPDATE packet.
+  redis/src/cluster_legacy.c#107 part 1/2 /* This function is called when we receive a master configuration via a L2429-2517
+  redis/src/cluster_legacy.c#108 part 2/2 CLUSTER_TODO_FSYNC_CONFIG); L2518-2606
+redis/src/cluster_legacy.c#109 comment /* Cluster ping extensions. L2608-2615
+redis/src/cluster_legacy.c#110 fn static uint32_t getPingExtLength(clusterMsgPingExt *ext) { L2618-2621 // Returns the length of a given extension
+redis/src/cluster_legacy.c#111 fn static clusterMsgPingExt *getInitialPingExt(clusterMsg *hdr, int count) { L2623-2628 // Returns the initial position of ping extensions.
+redis/src/cluster_legacy.c#112 fn static clusterMsgPingExt *getNextPingExt(clusterMsgPingExt *ext) { L2630-2635 // Given a current ping extension, returns the start of the next extension.
+redis/src/cluster_legacy.c#113 fn uint32_t getAlignedPingExtSize(uint32_t dataSize) { L2637-2641 // All PING extensions must be 8-byte aligned
+redis/src/cluster_legacy.c#114 fn uint32_t getHostnamePingExtSize(void) { L2643-2648
+redis/src/cluster_legacy.c#115 fn uint32_t getHumanNodenamePingExtSize(void) { L2650-2655
+redis/src/cluster_legacy.c#116 fn uint32_t getShardIdPingExtSize(void) { L2657-2659
+redis/src/cluster_legacy.c#117 fn uint32_t getInternalSecretPingExtSize(void) { L2661-2663
+redis/src/cluster_legacy.c#118 fn uint32_t getForgottenNodeExtSize(void) { L2665-2667
+redis/src/cluster_legacy.c#119 fn void *preparePingExt(clusterMsgPingExt *ext, uint16_t type, uint32_t length) { L2669-2673
+redis/src/cluster_legacy.c#120 fn clusterMsgPingExt *nextPingExt(clusterMsgPingExt *ext) { L2675-2677
+redis/src/cluster_legacy.c#121 fn uint32_t writePingExt(clusterMsg *hdr, int gossipcount) { L2679-2774 // 1.
+redis/src/cluster_legacy.c#122 fn void clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link, clusterNode *sender) { L2776-2849 // We previously validated the extensions, so this function just needs to handle the extensions.
+redis/src/cluster_legacy.c#123 fn static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) { L2851-2869
+redis/src/cluster_legacy.c#124 fn int clusterProcessPacket(clusterLink *link) { L2871-3587 // When this function is called, there is a packet to process starting at link->rcvbuf.
+  redis/src/cluster_legacy.c#125 part 1/5 /* When this function is called, there is a packet to process starting L2871-3014
+  redis/src/cluster_legacy.c#126 part 2/5 explen += sizeof(clusterMsgDataPublish) - 8; L3015-3158
+  redis/src/cluster_legacy.c#127 part 3/5 clusterAddNode(node); L3159-3301
+  redis/src/cluster_legacy.c#128 part 4/5 master->configEpoch = senderConfigEpoch; L3302-3444
+  redis/src/cluster_legacy.c#129 part 5/5 /* TODO: instead of exiting the loop send every other L3445-3587
+redis/src/cluster_legacy.c#130 fn void handleLinkIOError(clusterLink *link) { L3589-3597 // This function is called when we detect the link with this node is lost.
+redis/src/cluster_legacy.c#131 fn void clusterWriteHandler(connection *conn) { L3599-3639 // Send the messages queued for the link.
+redis/src/cluster_legacy.c#132 fn void clusterLinkConnectHandler(connection *conn) { L3641-3684 // A connect handler that gets called when a connection to another node gets established.
+redis/src/cluster_legacy.c#133 fn void clusterReadHandler(connection *conn) { L3686-3771 // Read data.
+redis/src/cluster_legacy.c#134 fn void clusterSendMessage(clusterLink *link, clusterMsgSendBlock *msgblock) { L3773-3796 // Put the message block into the link's send queue.
+redis/src/cluster_legacy.c#135 fn void clusterBroadcastMessage(clusterMsgSendBlock *msgblock) { L3798-3817 // Send a message to all the nodes that are part of the cluster having a connected link.
+redis/src/cluster_legacy.c#136 fn static void clusterBuildMessageHdr(clusterMsg *hdr, int type, size_t msglen) { L3819-3885 // Build the message header.
+redis/src/cluster_legacy.c#137 fn void clusterSetGossipEntry(clusterMsg *hdr, int i, clusterNode *n) { L3887-3906 // Set the i-th entry of the gossip section in the message pointed by 'hdr' to the info of the specified node 'n'.
+redis/src/cluster_legacy.c#138 fn void clusterSendPing(clusterLink *link, int type) { L3908-4044 // Send a PING or PONG packet to the specified node, making sure to add enough gossip information.
+redis/src/cluster_legacy.c#139 code /* Send a PONG packet to every connected node that's not in handshake state L4046-4061
+redis/src/cluster_legacy.c#140 fn void clusterBroadcastPong(int target) { L4062-4081
+redis/src/cluster_legacy.c#141 code /* Create a PUBLISH message block. L4083-4089
+redis/src/cluster_legacy.c#142 fn clusterMsgSendBlock *clusterCreatePublishMsgBlock(robj *channel, robj *message, uint16_t type) { L4090-4114
+redis/src/cluster_legacy.c#143 fn void clusterSendFail(char *nodename) { L4116-4131 // Send a FAIL message to all the nodes we are able to contact.
+redis/src/cluster_legacy.c#144 fn void clusterSendUpdate(clusterLink *link, clusterNode *node) { L4133-4154 // Send an UPDATE message to the specified link carrying the specified 'node' slots configuration.
+redis/src/cluster_legacy.c#145 fn void clusterSendModule(clusterLink *link, uint64_t module_id, uint8_t type, L4156-4177 // Send a MODULE message.
+redis/src/cluster_legacy.c#146 fn int clusterSendModuleMessageToTarget(const char *target, uint64_t module_id, uint8_t type, const char *payload, uint32_t len) { L4179-4196 // This function gets a cluster node ID string as target, the same way the nodes addresses are represented in the modules side, resolves the node, and sends the message.
+redis/src/cluster_legacy.c#147 fn void clusterPropagatePublish(robj *channel, robj *message, int sharded) { L4198-4231 // CLUSTER Pub/Sub support If `sharded` is 0: For now we do very little, just propagating [S]PUBLISH messages across the whole cluster.
+redis/src/cluster_legacy.c#148 comment /* ----------------------------------------------------------------------------- L4233-4235
+redis/src/cluster_legacy.c#149 fn void clusterRequestFailoverAuth(void) { L4237-4253 // This function sends a FAILOVER_AUTH_REQUEST message to every node in order to see if there is the quorum for this slave instance to failover its failing master.
+redis/src/cluster_legacy.c#150 fn void clusterSendFailoverAuth(clusterNode *node) { L4255-4264 // Send a FAILOVER_AUTH_ACK message to the specified node.
+redis/src/cluster_legacy.c#151 fn void clusterSendMFStart(clusterNode *node) { L4266-4275 // Send a MFSTART message to the specified node.
+redis/src/cluster_legacy.c#152 fn void clusterSendFailoverAuthIfNeeded(clusterNode *node, clusterMsg *request) { L4277-4379 // Vote for the node asking for our vote if there are the conditions.
+redis/src/cluster_legacy.c#153 fn int clusterGetSlaveRank(void) { L4381-4408 // This function returns the "rank" of this instance, a slave, in the context of its master-slaves ring.
+redis/src/cluster_legacy.c#154 fn void clusterLogCantFailover(int reason) { L4410-4479 // This function is called by clusterHandleSlaveFailover() in order to let the slave log why it is not able to failover.
+redis/src/cluster_legacy.c#155 fn void clusterFailoverReplaceYourMaster(void) { L4481-4518 // This function implements the final part of automatic and manual failovers, where the slave grabs its master's hash slots, and propagates the new configuration.
+redis/src/cluster_legacy.c#156 fn void clusterHandleSlaveFailover(void) { L4520-4697 // This function is called if we are a slave node and our master serving a non-zero amount of hash slots is in FAIL state.
+  redis/src/cluster_legacy.c#157 part 1/2 /* This function is called if we are a slave node and our master serving L4520-4608
+  redis/src/cluster_legacy.c#158 part 2/2 * less updated replication offset, are penalized. */ L4609-4697
+redis/src/cluster_legacy.c#159 comment /* ----------------------------------------------------------------------------- L4699-4705
+redis/src/cluster_legacy.c#160 fn void clusterHandleSlaveMigration(int max_slaves) { L4707-4813 // This function is responsible to decide if this replica should be migrated to a different (orphaned) master.
+redis/src/cluster_legacy.c#161 comment /* ----------------------------------------------------------------------------- L4815-4842
+redis/src/cluster_legacy.c#162 fn void resetManualFailover(void) { L4844-4859 // Reset the manual failover state.
+redis/src/cluster_legacy.c#163 fn void manualFailoverCheckTimeout(void) { L4861-4867 // If a manual failover timed out, abort it.
+redis/src/cluster_legacy.c#164 fn void clusterHandleManualFailover(void) { L4869-4892 // This function is called from the cluster cron function in order to go forward with a manual failover state machine.
+redis/src/cluster_legacy.c#165 comment /* ----------------------------------------------------------------------------- L4894-4896
+redis/src/cluster_legacy.c#166 fn static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t handshake_timeout, mstime_t now) { L4898-4937 // Check if the node is disconnected and re-establish the connection.
+redis/src/cluster_legacy.c#167 fn static void freeClusterLinkOnBufferLimitReached(clusterLink *link) { L4939-4952
+redis/src/cluster_legacy.c#168 fn static void clusterNodeCronFreeLinkOnBufferLimitReached(clusterNode *node) { L4954-4958 // Free outbound link to a node if its send buffer size exceeded limit.
+redis/src/cluster_legacy.c#169 fn void clusterCron(void) { L4960-5165 // This is executed 10 times every second
+  redis/src/cluster_legacy.c#170 part 1/2 /* This is executed 10 times every second */ L4960-5062
+  redis/src/cluster_legacy.c#171 part 2/2 * timeout, reconnect the link: maybe there is a connection L5063-5165
+redis/src/cluster_legacy.c#172 fn void clusterBeforeSleep(void) { L5167-5207 // This function is called before the event handler returns to sleep for events.
+redis/src/cluster_legacy.c#173 fn void clusterDoBeforeSleep(int flags) { L5209-5211
+redis/src/cluster_legacy.c#174 comment /* ----------------------------------------------------------------------------- L5213-5215
+redis/src/cluster_legacy.c#175 fn int bitmapTestBit(unsigned char *bitmap, int pos) { L5217-5223 // Test bit 'pos' in a generic bitmap.
+redis/src/cluster_legacy.c#176 fn void bitmapSetBit(unsigned char *bitmap, int pos) { L5225-5230 // Set the bit at position 'pos' in a bitmap.
+redis/src/cluster_legacy.c#177 fn void bitmapClearBit(unsigned char *bitmap, int pos) { L5232-5237 // Clear the bit at position 'pos' in a bitmap.
+redis/src/cluster_legacy.c#178 fn int clusterMastersHaveSlaves(void) { L5239-5256 // Return non-zero if there is at least one master with slaves in the cluster.
+redis/src/cluster_legacy.c#179 fn int clusterNodeSetSlotBit(clusterNode *n, int slot) { L5258-5281 // Set the slot bit and return the old value.
+redis/src/cluster_legacy.c#180 fn int clusterNodeClearSlotBit(clusterNode *n, int slot) { L5283-5291 // Clear the slot bit and return the old value.
+redis/src/cluster_legacy.c#181 fn int clusterNodeCoversSlot(clusterNode *n, int slot) { L5293-5296 // Return the slot bit from the cluster node structure.
+redis/src/cluster_legacy.c#182 fn static int clusterNotifyTopologyChangedForSingleSlot(int slot) { L5298-5306 // Notify Redis about a topology change affecting a single slot without allocating a slotRangeArray for every call.
+redis/src/cluster_legacy.c#183 fn int clusterAddSlot(clusterNode *n, int slot) { L5308-5322 // Add the specified slot to the list of slots that node 'n' will serve.
+redis/src/cluster_legacy.c#184 fn int clusterDelSlot(int slot) { L5324-5339 // Delete the specified slot marking it as unassigned.
+redis/src/cluster_legacy.c#185 fn int clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node) { L5341-5355 // Transfer slots from `from_node` to `to_node`.
+redis/src/cluster_legacy.c#186 fn int clusterDelNodeSlots(clusterNode *node) { L5357-5369 // Delete all the slots associated with the specified node.
+redis/src/cluster_legacy.c#187 fn void clusterCloseAllSlots(void) { L5371-5378 // Clear the migrating / importing state for all the slots.
+redis/src/cluster_legacy.c#188 comment /* ----------------------------------------------------------------------------- L5380-5382
+redis/src/cluster_legacy.c#189 code /* The following are defines that are only used in the evaluation function L5384-5390
+redis/src/cluster_legacy.c#190 fn void clusterUpdateState(void) { L5392-5491
+redis/src/cluster_legacy.c#191 fn static inline void removeAllNotOwnedShardChannelSubscriptions(void) { L5493-5502 // Remove all the shard channel related information not owned by the current shard.
+redis/src/cluster_legacy.c#192 fn void clusterClaimUnassignedSlots(void) { L5504-5529 // This function is called after the node startup in order to check if there are any slots that we have keys for, but are assigned to no one.
+redis/src/cluster_legacy.c#193 comment /* ----------------------------------------------------------------------------- L5531-5533
+redis/src/cluster_legacy.c#194 fn void clusterSetMaster(clusterNode *n) { L5535-5575 // Set the specified node 'n' as master for this node.
+redis/src/cluster_legacy.c#195 comment /* ----------------------------------------------------------------------------- L5577-5579
+redis/src/cluster_legacy.c#196 struct struct redisNodeFlags { L5581-5584
+redis/src/cluster_legacy.c#197 code static struct redisNodeFlags redisNodeFlagsTable[] = { L5586-5595
+redis/src/cluster_legacy.c#198 fn sds representClusterNodeFlags(sds ci, uint16_t flags) { L5597-5610 // Concatenate the comma separated list of node flags to the given SDS string 'ci'.
+redis/src/cluster_legacy.c#199 fn sds representSlotInfo(sds ci, uint16_t *slot_info_pairs, int slot_info_pairs_count) { L5612-5626 // Concatenate the slot ownership information to the given SDS string 'ci'.
+redis/src/cluster_legacy.c#200 fn sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) { L5628-5726 // Generate a csv-alike representation of the specified cluster node.
+redis/src/cluster_legacy.c#201 fn void clusterGenNodesSlotsInfo(int filter) { L5728-5761 // Generate the slot topology for all nodes and store the string representation in the slots_info struct on the node.
+redis/src/cluster_legacy.c#202 fn void clusterFreeNodesSlotsInfo(clusterNode *n) { L5763-5767
+redis/src/cluster_legacy.c#203 fn sds clusterGenNodesDescription(client *c, int filter, int tls_primary) { L5769-5807 // Generate a csv-alike representation of the nodes we are aware of, including the "myself" node, and return an SDS string containing the representation (it is up to the caller to free it).
+redis/src/cluster_legacy.c#204 fn void addReplyClusterLinkDescription(client *c, clusterLink *link) { L5809-5844 // Add to the output buffer of the given client the description of the given cluster link.
+redis/src/cluster_legacy.c#205 fn void addReplyClusterLinksDescription(client *c) { L5846-5871 // Add to the output buffer of the given client an array of cluster link descriptions, with array entry being a description of a single current cluster link.
+redis/src/cluster_legacy.c#206 comment /* ----------------------------------------------------------------------------- L5873-5875
+redis/src/cluster_legacy.c#207 fn const char *clusterGetMessageTypeString(int type) { L5877-5892
+redis/src/cluster_legacy.c#208 fn int checkSlotAssignmentsOrReply(client *c, unsigned char *slots, int del, int start_slot, int end_slot) { L5894-5910
+redis/src/cluster_legacy.c#209 fn void clusterUpdateSlots(client *c, unsigned char *slots, int del) { L5912-5931
+redis/src/cluster_legacy.c#210 fn int clusterGetShardCount(void) { L5933-5935
+redis/src/cluster_legacy.c#211 fn void *clusterGetShardIterator(void) { L5937-5939
+redis/src/cluster_legacy.c#212 fn void *clusterNextShardHandle(void *shard_iterator) { L5941-5945
+redis/src/cluster_legacy.c#213 fn void clusterFreeShardIterator(void *shard_iterator) { L5947-5949
+redis/src/cluster_legacy.c#214 fn int clusterNodeHasSlotInfo(clusterNode *n) { L5951-5953
+redis/src/cluster_legacy.c#215 fn int clusterNodeSlotInfoCount(clusterNode *n) { L5955-5957
+redis/src/cluster_legacy.c#216 fn uint16_t clusterNodeSlotInfoEntry(clusterNode *n, int idx) { L5959-5961
+redis/src/cluster_legacy.c#217 fn int clusterGetShardNodeCount(void *shard) { L5963-5965
+redis/src/cluster_legacy.c#218 fn void *clusterShardHandleGetNodeIterator(void *shard) { L5967-5971
+redis/src/cluster_legacy.c#219 fn void clusterShardNodeIteratorFree(void *node_iterator) { L5973-5975
+redis/src/cluster_legacy.c#220 fn clusterNode *clusterShardNodeIteratorNext(void *node_iterator) { L5977-5981
+redis/src/cluster_legacy.c#221 fn clusterNode *clusterShardNodeFirst(void *shard) { L5983-5987
+redis/src/cluster_legacy.c#222 fn int clusterNodeTcpPort(clusterNode *node) { L5989-5991
+redis/src/cluster_legacy.c#223 fn int clusterNodeTlsPort(clusterNode *node) { L5993-5995
+redis/src/cluster_legacy.c#224 fn sds genClusterInfoString(void) { L5997-6075
+redis/src/cluster_legacy.c#225 fn int clusterNodeIsMyself(clusterNode *n) { L6077-6079
+redis/src/cluster_legacy.c#226 fn clusterNode *getMyClusterNode(void) { L6081-6083
+redis/src/cluster_legacy.c#227 fn int clusterManualFailoverTimeLimit(void) { L6085-6087
+redis/src/cluster_legacy.c#228 fn int getClusterSize(void) { L6089-6091
+redis/src/cluster_legacy.c#229 fn int getMyShardSlotCount(void) { L6093-6096
+redis/src/cluster_legacy.c#230 fn char **getClusterNodesList(size_t *numnodes) { L6098-6118
+redis/src/cluster_legacy.c#231 fn int clusterNodeIsMaster(clusterNode *n) { L6120-6122
+redis/src/cluster_legacy.c#232 fn int handleDebugClusterCommand(client *c) { L6124-6157
+redis/src/cluster_legacy.c#233 fn int clusterNodePending(clusterNode *node) { L6159-6161
+redis/src/cluster_legacy.c#234 fn char *clusterNodeIp(clusterNode *node) { L6163-6165
+redis/src/cluster_legacy.c#235 fn int clusterNodeIsSlave(clusterNode *node) { L6167-6169
+redis/src/cluster_legacy.c#236 fn clusterNode *clusterNodeGetSlaveof(clusterNode *node) { L6171-6173
+redis/src/cluster_legacy.c#237 fn clusterNode *clusterNodeGetMaster(clusterNode *node) { L6175-6178
+redis/src/cluster_legacy.c#238 fn char *clusterNodeGetName(clusterNode *node) { L6180-6182
+redis/src/cluster_legacy.c#239 fn int clusterNodeTimedOut(clusterNode *node) { L6184-6186
+redis/src/cluster_legacy.c#240 fn int clusterNodeIsFailing(clusterNode *node) { L6188-6190
+redis/src/cluster_legacy.c#241 fn int clusterNodeIsNoFailover(clusterNode *node) { L6192-6194
+redis/src/cluster_legacy.c#242 fn const char **clusterDebugCommandExtendedHelp(void) { L6196-6204
+redis/src/cluster_legacy.c#243 fn char *clusterNodeGetShardId(clusterNode *node) { L6206-6208
+redis/src/cluster_legacy.c#244 fn int clusterCommandSpecial(client *c) { L6210-6677
+  redis/src/cluster_legacy.c#245 part 1/4 int clusterCommandSpecial(client *c) { L6210-6326
+  redis/src/cluster_legacy.c#246 part 2/4 if ((slot = getSlotOrReply(c, c->argv[2])) == -1) return 1; L6327-6443
+  redis/src/cluster_legacy.c#247 part 3/4 * configEpoch collision resolution will fix it assigning L6444-6560
+  redis/src/cluster_legacy.c#248 part 4/4 takeover = 1; L6561-6677
+redis/src/cluster_legacy.c#249 fn const char **clusterCommandExtendedHelp(void) { L6679-6721
+redis/src/cluster_legacy.c#250 fn int clusterNodeNumSlaves(clusterNode *node) { L6723-6725
+redis/src/cluster_legacy.c#251 fn clusterNode *clusterNodeGetSlave(clusterNode *node, int slave_idx) { L6727-6729
+redis/src/cluster_legacy.c#252 fn clusterNode *getMigratingSlotDest(int slot) { L6731-6733
+redis/src/cluster_legacy.c#253 fn clusterNode *getImportingSlotSource(int slot) { L6735-6737
+redis/src/cluster_legacy.c#254 fn int isClusterHealthy(void) { L6739-6741
+redis/src/cluster_legacy.c#255 fn clusterNode *getNodeBySlot(int slot) { L6743-6745
+redis/src/cluster_legacy.c#256 fn char *clusterNodeHostname(clusterNode *node) { L6747-6749
+redis/src/cluster_legacy.c#257 fn long long clusterNodeReplOffset(clusterNode *node) { L6751-6753
+redis/src/cluster_legacy.c#258 fn const char *clusterNodePreferredEndpoint(clusterNode *n) { L6755-6766
+redis/src/cluster_legacy.c#259 fn int clusterAllowFailoverCmd(client *c) { L6768-6775
+redis/src/cluster_legacy.c#260 fn void clusterPromoteSelfToMaster(void) { L6777-6780
+redis/src/cluster_legacy.c#261 fn int clusterAsmOnEvent(const char *task_id, int event, void *arg) { L6782-6816
+redis/tests/modules/subcommands.c#1 imports #include "redismodule.h" L1-1
+redis/tests/modules/subcommands.c#2 code #define UNUSED(V) ((void) V) L3-3
+redis/tests/modules/subcommands.c#3 fn int cmd_set(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L5-10
+redis/tests/modules/subcommands.c#4 fn int cmd_get(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L12-20
+redis/tests/modules/subcommands.c#5 fn int cmd_get_fullname(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L22-29
+redis/tests/modules/subcommands.c#6 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L31-119
+redis/tests/modules/atomicslotmigration.c#1 imports #include "redismodule.h" L1-6
+redis/tests/modules/atomicslotmigration.c#2 code #define MAX_EVENTS 1024 L8-8
+redis/tests/modules/atomicslotmigration.c#3 code /* Log of cluster events. */ L10-12
+redis/tests/modules/atomicslotmigration.c#4 code /* Log of cluster trim events. */ L14-16
+redis/tests/modules/atomicslotmigration.c#5 code /* Log of last deleted key event. */ L18-19
+redis/tests/modules/atomicslotmigration.c#6 code /* Flag to disable trim. */ L21-22
+redis/tests/modules/atomicslotmigration.c#7 code int replicateModuleCommandBegin = 0; /* Enable or disable module command replication at the beginning. */ L24-29
+redis/tests/modules/atomicslotmigration.c#8 fn int replicate_module_command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L31-68 // Enable or disable module command replication.
+redis/tests/modules/atomicslotmigration.c#9 fn int lpush_and_replicate_crossslot_command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L70-84
+redis/tests/modules/atomicslotmigration.c#10 fn int testClusterGetLocalSlotRanges(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L86-110
+redis/tests/modules/atomicslotmigration.c#11 fn int testGetClusterNodeSlotRanges(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L112-140 // Test command for RedisModule_GetClusterNodeSlotRanges
+redis/tests/modules/atomicslotmigration.c#12 fn int slotRangeArrayContains(RedisModuleSlotRangeArray *sra, unsigned int slot) { L142-148 // Helper function to check if a slot range array contains a given slot.
+redis/tests/modules/atomicslotmigration.c#13 fn int sanity(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L150-181 // Sanity check.
+redis/tests/modules/atomicslotmigration.c#14 fn int testClusterCanAccessKeysInSlot(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L183-193 // Command to test RM_ClusterCanAccessKeysInSlot().
+redis/tests/modules/atomicslotmigration.c#15 fn const char *clusterAsmInfoToString(RedisModuleClusterSlotMigrationInfo *info, uint64_t sub) { L195-225 // Generate a string representation of the info struct and subevent.
+redis/tests/modules/atomicslotmigration.c#16 fn const char *clusterTrimInfoToString(RedisModuleClusterSlotMigrationTrimInfo *info, uint64_t sub) { L227-250 // Generate a string representation of the info struct and subevent.
+redis/tests/modules/atomicslotmigration.c#17 fn static void testReplicatingOutsideSlotRange(RedisModuleCtx *ctx, RedisModuleClusterSlotMigrationInfo *info) { L252-267
+redis/tests/modules/atomicslotmigration.c#18 fn static void testReplicatingCrossslotCommand(RedisModuleCtx *ctx) { L269-274
+redis/tests/modules/atomicslotmigration.c#19 fn static void testReplicatingUnknownCommand(RedisModuleCtx *ctx) { L276-281
+redis/tests/modules/atomicslotmigration.c#20 fn static void testNonFatalScenarios(RedisModuleCtx *ctx, RedisModuleClusterSlotMigrationInfo *info) { L283-287
+redis/tests/modules/atomicslotmigration.c#21 fn int disableTrimCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L289-297
+redis/tests/modules/atomicslotmigration.c#22 fn int enableTrimCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L299-306
+redis/tests/modules/atomicslotmigration.c#23 fn int trimInProgressCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L308-314
+redis/tests/modules/atomicslotmigration.c#24 fn void clusterEventCallback(RedisModuleCtx *ctx, RedisModuleEvent e, uint64_t sub, void *data) { L316-368
+redis/tests/modules/atomicslotmigration.c#25 fn int getPendingTrimKeyCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L370-390
+redis/tests/modules/atomicslotmigration.c#26 fn void clusterTrimEventCallback(RedisModuleCtx *ctx, RedisModuleEvent e, uint64_t sub, void *data) { L392-403
+redis/tests/modules/atomicslotmigration.c#27 fn static int keyspaceNotificationTrimmedCallback(RedisModuleCtx *ctx, int type, const char *event, RedisModuleString *key) { L405-422
+redis/tests/modules/atomicslotmigration.c#28 fn static int asmParentSet(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L424-433 // ASM.PARENT SET key value (just proxy to Redis SET)
+redis/tests/modules/atomicslotmigration.c#29 fn int clearEventLog(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L435-450 // Clear both the cluster and trim event logs.
+redis/tests/modules/atomicslotmigration.c#30 fn int getClusterEventLog(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L452-462 // Reply with the cluster event log.
+redis/tests/modules/atomicslotmigration.c#31 fn int getClusterTrimEventLog(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L464-474 // Reply with the cluster trim event log.
+redis/tests/modules/atomicslotmigration.c#32 code /* A keyless command to test module command replication. */ L476-477
+redis/tests/modules/atomicslotmigration.c#33 fn int keylessCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L478-485
+redis/tests/modules/atomicslotmigration.c#34 fn int readkeylessCmdVal(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L486-492
+redis/tests/modules/atomicslotmigration.c#35 fn int subscribeTrimmedEvent(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L494-516
+redis/tests/modules/atomicslotmigration.c#36 fn void keyEventCallback(RedisModuleCtx *ctx, RedisModuleEvent e, uint64_t sub, void *data) { L518-545
+redis/tests/modules/atomicslotmigration.c#37 fn int getLastDeletedKey(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L547-558
+redis/tests/modules/atomicslotmigration.c#38 fn int asmGetCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L560-577
+redis/tests/modules/atomicslotmigration.c#39 fn int resetDatasetCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L579-587 // Wipe the whole dataset via RM_ResetDataset.
+redis/tests/modules/atomicslotmigration.c#40 fn int rdbLoadCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L589-606 // Save the dataset to an internal file and load it back via RM_RdbLoad.
+redis/tests/modules/atomicslotmigration.c#41 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L608-698
+redis/src/t_list.c#1 header /* L1-8
+redis/src/t_list.c#2 imports #include "server.h" L10-11
+redis/src/t_list.c#3 comment /*----------------------------------------------------------------------------- L13-15
+redis/src/t_list.c#4 fn static void listTypeTryConvertListpack(robj *o, robj **argv, int start, int end, L17-56 // Check the length and size of a number of objects that will be added to list to see if we need to convert a listpack to a quicklist.
+redis/src/t_list.c#5 fn static void listTypeTryConvertQuicklist(robj *o, int shrinking, beforeConvertCB fn, void *data) { L58-96 // Check the length and size of a quicklist to see if we need to convert it to listpack.
+redis/src/t_list.c#6 fn static void listTypeTryConversionRaw(robj *o, list_conv_type lct, L98-126 // Check if the list needs to be converted to appropriate encoding due to growing, shrinking or other cases.
+redis/src/t_list.c#7 fn void listTypeTryConversion(robj *o, list_conv_type lct, beforeConvertCB fn, void *data) { L128-132 // This is just a wrapper for listTypeTryConversionRaw() that is able to try conversion without passing 'argv'.
+redis/src/t_list.c#8 fn void listTypeTryConversionAppend(robj *o, robj **argv, int start, int end, L134-140 // This is just a wrapper for listTypeTryConversionRaw() that is able to try conversion before adding elements to the list.
+redis/src/t_list.c#9 fn void listTypePush(robj *subject, robj *value, int where) { L142-170 // The function pushes an element to the specified list object 'subject', at head or tail position as specified by 'where'.
+redis/src/t_list.c#10 fn void *listPopSaver(unsigned char *data, size_t sz) { L172-174
+redis/src/t_list.c#11 fn robj *listTypePop(robj *subject, int where) { L176-203
+redis/src/t_list.c#12 fn unsigned long listTypeLength(const robj *subject) { L205-213
+redis/src/t_list.c#13 fn size_t listTypeAllocSize(const robj *o) { L215-226
+redis/src/t_list.c#14 fn void listTypeInitIterator(listTypeIterator *li, robj *subject, L228-244 // Initialize an iterator at the specified index.
+redis/src/t_list.c#15 fn void listTypeSetIteratorDirection(listTypeIterator *li, listTypeEntry *entry, unsigned char direction) { L246-262 // Sets the direction of an iterator.
+redis/src/t_list.c#16 fn void listTypeResetIterator(listTypeIterator *li) { L264-268 // Clean up the iterator.
+redis/src/t_list.c#17 fn int listTypeNext(listTypeIterator *li, listTypeEntry *entry) { L270-291 // Stores pointer to current the entry in the provided entry structure and advances the position of the iterator.
+redis/src/t_list.c#18 fn unsigned char *listTypeGetValue(listTypeEntry *entry, size_t *vlen, long long *lval) { L293-314 // Get entry value at the current position of the iterator.
+redis/src/t_list.c#19 fn robj *listTypeGet(listTypeEntry *entry) { L316-327 // Return entry or NULL at the current position of the iterator.
+redis/src/t_list.c#20 fn void listTypeInsert(listTypeEntry *entry, robj *value, int where) { L329-349
+redis/src/t_list.c#21 fn void listTypeReplace(listTypeEntry *entry, robj *value) { L351-367 // Replaces entry at the current position of the iterator.
+redis/src/t_list.c#22 fn int listTypeReplaceAtIndex(robj *o, long index, robj *value) { L369-394 // Replace entry at offset 'index' by 'value'.
+redis/src/t_list.c#23 fn int listTypeEqual(listTypeEntry *entry, robj *o, size_t object_len, L396-415 // Compare the given object with the entry at the current position.
+redis/src/t_list.c#24 fn void listTypeDelete(listTypeIterator *iter, listTypeEntry *entry) { L417-440 // Delete the element pointed to.
+redis/src/t_list.c#25 fn robj *listTypeDup(robj *o) { L442-465 // This is a helper function for the COPY command.
+redis/src/t_list.c#26 fn void listTypeDelRange(robj *subject, long start, long count) { L467-476 // Delete a range of elements from the list.
+redis/src/t_list.c#27 comment /*----------------------------------------------------------------------------- L478-480
+redis/src/t_list.c#28 fn void pushGenericCommand(client *c, int where, int xx) { L482-526 // Implements LPUSH/RPUSH/LPUSHX/RPUSHX.
+redis/src/t_list.c#29 fn void lpushCommand(client *c) { L528-531 // LPUSH <key> <element> [<element> ...]
+redis/src/t_list.c#30 fn void rpushCommand(client *c) { L533-536 // RPUSH <key> <element> [<element> ...]
+redis/src/t_list.c#31 fn void lpushxCommand(client *c) { L538-541 // LPUSHX <key> <element> [<element> ...]
+redis/src/t_list.c#32 fn void rpushxCommand(client *c) { L543-546 // RPUSHX <key> <element> [<element> ...]
+redis/src/t_list.c#33 fn void linsertCommand(client *c) { L548-611 // LINSERT <key> (BEFORE|AFTER) <pivot> <element>
+redis/src/t_list.c#34 fn void llenCommand(client *c) { L613-618 // LLEN <key>
+redis/src/t_list.c#35 fn void lindexCommand(client *c) { L620-648 // LINDEX <key> <index>
+redis/src/t_list.c#36 fn void lsetCommand(client *c) { L650-680 // LSET <key> <index> <element>
+redis/src/t_list.c#37 fn void listPopRangeAndReplyWithKey(client *c, robj *o, robj *key, int where, long count, int signal, int *deleted) { L682-712 // A helper function like addListRangeReply, more details see below.
+redis/src/t_list.c#38 fn void addListQuicklistRangeReply(client *c, robj *o, int from, int rangelen, int reverse) { L714-734 // Extracted from `addListRangeReply()` to reply with a quicklist list.
+redis/src/t_list.c#39 fn void addListListpackRangeReply(client *c, robj *o, int from, int rangelen, int reverse) { L736-755 // Extracted from `addListRangeReply()` to reply with a listpack list.
+redis/src/t_list.c#40 fn void addListRangeReply(client *c, robj *o, long start, long end, int reverse) { L757-786 // A helper for replying with a list's range between the inclusive start and end indexes as multi-bulk, with support for negative indexes.
+redis/src/t_list.c#41 fn void listElementsRemoved(client *c, robj *key, int where, robj *o, long count, size_t oldsize, int signal, int *deleted) { L788-816 // A housekeeping helper for list elements popping tasks.
+redis/src/t_list.c#42 fn void popGenericCommand(client *c, int where) { L818-870 // Implements the generic list pop operation for LPOP/RPOP.
+redis/src/t_list.c#43 fn void mpopGenericCommand(client *c, robj **keys, int numkeys, int where, long count) { L872-911 // Like popGenericCommand but work with multiple keys.
+redis/src/t_list.c#44 fn void lpopCommand(client *c) { L913-916 // LPOP <key> [count]
+redis/src/t_list.c#45 fn void rpopCommand(client *c) { L918-921 // RPOP <key> [count]
+redis/src/t_list.c#46 fn void lrangeCommand(client *c) { L923-935 // LRANGE <key> <start> <stop>
+redis/src/t_list.c#47 fn void ltrimCommand(client *c) { L937-996 // LTRIM <key> <start> <stop>
+redis/src/t_list.c#48 fn void lposCommand(client *c) { L998-1112 // LPOS key element [RANK rank] [COUNT num-matches] [MAXLEN len] The "rank" is the position of the match, so if it is 1, the first match is returned, if it is 2 the second match is returned and so forth.
+redis/src/t_list.c#49 fn void lremCommand(client *c) { L1114-1171 // LREM <key> <count> <element>
+redis/src/t_list.c#50 fn void lmoveHandlePush(client *c, robj *dstkey, robj *dstobj, robj *value, L1173-1200
+redis/src/t_list.c#51 fn int getListPositionFromObjectOrReply(client *c, robj *arg, int *position) { L1202-1212
+redis/src/t_list.c#52 fn robj *getStringObjectFromListPosition(int position) { L1214-1221
+redis/src/t_list.c#53 fn void lmoveGenericCommand(client *c, int wherefrom, int whereto) { L1223-1266
+redis/src/t_list.c#54 fn void lmoveCommand(client *c) { L1268-1276 // LMOVE <source> <destination> (LEFT|RIGHT) (LEFT|RIGHT)
+redis/src/t_list.c#55 fn void rpoplpushCommand(client *c) { L1278-1295 // This is the semantic of this command: RPOPLPUSH srclist dstlist: IF LLEN(srclist) > 0 element = RPOP srclist LPUSH dstlist element RETURN element ELSE RETURN nil END END The idea is to be able to get an element from a list in a reliable way since the element is not just returned but pushed against another list as well.
+redis/src/t_list.c#56 fn void blockingPopGenericCommand(client *c, robj **keys, int numkeys, int where, int timeout_idx, long count) { L1297-1372 // Blocking RPOP/LPOP/LMPOP 'numkeys' is the number of keys.
+redis/src/t_list.c#57 fn void blpopCommand(client *c) { L1374-1377 // BLPOP <key> [<key> ...] <timeout>
+redis/src/t_list.c#58 fn void brpopCommand(client *c) { L1379-1382 // BRPOP <key> [<key> ...] <timeout>
+redis/src/t_list.c#59 fn void blmoveGenericCommand(client *c, int wherefrom, int whereto, uint64_t timeout) { L1384-1403
+redis/src/t_list.c#60 fn void blmoveCommand(client *c) { L1405-1416 // BLMOVE <source> <destination> (LEFT|RIGHT) (LEFT|RIGHT) <timeout>
+redis/src/t_list.c#61 fn void brpoplpushCommand(client *c) { L1418-1424 // BRPOPLPUSH <source> <destination> <timeout>
+redis/src/t_list.c#62 fn void lmpopGenericCommand(client *c, int numkeys_idx, int is_block) { L1426-1475 // LMPOP/BLMPOP 'numkeys_idx' parameter position of key number.
+redis/src/t_list.c#63 fn void lmpopCommand(client *c) { L1477-1480 // LMPOP numkeys <key> [<key> ...] (LEFT|RIGHT) [COUNT count]
+redis/src/t_list.c#64 fn void blmpopCommand(client *c) { L1482-1485 // BLMPOP timeout numkeys <key> [<key> ...] (LEFT|RIGHT) [COUNT count]
+redis/src/t_list.c#65 code /* "How many" modes for [B]LMOVEM. */ L1487-1490
+redis/src/t_list.c#66 code /* Destination ordering for [B]LMOVEM. */ L1492-1494
+redis/src/t_list.c#67 fn static int lmovemParseOptions(client *c, int opt_idx, int *mode, long *count, int *ordering) { L1496-1539 // Parse the optional "[<COUNT|EXACTLY> count <OBO|BULK>]" trailer of [B]LMOVEM, starting at argv index 'opt_idx'.
+redis/src/t_list.c#68 fn static void lmovemMoveAndReply(client *c, robj *srckey, kvobj *srcobj, L1541-1647 // Move 'count' elements (count >= 1, and 'srcobj' is known to hold at least 'count' elements) from the source list, popping at 'wherefrom', into the destination list, pushing at 'whereto'.
+redis/src/t_list.c#69 fn void lmovemGenericCommand(client *c, int wherefrom, int whereto, int mode, L1649-1697 // Core of LMOVEM, also reused by BLMOVEM once the source has enough elements.
+redis/src/t_list.c#70 fn void lmovemCommand(client *c) { L1699-1707 // LMOVEM source destination <LEFT|RIGHT> <LEFT|RIGHT> [<COUNT|EXACTLY> count <OBO|BULK>]
+redis/src/t_list.c#71 fn void blmovemGenericCommand(client *c, int wherefrom, int whereto, uint64_t timeout, L1709-1743
+redis/src/t_list.c#72 fn void blmovemCommand(client *c) { L1745-1756 // BLMOVEM source destination <LEFT|RIGHT> <LEFT|RIGHT> timeout [<COUNT|EXACTLY> count <OBO|BULK>]
+redis/src/commands.c#1 code #include "commands.h" L1-2
+redis/src/commands.c#2 text #define MAKE_CMD(name,summary,complexity,since,doc_flags,replaced,deprecated,group,group_enum,history,num_history,tips,num_tips,function,arity,flags,acl,key_specs,key_specs_num,get_keys,numargs) name,summary,complexity,since,doc_flags,replaced,deprecated,group_enum,history,num_history,tips,num_tips,function,arity,flags,acl,key_specs,key_specs_num,get_keys,numargs L4-7
+redis/src/commands.c#3 code #ifdef LOG_REQ_RES L9-13
+redis/src/sparsearray.c#1 header /* L1-13
+redis/src/sparsearray.c#2 imports #include "server.h" L15-17
+redis/src/sparsearray.c#3 comment /****************************************************************************** L19-32
+redis/src/sparsearray.c#4 comment /* ---------------------------------------------------------------------------- L34-36
+redis/src/sparsearray.c#5 code #define ArraySliceSize server.array_slice_size L38-40
+redis/src/sparsearray.c#6 comment /* ---------------------------------------------------------------------------- L42-48
+redis/src/sparsearray.c#7 fn static inline void *arAllocAndTrack(redisArray *ar, size_t size) { L50-55
+redis/src/sparsearray.c#8 fn static inline void *arCallocAndTrack(redisArray *ar, size_t size) { L56-61
+redis/src/sparsearray.c#9 fn static inline void arFreeAndTrack(redisArray *ar, void *ptr) { L62-66
+redis/src/sparsearray.c#10 fn static inline void *arReallocAndTrack(redisArray *ar, void *ptr, size_t size) { L67-72
+redis/src/sparsearray.c#11 fn static inline void arTrackValueIn(redisArray *ar, void *v) { L74-77 // Track a tagged value entering/leaving the array (arString bookkeeping).
+redis/src/sparsearray.c#12 fn static inline void arTrackValueOut(redisArray *ar, void *v) { L78-80
+redis/src/sparsearray.c#13 comment /* ---------------------------------------------------------------------------- L82-84
+redis/src/sparsearray.c#14 fn static inline size_t arStringHeaderSize(size_t len) { L86-88
+redis/src/sparsearray.c#15 fn size_t arStringLen(const void *ptr) { L90-99
+redis/src/sparsearray.c#16 fn const char *arStringData(const void *ptr) { L101-104
+redis/src/sparsearray.c#17 fn static inline size_t arSparseAllocSize(uint32_t cap) { L106-110
+redis/src/sparsearray.c#18 fn static inline size_t arDenseAllocSize(uint32_t winsize) { L112-114
+redis/src/sparsearray.c#19 fn static inline uint32_t arSliceMaxIdx(arSlice *s) { L116-122
+redis/src/sparsearray.c#20 comment /* ---------------------------------------------------------------------------- L124-126
+redis/src/sparsearray.c#21 fn void *arStringNew(const char *s, size_t len) { L128-189 // Allocate a new arString with the given content.
+redis/src/sparsearray.c#22 fn void arStringFree(void *ptr) { L191-194 // Free arString pointer
+redis/src/sparsearray.c#23 fn void *arStringDup(void *ptr) { L196-204 // Duplicate an arString
+redis/src/sparsearray.c#24 fn void arFreePtr(void *v) { L206-212 // Free arString if value is pointer-tagged, otherwise nothing to free, the info is encoded in the pointer itself.
+redis/src/sparsearray.c#25 comment /* ---------------------------------------------------------------------------- L214-216
+redis/src/sparsearray.c#26 fn arSlice *arSliceDenseNew(redisArray *ar, uint32_t rel_idx, uint32_t slice_size) { L218-239 // Create a new dense slice with given rel_idx (index relative to slice base)
+redis/src/sparsearray.c#27 fn void arSparseSetupPointers(arSlice *s) { L241-253 // Sparse slices are a single allocation: the arSlice struct followed by a payload containing offsets[] and values[].
+redis/src/sparsearray.c#28 fn arSlice *arSliceSparseNew(redisArray *ar) { L255-264 // Create a new sparse slice
+redis/src/sparsearray.c#29 fn void arSliceFree(redisArray *ar, arSlice *s) { L266-285 // Free a slice (including all arString values inside).
+redis/src/sparsearray.c#30 fn arSlice *arSliceDenseGrowRight(redisArray *ar, arSlice *s, uint32_t rel_idx, uint32_t slice_size) { L287-337 // Grow dense slice to accommodate rel_idx (right growth)
+redis/src/sparsearray.c#31 fn arSlice *arSliceDenseGrowLeft(redisArray *ar, arSlice *s, uint32_t rel_idx, uint32_t slice_size) { L339-374 // Grow dense slice to accommodate rel_idx (left growth with slack).
+redis/src/sparsearray.c#32 fn arSlice *arSliceDenseGrowIfNeeded(redisArray *ar, arSlice *s, uint32_t rel_idx, uint32_t slice_size) { L376-386 // Grow dense slice if rel_idx is outside the current window.
+redis/src/sparsearray.c#33 fn uint32_t arSparseFindPos(arSlice *s, uint16_t rel_idx, int *found) { L388-404 // Binary search in sparse slice.
+redis/src/sparsearray.c#34 fn arSlice *arSparsePromote(redisArray *ar, arSlice *s, uint32_t slice_size) { L406-451 // Promote sparse slice to dense.
+redis/src/sparsearray.c#35 fn arSlice *arDenseMaybeDemote(redisArray *ar, arSlice *d) { L453-492 // Demote the provided dense slice to a sparse slice, if beneficial.
+redis/src/sparsearray.c#36 fn void arDenseUpdateMaxIdx(arSlice *d, uint32_t deleted_off) { L494-508 // Update max_idx after deletion in dense slice.
+redis/src/sparsearray.c#37 comment /* ---------------------------------------------------------------------------- L510-544
+redis/src/sparsearray.c#38 fn uint32_t arSuperDirFind(redisArray *ar, uint64_t block_id, int *found) { L546-560 // Binary search for block_id in superdir.
+redis/src/sparsearray.c#39 fn arSlice **arSuperDirGetSlot(redisArray *ar, uint64_t slice_id) { L562-572 // Get slice pointer from superdir mode.
+redis/src/sparsearray.c#40 fn arSlice **arSuperDirEnsureSlot(redisArray *ar, uint64_t slice_id) { L574-605 // Ensure block exists in superdir, creating if needed.
+redis/src/sparsearray.c#41 fn arSDirEntry *arSuperDirGetEntry(redisArray *ar, uint64_t slice_id) { L607-615 // Look up the superdir block that contains slice_id.
+redis/src/sparsearray.c#42 fn void arSuperDirRemoveBlock(redisArray *ar, uint32_t pos) { L617-628 // Remove one block entry from superdir at index pos.
+redis/src/sparsearray.c#43 fn void arPromoteToSuperDir(redisArray *ar) { L630-655 // Promote from flat directory to superdir mode.
+redis/src/sparsearray.c#44 fn void arDirGrow(redisArray *ar, uint64_t slice_id) { L657-689 // Grow directory to accommodate slice_id (handles both modes, dense and superdir mode).
+redis/src/sparsearray.c#45 fn void arDirMaybeShrink(redisArray *ar) { L691-707 // Maybe shrink directory after freeing a slice (flat mode only).
+redis/src/sparsearray.c#46 fn void arDirUpdateHighest(redisArray *ar, uint64_t freed_id) { L709-744 // Update dir_highest_used after freeing a slice.
+redis/src/sparsearray.c#47 fn arSlice *arGetSlice(redisArray *ar, uint64_t slice_id) { L746-757 // Get slice pointer by slice_id (which is the logical array-index divided by the elements-per-slice), handling both flat and superdir modes.
+redis/src/sparsearray.c#48 fn void arSetSlice(redisArray *ar, uint64_t slice_id, arSlice *s) { L759-798 // Set slice pointer in the directory.
+redis/src/sparsearray.c#49 comment /* ---------------------------------------------------------------------------- L800-802
+redis/src/sparsearray.c#50 fn int arTryEncodeInt(const char *s, size_t len, void **out) { L804-812 // Try to encode string as immediate integer
+redis/src/sparsearray.c#51 fn int arTryEncodeFloat(const char *s, size_t len, void **out) { L814-906 // Try to encode string as immediate float.
+redis/src/sparsearray.c#52 fn int arFormatFloat(double d, char *buf, size_t bufsize) { L908-924 // Format a float in the canonical string form exposed by arrays.
+redis/src/sparsearray.c#53 fn void *arEncode(const char *s, size_t len) { L926-947 // Encode a string into a tagged value
+redis/src/sparsearray.c#54 fn void *arValueFromRdbInt(int64_t ival) { L949-958
+redis/src/sparsearray.c#55 fn void *arValueFromRdbFloat(double d) { L960-1002
+redis/src/sparsearray.c#56 fn void *arValueFromRdbSmallStr(const char *s, size_t len) { L1004-1007
+redis/src/sparsearray.c#57 fn const char *arDecode(void *v, char *buf, size_t bufsize, size_t *outlen) { L1009-1048 // Decode a tagged value into raw bytes.
+redis/src/sparsearray.c#58 comment /* ---------------------------------------------------------------------------- L1051-1053
+redis/src/sparsearray.c#59 fn redisArray *arNew(void) { L1055-1070 // Create a new empty array
+redis/src/sparsearray.c#60 fn void arFree(redisArray *ar) { L1072-1096 // Free an array and all its contents
+redis/src/sparsearray.c#61 fn static void arSliceDismiss(arSlice *s, int dismiss_values) { L1098-1119 // Dismiss a single slice's memory back to the OS.
+redis/src/sparsearray.c#62 fn void arDismiss(redisArray *ar, size_t size_hint) { L1121-1145 // See dismissObject().
+redis/src/sparsearray.c#63 fn arSlice *arSliceDup(redisArray *dup_ar, arSlice *s) { L1147-1195 // arDup() helper to duplicate a single slice into the duplicated array.
+redis/src/sparsearray.c#64 fn redisArray *arDup(redisArray *ar) { L1197-1246 // Duplicate an array (deep copy)
+redis/src/sparsearray.c#65 comment /* ---------------------------------------------------------------------------- L1248-1250
+redis/src/sparsearray.c#66 fn void *arGet(redisArray *ar, uint64_t idx) { L1252-1277 // Get value at index (returns NULL for empty/missing)
+redis/src/sparsearray.c#67 fn void arSet(redisArray *ar, uint64_t idx, void *v) { L1279-1405 // Set value at index.
+redis/src/sparsearray.c#68 fn int arDel(redisArray *ar, uint64_t idx) { L1407-1465 // Delete value at index.
+redis/src/sparsearray.c#69 comment /* ============================================================================ L1467-1480
+redis/src/sparsearray.c#70 fn uint64_t arDeleteSliceRange(redisArray *ar, uint64_t slice_id, L1482-1582 // Helper: delete elements within a single slice in offset range [del_lo..del_hi].
+redis/src/sparsearray.c#71 fn uint64_t arDeleteRange(redisArray *ar, uint64_t lo, uint64_t hi) { L1584-1730 // Main range delete function: delete all elements in [lo..hi].
+redis/src/sparsearray.c#72 fn void arTruncate(redisArray *ar, uint64_t limit) { L1732-1744 // Truncate array: delete all elements with index >= limit.
+redis/src/sparsearray.c#73 comment /* ---------------------------------------------------------------------------- L1746-1748
+redis/src/sparsearray.c#74 fn uint64_t arCount(redisArray *ar) { L1750-1753 // Get count of non-empty elements
+redis/src/sparsearray.c#75 fn uint64_t arLen(redisArray *ar) { L1755-1763 // Get logical length (max index + 1)
+redis/src/sparsearray.c#76 comment /* ---------------------------------------------------------------------------- L1765-1767
+redis/src/sparsearray.c#77 fn void arMayPromoteToDenseForRangeSet(redisArray *ar, uint64_t lo, uint64_t hi) { L1769-1832 // Pre-promote sparse slices to dense if a range set would overflow them.
+redis/src/sparsearray.c#78 comment /* ---------------------------------------------------------------------------- L1834-1836
+redis/src/sparsearray.c#79 fn static arSlice *arDefragSlice(arSlice *s, unsigned long *work, L1838-1884 // Defrag one slice, fix the slice pointers that point inside its allocation and defrag the heap strings as well.
+redis/src/sparsearray.c#80 fn static redisArray *arDefragTopLevel(redisArray *ar, void *(*defragfn)(void *)) { L1886-1901 // Defrag the array header and the top-level directory object that points to slices.
+redis/src/sparsearray.c#81 fn static inline unsigned long arDefragSuperdirCursor(redisArray *ar, uint32_t bi, uint32_t si) { L1903-1922 // Encode the next superdir scan position as a single cursor.
+redis/src/sparsearray.c#82 fn static void arDefragDecodeSuperdirCursor(redisArray *ar, unsigned long cursor, L1924-1946 // Decode the next superdir scan position stored in the incremental defrag cursor.
+redis/src/sparsearray.c#83 fn redisArray *arDefrag(redisArray *ar, void *(*defragfn)(void *)) { L1948-1974 // Defrag an array that is small enough that we can handle it in a single pass.
+redis/src/sparsearray.c#84 fn unsigned long arDefragIncremental(redisArray **arref, unsigned long cursor, L1976-2080 // Incremental defrag step for arrays.
+redis/modules/vector-sets/expr.c#1 header /* Filtering of objects based on simple expressions. L1-13
+redis/modules/vector-sets/expr.c#2 code #ifdef TEST_MAIN L15-25
+redis/modules/vector-sets/expr.c#3 imports #include <stdio.h> L27-31
+redis/modules/vector-sets/expr.c#4 code #define EXPR_TOKEN_EOF 0 L33-39
+redis/modules/vector-sets/expr.c#5 code #define EXPR_OP_OPAREN 0 /* ( */ L41-58
+redis/modules/vector-sets/expr.c#6 struct typedef struct exprtoken { L60-82 // This structure represents a token in our expression.
+redis/modules/vector-sets/expr.c#7 struct typedef struct exprstack { L84-90 // Simple stack of expr tokens.
+redis/modules/vector-sets/expr.c#8 struct typedef struct exprstate { L92-103
+redis/modules/vector-sets/expr.c#9 code /* Valid operators. */ L105-135
+redis/modules/vector-sets/expr.c#10 code #define EXPR_OP_SPECIALCHARS "+-*%/!()<>=|&" L137-138
+redis/modules/vector-sets/expr.c#11 comment /* ================================ Expr token ============================== */ L140-140
+redis/modules/vector-sets/expr.c#12 fn exprtoken *exprNewToken(int type) { L142-150 // Return an heap allocated token of the specified type, setting the reference count to 1.
+redis/modules/vector-sets/expr.c#13 fn void exprTokenRelease(exprtoken *t) { L152-171 // Generic free token function, can be used to free stack allocated objects (in this case the pointer itself will not be freed) or heap allocated objects.
+redis/modules/vector-sets/expr.c#14 fn void exprTokenRetain(exprtoken *t) { L173-175
+redis/modules/vector-sets/expr.c#15 comment /* ============================== Stack handling ============================ */ L177-177
+redis/modules/vector-sets/expr.c#16 imports #include <stdlib.h> L179-180
+redis/modules/vector-sets/expr.c#17 code #define EXPR_STACK_INITIAL_SIZE 16 L182-182
+redis/modules/vector-sets/expr.c#18 fn void exprStackInit(exprstack *stack) { L184-189 // Initialize a new expression stack.
+redis/modules/vector-sets/expr.c#19 fn void exprStackPush(exprstack *stack, exprtoken *token) { L191-204 // Push a token pointer onto the stack.
+redis/modules/vector-sets/expr.c#20 fn exprtoken *exprStackPop(exprstack *stack) { L206-213 // Pop a token pointer from the stack.
+redis/modules/vector-sets/expr.c#21 fn exprtoken *exprStackPeek(exprstack *stack) { L215-220 // Just return the last element pushed, without consuming it nor altering the reference count.
+redis/modules/vector-sets/expr.c#22 fn void exprStackFree(exprstack *stack) { L222-228 // Free the stack structure state, including the items it contains, that are assumed to be heap allocated.
+redis/modules/vector-sets/expr.c#23 fn void exprStackReset(exprstack *stack) { L230-236 // Just reset the stack removing all the items, but leaving it in a state that makes it still usable for new elements.
+redis/modules/vector-sets/expr.c#24 comment /* =========================== Expression compilation ======================= */ L238-238
+redis/modules/vector-sets/expr.c#25 fn void exprConsumeSpaces(exprstate *es) { L240-242
+redis/modules/vector-sets/expr.c#26 fn exprtoken *exprParseOperatorOrLiteral(exprstate *es) { L244-287 // Parse an operator or a literal (just "null" currently).
+redis/modules/vector-sets/expr.c#27 fn static int is_selector_char(int c) { L289-294 // Valid selector charset.
+redis/modules/vector-sets/expr.c#28 fn exprtoken *exprParseSelector(exprstate *es) { L296-308 // Parse selectors, they start with a dot and can have alphanumerical or few special chars.
+redis/modules/vector-sets/expr.c#29 fn exprtoken *exprParseNumber(exprstate *es) { L310-333
+redis/modules/vector-sets/expr.c#30 fn exprtoken *exprParseString(exprstate *es) { L335-357
+redis/modules/vector-sets/expr.c#31 fn exprtoken *exprParseTuple(exprstate *es) { L359-421 // Parse a tuple of the form [1, "foo", 42].
+redis/modules/vector-sets/expr.c#32 fn void exprFree(exprstate *es) { L423-438 // Deallocate the object returned by exprCompile().
+redis/modules/vector-sets/expr.c#33 fn int exprTokenize(exprstate *es, int *errpos) { L440-494 // Split the provided expression into a stack of tokens.
+redis/modules/vector-sets/expr.c#34 fn int exprGetOpPrecedence(int opcode) { L496-503 // Helper function to get operator precedence from the operator table.
+redis/modules/vector-sets/expr.c#35 fn int exprGetOpArity(int opcode) { L505-512 // Helper function to get operator arity from the operator table.
+redis/modules/vector-sets/expr.c#36 fn int exprProcessOperator(exprstate *es, exprtoken *op, int *stack_items, int *errpos) { L514-586 // Process an operator during compilation.
+redis/modules/vector-sets/expr.c#37 fn exprstate *exprCompile(char *expr, int *errpos) { L588-680 // Compile the expression into a set of push-value and exec-operator that exprRun() can execute.
+redis/modules/vector-sets/expr.c#38 comment /* ============================ Expression execution ======================== */ L682-682
+redis/modules/vector-sets/expr.c#39 fn double exprTokenToNum(exprtoken *t) { L684-699 // Convert a token to its numeric value.
+redis/modules/vector-sets/expr.c#40 fn double exprTokenToBool(exprtoken *t) { L701-712 // Convert object to true/false (0 or 1)
+redis/modules/vector-sets/expr.c#41 fn int exprTokensEqual(exprtoken *a, exprtoken *b) { L714-735 // Compare two tokens.
+redis/modules/vector-sets/expr.c#42 fn int exprTokensStringIn(exprtoken *a, exprtoken *b) { L737-746 // Return true if the string a is a substring of b.
+redis/modules/vector-sets/expr.c#43 imports #include "fastjson.c" // JSON parser implementation used by exprRun(). L748-748
+redis/modules/vector-sets/expr.c#44 fn int exprRun(exprstate *es, char *json, size_t json_len) { L750-882 // Execute the compiled expression program.
+redis/modules/vector-sets/expr.c#45 comment /* ============================ Simple test main ============================ */ L884-884
+redis/modules/vector-sets/expr.c#46 code #ifdef TEST_MAIN L886-887
+redis/modules/vector-sets/expr.c#47 fn void exprPrintToken(exprtoken *t) { L889-916
+redis/modules/vector-sets/expr.c#48 fn void exprPrintStack(exprstack *stack, const char *name) { L918-925
+redis/modules/vector-sets/expr.c#49 fn int main(int argc, char **argv) { L927-958
+redis/modules/vector-sets/expr.c#50 code #endif L959-959

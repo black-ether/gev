@@ -1,0 +1,18 @@
+/home/hatch/workspace/rrg/.tmp/fetch/powerpath/pp.ps1  yaml  2566L  tier=profile  @a9bda9
+[1] comment <#                                L1-3
+[2] comment Copyright 2025 Black-Ether (JoJo) L5
+[3] comment Licensed under the Apache License, Version 2.0 (the "License"); L7-9
+[4] comment http://www.apache.org/licenses/LICENSE-2.0 L11
+[5] code Unless required by applicable law or agreed to in writing, software L13-20
+[6] param param(                              L21-118 (+2)
+[9] code #Prepare Default Configuration Object |(Setup)#Config L119-129
+[10] if if ($configFilePath -and (Test-Path $configFilePath)) { L130-150 (+4)   // 0.3| Set Configuration
+[15] comment #endregion                       L151
+[16] if if ($PSCmdlet.ParameterSetName -eq 'HelpSwitch') { L153-162 (+2)   // region T1|1 Parameter Handling
+[19] if if ($PSCmdlet.ParameterSetName -eq 'Default' -and -not $PSBoundParameters.ContainsKey('Command')) { L163-166
+[20] if if ($PSBoundParameters.ContainsKey('Command') -and $Command -eq 'ls') { L167-169
+[21] if if (-not (Test-Path variable:global:PowerPathSizeCache)) { L170-173
+[22] if if ($Command -eq 'Add' -and $PSCmdlet.ParameterSetName -eq 'AddCommand') { L174-184 (+3)
+[26] if if (($Command -in 'add', 'remove', 'rename') -and (-not ($env:PP_IS_NESTED_RUN -eq 'true'))) { L185-188
+[27] comment #endregion                       L189
+[28] switch switch ($Command.ToLower()) {     L191-2566 (+420)   // T1|2 Main Command Processing

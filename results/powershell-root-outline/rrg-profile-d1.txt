@@ -1,0 +1,10 @@
+/home/hatch/workspace/rrg/.tmp/fetch/powerpath/pp.ps1  yaml  2566L  tier=profile  @a9bda9
+[1] comment <#                                L1-3
+[2] comment Copyright 2025 Black-Ether (JoJo) L5
+[3] comment Licensed under the Apache License, Version 2.0 (the "License"); L7-9
+[4] comment http://www.apache.org/licenses/LICENSE-2.0 L11
+[5] code Unless required by applicable law or agreed to in writing, software L13-20
+[6] param param(                              L21-118
+[7] code #Prepare Default Configuration Object |(Setup)#Config L119-151
+[8] code #region T1|1 Parameter Handling      L153-189
+[9] switch switch ($Command.ToLower()) {      L191-2566 (+30)   // T1|2 Main Command Processing

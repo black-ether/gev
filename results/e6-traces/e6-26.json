@@ -1,0 +1,58 @@
+{
+ "qid": "e6-26",
+ "split": "test",
+ "type": "where",
+ "query": "Where is TestTaskReferencesFingerprintVar defined?",
+ "gt": "task/taskfile/ast/fingerprint_test.go#3",
+ "tokens": {
+  "outline": 3019.8,
+  "ctags": 1728.8,
+  "first50": 2984.0,
+  "whole": 17407.5
+ },
+ "top": {
+  "outline": [
+   "task/taskfile/ast/fingerprint_test.go#3",
+   "task/taskfile/ast/fingerprint_test.go#2",
+   "task/taskfile/ast/fingerprint_test.go#1",
+   "task/taskfile/ast/precondition.go#6",
+   "task/internal/flags/flags.go#8"
+  ],
+  "ctags": [
+   "task/taskfile/ast/fingerprint_test.go#3",
+   "task/taskfile/ast/fingerprint_test.go#1",
+   "task/task.go#14",
+   "task/internal/flags/flags.go#10",
+   "task/watch.go#5"
+  ],
+  "first50": [
+   "task/taskfile/ast/fingerprint_test.go#3",
+   "task/taskfile/ast/platforms_test.go#3",
+   "task/task.go#3",
+   "task/watch.go#2",
+   "task/watch.go#4"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

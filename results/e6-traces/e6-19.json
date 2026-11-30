@@ -1,0 +1,58 @@
+{
+ "qid": "e6-19",
+ "split": "test",
+ "type": "how",
+ "query": "How does ripgrep print a match as JSON?",
+ "gt": "ripgrep/crates/printer/src/json.rs#24",
+ "tokens": {
+  "outline": 17321.5,
+  "ctags": 2150.5,
+  "first50": 3837.2,
+  "whole": 33649.8
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/printer/src/json.rs#59",
+   "ripgrep/crates/printer/src/json.rs#60",
+   "ripgrep/tests/input.rs#19",
+   "ripgrep/tests/input.rs#21",
+   "ripgrep/crates/printer/src/json.rs#13"
+  ],
+  "ctags": [
+   "ripgrep/crates/printer/src/json.rs#59",
+   "ripgrep/crates/core/main.rs#16",
+   "ripgrep/crates/printer/src/json.rs#60",
+   "ripgrep/crates/printer/src/json.rs#34",
+   "ripgrep/crates/printer/src/json.rs#36"
+  ],
+  "first50": [
+   "ripgrep/crates/printer/src/json.rs#1",
+   "ripgrep/crates/printer/src/json.rs#7",
+   "ripgrep/crates/grep/src/lib.rs#1",
+   "ripgrep/crates/grep/src/lib.rs#2",
+   "ripgrep/crates/core/main.rs#5"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "ctags": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

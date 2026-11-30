@@ -1,0 +1,58 @@
+{
+ "qid": "e6-27",
+ "split": "test",
+ "type": "where",
+ "query": "Where is WithFixtureTemplateData defined?",
+ "gt": "task/task_test.go#45",
+ "tokens": {
+  "outline": 7622.2,
+  "ctags": 4269.0,
+  "first50": 3075.5,
+  "whole": 33129.5
+ },
+ "top": {
+  "outline": [
+   "task/task_test.go#45",
+   "task/task_test.go#46",
+   "task/task_test.go#47",
+   "task/task_test.go#48",
+   "task/task_test.go#41"
+  ],
+  "ctags": [
+   "task/task_test.go#45",
+   "task/task_test.go#6",
+   "task/task_test.go#46",
+   "task/task_test.go#41",
+   "task/task_test.go#9"
+  ],
+  "first50": [
+   "task/formatter_test.go#7",
+   "task/task_test.go#6",
+   "task/variables_test.go#4",
+   "task/formatter_test.go#5",
+   "task/taskfile/ast/var.go#4"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

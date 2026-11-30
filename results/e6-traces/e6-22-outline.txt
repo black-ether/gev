@@ -1,0 +1,430 @@
+Query: Where is GlobSetBuilder defined?
+
+ripgrep/crates/globset/src/lib.rs#1 code /*! L1-2
+ripgrep/crates/globset/src/lib.rs#2 code Glob set matching is the process of matching one or more glob patterns against L4-6
+ripgrep/crates/globset/src/lib.rs#3 code * `*.rs` L8-10
+ripgrep/crates/globset/src/lib.rs#4 code and a path `src/bar/baz/foo.rs`, then the set would report the first and third L12-13
+ripgrep/crates/globset/src/lib.rs#5 code # Example: one glob L15-15
+ripgrep/crates/globset/src/lib.rs#6 code This example shows how to match a single glob against a single file path. L17-17
+ripgrep/crates/globset/src/lib.rs#7 code ``` L19-20
+ripgrep/crates/globset/src/lib.rs#8 code let glob = Glob::new("*.rs")?.compile_matcher(); L22-22
+ripgrep/crates/globset/src/lib.rs#9 code assert!(glob.is_match("foo.rs")); L24-28
+ripgrep/crates/globset/src/lib.rs#10 code # Example: configuring a glob matcher L30-30
+ripgrep/crates/globset/src/lib.rs#11 code This example shows how to use a `GlobBuilder` to configure aspects of match L32-33
+ripgrep/crates/globset/src/lib.rs#12 code ``` L35-36
+ripgrep/crates/globset/src/lib.rs#13 code let glob = GlobBuilder::new("*.rs") L38-39
+ripgrep/crates/globset/src/lib.rs#14 code assert!(glob.is_match("foo.rs")); L41-45
+ripgrep/crates/globset/src/lib.rs#15 code # Example: match multiple globs at once L47-47
+ripgrep/crates/globset/src/lib.rs#16 code This example shows how to match multiple glob patterns at once. L49-49
+ripgrep/crates/globset/src/lib.rs#17 code ``` L51-52
+ripgrep/crates/globset/src/lib.rs#18 code let mut builder = GlobSetBuilder::new(); L54-60
+ripgrep/crates/globset/src/lib.rs#19 code assert_eq!(set.matches("src/bar/baz/foo.rs"), vec![0, 2]); L62-64
+ripgrep/crates/globset/src/lib.rs#20 code # Syntax L66-66
+ripgrep/crates/globset/src/lib.rs#21 code Standard Unix-style glob syntax is supported: L68-68
+ripgrep/crates/globset/src/lib.rs#22 code * `?` matches any single character. (If the `literal_separator` option is L70-98
+ripgrep/crates/globset/src/lib.rs#23 code A `GlobBuilder` can be used to prevent wildcards from matching path separators, L100-101
+ripgrep/crates/globset/src/lib.rs#24 code # Crate Features L103-103
+ripgrep/crates/globset/src/lib.rs#25 code This crate includes optional features that can be enabled if necessary. L105-106
+ripgrep/crates/globset/src/lib.rs#26 code The following features are available: L108-108
+ripgrep/crates/globset/src/lib.rs#27 code * **arbitrary** - L110-115
+ripgrep/crates/globset/src/lib.rs#28 code #![deny(missing_docs)] L117-117
+ripgrep/crates/globset/src/lib.rs#29 imports use std::{ L119-141
+ripgrep/crates/globset/src/lib.rs#30 code mod fnv; L143-145
+ripgrep/crates/globset/src/lib.rs#31 code #[cfg(feature = "serde1")] L147-148
+ripgrep/crates/globset/src/lib.rs#32 code #[cfg(feature = "log")] L150-153
+ripgrep/crates/globset/src/lib.rs#33 code #[cfg(not(feature = "log"))] L155-158
+ripgrep/crates/globset/src/lib.rs#34 code /// Represents an error that can occur when parsing a glob pattern. L160-161
+ripgrep/crates/globset/src/lib.rs#35 struct pub struct Error { L162-167
+ripgrep/crates/globset/src/lib.rs#36 code /// The kind of error that can occur when parsing a glob pattern. L169-171
+ripgrep/crates/globset/src/lib.rs#37 enum pub enum ErrorKind { L172-203
+ripgrep/crates/globset/src/lib.rs#38 impl impl std::error::Error for Error { L205-209
+  ripgrep/crates/globset/src/lib.rs#39 fn fn description(&self) -> &str { L206-208
+ripgrep/crates/globset/src/lib.rs#40 impl impl Error { L211-221
+  ripgrep/crates/globset/src/lib.rs#41 fn pub fn glob(&self) -> Option<&str> { L212-215 // Return the glob that caused this error, if one exists.
+  ripgrep/crates/globset/src/lib.rs#42 fn pub fn kind(&self) -> &ErrorKind { L217-220 // Return the kind of this error.
+ripgrep/crates/globset/src/lib.rs#43 impl impl ErrorKind { L223-251
+  ripgrep/crates/globset/src/lib.rs#44 fn fn description(&self) -> &str { L224-250
+ripgrep/crates/globset/src/lib.rs#45 impl impl std::fmt::Display for Error { L253-262
+  ripgrep/crates/globset/src/lib.rs#46 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L254-261
+ripgrep/crates/globset/src/lib.rs#47 impl impl std::fmt::Display for ErrorKind { L264-280
+  ripgrep/crates/globset/src/lib.rs#48 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L265-279
+ripgrep/crates/globset/src/lib.rs#49 fn fn new_regex(pat: &str) -> Result<Regex, Error> { L282-296
+  ripgrep/crates/globset/src/lib.rs#50 struct_expression |err| Error { L291-294
+ripgrep/crates/globset/src/lib.rs#51 fn fn new_regex_set(pats: Vec<String>) -> Result<Regex, Error> { L298-315
+  ripgrep/crates/globset/src/lib.rs#52 struct_expression .map_err(|err| Error { L311-314
+ripgrep/crates/globset/src/lib.rs#53 code /// GlobSet represents a group of globs that can be matched together in a L317-319
+ripgrep/crates/globset/src/lib.rs#54 struct pub struct GlobSet { L320-324
+ripgrep/crates/globset/src/lib.rs#55 impl impl std::fmt::Debug for GlobSet { L326-330
+  ripgrep/crates/globset/src/lib.rs#56 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L327-329
+ripgrep/crates/globset/src/lib.rs#57 impl impl GlobSet { L332-585
+  ripgrep/crates/globset/src/lib.rs#58 fn pub fn builder() -> GlobSetBuilder { L337-339
+  ripgrep/crates/globset/src/lib.rs#59 fn pub const fn empty() -> GlobSet { L343-345
+  ripgrep/crates/globset/src/lib.rs#60 fn pub fn is_empty(&self) -> bool { L349-351
+  ripgrep/crates/globset/src/lib.rs#61 fn pub fn len(&self) -> usize { L355-357
+  ripgrep/crates/globset/src/lib.rs#62 fn pub fn is_match<P: AsRef<Path>>(&self, path: P) -> bool { L359-362 // Returns true if any glob in this set matches the path given.
+  ripgrep/crates/globset/src/lib.rs#63 fn pub fn is_match_candidate(&self, path: &Candidate<'_>) -> bool { L364-378 // Returns true if any glob in this set matches the path given.
+  ripgrep/crates/globset/src/lib.rs#64 fn pub fn matches_all<P: AsRef<Path>>(&self, path: P) -> bool { L380-399 // Returns true if all globs in this set match the path given.
+  ripgrep/crates/globset/src/lib.rs#65 fn pub fn matches_all_candidate(&self, path: &Candidate<'_>) -> bool { L401-415 // Returns true if all globs in this set match the path given.
+  ripgrep/crates/globset/src/lib.rs#66 fn pub fn matches<P: AsRef<Path>>(&self, path: P) -> Vec<usize> { L417-421 // Returns the sequence number of every glob pattern that matches the given path.
+  ripgrep/crates/globset/src/lib.rs#67 fn pub fn matches_candidate(&self, path: &Candidate<'_>) -> Vec<usize> { L423-435 // Returns the sequence number of every glob pattern that matches the given path.
+  ripgrep/crates/globset/src/lib.rs#68 fn pub fn matches_into<P: AsRef<Path>>( L437-449 // Adds the sequence number of every glob pattern that matches the given path to the vec given.
+  ripgrep/crates/globset/src/lib.rs#69 fn pub fn matches_candidate_into( L451-474 // Adds the sequence number of every glob pattern that matches the given path to the vec given.
+  ripgrep/crates/globset/src/lib.rs#70 fn pub fn new<I, G>(globs: I) -> Result<GlobSet, Error> L476-584 // Builds a new matcher from a collection of Glob patterns.
+ripgrep/crates/globset/src/lib.rs#71 impl impl Default for GlobSet { L587-592
+  ripgrep/crates/globset/src/lib.rs#72 fn fn default() -> Self { L588-591 // Create a default empty GlobSet.
+ripgrep/crates/globset/src/lib.rs#73 code /// GlobSetBuilder builds a group of patterns that can be used to L594-596
+ripgrep/crates/globset/src/lib.rs#74 struct pub struct GlobSetBuilder { L597-599
+ripgrep/crates/globset/src/lib.rs#75 impl impl GlobSetBuilder { L601-621
+  ripgrep/crates/globset/src/lib.rs#76 fn pub fn new() -> GlobSetBuilder { L602-607 // Create a new `GlobSetBuilder`.
+  ripgrep/crates/globset/src/lib.rs#77 fn pub fn build(&self) -> Result<GlobSet, Error> { L609-614 // Builds a new matcher from all of the glob patterns added so far.
+  ripgrep/crates/globset/src/lib.rs#78 fn pub fn add(&mut self, pat: Glob) -> &mut GlobSetBuilder { L616-620 // Add a new pattern to this set.
+ripgrep/crates/globset/src/lib.rs#79 code /// A candidate path for matching. L623-629
+ripgrep/crates/globset/src/lib.rs#80 struct pub struct Candidate<'a> { L630-634
+ripgrep/crates/globset/src/lib.rs#81 impl impl<'a> std::fmt::Debug for Candidate<'a> { L636-644
+  ripgrep/crates/globset/src/lib.rs#82 fn fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { L637-643
+ripgrep/crates/globset/src/lib.rs#83 impl impl<'a> Candidate<'a> { L646-692
+  ripgrep/crates/globset/src/lib.rs#84 fn pub fn new<P: AsRef<Path> + ?Sized>(path: &'a P) -> Candidate<'a> { L647-650 // Create a new candidate for matching from the given path.
+  ripgrep/crates/globset/src/lib.rs#85 fn pub fn from_bytes<P: AsRef<[u8]> + ?Sized>(path: &'a P) -> Candidate<'a> { L652-662 // Create a new candidate for matching from the given path as a sequence of bytes.
+  ripgrep/crates/globset/src/lib.rs#86 fn fn from_cow(path: Cow<'a, [u8]>) -> Candidate<'a> { L664-669
+  ripgrep/crates/globset/src/lib.rs#87 fn fn path_prefix(&self, max: usize) -> &[u8] { L671-673
+  ripgrep/crates/globset/src/lib.rs#88 fn fn basename_for_regex(&self) -> &[u8] { L675-683 // Returns the final component, including `..` for regex matching.
+  ripgrep/crates/globset/src/lib.rs#89 fn fn path_suffix(&self, max: usize) -> &[u8] { L685-691
+ripgrep/crates/globset/src/lib.rs#90 code #[derive(Clone, Debug)] L694-694
+ripgrep/crates/globset/src/lib.rs#91 enum enum GlobSetMatchStrategy { L695-703
+ripgrep/crates/globset/src/lib.rs#92 impl impl GlobSetMatchStrategy { L705-760
+  ripgrep/crates/globset/src/lib.rs#93 fn fn is_match(&self, candidate: &Candidate<'_>) -> bool { L706-720
+  ripgrep/crates/globset/src/lib.rs#94 fn fn matches_into( L722-743
+  ripgrep/crates/globset/src/lib.rs#95 fn fn matches_all(&self, candidate: &Candidate<'_>) -> bool { L745-759
+ripgrep/crates/globset/src/lib.rs#96 code #[derive(Clone, Debug)] L762-762
+ripgrep/crates/globset/src/lib.rs#97 struct struct LiteralStrategy { L763-767
+ripgrep/crates/globset/src/lib.rs#98 impl impl LiteralStrategy { L769-804
+  ripgrep/crates/globset/src/lib.rs#99 fn fn new() -> LiteralStrategy { L770-772
+  ripgrep/crates/globset/src/lib.rs#100 fn fn add(&mut self, global_index: usize, lit: String) { L774-780
+  ripgrep/crates/globset/src/lib.rs#101 fn fn is_match(&self, path: &[u8]) -> bool { L782-784
+  ripgrep/crates/globset/src/lib.rs#102 fn fn matches_all(&self, path: &[u8]) -> bool { L786-788
+  ripgrep/crates/globset/src/lib.rs#103 fn fn matches_into(&self, path: &[u8], matches: &mut Vec<usize>) { L791-798
+  ripgrep/crates/globset/src/lib.rs#104 fn fn may_match_length(&self, len: usize) -> bool { L800-803 // Returns whether a length could match, allowing collisions modulo 64.
+ripgrep/crates/globset/src/lib.rs#105 code #[derive(Clone, Debug)] L806-807
+ripgrep/crates/globset/src/lib.rs#106 impl impl ExtensionStrategy { L809-842
+  ripgrep/crates/globset/src/lib.rs#107 fn fn new() -> ExtensionStrategy { L810-812
+  ripgrep/crates/globset/src/lib.rs#108 fn fn add(&mut self, global_index: usize, ext: String) { L814-816
+  ripgrep/crates/globset/src/lib.rs#109 fn fn is_match(&self, candidate: &Candidate<'_>) -> bool { L818-823
+  ripgrep/crates/globset/src/lib.rs#110 fn fn matches_all(&self, candidate: &Candidate<'_>) -> bool { L825-827
+  ripgrep/crates/globset/src/lib.rs#111 fn fn matches_into( L830-841
+ripgrep/crates/globset/src/lib.rs#112 code #[derive(Clone, Debug)] L844-844
+ripgrep/crates/globset/src/lib.rs#113 struct struct PrefixStrategy { L845-849
+ripgrep/crates/globset/src/lib.rs#114 impl impl PrefixStrategy { L851-887
+  ripgrep/crates/globset/src/lib.rs#115 fn fn is_match(&self, candidate: &Candidate<'_>) -> bool { L852-860
+  ripgrep/crates/globset/src/lib.rs#116 fn fn matches_all(&self, candidate: &Candidate<'_>) -> bool { L862-873
+  ripgrep/crates/globset/src/lib.rs#117 fn fn matches_into( L875-886
+ripgrep/crates/globset/src/lib.rs#118 code #[derive(Clone, Debug)] L889-889
+ripgrep/crates/globset/src/lib.rs#119 struct struct SuffixStrategy { L890-894
+ripgrep/crates/globset/src/lib.rs#120 impl impl SuffixStrategy { L896-932
+  ripgrep/crates/globset/src/lib.rs#121 fn fn is_match(&self, candidate: &Candidate<'_>) -> bool { L897-905
+  ripgrep/crates/globset/src/lib.rs#122 fn fn matches_all(&self, candidate: &Candidate<'_>) -> bool { L907-918
+  ripgrep/crates/globset/src/lib.rs#123 fn fn matches_into( L920-931
+ripgrep/crates/globset/src/lib.rs#124 code #[derive(Clone, Debug)] L934-935
+ripgrep/crates/globset/src/lib.rs#125 impl impl RequiredExtensionStrategy { L937-988
+  ripgrep/crates/globset/src/lib.rs#126 fn fn is_match(&self, candidate: &Candidate<'_>) -> bool { L938-953
+  ripgrep/crates/globset/src/lib.rs#127 fn fn matches_all(&self, candidate: &Candidate<'_>) -> bool { L955-969
+  ripgrep/crates/globset/src/lib.rs#128 fn fn matches_into( L972-987
+ripgrep/crates/globset/src/lib.rs#129 code #[derive(Clone, Debug)] L990-990
+ripgrep/crates/globset/src/lib.rs#130 struct struct RegexSetStrategy { L991-1004
+ripgrep/crates/globset/src/lib.rs#131 code type PatternSetPoolFn = L1006-1007
+ripgrep/crates/globset/src/lib.rs#132 impl impl RegexSetStrategy { L1009-1050
+  ripgrep/crates/globset/src/lib.rs#133 fn fn haystack<'a>(&self, candidate: &'a Candidate<'_>) -> &'a [u8] { L1010-1017 // Returns the part of the path matched by these regexes.
+  ripgrep/crates/globset/src/lib.rs#134 fn fn is_match(&self, candidate: &Candidate<'_>) -> bool { L1019-1021
+  ripgrep/crates/globset/src/lib.rs#135 fn fn find_matches( L1023-1032
+  ripgrep/crates/globset/src/lib.rs#136 fn fn matches_all(&self, candidate: &Candidate<'_>) -> bool { L1034-1037
+  ripgrep/crates/globset/src/lib.rs#137 fn fn matches_into( L1039-1049
+ripgrep/crates/globset/src/lib.rs#138 code #[derive(Clone, Debug)] L1052-1052
+ripgrep/crates/globset/src/lib.rs#139 struct struct MultiStrategyBuilder { L1053-1057
+ripgrep/crates/globset/src/lib.rs#140 impl impl MultiStrategyBuilder { L1059-1104
+  ripgrep/crates/globset/src/lib.rs#141 fn fn new() -> MultiStrategyBuilder { L1060-1062
+  ripgrep/crates/globset/src/lib.rs#142 fn fn add(&mut self, global_index: usize, literal: String) { L1064-1070
+  ripgrep/crates/globset/src/lib.rs#143 fn fn prefix(self) -> PrefixStrategy { L1072-1078
+  ripgrep/crates/globset/src/lib.rs#145 fn fn suffix(self) -> SuffixStrategy { L1080-1086
+  ripgrep/crates/globset/src/lib.rs#147 fn fn regex_set(self) -> Result<RegexSetStrategy, Error> { L1088-1099
+  ripgrep/crates/globset/src/lib.rs#149 fn fn is_empty(&self) -> bool { L1101-1103
+ripgrep/crates/globset/src/lib.rs#150 code #[derive(Clone, Debug)] L1106-1106
+ripgrep/crates/globset/src/lib.rs#151 struct struct RequiredExtensionStrategyBuilder( L1107-1109
+ripgrep/crates/globset/src/lib.rs#152 impl impl RequiredExtensionStrategyBuilder { L1111-1134
+  ripgrep/crates/globset/src/lib.rs#153 fn fn new() -> RequiredExtensionStrategyBuilder { L1112-1114
+  ripgrep/crates/globset/src/lib.rs#154 fn fn add(&mut self, global_index: usize, ext: String, regex: String) { L1116-1121
+  ripgrep/crates/globset/src/lib.rs#155 fn fn build(self) -> Result<RequiredExtensionStrategy, Error> { L1123-1133
+ripgrep/crates/globset/src/lib.rs#156 fn pub fn escape(s: &str) -> String { L1136-1170 // Escape meta-characters within the given glob pattern.
+ripgrep/crates/globset/src/lib.rs#157 code #[cfg(test)] L1172-1172
+ripgrep/crates/globset/src/lib.rs#158 mod mod tests { L1173-1462
+  ripgrep/crates/globset/src/lib.rs#159 fn fn build_glob_set(globs: &[&str]) -> GlobSet { L1178-1184
+  ripgrep/crates/globset/src/lib.rs#160 fn fn debug_impl_is_concise() { L1187-1194
+  ripgrep/crates/globset/src/lib.rs#161 fn fn set_works() { L1197-1214
+  ripgrep/crates/globset/src/lib.rs#162 fn fn empty_set_works() { L1217-1222
+  ripgrep/crates/globset/src/lib.rs#163 fn fn matches_all_literals() { L1225-1234
+  ripgrep/crates/globset/src/lib.rs#164 fn fn matches_all_basename_literals() { L1237-1245
+  ripgrep/crates/globset/src/lib.rs#165 fn fn matches_all_extensions() { L1248-1256
+  ripgrep/crates/globset/src/lib.rs#166 fn fn matches_all_required_extensions() { L1259-1274
+  ripgrep/crates/globset/src/lib.rs#167 fn fn matches_all_prefix() { L1277-1286
+  ripgrep/crates/globset/src/lib.rs#168 fn fn matches_all_suffix() { L1289-1296
+  ripgrep/crates/globset/src/lib.rs#169 fn fn matches_all_regex() { L1299-1311
+  ripgrep/crates/globset/src/lib.rs#170 fn fn basename_regex_with_path_rules() { L1314-1330
+  ripgrep/crates/globset/src/lib.rs#171 fn fn basename_regex_parent_component() { L1333-1346
+  ripgrep/crates/globset/src/lib.rs#172 fn fn default_set_is_empty_works() { L1349-1353
+  ripgrep/crates/globset/src/lib.rs#173 fn fn escape() { L1356-1365
+  ripgrep/crates/globset/src/lib.rs#174 fn fn set_does_not_remember() { L1371-1385
+  ripgrep/crates/globset/src/lib.rs#175 fn fn debug() { L1388-1397
+  ripgrep/crates/globset/src/lib.rs#176 fn fn literal_length_filter() { L1399-1429
+  ripgrep/crates/globset/src/lib.rs#177 fn fn basename_literal_length_filter() { L1432-1461
+ripgrep/crates/core/flags/doc/man.rs#1 comment /*! L1-3
+ripgrep/crates/core/flags/doc/man.rs#2 imports use std::{collections::BTreeMap, fmt::Write}; L5-7
+ripgrep/crates/core/flags/doc/man.rs#3 code const TEMPLATE: &'static str = include_str!("template.rg.1"); L9-9
+ripgrep/crates/core/flags/doc/man.rs#4 code /// Wraps `std::write!` and asserts there is no failure. L11-16
+ripgrep/crates/core/flags/doc/man.rs#5 code /// Wraps `std::writeln!` and asserts there is no failure. L18-23
+ripgrep/crates/core/flags/doc/man.rs#6 fn pub(crate) fn generate() -> String { L25-40 // Returns a `roff` formatted string corresponding to ripgrep's entire man page.
+ripgrep/crates/core/flags/doc/man.rs#7 fn fn generate_flag(flag: &'static dyn Flag, out: &mut String) { L42-113 // Writes `roff` formatted documentation for `flag` to `out`.
+ripgrep/crates/core/flags/doc/help.rs#1 code /*! L1-3
+ripgrep/crates/core/flags/doc/help.rs#2 code The short version is used when the `-h` flag is given, while the long version L5-7
+ripgrep/crates/core/flags/doc/help.rs#3 imports use std::{collections::BTreeMap, fmt::Write}; L9-11
+ripgrep/crates/core/flags/doc/help.rs#4 code const TEMPLATE_SHORT: &'static str = include_str!("template.short.help"); L13-14
+ripgrep/crates/core/flags/doc/help.rs#5 code /// Wraps `std::write!` and asserts there is no failure. L16-21
+ripgrep/crates/core/flags/doc/help.rs#6 fn pub(crate) fn generate_short() -> String { L23-45 // Generate short documentation, i.e., for `-h`.
+ripgrep/crates/core/flags/doc/help.rs#7 fn fn generate_short_flag(flag: &dyn Flag) -> (String, String) { L47-80 // Generate short for a single flag.
+ripgrep/crates/core/flags/doc/help.rs#8 fn fn format_short_columns( L82-108 // Write two columns of documentation.
+ripgrep/crates/core/flags/doc/help.rs#9 fn pub(crate) fn generate_long() -> String { L110-128 // Generate long documentation, i.e., for `--help`.
+ripgrep/crates/core/flags/doc/help.rs#10 fn fn generate_long_flag(flag: &dyn Flag, out: &mut String) { L130-208 // Write generated documentation for `flag` to `out`.
+ripgrep/crates/core/flags/doc/help.rs#11 fn fn remove_roff(v: &str) -> String { L210-259 // Removes roff syntax from `v` such that the result is approximately plain text readable.
+ripgrep/crates/ignore/src/default_types.rs#1 code /// This list represents the default file types that ripgrep ships with. In L1-361
+  ripgrep/crates/ignore/src/default_types.rs#2 part 1/3 /// This list represents the default file types that ripgrep ships with. In L1-121
+  ripgrep/crates/ignore/src/default_types.rs#3 part 2/3 (&["json"], &["*.json", "composer.lock", "*.sarif"]), L122-241
+  ripgrep/crates/ignore/src/default_types.rs#4 part 3/3 "*.p6", "*.pl6", "*.pm6" L242-361
+ripgrep/crates/ignore/src/default_types.rs#5 code #[cfg(test)] L363-363
+ripgrep/crates/ignore/src/default_types.rs#6 mod mod tests { L364-393
+  ripgrep/crates/ignore/src/default_types.rs#7 fn fn default_types_are_sorted() { L368-382
+  ripgrep/crates/ignore/src/default_types.rs#8 fn fn default_types_aliases_are_sorted() { L385-392
+ripgrep/crates/printer/src/util.rs#1 imports use std::{borrow::Cow, cell::OnceCell, fmt, io, path::Path, time}; L1-11
+ripgrep/crates/printer/src/util.rs#2 struct pub(crate) struct Replacer<M: Matcher> { L13-16 // A type for handling replacements while amortizing allocation.
+ripgrep/crates/printer/src/util.rs#3 struct struct Space<M: Matcher> { L18-25
+ripgrep/crates/printer/src/util.rs#4 impl impl<M: Matcher> fmt::Debug for Replacer<M> { L27-35
+  ripgrep/crates/printer/src/util.rs#5 fn fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { L28-34
+ripgrep/crates/printer/src/util.rs#6 impl impl<M: Matcher> Replacer<M> { L37-154
+  ripgrep/crates/printer/src/util.rs#7 fn pub(crate) fn new() -> Replacer<M> { L38-44 // Create a new replacer for use with a particular matcher.
+  ripgrep/crates/printer/src/util.rs#8 fn pub(crate) fn replace_all<'a>( L46-109 // Executes a replacement on the given haystack string by replacing all matches with the given replacement.
+  ripgrep/crates/printer/src/util.rs#9 fn pub(crate) fn replacement<'a>( L111-128 // Return the result of the prior replacement and the match offsets for all replacement occurrences within the returned replacement buffer.
+  ripgrep/crates/printer/src/util.rs#10 fn pub(crate) fn clear(&mut self) { L130-139 // Clear space used for performing a replacement.
+  ripgrep/crates/printer/src/util.rs#11 fn fn allocate(&mut self, matcher: &M) -> io::Result<&mut Space<M>> { L141-153 // Allocate space for replacements when used with the given matcher and return a mutable reference to that space.
+ripgrep/crates/printer/src/util.rs#12 code /// A simple layer of abstraction over either a match or a contextual line L156-168
+ripgrep/crates/printer/src/util.rs#13 struct pub(crate) struct Sunk<'a> { L169-176
+ripgrep/crates/printer/src/util.rs#14 impl impl<'a> Sunk<'a> { L178-261
+  ripgrep/crates/printer/src/util.rs#15 fn pub(crate) fn empty() -> Sunk<'static> { L180-189
+  ripgrep/crates/printer/src/util.rs#17 fn pub(crate) fn from_sink_match( L192-207
+  ripgrep/crates/printer/src/util.rs#19 fn pub(crate) fn from_sink_context( L210-225
+  ripgrep/crates/printer/src/util.rs#21 fn pub(crate) fn context_kind(&self) -> Option<&'a SinkContextKind> { L228-230
+  ripgrep/crates/printer/src/util.rs#22 fn pub(crate) fn bytes(&self) -> &'a [u8] { L233-235
+  ripgrep/crates/printer/src/util.rs#23 fn pub(crate) fn matches(&self) -> &'a [Match] { L238-240
+  ripgrep/crates/printer/src/util.rs#24 fn pub(crate) fn original_matches(&self) -> &'a [Match] { L243-245
+  ripgrep/crates/printer/src/util.rs#25 fn pub(crate) fn lines(&self, line_term: u8) -> LineIter<'a> { L248-250
+  ripgrep/crates/printer/src/util.rs#26 fn pub(crate) fn absolute_byte_offset(&self) -> u64 { L253-255
+  ripgrep/crates/printer/src/util.rs#27 fn pub(crate) fn line_number(&self) -> Option<u64> { L258-260
+ripgrep/crates/printer/src/util.rs#28 code /// A simple encapsulation of a file path used by a printer. L263-282
+ripgrep/crates/printer/src/util.rs#29 struct pub(crate) struct PrinterPath<'a> { L283-294
+ripgrep/crates/printer/src/util.rs#30 impl impl<'a> PrinterPath<'a> { L296-383
+  ripgrep/crates/printer/src/util.rs#31 fn pub(crate) fn new(path: &'a Path) -> PrinterPath<'a> { L297-309 // Create a new path suitable for printing.
+  ripgrep/crates/printer/src/util.rs#33 fn pub(crate) fn with_escape(mut self, yes: bool) -> PrinterPath<'a> { L311-320 // Replace control characters with U+FFFD.
+  ripgrep/crates/printer/src/util.rs#34 fn pub(crate) fn with_separator( L322-346 // Set the separator on this path.
+  ripgrep/crates/printer/src/util.rs#36 fn pub(crate) fn as_bytes(&self) -> &[u8] { L348-351 // Return the raw bytes for this path.
+  ripgrep/crates/printer/src/util.rs#37 fn pub(crate) fn as_display_bytes(&self) -> &[u8] { L353-356 // Return the bytes to print, escaped if `with_escape` was enabled.
+  ripgrep/crates/printer/src/util.rs#38 fn pub(crate) fn as_hyperlink(&self) -> Option<&HyperlinkPath> { L358-368 // Return this path as a hyperlink.
+  ripgrep/crates/printer/src/util.rs#39 fn pub(crate) fn as_path(&self) -> &Path { L370-382 // Return this path as an actual `Path` type.
+ripgrep/crates/printer/src/util.rs#42 fn pub fn replace_controls(bytes: &[u8]) -> Cow<'_, [u8]> { L385-402 // Replace C0, DEL and C1 controls with U+FFFD.
+ripgrep/crates/printer/src/util.rs#43 code /// A type that provides "nicer" Display and Serialize impls for L404-409
+ripgrep/crates/printer/src/util.rs#44 impl impl fmt::Display for NiceDuration { L411-415
+  ripgrep/crates/printer/src/util.rs#45 fn fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { L412-414
+ripgrep/crates/printer/src/util.rs#46 impl impl NiceDuration { L417-425
+  ripgrep/crates/printer/src/util.rs#47 fn fn fractional_seconds(&self) -> f64 { L418-424 // Returns the number of seconds in this duration in fraction form.
+ripgrep/crates/printer/src/util.rs#48 code #[cfg(feature = "serde")] L427-427
+ripgrep/crates/printer/src/util.rs#49 impl impl serde::Serialize for NiceDuration { L428-441
+  ripgrep/crates/printer/src/util.rs#50 fn fn serialize<S: serde::Serializer>( L429-440
+ripgrep/crates/printer/src/util.rs#51 code /// A simple formatter for converting `u64` values to ASCII byte strings. L443-451
+ripgrep/crates/printer/src/util.rs#52 struct pub(crate) struct DecimalFormatter { L452-455
+ripgrep/crates/printer/src/util.rs#53 impl impl DecimalFormatter { L457-482
+  ripgrep/crates/printer/src/util.rs#54 fn pub(crate) fn new(mut n: u64) -> DecimalFormatter { L461-476 // Create a new decimal formatter for the given 64-bit unsigned integer.
+  ripgrep/crates/printer/src/util.rs#55 fn pub(crate) fn as_bytes(&self) -> &[u8] { L478-481 // Return the decimal formatted as an ASCII byte string.
+ripgrep/crates/printer/src/util.rs#56 fn pub(crate) fn trim_ascii_prefix( L484-508 // Trim prefix ASCII spaces from the given slice and return the corresponding range.
+  ripgrep/crates/printer/src/util.rs#57 fn fn is_space(b: u8) -> bool { L494-499
+ripgrep/crates/printer/src/util.rs#58 fn pub(crate) fn find_iter_at_in_context<M, F>( L510-582
+ripgrep/crates/printer/src/util.rs#59 fn pub(crate) fn trim_line_terminator<'b>( L584-604 // Given a buf and some bounds, if there is a line terminator at the end of the given bounds in buf, then the bounds are trimmed to remove the line terminator, returning the slice of the removed line terminator (if any).
+ripgrep/crates/printer/src/util.rs#60 fn fn replace_with_captures_in_context<M, F>( L606-641 // Like `Matcher::replace_with_captures_at`, but accepts an end bound.
+ripgrep/crates/printer/src/util.rs#61 code #[cfg(test)] L643-643
+ripgrep/crates/printer/src/util.rs#62 mod mod tests { L644-680
+  ripgrep/crates/printer/src/util.rs#63 fn fn custom_decimal_format() { L648-659
+  ripgrep/crates/printer/src/util.rs#64 fn fn escape_path() { L662-679
+ripgrep/crates/globset/src/serde_impl.rs#1 imports use serde::{ L1-6
+ripgrep/crates/globset/src/serde_impl.rs#2 impl impl Serialize for Glob { L8-15
+  ripgrep/crates/globset/src/serde_impl.rs#3 fn fn serialize<S: Serializer>( L9-14
+ripgrep/crates/globset/src/serde_impl.rs#4 code struct GlobVisitor; L17-17
+ripgrep/crates/globset/src/serde_impl.rs#5 impl impl<'de> Visitor<'de> for GlobVisitor { L19-35
+  ripgrep/crates/globset/src/serde_impl.rs#6 fn fn expecting( L22-27
+  ripgrep/crates/globset/src/serde_impl.rs#7 fn fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> L29-34
+ripgrep/crates/globset/src/serde_impl.rs#8 impl impl<'de> Deserialize<'de> for Glob { L37-43
+  ripgrep/crates/globset/src/serde_impl.rs#9 fn fn deserialize<D: Deserializer<'de>>( L38-42
+ripgrep/crates/globset/src/serde_impl.rs#10 code struct GlobSetVisitor; L45-45
+ripgrep/crates/globset/src/serde_impl.rs#11 impl impl<'de> Visitor<'de> for GlobSetVisitor { L47-67
+  ripgrep/crates/globset/src/serde_impl.rs#12 fn fn expecting( L50-55
+  ripgrep/crates/globset/src/serde_impl.rs#13 fn fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error> L57-66
+ripgrep/crates/globset/src/serde_impl.rs#14 impl impl<'de> Deserialize<'de> for GlobSet { L69-75
+  ripgrep/crates/globset/src/serde_impl.rs#15 fn fn deserialize<D: Deserializer<'de>>( L70-74
+ripgrep/crates/globset/src/serde_impl.rs#16 code #[cfg(test)] L77-77
+ripgrep/crates/globset/src/serde_impl.rs#17 mod mod tests { L78-128
+  ripgrep/crates/globset/src/serde_impl.rs#18 fn fn glob_deserialize_borrowed() { L84-90
+  ripgrep/crates/globset/src/serde_impl.rs#19 fn fn glob_deserialize_owned() { L93-99
+  ripgrep/crates/globset/src/serde_impl.rs#20 fn fn glob_deserialize_error() { L102-108
+  ripgrep/crates/globset/src/serde_impl.rs#21 fn fn glob_json_works() { L111-119
+  ripgrep/crates/globset/src/serde_impl.rs#22 fn fn glob_set_deserialize() { L122-127
+ripgrep/crates/printer/src/jsont.rs#1 comment // This module defines the types we use for JSON serialization. We specifically L1-7
+ripgrep/crates/printer/src/jsont.rs#2 imports use std::{borrow::Cow, path::Path}; L9-9
+ripgrep/crates/printer/src/jsont.rs#3 enum pub(crate) enum Message<'a> { L11-16
+ripgrep/crates/printer/src/jsont.rs#4 impl impl<'a> serde::Serialize for Message<'a> { L18-46
+  ripgrep/crates/printer/src/jsont.rs#5 fn fn serialize<S: serde::Serializer>( L19-45
+ripgrep/crates/printer/src/jsont.rs#6 struct pub(crate) struct Begin<'a> { L48-50
+ripgrep/crates/printer/src/jsont.rs#7 impl impl<'a> serde::Serialize for Begin<'a> { L52-63
+  ripgrep/crates/printer/src/jsont.rs#8 fn fn serialize<S: serde::Serializer>( L53-62
+ripgrep/crates/printer/src/jsont.rs#9 struct pub(crate) struct End<'a> { L65-69
+ripgrep/crates/printer/src/jsont.rs#10 impl impl<'a> serde::Serialize for End<'a> { L71-84
+  ripgrep/crates/printer/src/jsont.rs#11 fn fn serialize<S: serde::Serializer>( L72-83
+ripgrep/crates/printer/src/jsont.rs#12 struct pub(crate) struct Match<'a> { L86-92
+ripgrep/crates/printer/src/jsont.rs#13 impl impl<'a> serde::Serialize for Match<'a> { L94-109
+  ripgrep/crates/printer/src/jsont.rs#14 fn fn serialize<S: serde::Serializer>( L95-108
+ripgrep/crates/printer/src/jsont.rs#15 struct pub(crate) struct Context<'a> { L111-117
+ripgrep/crates/printer/src/jsont.rs#16 impl impl<'a> serde::Serialize for Context<'a> { L119-134
+  ripgrep/crates/printer/src/jsont.rs#17 fn fn serialize<S: serde::Serializer>( L120-133
+ripgrep/crates/printer/src/jsont.rs#18 struct pub(crate) struct SubMatch<'a> { L136-141
+ripgrep/crates/printer/src/jsont.rs#19 impl impl<'a> serde::Serialize for SubMatch<'a> { L143-159
+  ripgrep/crates/printer/src/jsont.rs#20 fn fn serialize<S: serde::Serializer>( L144-158
+ripgrep/crates/printer/src/jsont.rs#21 code /// Data represents things that look like strings, but may actually not be L161-168
+ripgrep/crates/printer/src/jsont.rs#22 enum enum Data<'a> { L169-172
+ripgrep/crates/printer/src/jsont.rs#23 impl impl<'a> Data<'a> { L174-201
+  ripgrep/crates/printer/src/jsont.rs#24 fn fn from_bytes(bytes: &[u8]) -> Data<'_> { L175-180
+  ripgrep/crates/printer/src/jsont.rs#25 fn fn from_path(path: &Path) -> Data<'_> { L183-190
+  ripgrep/crates/printer/src/jsont.rs#26 fn fn from_path(path: &Path) -> Data<'_> { L193-200
+ripgrep/crates/printer/src/jsont.rs#27 impl impl<'a> serde::Serialize for Data<'a> { L203-221
+  ripgrep/crates/printer/src/jsont.rs#28 fn fn serialize<S: serde::Serializer>( L204-220
+ripgrep/crates/printer/src/jsont.rs#29 fn fn base64_standard(bytes: &[u8]) -> String { L223-274 // Implements "standard" base64 encoding as described in RFC 3548[1].
+ripgrep/crates/printer/src/jsont.rs#30 code #[cfg(test)] L276-276
+ripgrep/crates/printer/src/jsont.rs#31 mod mod tests { L277-294
+  ripgrep/crates/printer/src/jsont.rs#32 fn fn base64_basic() { L284-293
+ripgrep/crates/printer/src/counter.rs#1 imports use std::io::{self, Write}; L1-3
+ripgrep/crates/printer/src/counter.rs#2 code /// A writer that counts the number of bytes that have been successfully L5-7
+ripgrep/crates/printer/src/counter.rs#3 struct pub(crate) struct CounterWriter<W> { L8-12
+ripgrep/crates/printer/src/counter.rs#4 impl impl<W: Write> CounterWriter<W> { L14-18
+  ripgrep/crates/printer/src/counter.rs#5 fn pub(crate) fn new(wtr: W) -> CounterWriter<W> { L15-17
+ripgrep/crates/printer/src/counter.rs#6 impl impl<W> CounterWriter<W> { L20-50
+  ripgrep/crates/printer/src/counter.rs#7 fn pub(crate) fn count(&self) -> u64 { L24-26
+  ripgrep/crates/printer/src/counter.rs#8 fn pub(crate) fn total_count(&self) -> u64 { L30-32
+  ripgrep/crates/printer/src/counter.rs#9 fn pub(crate) fn reset_count(&mut self) { L36-39
+  ripgrep/crates/printer/src/counter.rs#10 fn pub(crate) fn get_mut(&mut self) -> &mut W { L42-44
+  ripgrep/crates/printer/src/counter.rs#11 fn pub(crate) fn into_inner(self) -> W { L47-49
+ripgrep/crates/printer/src/counter.rs#12 impl impl<W: Write> Write for CounterWriter<W> { L52-65
+  ripgrep/crates/printer/src/counter.rs#13 fn fn write(&mut self, buf: &[u8]) -> Result<usize, io::Error> { L55-59
+  ripgrep/crates/printer/src/counter.rs#14 fn fn flush(&mut self) -> Result<(), io::Error> { L62-64
+ripgrep/crates/printer/src/counter.rs#15 impl impl<W: WriteColor> WriteColor for CounterWriter<W> { L67-97
+  ripgrep/crates/printer/src/counter.rs#16 fn fn supports_color(&self) -> bool { L69-71
+  ripgrep/crates/printer/src/counter.rs#17 fn fn supports_hyperlinks(&self) -> bool { L74-76
+  ripgrep/crates/printer/src/counter.rs#18 fn fn set_color(&mut self, spec: &ColorSpec) -> io::Result<()> { L79-81
+  ripgrep/crates/printer/src/counter.rs#19 fn fn set_hyperlink(&mut self, link: &HyperlinkSpec) -> io::Result<()> { L84-86
+  ripgrep/crates/printer/src/counter.rs#20 fn fn reset(&mut self) -> io::Result<()> { L89-91
+  ripgrep/crates/printer/src/counter.rs#21 fn fn is_synchronous(&self) -> bool { L94-96
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#1 text #![no_main] L1-1
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#2 code use std::str::FromStr; L3-3
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#3 code use globset::Glob; L5-5
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#4 code libfuzzer_sys::fuzz_target!(|glob_str: &str| { L7-10
+  ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#5 code let Ok(glob) = Glob::new(glob_str) else { L8-10
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#7 code let Ok(glob2) = Glob::from_str(glob_str) else { L12-14
+  ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#8 code return; L13-13
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#9 code assert_eq!(glob, glob2); L16-18 // Verify that a `Glob` constructed with `new` is the same as a `Glob`` constructed with `from_str`.
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#10 code assert_eq!(glob.glob(), glob_str); L20-21 // Verify that `Glob::glob` produces the same string as the original.
+ripgrep/fuzz/fuzz_targets/fuzz_glob.rs#11 code }); L22-22
+ripgrep/crates/core/flags/lowargs.rs#1 comment /*! L1-3
+ripgrep/crates/core/flags/lowargs.rs#2 imports use std::{ L5-13
+ripgrep/crates/core/flags/lowargs.rs#3 code /// A collection of "low level" arguments. L15-32
+ripgrep/crates/core/flags/lowargs.rs#4 struct pub(crate) struct LowArgs { L33-111
+ripgrep/crates/core/flags/lowargs.rs#5 code /// A "special" mode that supersedes everything else. L113-122
+ripgrep/crates/core/flags/lowargs.rs#6 enum pub(crate) enum SpecialMode { L123-139
+ripgrep/crates/core/flags/lowargs.rs#7 code /// The overall mode that ripgrep should operate in. L141-153
+ripgrep/crates/core/flags/lowargs.rs#8 enum pub(crate) enum Mode { L154-165
+ripgrep/crates/core/flags/lowargs.rs#9 impl impl Default for Mode { L167-171
+  ripgrep/crates/core/flags/lowargs.rs#10 fn fn default() -> Mode { L168-170
+ripgrep/crates/core/flags/lowargs.rs#11 impl impl Mode { L173-191
+  ripgrep/crates/core/flags/lowargs.rs#12 fn pub(crate) fn update(&mut self, new: Mode) { L174-190 // Update this mode to the new mode while implementing various override semantics.
+ripgrep/crates/core/flags/lowargs.rs#13 code /// The kind of search that ripgrep is going to perform. L193-194
+ripgrep/crates/core/flags/lowargs.rs#14 enum pub(crate) enum SearchMode { L195-215
+ripgrep/crates/core/flags/lowargs.rs#15 code /// The thing to generate via the --generate flag. L217-218
+ripgrep/crates/core/flags/lowargs.rs#16 enum pub(crate) enum GenerateMode { L219-232
+ripgrep/crates/core/flags/lowargs.rs#17 code /// Indicates how ripgrep should treat binary data. L234-235
+ripgrep/crates/core/flags/lowargs.rs#18 enum pub(crate) enum BinaryMode { L236-256
+ripgrep/crates/core/flags/lowargs.rs#19 code /// Indicates what kind of boundary mode to use (line or word). L258-259
+ripgrep/crates/core/flags/lowargs.rs#20 enum pub(crate) enum BoundaryMode { L260-265
+ripgrep/crates/core/flags/lowargs.rs#21 code /// Indicates the buffer mode that ripgrep should use when printing output. L267-270
+ripgrep/crates/core/flags/lowargs.rs#22 enum pub(crate) enum BufferMode { L271-287
+ripgrep/crates/core/flags/lowargs.rs#23 code /// Indicates the case mode for how to interpret all patterns given to ripgrep. L289-292
+ripgrep/crates/core/flags/lowargs.rs#24 enum pub(crate) enum CaseMode { L293-303
+ripgrep/crates/core/flags/lowargs.rs#25 code /// Indicates whether ripgrep should include color/hyperlinks in its output. L305-308
+ripgrep/crates/core/flags/lowargs.rs#26 enum pub(crate) enum ColorChoice { L309-325
+ripgrep/crates/core/flags/lowargs.rs#27 impl impl ColorChoice { L327-337
+  ripgrep/crates/core/flags/lowargs.rs#28 fn pub(crate) fn to_termcolor(&self) -> termcolor::ColorChoice { L328-336 // Convert this color choice to the corresponding termcolor type.
+ripgrep/crates/core/flags/lowargs.rs#29 code /// Indicates the line context options ripgrep should use for output. L339-342
+ripgrep/crates/core/flags/lowargs.rs#30 enum pub(crate) enum ContextMode { L343-348
+ripgrep/crates/core/flags/lowargs.rs#31 impl impl Default for ContextMode { L350-354
+  ripgrep/crates/core/flags/lowargs.rs#32 fn fn default() -> ContextMode { L351-353
+ripgrep/crates/core/flags/lowargs.rs#33 impl impl ContextMode { L356-427
+  ripgrep/crates/core/flags/lowargs.rs#34 fn pub(crate) fn set_before(&mut self, lines: usize) { L357-376 // Set the "before" context.
+  ripgrep/crates/core/flags/lowargs.rs#36 fn pub(crate) fn set_after(&mut self, lines: usize) { L378-396 // Set the "after" context.
+  ripgrep/crates/core/flags/lowargs.rs#38 fn pub(crate) fn set_both(&mut self, lines: usize) { L398-416 // Set the "both" context.
+  ripgrep/crates/core/flags/lowargs.rs#40 fn pub(crate) fn get_limited(&self) -> (usize, usize) { L421-426
+ripgrep/crates/core/flags/lowargs.rs#41 code /// A context mode for a finite number of lines. L429-442
+ripgrep/crates/core/flags/lowargs.rs#42 struct pub(crate) struct ContextModeLimited { L443-447
+ripgrep/crates/core/flags/lowargs.rs#43 impl impl ContextModeLimited { L449-468
+  ripgrep/crates/core/flags/lowargs.rs#44 fn pub(crate) fn get(&self) -> (usize, usize) { L450-467 // Returns the specific number of contextual lines that should be shown around each match.
+ripgrep/crates/core/flags/lowargs.rs#45 code /// Represents the separator to use between non-contiguous sections of L470-475
+ripgrep/crates/core/flags/lowargs.rs#46 impl impl Default for ContextSeparator { L477-481
+  ripgrep/crates/core/flags/lowargs.rs#47 fn fn default() -> ContextSeparator { L478-480
+ripgrep/crates/core/flags/lowargs.rs#48 impl impl ContextSeparator { L483-510
+  ripgrep/crates/core/flags/lowargs.rs#49 fn pub(crate) fn new(os: &OsStr) -> anyhow::Result<ContextSeparator> { L484-494 // Create a new context separator from the user provided argument.
+  ripgrep/crates/core/flags/lowargs.rs#50 fn pub(crate) fn disabled() -> ContextSeparator { L496-500 // Creates a new separator that instructs the printer to disable contextual separators entirely.
+  ripgrep/crates/core/flags/lowargs.rs#51 fn pub(crate) fn into_bytes(self) -> Option<Vec<u8>> { L502-509 // Return the raw bytes of this separator.
+ripgrep/crates/core/flags/lowargs.rs#52 code /// The encoding mode the searcher will use. L512-515
+ripgrep/crates/core/flags/lowargs.rs#53 enum pub(crate) enum EncodingMode { L516-526
+ripgrep/crates/core/flags/lowargs.rs#54 code /// The regex engine to use. L528-531
+ripgrep/crates/core/flags/lowargs.rs#55 enum pub(crate) enum EngineChoice { L532-546
+ripgrep/crates/core/flags/lowargs.rs#56 code /// The field context separator to use to between metadata for each contextual L548-553
+ripgrep/crates/core/flags/lowargs.rs#57 impl impl Default for FieldContextSeparator { L555-559
+  ripgrep/crates/core/flags/lowargs.rs#58 fn fn default() -> FieldContextSeparator { L556-558
+ripgrep/crates/core/flags/lowargs.rs#59 impl impl FieldContextSeparator { L561-580
+  ripgrep/crates/core/flags/lowargs.rs#60 fn pub(crate) fn new(os: &OsStr) -> anyhow::Result<FieldContextSeparator> { L562-572 // Create a new separator from the given argument value provided by the user.
+  ripgrep/crates/core/flags/lowargs.rs#61 fn pub(crate) fn into_bytes(self) -> Vec<u8> { L574-579 // Return the raw bytes of this separator.
+ripgrep/crates/core/flags/lowargs.rs#62 code /// The field match separator to use to between metadata for each matching L582-587
+ripgrep/crates/core/flags/lowargs.rs#63 impl impl Default for FieldMatchSeparator { L589-593
+  ripgrep/crates/core/flags/lowargs.rs#64 fn fn default() -> FieldMatchSeparator { L590-592
+ripgrep/crates/core/flags/lowargs.rs#65 impl impl FieldMatchSeparator { L595-614
+  ripgrep/crates/core/flags/lowargs.rs#66 fn pub(crate) fn new(os: &OsStr) -> anyhow::Result<FieldMatchSeparator> { L596-606 // Create a new separator from the given argument value provided by the user.
+  ripgrep/crates/core/flags/lowargs.rs#67 fn pub(crate) fn into_bytes(self) -> Vec<u8> { L608-613 // Return the raw bytes of this separator.
+ripgrep/crates/core/flags/lowargs.rs#68 code /// The type of logging to do. `Debug` emits some details while `Trace` emits L616-618
+ripgrep/crates/core/flags/lowargs.rs#69 enum pub(crate) enum LoggingMode { L619-622
+ripgrep/crates/core/flags/lowargs.rs#70 code /// Indicates when to use memory maps. L624-627
+ripgrep/crates/core/flags/lowargs.rs#71 enum pub(crate) enum MmapMode { L628-641
+ripgrep/crates/core/flags/lowargs.rs#72 code /// Represents a source of input paths to be searched. L643-644
+ripgrep/crates/core/flags/lowargs.rs#73 enum pub(crate) enum InputSource { L645-652
+ripgrep/crates/core/flags/lowargs.rs#74 impl impl InputSource { L654-681
+  ripgrep/crates/core/flags/lowargs.rs#75 fn pub(crate) fn is_stdin(&self) -> bool { L655-662 // Returns true if this source reads from stdin.
+  ripgrep/crates/core/flags/lowargs.rs#76 fn pub(crate) fn flag(&self) -> Option<&str> { L664-671 // Returns the command-line flag used for this source.
+  ripgrep/crates/core/flags/lowargs.rs#77 fn pub(crate) fn is_optional_flag(&self) -> bool { L673-680 // Returns whether this input source came from an optional flag.
+ripgrep/crates/core/flags/lowargs.rs#78 impl impl std::fmt::Display for InputSource { L683-701
+  ripgrep/crates/core/flags/lowargs.rs#79 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L684-700
+ripgrep/crates/core/flags/lowargs.rs#80 code /// Represents a source of patterns that ripgrep should search for. L703-707
+ripgrep/crates/core/flags/lowargs.rs#81 enum pub(crate) enum PatternSource { L708-713
+ripgrep/crates/core/flags/lowargs.rs#82 code /// The sort criteria, if present. L715-716
+ripgrep/crates/core/flags/lowargs.rs#83 struct pub(crate) struct SortMode { L717-722
+ripgrep/crates/core/flags/lowargs.rs#84 code /// The criteria to use for sorting. L724-725
+ripgrep/crates/core/flags/lowargs.rs#85 enum pub(crate) enum SortModeKind { L726-735
+ripgrep/crates/core/flags/lowargs.rs#86 impl impl SortMode { L737-772
+  ripgrep/crates/core/flags/lowargs.rs#87 fn pub(crate) fn supported(&self) -> anyhow::Result<()> { L738-771 // Checks whether the selected sort mode is supported.
+ripgrep/crates/core/flags/lowargs.rs#88 code /// A single instance of either a change or a selection of one ripgrep's L774-776
+ripgrep/crates/core/flags/lowargs.rs#89 enum pub(crate) enum TypeChange { L777-786

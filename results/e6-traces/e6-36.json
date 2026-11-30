@@ -1,0 +1,58 @@
+{
+ "qid": "e6-36",
+ "split": "test",
+ "type": "where",
+ "query": "Where is loads defined?",
+ "gt": "flask/src/flask/json/provider.py#8",
+ "tokens": {
+  "outline": 4589.2,
+  "ctags": 2715.2,
+  "first50": 2786.8,
+  "whole": 13005.2
+ },
+ "top": {
+  "outline": [
+   "flask/src/flask/json/provider.py#8",
+   "flask/src/flask/wrappers.py#15",
+   "flask/src/flask/typing.py#13",
+   "flask/src/flask/json/provider.py#15",
+   "flask/src/flask/json/provider.py#1"
+  ],
+  "ctags": [
+   "flask/src/flask/json/provider.py#8",
+   "flask/src/flask/json/provider.py#15",
+   "flask/src/flask/json/provider.py#1",
+   "flask/src/flask/json/provider.py#4",
+   "flask/src/flask/json/provider.py#5"
+  ],
+  "first50": [
+   "flask/src/flask/testing.py#4",
+   "flask/tests/test_helpers.py#10",
+   "flask/src/flask/typing.py#6",
+   "flask/src/flask/typing.py#13",
+   "flask/examples/tutorial/flaskr/db.py#2"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

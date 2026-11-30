@@ -1,0 +1,32 @@
+[L:20]  [CmdletBinding(DefaultParameterSetName = 'Default')]
+[L:21]  param( … (38 more)
+[L:79]  Write-Debug "DEBUG Post-Param: Set=[$($PSCmdlet.ParameterSetName)]"
+[L:80]  Write-Debug "DEBUG Post-Param: Name Bound?=[$($PSBoundParameters.ContainsKey('Name'))], Value=[$Name]"
+[L:81]  Write-Debug "DEBUG Post-Param: CommandScript Bound?=[$($PSBoundParameters.ContainsKey('CommandScript'))], IsNull?=[$($nu…
+[L:86]  $helpModuleDir = Join-Path -Path $PSScriptRoot -ChildPath 'Lib\help'
+[L:87]  $helpModulePath = Join-Path -Path $helpModuleDir -ChildPath 'PP.Help.psm1'
+[L:88]  $executionModuleDir = Join-Path -Path $PSScriptRoot -ChildPath 'Lib\PowerPath'
+[L:89]  $executionModulePath = Join-Path -Path $executionModuleDir -ChildPath 'PP.Execution.psm1'
+[L:90]  Import-Module -Name $helpModulePath -Force -ErrorAction Continue
+[L:91]  Import-Module -Name $executionModulePath -Force -Scope Global -ErrorAction Stop
+[L:94]  . (Join-Path -Path $PSScriptRoot -ChildPath 'pp_globals.ps1')
+[L:95]  $global:powerpathMappings = Get-PowerPathMappings
+[L:96]  $script:StopPPRun = $false
+[L:103] $configFileName = "pp_settings.json"
+[L:104] $scriptConfPath = Join-Path -Path $PSScriptRoot -ChildPath ".config"
+[L:105] $scriptConfPath = Join-Path -Path $scriptConfPath -ChildPath $configFileName
+[L:106] $currentDirConfPath = Join-Path -Path $PWD -ChildPath ".config"
+[L:107] $currentDirConfPath = Join-Path -Path $currentDirConfPath -ChildPath $configFileName
+[L:108] $powerpathConfig = $null
+[L:111] $configFilePath = if (Test-Path $scriptConfPath) { … (1 more)
+[L:113] } elseif (Test-Path $currentDirConfPath) { … (1 more)
+[L:115] } else { … (2 more)
+[L:120] $defaultConfig = [PSCustomObject]@{ … (7 more)
+[L:131] if ($configFilePath -and (Test-Path $configFilePath)) { … (12 more)
+[L:154] if ($PSCmdlet.ParameterSetName -eq 'HelpSwitch') { … (6 more)
+[L:163] if ($PSCmdlet.ParameterSetName -eq 'Default' -and -not $PSBoundParameters.ContainsKey('Command')) { … (2 more)
+[L:167] if ($PSBoundParameters.ContainsKey('Command') -and $Command -eq 'ls') { … (1 more)
+[L:170] if (-not (Test-Path variable:global:PowerPathSizeCache)) { … (2 more)
+[L:174] if ($Command -eq 'Add' -and $PSCmdlet.ParameterSetName -eq 'AddCommand') { … (7 more)
+[L:185] if (($Command -in 'add', 'remove', 'rename') -and (-not ($env:PP_IS_NESTED_RUN -eq 'true'))) { … (2 more)
+[L:192] switch ($Command.ToLower()) { … (1381 more)

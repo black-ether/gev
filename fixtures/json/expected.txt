@@ -1,0 +1,2 @@
+fixtures/json/sample.json  json  1L  tier=generic  @048ad4
+[1] code {"dependencies":{"serde":"^1.0","serde_json":"^1.0"},"name":"rrg-demo","nested":{"level":2,"values":… L1

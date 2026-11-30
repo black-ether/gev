@@ -1,0 +1,33 @@
+id = "ruby"
+language = "Ruby"
+extensions = ["rb", "rake", "gemspec"]
+line_comment = "#"
+heredoc = true
+block_style = "end-keyword"
+end_keywords = ["end"]
+block_open_keywords = ["if", "unless", "case", "while", "until", "for", "begin", "def", "class", "module", "do"]
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*def\s+(?:self\.)?(?P<name>[A-Za-z_][A-Za-z0-9_]*[?!=]?)'
+name_group = "name"
+
+[[declaration]]
+kind = "class"
+pattern = '^\s*class\s+(?P<name>[A-Za-z_][A-Za-z0-9_:]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "module"
+pattern = '^\s*module\s+(?P<name>[A-Za-z_][A-Za-z0-9_:]*)'
+name_group = "name"

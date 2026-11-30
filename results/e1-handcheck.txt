@@ -1,0 +1,1741 @@
+E1 hand-check sample: 50 tier-1 sections (5 per language).
+Verdict key: ok | start-off | end-off | both-off | wrong-kind |
+missing-part (section omits part of the definition).
+
+=== [1] c /home/hatch/workspace/rrg/eval/corpus/redis/src/networking.c  id=11 kind=fn L93-103 :: void linkClient(client *c) {
+        85 |     memcpy(buf, o, sizeof(clientReplyBlock) + old->size);
+        86 |     return buf;
+        87 | }
+        88 | 
+        89 | void freeClientReplyValue(void *o) {
+        90 |     zfree(o);
+        91 | }
+        92 | 
+>>>     93 | /* This function links the client to the global linked list of clients.
+>>>     94 |  * unlinkClient() does the opposite, among other things. */
+>>>     95 | void linkClient(client *c) {
+>>>     96 |     listAddNodeTail(server.clients,c);
+>>>     97 |     /* Note that we remember the linked list node where the client is stored,
+>>>     98 |      * this way removing the client in unlinkClient() will not require
+>>>     99 |      * a linear scan, but just a constant time operation. */
+>>>    100 |     c->client_list_node = listLast(server.clients);
+>>>    101 |     uint64_t id = htonu64(c->id);
+>>>    102 |     raxInsert(server.clients_index,(unsigned char*)&id,sizeof(id),c,NULL);
+>>>    103 | }
+       104 | 
+       105 | /* Initialize client authentication state.
+       106 |  */
+
+=== [2] c /home/hatch/workspace/rrg/eval/corpus/redis/tests/modules/usercall.c  id=7 kind=fn L74-90 :: int get_acl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+        66 |         return REDISMODULE_OK;
+        67 |     }
+        68 | 
+        69 |     RedisModule_ReplyWithSimpleString(ctx, "OK");
+        70 | 
+        71 |     return REDISMODULE_OK;
+        72 | }
+        73 | 
+>>>     74 | int get_acl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+>>>     75 |     REDISMODULE_NOT_USED(argv);
+>>>     76 | 
+>>>     77 |     if (argc != 1) {
+>>>     78 |         return RedisModule_WrongArity(ctx);
+>>>     79 |     }
+>>>     80 | 
+>>>     81 |     RedisModule_Assert(user != NULL);
+>>>     82 | 
+>>>     83 |     RedisModuleString *acl = RedisModule_GetModuleUserACLString(user);
+>>>     84 | 
+>>>     85 |     RedisModule_ReplyWithString(ctx, acl);
+>>>     86 | 
+>>>     87 |     RedisModule_FreeString(NULL, acl);
+>>>     88 | 
+>>>     89 |     return REDISMODULE_OK;
+>>>     90 | }
+        91 | 
+        92 | /* Sets the context user via SetContextUser, retrieves it via GetContextUser,
+        93 |  * then returns the ACL string of that user. Tests SetContextUser + GetContextUser. */
+
+=== [3] c /home/hatch/workspace/rrg/eval/corpus/redis/src/connection.c  id=13 kind=fn L176-190 :: int connTypeProcessPendingData(struct aeEventLoop *el) {
+       168 |         if (ct && ct->has_pending_data && (ret = ct->has_pending_data(el))) {
+       169 |             return ret;
+       170 |         }
+       171 |     }
+       172 | 
+       173 |     return ret;
+       174 | }
+       175 | 
+>>>    176 | /* walk all the connection types and process pending data for each connection type */
+>>>    177 | int connTypeProcessPendingData(struct aeEventLoop *el) {
+>>>    178 |     ConnectionType *ct;
+>>>    179 |     int type;
+>>>    180 |     int ret = 0;
+>>>    181 | 
+>>>    182 |     for (type = 0; type < CONN_TYPE_MAX; type++) {
+>>>    183 |         ct = connTypes[type];
+>>>    184 |         if (ct && ct->process_pending_data) {
+>>>    185 |             ret += ct->process_pending_data(el);
+>>>    186 |         }
+>>>    187 |     }
+>>>    188 | 
+>>>    189 |     return ret;
+>>>    190 | }
+       191 | 
+       192 | sds getListensInfoString(sds info) {
+       193 |     for (int j = 0; j < CONN_TYPE_MAX; j++) {
+
+=== [4] c /home/hatch/workspace/rrg/eval/corpus/redis/src/cluster_asm.c  id=25 kind=fn L446-457 :: int asmTaskStateToEvent(asmTask *task) {
+       438 | void asmTaskFree(asmTask *task) {
+       439 |     replDataBufClear(&task->sync_buffer);
+       440 |     sdsfree(task->id);
+       441 |     slotRangeArrayFree(task->slots);
+       442 |     sdsfree(task->error);
+       443 |     zfree(task);
+       444 | }
+       445 | 
+>>>    446 | /* Convert the task state to the corresponding event. */
+>>>    447 | int asmTaskStateToEvent(asmTask *task) {
+>>>    448 |     if (task->operation == ASM_IMPORT) {
+>>>    449 |         if (task->state == ASM_COMPLETED) return ASM_EVENT_IMPORT_COMPLETED;
+>>>    450 |         else if (task->state == ASM_FAILED) return ASM_EVENT_IMPORT_FAILED;
+>>>    451 |         else return ASM_EVENT_IMPORT_STARTED;
+>>>    452 |     } else {
+>>>    453 |         if (task->state == ASM_COMPLETED) return ASM_EVENT_MIGRATE_COMPLETED;
+>>>    454 |         else if (task->state == ASM_FAILED) return ASM_EVENT_MIGRATE_FAILED;
+>>>    455 |         else return ASM_EVENT_MIGRATE_STARTED;
+>>>    456 |     }
+>>>    457 | }
+       458 | 
+       459 | /* Serialize ASM task information into a string for transmission to replicas.
+       460 |  * Format: "task_id:source_node:dest_node:operation:state:slot_ranges"
+
+=== [5] c /home/hatch/workspace/rrg/eval/corpus/redis/src/evict.c  id=25 kind=fn L453-465 :: static int evictionTimeProc(
+       445 |     return mem_used + moremem > server.maxmemory;
+       446 | }
+       447 | 
+       448 | /* The evictionTimeProc is started when "maxmemory" has been breached and
+       449 |  * could not immediately be resolved.  This will spin the event loop with short
+       450 |  * eviction cycles until the "maxmemory" condition has resolved or there are no
+       451 |  * more evictable items.  */
+       452 | static int isEvictionProcRunning = 0;
+>>>    453 | static int evictionTimeProc(
+>>>    454 |         struct aeEventLoop *eventLoop, long long id, void *clientData) {
+>>>    455 |     UNUSED(eventLoop);
+>>>    456 |     UNUSED(id);
+>>>    457 |     UNUSED(clientData);
+>>>    458 | 
+>>>    459 |     if (performEvictions() == EVICT_RUNNING) return 0;  /* keep evicting */
+>>>    460 | 
+>>>    461 |     /* For EVICT_OK - things are good, no need to keep evicting.
+>>>    462 |      * For EVICT_FAIL - there is nothing left to evict.  */
+>>>    463 |     isEvictionProcRunning = 0;
+>>>    464 |     return AE_NOMORE;
+>>>    465 | }
+       466 | 
+       467 | void startEvictionTimeProc(void) {
+       468 |     if (!isEvictionProcRunning) {
+
+=== [6] c /home/hatch/workspace/rrg/eval/corpus/redis/modules/vector-sets/expr.c  id=44 kind=fn L750-882 :: int exprRun(exprstate *es, char *json, size_t json_len) {
+       742 |     for (size_t i = 0; i <= b->str.len - a->str.len; i++) {
+       743 |         if (memcmp(b->str.start+i,a->str.start,a->str.len) == 0) return 1;
+       744 |     }
+       745 |     return 0;
+       746 | }
+       747 | 
+       748 | #include "fastjson.c" // JSON parser implementation used by exprRun().
+       749 | 
+>>>    750 | /* Execute the compiled expression program. Returns 1 if the final stack value
+>>>    751 |  * evaluates to true, 0 otherwise. Also returns 0 if any selector callback
+>>>    752 |  * fails. */
+>>>    753 | int exprRun(exprstate *es, char *json, size_t json_len) {
+>>>    754 |     exprStackReset(&es->values_stack);
+>>>    755 | 
+>>>    756 |     // Execute each instruction in the program.
+>>>    757 |     for (int i = 0; i < es->program.numitems; i++) {
+>>>    758 |         exprtoken *t = es->program.items[i];
+>>>    759 | 
+>>>    760 |         // Handle selectors by calling the callback.
+>>>    761 |         if (t->token_type == EXPR_TOKEN_SELECTOR) {
+>>>    762 |             exprtoken *obj = NULL;
+>>>    763 |             if (t->str.len > 0)
+>>>    764 |                 obj = jsonExtractField(json,json_len,t->str.start,t->str.len);
+>>>    765 | 
+>>>    766 |             // Selector not found or JSON object not convertible to
+>>>    767 |             // expression tokens. Evaluate the expression to false.
+>>>    768 |             if (obj == NULL) return 0;
+>>>    769 |             exprStackPush(&es->values_stack, obj);
+>>>    770 |             continue;
+>>>    771 |         }
+>>>    772 | 
+>>>    773 |         // Push non-operator values directly onto the stack.
+>>>    774 |         if (t->token_type != EXPR_TOKEN_OP) {
+>>>    775 |             exprStackPush(&es->values_stack, t);
+>>>    776 |             exprTokenRetain(t);
+>>>    777 |             continue;
+>>>    778 |         }
+>>>    779 | 
+>>>    780 |         // Handle operators.
+>>>    781 |         exprtoken *result = exprNewToken(EXPR_TOKEN_NUM);
+>>>    782 | 
+>>>    783 |         // Pop operands - we know we have enough from compile-time checks.
+>>>    784 |         exprtoken *b = exprStackPop(&es->values_stack);
+>>>    785 |         exprtoken *a = NULL;
+>>>    786 |         if (exprGetOpArity(t->opcode) == 2) {
+>>>    787 |             a = exprStackPop(&es->values_stack);
+>>>    788 |         }
+>>>    789 | 
+>>>    790 |         switch(t->opcode) {
+>>>    791 |         case EXPR_OP_NOT:
+>>>    792 |             result->num = exprTokenToBool(b) == 0 ? 1 : 0;
+>>>    793 |             break;
+>>>    794 |         case EXPR_OP_POW: {
+>>>    795 |             double base = exprTokenToNum(a);
+>>>    796 |             double exp = exprTokenToNum(b);
+>>>    797 |             result->num = pow(base, exp);
+>>>    798 |             break;
+>>>    799 |         }
+>>>    800 |         case EXPR_OP_MULT:
+>>>    801 |             result->num = exprTokenToNum(a) * exprTokenToNum(b);
+>>>    802 |             break;
+>>>    803 |         case EXPR_OP_DIV:
+>>>    804 |             result->num = exprTokenToNum(a) / exprTokenToNum(b);
+>>>    805 |             break;
+>>>    806 |         case EXPR_OP_MOD: {
+>>>    807 |             double va = exprTokenToNum(a);
+>>>    808 |             double vb = exprTokenToNum(b);
+>>>    809 |             result->num = fmod(va, vb);
+>>>    810 |             break;
+>>>    811 |         }
+>>>    812 |         case EXPR_OP_SUM:
+>>>    813 |             result->num = exprTokenToNum(a) + exprTokenToNum(b);
+>>>    814 |             break;
+>>>    815 |         case EXPR_OP_DIFF:
+>>>    816 |             result->num = exprTokenToNum(a) - exprTokenToNum(b);
+>>>    817 |             break;
+>>>    818 |         case EXPR_OP_GT:
+>>>    819 |             result->num = exprTokenToNum(a) > exprTokenToNum(b) ? 1 : 0;
+>>>    820 |             break;
+>>>    821 |         case EXPR_OP_GTE:
+>>>    822 |             result->num = exprTokenToNum(a) >= exprTokenToNum(b) ? 1 : 0;
+>>>    823 |             break;
+>>>    824 |         case EXPR_OP_LT:
+>>>    825 |             result->num = exprTokenToNum(a) < exprTokenToNum(b) ? 1 : 0;
+>>>    826 |             break;
+>>>    827 |         case EXPR_OP_LTE:
+>>>    828 |             result->num = exprTokenToNum(a) <= exprTokenToNum(b) ? 1 : 0;
+>>>    829 |             break;
+>>>    830 |         case EXPR_OP_EQ:
+>>>    831 |             result->num = exprTokensEqual(a, b) ? 1 : 0;
+>>>    832 |             break;
+>>>    833 |         case EXPR_OP_NEQ:
+>>>    834 |             result->num = !exprTokensEqual(a, b) ? 1 : 0;
+>>>    835 |             break;
+>>>    836 |         case EXPR_OP_IN: {
+>>>    837 |             /* For 'in' operator, b must be a tuple, and we check for
+>>>    838 |              * membership. Otherwise both a and b must be strings, and
+>>>    839 |              * in this case we check if a is a substring of b. */
+>>>    840 |             result->num = 0;  // Default to false.
+>>>    841 |             if (b->token_type == EXPR_TOKEN_TUPLE) {
+>>>    842 |                 for (size_t j = 0; j < b->tuple.len; j++) {
+>>>    843 |                     if (exprTokensEqual(a, b->tuple.ele[j])) {
+>>>    844 |                         result->num = 1;  // Found a match.
+>>>    845 |                         break;
+>>>    846 |                     }
+>>>    847 |                 }
+>>>    848 |             } else if (a->token_type == EXPR_TOKEN_STR &&
+>>>    849 |                        b->token_type == EXPR_TOKEN_STR)
+>>>    850 |             {
+>>>    851 |                 result->num = exprTokensStringIn(a,b);
+>>>    852 |             }
+>>>    853 |             break;
+>>>    854 |         }
+>>>    855 |         case EXPR_OP_AND:
+>>>    856 |             result->num =
+>>>    857 |                 exprTokenToBool(a) != 0 && exprTokenToBool(b) != 0 ? 1 : 0;
+>>>    858 |             break;
+>>>    859 |         case EXPR_OP_OR:
+>>>    860 |             result->num =
+>>>    861 |                 exprTokenToBool(a) != 0 || exprTokenToBool(b) != 0 ? 1 : 0;
+>>>    862 |             break;
+>>>    863 |         default:
+>>>    864 |             // Do nothing: we don't want runtime errors.
+>>>    865 |             break;
+>>>    866 |         }
+>>>    867 | 
+>>>    868 |         // Free operands and push result.
+>>>    869 |         if (a) exprTokenRelease(a);
+>>>    870 |         exprTokenRelease(b);
+>>>    871 |         exprStackPush(&es->values_stack, result);
+>>>    872 |     }
+>>>    873 | 
+>>>    874 |     // Get final result from stack.
+>>>    875 |     exprtoken *final = exprStackPop(&es->values_stack);
+>>>    876 |     if (final == NULL) return 0;
+>>>    877 | 
+>>>    878 |     // Convert result to boolean.
+>>>    879 |     int retval = exprTokenToBool(final);
+>>>    880 |     exprTokenRelease(final);
+>>>    881 |     return retval;
+>>>    882 | }
+       883 | 
+       884 | /* ============================ Simple test main ============================ */
+       885 | 
+
+=== [7] go /home/hatch/workspace/rrg/eval/corpus/task/taskfile/ast/vars.go  id=4 kind=fn L25-35 :: func NewVars(els ...*VarElement) *Vars {
+        17 | 		om    *orderedmap.OrderedMap[string, Var]
+        18 | 		mutex sync.RWMutex
+        19 | 	}
+        20 | 	// A VarElement is a key-value pair that is used for initializing a Vars
+        21 | 	// structure.
+        22 | 	VarElement orderedmap.Element[string, Var]
+        23 | )
+        24 | 
+>>>     25 | // NewVars creates a new instance of Vars and initializes it with the provided
+>>>     26 | // set of elements, if any. The elements are added in the order they are passed.
+>>>     27 | func NewVars(els ...*VarElement) *Vars {
+>>>     28 | 	vars := &Vars{
+>>>     29 | 		om: orderedmap.NewOrderedMap[string, Var](),
+>>>     30 | 	}
+>>>     31 | 	for _, el := range els {
+>>>     32 | 		vars.Set(el.Key, el.Value)
+>>>     33 | 	}
+>>>     34 | 	return vars
+>>>     35 | }
+        36 | 
+        37 | // Len returns the number of variables in the Vars map.
+        38 | func (vars *Vars) Len() int {
+
+=== [8] go /home/hatch/workspace/rrg/eval/corpus/task/internal/templater/templater.go  id=5 kind=method L30-32 :: func (r *Cache) Err() error {
+        22 | 	cacheMap map[string]any
+        23 | 	err      error
+        24 | }
+        25 | 
+        26 | func (r *Cache) ResetCache() {
+        27 | 	r.cacheMap = r.Vars.ToCacheMap()
+        28 | }
+        29 | 
+>>>     30 | func (r *Cache) Err() error {
+>>>     31 | 	return r.err
+>>>     32 | }
+        33 | 
+        34 | func ResolveRef(ref string, cache *Cache) any {
+        35 | 	// If there is already an error, do nothing
+
+=== [9] go /home/hatch/workspace/rrg/eval/corpus/task/internal/logger/logger.go  id=23 kind=method L147-157 :: func (l *Logger) FOutf(w io.Writer, color Color, s string, args ...any) {
+       139 | 	AssumeTerm bool // Used for testing
+       140 | }
+       141 | 
+       142 | // Outf prints stuff to STDOUT.
+       143 | func (l *Logger) Outf(color Color, s string, args ...any) {
+       144 | 	l.FOutf(l.Stdout, color, s, args...)
+       145 | }
+       146 | 
+>>>    147 | // FOutf prints stuff to the given writer.
+>>>    148 | func (l *Logger) FOutf(w io.Writer, color Color, s string, args ...any) {
+>>>    149 | 	if len(args) == 0 {
+>>>    150 | 		s, args = "%s", []any{s}
+>>>    151 | 	}
+>>>    152 | 	if !l.Color {
+>>>    153 | 		color = None
+>>>    154 | 	}
+>>>    155 | 	print := color()
+>>>    156 | 	print(w, s, args...)
+>>>    157 | }
+       158 | 
+       159 | // VerboseOutf prints stuff to STDOUT if verbose mode is enabled.
+       160 | func (l *Logger) VerboseOutf(color Color, s string, args ...any) {
+
+=== [10] go /home/hatch/workspace/rrg/eval/corpus/task/experiments/experiments.go  id=12 kind=fn L71-76 :: func getFilePath(filename, dir string) string {
+        63 | 	return xList
+        64 | }
+        65 | 
+        66 | func getEnv(xName string) string {
+        67 | 	envName := fmt.Sprintf("%s%s", envPrefix, xName)
+        68 | 	return os.Getenv(envName)
+        69 | }
+        70 | 
+>>>     71 | func getFilePath(filename, dir string) string {
+>>>     72 | 	if dir != "" {
+>>>     73 | 		return filepath.Join(dir, filename)
+>>>     74 | 	}
+>>>     75 | 	return filename
+>>>     76 | }
+        77 | 
+        78 | func readDotEnv(dir string) {
+        79 | 	env, err := godotenv.Read(getFilePath(".env", dir))
+
+=== [11] go /home/hatch/workspace/rrg/eval/corpus/task/task_test.go  id=60 kind=method L405-407 :: func (fct fileContentTest) name(file string) string {
+       397 | type fileContentTest struct {
+       398 | 	Dir        string
+       399 | 	Entrypoint string
+       400 | 	Target     string
+       401 | 	TrimSpace  bool
+       402 | 	Files      map[string]string
+       403 | }
+       404 | 
+>>>    405 | func (fct fileContentTest) name(file string) string {
+>>>    406 | 	return fmt.Sprintf("target=%q,file=%q", fct.Target, file)
+>>>    407 | }
+       408 | 
+       409 | func (fct fileContentTest) Run(t *testing.T) {
+       410 | 	t.Helper()
+
+=== [12] go /home/hatch/workspace/rrg/eval/corpus/task/experiments/experiment.go  id=11 kind=method L90-95 :: func (x Experiment) String() string {
+        82 | 			Name:          x.Name,
+        83 | 			AllowedValues: x.AllowedValues,
+        84 | 			Value:         x.Value,
+        85 | 		}
+        86 | 	}
+        87 | 	return nil
+        88 | }
+        89 | 
+>>>     90 | func (x Experiment) String() string {
+>>>     91 | 	if x.Enabled() {
+>>>     92 | 		return fmt.Sprintf("on (%d)", x.Value)
+>>>     93 | 	}
+>>>     94 | 	return "off"
+>>>     95 | }
+
+=== [13] javascript /home/hatch/workspace/rrg/eval/corpus/preact/test/browser/lifecycles/componentWillUnmount.test.jsx  id=17 kind=method L54-56 :: componentWillUnmount() {
+        46 | 			expect(Bar.prototype.componentDidMount).toHaveBeenCalledOnce();
+        47 | 
+        48 | 			render(<div />, scratch);
+        49 | 			expect(Bar.prototype.componentWillUnmount).toHaveBeenCalledOnce();
+        50 | 		});
+        51 | 
+        52 | 		it('should only remove dom after componentWillUnmount was called', () => {
+        53 | 			class Foo extends Component {
+>>>     54 | 				componentWillUnmount() {
+>>>     55 | 					expect(document.getElementById('foo')).to.not.equal(null);
+>>>     56 | 				}
+        57 | 
+        58 | 				render() {
+        59 | 					return <div id="foo" />;
+
+=== [14] javascript /home/hatch/workspace/rrg/eval/corpus/preact/test/browser/keys.test.jsx  id=265 kind=class L1442-1459 :: class App extends Component {
+      1434 | 		const Ctx = createContext(null);
+      1435 | 
+      1436 | 		class Label extends Component {
+      1437 | 			render({ todo }) {
+      1438 | 				return <li key={todo.text}>{todo.text}</li>;
+      1439 | 			}
+      1440 | 		}
+      1441 | 
+>>>   1442 | 		class App extends Component {
+>>>   1443 | 			render() {
+>>>   1444 | 				const { todos } = this.props;
+>>>   1445 | 				return (
+>>>   1446 | 					<ul>
+>>>   1447 | 						{todos.map((todo, index) =>
+>>>   1448 | 							todo.text === '1' || todo.text === '2' || todo.text === '3' ? (
+>>>   1449 | 								<Ctx.Provider value={null}>
+>>>   1450 | 									<Label todo={todo} index={index} />
+>>>   1451 | 								</Ctx.Provider>
+>>>   1452 | 							) : (
+>>>   1453 | 								<Label todo={todo} index={index} />
+>>>   1454 | 							)
+>>>   1455 | 						)}
+>>>   1456 | 					</ul>
+>>>   1457 | 				);
+>>>   1458 | 			}
+>>>   1459 | 		}
+      1460 | 
+      1461 | 		// Both rows expanded
+      1462 | 		render(
+
+=== [15] javascript /home/hatch/workspace/rrg/eval/corpus/preact/test/browser/context.test.jsx  id=43 kind=method L191-193 :: render() {
+       183 | 				);
+       184 | 			}
+       185 | 		}
+       186 | 
+       187 | 		class Inner extends Component {
+       188 | 			getChildContext() {
+       189 | 				return { innerContext };
+       190 | 			}
+>>>    191 | 			render() {
+>>>    192 | 				return <InnerMost />;
+>>>    193 | 			}
+       194 | 		}
+       195 | 
+       196 | 		class InnerMost extends Component {
+
+=== [16] javascript /home/hatch/workspace/rrg/eval/corpus/preact/test/browser/lifecycles/componentDidCatch.test.jsx  id=223 kind=method L1008-1011 :: componentDidCatch(error) {
+      1000 | 					</Parent>,
+      1001 | 					scratch
+      1002 | 				)
+      1003 | 			).to.throw(expectedError);
+      1004 | 		});
+      1005 | 
+      1006 | 		it('should bubble on repeated errors', () => {
+      1007 | 			class Adapter extends Component {
+>>>   1008 | 				componentDidCatch(error) {
+>>>   1009 | 					// Try to handle the error
+>>>   1010 | 					this.setState({ error });
+>>>   1011 | 				}
+      1012 | 				render() {
+      1013 | 					// But fail at doing so
+      1014 | 					if (this.state.error) {
+
+=== [17] javascript /home/hatch/workspace/rrg/eval/corpus/preact/hooks/test/browser/useImperativeHandle.test.jsx  id=10 kind=fn L41-51 :: function Comp() {
+        33 | 		expect(ref.current).to.have.property('test');
+        34 | 		expect(ref.current.test()).to.equal('test');
+        35 | 	});
+        36 | 
+        37 | 	it('Calls ref unmounting function', () => {
+        38 | 		let ref;
+        39 | 		const unmount = vi.fn();
+        40 | 
+>>>     41 | 		function Comp() {
+>>>     42 | 			useImperativeHandle(
+>>>     43 | 				r => {
+>>>     44 | 					ref = r;
+>>>     45 | 					return unmount;
+>>>     46 | 				},
+>>>     47 | 				() => ({ test: () => 'test' }),
+>>>     48 | 				[]
+>>>     49 | 			);
+>>>     50 | 			return <p>Test</p>;
+>>>     51 | 		}
+        52 | 
+        53 | 		render(<Comp />, scratch);
+        54 | 		expect(ref).to.have.property('test');
+
+=== [18] javascript /home/hatch/workspace/rrg/eval/corpus/preact/test/browser/lifecycles/shouldComponentUpdate.test.jsx  id=24 kind=method L100-102 :: shouldComponentUpdate() {
+        92 | 			const Inner = () => (
+        93 | 				<Fragment>
+        94 | 					<span>A</span>
+        95 | 					<span>B</span>
+        96 | 				</Fragment>
+        97 | 			);
+        98 | 
+        99 | 			class Bailout extends Component {
+>>>    100 | 				shouldComponentUpdate() {
+>>>    101 | 					return false;
+>>>    102 | 				}
+       103 | 
+       104 | 				render() {
+       105 | 					return <Inner />;
+
+=== [19] python /home/hatch/workspace/rrg/eval/corpus/flask/tests/test_basic.py  id=102 kind=fn L796-811 :: def test_teardown_request_handler_debug_mode(app, client):
+       788 |         return "Response"
+       789 | 
+       790 |     rv = client.get("/")
+       791 |     assert rv.status_code == 200
+       792 |     assert b"Response" in rv.data
+       793 |     assert len(called) == 1
+       794 | 
+       795 | 
+>>>    796 | def test_teardown_request_handler_debug_mode(app, client):
+>>>    797 |     called = []
+>>>    798 | 
+>>>    799 |     @app.teardown_request
+>>>    800 |     def teardown_request(exc):
+>>>    801 |         called.append(True)
+>>>    802 |         return "Ignored"
+>>>    803 | 
+>>>    804 |     @app.route("/")
+>>>    805 |     def root():
+>>>    806 |         return "Response"
+>>>    807 | 
+>>>    808 |     rv = client.get("/")
+>>>    809 |     assert rv.status_code == 200
+>>>    810 |     assert b"Response" in rv.data
+>>>    811 |     assert len(called) == 1
+       812 | 
+       813 | 
+       814 | def test_teardown_request_handler_error(app, client):
+
+=== [20] python /home/hatch/workspace/rrg/eval/corpus/flask/src/flask/sansio/scaffold.py  id=18 kind=fn L295-301 :: def get(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]:
+       287 |         rule: str,
+       288 |         options: dict[str, t.Any],
+       289 |     ) -> t.Callable[[T_route], T_route]:
+       290 |         if "methods" in options:
+       291 |             raise TypeError("Use the 'route' decorator to use the 'methods' argument.")
+       292 | 
+       293 |         return self.route(rule, methods=[method], **options)
+       294 | 
+>>>    295 |     @setupmethod
+>>>    296 |     def get(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]:
+>>>    297 |         """Shortcut for :meth:`route` with ``methods=["GET"]``.
+>>>    298 | 
+>>>    299 |         .. versionadded:: 2.0
+>>>    300 |         """
+>>>    301 |         return self._method_route("GET", rule, options)
+       302 | 
+       303 |     @setupmethod
+       304 |     def query(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]:
+
+=== [21] python /home/hatch/workspace/rrg/eval/corpus/flask/tests/test_reqctx.py  id=4 kind=fn L29-43 :: def test_teardown_with_previous_exception(app):
+        21 | 
+        22 |     ctx = app.test_request_context()
+        23 |     ctx.push()
+        24 |     assert buffer == []
+        25 |     ctx.pop()
+        26 |     assert buffer == [None]
+        27 | 
+        28 | 
+>>>     29 | def test_teardown_with_previous_exception(app):
+>>>     30 |     buffer = []
+>>>     31 | 
+>>>     32 |     @app.teardown_request
+>>>     33 |     def end_of_request(exception):
+>>>     34 |         buffer.append(exception)
+>>>     35 | 
+>>>     36 |     try:
+>>>     37 |         raise Exception("dummy")
+>>>     38 |     except Exception:
+>>>     39 |         pass
+>>>     40 | 
+>>>     41 |     with app.test_request_context():
+>>>     42 |         assert buffer == []
+>>>     43 |     assert buffer == [None]
+        44 | 
+        45 | 
+        46 | def test_teardown_with_handled_exception(app):
+
+=== [22] python /home/hatch/workspace/rrg/eval/corpus/flask/tests/test_blueprints.py  id=82 kind=fn L525-527 :: def boolean_4(value):
+       517 |     @bp.app_template_test
+       518 |     def boolean_2(value):
+       519 |         return isinstance(value, bool)
+       520 | 
+       521 |     @bp.app_template_test("my_boolean_custom_name")
+       522 |     def boolean_3(value):
+       523 |         return isinstance(value, bool)
+       524 | 
+>>>    525 |     @bp.app_template_test(name="my_boolean_custom_name_2")
+>>>    526 |     def boolean_4(value):
+>>>    527 |         return isinstance(value, bool)
+       528 | 
+       529 |     app.register_blueprint(bp, url_prefix="/py")
+       530 |     assert "is_boolean" in app.jinja_env.tests.keys()
+
+=== [23] python /home/hatch/workspace/rrg/eval/corpus/redis/modules/vector-sets/tests/dimension_max_limit.py  id=7 kind=class L27-47 :: class DimensionMaxLimitVaddAboveLimit(TestCase):
+        19 |         result = self.redis.execute_command(
+        20 |             'VADD', self.test_key,
+        21 |             'VALUES', dim,
+        22 |             *[str(x) for x in vec],
+        23 |             f"{self.test_key}:item:maxdim")
+        24 |         assert result == 1, "VADD with dimension at the limit should succeed"
+        25 | 
+        26 | 
+>>>     27 | class DimensionMaxLimitVaddAboveLimit(TestCase):
+>>>     28 |     def getname(self):
+>>>     29 |         return "[regression] VADD VALUES dim > MAX_DIM rejected"
+>>>     30 | 
+>>>     31 |     def estimated_runtime(self):
+>>>     32 |         return 0.1
+>>>     33 | 
+>>>     34 |     def test(self):
+>>>     35 |         too_big_dim = MAX_DIM + 1
+>>>     36 |         too_big_vec = generate_random_vector(16)
+>>>     37 |         try:
+>>>     38 |             self.redis.execute_command(
+>>>     39 |                 'VADD', self.test_key,
+>>>     40 |                 'VALUES', too_big_dim,
+>>>     41 |                 *[str(x) for x in too_big_vec],
+>>>     42 |                 f"{self.test_key}:item:toolarge")
+>>>     43 |             assert False, "VADD with dimension above the limit should fail"
+>>>     44 |         except redis.exceptions.ResponseError as e:
+>>>     45 |             # parseVector returns NULL so caller uses the generic invalid spec error
+>>>     46 |             assert "invalid vector specification" in str(e), (
+>>>     47 |                 f"Expected invalid vector specification error, got: {e}")
+        48 | 
+        49 | 
+        50 | class DimensionMaxLimitVsimAtLimit(TestCase):
+
+=== [24] python /home/hatch/workspace/rrg/eval/corpus/redis/tools/array-bench.py  id=21 kind=fn L270-287 :: def print_dataset_summary(self) -> None:
+       262 |                 nth += 1
+       263 |                 if len(pairs) >= batch_pairs * 2:
+       264 |                     payload += self.resp(["ARMSET", key, *pairs])
+       265 |                     pairs.clear()
+       266 |         if pairs:
+       267 |             payload += self.resp(["ARMSET", key, *pairs])
+       268 |         return bytes(payload)
+       269 | 
+>>>    270 |     def print_dataset_summary(self) -> None:
+>>>    271 |         summary = {
+>>>    272 |             "bench:array:dense:num": {
+>>>    273 |                 "count": self.cli(["ARCOUNT", "bench:array:dense:num"], raw=True).strip(),
+>>>    274 |                 "len": self.cli(["ARLEN", "bench:array:dense:num"], raw=True).strip(),
+>>>    275 |             },
+>>>    276 |             "bench:array:dense:text": {
+>>>    277 |                 "count": self.cli(["ARCOUNT", "bench:array:dense:text"], raw=True).strip(),
+>>>    278 |                 "len": self.cli(["ARLEN", "bench:array:dense:text"], raw=True).strip(),
+>>>    279 |             },
+>>>    280 |             "bench:array:sparse:text": {
+>>>    281 |                 "count": self.cli(["ARCOUNT", "bench:array:sparse:text"], raw=True).strip(),
+>>>    282 |                 "len": self.cli(["ARLEN", "bench:array:sparse:text"], raw=True).strip(),
+>>>    283 |             },
+>>>    284 |         }
+>>>    285 |         print("dataset:")
+>>>    286 |         for key, info in summary.items():
+>>>    287 |             print(f"  {key}: count={info['count']} len={info['len']}")
+       288 | 
+       289 |     def selected_workloads(self) -> list[Workload]:
+       290 |         workloads = self.workloads()
+
+=== [25] ruby /home/hatch/workspace/rrg/eval/corpus/redis/src/redis-trib.rb  id=6 kind=method L44-84 :: def parse_options(cmd)
+        36 |     "create" => {"replicas" => true},
+        37 |     "add-node" => {"slave" => false, "master-id" => true},
+        38 |     "import" => {"from" => :required, "copy" => false, "replace" => false},
+        39 |     "reshard" => {"from" => true, "to" => true, "slots" => true, "yes" => false, "timeout" => true, "pipeline" => true},
+        40 |     "rebalance" => {"weight" => [], "auto-weights" => false, "use-empty-masters" => false, "timeout" => true, "simulate" => false, "pipeline" => true, "threshold" => true},
+        41 |     "fix" => {"timeout" => 0},
+        42 | }
+        43 | 
+>>>     44 | def parse_options(cmd)
+>>>     45 |     cmd = cmd.downcase
+>>>     46 |     idx = 0
+>>>     47 |     options = {}
+>>>     48 |     args = []
+>>>     49 |     while (arg = ARGV.shift)
+>>>     50 |         if arg[0..1] == "--"
+>>>     51 |             option = arg[2..-1]
+>>>     52 | 
+>>>     53 |             # --verbose is a global option
+>>>     54 |             if option == "--verbose"
+>>>     55 |                 options['verbose'] = true
+>>>     56 |                 next
+>>>     57 |             end
+>>>     58 |             if ALLOWED_OPTIONS[cmd] == nil || 
+>>>     59 |                ALLOWED_OPTIONS[cmd][option] == nil
+>>>     60 |                 next
+>>>     61 |             end
+>>>     62 |             if ALLOWED_OPTIONS[cmd][option] != false
+>>>     63 |                 value = ARGV.shift
+>>>     64 |                 next if !value
+>>>     65 |             else
+>>>     66 |                 value = true
+>>>     67 |             end
+>>>     68 | 
+>>>     69 |             # If the option is set to [], it's a multiple arguments
+>>>     70 |             # option. We just queue every new value into an array.
+>>>     71 |             if ALLOWED_OPTIONS[cmd][option] == []
+>>>     72 |                 options[option] = [] if !options[option]
+>>>     73 |                 options[option] << value
+>>>     74 |             else
+>>>     75 |                 options[option] = value
+>>>     76 |             end
+>>>     77 |         else
+>>>     78 |             next if arg[0,1] == '-'
+>>>     79 |             args << arg
+>>>     80 |         end
+>>>     81 |     end
+>>>     82 | 
+>>>     83 |     return options,args
+>>>     84 | end
+        85 | 
+        86 | def command_example(cmd, args, opts)
+        87 |     cmd = "redis-cli --cluster #{cmd}"
+
+=== [26] ruby /home/hatch/workspace/rrg/eval/corpus/redis/utils/generate-module-api-doc.rb  id=8 kind=method L125-131 :: def is_section_doc(src, i)
+       117 |     if src[i] =~ /^\/\*\*? \#+ *(.*)/
+       118 |         heading = $1
+       119 |     elsif src[i+1] =~ /^ ?\* \#+ *(.*)/
+       120 |         heading = $1
+       121 |     end
+       122 |     return heading.gsub(' -- ', ' – ')
+       123 | end
+       124 | 
+>>>    125 | # Returns true if the line is the start of a generic documentation section. Such
+>>>    126 | # section must start with the # symbol, i.e. a markdown heading, on the first or
+>>>    127 | # the second line.
+>>>    128 | def is_section_doc(src, i)
+>>>    129 |     return src[i] =~ /^\/\*\*? \#/ ||
+>>>    130 |            (src[i] =~ /^\/\*/ && src[i+1] =~ /^ ?\* \#/)
+>>>    131 | end
+       132 | 
+       133 | def is_func_line(src, i)
+       134 |   line = src[i]
+
+=== [27] ruby /home/hatch/workspace/rrg/eval/corpus/redis/utils/hyperloglog/hll-gnuplot-graph.rb  id=3 kind=method L15-43 :: def run_experiment(r,seed,max,step)
+         7 | # This program is suited to output average and maximum errors of
+         8 | # the Redis HyperLogLog implementation in a format suitable to print
+         9 | # graphs using gnuplot.
+        10 | 
+        11 | require 'rubygems'
+        12 | require 'redis'
+        13 | require 'digest/sha1'
+        14 | 
+>>>     15 | # Generate an array of [cardinality,relative_error] pairs
+>>>     16 | # in the 0 - max range, with the specified step.
+>>>     17 | #
+>>>     18 | # 'r' is the Redis object used to perform the queries.
+>>>     19 | # 'seed' must be different every time you want a test performed
+>>>     20 | # with a different set. The function guarantees that if 'seed' is the
+>>>     21 | # same, exactly the same dataset is used, and when it is different,
+>>>     22 | # a totally unrelated different data set is used (without any common
+>>>     23 | # element in practice).
+>>>     24 | def run_experiment(r,seed,max,step)
+>>>     25 |     r.del('hll')
+>>>     26 |     i = 0
+>>>     27 |     samples = []
+>>>     28 |     step = 1000 if step > 1000
+>>>     29 |     while i < max do
+>>>     30 |         elements = []
+>>>     31 |         step.times {
+>>>     32 |             ele = Digest::SHA1.hexdigest(i.to_s+seed.to_s)
+>>>     33 |             elements << ele
+>>>     34 |             i += 1
+>>>     35 |         }
+>>>     36 |         r.pfadd('hll',elements)
+>>>     37 |         approx = r.pfcount('hll')
+>>>     38 |         err = approx-i
+>>>     39 |         rel_err = 100.to_f*err/i
+>>>     40 |         samples << [i,rel_err]
+>>>     41 |     end
+>>>     42 |     samples
+>>>     43 | end
+        44 | 
+        45 | def filter_samples(numsets,max,step,filter)
+        46 |     r = Redis.new
+
+=== [28] ruby /home/hatch/workspace/rrg/eval/corpus/ripgrep/pkg/brew/ripgrep-bin.rb  id=1 kind=class L1-23 :: class RipgrepBin < Formula
+>>>      1 | class RipgrepBin < Formula
+>>>      2 |   version '16.0.0'
+>>>      3 |   desc "Recursively search directories for a regex pattern."
+>>>      4 |   homepage "https://github.com/BurntSushi/ripgrep"
+>>>      5 | 
+>>>      6 |   if OS.mac?
+>>>      7 |       url "https://github.com/BurntSushi/ripgrep/releases/download/#{version}/ripgrep-#{version}-x86_64-apple-darwin.tar.gz"
+>>>      8 |       sha256 "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa"
+>>>      9 |   elsif OS.linux?
+>>>     10 |       url "https://github.com/BurntSushi/ripgrep/releases/download/#{version}/ripgrep-#{version}-x86_64-unknown-linux-musl.tar.gz"
+>>>     11 |       sha256 "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0"
+>>>     12 |   end
+>>>     13 | 
+>>>     14 |   conflicts_with "ripgrep"
+>>>     15 | 
+>>>     16 |   def install
+>>>     17 |     bin.install "rg"
+>>>     18 |     man1.install "doc/rg.1"
+>>>     19 | 
+>>>     20 |     bash_completion.install "complete/rg.bash"
+>>>     21 |     zsh_completion.install "complete/_rg"
+>>>     22 |   end
+>>>     23 | end
+
+=== [29] ruby /home/hatch/workspace/rrg/eval/corpus/redis/utils/redis-sha1.rb  id=3 kind=method L18-49 :: def redisSha1(opts={})
+        10 | #
+        11 | # If you hack this code make sure to sort keys and set elements as this are
+        12 | # unsorted elements. Otherwise the sum may differ with equal dataset.
+        13 | 
+        14 | require 'rubygems'
+        15 | require 'redis'
+        16 | require 'digest/sha1'
+        17 | 
+>>>     18 | def redisSha1(opts={})
+>>>     19 |     sha1=""
+>>>     20 |     r = Redis.new(opts)
+>>>     21 |     r.keys('*').sort.each{|k|
+>>>     22 |         vtype = r.type?(k)
+>>>     23 |         if vtype == "string"
+>>>     24 |             len = 1
+>>>     25 |             sha1 = Digest::SHA1.hexdigest(sha1+k)
+>>>     26 |             sha1 = Digest::SHA1.hexdigest(sha1+r.get(k))
+>>>     27 |         elsif vtype == "list"
+>>>     28 |             len = r.llen(k)
+>>>     29 |             if len != 0
+>>>     30 |                 sha1 = Digest::SHA1.hexdigest(sha1+k)
+>>>     31 |                 sha1 = Digest::SHA1.hexdigest(sha1+r.list_range(k,0,-1).join("\x01"))
+>>>     32 |             end
+>>>     33 |         elsif vtype == "set"
+>>>     34 |             len = r.scard(k)
+>>>     35 |             if len != 0
+>>>     36 |                 sha1 = Digest::SHA1.hexdigest(sha1+k)
+>>>     37 |                 sha1 = Digest::SHA1.hexdigest(sha1+r.set_members(k).to_a.sort.join("\x02"))
+>>>     38 |             end
+>>>     39 |         elsif vtype == "zset"
+>>>     40 |             len = r.zcard(k)
+>>>     41 |             if len != 0
+>>>     42 |                 sha1 = Digest::SHA1.hexdigest(sha1+k)
+>>>     43 |                 sha1 = Digest::SHA1.hexdigest(sha1+r.zrange(k,0,-1).join("\x01"))
+>>>     44 |             end
+>>>     45 |         end
+>>>     46 |         # puts "#{k} => #{sha1}" if len != 0
+>>>     47 |     }
+>>>     48 |     sha1
+>>>     49 | end
+        50 | 
+        51 | host = ARGV[0] || "127.0.0.1"
+        52 | port = ARGV[1] || "6379"
+
+=== [30] ruby /home/hatch/workspace/rrg/eval/corpus/redis/utils/lru/test-lru.rb  id=3 kind=method L7-185 :: def testit(filename)
+         1 | require 'rubygems'
+         2 | require 'redis'
+         3 | 
+         4 | $runs = []; # Remember the error rate of each run for average purposes.
+         5 | $o = {};    # Options set parsing arguments
+         6 | 
+>>>      7 | def testit(filename)
+>>>      8 |     r = Redis.new
+>>>      9 |     r.config("SET","maxmemory","2000000")
+>>>     10 |     if $o[:ttl]
+>>>     11 |         r.config("SET","maxmemory-policy","volatile-ttl")
+>>>     12 |     else
+>>>     13 |         r.config("SET","maxmemory-policy","allkeys-lru")
+>>>     14 |     end
+>>>     15 |     r.config("SET","maxmemory-samples",5)
+>>>     16 |     r.config("RESETSTAT")
+>>>     17 |     r.flushall
+>>>     18 | 
+>>>     19 |     html = ""
+>>>     20 |     html << <<EOF
+>>>     21 |     <html>
+>>>     22 |     <body>
+>>>     23 |     <style>
+>>>     24 |     .box {
+>>>     25 |         width:5px;
+>>>     26 |         height:5px;
+>>>     27 |         float:left;
+>>>     28 |         margin: 1px;
+>>>     29 |     }
+>>>     30 | 
+>>>     31 |     .old {
+>>>     32 |         border: 1px black solid;
+>>>     33 |     }
+>>>     34 | 
+>>>     35 |     .new {
+>>>     36 |         border: 1px green solid;
+>>>     37 |     }
+>>>     38 | 
+>>>     39 |     .otherdb {
+>>>     40 |         border: 1px red solid;
+>>>     41 |     }
+>>>     42 | 
+>>>     43 |     .ex {
+>>>     44 |         background-color: #666;
+>>>     45 |     }
+>>>     46 |     </style>
+>>>     47 |     <pre>
+>>>     48 | EOF
+>>>     49 | 
+>>>     50 |     # Fill the DB up to the first eviction.
+>>>     51 |     oldsize = r.dbsize
+>>>     52 |     id = 0
+>>>     53 |     while true
+>>>     54 |         id += 1
+>>>     55 |         begin
+>>>     56 |             r.set(id,"foo")
+>>>     57 |         rescue
+>>>     58 |             break
+>>>     59 |         end
+>>>     60 |         newsize = r.dbsize
+>>>     61 |         break if newsize == oldsize # A key was evicted? Stop.
+>>>     62 |         oldsize = newsize
+>>>     63 |     end
+>>>     64 | 
+>>>     65 |     inserted = r.dbsize
+>>>     66 |     first_set_max_id = id
+>>>     67 |     html << "#{r.dbsize} keys inserted.\n"
+>>>     68 | 
+>>>     69 |     # Access keys sequentially, so that in theory the first part will be expired
+>>>     70 |     # and the latter part will not, according to perfect LRU.
+>>>     71 | 
+>>>     72 |     if $o[:ttl]
+>>>     73 |         STDERR.puts "Set increasing expire value"
+>>>     74 |         (1..first_set_max_id).each{|id|
+>>>     75 |             r.expire(id,1000+id)
+>>>     76 |             STDERR.print(".") if (id % 150) == 0
+>>>     77 |         }
+>>>     78 |     else
+>>>     79 |         STDERR.puts "Access keys sequentially"
+>>>     80 |         (1..first_set_max_id).each{|id|
+>>>     81 |             r.get(id)
+>>>     82 |             sleep 0.001
+>>>     83 |             STDERR.print(".") if (id % 150) == 0
+>>>     84 |         }
+>>>     85 |     end
+>>>     86 |     STDERR.puts
+>>>     87 | 
+>>>     88 |     # Insert more 50% keys. We expect that the new keys will rarely be expired
+>>>     89 |     # since their last access time is recent compared to the others.
+>>>     90 |     #
+>>>     91 |     # Note that we insert the first 100 keys of the new set into DB1 instead
+>>>     92 |     # of DB0, so that we can try how cross-DB eviction works.
+>>>     93 |     half = inserted/2
+>>>     94 |     html << "Insert enough keys to evict half the keys we inserted.\n"
+>>>     95 |     add = 0
+>>>     96 | 
+>>>     97 |     otherdb_start_idx = id+1
+>>>     98 |     otherdb_end_idx = id+100
+>>>     99 |     while true
+>>>    100 |         add += 1
+>>>    101 |         id += 1
+>>>    102 |         if id >= otherdb_start_idx && id <= otherdb_end_idx
+>>>    103 |             r.select(1)
+>>>    104 |             r.set(id,"foo")
+>>>    105 |             r.select(0)
+>>>    106 |         else
+>>>    107 |             r.set(id,"foo")
+>>>    108 |         end
+>>>    109 |         break if r.info['evicted_keys'].to_i >= half
+>>>    110 |     end
+>>>    111 | 
+>>>    112 |     html << "#{add} additional keys added.\n"
+>>>    113 |     html << "#{r.dbsize} keys in DB.\n"
+>>>    114 | 
+>>>    115 |     # Check if evicted keys respect LRU
+>>>    116 |     # We consider errors from 1 to N progressively more serious as they violate
+>>>    117 |     # more the access pattern.
+>>>    118 | 
+>>>    119 |     errors = 0
+>>>    120 |     e = 1
+>>>    121 |     error_per_key = 100000.0/first_set_max_id
+>>>    122 |     half_set_size = first_set_max_id/2
+>>>    123 |     maxerr = 0
+>>>    124 |     (1..(first_set_max_id/2)).each{|id|
+>>>    125 |         if id >= otherdb_start_idx && id <= otherdb_end_idx
+>>>    126 |             r.select(1)
+>>>    127 |             exists = r.exists(id)
+>>>    128 |             r.select(0)
+>>>    129 |         else
+>>>    130 |             exists = r.exists(id)
+>>>    131 |         end
+>>>    132 |         if id < first_set_max_id/2
+>>>    133 |             thiserr = error_per_key * ((half_set_size-id).to_f/half_set_size)
+>>>    134 |             maxerr += thiserr
+>>>    135 |             errors += thiserr if exists
+>>>    136 |         elsif id >= first_set_max_id/2
+>>>    137 |             thiserr = error_per_key * ((id-half_set_size).to_f/half_set_size)
+>>>    138 |             maxerr += thiserr
+>>>    139 |             errors += thiserr if !exists
+>>>    140 |         end
+>>>    141 |     }
+>>>    142 |     errors = errors*100/maxerr
+>>>    143 | 
+>>>    144 |     STDERR.puts "Test finished with #{errors}% error! Generating HTML on stdout."
+>>>    145 | 
+>>>    146 |     html << "#{errors}% error!\n"
+>>>    147 |     html << "</pre>"
+>>>    148 |     $runs << errors
+>>>    149 | 
+>>>    150 |     # Generate the graphical representation
+>>>    151 |     (1..id).each{|id|
+>>>    152 |         # Mark first set and added items in a different way.
+>>>    153 |         c = "box"
+>>>    154 |         if id >= otherdb_start_idx && id <= otherdb_end_idx
+>>>    155 |             c << " otherdb"
+>>>    156 |         elsif id <= first_set_max_id
+>>>    157 |             c << " old"
+>>>    158 |         else
+>>>    159 |             c << " new"
+>>>    160 |         end
+>>>    161 | 
+>>>    162 |         # Add class if exists
+>>>    163 |         if id >= otherdb_start_idx && id <= otherdb_end_idx
+>>>    164 |             r.select(1)
+>>>    165 |             exists = r.exists(id)
+>>>    166 |             r.select(0)
+>>>    167 |         else
+>>>    168 |             exists = r.exists(id)
+>>>    169 |         end
+>>>    170 | 
+>>>    171 |         c << " ex" if exists
+>>>    172 |         html << "<div title=\"#{id}\" class=\"#{c}\"></div>"
+>>>    173 |     }
+>>>    174 | 
+>>>    175 |     # Close HTML page
+>>>    176 | 
+>>>    177 |     html << <<EOF
+>>>    178 |     </body>
+>>>    179 |     </html>
+>>>    180 | EOF
+>>>    181 | 
+>>>    182 |     f = File.open(filename,"w")
+>>>    183 |     f.write(html)
+>>>    184 |     f.close
+>>>    185 | end
+       186 | 
+       187 | def print_avg
+       188 |     avg = ($runs.reduce {|a,b| a+b}) / $runs.length
+
+=== [31] rust /home/hatch/workspace/rrg/eval/corpus/ripgrep/crates/core/flags/defs.rs  id=672 kind=impl L4642-4671 :: impl Flag for NoConfig {
+      4634 |         .unwrap();
+      4635 |     assert_eq!(false, args.multiline_dotall);
+      4636 | }
+      4637 | 
+      4638 | /// --no-config
+      4639 | #[derive(Debug)]
+      4640 | struct NoConfig;
+      4641 | 
+>>>   4642 | impl Flag for NoConfig {
+>>>   4643 |     fn is_switch(&self) -> bool {
+>>>   4644 |         true
+>>>   4645 |     }
+>>>   4646 |     fn name_long(&self) -> &'static str {
+>>>   4647 |         "no-config"
+>>>   4648 |     }
+>>>   4649 |     fn doc_category(&self) -> Category {
+>>>   4650 |         Category::OtherBehaviors
+>>>   4651 |     }
+>>>   4652 |     fn doc_short(&self) -> &'static str {
+>>>   4653 |         r"Never read configuration files."
+>>>   4654 |     }
+>>>   4655 |     fn doc_long(&self) -> &'static str {
+>>>   4656 |         r"
+>>>   4657 | When set, ripgrep will never read configuration files. When this flag is
+>>>   4658 | present, ripgrep will not respect the \fBRIPGREP_CONFIG_PATH\fP environment
+>>>   4659 | variable.
+>>>   4660 | .sp
+>>>   4661 | If ripgrep ever grows a feature to automatically read configuration files in
+>>>   4662 | pre-defined locations, then this flag will also disable that behavior as well.
+>>>   4663 | "
+>>>   4664 |     }
+>>>   4665 | 
+>>>   4666 |     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
+>>>   4667 |         assert!(v.unwrap_switch(), "--no-config has no negation");
+>>>   4668 |         args.no_config = true;
+>>>   4669 |         Ok(())
+>>>   4670 |     }
+>>>   4671 | }
+      4672 | 
+      4673 | #[cfg(test)]
+      4674 | #[test]
+
+=== [32] rust /home/hatch/workspace/rrg/eval/corpus/ripgrep/crates/ignore/src/walk.rs  id=9 kind=fn L60-63 :: pub fn metadata(&self) -> Result<Metadata, Error> {
+        52 | 
+        53 |     /// Returns true if and only if this entry corresponds to stdin.
+        54 |     ///
+        55 |     /// i.e., The entry has depth 0 and its file name is `-`.
+        56 |     pub fn is_stdin(&self) -> bool {
+        57 |         self.dent.is_stdin()
+        58 |     }
+        59 | 
+>>>     60 |     /// Return the metadata for the file that this entry points to.
+>>>     61 |     pub fn metadata(&self) -> Result<Metadata, Error> {
+>>>     62 |         self.dent.metadata()
+>>>     63 |     }
+        64 | 
+        65 |     /// Return the file type for the file that this entry points to.
+        66 |     ///
+
+=== [33] rust /home/hatch/workspace/rrg/eval/corpus/ripgrep/crates/searcher/src/testutil.rs  id=3 kind=struct L24-28 :: pub(crate) struct RegexMatcher {
+        16 | /// A simple regex matcher.
+        17 | ///
+        18 | /// This supports setting the matcher's line terminator configuration directly,
+        19 | /// which we use for testing purposes. That is, the caller explicitly
+        20 | /// determines whether the line terminator optimization is enabled. (In reality
+        21 | /// this optimization is detected automatically by inspecting and possibly
+        22 | /// modifying the regex itself.)
+        23 | #[derive(Clone, Debug)]
+>>>     24 | pub(crate) struct RegexMatcher {
+>>>     25 |     regex: Regex,
+>>>     26 |     line_term: Option<LineTerminator>,
+>>>     27 |     every_line_is_candidate: bool,
+>>>     28 | }
+        29 | 
+        30 | impl RegexMatcher {
+        31 |     /// Create a new regex matcher.
+
+=== [34] rust /home/hatch/workspace/rrg/eval/corpus/ripgrep/crates/printer/src/json.rs  id=24 kind=fn L501-520 :: pub fn sink<'s, M: Matcher>(
+       493 | 
+       494 | impl<W: io::Write> JSON<W> {
+       495 |     /// Return a JSON lines printer with a default configuration that writes
+       496 |     /// matches to the given writer.
+       497 |     pub fn new(wtr: W) -> JSON<W> {
+       498 |         JSONBuilder::new().build(wtr)
+       499 |     }
+       500 | 
+>>>    501 |     /// Return an implementation of `Sink` for the JSON printer.
+>>>    502 |     ///
+>>>    503 |     /// This does not associate the printer with a file path, which means this
+>>>    504 |     /// implementation will never print a file path along with the matches.
+>>>    505 |     pub fn sink<'s, M: Matcher>(
+>>>    506 |         &'s mut self,
+>>>    507 |         matcher: M,
+>>>    508 |     ) -> JSONSink<'static, 's, M, W> {
+>>>    509 |         JSONSink {
+>>>    510 |             matcher,
+>>>    511 |             replacer: Replacer::new(),
+>>>    512 |             json: self,
+>>>    513 |             path: None,
+>>>    514 |             start_time: Instant::now(),
+>>>    515 |             match_count: 0,
+>>>    516 |             binary_byte_offset: None,
+>>>    517 |             begin_printed: false,
+>>>    518 |             stats: Stats::new(),
+>>>    519 |         }
+>>>    520 |     }
+       521 | 
+       522 |     /// Return an implementation of `Sink` associated with a file path.
+       523 |     ///
+
+=== [35] rust /home/hatch/workspace/rrg/eval/corpus/ripgrep/crates/printer/src/standard.rs  id=75 kind=fn L954-970 :: fn sink_fast(&self) -> io::Result<()> {
+       946 |             if self.multi_line() && !self.is_context() {
+       947 |                 self.sink_slow_multi_line()
+       948 |             } else {
+       949 |                 self.sink_slow()
+       950 |             }
+       951 |         }
+       952 |     }
+       953 | 
+>>>    954 |     /// Print matches (limited to one line) quickly by avoiding the detection
+>>>    955 |     /// of each individual match in the lines reported in the given
+>>>    956 |     /// `SinkMatch`.
+>>>    957 |     ///
+>>>    958 |     /// This should only be used when the configuration does not demand match
+>>>    959 |     /// granularity and the searcher is not in multi line mode.
+>>>    960 |     fn sink_fast(&self) -> io::Result<()> {
+>>>    961 |         debug_assert!(self.sunk.matches().is_empty());
+>>>    962 |         debug_assert!(!self.multi_line() || self.is_context());
+>>>    963 | 
+>>>    964 |         self.write_prelude(
+>>>    965 |             self.sunk.absolute_byte_offset(),
+>>>    966 |             self.sunk.line_number(),
+>>>    967 |             None,
+>>>    968 |         )?;
+>>>    969 |         self.write_line(self.sunk.bytes())
+>>>    970 |     }
+       971 | 
+       972 |     /// Print matches (possibly spanning more than one line) quickly by
+       973 |     /// avoiding the detection of each individual match in the lines reported
+
+=== [36] rust /home/hatch/workspace/rrg/eval/corpus/ripgrep/crates/ignore/src/incremental.rs  id=39 kind=fn L582-600 :: fn normalize_absolute(path: &Path) -> Option<PathBuf> {
+       574 | 
+       575 |     /// Inverts the match so that `Ignore` becomes `Whitelist` and
+       576 |     /// `Whitelist` becomes `Ignore`. A non-match remains the same.
+       577 |     pub fn invert(self) -> IncrementalMatch {
+       578 |         IncrementalMatch { mat: self.mat.invert(), ..self }
+       579 |     }
+       580 | }
+       581 | 
+>>>    582 | /// Return a lexically normalized absolute representation of `path`.
+>>>    583 | ///
+>>>    584 | /// This collapses `.` and `..`, but intentionally does not canonicalize or
+>>>    585 | /// resolve symlinks. Ignore rules apply to the lexical path, and resolving a
+>>>    586 | /// symlink below a root could move the result outside of that root.
+>>>    587 | fn normalize_absolute(path: &Path) -> Option<PathBuf> {
+>>>    588 |     let absolute = std::path::absolute(path).ok()?;
+>>>    589 |     let mut normalized = PathBuf::new();
+>>>    590 |     for component in absolute.components() {
+>>>    591 |         match component {
+>>>    592 |             std::path::Component::CurDir => {}
+>>>    593 |             std::path::Component::ParentDir => {
+>>>    594 |                 normalized.pop();
+>>>    595 |             }
+>>>    596 |             _ => normalized.push(component.as_os_str()),
+>>>    597 |         }
+>>>    598 |     }
+>>>    599 |     Some(normalized)
+>>>    600 | }
+       601 | 
+       602 | #[cfg(test)]
+       603 | mod tests {
+
+=== [37] shell /home/hatch/workspace/rrg/eval/corpus/ripgrep/ci/utils.sh  id=9 kind=fn L72-77 :: is_x86_64() {
+        64 | 
+        65 | is_x86() {
+        66 |     case "$(architecture)" in
+        67 |       amd64|i386) return 0 ;;
+        68 |       *)          return 1 ;;
+        69 |     esac
+        70 | }
+        71 | 
+>>>     72 | is_x86_64() {
+>>>     73 |     case "$(architecture)" in
+>>>     74 |       amd64) return 0 ;;
+>>>     75 |       *)          return 1 ;;
+>>>     76 |     esac
+>>>     77 | }
+        78 | 
+        79 | is_arm() {
+        80 |     case "$(architecture)" in
+
+=== [38] shell /home/hatch/workspace/rrg/eval/corpus/task/website/src/public/install.sh  id=7 kind=fn L97-103 :: adjust_format() {
+        89 |   if test -z "$REALTAG"; then
+        90 |     log_crit "unable to find '${TAG}' - use 'latest' or see https://github.com/${PREFIX}/releases for details"
+        91 |     exit 1
+        92 |   fi
+        93 |   # if version starts with 'v', remove it
+        94 |   TAG="$REALTAG"
+        95 |   VERSION=${TAG#v}
+        96 | }
+>>>     97 | adjust_format() {
+>>>     98 |   # change format (tar.gz or zip) based on OS
+>>>     99 |   case ${OS} in
+>>>    100 |     windows) FORMAT=zip ;;
+>>>    101 |   esac
+>>>    102 |   true
+>>>    103 | }
+       104 | adjust_os() {
+       105 |   # adjust archive name based on OS
+       106 |   true
+
+=== [39] shell /home/hatch/workspace/rrg/eval/corpus/task/install-task.sh  id=25 kind=fn L211-229 :: uname_arch_check() {
+       203 |     openbsd) return 0 ;;
+       204 |     plan9) return 0 ;;
+       205 |     solaris) return 0 ;;
+       206 |     windows) return 0 ;;
+       207 |   esac
+       208 |   log_crit "uname_os_check '$(uname -s)' got converted to '$os' which is not a GOOS value. Please file bug at https://github.com/client9/shlib"
+       209 |   return 1
+       210 | }
+>>>    211 | uname_arch_check() {
+>>>    212 |   arch=$(uname_arch)
+>>>    213 |   case "$arch" in
+>>>    214 |     386) return 0 ;;
+>>>    215 |     amd64) return 0 ;;
+>>>    216 |     arm64) return 0 ;;
+>>>    217 |     arm) return 0 ;;
+>>>    218 |     ppc64) return 0 ;;
+>>>    219 |     ppc64le) return 0 ;;
+>>>    220 |     mips) return 0 ;;
+>>>    221 |     mipsle) return 0 ;;
+>>>    222 |     mips64) return 0 ;;
+>>>    223 |     mips64le) return 0 ;;
+>>>    224 |     s390x) return 0 ;;
+>>>    225 |     amd64p32) return 0 ;;
+>>>    226 |   esac
+>>>    227 |   log_crit "uname_arch_check '$(uname -m)' got converted to '$arch' which is not a GOARCH value.  Please file bug report at https://github.com/client9/shlib"
+>>>    228 |   return 1
+>>>    229 | }
+       230 | untar() {
+       231 |   tarball=$1
+       232 |   case "${tarball}" in
+
+=== [40] shell /home/hatch/workspace/rrg/eval/corpus/redis/scripts/lib/manifest.sh  id=10 kind=fn L171-180 :: cloned_modules() {
+       163 |     return
+       164 |   fi
+       165 |   if printf '%s' "$ref" | grep -Eq '^[0-9a-f]{7,40}$'; then
+       166 |     echo "commit"
+       167 |     return
+       168 |   fi
+       169 | }
+       170 | 
+>>>    171 | cloned_modules() {
+>>>    172 |   local cloned=""
+>>>    173 |   local name
+>>>    174 |   for name in $(manifest_modules); do
+>>>    175 |     if [ -f "$REPO_ROOT/modules/$name/src/.prepared" ] || [ -e "$REPO_ROOT/modules/$name/src/.git" ]; then
+>>>    176 |       cloned="$cloned $name"
+>>>    177 |     fi
+>>>    178 |   done
+>>>    179 |   printf '%s\n' "$cloned" | manifest_join_words
+>>>    180 | }
+       181 | 
+       182 | # Echo the resolved module list given user input + the set of cloned modules.
+       183 | # Special tokens:
+
+=== [41] shell /home/hatch/workspace/rrg/eval/corpus/redis/scripts/sync-redis-conf.sh  id=7 kind=fn L50-60 :: resolve_so_path() {
+        42 | # $PREFIX/<basename>. Used by `make deploy` (PREFIX = installed modules dir).
+        43 | # When unset, dev mode: paths are kept as-is from modules.yaml (relative).
+        44 | PREFIX="${PREFIX:-}"
+        45 | PREFIX="${PREFIX%/}"
+        46 | 
+        47 | INSTALL_MODE=0
+        48 | [ -n "$PREFIX" ] && INSTALL_MODE=1
+        49 | 
+>>>     50 | # Translate a manifest `loadmodule:` value into the path written to the
+>>>     51 | # generated conf:
+>>>     52 | #   install mode   →  $PREFIX/<basename>   (PREFIX = installed modules dir)
+>>>     53 | #   dev mode       →  path as-is from modules.yaml (relative paths stay relative)
+>>>     54 | resolve_so_path() {
+>>>     55 |   if [ "$INSTALL_MODE" = "1" ]; then
+>>>     56 |     printf '%s\n' "$PREFIX/$(basename "$1")"
+>>>     57 |     return
+>>>     58 |   fi
+>>>     59 |   printf '%s\n' "$1"
+>>>     60 | }
+        61 | 
+        62 | # Mirror DOCKER_STRICT semantics from
+        63 | # modules/docker-install-bundled-module-deps.sh so all boolean-ish env vars
+
+=== [42] shell /home/hatch/workspace/rrg/eval/corpus/task/testdata/completion/run.sh  id=13 kind=fn L88-92 :: run() { # LABEL COMMAND...
+        80 | # The protocol must still finish cleanly instead of panicking on a nil compiler.
+        81 | if output=$("$TASK_BIN" __complete --dir "$fixture" --output=g deploy "") && [[ "$output" == ':4' ]]; then
+        82 |   echo "engine: failed setup returns an empty completion response"
+        83 | else
+        84 |   echo "engine: failed setup broke the completion protocol"
+        85 |   fails=$((fails + 1))
+        86 | fi
+        87 | 
+>>>     88 | run() { # LABEL COMMAND...
+>>>     89 |   echo "== $1 =="
+>>>     90 |   "${@:2}" || fails=$((fails + 1))
+>>>     91 |   echo
+>>>     92 | }
+        93 | run_if() { # BIN LABEL COMMAND...
+        94 |   if command -v "$1" >/dev/null 2>&1; then run "${@:2}"; else skip "$2"; fi
+        95 | }
+
+=== [43] typescript /home/hatch/workspace/rrg/eval/corpus/preact/src/internal.d.ts  id=6 kind=type L56-62 :: export type ComponentChild =
+        48 | 	): void;
+        49 | 	/** Attach a hook that fires when hydration can't find a proper DOM-node to match with */
+        50 | 	_hydrationMismatch?(
+        51 | 		vnode: VNode,
+        52 | 		excessDomChildren: Array<PreactElement | null>
+        53 | 	): void;
+        54 | }
+        55 | 
+>>>     56 | export type ComponentChild =
+>>>     57 | 	| VNode<any>
+>>>     58 | 	| string
+>>>     59 | 	| number
+>>>     60 | 	| boolean
+>>>     61 | 	| null
+>>>     62 | 	| undefined;
+        63 | export type ComponentChildren = ComponentChild[] | ComponentChild;
+        64 | 
+        65 | export interface FunctionComponent<P = {}> extends preact.FunctionComponent<P> {
+
+=== [44] typescript /home/hatch/workspace/rrg/eval/corpus/preact/src/index.d.ts  id=21 kind=interface L108-111 :: export interface ComponentConstructor<P = {}, S = {}> extends ComponentClass<
+       100 | 	displayName?: string;
+       101 | 	contextType?: Context<any>;
+       102 | 	getDerivedStateFromProps?(
+       103 | 		props: Readonly<P>,
+       104 | 		state: Readonly<S>
+       105 | 	): Partial<S> | null;
+       106 | 	getDerivedStateFromError?(error: any): Partial<S> | null;
+       107 | }
+>>>    108 | export interface ComponentConstructor<P = {}, S = {}> extends ComponentClass<
+>>>    109 | 	P,
+>>>    110 | 	S
+>>>    111 | > {}
+       112 | 
+       113 | // Type alias for a component instance considered generally, whether stateless or stateful.
+       114 | export type AnyComponent<P = {}, S = {}> =
+
+=== [45] typescript /home/hatch/workspace/rrg/eval/corpus/preact/src/dom.d.ts  id=167 kind=interface L3228-3255 :: export interface MTableMathMLAttributes<
+      3220 | 
+      3221 | export interface MSupMathMLAttributes<
+      3222 | 	T extends EventTarget
+      3223 | > extends MathMLAttributes<T> {
+      3224 | 	/** @deprecated See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/msup#superscriptshift */
+      3225 | 	superscriptshift?: Signalish<string | undefined>;
+      3226 | }
+      3227 | 
+>>>   3228 | export interface MTableMathMLAttributes<
+>>>   3229 | 	T extends EventTarget
+>>>   3230 | > extends MathMLAttributes<T> {
+>>>   3231 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#align */
+>>>   3232 | 	align?: Signalish<
+>>>   3233 | 		'axis' | 'baseline' | 'bottom' | 'center' | 'top' | undefined
+>>>   3234 | 	>;
+>>>   3235 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#columnalign */
+>>>   3236 | 	columnalign?: Signalish<'center' | 'left' | 'right' | undefined>;
+>>>   3237 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#columnlines */
+>>>   3238 | 	columnlines?: Signalish<'dashed' | 'none' | 'solid' | undefined>;
+>>>   3239 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#columnspacing */
+>>>   3240 | 	columnspacing?: Signalish<string | undefined>;
+>>>   3241 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#frame */
+>>>   3242 | 	frame?: Signalish<'dashed' | 'none' | 'solid' | undefined>;
+>>>   3243 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#framespacing */
+>>>   3244 | 	framespacing?: Signalish<string | undefined>;
+>>>   3245 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#rowalign */
+>>>   3246 | 	rowalign?: Signalish<
+>>>   3247 | 		'axis' | 'baseline' | 'bottom' | 'center' | 'top' | undefined
+>>>   3248 | 	>;
+>>>   3249 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#rowlines */
+>>>   3250 | 	rowlines?: Signalish<'dashed' | 'none' | 'solid' | undefined>;
+>>>   3251 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#rowspacing */
+>>>   3252 | 	rowspacing?: Signalish<string | undefined>;
+>>>   3253 | 	/** Non-standard attribute See https://developer.mozilla.org/en-US/docs/Web/MathML/Element/mtable#width */
+>>>   3254 | 	width?: Signalish<string | undefined>;
+>>>   3255 | }
+      3256 | 
+      3257 | export interface MTdMathMLAttributes<
+      3258 | 	T extends EventTarget
+
+=== [46] typescript /home/hatch/workspace/rrg/eval/corpus/preact/src/jsx.d.ts  id=13 kind=interface L265-269 :: export interface IntrinsicElements
+       257 | 		track: preact.TrackHTMLAttributes<HTMLTrackElement>;
+       258 | 		u: preact.UlHTMLAttributes<HTMLElement>;
+       259 | 		ul: preact.HTMLAttributes<HTMLUListElement>;
+       260 | 		var: preact.HTMLAttributes<HTMLElement>;
+       261 | 		video: preact.VideoHTMLAttributes<HTMLVideoElement>;
+       262 | 		wbr: preact.WbrHTMLAttributes<HTMLElement>;
+       263 | 	}
+       264 | 
+>>>    265 | 	export interface IntrinsicElements
+>>>    266 | 		extends
+>>>    267 | 			IntrinsicSVGElements,
+>>>    268 | 			IntrinsicMathMLElements,
+>>>    269 | 			IntrinsicHTMLElements {}
+       270 | }
+
+=== [47] typescript /home/hatch/workspace/rrg/eval/corpus/preact/debug/src/internal.d.ts  id=6 kind=interface L28-46 :: export interface DevtoolData {
+        20 | 	forceUpdate(): void;
+        21 | 	setInState(path: Array<string | number>, value: any): void;
+        22 | 	setInProps(path: Array<string | number>, value: any): void;
+        23 | 	setInContext(): void;
+        24 | }
+        25 | 
+        26 | export type NodeType = 'Composite' | 'Native' | 'Wrapper' | 'Text';
+        27 | 
+>>>     28 | export interface DevtoolData {
+>>>     29 | 	nodeType: NodeType;
+>>>     30 | 	// Component type
+>>>     31 | 	type: any;
+>>>     32 | 	name: string;
+>>>     33 | 	ref: any;
+>>>     34 | 	key: string | number;
+>>>     35 | 	updater: DevtoolsUpdater | null;
+>>>     36 | 	text: string | number | null;
+>>>     37 | 	state: any;
+>>>     38 | 	props: any;
+>>>     39 | 	children: VNode[] | string | number | null;
+>>>     40 | 	publicInstance: PreactElement | Text | Component;
+>>>     41 | 	memoizedInteractions: any[];
+>>>     42 | 
+>>>     43 | 	actualDuration: number;
+>>>     44 | 	actualStartTime: number;
+>>>     45 | 	treeBaseDuration: number;
+>>>     46 | }
+        47 | 
+        48 | export type EventType =
+        49 | 	| 'unmount'
+
+=== [48] typescript /home/hatch/workspace/rrg/eval/corpus/task/website/.vitepress/config.ts  id=5 kind=fn L42-77 :: function buildBlogSidebar() {
+        34 | const channel = isLatest ? 'latest' : 'next';
+        35 | const other = isLatest ? 'next' : 'latest';
+        36 | const isPublicDeploy =
+        37 |   process.env.DOCS_SITE === 'production' && process.env.DOCS_LOCAL !== '1';
+        38 | const isProduction = isLatest && isPublicDeploy;
+        39 | 
+        40 | const docsSidebar = isLatest ? latestSidebar : nextSidebar;
+        41 | 
+>>>     42 | // Builds the "/blog/" sidebar from each blog post's frontmatter.
+>>>     43 | function buildBlogSidebar() {
+>>>     44 |   const blogDir = resolve(__dirname, `../src/${channel}/blog`);
+>>>     45 |   const blogDate = createBlogDateResolver(
+>>>     46 |     channel,
+>>>     47 |     resolve(__dirname, '../src/latest/blog')
+>>>     48 |   );
+>>>     49 |   const posts = readdirSync(blogDir)
+>>>     50 |     .filter((file) => file.endsWith('.md') && file !== 'index.md')
+>>>     51 |     .map((file) => {
+>>>     52 |       const { data: frontmatter } = matter(
+>>>     53 |         readFileSync(resolve(blogDir, file), 'utf8')
+>>>     54 |       );
+>>>     55 |       return {
+>>>     56 |         slug: file.replace(/\.md$/, ''),
+>>>     57 |         title: frontmatter.sidebarTitle ?? frontmatter.title,
+>>>     58 |         date: blogDate(file, frontmatter.date)
+>>>     59 |       };
+>>>     60 |     })
+>>>     61 |     .sort((a, b) => b.date.getTime() - a.date.getTime());
+>>>     62 | 
+>>>     63 |   const byYear = new Map<number, { text: string; link: string }[]>();
+>>>     64 |   for (const post of posts) {
+>>>     65 |     const year = post.date.getUTCFullYear();
+>>>     66 |     if (!byYear.has(year)) byYear.set(year, []);
+>>>     67 |     byYear.get(year)!.push({ text: post.title, link: `/blog/${post.slug}` });
+>>>     68 |   }
+>>>     69 | 
+>>>     70 |   return [...byYear.entries()]
+>>>     71 |     .sort((a, b) => b[0] - a[0])
+>>>     72 |     .map(([year, items]) => ({
+>>>     73 |       text: String(year),
+>>>     74 |       collapsed: false,
+>>>     75 |       items
+>>>     76 |     }));
+>>>     77 | }
+        78 | 
+        79 | // Ports are the ones the dev tasks bind to; keep them in sync with
+        80 | // website/Taskfile.yml. DOCS_LOCAL is set by those tasks alone, so a build can
+
+=== [49] javascript /home/hatch/workspace/rrg/eval/corpus/preact/test/browser/lifecycles/componentDidCatch.test.jsx  id=119 kind=method L462-466 :: render() {
+       454 | 					super(props);
+       455 | 					child = this;
+       456 | 				}
+       457 | 
+       458 | 				componentDidMount() {
+       459 | 					componentDidMount();
+       460 | 				}
+       461 | 
+>>>    462 | 				render() {
+>>>    463 | 					childRenders++;
+>>>    464 | 					if (!this.state.tick) this.setState({ tick: 1 });
+>>>    465 | 					return null;
+>>>    466 | 				}
+       467 | 			}
+       468 | 
+       469 | 			function Parent() {
+
+=== [50] c /home/hatch/workspace/rrg/eval/corpus/redis/src/gcra.c  id=5 kind=fn L70-243 :: void gcraCommand(client *c) {
+        62 |  *    | t     = Capacity of bucket               |
+        63 |  *    | t + T = Delay variation tolerance        |
+        64 |  *    | tat   = Theoretical arrival time         |
+        65 |  *    | now   = Actual time of request           |
+        66 |  *    +------------------------------------------+
+        67 |  *
+        68 |  * (ASCII art adapted from https://brandur.org/rate-limiting). */
+        69 | 
+>>>     70 | /* GCRA key max_burst tokens_per_period period [TOKENS count]
+>>>     71 |  *
+>>>     72 |  * key: Key related to specific rate limiting case
+>>>     73 |  * max_burst: Maximum tokens allowed as burst (in addition to sustained rate)
+>>>     74 |  * tokens_per_period: Number of tokens allowed per period
+>>>     75 |  * period: Period in seconds for calculating sustained rate
+>>>     76 |  * tokens: Optional, cost of this request (default: 1)
+>>>     77 |  */
+>>>     78 | void gcraCommand(client *c) {
+>>>     79 |     robj *key = c->argv[1];
+>>>     80 | 
+>>>     81 |     /* GCRA parameters */
+>>>     82 |     long max_burst;
+>>>     83 |     long tokens_per_period;
+>>>     84 |     long num_tokens = 1;
+>>>     85 |     double period;
+>>>     86 | 
+>>>     87 |     /* Variables used in the reply */
+>>>     88 |     int limited; /* Whether or not the request was limited */
+>>>     89 |     long long remaining = 0; /* Number of requests available immediately */
+>>>     90 |     long long retry_after_s = -1; /* Time in seconds after which the caller can retry */
+>>>     91 |     long long reset_after_s = 0; /* Number of seconds after which a full burst will be allowed */
+>>>     92 | 
+>>>     93 |     if (c->argc > 7) {
+>>>     94 |         addReplyErrorArity(c);
+>>>     95 |         return;
+>>>     96 |     }
+>>>     97 | 
+>>>     98 |     if (getPositiveLongFromObjectOrReply(c, c->argv[2], &max_burst, NULL) != C_OK) {
+>>>     99 |         return;
+>>>    100 |     }
+>>>    101 |     if (likely(max_burst < LONG_MAX)) max_burst += 1;
+>>>    102 | 
+>>>    103 |     if (getRangeLongFromObjectOrReply(c, c->argv[3], 1, LONG_MAX, &tokens_per_period, NULL) != C_OK) {
+>>>    104 |         return;
+>>>    105 |     }
+>>>    106 | 
+>>>    107 |     if (getDoubleFromObjectOrReply(c, c->argv[4], &period, NULL) != C_OK) {
+>>>    108 |         return;
+>>>    109 |     }
+>>>    110 |     if (period <= 0 || period >= 1e12) {
+>>>    111 |         addReplyError(c, "period must be > 0 and < 1e12");
+>>>    112 |         return;
+>>>    113 |     }
+>>>    114 | 
+>>>    115 |     if (c->argc >= 6) {
+>>>    116 |         if (strcasecmp("tokens", c->argv[5]->ptr)) {
+>>>    117 |             addReplyErrorObject(c, shared.syntaxerr);
+>>>    118 |             return;
+>>>    119 |         }
+>>>    120 |         if (c->argc == 6) {
+>>>    121 |             addReplyError(c, "Missing TOKENS value");
+>>>    122 |             return;
+>>>    123 |         }
+>>>    124 |         if (getRangeLongFromObjectOrReply(c, c->argv[6], 1, LONG_MAX, &num_tokens, NULL) != C_OK) {
+>>>    125 |             return;
+>>>    126 |         }
+>>>    127 |     }
+>>>    128 | 
+>>>    129 |     ustime_t now = commandTimeSnapshot() * 1000;
+>>>    130 | 
+>>>    131 |     long long tat_us, new_tat_us;
+>>>    132 |     dictEntryLink link;
+>>>    133 |     kvobj *kv = lookupKeyWriteWithLink(c->db, key, &link);
+>>>    134 |     if (checkType(c, kv, OBJ_GCRA)) {
+>>>    135 |         return;
+>>>    136 |     }
+>>>    137 |     if (kv != NULL) {
+>>>    138 |         getLongLongFromGCRAObject(kv, &tat_us);
+>>>    139 |     } else {
+>>>    140 |         tat_us = now;
+>>>    141 |     }
+>>>    142 | 
+>>>    143 |     /* microsecond accuracy */
+>>>    144 |     double period_us = period * 1000000.;
+>>>    145 | 
+>>>    146 |     /* Emission interval is the minimum amount of time between requests.
+>>>    147 |      * Note on calculations:
+>>>    148 |      * Even if emission_interval_us becomes less than 1us, we assume it's min
+>>>    149 |      * 1ms. The API is already in seconds granularity so it is expected the user
+>>>    150 |      * won't need a submicrosecond accuracy. */
+>>>    151 |     long long emission_interval_us = (long long)(period_us / tokens_per_period + 0.5);
+>>>    152 |     if (unlikely(emission_interval_us == 0)) emission_interval_us = 1;
+>>>    153 | 
+>>>    154 |     /* overflow checks. In normal circumstances we shouldn't get these but the
+>>>    155 |      * user may have wrongfully specified very large values.
+>>>    156 |      * Note that all values are positive. */
+>>>    157 |     if (emission_interval_us > LLONG_MAX / num_tokens) {
+>>>    158 |         addReplyError(c, "GCRA limiting uses microsecond accuracy. Combination of period, tokens_per_period and TOKENS would cause an overflow");
+>>>    159 |         return;
+>>>    160 |     }
+>>>    161 |     if (emission_interval_us > LLONG_MAX / max_burst) {
+>>>    162 |         addReplyError(c, "GCRA limiting uses microsecond accuracy. Combination of period, tokens_per_period and max_burst would cause an overflow");
+>>>    163 |         return;
+>>>    164 |     }
+>>>    165 | 
+>>>    166 |     /* Max bursts give us an amount of requests we can use up at one time.
+>>>    167 |      * The variance will calculate the amount of time that many request need
+>>>    168 |      * to "refill the bucket". */
+>>>    169 |     long long variance_us = emission_interval_us * max_burst;
+>>>    170 | 
+>>>    171 |     /* If a request is allowed the next TaT is after an emission_interval_us time.
+>>>    172 |      * Hence for multiple requests we multiple by their number. */
+>>>    173 |     long long increment_us = emission_interval_us * num_tokens;
+>>>    174 | 
+>>>    175 |     long long base_us = (now > tat_us) ? now : tat_us;
+>>>    176 |     if (LLONG_MAX - base_us < increment_us) {
+>>>    177 |         addReplyError(c, "GCRA limiting uses microsecond accuracy. Combination of period, tokens_per_period and TOKENS would cause an overflow");
+>>>    178 |         return;
+>>>    179 |     }
+>>>    180 |     new_tat_us = base_us + increment_us;
+>>>    181 | 
+>>>    182 |     /* Calculate the time a request is allowed. This is TaT, but because we allow
+>>>    183 |      * a burst we move that time in the past. If the allow time is before the
+>>>    184 |      * time we ask (i.e now) we allow the request, otherwise we limit it and
+>>>    185 |      * calculate after how much time the user should retry. */
+>>>    186 |     long long allow_at = new_tat_us - variance_us;
+>>>    187 |     long long diff_us = now - allow_at;
+>>>    188 |     long long ttl_us;
+>>>    189 |     if (diff_us < 0) {
+>>>    190 |         limited = 1;
+>>>    191 |         /* NOTE: if increment is more than variance, then number of requests is
+>>>    192 |          * more than what is maximally allowed (i.e max_bursts + 1) so we leave
+>>>    193 |          * retry_after_s to -1 in this case, as it should never be retried. */
+>>>    194 |         if (increment_us <= variance_us) {
+>>>    195 |             retry_after_s = ceil((-diff_us) / 1000000.);
+>>>    196 |         }
+>>>    197 |         ttl_us = tat_us - now;
+>>>    198 |     } else {
+>>>    199 |         limited = 0;
+>>>    200 |         ttl_us = new_tat_us - now;
+>>>    201 |         robj *tatobj = createGCRAObject(new_tat_us);
+>>>    202 |         setKeyByLink(c, c->db, key, &tatobj, kv ? SETKEY_ALREADY_EXIST : SETKEY_DOESNT_EXIST, &link);
+>>>    203 |         notifyKeyspaceEvent(NOTIFY_RATE_LIMIT,"gcra",key,c->db->id);
+>>>    204 | 
+>>>    205 |         /* The key implicitly sets its own expiry time (which is basically the
+>>>    206 |          * TaT after which time the value is no longer of any use). That way even
+>>>    207 |          * if only one GCRA command is called on a key it will automatically
+>>>    208 |          * expire after reaching its TaT without user needing to explicitly call
+>>>    209 |          * DEL on it.
+>>>    210 |          * These keys are expected to be numerous and short lived thus the
+>>>    211 |          * decision to keep the implicit expiraty.
+>>>    212 |          * NOTE: idea is same as in redis-cell. */
+>>>    213 |         long long when = new_tat_us / 1000;
+>>>    214 |         /* KSN ran since `link` was taken; check it first. */
+>>>    215 |         dbRefreshLink(c->db, key->ptr, &link, tatobj);
+>>>    216 |         kv = setExpireByLink(c, c->db, key->ptr, when, link);
+>>>    217 |         notifyKeyspaceEvent(NOTIFY_GENERIC,"expire",key,c->db->id);
+>>>    218 | 
+>>>    219 |         /* Replicating the command directly would mess up TaT as we use
+>>>    220 |          * commandTimeSnapshot. We instead rewrite the command as SET with the
+>>>    221 |          * appropriate expire time. */
+>>>    222 |         robj *gcrasetvalue = createStringObject("GCRASETVALUE", 12);
+>>>    223 |         robj *newtatstr = createStringObjectFromLongLong(new_tat_us);
+>>>    224 |         rewriteClientCommandVector(c, 3, gcrasetvalue, key, newtatstr);
+>>>    225 |         decrRefCount(gcrasetvalue);
+>>>    226 |         decrRefCount(newtatstr);
+>>>    227 | 
+>>>    228 |         server.dirty++;
+>>>    229 |     }
+>>>    230 | 
+>>>    231 |     long long next_us = variance_us - ttl_us;
+>>>    232 |     if (next_us > -emission_interval_us) {
+>>>    233 |         remaining = next_us / emission_interval_us;
+>>>    234 |     }
+>>>    235 |     reset_after_s = ceil(ttl_us / 1000000.);
+>>>    236 | 
+>>>    237 |     addReplyArrayLen(c, 5);
+>>>    238 |     addReply(c, limited ? shared.cone : shared.czero);
+>>>    239 |     addReplyLongLong(c, max_burst);
+>>>    240 |     addReplyLongLong(c, remaining);
+>>>    241 |     addReplyLongLong(c, retry_after_s);
+>>>    242 |     addReplyLongLong(c, reset_after_s);
+>>>    243 | }
+       244 | 
+       245 | /* GCRASETVALUE key tat
+       246 |  *
+

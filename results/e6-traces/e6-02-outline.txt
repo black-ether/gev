@@ -1,0 +1,115 @@
+Query: How does Flask dispatch a request URL to a view function?
+
+flask/src/flask/app.py#1 imports from __future__ import annotations L1-53
+flask/src/flask/app.py#2 code if t.TYPE_CHECKING: # pragma: no cover L55-57
+flask/src/flask/app.py#3 code from .testing import FlaskClient L59-61
+flask/src/flask/app.py#4 code T_shell_context_processor = t.TypeVar( L63-69
+flask/src/flask/app.py#5 fn def _make_timedelta(value: timedelta | int | None) -> timedelta | None: L72-76
+flask/src/flask/app.py#6 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L79-79
+flask/src/flask/app.py#7 fn def remove_ctx(f: F) -> F: L82-91 // Other methods may call the overridden method with the new ctx arg.
+  flask/src/flask/app.py#8 fn def wrapper(self: Flask, *args: t.Any, **kwargs: t.Any) -> t.Any: L85-89
+flask/src/flask/app.py#9 fn def add_ctx(f: F) -> F: L94-105 // The overridden method may call super().base_method without the new ctx arg.
+  flask/src/flask/app.py#10 fn def wrapper(self: Flask, *args: t.Any, **kwargs: t.Any) -> t.Any: L97-103
+flask/src/flask/app.py#11 class class Flask(App): L108-1686 // The flask object implements a WSGI application and acts as the central object.
+  flask/src/flask/app.py#12 fn def __init_subclass__(cls, **kwargs: t.Any) -> None: L251-306
+  flask/src/flask/app.py#13 fn def __init__( L308-361
+  flask/src/flask/app.py#14 fn def get_send_file_max_age(self, filename: str | None) -> int | None: L363-388 // Used by :func:`send_file` to determine the ``max_age`` cache value for a given file path if it wasn't passed.
+  flask/src/flask/app.py#15 fn def send_static_file(self, filename: str) -> Response: L390-410 // The view function used to serve files from :attr:`static_folder`.
+  flask/src/flask/app.py#16 fn def open_resource( L412-443 // Open a resource file relative to :attr:`root_path` for reading.
+  flask/src/flask/app.py#17 fn def open_instance_resource( L445-465 // Open a resource file relative to the application's instance folder :attr:`instance_path`.
+  flask/src/flask/app.py#18 fn def create_jinja_environment(self) -> Environment: L467-505 // Create the Jinja environment based on :attr:`jinja_options` and the various Jinja-related methods of the app.
+  flask/src/flask/app.py#19 fn def create_url_adapter(self, request: Request | None) -> MapAdapter | None: L507-564 // Creates a URL adapter for the given request.
+  flask/src/flask/app.py#20 fn def raise_routing_exception(self, request: Request) -> t.NoReturn: L566-592 // Intercept routing exceptions and possibly do something else.
+  flask/src/flask/app.py#21 fn def update_template_context( L594-627 // Update the template context with some commonly used variables.
+  flask/src/flask/app.py#22 fn def make_shell_context(self) -> dict[str, t.Any]: L629-639 // Returns the shell context for an interactive shell for this application.
+  flask/src/flask/app.py#23 fn def run( L641-764 // Runs the application on a local development server.
+  flask/src/flask/app.py#24 fn def test_client(self, use_cookies: bool = True, **kwargs: t.Any) -> FlaskClient: L766-822 // Creates a test client for this application.
+  flask/src/flask/app.py#25 fn def test_cli_runner(self, **kwargs: t.Any) -> FlaskCliRunner: L824-839 // Create a CLI runner for testing CLI commands.
+  flask/src/flask/app.py#26 fn def handle_http_exception( L841-878 // Handles an HTTP exception.
+  flask/src/flask/app.py#27 fn def handle_user_exception( L880-914 // This method is called whenever an exception occurs that should be handled.
+  flask/src/flask/app.py#28 fn def handle_exception(self, ctx: AppContext, e: Exception) -> Response: L916-971 // Handle an exception that did not have an error handler associated with it, or that was raised from an error handler.
+  flask/src/flask/app.py#29 fn def log_exception( L973-991 // Logs an exception.
+  flask/src/flask/app.py#30 fn def dispatch_request(self, ctx: AppContext) -> ft.ResponseReturnValue: L993-1021 // Does the request dispatching.
+  flask/src/flask/app.py#31 fn def full_dispatch_request(self, ctx: AppContext) -> Response: L1023-1054 // Dispatches the request and on top of that performs request pre and postprocessing as well as HTTP exception catching and error handling.
+  flask/src/flask/app.py#32 fn def finalize_request( L1056-1090 // Given the return value from a view function this finalizes the request by converting it into a response and invoking the postprocessing functions.
+  flask/src/flask/app.py#33 fn def make_default_options_response(self, ctx: AppContext) -> Response: L1092-1106 // This method is called to create the default ``OPTIONS`` response.
+  flask/src/flask/app.py#34 fn def ensure_sync(self, func: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]: L1108-1120 // Ensure that the function is synchronous for WSGI workers.
+  flask/src/flask/app.py#35 fn def async_to_sync( L1122-1143 // Return a sync function that will run the coroutine function.
+  flask/src/flask/app.py#36 fn def url_for( L1145-1265 // Generate a URL to the given endpoint with the given values.
+  flask/src/flask/app.py#37 fn def make_response(self, rv: ft.ResponseReturnValue) -> Response: L1267-1407 // Convert the return value from a view function to an instance of :attr:`response_class`.
+  flask/src/flask/app.py#38 fn def preprocess_request(self, ctx: AppContext) -> ft.ResponseReturnValue | None: L1409-1439 // Called before the request is dispatched.
+  flask/src/flask/app.py#39 fn def process_response(self, ctx: AppContext, response: Response) -> Response: L1441-1469 // Can be overridden in order to modify the response object before it's sent to the WSGI server.
+  flask/src/flask/app.py#40 fn def do_teardown_request( L1471-1507 // Called after the request is dispatched and the response is finalized, right before the request context is popped.
+  flask/src/flask/app.py#41 fn def do_teardown_appcontext( L1509-1540 // Called right before the application context is popped.
+  flask/src/flask/app.py#42 fn def app_context(self) -> AppContext: L1542-1560 // Create an :class:`.AppContext`.
+  flask/src/flask/app.py#43 fn def request_context(self, environ: WSGIEnvironment) -> AppContext: L1562-1576 // Create an :class:`.AppContext` with request information representing the given WSGI environment.
+  flask/src/flask/app.py#44 fn def test_request_context(self, *args: t.Any, **kwargs: t.Any) -> AppContext: L1578-1625 // Create an :class:`.AppContext` with request information created from the given arguments.
+  flask/src/flask/app.py#45 fn def wsgi_app( L1627-1677 // The actual WSGI application.
+  flask/src/flask/app.py#46 fn def __call__( L1679-1686 // The WSGI server calls the Flask application object as the WSGI application.
+flask/tests/test_apps/subdomaintestmodule/__init__.py#1 code from flask import Module L1-1
+flask/tests/test_apps/subdomaintestmodule/__init__.py#2 code mod = Module(__name__, "foo", subdomain="foo") L3-3
+flask/examples/tutorial/tests/test_blog.py#1 imports import pytest L1-3
+flask/examples/tutorial/tests/test_blog.py#2 fn def test_index(client, auth): L6-16
+flask/examples/tutorial/tests/test_blog.py#3 fn def test_login_required(client, path): L19-22
+flask/examples/tutorial/tests/test_blog.py#4 fn def test_author_required(app, client, auth): L25-37
+flask/examples/tutorial/tests/test_blog.py#5 fn def test_exists_required(client, auth, path): L40-43
+flask/examples/tutorial/tests/test_blog.py#6 fn def test_create(client, auth, app): L46-54
+flask/examples/tutorial/tests/test_blog.py#7 fn def test_update(client, auth, app): L57-65
+flask/examples/tutorial/tests/test_blog.py#8 fn def test_create_update_validate(client, auth, path): L68-72
+flask/examples/tutorial/tests/test_blog.py#9 fn def test_delete(client, auth, app): L75-83
+flask/tests/test_apps/cliapp/factory.py#1 imports from flask import Flask L1-1
+flask/tests/test_apps/cliapp/factory.py#2 fn def create_app(): L4-5
+flask/tests/test_apps/cliapp/factory.py#3 fn def create_app2(foo, bar): L8-9
+flask/tests/test_apps/cliapp/factory.py#4 fn def no_app(): L12-13
+flask/src/flask/sansio/blueprints.py#1 imports from __future__ import annotations L1-12
+flask/src/flask/sansio/blueprints.py#2 code if t.TYPE_CHECKING: # pragma: no cover L14-15
+flask/src/flask/sansio/blueprints.py#3 code DeferredSetupFunction = t.Callable[["BlueprintSetupState"], None] L17-31
+flask/src/flask/sansio/blueprints.py#4 class class BlueprintSetupState: L34-116 // Temporary holder object for registering a blueprint with the application.
+  flask/src/flask/sansio/blueprints.py#5 fn def __init__( L41-85
+  flask/src/flask/sansio/blueprints.py#6 fn def add_url_rule( L87-116 // A helper method to register a rule (and optionally a view function) to the application.
+flask/src/flask/sansio/blueprints.py#7 class class Blueprint(Scaffold): L119-692 // Represents a blueprint, a collection of routes and other app-related functions that can be registered on a real application later.
+  flask/src/flask/sansio/blueprints.py#8 fn def __init__( L174-211
+  flask/src/flask/sansio/blueprints.py#9 fn def _check_setup_finished(self, f_name: str) -> None: L213-221
+  flask/src/flask/sansio/blueprints.py#10 fn def record(self, func: DeferredSetupFunction) -> None: L223-230 // Registers a function that is called when the blueprint is registered on the application.
+  flask/src/flask/sansio/blueprints.py#11 fn def record_once(self, func: DeferredSetupFunction) -> None: L232-244 // Works like :meth:`record` but wraps the function in another function that will ensure the function is only called once.
+  flask/src/flask/sansio/blueprints.py#13 fn def make_setup_state( L246-253 // Creates an instance of :meth:`~flask.blueprints.BlueprintSetupState` object that is later passed to the register callback functions.
+  flask/src/flask/sansio/blueprints.py#14 fn def register_blueprint(self, blueprint: Blueprint, **options: t.Any) -> None: L255-271 // Register a :class:`~flask.Blueprint` on this blueprint.
+  flask/src/flask/sansio/blueprints.py#15 fn def register(self, app: App, options: dict[str, t.Any]) -> None: L273-377 // Called by :meth:`Flask.register_blueprint` to register all views and callbacks registered on the blueprint with the application.
+  flask/src/flask/sansio/blueprints.py#16 fn def _merge_blueprint_funcs(self, app: App, name: str) -> None: L379-410
+  flask/src/flask/sansio/blueprints.py#18 fn def add_url_rule( L412-441 // Register a URL rule with the blueprint.
+  flask/src/flask/sansio/blueprints.py#19 fn def app_template_filter( L445-448
+  flask/src/flask/sansio/blueprints.py#20 fn def app_template_filter( L449-473 // Decorate a function to register it as a custom Jinja filter.
+  flask/src/flask/sansio/blueprints.py#22 fn def add_app_template_filter( L475-495 // Register a function to use as a custom Jinja filter.
+  flask/src/flask/sansio/blueprints.py#24 fn def app_template_test( L499-502
+  flask/src/flask/sansio/blueprints.py#25 fn def app_template_test( L503-529 // Decorate a function to register it as a custom Jinja test.
+  flask/src/flask/sansio/blueprints.py#27 fn def add_app_template_test( L531-553 // Register a function to use as a custom Jinja test.
+  flask/src/flask/sansio/blueprints.py#29 fn def app_template_global( L557-560
+  flask/src/flask/sansio/blueprints.py#30 fn def app_template_global( L561-587 // Decorate a function to register it as a custom Jinja global.
+  flask/src/flask/sansio/blueprints.py#32 fn def add_app_template_global( L589-611 // Register a function to use as a custom Jinja global.
+  flask/src/flask/sansio/blueprints.py#34 fn def before_app_request(self, f: T_before_request) -> T_before_request: L613-621 // Like :meth:`before_request`, but before every request, not only those handled by the blueprint.
+  flask/src/flask/sansio/blueprints.py#35 fn def after_app_request(self, f: T_after_request) -> T_after_request: L623-631 // Like :meth:`after_request`, but after every request, not only those handled by the blueprint.
+  flask/src/flask/sansio/blueprints.py#36 fn def teardown_app_request(self, f: T_teardown) -> T_teardown: L633-641 // Like :meth:`teardown_request`, but after every request, not only those handled by the blueprint.
+  flask/src/flask/sansio/blueprints.py#37 fn def app_context_processor( L643-653 // Like :meth:`context_processor`, but for templates rendered by every view, not only by the blueprint.
+  flask/src/flask/sansio/blueprints.py#38 fn def app_errorhandler( L655-670 // Like :meth:`errorhandler`, but for every request, not only those handled by the blueprint.
+  flask/src/flask/sansio/blueprints.py#41 fn def app_url_value_preprocessor( L672-682 // Like :meth:`url_value_preprocessor`, but for every request, not only those handled by the blueprint.
+  flask/src/flask/sansio/blueprints.py#42 fn def app_url_defaults(self, f: T_url_defaults) -> T_url_defaults: L684-692 // Like :meth:`url_defaults`, but for every request, not only those handled by the blueprint.
+flask/examples/tutorial/flaskr/db.py#1 imports import sqlite3 L1-6
+flask/examples/tutorial/flaskr/db.py#2 fn def get_db(): L9-20 // Connect to the application's configured database.
+flask/examples/tutorial/flaskr/db.py#3 fn def close_db(e=None): L23-30 // If this request connected to the database, close the connection.
+flask/examples/tutorial/flaskr/db.py#4 fn def init_db(): L33-38 // Clear existing data and create new tables.
+flask/examples/tutorial/flaskr/db.py#5 fn def init_db_command(): L41-45 // Clear existing data and create new tables.
+flask/examples/tutorial/flaskr/db.py#6 code sqlite3.register_converter("timestamp", lambda v: datetime.fromisoformat(v.decode())) L48-48
+flask/examples/tutorial/flaskr/db.py#7 fn def init_app(app): L51-56 // Register database functions with the Flask app.
+flask/tests/test_apps/cliapp/inner1/inner2/flask.py#1 code from flask import Flask L1-1
+flask/tests/test_apps/cliapp/inner1/inner2/flask.py#2 code app = Flask(__name__) L3-3
+flask/examples/javascript/tests/test_js_example.py#1 imports import pytest L1-2
+flask/examples/javascript/tests/test_js_example.py#2 fn def test_index(app, client, path, template_name): L5-19
+  flask/examples/javascript/tests/test_js_example.py#3 fn def check(sender, template, context): L15-16
+flask/examples/javascript/tests/test_js_example.py#4 fn def test_add(client, a, b, result): L22-27
+flask/tests/test_converters.py#1 imports from werkzeug.routing import BaseConverter L1-5
+flask/tests/test_converters.py#2 fn def test_custom_converters(app, client): L8-26
+  flask/tests/test_converters.py#3 class class ListConverter(BaseConverter): L9-15
+  flask/tests/test_converters.py#6 fn def index(args): L19-21
+flask/tests/test_converters.py#7 fn def test_context_available(app, client): L29-42
+  flask/tests/test_converters.py#8 class class ContextConverter(BaseConverter): L30-34
+  flask/tests/test_converters.py#10 fn def index(name): L38-40

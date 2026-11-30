@@ -1,0 +1,58 @@
+{
+ "qid": "e6-15",
+ "split": "test",
+ "type": "how",
+ "query": "How does ripgrep decide whether a path matches a gitignore rule?",
+ "gt": "ripgrep/crates/ignore/src/gitignore.rs#26",
+ "tokens": {
+  "outline": 8574.2,
+  "ctags": 4386.0,
+  "first50": 3873.8,
+  "whole": 36434.0
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/printer/src/path.rs#2",
+   "ripgrep/crates/ignore/src/gitignore.rs#26",
+   "ripgrep/crates/ignore/src/gitignore.rs#19",
+   "ripgrep/crates/ignore/src/incremental.rs#52",
+   "ripgrep/crates/ignore/src/gitignore.rs#18"
+  ],
+  "ctags": [
+   "ripgrep/crates/ignore/src/gitignore.rs#14",
+   "ripgrep/tests/json.rs#28",
+   "ripgrep/crates/ignore/src/gitignore.rs#21",
+   "ripgrep/crates/ignore/src/incremental.rs#52",
+   "ripgrep/crates/ignore/src/incremental.rs#77"
+  ],
+  "first50": [
+   "ripgrep/crates/ignore/src/gitignore.rs#2",
+   "ripgrep/crates/ignore/src/gitignore.rs#5",
+   "ripgrep/crates/core/flags/complete/fish.rs#1",
+   "ripgrep/crates/printer/src/path.rs#2",
+   "ripgrep/crates/globset/src/pathutil.rs#3"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

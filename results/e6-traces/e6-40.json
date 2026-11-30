@@ -1,0 +1,57 @@
+{
+ "qid": "e6-40",
+ "split": "test",
+ "type": "where",
+ "query": "Where is regression_3593_invert_max_count_after_context_chunks defined?",
+ "gt": "ripgrep/crates/searcher/src/searcher/glue.rs#70",
+ "tokens": {
+  "outline": 15807.8,
+  "ctags": 4756.8,
+  "first50": 3386.5,
+  "whole": 55409.0
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/searcher/src/searcher/glue.rs#70",
+   "ripgrep/crates/searcher/src/searcher/glue.rs#69",
+   "ripgrep/tests/regression.rs#173",
+   "ripgrep/tests/regression.rs#174",
+   "ripgrep/tests/regression.rs#266"
+  ],
+  "ctags": [
+   "ripgrep/crates/searcher/src/searcher/glue.rs#70",
+   "ripgrep/crates/searcher/src/searcher/glue.rs#69",
+   "ripgrep/crates/searcher/src/searcher/glue.rs#17",
+   "ripgrep/crates/searcher/src/searcher/glue.rs#30"
+  ],
+  "first50": [
+   "ripgrep/tests/json.rs#8",
+   "ripgrep/tests/json.rs#3",
+   "ripgrep/crates/ignore/src/gitignore.rs#7",
+   "ripgrep/crates/ignore/src/gitignore.rs#6",
+   "ripgrep/tests/json.rs#4"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

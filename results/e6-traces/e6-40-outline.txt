@@ -1,0 +1,661 @@
+Query: Where is regression_3593_invert_max_count_after_context_chunks defined?
+
+ripgrep/crates/searcher/src/searcher/glue.rs#1 imports use grep_matcher::Matcher; L1-8
+ripgrep/crates/searcher/src/searcher/glue.rs#2 code #[derive(Debug)] L10-10
+ripgrep/crates/searcher/src/searcher/glue.rs#3 struct pub(crate) struct ReadByLine<'s, M, R, S> { L11-15
+ripgrep/crates/searcher/src/searcher/glue.rs#4 impl impl<'s, M, R, S> ReadByLine<'s, M, R, S> L17-94
+  ripgrep/crates/searcher/src/searcher/glue.rs#5 fn pub(crate) fn new( L23-36
+  ripgrep/crates/searcher/src/searcher/glue.rs#7 fn pub(crate) fn run(mut self) -> Result<(), S::Error> { L38-51
+  ripgrep/crates/searcher/src/searcher/glue.rs#8 fn fn consume_remaining(&mut self) { L53-56
+  ripgrep/crates/searcher/src/searcher/glue.rs#9 fn fn fill(&mut self) -> Result<bool, S::Error> { L58-88
+  ripgrep/crates/searcher/src/searcher/glue.rs#10 fn fn should_binary_quit(&self) -> bool { L90-93
+ripgrep/crates/searcher/src/searcher/glue.rs#11 code #[derive(Debug)] L96-96
+ripgrep/crates/searcher/src/searcher/glue.rs#12 struct pub(crate) struct SliceByLine<'s, M, S> { L97-100
+ripgrep/crates/searcher/src/searcher/glue.rs#13 impl impl<'s, M: Matcher, S: Sink> SliceByLine<'s, M, S> { L102-139
+  ripgrep/crates/searcher/src/searcher/glue.rs#14 fn pub(crate) fn new( L103-115
+  ripgrep/crates/searcher/src/searcher/glue.rs#16 fn pub(crate) fn run(mut self) -> Result<(), S::Error> { L117-131
+  ripgrep/crates/searcher/src/searcher/glue.rs#17 fn fn byte_count(&mut self) -> u64 { L133-138
+ripgrep/crates/searcher/src/searcher/glue.rs#18 code #[derive(Debug)] L141-141
+ripgrep/crates/searcher/src/searcher/glue.rs#19 struct pub(crate) struct MultiLine<'s, M, S> { L142-147
+ripgrep/crates/searcher/src/searcher/glue.rs#20 impl impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> { L149-351
+  ripgrep/crates/searcher/src/searcher/glue.rs#21 fn pub(crate) fn new( L150-164
+  ripgrep/crates/searcher/src/searcher/glue.rs#23 fn pub(crate) fn run(mut self) -> Result<(), S::Error> { L166-206
+  ripgrep/crates/searcher/src/searcher/glue.rs#24 fn fn sink(&mut self) -> Result<bool, S::Error> { L208-258
+  ripgrep/crates/searcher/src/searcher/glue.rs#25 fn fn sink_matched_inverted(&mut self) -> Result<bool, S::Error> { L260-297
+  ripgrep/crates/searcher/src/searcher/glue.rs#26 fn fn sink_matched(&mut self, range: &Range) -> Result<bool, S::Error> { L299-309
+  ripgrep/crates/searcher/src/searcher/glue.rs#27 fn fn sink_context(&mut self, range: &Range) -> Result<bool, S::Error> { L311-325
+  ripgrep/crates/searcher/src/searcher/glue.rs#28 fn fn find(&mut self) -> Result<Option<Range>, S::Error> { L327-331
+  ripgrep/crates/searcher/src/searcher/glue.rs#29 fn fn advance(&mut self, range: &Range) { L333-343 // Advance the search position based on the previous match.
+  ripgrep/crates/searcher/src/searcher/glue.rs#30 fn fn byte_count(&mut self) -> u64 { L345-350
+ripgrep/crates/searcher/src/searcher/glue.rs#31 code #[cfg(test)] L353-353
+ripgrep/crates/searcher/src/searcher/glue.rs#32 mod mod tests { L354-1641
+  ripgrep/crates/searcher/src/searcher/glue.rs#33 fn fn basic1() { L388-399
+  ripgrep/crates/searcher/src/searcher/glue.rs#34 fn fn basic2() { L402-408
+  ripgrep/crates/searcher/src/searcher/glue.rs#35 fn fn basic3() { L411-425
+  ripgrep/crates/searcher/src/searcher/glue.rs#36 fn fn basic4() { L428-444
+  ripgrep/crates/searcher/src/searcher/glue.rs#37 fn fn invert1() { L447-460
+  ripgrep/crates/searcher/src/searcher/glue.rs#38 fn fn line_number1() { L463-480
+  ripgrep/crates/searcher/src/searcher/glue.rs#39 fn fn line_number_invert1() { L483-503
+  ripgrep/crates/searcher/src/searcher/glue.rs#40 fn fn multi_line_overlap1() { L506-519
+  ripgrep/crates/searcher/src/searcher/glue.rs#41 fn fn multi_line_overlap2() { L522-535
+  ripgrep/crates/searcher/src/searcher/glue.rs#42 fn fn empty_line1() { L538-544
+  ripgrep/crates/searcher/src/searcher/glue.rs#43 fn fn empty_line2() { L547-555
+  ripgrep/crates/searcher/src/searcher/glue.rs#44 fn fn empty_line3() { L558-566
+  ripgrep/crates/searcher/src/searcher/glue.rs#45 fn fn empty_line4() { L569-589
+  ripgrep/crates/searcher/src/searcher/glue.rs#46 fn fn empty_line5() { L592-612
+  ripgrep/crates/searcher/src/searcher/glue.rs#47 fn fn empty_line6() { L615-637
+  ripgrep/crates/searcher/src/searcher/glue.rs#48 fn fn big1() { L640-656
+  ripgrep/crates/searcher/src/searcher/glue.rs#49 fn fn big_error_one_line() { L659-676
+  ripgrep/crates/searcher/src/searcher/glue.rs#50 fn fn big_error_multi_line() { L679-697
+  ripgrep/crates/searcher/src/searcher/glue.rs#51 fn fn binary1() { L700-709
+  ripgrep/crates/searcher/src/searcher/glue.rs#52 fn fn binary2() { L712-721
+  ripgrep/crates/searcher/src/searcher/glue.rs#53 fn fn binary3() { L724-756
+  ripgrep/crates/searcher/src/searcher/glue.rs#54 fn fn binary4() { L759-788
+  ripgrep/crates/searcher/src/searcher/glue.rs#55 fn fn passthru_sherlock1() { L791-806
+  ripgrep/crates/searcher/src/searcher/glue.rs#56 fn fn passthru_sherlock_invert1() { L809-825
+  ripgrep/crates/searcher/src/searcher/glue.rs#57 fn fn context_sherlock1() { L828-874
+  ripgrep/crates/searcher/src/searcher/glue.rs#58 fn fn context_sherlock_invert1() { L877-929
+  ripgrep/crates/searcher/src/searcher/glue.rs#59 fn fn context_sherlock2() { L932-978
+  ripgrep/crates/searcher/src/searcher/glue.rs#60 fn fn context_sherlock_invert2() { L981-1043
+  ripgrep/crates/searcher/src/searcher/glue.rs#61 fn fn context_sherlock3() { L1046-1094
+  ripgrep/crates/searcher/src/searcher/glue.rs#62 fn fn context_sherlock4() { L1097-1146
+  ripgrep/crates/searcher/src/searcher/glue.rs#63 fn fn context_sherlock5() { L1149-1207
+  ripgrep/crates/searcher/src/searcher/glue.rs#64 fn fn context_sherlock6() { L1210-1267
+  ripgrep/crates/searcher/src/searcher/glue.rs#65 fn fn context_code1() { L1270-1342
+  ripgrep/crates/searcher/src/searcher/glue.rs#66 fn fn context_code2() { L1345-1416
+  ripgrep/crates/searcher/src/searcher/glue.rs#67 fn fn context_code3() { L1419-1492
+  ripgrep/crates/searcher/src/searcher/glue.rs#68 fn fn scratch() { L1495-1521
+  ripgrep/crates/searcher/src/searcher/glue.rs#69 fn fn regression_3593_invert_max_count_after_context() { L1534-1557
+  ripgrep/crates/searcher/src/searcher/glue.rs#70 fn fn regression_3593_invert_max_count_after_context_chunks() { L1565-1613
+  ripgrep/crates/searcher/src/searcher/glue.rs#75 fn fn regression_2260() { L1617-1640
+ripgrep/crates/matcher/tests/test_matcher.rs#1 imports use { L1-6
+ripgrep/crates/matcher/tests/test_matcher.rs#2 fn fn matcher(pattern: &str) -> RegexMatcher { L8-10
+ripgrep/crates/matcher/tests/test_matcher.rs#3 fn fn matcher_no_caps(pattern: &str) -> RegexMatcherNoCaps { L12-14
+ripgrep/crates/matcher/tests/test_matcher.rs#4 fn fn m(start: usize, end: usize) -> Match { L16-18
+ripgrep/crates/matcher/tests/test_matcher.rs#5 code #[test] L20-20
+ripgrep/crates/matcher/tests/test_matcher.rs#6 fn fn find() { L21-24
+ripgrep/crates/matcher/tests/test_matcher.rs#7 code #[test] L26-26
+ripgrep/crates/matcher/tests/test_matcher.rs#8 fn fn find_iter() { L27-47
+ripgrep/crates/matcher/tests/test_matcher.rs#9 code #[test] L49-49
+ripgrep/crates/matcher/tests/test_matcher.rs#10 fn fn try_find_iter() { L50-69
+ripgrep/crates/matcher/tests/test_matcher.rs#11 code #[test] L71-71
+ripgrep/crates/matcher/tests/test_matcher.rs#12 fn fn shortest_match() { L72-79
+ripgrep/crates/matcher/tests/test_matcher.rs#13 code #[test] L81-81
+ripgrep/crates/matcher/tests/test_matcher.rs#14 fn fn captures() { L82-94
+ripgrep/crates/matcher/tests/test_matcher.rs#15 code #[test] L96-96
+ripgrep/crates/matcher/tests/test_matcher.rs#16 fn fn captures_iter() { L97-125
+ripgrep/crates/matcher/tests/test_matcher.rs#17 code #[test] L127-127
+ripgrep/crates/matcher/tests/test_matcher.rs#18 fn fn try_captures_iter() { L128-150
+ripgrep/crates/matcher/tests/test_matcher.rs#19 code // Test that our default impls for capturing are correct. Namely, when L152-155
+ripgrep/crates/matcher/tests/test_matcher.rs#20 fn fn no_captures() { L156-174
+ripgrep/crates/matcher/tests/test_matcher.rs#21 code #[test] L176-176
+ripgrep/crates/matcher/tests/test_matcher.rs#22 fn fn replace() { L177-197
+ripgrep/crates/matcher/tests/test_matcher.rs#23 code #[test] L199-199
+ripgrep/crates/matcher/tests/test_matcher.rs#24 fn fn replace_with_captures() { L200-232
+ripgrep/crates/core/flags/parse.rs#1 comment /*! L1-3
+ripgrep/crates/core/flags/parse.rs#2 imports use std::{borrow::Cow, collections::BTreeSet, ffi::OsString}; L5-14
+ripgrep/crates/core/flags/parse.rs#3 code /// The result of parsing CLI arguments. L16-26
+ripgrep/crates/core/flags/parse.rs#4 enum pub(crate) enum ParseResult<T> { L27-31
+ripgrep/crates/core/flags/parse.rs#5 impl impl<T> ParseResult<T> { L33-46
+  ripgrep/crates/core/flags/parse.rs#6 fn fn and_then<U>( L34-45 // If this result is `Ok`, then apply `then` to it.
+ripgrep/crates/core/flags/parse.rs#7 fn pub(crate) fn parse() -> ParseResult<HiArgs> { L48-54 // Parse CLI arguments and convert then to their high level representation.
+ripgrep/crates/core/flags/parse.rs#8 fn fn parse_low() -> ParseResult<LowArgs> { L56-113 // Parse CLI arguments only into their low level representation.
+ripgrep/crates/core/flags/parse.rs#9 fn fn set_log_levels(low: &LowArgs) { L115-128 // Sets global state flags that control logging based on low-level arguments.
+ripgrep/crates/core/flags/parse.rs#10 code /// Parse the sequence of CLI arguments given a low level typed set of L130-138
+ripgrep/crates/core/flags/parse.rs#11 fn pub(crate) fn parse_low_raw( L139-145
+ripgrep/crates/core/flags/parse.rs#12 fn pub(super) fn lookup(name: &str) -> Option<&'static dyn Flag> { L147-156 // Return the metadata for the flag of the given name.
+ripgrep/crates/core/flags/parse.rs#13 code /// A parser for turning a sequence of command line arguments into a more L158-160
+ripgrep/crates/core/flags/parse.rs#14 struct struct Parser { L161-169
+ripgrep/crates/core/flags/parse.rs#15 impl impl Parser { L171-316
+  ripgrep/crates/core/flags/parse.rs#16 fn fn new() -> &'static Parser { L172-216 // Create a new parser.
+  ripgrep/crates/core/flags/parse.rs#21 fn fn parse<I, O>(&self, rawargs: I, args: &mut LowArgs) -> anyhow::Result<()> L218-293 // Parse the given CLI arguments into a low level representation.
+  ripgrep/crates/core/flags/parse.rs#22 fn fn find_short(&self, ch: char) -> FlagLookup<'_> { L295-305 // Look for a flag by its short name.
+  ripgrep/crates/core/flags/parse.rs#23 fn fn find_long(&self, name: &str) -> FlagLookup<'_> { L307-315 // Look for a flag by its long name.
+ripgrep/crates/core/flags/parse.rs#24 code /// The result of looking up a flag name. L318-319
+ripgrep/crates/core/flags/parse.rs#25 enum enum FlagLookup<'a> { L320-327
+ripgrep/crates/core/flags/parse.rs#26 code /// The info about a flag associated with a flag's ID in the flag map. L329-330
+ripgrep/crates/core/flags/parse.rs#27 struct struct FlagInfo { L331-342
+ripgrep/crates/core/flags/parse.rs#28 code /// The kind of flag that is being matched. L344-345
+ripgrep/crates/core/flags/parse.rs#29 enum enum FlagInfoKind { L346-353
+ripgrep/crates/core/flags/parse.rs#30 impl impl std::fmt::Display for FlagInfo { L355-362
+  ripgrep/crates/core/flags/parse.rs#31 fn fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { L356-361
+ripgrep/crates/core/flags/parse.rs#32 code /// A map from flag names (short, long, negated and aliases) to their ID. L364-368
+ripgrep/crates/core/flags/parse.rs#33 struct struct FlagMap { L369-371
+ripgrep/crates/core/flags/parse.rs#34 impl impl FlagMap { L373-399
+  ripgrep/crates/core/flags/parse.rs#35 fn fn new(infos: &[FlagInfo]) -> FlagMap { L374-390 // Create a new map of flags for the given flag information.
+  ripgrep/crates/core/flags/parse.rs#36 fn fn find(&self, name: &[u8]) -> Option<usize> { L392-398 // Look for a match of `name` in the given Aho-Corasick automaton.
+ripgrep/crates/core/flags/parse.rs#37 fn fn suggest(unrecognized: &str) -> Option<String> { L401-418 // Possibly return a message suggesting flags similar in the name to the one given.
+ripgrep/crates/core/flags/parse.rs#38 fn fn find_similar_names(unrecognized: &str) -> Vec<&'static str> { L420-451 // Return a sequence of names similar to the unrecognized name given.
+ripgrep/crates/core/flags/parse.rs#39 code /// A "bag of words" is a set of ngrams. L453-454
+ripgrep/crates/core/flags/parse.rs#40 fn fn jaccard_index(ngrams1: &BagOfWords<'_>, ngrams2: &BagOfWords<'_>) -> f64 { L456-463 // Returns the jaccard index (a measure of similarity) between sets of ngrams.
+ripgrep/crates/core/flags/parse.rs#41 fn fn ngrams(flag_name: &str) -> BagOfWords<'_> { L465-479 // Returns all 3-grams in the slice given.
+ripgrep/tests/hay.rs#1 code pub const SHERLOCK: &'static str = "\ L1-8
+ripgrep/tests/hay.rs#2 code pub const SHERLOCK_CRLF: &'static str = "\ L10-17
+ripgrep/crates/printer/src/color.rs#1 imports use termcolor::{Color, ColorSpec, ParseColorError}; L1-1
+ripgrep/crates/printer/src/color.rs#2 fn pub fn default_color_specs() -> Vec<UserColorSpec> { L3-20 // Returns a default set of color specifications.
+ripgrep/crates/printer/src/color.rs#3 code /// An error that can occur when parsing color specifications. L22-23
+ripgrep/crates/printer/src/color.rs#4 enum pub enum ColorError { L24-35
+ripgrep/crates/printer/src/color.rs#5 code impl std::error::Error for ColorError {} L37-37
+ripgrep/crates/printer/src/color.rs#6 impl impl ColorError { L39-46
+  ripgrep/crates/printer/src/color.rs#7 fn fn from_parse_error(err: ParseColorError) -> ColorError { L40-45
+ripgrep/crates/printer/src/color.rs#8 impl impl std::fmt::Display for ColorError { L48-79
+  ripgrep/crates/printer/src/color.rs#9 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L49-78
+ripgrep/crates/printer/src/color.rs#10 code /// A merged set of color specifications. L81-87
+ripgrep/crates/printer/src/color.rs#11 struct pub struct ColorSpecs { L88-94
+ripgrep/crates/printer/src/color.rs#12 code /// A single color specification provided by the user. L96-151
+ripgrep/crates/printer/src/color.rs#13 struct pub struct UserColorSpec { L152-155
+ripgrep/crates/printer/src/color.rs#14 impl impl UserColorSpec { L157-167
+  ripgrep/crates/printer/src/color.rs#15 fn pub fn to_color_spec(&self) -> ColorSpec { L158-166 // Convert this user provided color specification to a specification that can be used with `termcolor`.
+ripgrep/crates/printer/src/color.rs#16 code /// The actual value given by the specification. L169-170
+ripgrep/crates/printer/src/color.rs#17 enum enum SpecValue { L171-176
+ripgrep/crates/printer/src/color.rs#18 code /// The set of configurable portions of ripgrep's output. L178-179
+ripgrep/crates/printer/src/color.rs#19 enum enum OutType { L180-186
+ripgrep/crates/printer/src/color.rs#20 code /// The specification type. L188-189
+ripgrep/crates/printer/src/color.rs#21 enum enum SpecType { L190-195
+ripgrep/crates/printer/src/color.rs#22 code /// The set of available styles for use in the terminal. L197-198
+ripgrep/crates/printer/src/color.rs#23 enum enum Style { L199-208
+ripgrep/crates/printer/src/color.rs#24 impl impl ColorSpecs { L210-261
+  ripgrep/crates/printer/src/color.rs#25 fn pub fn new(specs: &[UserColorSpec]) -> ColorSpecs { L211-225 // Create color specifications from a list of user supplied specifications.
+  ripgrep/crates/printer/src/color.rs#26 fn pub fn default_with_color() -> ColorSpecs { L227-234 // Create a default set of specifications that have color.
+  ripgrep/crates/printer/src/color.rs#27 fn pub fn path(&self) -> &ColorSpec { L236-239 // Return the color specification for coloring file paths.
+  ripgrep/crates/printer/src/color.rs#28 fn pub fn line(&self) -> &ColorSpec { L241-244 // Return the color specification for coloring line numbers.
+  ripgrep/crates/printer/src/color.rs#29 fn pub fn column(&self) -> &ColorSpec { L246-249 // Return the color specification for coloring column numbers.
+  ripgrep/crates/printer/src/color.rs#30 fn pub fn matched(&self) -> &ColorSpec { L251-254 // Return the color specification for coloring matched text.
+  ripgrep/crates/printer/src/color.rs#31 fn pub fn highlight(&self) -> &ColorSpec { L256-260 // Return the color specification for coloring entire line if there is a matched text.
+ripgrep/crates/printer/src/color.rs#32 impl impl UserColorSpec { L263-268
+  ripgrep/crates/printer/src/color.rs#33 fn fn merge_into(&self, cspec: &mut ColorSpec) { L264-267 // Merge this spec into the given color specification.
+ripgrep/crates/printer/src/color.rs#34 impl impl SpecValue { L270-309
+  ripgrep/crates/printer/src/color.rs#35 fn fn merge_into(&self, cspec: &mut ColorSpec) { L271-308 // Merge this spec value into the given color specification.
+ripgrep/crates/printer/src/color.rs#36 impl impl std::str::FromStr for UserColorSpec { L311-349
+  ripgrep/crates/printer/src/color.rs#37 fn fn from_str(s: &str) -> Result<UserColorSpec, ColorError> { L314-348
+ripgrep/crates/printer/src/color.rs#38 impl impl std::str::FromStr for OutType { L351-364
+  ripgrep/crates/printer/src/color.rs#39 fn fn from_str(s: &str) -> Result<OutType, ColorError> { L354-363
+ripgrep/crates/printer/src/color.rs#40 impl impl std::str::FromStr for SpecType { L366-378
+  ripgrep/crates/printer/src/color.rs#41 fn fn from_str(s: &str) -> Result<SpecType, ColorError> { L369-377
+ripgrep/crates/printer/src/color.rs#42 impl impl std::str::FromStr for Style { L380-396
+  ripgrep/crates/printer/src/color.rs#43 fn fn from_str(s: &str) -> Result<Style, ColorError> { L383-395
+ripgrep/crates/core/flags/complete/bash.rs#1 comment /*! L1-3
+ripgrep/crates/core/flags/complete/bash.rs#2 imports use crate::flags::defs::FLAGS; L5-5
+ripgrep/crates/core/flags/complete/bash.rs#3 code const TEMPLATE_FULL: &'static str = " L7-14
+ripgrep/crates/core/flags/complete/bash.rs#4 code for i in ${COMP_WORDS[@]}; do L16-24
+ripgrep/crates/core/flags/complete/bash.rs#5 code case \"${cmd}\" in L26-40
+ripgrep/crates/core/flags/complete/bash.rs#6 code complete -F _rg -o bashdefault -o default rg L42-43
+ripgrep/crates/core/flags/complete/bash.rs#7 code const TEMPLATE_CASE: &'static str = " L45-50
+ripgrep/crates/core/flags/complete/bash.rs#8 code const TEMPLATE_CASE_CHOICES: &'static str = " L52-57
+ripgrep/crates/core/flags/complete/bash.rs#9 fn pub(crate) fn generate() -> String { L59-107 // Generate completions for Bash.
+ripgrep/tests/regression.rs#1 code use crate::hay::SHERLOCK; L1-2
+ripgrep/tests/regression.rs#2 code // See: https://github.com/BurntSushi/ripgrep/issues/16 L4-11
+ripgrep/tests/regression.rs#3 code cmd.arg("xyz").assert_err(); L13-14
+ripgrep/tests/regression.rs#4 code // See: https://github.com/BurntSushi/ripgrep/issues/25 L16-21
+ripgrep/tests/regression.rs#5 code cmd.arg("test"); L23-24
+ripgrep/tests/regression.rs#6 code cmd.current_dir("src"); L26-28
+ripgrep/tests/regression.rs#7 code // See: https://github.com/BurntSushi/ripgrep/issues/30 L30-34
+ripgrep/tests/regression.rs#8 code eqnice!("vendor/manifest:test\n", cmd.arg("test").stdout()); L36-37
+ripgrep/tests/regression.rs#9 code // See: https://github.com/BurntSushi/ripgrep/issues/49 L39-43
+ripgrep/tests/regression.rs#10 code cmd.arg("xyz").assert_err(); L45-46
+ripgrep/tests/regression.rs#11 code // See: https://github.com/BurntSushi/ripgrep/issues/50 L48-54
+ripgrep/tests/regression.rs#12 code cmd.arg("xyz").assert_err(); L56-57
+ripgrep/tests/regression.rs#13 code // See: https://github.com/BurntSushi/ripgrep/issues/64 L59-64
+ripgrep/tests/regression.rs#14 code eqnice!("foo/abc\n", cmd.arg("--files").arg("foo").stdout()); L66-67
+ripgrep/tests/regression.rs#15 code // See: https://github.com/BurntSushi/ripgrep/issues/65 L69-75
+ripgrep/tests/regression.rs#16 code cmd.arg("xyz").assert_err(); L77-78
+ripgrep/tests/regression.rs#17 code // See: https://github.com/BurntSushi/ripgrep/issues/67 L80-87
+ripgrep/tests/regression.rs#18 code eqnice!("dir/bar:test\n", cmd.arg("test").stdout()); L89-90
+ripgrep/tests/regression.rs#19 code // See: https://github.com/BurntSushi/ripgrep/issues/87 L92-96
+ripgrep/tests/regression.rs#20 code cmd.arg("test").assert_err(); L98-99
+ripgrep/tests/regression.rs#21 code // See: https://github.com/BurntSushi/ripgrep/issues/90 L101-105
+ripgrep/tests/regression.rs#22 code eqnice!(".foo:test\n", cmd.arg("test").stdout()); L107-108
+ripgrep/tests/regression.rs#23 code // See: https://github.com/BurntSushi/ripgrep/issues/93 L110-112
+ripgrep/tests/regression.rs#24 code eqnice!("foo:192.168.1.1\n", cmd.arg(r"(\d{1,3}\.){3}\d{1,3}").stdout()); L114-115
+ripgrep/tests/regression.rs#25 code // See: https://github.com/BurntSushi/ripgrep/issues/99 L117-121
+ripgrep/tests/regression.rs#26 code eqnice!( L123-127
+ripgrep/tests/regression.rs#27 code // See: https://github.com/BurntSushi/ripgrep/issues/105 L129-131
+ripgrep/tests/regression.rs#28 code eqnice!("foo:1:3:zztest\n", cmd.arg("--vimgrep").arg("test").stdout()); L133-134
+ripgrep/tests/regression.rs#29 code // See: https://github.com/BurntSushi/ripgrep/issues/105 L136-138
+ripgrep/tests/regression.rs#30 code eqnice!("foo:1:3:zztest\n", cmd.arg("--column").arg("test").stdout()); L140-141
+ripgrep/tests/regression.rs#31 code // See: https://github.com/BurntSushi/ripgrep/issues/127 L143-161
+ripgrep/tests/regression.rs#32 code let expected = "\ L163-168
+ripgrep/tests/regression.rs#33 code // See: https://github.com/BurntSushi/ripgrep/issues/128 L170-172
+ripgrep/tests/regression.rs#34 code eqnice!("foo:5:x\n", cmd.arg("-n").arg("x").stdout()); L174-175
+ripgrep/tests/regression.rs#35 code // See: https://github.com/BurntSushi/ripgrep/issues/131 L177-185
+ripgrep/tests/regression.rs#36 code cmd.arg("test").assert_err(); L187-188
+ripgrep/tests/regression.rs#37 code // See: https://github.com/BurntSushi/ripgrep/issues/137 L190-199
+ripgrep/tests/regression.rs#38 code let expected = "\ L201-211
+ripgrep/tests/regression.rs#39 code // See: https://github.com/BurntSushi/ripgrep/issues/156 L213-230
+ripgrep/tests/regression.rs#40 code cmd.arg("-N"); L232-236
+ripgrep/tests/regression.rs#41 code // See: https://github.com/BurntSushi/ripgrep/issues/184 L238-242
+ripgrep/tests/regression.rs#42 code cmd.arg("test"); L244-245
+ripgrep/tests/regression.rs#43 code cmd.current_dir("./foo/bar"); L247-249
+ripgrep/tests/regression.rs#44 code // See: https://github.com/BurntSushi/ripgrep/issues/199 L251-253
+ripgrep/tests/regression.rs#45 code eqnice!("foo:tEsT\n", cmd.arg("--smart-case").arg(r"\btest\b").stdout()); L255-256
+ripgrep/tests/regression.rs#46 code // See: https://github.com/BurntSushi/ripgrep/issues/206 L258-261
+ripgrep/tests/regression.rs#47 code cmd.arg("test").arg("-g").arg("*.txt"); L263-265
+ripgrep/tests/regression.rs#48 code // See: https://github.com/BurntSushi/ripgrep/issues/210 L267-271
+ripgrep/tests/regression.rs#49 code let badutf8 = OsStr::from_bytes(&b"foo\xffbar"[..]); L273-273
+ripgrep/tests/regression.rs#50 code // APFS does not support creating files with invalid UTF-8 bytes. L275-281
+ripgrep/tests/regression.rs#51 code // See: https://github.com/BurntSushi/ripgrep/issues/228 L283-285
+ripgrep/tests/regression.rs#52 code cmd.arg("--ignore-file").arg("foo").arg("test").assert_err(); L287-288
+ripgrep/tests/regression.rs#53 code // See: https://github.com/BurntSushi/ripgrep/issues/229 L290-292
+ripgrep/tests/regression.rs#54 code cmd.arg("-S").arg("[E]conomie").assert_err(); L294-295
+ripgrep/tests/regression.rs#55 code // See: https://github.com/BurntSushi/ripgrep/issues/251 L297-299
+ripgrep/tests/regression.rs#56 code let expected = "foo:привет\nfoo:Привет\nfoo:ПрИвЕт\n"; L301-303
+ripgrep/tests/regression.rs#57 code // See: https://github.com/BurntSushi/ripgrep/issues/256 L305-310
+ripgrep/tests/regression.rs#58 code eqnice!("foo/baz:test\n", cmd.arg("test").arg("foo").stdout()); L312-313
+ripgrep/tests/regression.rs#59 code // See: https://github.com/BurntSushi/ripgrep/issues/256 L315-320
+ripgrep/tests/regression.rs#60 code eqnice!("foo/baz:test\n", cmd.arg("-j1").arg("test").arg("foo").stdout()); L322-323
+ripgrep/tests/regression.rs#61 code // See: https://github.com/BurntSushi/ripgrep/issues/270 L325-327
+ripgrep/tests/regression.rs#62 code cmd.arg("-e").arg("-test"); L329-331
+ripgrep/tests/regression.rs#63 code // See: https://github.com/BurntSushi/ripgrep/issues/279 L333-335
+ripgrep/tests/regression.rs#64 code eqnice!("", cmd.arg("-q").arg("test").stdout()); L337-338
+ripgrep/tests/regression.rs#65 code // See: https://github.com/BurntSushi/ripgrep/issues/391 L340-346
+ripgrep/tests/regression.rs#66 code cmd.args(&[ L348-359
+ripgrep/tests/regression.rs#67 code // See: https://github.com/BurntSushi/ripgrep/issues/405 L361-366
+ripgrep/tests/regression.rs#68 code cmd.arg("-g").arg("!/foo/**").arg("test"); L368-370
+ripgrep/tests/regression.rs#69 code // See: https://github.com/BurntSushi/ripgrep/issues/428 L372-385
+ripgrep/tests/regression.rs#70 code let expected = format!( L387-393
+ripgrep/tests/regression.rs#71 code // See: https://github.com/BurntSushi/ripgrep/issues/428 L395-397
+ripgrep/tests/regression.rs#72 code cmd.arg("--colors=match:style:").arg("Sherlock"); L399-400
+ripgrep/tests/regression.rs#73 code let output = cmd.raw_output(); L402-410
+ripgrep/tests/regression.rs#74 code // See: https://github.com/BurntSushi/ripgrep/issues/451 L412-415
+ripgrep/tests/regression.rs#75 code let expected = "\ L417-423
+ripgrep/tests/regression.rs#76 code // See: https://github.com/BurntSushi/ripgrep/issues/451 L425-428
+ripgrep/tests/regression.rs#77 code let expected = "\ L430-439
+ripgrep/tests/regression.rs#78 code // See: https://github.com/BurntSushi/ripgrep/issues/483 L441-446
+ripgrep/tests/regression.rs#79 code // See: https://github.com/BurntSushi/ripgrep/issues/483 L448-453
+ripgrep/tests/regression.rs#80 code // See: https://github.com/BurntSushi/ripgrep/issues/493 L455-457
+ripgrep/tests/regression.rs#81 code cmd.arg("-o").arg(r"\b 're \b").arg("input.txt"); L459-461
+ripgrep/tests/regression.rs#82 code // See: https://github.com/BurntSushi/ripgrep/issues/506 L463-468
+ripgrep/tests/regression.rs#83 code // See: https://github.com/BurntSushi/ripgrep/issues/553 L470-472
+ripgrep/tests/regression.rs#84 code let expected = "\ L474-479
+ripgrep/tests/regression.rs#85 code // Repeat the `i` flag to make sure everything still works. L481-483
+ripgrep/tests/regression.rs#86 code rgtest!(r553_flag, |dir: Dir, mut cmd: TestCommand| { L485-486
+ripgrep/tests/regression.rs#87 code let expected = "\ L488-496
+ripgrep/tests/regression.rs#88 code let expected = "\ L498-503
+ripgrep/tests/regression.rs#89 code // See: https://github.com/BurntSushi/ripgrep/issues/568 L505-509
+ripgrep/tests/regression.rs#90 code let mut cmd = dir.command(); L511-513
+ripgrep/tests/regression.rs#91 code let mut cmd = dir.command(); L515-518
+ripgrep/tests/regression.rs#92 code // See: https://github.com/BurntSushi/ripgrep/issues/599 L520-542
+ripgrep/tests/regression.rs#93 code let expected = "\ L544-549
+ripgrep/tests/regression.rs#94 code // See: https://github.com/BurntSushi/ripgrep/issues/693 L551-554
+ripgrep/tests/regression.rs#95 code cmd.arg("-C1").arg("-c").arg("--sort-files").arg("xyz"); L556-558
+ripgrep/tests/regression.rs#96 code // See: https://github.com/BurntSushi/ripgrep/issues/807 L560-567
+ripgrep/tests/regression.rs#97 code eqnice!(".a/c/file:test\n", cmd.arg("--hidden").arg("test").stdout()); L569-570
+ripgrep/tests/regression.rs#98 code // See: https://github.com/BurntSushi/ripgrep/pull/2711 L572-580
+ripgrep/tests/regression.rs#99 code { L582-592
+ripgrep/tests/regression.rs#100 code { L594-611
+ripgrep/tests/regression.rs#101 code { L613-628
+ripgrep/tests/regression.rs#102 code // See: https://github.com/BurntSushi/ripgrep/issues/829 L630-634
+ripgrep/tests/regression.rs#103 code { L636-649
+ripgrep/tests/regression.rs#104 code // See: https://github.com/BurntSushi/ripgrep/issues/2731 L651-655
+ripgrep/tests/regression.rs#105 code { L657-689
+ripgrep/tests/regression.rs#106 code // See: https://github.com/BurntSushi/ripgrep/issues/2747 L691-697
+ripgrep/tests/regression.rs#107 code { L699-712
+ripgrep/tests/regression.rs#108 code // See: https://github.com/BurntSushi/ripgrep/issues/2778 L714-719
+ripgrep/tests/regression.rs#109 code { L721-733
+ripgrep/tests/regression.rs#110 code // See: https://github.com/BurntSushi/ripgrep/issues/2836 L735-739
+ripgrep/tests/regression.rs#111 code { L741-750
+ripgrep/tests/regression.rs#112 code // See: https://github.com/BurntSushi/ripgrep/pull/2933 L752-756
+ripgrep/tests/regression.rs#113 code let args = &["--files-with-matches", "needle"]; L758-761
+ripgrep/tests/regression.rs#114 code // See: https://github.com/BurntSushi/ripgrep/issues/900 L763-766
+ripgrep/tests/regression.rs#115 code cmd.arg("-fpat").arg("sherlock").assert_err(); L768-769
+ripgrep/tests/regression.rs#116 code // See: https://github.com/BurntSushi/ripgrep/issues/1064 L771-775
+ripgrep/tests/regression.rs#117 code // See: https://github.com/BurntSushi/ripgrep/issues/1174 L777-783
+ripgrep/tests/regression.rs#118 code // See: https://github.com/BurntSushi/ripgrep/issues/1130 L785-791
+ripgrep/tests/regression.rs#119 code let mut cmd = dir.command(); L793-798
+ripgrep/tests/regression.rs#120 code // See: https://github.com/BurntSushi/ripgrep/issues/1159 L800-803
+ripgrep/tests/regression.rs#121 code // See: https://github.com/BurntSushi/ripgrep/issues/1159 L805-807
+ripgrep/tests/regression.rs#122 code // search with a match gets 0 exit status. L809-811
+ripgrep/tests/regression.rs#123 code // search with --quiet and a match gets 0 exit status. L813-815
+ripgrep/tests/regression.rs#124 code // search with a match and an error gets 2 exit status. L817-819
+ripgrep/tests/regression.rs#125 code // search with a match in --quiet mode and an error gets 0 exit status. L821-823
+ripgrep/tests/regression.rs#126 code // search with no match gets 1 exit status. L825-827
+ripgrep/tests/regression.rs#127 code // search with --quiet and no match gets 1 exit status. L829-831
+ripgrep/tests/regression.rs#128 code // search with no match and an error gets 2 exit status. L833-835
+ripgrep/tests/regression.rs#129 code // search with no match in --quiet mode and an error gets 2 exit status. L837-840
+ripgrep/tests/regression.rs#130 code // See: https://github.com/BurntSushi/ripgrep/issues/1163 L842-849
+ripgrep/tests/regression.rs#131 code // See: https://github.com/BurntSushi/ripgrep/issues/1164 L851-855
+ripgrep/tests/regression.rs#132 code cmd.arg("--ignore-file-case-insensitive").arg("test").assert_err(); L857-862
+ripgrep/tests/regression.rs#133 code // See: https://github.com/BurntSushi/ripgrep/issues/1173 L864-870
+ripgrep/tests/regression.rs#134 code // See: https://github.com/BurntSushi/ripgrep/issues/1174 L872-879
+ripgrep/tests/regression.rs#135 code // See: https://github.com/BurntSushi/ripgrep/issues/1176 L881-884
+ripgrep/tests/regression.rs#136 code eqnice!( L886-890
+ripgrep/tests/regression.rs#137 code // See: https://github.com/BurntSushi/ripgrep/issues/1176 L892-895
+ripgrep/tests/regression.rs#138 code eqnice!( L897-901
+ripgrep/tests/regression.rs#139 code // See: https://github.com/BurntSushi/ripgrep/issues/1203 L903-905
+ripgrep/tests/regression.rs#140 code let mut cmd = dir.command(); L907-908
+ripgrep/tests/regression.rs#141 code let mut cmd = dir.command(); L910-912
+ripgrep/tests/regression.rs#142 code // See: https://github.com/BurntSushi/ripgrep/issues/1223 L914-920
+ripgrep/tests/regression.rs#143 code eqnice!( L922-927
+ripgrep/tests/regression.rs#144 code // See: https://github.com/BurntSushi/ripgrep/issues/1259 L929-933
+ripgrep/tests/regression.rs#145 code eqnice!("fz\n", cmd.arg("-f").arg("patterns-nonl").arg("test").stdout()); L935-938
+ripgrep/tests/regression.rs#146 code // See: https://github.com/BurntSushi/ripgrep/issues/1311 L940-947
+ripgrep/tests/regression.rs#147 code // See: https://github.com/BurntSushi/ripgrep/issues/1319 L949-956
+ripgrep/tests/regression.rs#148 code // See: https://github.com/BurntSushi/ripgrep/issues/1332 L958-962
+ripgrep/tests/regression.rs#149 code // zero patterns matches nothing L964-976
+ripgrep/tests/regression.rs#150 code // inverting zero patterns matches everything L978-993
+ripgrep/tests/regression.rs#151 code // See: https://github.com/BurntSushi/ripgrep/issues/1334 L995-1003
+ripgrep/tests/regression.rs#152 code // See: https://github.com/BurntSushi/ripgrep/issues/1380 L1005-1022
+ripgrep/tests/regression.rs#153 code eqnice!("d\ne\nd\n", cmd.args(&["-A2", "-m1", "d", "foo"]).stdout()); L1024-1025
+ripgrep/tests/regression.rs#154 code // See: https://github.com/BurntSushi/ripgrep/issues/1389 L1027-1031
+ripgrep/tests/regression.rs#155 code let stdout = cmd L1033-1037
+ripgrep/tests/regression.rs#156 code // See: https://github.com/BurntSushi/ripgrep/issues/1401 L1039-1047
+ripgrep/tests/regression.rs#157 code let mut cmd = dir.command(); L1049-1052
+ripgrep/tests/regression.rs#158 code // See: https://github.com/BurntSushi/ripgrep/issues/1401 L1054-1063
+ripgrep/tests/regression.rs#159 code // See: https://github.com/BurntSushi/ripgrep/issues/1412 L1065-1070
+ripgrep/tests/regression.rs#160 code dir.create("test", "foo\nbar\n"); L1072-1075
+ripgrep/tests/regression.rs#161 code // See: https://github.com/BurntSushi/ripgrep/pull/1446 L1077-1084
+ripgrep/tests/regression.rs#162 code dir.create_dir("repotree"); L1086-1089
+ripgrep/tests/regression.rs#163 code cmd.arg("--sort").arg("path").arg("--files").arg("repotree"); L1091-1094
+ripgrep/tests/regression.rs#164 code // See: https://github.com/BurntSushi/ripgrep/issues/1537 L1096-1098
+ripgrep/tests/regression.rs#165 code let expected = "foo:abc;de,fg\n"; L1100-1102
+ripgrep/tests/regression.rs#166 code // See: https://github.com/BurntSushi/ripgrep/issues/1559 L1104-1108
+ripgrep/tests/regression.rs#167 type type A struct { L1109-1111
+ripgrep/tests/regression.rs#168 type type B struct { L1113-1116
+ripgrep/tests/regression.rs#169 code ", L1117-1118
+ripgrep/tests/regression.rs#170 code let expected = "\ L1120-1125
+ripgrep/tests/regression.rs#171 code // See: https://github.com/BurntSushi/ripgrep/issues/1573 L1127-1134
+ripgrep/tests/regression.rs#172 code dir.create_bytes("foo", b"\xFF\xFE\x00\x62"); L1136-1145
+ripgrep/tests/regression.rs#173 code // Check that normal --count is correct. L1147-1155
+ripgrep/tests/regression.rs#174 code // Now check --count-matches. L1157-1167
+ripgrep/tests/regression.rs#175 code // See: https://github.com/BurntSushi/ripgrep/issues/1638 L1169-1173
+ripgrep/tests/regression.rs#176 code eqnice!("foo:1:1:x\n", cmd.arg("--column").arg("x").stdout()); L1175-1176
+ripgrep/tests/regression.rs#177 code // See: https://github.com/BurntSushi/ripgrep/issues/1739 L1178-1183
+ripgrep/tests/regression.rs#178 code // See: https://github.com/BurntSushi/ripgrep/issues/1757 L1185-1190
+ripgrep/tests/regression.rs#179 code let args = &["--files-with-matches", "needle", "rust"]; L1192-1195
+ripgrep/tests/regression.rs#180 code dir.create_dir("rust1/target/onemore"); L1197-1205
+ripgrep/tests/regression.rs#181 code // See: https://github.com/BurntSushi/ripgrep/issues/1764 L1207-1212
+ripgrep/tests/regression.rs#182 code let root = dir.path(); L1214-1230
+ripgrep/tests/regression.rs#183 code // See: https://github.com/BurntSushi/ripgrep/issues/1765 L1232-1237
+ripgrep/tests/regression.rs#184 code assert!(!cmd.stdout().is_empty()); L1239-1240
+ripgrep/tests/regression.rs#185 code // See: https://github.com/BurntSushi/ripgrep/issues/1838 L1242-1249
+ripgrep/tests/regression.rs#186 code dir.command().args(&[r"foo\x00?"]).assert_err(); L1251-1253
+ripgrep/tests/regression.rs#187 code // See: https://github.com/BurntSushi/ripgrep/issues/1866 L1255-1263
+ripgrep/tests/regression.rs#188 code // vimgrep only wants the first line of each match, even when a match L1265-1274
+ripgrep/tests/regression.rs#189 code // See: https://github.com/BurntSushi/ripgrep/issues/1868 L1276-1278
+ripgrep/tests/regression.rs#190 code let args = &["-C1", "bar", "test"]; L1280-1283
+ripgrep/tests/regression.rs#191 code let args = &["--passthru", "-C1", "bar", "test"]; L1285-1288
+ripgrep/tests/regression.rs#192 code let args = &["--passthru", "-B1", "bar", "test"]; L1290-1293
+ripgrep/tests/regression.rs#193 code let args = &["--passthru", "-A1", "bar", "test"]; L1295-1299
+ripgrep/tests/regression.rs#194 code rgtest!(r1878, |dir: Dir, _: TestCommand| { L1301-1302
+ripgrep/tests/regression.rs#195 code // Since ripgrep enables (?m) by default, '^' will match at the beginning L1304-1309
+ripgrep/tests/regression.rs#196 code // But when (?-m) is disabled, or when \A is used, then there should be no L1311-1316
+ripgrep/tests/regression.rs#197 code let args = &["-U", "--no-mmap", r"\Abaz", "test"]; L1318-1322
+ripgrep/tests/regression.rs#198 code // See: https://github.com/BurntSushi/ripgrep/issues/1891 L1324-1330
+ripgrep/tests/regression.rs#199 code // See: https://github.com/BurntSushi/ripgrep/issues/2094 L1332-1354
+ripgrep/tests/regression.rs#200 code // See: https://github.com/BurntSushi/ripgrep/issues/2095 L1356-1360
+ripgrep/tests/regression.rs#201 code zero=one L1362-1362
+ripgrep/tests/regression.rs#202 code a=one L1364-1364
+ripgrep/tests/regression.rs#203 code if true; then L1366-1373
+ripgrep/tests/regression.rs#204 code a=two L1375-1375
+ripgrep/tests/regression.rs#205 code b=one L1377-1399
+ripgrep/tests/regression.rs#206 code // See: https://github.com/BurntSushi/ripgrep/issues/2198 L1401-1407
+ripgrep/tests/regression.rs#207 code cmd.arg("--files").arg("--sort").arg("path"); L1409-1412
+ripgrep/tests/regression.rs#208 code // See: https://github.com/BurntSushi/ripgrep/issues/2208 L1414-1422
+ripgrep/tests/regression.rs#209 code local gen_hashes upgrade upgrade_csv L1424-1441
+ripgrep/tests/regression.rs#210 code // See: https://github.com/BurntSushi/ripgrep/issues/2236 L1443-1449
+ripgrep/tests/regression.rs#211 code // See: https://github.com/BurntSushi/ripgrep/issues/2480 L1451-1453
+ripgrep/tests/regression.rs#212 code // no regression in empty pattern behavior L1455-1457
+ripgrep/tests/regression.rs#213 code // no regression in single pattern behavior L1459-1462
+ripgrep/tests/regression.rs#214 code // no regression in multiple patterns behavior L1464-1467
+ripgrep/tests/regression.rs#215 code // no regression in capture groups behavior L1469-1472
+ripgrep/tests/regression.rs#216 code // flag does not leak into next pattern on match L1474-1477
+ripgrep/tests/regression.rs#217 code // flag does not leak into next pattern on mismatch L1479-1483
+ripgrep/tests/regression.rs#218 code // See: https://github.com/BurntSushi/ripgrep/issues/2574 L1485-1498
+ripgrep/tests/regression.rs#219 code // See: https://github.com/BurntSushi/ripgrep/issues/2658 L1500-1505
+ripgrep/tests/regression.rs#220 code // See: https://github.com/BurntSushi/ripgrep/issues/2832 L1507-1522
+ripgrep/tests/regression.rs#221 code // See: https://github.com/BurntSushi/ripgrep/issues/2770 L1524-1529
+ripgrep/tests/regression.rs#222 code dir.command().arg("-l").arg("quux").assert_err(); L1531-1533
+ripgrep/tests/regression.rs#223 code // See: https://github.com/BurntSushi/ripgrep/pull/2944 L1535-1540
+ripgrep/tests/regression.rs#224 code // See: https://github.com/BurntSushi/ripgrep/issues/2990 L1542-1548
+ripgrep/tests/regression.rs#225 code let got = dir.command().args(&["--files", "-g", "!asdf/"]).stdout(); L1550-1551
+ripgrep/tests/regression.rs#226 code // This used to ignore the glob given and included `asdf./foo` in output. L1553-1556
+ripgrep/tests/regression.rs#227 code // See: https://github.com/BurntSushi/ripgrep/issues/3067 L1558-1565
+ripgrep/tests/regression.rs#228 code let got = cmd.arg("baz").stdout(); L1567-1569
+ripgrep/tests/regression.rs#229 code // See: https://github.com/BurntSushi/ripgrep/issues/3108 L1571-1574
+ripgrep/tests/regression.rs#230 code dir.command().args(&["-q", "abc", "non-match"]).assert_exit_code(1); L1576-1583
+ripgrep/tests/regression.rs#231 code dir.command() L1585-1590
+ripgrep/tests/regression.rs#232 code let got = dir L1592-1596
+ripgrep/tests/regression.rs#233 code dir.command() L1598-1603
+ripgrep/tests/regression.rs#234 code let got = dir L1605-1610
+ripgrep/tests/regression.rs#235 code // See: https://github.com/BurntSushi/ripgrep/issues/3127 L1612-1619
+ripgrep/tests/regression.rs#236 code let got = cmd.args(&["--files"]).stdout(); L1621-1624
+ripgrep/tests/regression.rs#237 code // See: https://github.com/BurntSushi/ripgrep/issues/3127 L1626-1631
+ripgrep/tests/regression.rs#238 code cmd.args(&["--files", "-g", "[abc"]).assert_err(); L1633-1635
+ripgrep/tests/regression.rs#239 code // See: https://github.com/BurntSushi/ripgrep/issues/3139 L1637-1652
+ripgrep/tests/regression.rs#240 code let got = dir L1654-1663
+ripgrep/tests/regression.rs#241 code let got = dir L1665-1677
+ripgrep/tests/regression.rs#242 code // See: https://github.com/BurntSushi/ripgrep/issues/3173 L1679-1683
+ripgrep/tests/regression.rs#243 code let cmd = || dir.command(); L1685-1688
+ripgrep/tests/regression.rs#244 code let cmd = || { L1690-1698
+ripgrep/tests/regression.rs#245 code // See: https://github.com/BurntSushi/ripgrep/issues/3179 L1700-1704
+ripgrep/tests/regression.rs#246 code // I'm not sure in which cases this can fail. If it L1706-1748
+ripgrep/tests/regression.rs#247 code // See: https://github.com/BurntSushi/ripgrep/issues/3180 L1750-1752
+ripgrep/tests/regression.rs#248 code let got = cmd L1754-1761
+ripgrep/tests/regression.rs#249 code // See: https://github.com/BurntSushi/ripgrep/issues/3275 L1763-1776
+ripgrep/tests/regression.rs#250 code let config_path = dir.path().join("global-config-nonstandard"); L1778-1781
+ripgrep/tests/regression.rs#251 code // See: https://github.com/BurntSushi/ripgrep/issues/2552 L1783-1790
+ripgrep/tests/regression.rs#252 code cmd.arg("-L").arg("--files"); L1792-1794
+ripgrep/tests/regression.rs#253 code let mut cmd = dir.command(); L1796-1801
+ripgrep/tests/regression.rs#254 code // See: https://github.com/BurntSushi/ripgrep/issues/2552 L1803-1807
+ripgrep/tests/regression.rs#255 code cmd.arg("-L").arg("--files").arg(".hid"); L1809-1810
+ripgrep/tests/regression.rs#256 code let mut cmd = dir.command(); L1812-1814
+ripgrep/tests/regression.rs#257 code let mut cmd = dir.command(); L1816-1819
+ripgrep/tests/regression.rs#258 code // See: https://github.com/BurntSushi/ripgrep/issues/3382 L1821-1828
+ripgrep/tests/regression.rs#259 code let output = cmd.raw_output(); L1830-1837
+ripgrep/tests/regression.rs#260 code // See: https://github.com/BurntSushi/ripgrep/issues/3527 L1839-1849
+ripgrep/tests/regression.rs#261 code let out = cmd.args(["--files", "--hidden"]).stdout(); L1851-1854
+ripgrep/tests/regression.rs#262 code // See: https://github.com/BurntSushi/ripgrep/issues/3591 L1856-1870
+ripgrep/tests/regression.rs#263 code cmd.env("GIT_CONFIG_GLOBAL", dir.path().join("config")); L1872-1874
+ripgrep/tests/regression.rs#264 code // See: https://github.com/BurntSushi/ripgrep/issues/3503 L1876-1882
+ripgrep/tests/regression.rs#265 code eqnice!( L1884-1892
+ripgrep/tests/regression.rs#266 code // See: https://github.com/BurntSushi/ripgrep/issues/3593 L1894-1896
+ripgrep/tests/regression.rs#267 code eqnice!( L1898-1910
+ripgrep/tests/input.rs#1 code use crate::util::{Dir, TestCommand, sort_lines}; L1-1
+ripgrep/tests/input.rs#2 comment This file tests for ripgrep's handling of input sources L3-5
+ripgrep/tests/input.rs#3 comment Tests for correct usage L7-7
+ripgrep/tests/input.rs#4 code rgtest!(positional_args, |dir: Dir, mut cmd: TestCommand| { L9-16
+  ripgrep/tests/input.rs#5 code dir.create("foo", "match"); L10-15
+ripgrep/tests/input.rs#6 code rgtest!(in_terminated, |dir: Dir, mut cmd: TestCommand| { L18-26
+  ripgrep/tests/input.rs#7 code dir.create("input", "foo\nbar\r\nbaz\n"); // Tests both LF and CRLF L19-25
+ripgrep/tests/input.rs#8 code rgtest!(in0_terminated, |dir: Dir, mut cmd: TestCommand| { L28-36
+  ripgrep/tests/input.rs#9 code dir.create("input", "foo\x00bar\x00baz\x00"); L29-35
+ripgrep/tests/input.rs#10 code rgtest!(in_unterminated, |dir: Dir, mut cmd: TestCommand| { L38-46
+  ripgrep/tests/input.rs#11 code dir.create("input", "foo\nbar\r\nbaz"); // Tests both LF and CRLF L39-45
+ripgrep/tests/input.rs#12 code rgtest!(in0_unterminated, |dir: Dir, mut cmd: TestCommand| { L48-56
+  ripgrep/tests/input.rs#13 code dir.create("input", "foo\x00bar\x00baz"); L49-55
+ripgrep/tests/input.rs#14 comment Tests specific to --in L58-58
+ripgrep/tests/input.rs#15 code rgtest!(in_with_nul_byte, |dir: Dir, mut cmd: TestCommand| { L60-66
+  ripgrep/tests/input.rs#16 code dir.create("input", "foo\x00bar"); L61-65
+ripgrep/tests/input.rs#17 comment Tests for handling of non-existing files L68-68
+ripgrep/tests/input.rs#18 code rgtest!(in_non_existing_file, |_dir: Dir, mut cmd: TestCommand| { L70-73
+  ripgrep/tests/input.rs#19 code cmd.arg("match").arg("--in").arg("does_not_exist"); L71-72
+ripgrep/tests/input.rs#20 code rgtest!(in0_non_existing_file, |_dir: Dir, mut cmd: TestCommand| { L75-78
+  ripgrep/tests/input.rs#21 code cmd.arg("match").arg("--in0").arg("does_not_exist"); L76-77
+ripgrep/tests/input.rs#22 code rgtest!(in_contains_non_existing_file, |dir: Dir, mut cmd: TestCommand| { L80-84
+  ripgrep/tests/input.rs#23 code dir.create("input", "foo"); L81-83
+ripgrep/tests/input.rs#24 code rgtest!(in0_contains_non_existing_file, |dir: Dir, mut cmd: TestCommand| { L86-90
+  ripgrep/tests/input.rs#25 code dir.create("input", "foo"); L87-89
+ripgrep/tests/input.rs#26 comment Tests for stdin consumption L92-92
+ripgrep/tests/input.rs#27 code rgtest!(arg_stdin_consumed_by_in, |_dir: Dir, mut cmd: TestCommand| { L94-99
+  ripgrep/tests/input.rs#28 code cmd.arg("match"); L95-98
+ripgrep/tests/input.rs#29 code rgtest!(arg_stdin_consumed_by_in0, |_dir: Dir, mut cmd: TestCommand| { L101-106
+  ripgrep/tests/input.rs#30 code cmd.arg("match"); L102-105
+ripgrep/tests/input.rs#31 code rgtest!(arg_stdin_consumed_by_search, |_dir: Dir, mut cmd: TestCommand| { L108-113
+  ripgrep/tests/input.rs#32 code cmd.arg("match"); L109-112
+ripgrep/tests/input.rs#33 code rgtest!(arg_stdin_consumed_by_file, |_dir: Dir, mut cmd: TestCommand| { L115-120
+  ripgrep/tests/input.rs#34 code cmd.arg("match"); L116-119
+ripgrep/tests/input.rs#35 code rgtest!(in_stdin_consumed_by_in, |_dir: Dir, mut cmd: TestCommand| { L122-127
+  ripgrep/tests/input.rs#36 code cmd.arg("match"); L123-126
+ripgrep/tests/input.rs#37 code rgtest!(in_stdin_consumed_by_in0, |_dir: Dir, mut cmd: TestCommand| { L129-134
+  ripgrep/tests/input.rs#38 code cmd.arg("match"); L130-133
+ripgrep/tests/input.rs#39 code rgtest!(in_stdin_consumed_by_search, |_dir: Dir, mut cmd: TestCommand| { L136-141
+  ripgrep/tests/input.rs#40 code cmd.arg("match"); L137-140
+ripgrep/tests/input.rs#41 code rgtest!(in_stdin_consumed_by_file, |_dir: Dir, mut cmd: TestCommand| { L143-148
+  ripgrep/tests/input.rs#42 code cmd.arg("match"); L144-147
+ripgrep/tests/input.rs#43 code rgtest!(in0_stdin_consumed_by_in, |_dir: Dir, mut cmd: TestCommand| { L150-155
+  ripgrep/tests/input.rs#44 code cmd.arg("match"); L151-154
+ripgrep/tests/input.rs#45 code rgtest!(in0_stdin_consumed_by_in0, |_dir: Dir, mut cmd: TestCommand| { L157-162
+  ripgrep/tests/input.rs#46 code cmd.arg("match"); L158-161
+ripgrep/tests/input.rs#47 code rgtest!(in0_stdin_consumed_by_search, |_dir: Dir, mut cmd: TestCommand| { L164-169
+  ripgrep/tests/input.rs#48 code cmd.arg("match"); L165-168
+ripgrep/tests/input.rs#49 code rgtest!(in0_stdin_consumed_by_file, |_dir: Dir, mut cmd: TestCommand| { L171-176
+  ripgrep/tests/input.rs#50 code cmd.arg("match"); L172-175
+ripgrep/tests/input.rs#51 code rgtest!(in_empty, |dir: Dir, mut cmd: TestCommand| { L178-186
+  ripgrep/tests/input.rs#52 code dir.create("input", ""); L179-185
+ripgrep/tests/input.rs#53 code rgtest!(in_contains_stdin_in_in0, |dir: Dir, mut cmd: TestCommand| { L188-201
+  ripgrep/tests/input.rs#54 code dir.create("input1", "-"); L189-193
+  ripgrep/tests/input.rs#55 text cmd.arg("match") L194-199
+  ripgrep/tests/input.rs#57 code cmd.assert_exit_code(2); L200-200
+ripgrep/tests/input.rs#58 code rgtest!(in_contains_stdin_in0_in, |dir: Dir, mut cmd: TestCommand| { L203-216
+  ripgrep/tests/input.rs#59 code dir.create("input1", "-"); L204-208
+  ripgrep/tests/input.rs#60 text cmd.arg("match") L209-214
+  ripgrep/tests/input.rs#62 code cmd.assert_exit_code(2); L215-215
+ripgrep/tests/input.rs#63 comment Test for input ordering L218-218
+ripgrep/tests/input.rs#64 code rgtest!(input_order, |dir: Dir, mut cmd: TestCommand| { L220-224
+  ripgrep/tests/input.rs#65 code for i in 1..=12 { L221-224 // Add a few more files than what we want to actually search.
+ripgrep/tests/input.rs#67 code dir.create("input-6-3", "file6\nfile3\n"); L226-227
+ripgrep/tests/input.rs#68 code cmd.arg("match").arg("--threads").arg("1").arg("-l"); L229-229
+ripgrep/tests/input.rs#69 code cmd.arg("file7").arg("file5"); L231-236 // Mingle the file order to exclude any potential sorting effect.
+ripgrep/tests/input.rs#70 code let expected = "\ L238-238
+ripgrep/tests/input.rs#71 code file7 L239-249
+ripgrep/tests/input.rs#72 code eqnice!(expected, &cmd.stdout()); L251-251
+ripgrep/tests/input.rs#73 code }); L252-252
+ripgrep/tests/json.rs#1 imports use std::time; L1-7
+ripgrep/tests/json.rs#2 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L9-11
+ripgrep/tests/json.rs#3 enum enum Message { L12-18
+ripgrep/tests/json.rs#4 impl impl Message { L20-55
+  ripgrep/tests/json.rs#5 fn fn unwrap_begin(&self) -> Begin { L21-26
+  ripgrep/tests/json.rs#6 fn fn unwrap_end(&self) -> End { L28-33
+  ripgrep/tests/json.rs#7 fn fn unwrap_match(&self) -> Match { L35-40
+  ripgrep/tests/json.rs#8 fn fn unwrap_context(&self) -> Context { L42-47
+  ripgrep/tests/json.rs#9 fn fn unwrap_summary(&self) -> Summary { L49-54
+ripgrep/tests/json.rs#10 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L57-58
+ripgrep/tests/json.rs#11 struct struct Begin { L59-61
+ripgrep/tests/json.rs#12 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L63-64
+ripgrep/tests/json.rs#13 struct struct End { L65-69
+ripgrep/tests/json.rs#14 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L71-72
+ripgrep/tests/json.rs#15 struct struct Summary { L73-76
+ripgrep/tests/json.rs#16 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L78-79
+ripgrep/tests/json.rs#17 struct struct Match { L80-86
+ripgrep/tests/json.rs#18 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L88-89
+ripgrep/tests/json.rs#19 struct struct Context { L90-96
+ripgrep/tests/json.rs#20 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L98-99
+ripgrep/tests/json.rs#21 struct struct SubMatch { L100-106
+ripgrep/tests/json.rs#22 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L108-109
+ripgrep/tests/json.rs#23 enum enum Data { L110-115
+ripgrep/tests/json.rs#24 impl impl Data { L117-124
+  ripgrep/tests/json.rs#25 fn fn text(s: &str) -> Data { L118-120
+  ripgrep/tests/json.rs#26 fn fn bytes(s: &str) -> Data { L121-123
+ripgrep/tests/json.rs#27 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L126-127
+ripgrep/tests/json.rs#28 struct struct Stats { L128-136
+ripgrep/tests/json.rs#29 code #[derive(Clone, Debug, Deserialize, PartialEq, Eq)] L138-139
+ripgrep/tests/json.rs#30 struct struct Duration { L140-144
+ripgrep/tests/json.rs#31 fn fn json_decode(jsonlines: &str) -> Vec<Message> { L146-153 // Decode JSON Lines into a Vec<Message>.
+ripgrep/tests/json.rs#32 code // See: https://github.com/BurntSushi/ripgrep/issues/1983 L155-183
+ripgrep/tests/json.rs#33 code // See: https://github.com/BurntSushi/ripgrep/issues/3364 L185-217
+ripgrep/tests/json.rs#34 code rgtest!(multiline_match_groups, |dir: Dir, _: TestCommand| { L219-281
+ripgrep/tests/json.rs#35 code rgtest!(multiline_line_terminators, |dir: Dir, _: TestCommand| { L283-327
+ripgrep/tests/json.rs#36 code rgtest!(multiline_empty_matches, |dir: Dir, mut cmd: TestCommand| { L329-352
+ripgrep/tests/json.rs#37 code rgtest!(basic, |dir: Dir, mut cmd: TestCommand| { L354-356
+ripgrep/tests/json.rs#38 code let msgs = json_decode(&cmd.stdout()); L358-358
+ripgrep/tests/json.rs#39 code assert_eq!( L360-399
+ripgrep/tests/json.rs#40 code rgtest!(replacement, |dir: Dir, mut cmd: TestCommand| { L401-407
+ripgrep/tests/json.rs#41 code let msgs = json_decode(&cmd.stdout()); L409-409
+ripgrep/tests/json.rs#42 code assert_eq!( L411-450
+ripgrep/tests/json.rs#43 code rgtest!(quiet_stats, |dir: Dir, mut cmd: TestCommand| { L452-458
+ripgrep/tests/json.rs#44 code let msgs = json_decode(&cmd.stdout()); L460-463
+ripgrep/tests/json.rs#45 code #[cfg(unix)] L465-468
+ripgrep/tests/json.rs#46 code // This test does not work with PCRE2 because PCRE2 does not support the L470-478
+ripgrep/tests/json.rs#47 code let name = &b"foo\xFFbar"[..]; L480-481
+ripgrep/tests/json.rs#48 code // APFS does not support creating files with invalid UTF-8 bytes, so just L483-490
+ripgrep/tests/json.rs#49 code let msgs = json_decode(&cmd.stdout()); L492-492
+ripgrep/tests/json.rs#50 code assert_eq!( L494-513
+ripgrep/tests/json.rs#51 code rgtest!(notutf8_file, |dir: Dir, mut cmd: TestCommand| { L515-516
+ripgrep/tests/json.rs#52 code // This test does not work with PCRE2 because PCRE2 does not support the L518-522
+ripgrep/tests/json.rs#53 code let name = "foo"; L524-525
+ripgrep/tests/json.rs#54 code // APFS does not support creating files with invalid UTF-8 bytes, so just L527-532
+ripgrep/tests/json.rs#55 code let msgs = json_decode(&cmd.stdout()); L534-534
+ripgrep/tests/json.rs#56 code assert_eq!( L536-555
+ripgrep/tests/json.rs#57 code // See: https://github.com/BurntSushi/ripgrep/issues/416 L557-564
+ripgrep/tests/json.rs#58 code let msgs = json_decode(&cmd.stdout()); L566-566
+ripgrep/tests/json.rs#59 code assert_eq!( L568-577
+ripgrep/tests/json.rs#60 code // See: https://github.com/BurntSushi/ripgrep/issues/1095 L579-584
+ripgrep/tests/json.rs#61 code // Check without --crlf flag. L586-589
+ripgrep/tests/json.rs#62 code // Now check with --crlf flag. L591-595
+ripgrep/tests/json.rs#63 code // See: https://github.com/BurntSushi/ripgrep/issues/1095 L597-602
+ripgrep/tests/json.rs#64 code for flag in ["--no-crlf", "--crlf"] { L604-616
+ripgrep/tests/json.rs#65 code // See: https://github.com/BurntSushi/ripgrep/issues/1412 L618-623
+ripgrep/tests/json.rs#66 code dir.create("test", "foo\nbar\n"); L625-625
+ripgrep/tests/json.rs#67 code let msgs = json_decode( L627-630
+ripgrep/tests/json.rs#68 code let m = msgs[1].unwrap_match(); L632-635
+ripgrep/crates/ignore/src/gitignore.rs#1 code /*! L1-3
+ripgrep/crates/ignore/src/gitignore.rs#2 code Note that this module implements the specification as described in the L5-8
+ripgrep/crates/ignore/src/gitignore.rs#3 imports use std::{ L10-25
+ripgrep/crates/ignore/src/gitignore.rs#4 code /// Glob represents a single glob in a gitignore file. L27-31
+ripgrep/crates/ignore/src/gitignore.rs#5 struct pub struct Glob { L32-43
+ripgrep/crates/ignore/src/gitignore.rs#6 impl impl Glob { L45-76
+  ripgrep/crates/ignore/src/gitignore.rs#7 fn pub fn from(&self) -> Option<&Path> { L46-49 // Returns the file path that defined this glob.
+  ripgrep/crates/ignore/src/gitignore.rs#8 fn pub fn original(&self) -> &str { L51-54 // The original glob as it was defined in a gitignore file.
+  ripgrep/crates/ignore/src/gitignore.rs#9 fn pub fn actual(&self) -> &str { L56-60 // The actual glob that was compiled to respect gitignore semantics.
+  ripgrep/crates/ignore/src/gitignore.rs#10 fn pub fn is_whitelist(&self) -> bool { L62-65 // Whether this was a whitelisted glob or not.
+  ripgrep/crates/ignore/src/gitignore.rs#11 fn pub fn is_only_dir(&self) -> bool { L67-70 // Whether this glob must match a directory or not.
+  ripgrep/crates/ignore/src/gitignore.rs#12 fn fn has_doublestar_prefix(&self) -> bool { L72-75 // Returns true if and only if this glob has a `**/` prefix.
+ripgrep/crates/ignore/src/gitignore.rs#13 code /// Gitignore is a matcher for the globs in one or more gitignore files L78-80
+ripgrep/crates/ignore/src/gitignore.rs#14 struct pub struct Gitignore { L81-88
+ripgrep/crates/ignore/src/gitignore.rs#15 impl impl Gitignore { L90-334
+  ripgrep/crates/ignore/src/gitignore.rs#16 fn pub fn new<P: AsRef<Path>>( L91-118 // Creates a new gitignore matcher from the gitignore file path given.
+  ripgrep/crates/ignore/src/gitignore.rs#17 fn pub fn global() -> (Gitignore, Option<Error>) { L120-146 // Creates a new gitignore matcher from the global ignore file, if one exists.
+  ripgrep/crates/ignore/src/gitignore.rs#18 fn pub fn empty() -> Gitignore { L148-153 // Creates a new empty gitignore matcher that never matches anything.
+  ripgrep/crates/ignore/src/gitignore.rs#19 fn fn empty_with_root(root: PathBuf) -> Gitignore { L155-166 // Creates a new empty gitignore matcher with the given root that never matches anything.
+  ripgrep/crates/ignore/src/gitignore.rs#21 fn pub fn path(&self) -> &Path { L168-173 // Returns the directory containing this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#22 fn pub fn is_empty(&self) -> bool { L175-179 // Returns true if and only if this gitignore has zero globs, and therefore never matches any file path.
+  ripgrep/crates/ignore/src/gitignore.rs#23 fn pub fn len(&self) -> usize { L181-185 // Returns the total number of globs, which should be equivalent to `num_ignores + num_whitelists`.
+  ripgrep/crates/ignore/src/gitignore.rs#24 fn pub fn num_ignores(&self) -> u64 { L187-190 // Returns the total number of ignore globs.
+  ripgrep/crates/ignore/src/gitignore.rs#25 fn pub fn num_whitelists(&self) -> u64 { L192-195 // Returns the total number of whitelisted globs.
+  ripgrep/crates/ignore/src/gitignore.rs#26 fn pub fn matched<P: AsRef<Path>>( L197-223 // Returns whether the given path (file or directory) matched a pattern in this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#27 fn pub fn matched_path_or_any_parents<P: AsRef<Path>>( L225-274 // Returns whether the given path (file or directory, and expected to be under the root) or any of its parent directories (up to the root) matched a pattern in this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#28 fn fn matched_stripped<P: AsRef<Path>>( L276-300 // Like matched, but takes a path that has already been stripped.
+  ripgrep/crates/ignore/src/gitignore.rs#29 fn fn strip<'a, P: 'a + AsRef<Path> + ?Sized>( L302-333 // Strips the given path such that it's suitable for matching with this gitignore matcher.
+ripgrep/crates/ignore/src/gitignore.rs#30 fn fn trim_trailing_unescaped_spaces(line: &str) -> &str { L336-362
+ripgrep/crates/ignore/src/gitignore.rs#31 code /// Builds a matcher for a single set of globs from a .gitignore file. L364-365
+ripgrep/crates/ignore/src/gitignore.rs#32 struct pub struct GitignoreBuilder { L366-372
+ripgrep/crates/ignore/src/gitignore.rs#33 impl impl GitignoreBuilder { L374-634
+  ripgrep/crates/ignore/src/gitignore.rs#34 fn pub fn new<P: AsRef<Path>>(root: P) -> GitignoreBuilder { L375-390 // Create a new builder for a gitignore file.
+  ripgrep/crates/ignore/src/gitignore.rs#36 fn pub fn build(&self) -> Result<Gitignore, Error> { L392-415 // Builds a new matcher from the globs added so far.
+  ripgrep/crates/ignore/src/gitignore.rs#38 fn pub fn build_global(mut self) -> (Gitignore, Option<Error>) { L417-445 // Build a global gitignore matcher using the configuration in this builder.
+  ripgrep/crates/ignore/src/gitignore.rs#39 fn pub fn add<P: AsRef<Path>>(&mut self, path: P) -> Option<Error> { L447-487 // Add each glob from the file path given.
+  ripgrep/crates/ignore/src/gitignore.rs#40 fn fn add_str( L496-505
+  ripgrep/crates/ignore/src/gitignore.rs#41 fn pub fn add_line( L507-597 // Add a line from a gitignore file to this builder.
+  ripgrep/crates/ignore/src/gitignore.rs#44 fn pub fn case_insensitive( L599-613 // Toggle whether the globs should be matched case insensitively or not.
+  ripgrep/crates/ignore/src/gitignore.rs#45 fn pub fn allow_unclosed_class( L615-633 // Toggle whether unclosed character classes are allowed.
+ripgrep/crates/ignore/src/gitignore.rs#46 fn pub fn gitconfig_excludes_path() -> Option<PathBuf> { L636-658 // Return the file path of the current environment's global gitignore file.
+ripgrep/crates/ignore/src/gitignore.rs#47 fn fn gitconfig_global_env_contents() -> Option<Vec<u8>> { L660-670 // Returns the file contents of git's global config file from the path specified by the `GIT_CONFIG_GLOBAL` environment variable.
+ripgrep/crates/ignore/src/gitignore.rs#48 fn fn gitconfig_system_contents() -> Option<Vec<u8>> { L672-683 // Returns the file contents of git's system-level config file.
+ripgrep/crates/ignore/src/gitignore.rs#49 fn fn gitconfig_home_contents() -> Option<Vec<u8>> { L685-692 // Returns the file contents of git's global config file, if one exists, in the user's home directory.
+ripgrep/crates/ignore/src/gitignore.rs#50 fn fn gitconfig_xdg_contents() -> Option<Vec<u8>> { L694-705 // Returns the file contents of git's global config file, if one exists, in the user's XDG_CONFIG_HOME directory.
+ripgrep/crates/ignore/src/gitignore.rs#51 fn fn excludes_file_default() -> Option<PathBuf> { L707-716 // Returns the default file path for a global .gitignore file.
+ripgrep/crates/ignore/src/gitignore.rs#52 fn fn parse_excludes_file(data: &[u8]) -> Option<PathBuf> { L718-743 // Extract git's `core.excludesfile` config setting from the raw file contents given.
+ripgrep/crates/ignore/src/gitignore.rs#53 fn fn expand_tilde(path: &str) -> String { L745-761 // Expands a leading ~ in file paths to the value of $HOME.
+ripgrep/crates/ignore/src/gitignore.rs#54 fn fn home_dir() -> Option<PathBuf> { L763-769 // Returns the location of the user's home directory.
+ripgrep/crates/ignore/src/gitignore.rs#55 code #[cfg(test)] L771-771
+ripgrep/crates/ignore/src/gitignore.rs#56 mod mod tests { L772-1091
+  ripgrep/crates/ignore/src/gitignore.rs#57 fn fn gi_from_str<P: AsRef<Path>>(root: P, s: &str) -> Gitignore { L778-782
+  ripgrep/crates/ignore/src/gitignore.rs#58 fn fn invalid_utf8_preserves_later_patterns() { L785-802
+  ripgrep/crates/ignore/src/gitignore.rs#59 fn fn root_directory() { L834-849
+  ripgrep/crates/ignore/src/gitignore.rs#60 fn fn test_issue_2745() { L932-946
+  ripgrep/crates/ignore/src/gitignore.rs#61 fn fn bytes(s: &str) -> Vec<u8> { L948-950
+  ripgrep/crates/ignore/src/gitignore.rs#62 fn fn path_string<P: AsRef<Path>>(path: P) -> String { L952-954
+  ripgrep/crates/ignore/src/gitignore.rs#63 fn fn trailing_spaces_after_escaped_space() { L957-962
+  ripgrep/crates/ignore/src/gitignore.rs#64 fn fn trailing_unescaped_spaces() { L965-969
+  ripgrep/crates/ignore/src/gitignore.rs#65 fn fn trailing_escaped_space() { L972-976
+  ripgrep/crates/ignore/src/gitignore.rs#66 fn fn parse_excludes_file1() { L979-983
+  ripgrep/crates/ignore/src/gitignore.rs#67 fn fn parse_excludes_file2() { L986-990
+  ripgrep/crates/ignore/src/gitignore.rs#68 fn fn parse_excludes_file3() { L993-996
+  ripgrep/crates/ignore/src/gitignore.rs#69 fn fn parse_excludes_file4() { L999-1006
+  ripgrep/crates/ignore/src/gitignore.rs#70 fn fn parse_excludes_file5() { L1009-1012
+  ripgrep/crates/ignore/src/gitignore.rs#71 fn fn parse_excludes_file6() { L1015-1019
+  ripgrep/crates/ignore/src/gitignore.rs#72 fn fn expand_tilde_leading() { L1022-1034
+  ripgrep/crates/ignore/src/gitignore.rs#73 fn fn expand_tilde_not_leading() { L1037-1048
+  ripgrep/crates/ignore/src/gitignore.rs#74 fn fn regression_106() { L1052-1054
+  ripgrep/crates/ignore/src/gitignore.rs#75 fn fn case_insensitive() { L1057-1069
+  ripgrep/crates/ignore/src/gitignore.rs#76 fn fn empty_builder_preserves_root() { L1082-1090

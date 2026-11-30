@@ -1,0 +1,118 @@
+Query: How does Preact implement the useState hook?
+
+preact/hooks/src/index.js#1 imports import { options as _options } from 'preact'; L1-1
+preact/hooks/src/index.js#2 code const ObjectIs = Object.is; L3-3
+preact/hooks/src/index.js#3 code /** @type {number} */ L5-6
+preact/hooks/src/index.js#4 code /** @type {import('./internal').Component} */ L8-9
+preact/hooks/src/index.js#5 code /** @type {number} */ L11-12
+preact/hooks/src/index.js#6 code /** @type {Array<import('./internal').Component>} */ L14-15
+preact/hooks/src/index.js#7 code /** L17-26
+preact/hooks/src/index.js#8 code // Cast to use internal Options type L28-29
+preact/hooks/src/index.js#9 code let oldBeforeRender = options._render; L31-34
+preact/hooks/src/index.js#10 code // We take the minimum timeout for requestAnimationFrame to ensure that L36-40
+preact/hooks/src/index.js#11 code options._flushEffects = flushUnmountCleanups; L42-42
+preact/hooks/src/index.js#12 code /** @type {(vnode: import('./internal').VNode) => void} */ L44-46
+preact/hooks/src/index.js#13 code const component = vnode._component; L48-58
+preact/hooks/src/index.js#14 code // Runs before every render, forced or not, so `shouldComponentUpdate` L60-68
+preact/hooks/src/index.js#15 code // Set last: an effect flushed above can render another root. L70-73
+preact/hooks/src/index.js#16 code /** @type {(vnode: import('./internal').VNode) => void} */ L75-77
+preact/hooks/src/index.js#17 code const c = vnode._component; L79-89
+preact/hooks/src/index.js#18 code // TODO: Improve typing of commitQueue parameter L91-109
+preact/hooks/src/index.js#19 code if (oldCommit) oldCommit(vnode, commitQueue); L111-112
+preact/hooks/src/index.js#20 code /** @type {(vnode: import('./internal').VNode) => void} */ L114-116
+preact/hooks/src/index.js#21 code const c = vnode._component; L118-150
+preact/hooks/src/index.js#22 fn function getHookState(type) { L152-177 // Get the state of the next hook of the currentComponent @param {number} type The type of the hook to get @returns {any}
+preact/hooks/src/index.js#23 fn export function useState(initialState) { L179-187 // @template {unknown} S @param {import('./index').Dispatch<import('./index').StateUpdater<S>>} [initialState] @returns {[S, (state: S) => void]}
+preact/hooks/src/index.js#24 fn export function useReducer(reducer, initialState, init) { L189-226 // @template {unknown} S @template {unknown} A @param {import('./index').Reducer<S, A>} reducer @param {import('./index').Dispatch<import('./index').StateUpdater<S>>} initialState @param {(initialState: any) => void} [init] @returns {[ S, (state: S) => void ]}
+preact/hooks/src/index.js#25 fn function createHookScu(prevScu) { L228-256 // Batched state updates can restore the original value.
+preact/hooks/src/index.js#26 fn export function useEffect(callback, args) { L258-273 // @param {import('./internal').Effect} callback @param {unknown[]} args @returns {void}
+preact/hooks/src/index.js#27 fn export function useLayoutEffect(callback, args) { L275-290 // @param {import('./internal').Effect} callback @param {unknown[]} args @returns {void}
+preact/hooks/src/index.js#28 fn export function useRef(initialValue) { L292-296 // @type {(initialValue: unknown) => unknown}
+preact/hooks/src/index.js#29 fn export function useImperativeHandle(ref, createHandle, args) { L298-321 // @param {object} ref @param {() => object} createHandle @param {unknown[]} args @returns {void}
+preact/hooks/src/index.js#30 fn export function useMemo(factory, args) { L323-338 // @template {unknown} T @param {() => T} factory @param {unknown[]} args @returns {T}
+preact/hooks/src/index.js#31 fn export function useCallback(callback, args) { L340-348 // @param {() => void} callback @param {unknown[]} args @returns {() => void}
+preact/hooks/src/index.js#32 fn export function useContext(context) { L350-371 // @param {import('./internal').PreactContext} context
+preact/hooks/src/index.js#33 fn export function useDebugValue(value, formatter) { L373-383 // Display a custom label for a custom hook for the devtools panel @type {<T>(value: T, cb?: (value: T) => string | number) => void}
+preact/hooks/src/index.js#34 fn export function useErrorBoundary(cb) { L385-401 // @param {(error: unknown, errorInfo: import('preact').ErrorInfo) => void} cb @returns {[unknown, () => void]}
+preact/hooks/src/index.js#35 fn export function useId() { L403-422 // @type {() => string}
+preact/hooks/src/index.js#36 fn function flushUnmountCleanups(isPaint) { L424-451 // Unmounted components' passive cleanups run before any new passive effect, mirroring React running all destroys before any create.
+preact/hooks/src/index.js#37 fn function flushAfterPaintEffects() { L453-476 // After paint effects consumer.
+preact/hooks/src/index.js#38 code let HAS_RAF = typeof requestAnimationFrame == 'function'; L478-478
+preact/hooks/src/index.js#39 fn function afterNextFrame(callback) { L480-499 // Schedule a callback to be invoked after the browser has a chance to paint a new frame.
+  preact/hooks/src/index.js#40 fn const done = () => { L491-495
+preact/hooks/src/index.js#41 fn function afterPaint(newQueueLength) { L501-514 // Note: if someone used options.debounceRendering = requestAnimationFrame, then effects will ALWAYS run on the NEXT frame instead of the current one, incurring a ~16ms delay.
+preact/hooks/src/index.js#42 fn function invokeCleanup(hook) { L516-526 // @param {import('./internal').HookState} hook @returns {void}
+preact/hooks/src/index.js#43 fn function invokeEffect(hook) { L528-535 // Invoke a Hook's effect @param {import('./internal').EffectHookState} hook @returns {void}
+preact/hooks/src/index.js#44 fn function argsChanged(oldArgs, newArgs) { L537-548 // @param {unknown[]} oldArgs @param {unknown[]} newArgs @returns {boolean}
+preact/hooks/src/index.js#45 fn function invokeOrReturn(arg, f) { L550-558 // @template Arg @param {Arg} arg @param {(arg: Arg) => any} f @returns {any}
+preact/demo/suspense.jsx#1 comment // eslint-disable-next-line no-unused-vars L1-1
+preact/demo/suspense.jsx#2 imports import { L2-9
+preact/demo/suspense.jsx#3 fn function LazyComp() { L11-13
+preact/demo/suspense.jsx#4 code const Lazy = lazy(() => Promise.resolve({ default: LazyComp })); L15-15
+preact/demo/suspense.jsx#5 fn function createSuspension(name, timeout, error) { L17-43
+preact/demo/suspense.jsx#6 fn function CustomSuspense({ isDone, start, timeout, name }) { L45-55
+preact/demo/suspense.jsx#7 fn function init() { L57-63
+preact/demo/suspense.jsx#8 class export default class DevtoolsDemo extends Component { L65-97
+  preact/demo/suspense.jsx#9 method constructor(props) { L66-70
+  preact/demo/suspense.jsx#10 method onRerun() { L72-74
+  preact/demo/suspense.jsx#11 method render(props, state) { L76-96
+preact/compat/compiler-runtime.mjs#1 imports import { useMemo } from 'preact/hooks'; L1-1
+preact/compat/compiler-runtime.mjs#2 code const $empty = Symbol.for('react.memo_cache_sentinel'); L3-3
+preact/compat/compiler-runtime.mjs#3 fn export function c(size) { L5-7
+preact/demo/redux-toolkit.jsx#1 imports import { createElement } from 'preact'; L1-3
+preact/demo/redux-toolkit.jsx#2 code const initialState = { L5-24
+preact/demo/redux-toolkit.jsx#3 fn function Counter({ number }) { L26-33
+preact/demo/redux-toolkit.jsx#4 fn export default function ReduxToolkit() { L35-60
+  preact/demo/redux-toolkit.jsx#5 fn function increment() { L36-38
+  preact/demo/redux-toolkit.jsx#6 fn function decrement() { L39-41
+  preact/demo/redux-toolkit.jsx#7 fn function incrementAsync() { L42-46
+preact/hooks/test/browser/useRef.test.jsx#1 imports import { createElement, render } from 'preact'; L1-3
+preact/hooks/test/browser/useRef.test.jsx#2 code describe('useRef', () => { L5-7
+preact/hooks/test/browser/useRef.test.jsx#3 code beforeEach(() => { L9-11
+preact/hooks/test/browser/useRef.test.jsx#4 code afterEach(() => { L13-15
+preact/hooks/test/browser/useRef.test.jsx#5 code it('provides a stable reference', () => { L17-18
+preact/hooks/test/browser/useRef.test.jsx#6 fn function Comp() { L20-25
+preact/hooks/test/browser/useRef.test.jsx#7 code render(<Comp />, scratch); L27-28
+preact/hooks/test/browser/useRef.test.jsx#8 code expect(values).to.deep.equal([1, 2]); L30-31
+preact/hooks/test/browser/useRef.test.jsx#9 code it('defaults to undefined', () => { L33-34
+preact/hooks/test/browser/useRef.test.jsx#10 fn function Comp() { L36-41
+preact/hooks/test/browser/useRef.test.jsx#11 code render(<Comp />, scratch); L43-44
+preact/hooks/test/browser/useRef.test.jsx#12 code expect(values).to.deep.equal([undefined, 2]); L46-48
+preact/compat/test/browser/isMemo.test.jsx#1 imports import { createElement as preactCreateElement, Fragment } from 'preact'; L1-2
+preact/compat/test/browser/isMemo.test.jsx#2 code describe('isMemo', () => { L4-13
+preact/compat/test/browser/isMemo.test.jsx#3 code it('should detect a preact memo', () => { L15-15
+preact/compat/test/browser/isMemo.test.jsx#4 fn function Foo() { L16-18
+preact/compat/test/browser/isMemo.test.jsx#5 code let App = memo(Foo); L19-21
+preact/compat/test/browser/isMemo.test.jsx#6 code it('should not detect a normal element', () => { L23-23
+preact/compat/test/browser/isMemo.test.jsx#7 fn function Foo() { L24-26
+preact/compat/test/browser/isMemo.test.jsx#8 code expect(isMemo(Foo)).to.equal(false); L27-28
+preact/compat/test/browser/isMemo.test.jsx#9 code it('should detect a preact vnode as false', () => { L30-32
+preact/compat/test/browser/isMemo.test.jsx#10 code it('should detect a compat vnode as false', () => { L34-37
+preact/compat/scheduler.js#1 comment // see scheduler.mjs L1-1
+preact/compat/scheduler.js#2 fn function unstable_runWithPriority(priority, callback) { L3-5
+preact/compat/scheduler.js#3 code module.exports = { L7-15
+preact/compat/test-utils.mjs#1 code export * from 'preact/test-utils'; L1-1
+preact/demo/redux.jsx#1 imports import { createElement } from 'preact'; L1-4
+preact/demo/redux.jsx#2 code const store = createStore((state = { value: 0 }, action) => { L6-15
+preact/demo/redux.jsx#3 class class Child extends React.Component { L17-26
+  preact/demo/redux.jsx#4 method render() { L18-25
+preact/demo/redux.jsx#5 code const ConnectedChild = connect(store => ({ foo: store.value }))(Child); L27-27
+preact/demo/redux.jsx#6 class class Child2 extends React.Component { L29-33
+  preact/demo/redux.jsx#7 method render() { L30-32
+preact/demo/redux.jsx#8 code const ConnectedChild2 = connect(store => ({ foo: store.value }))(Child2); L34-34
+preact/demo/redux.jsx#9 fn export default function Redux() { L36-48
+preact/compat/test/browser/createElement.test.jsx#1 code import { createElement, render } from 'preact/compat'; L1-3
+preact/compat/test/browser/createElement.test.jsx#2 code describe('compat createElement()', () => { L5-7
+  preact/compat/test/browser/createElement.test.jsx#3 code let scratch; L6-7 // @type {HTMLDivElement}
+preact/compat/test/browser/createElement.test.jsx#4 code beforeEach(() => { L9-11
+  preact/compat/test/browser/createElement.test.jsx#5 code scratch = setupScratch(); L10-10
+preact/compat/test/browser/createElement.test.jsx#6 code afterEach(() => { L13-15
+  preact/compat/test/browser/createElement.test.jsx#7 code teardown(scratch); L14-14
+preact/compat/test/browser/createElement.test.jsx#8 code it('should normalize vnodes', () => { L17-22
+  preact/compat/test/browser/createElement.test.jsx#9 code let vnode = ( L18-22
+preact/compat/test/browser/createElement.test.jsx#13 code const $$typeof = getSymbol('react.element', 0xeac7); L24-32
+preact/compat/test/browser/createElement.test.jsx#14 code }); L33-33
+preact/compat/test/browser/createElement.test.jsx#15 code it('should not normalize text nodes', () => { L35-40
+  preact/compat/test/browser/createElement.test.jsx#16 code String.prototype.capFLetter = function () { L36-39 // @ts-expect-error
+  preact/compat/test/browser/createElement.test.jsx#18 code let vnode = <div>hi buddy</div>; L40-40
+preact/compat/test/browser/createElement.test.jsx#19 code (4 items) render(vnode, scratch); L42-46
