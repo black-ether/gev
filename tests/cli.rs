@@ -1,0 +1,468 @@
+//! CLI integration tests for `rrg` (P1).
+//!
+//! Spawns the built binary (`CARGO_BIN_EXE_rrg`) — no extra test
+//! dependencies. Each test uses its own temp directory so tests can
+//! run in parallel. As the suite runs as root, permission-based
+//! unreadable-file tests would not fail to read; the unreadable case
+//! is covered with a dangling symlink instead.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn rrg_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rrg"))
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(rrg_bin())
+        .args(args)
+        .output()
+        .expect("rrg binary must run")
+}
+
+fn run_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(rrg_bin())
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("rrg binary must run")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// A fresh temp dir per test, removed on drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir()
+            .join(format!("rrg-it-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        TempDir { path }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn write_bytes(&self, rel: &str, content: &[u8]) -> PathBuf {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn arg(&self, rel: &str) -> String {
+        self.path.join(rel).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+const PY: &str = "import os\n\ndef foo():\n    x = 1\n    return x\n\ndef bar():\n    pass\n";
+
+#[test]
+fn outline_single_file_exit_0_and_header() {
+    let d = TempDir::new("single");
+    let f = d.write("a.py", PY);
+    let o = run(&[f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("a.py  python  8L  tier=generic  @"), "{out}");
+    assert!(out.contains("[1]"));
+    assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
+}
+
+#[test]
+fn depth_zero_is_header_only() {
+    let d = TempDir::new("depth0");
+    let f = d.write("a.py", PY);
+    let o = run(&[f.to_str().unwrap(), "-d", "0"]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("8L"));
+    assert!(!out.contains("[1]"), "{out}");
+}
+
+#[test]
+fn depth_positional_shorthand() {
+    let d = TempDir::new("depthpos");
+    let f = d.write("a.py", PY);
+    let o = run(&[f.to_str().unwrap(), "2"]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    // Depth 2 shows the function bodies (indented child lines).
+    assert!(out.contains("  [3]"), "{out}");
+}
+
+#[test]
+fn file_literally_named_3_is_a_path_not_depth() {
+    let d = TempDir::new("named3");
+    d.write("3", "hello\nworld\n");
+    // `rrg 3` inside the dir: "3" exists as a file, so it stays a path.
+    let o = run_in(&d.path, &["3"]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("3  unknown  2L"), "{out}");
+    assert!(out.contains("[1]"), "{out}");
+    // And `rrg 3 2` outlines file "3" at depth 2.
+    let o2 = run_in(&d.path, &["3", "2"]);
+    assert_eq!(o2.status.code(), Some(0), "stderr: {}", stderr(&o2));
+}
+
+#[test]
+fn multiple_files_and_directory_walk_sorted() {
+    let d = TempDir::new("multi");
+    d.write("b.py", "b = 1\n");
+    d.write("a.py", "a = 1\n");
+    d.write("sub/c.py", "c = 1\n");
+    let o = run(&[&d.arg("b.py"), &d.arg("a.py")]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    // Input order is kept for explicit files.
+    assert!(out.find("b.py").unwrap() < out.find("a.py").unwrap(), "{out}");
+    // Directory walk is sorted.
+    let o2 = run(&[d.path.to_str().unwrap()]);
+    assert_eq!(o2.status.code(), Some(0));
+    let out2 = stdout(&o2);
+    let pa = out2.find("a.py").unwrap();
+    let pb = out2.find("b.py").unwrap();
+    let pc = out2.find("c.py").unwrap();
+    assert!(pa < pb && pb < pc, "{out2}");
+}
+
+#[test]
+fn directory_walk_respects_gitignore() {
+    let d = TempDir::new("gitignore");
+    d.write(".gitignore", "ignored.py\n");
+    d.write("kept.py", "x = 1\n");
+    d.write("ignored.py", "y = 1\n");
+    let o = run(&[d.path.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("kept.py"), "{out}");
+    assert!(!out.contains("ignored.py"), "{out}");
+}
+
+#[test]
+fn nonexistent_path_errors_but_others_succeed_exit_1() {
+    let d = TempDir::new("missing");
+    let f = d.write("a.py", PY);
+    let o = run(&[f.to_str().unwrap(), "no-such-file.rs"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = stderr(&o);
+    assert!(err.contains("ERROR no-such-file.rs not found"), "{err}");
+    // The good file is still outlined on stdout.
+    assert!(stdout(&o).contains("a.py  python"), "{}", stdout(&o));
+}
+
+#[test]
+fn dangling_symlink_is_an_error_exit_1() {
+    let d = TempDir::new("dangling");
+    let link = d.path.join("broken.py");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("does-not-exist.py", &link).unwrap();
+    let o = run(&[link.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
+}
+
+#[test]
+fn binary_file_skipped_with_notice_exit_0() {
+    let d = TempDir::new("binary");
+    let f = d.write_bytes("a.bin", b"hello\x00world\nmore\n");
+    let o = run(&[f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("NOTICE"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("binary"), "{}", stderr(&o));
+    assert!(!stdout(&o).contains("a.bin"), "{}", stdout(&o));
+}
+
+#[test]
+fn oversized_file_skipped_with_notice() {
+    let d = TempDir::new("oversized");
+    let f = d.write("a.py", "x = 1\n");
+    let o = run(&["--max-file-bytes", "3", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stderr(&o).contains("NOTICE"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("over --max-file-bytes"), "{}", stderr(&o));
+}
+
+#[test]
+fn no_args_is_usage_error_exit_2() {
+    let o = run(&[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("usage"), "{}", stderr(&o));
+}
+
+#[test]
+fn json_output_is_valid_and_carries_tier_and_ids() {
+    let d = TempDir::new("json");
+    let f = d.write("a.py", PY);
+    let o = run(&["--json", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["tier"], "generic");
+    assert_eq!(v["lang"], "python");
+    assert_eq!(v["sections"][0]["id"], 1);
+    assert!(v["hash"].as_str().unwrap().len() == 6);
+    assert!(v["stats"]["total_sections"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn hash_is_deterministic_across_runs() {
+    let d = TempDir::new("hashdet");
+    let f = d.write("a.py", PY);
+    let o1 = run(&[f.to_str().unwrap()]);
+    let o2 = run(&[f.to_str().unwrap()]);
+    let header = |o: &Output| stdout(o).lines().next().unwrap().to_string();
+    assert_eq!(header(&o1), header(&o2));
+}
+
+#[test]
+fn max_tokens_reduces_depth_and_notes_it() {
+    let d = TempDir::new("maxtok");
+    let f = d.write("a.py", PY);
+    let o = run(&["-d", "3", "--max-tokens", "10", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("# depth reduced 3 ->"), "{out}");
+    assert!(out.contains("to fit 10 tokens"), "{out}");
+}
+
+#[test]
+fn stats_go_to_stderr_with_total() {
+    let d = TempDir::new("stats");
+    let f = d.write("a.py", PY);
+    let o = run(&["--stats", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let err = stderr(&o);
+    assert!(err.contains("stats "), "{err}");
+    assert!(err.contains("stats total:"), "{err}");
+    assert!(err.contains("tier=generic"), "{err}");
+    assert!(stdout(&o).contains("[1]"), "{}", stdout(&o));
+}
+
+#[test]
+fn tier_flag_notices_and_falls_back() {
+    let d = TempDir::new("tierflag");
+    let f = d.write("a.py", PY);
+    for tier in ["treesitter", "profile"] {
+        let o = run(&["--tier", tier, f.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(0), "tier {tier}");
+        assert!(stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
+        assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    }
+}
+
+#[test]
+fn lang_override_changes_label() {
+    let d = TempDir::new("lang");
+    let f = d.write("a.txt", "x = 1\n");
+    let o = run(&["--lang", "python", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stdout(&o).contains("python"), "{}", stdout(&o));
+}
+
+#[test]
+fn minified_file_is_one_opaque_section() {
+    let d = TempDir::new("minified");
+    let long = "x".repeat(20_000);
+    let f = d.write("a.js", &long);
+    let o = run(&[f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("minified"), "{out}");
+    assert_eq!(out.matches("[1]").count(), 1, "{out}");
+}
+
+#[test]
+fn crlf_bom_and_invalid_utf8_outline() {
+    let d = TempDir::new("crlf");
+    let f = d.write_bytes("a.txt", b"\xef\xbb\xbfline one\r\nline two\r\nline three\r\n");
+    let o = run(&[f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stdout(&o).contains("line one"), "{}", stdout(&o));
+    // Invalid UTF-8 is decoded lossily, not an error.
+    let g = d.write_bytes("b.txt", b"good line\nbad \xff\xfe bytes\nlast\n");
+    let o2 = run(&[g.to_str().unwrap()]);
+    assert_eq!(o2.status.code(), Some(0));
+    assert!(stdout(&o2).contains("good line"), "{}", stdout(&o2));
+}
+
+// ---------------------------------------------------------------------
+// `get`
+// ---------------------------------------------------------------------
+
+#[test]
+fn get_exact_range_with_line_numbers() {
+    let d = TempDir::new("get1");
+    let f = d.write("a.py", PY);
+    // [2] is `def foo():` L3-5 (see outline: ids 1=import, 2=foo).
+    let o = run(&["get", f.to_str().unwrap(), "2"]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("---"), "{out}");
+    assert!(out.contains("3 | def foo():"), "{out}");
+    assert!(out.contains("5 |     return x"), "{out}");
+    assert!(!out.contains("1 |"), "{out}");
+}
+
+#[test]
+fn get_raw_removes_prefixes_and_context_adds_lines() {
+    let d = TempDir::new("getraw");
+    let f = d.write("a.py", PY);
+    let o = run(&["get", "--raw", f.to_str().unwrap(), "2"]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("def foo():"), "{out}");
+    assert!(!out.contains(" | "), "{out}");
+    let o2 = run(&["get", "--context", "1", f.to_str().unwrap(), "2"]);
+    assert_eq!(o2.status.code(), Some(0));
+    let out2 = stdout(&o2);
+    // One line before (blank L2) and one after (blank L6).
+    assert!(out2.contains("2 |"), "{out2}");
+    assert!(out2.contains("6 |"), "{out2}");
+}
+
+#[test]
+fn get_multiple_ids_in_order_and_descendant_inclusive() {
+    let d = TempDir::new("getmulti");
+    let f = d.write("a.py", PY);
+    // ids: 2 = def foo (L3-5), 4 = def bar (L7-8); ask in reverse order.
+    let o = run(&["get", f.to_str().unwrap(), "4", "2"]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    let pbar = out.find("def bar():").unwrap();
+    let pfoo = out.find("def foo():").unwrap();
+    assert!(pbar < pfoo, "{out}");
+    // Descendant-inclusive: fetching foo also returns its body lines.
+    assert!(out.contains("return x"), "{out}");
+    assert_eq!(out.matches("--- ").count(), 2, "{out}");
+}
+
+#[test]
+fn get_unknown_id_errors_with_valid_range_exit_1() {
+    let d = TempDir::new("getbad");
+    let f = d.write("a.py", PY);
+    let o = run(&["get", f.to_str().unwrap(), "99"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = stderr(&o);
+    assert!(err.contains("id 99 not found"), "{err}");
+    assert!(err.contains("valid ids: 1-"), "{err}");
+    // A good id alongside a bad one still prints, exit stays 1.
+    let o2 = run(&["get", f.to_str().unwrap(), "2", "99"]);
+    assert_eq!(o2.status.code(), Some(1));
+    assert!(stdout(&o2).contains("def foo():"), "{}", stdout(&o2));
+}
+
+#[test]
+fn get_path_hash_id_parsing() {
+    let d = TempDir::new("gethashid");
+    let f = d.write("a.py", PY);
+    let arg = format!("{}#2", f.to_str().unwrap());
+    let o = run(&["get", &arg]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert!(stdout(&o).contains("def foo():"), "{}", stdout(&o));
+}
+
+#[test]
+fn get_stale_hash_warns_but_still_prints() {
+    let d = TempDir::new("getstale");
+    let f = d.write("a.py", PY);
+    let o = run(&["get", "--hash", "000000", f.to_str().unwrap(), "2"]);
+    assert_eq!(o.status.code(), Some(0));
+    let err = stderr(&o);
+    assert!(err.contains("hash mismatch"), "{err}");
+    assert!(err.contains("ids may be stale"), "{err}");
+    assert!(stdout(&o).contains("def foo():"), "{}", stdout(&o));
+    // Matching hash: no warning.
+    let header = stdout(&run(&[f.to_str().unwrap()]));
+    let hash = header
+        .lines()
+        .next()
+        .unwrap()
+        .rsplit('@')
+        .next()
+        .unwrap()
+        .to_string();
+    let o2 = run(&["get", "--hash", &hash, f.to_str().unwrap(), "2"]);
+    assert_eq!(o2.status.code(), Some(0));
+    assert!(!stderr(&o2).contains("hash mismatch"), "{}", stderr(&o2));
+}
+
+#[test]
+fn get_missing_file_exit_1() {
+    let o = run(&["get", "no-such.py", "1"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
+}
+
+#[test]
+fn broken_pipe_exits_quietly_not_panic() {
+    use std::io::{BufRead, BufReader};
+    let d = TempDir::new("pipe");
+    let mut big = String::new();
+    for i in 0..2000 {
+        big.push_str(&format!("fn f{i}() {{}}\n\n"));
+    }
+    let f = d.write("a.rs", &big);
+    let mut child = Command::new(rrg_bin())
+        .args([f.to_str().unwrap(), "2"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Read one line, then close the pipe: the child must exit
+    // quietly (0), not panic on EPIPE (101).
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("tier=generic"));
+    drop(reader);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "exit was {status:?}");
+}
+
+#[test]
+fn outline_fixtures_do_not_error() {
+    // Every shipped fixture outlines with exit 0 and a header.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "fixtures/rust/sample.rs",
+        "fixtures/python/sample.py",
+        "fixtures/markdown/sample.md",
+        "fixtures/yaml/sample.yaml",
+        "fixtures/toml/sample.toml",
+        "fixtures/json/sample.json",
+        "fixtures/text/sample.txt",
+        "fixtures/makefile/Makefile",
+    ] {
+        let p = manifest.join(rel);
+        let o = run(&[p.to_str().unwrap(), "2"]);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", stderr(&o));
+        assert!(stdout(&o).contains("[1]"), "{rel}: {}", stdout(&o));
+    }
+}

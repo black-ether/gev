@@ -1,0 +1,586 @@
+//! Shared rules used by every tier (P2 reuses these; they live here,
+//! not buried inside tier3).
+//!
+//! * Deterministic content hash (FNV-1a — std's DefaultHasher is
+//!   randomly seeded per process and must never be used for `@hash`).
+//! * Line normalization (BOM, CRLF, lone CR), Unicode-safe truncation.
+//! * Comment handling: line markers per language, first-sentence
+//!   extraction, license-header recognition.
+//! * Tree post-processing: oversized-leaf splitting, tiny-run merging.
+//! * Tree verification: range invariants + the partition guarantee
+//!   (see ASSUMPTIONS.md for the header/trailer refinement).
+//! * Folding: hidden-descendant counts for a depth limit.
+
+use crate::model::Section;
+
+/// FNV-1a 64-bit hash, first 6 hex chars. Deterministic across runs
+/// and processes (unlike `std::collections::hash_map::DefaultHasher`,
+/// which is randomly seeded per process).
+pub fn fnv1a_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")[..6].to_string()
+}
+
+/// Normalize file text into lines: strip a leading BOM, unify CRLF
+/// and lone CR to LF, split. A trailing newline does not create a
+/// phantom empty line (`"a\n"` -> `["a"]`). Empty text -> no lines.
+pub fn normalize_lines(text: &str) -> Vec<String> {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let owned;
+    let unified: &str = if stripped.contains('\r') {
+        owned = stripped.replace("\r\n", "\n").replace('\r', "\n");
+        &owned
+    } else {
+        stripped
+    };
+    unified.lines().map(|l| l.to_string()).collect()
+}
+
+/// True when the line is empty or whitespace-only.
+pub fn is_blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
+/// Collapse every run of whitespace to a single space and trim.
+pub fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Truncate to at most `max` Unicode scalar values, appending `…`
+/// when truncated. Never cuts mid-character (works on `chars()`, so
+/// CJK, emoji and combining marks are safe).
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// First sentence of a comment text: up to and including the first
+/// `.`, `!` or `?` that is followed by whitespace or end-of-text.
+/// When there is no sentence terminator, the whole (trimmed) text.
+pub fn first_sentence(text: &str) -> String {
+    let text = normalize_ws(text);
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if (c == '.' || c == '!' || c == '?')
+            && (i + 1 == chars.len() || chars[i + 1].is_whitespace())
+        {
+            return chars[..=i].iter().collect();
+        }
+    }
+    text
+}
+
+/// Visual indent width of a line's leading whitespace: spaces count 1,
+/// tabs advance to the next multiple of 4.
+pub fn indent_of(line: &str) -> usize {
+    let mut col = 0;
+    for c in line.chars() {
+        match c {
+            ' ' => col += 1,
+            '\t' => col = (col / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    col
+}
+
+/// Line-comment markers for a language id. Languages with only block
+/// comments (HTML, Markdown) return an empty list. Unknown languages
+/// accept both `#` and `//`.
+pub fn line_comment_markers(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "python" | "ruby" | "perl" | "r" | "shell" | "yaml" | "toml" | "make" | "dockerfile"
+        | "cmake" | "ini" | "elixir" => &["#"],
+        "rust" | "javascript" | "typescript" | "go" | "c" | "cpp" | "java" | "csharp"
+        | "swift" | "kotlin" | "scala" | "zig" | "dart" | "css" | "php" => &["//"],
+        "haskell" | "lua" | "sql" => &["--"],
+        "clojure" => &[";"],
+        "erlang" => &["%"],
+        "html" | "xml" | "markdown" | "json" | "text" => &[],
+        _ => &["#", "//"],
+    }
+}
+
+/// If `line` is a comment line, return its comment text (markers and
+/// surrounding decoration stripped). Handles `//`, `///`, `//!`, `#`,
+/// `--`, `;`, `%`, and one-line `/* ... */` / `<!-- ... -->` blocks.
+/// Returns `None` for non-comment lines.
+pub fn strip_comment(line: &str, markers: &[&str]) -> Option<String> {
+    let t = line.trim();
+    // One-line block comments.
+    if t.starts_with("/*") && t.ends_with("*/") && t.len() >= 4 {
+        let inner = &t[2..t.len() - 2];
+        return Some(normalize_ws(inner.trim_matches(|c| c == '*' || c == ' ')));
+    }
+    if t.starts_with("<!--") && t.ends_with("-->") && t.len() >= 7 {
+        let inner = &t[4..t.len() - 3];
+        return Some(normalize_ws(inner));
+    }
+    for m in markers {
+        if let Some(rest) = t.strip_prefix(m) {
+            // `/// foo`, `//! foo`, `## foo`: strip repeated marker chars.
+            let rest = rest.trim_start_matches(|c| c == '/' || c == '#' || c == '-' || c == '!' || c == '*' || c == ';' || c == '%');
+            return Some(normalize_ws(rest));
+        }
+    }
+    None
+}
+
+/// True when the line is a comment line for the language.
+pub fn is_comment_line(line: &str, lang: &str) -> bool {
+    strip_comment(line, line_comment_markers(lang)).is_some()
+}
+
+/// First sentence of a comment block (already-stripped texts joined).
+/// `None` when the block is empty.
+pub fn comment_block_sentence(texts: &[String]) -> Option<String> {
+    let joined = normalize_ws(&texts.join(" "));
+    if joined.is_empty() {
+        None
+    } else {
+        Some(first_sentence(&joined))
+    }
+}
+
+/// True when a comment block looks like a license/copyright header.
+/// Such headers are never used as a section description (spec) and
+/// are kept as their own `header` leaf instead of attaching.
+pub fn looks_like_license(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("license") || lower.contains("copyright") || lower.contains("spdx")
+}
+
+/// Heuristic: does this line look like code rather than prose?
+/// Used only by the generic tier for the `code` vs `text` kind label.
+pub fn looks_like_code_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    for kw in [
+        "fn ", "def ", "class ", "import ", "use ", "let ", "const ", "var ", "return ",
+        "if ", "for ", "while ", "pub ", "struct ", "enum ", "impl ", "type ", "package ",
+        "func ", "func\t", "export ", "from ", "require(", "include ", "#include",
+    ] {
+        if t.starts_with(kw) {
+            return true;
+        }
+    }
+    if t.ends_with(';') || t.ends_with('{') || t.ends_with('}') || t.ends_with(':') {
+        return true;
+    }
+    t.contains(" = ") || t.contains("->") || t.contains("=>") || t.contains("::")
+}
+
+/// True when a line closes (or continues) a block at its own indent:
+/// `}`, `)`, `]`, `end`, `else`, `elif`, `except`, `finally`, `case`,
+/// `default`, `done`, `fi`, `esac`. Used by the generic tier's indent
+/// tree to attach trailing closers to their block.
+pub fn is_closer_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let first = t.chars().next().unwrap();
+    if first == '}' || first == ')' || first == ']' {
+        return true;
+    }
+    let word = t.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    matches!(
+        word,
+        "end" | "else" | "elif" | "except" | "finally" | "case" | "default" | "done" | "fi" | "esac"
+    )
+}
+
+/// Estimate tokens as characters / 4 (spec estimate).
+pub fn estimate_tokens(text: &str) -> usize {
+    text.chars().count() / 4
+}
+
+// ---------------------------------------------------------------------
+// Tree post-processing (split oversized leaves, merge tiny runs).
+// ---------------------------------------------------------------------
+
+/// Counts returned by [`postprocess`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PostCounts {
+    /// Number of `part k/n` sections created by splitting.
+    pub splits: usize,
+    /// Number of groups formed by merging tiny one-line runs.
+    pub merges: usize,
+}
+
+/// Apply the shared post-processing rules to a freshly built tree:
+/// split oversized leaves, then merge tiny same-kind one-line runs.
+/// `lines` is the file's normalized lines (for part descriptions).
+/// `max_section_lines` is clamped to >= 1, `merge_run_min` to >= 2.
+pub fn postprocess(
+    sections: &mut Vec<Section>,
+    lines: &[String],
+    max_section_lines: usize,
+    merge_run_min: usize,
+) -> PostCounts {
+    let max_lines = max_section_lines.max(1);
+    let merge_min = merge_run_min.max(2);
+    let mut counts = PostCounts::default();
+    split_sections(sections, lines, max_lines, &mut counts);
+    merge_sections(sections, merge_min, &mut counts);
+    counts
+}
+
+fn split_sections(
+    sections: &mut Vec<Section>,
+    lines: &[String],
+    max_lines: usize,
+    counts: &mut PostCounts,
+) {
+    for s in sections.iter_mut() {
+        split_sections(&mut s.children, lines, max_lines, counts);
+        if s.is_leaf() && s.line_count() > max_lines {
+            let len = s.line_count();
+            let n = len.div_ceil(max_lines);
+            // Near-equal chunks, each <= max_lines.
+            let base = len / n;
+            let rem = len % n;
+            let mut parts = Vec::with_capacity(n);
+            let mut cur = s.start_line;
+            for k in 1..=n {
+                let size = base + if k <= rem { 1 } else { 0 };
+                let end = cur + size - 1;
+                let desc = lines
+                    .get(cur - 1..end)
+                    .and_then(|chunk| {
+                        chunk
+                            .iter()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| normalize_ws(l))
+                    })
+                    .unwrap_or_else(|| s.description.clone());
+                let mut part = Section::new(0, &format!("part {k}/{n}"), &desc, cur, end);
+                part.synthetic = true;
+                parts.push(part);
+                cur = end + 1;
+            }
+            counts.splits += n;
+            s.children = parts;
+        }
+    }
+}
+
+/// Kinds whose one-line leaves may merge into `kind (N items)` groups.
+/// Headings, minified sections and license headers never merge.
+fn mergeable_kind(kind: &str) -> bool {
+    matches!(kind, "text" | "code" | "comment")
+}
+
+fn merge_sections(sections: &mut Vec<Section>, merge_min: usize, counts: &mut PostCounts) {
+    for s in sections.iter_mut() {
+        merge_sections(&mut s.children, merge_min, counts);
+    }
+    let mut i = 0;
+    while i < sections.len() {
+        let s = &sections[i];
+        if !s.is_leaf() || s.start_line != s.end_line || !mergeable_kind(&s.kind) {
+            i += 1;
+            continue;
+        }
+        let kind = s.kind.clone();
+        let mut j = i + 1;
+        while j < sections.len() {
+            let t = &sections[j];
+            if t.is_leaf() && t.start_line == t.end_line && t.kind == kind {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let run = j - i;
+        if run >= merge_min {
+            let first = &sections[i];
+            let last = &sections[j - 1];
+            let mut merged = Section::new(
+                0,
+                &format!("{kind} ({run} items)"),
+                &first.description.clone(),
+                first.start_line,
+                last.end_line,
+            );
+            merged.comment.clone_from(&first.comment);
+            merged.synthetic = true;
+            merged.gap = sections[i..j].iter().all(|s| s.gap);
+            counts.merges += 1;
+            sections.splice(i..j, [merged]);
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tree verification.
+// ---------------------------------------------------------------------
+
+/// Verify range + partition invariants for a finalized tree:
+/// * every section range is 1-based inclusive inside `[1, total_lines]`
+///   with `start <= end`;
+/// * children are sorted, non-overlapping, nested inside the parent;
+/// * every non-blank line is covered exactly once — by a leaf section,
+///   or as a header/trailer line of the nearest ancestor section
+///   (lines inside a section's range but in no child's range);
+/// * blank lines are covered at most once.
+/// Returns `Err(message)` on the first violation.
+pub fn verify_tree(sections: &[Section], total_lines: usize, lines: &[String]) -> Result<(), String> {
+    if total_lines == 0 {
+        if sections.is_empty() {
+            return Ok(());
+        }
+        return Err("non-empty tree for an empty file".to_string());
+    }
+    let mut cover = vec![0u32; total_lines + 1];
+    fn walk(
+        sections: &[Section],
+        total_lines: usize,
+        cover: &mut [u32],
+        parent: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        let mut prev_end: Option<usize> = None;
+        for s in sections {
+            if s.start_line == 0 || s.end_line == 0 {
+                return Err(format!("section [{}] has a 0 line number", s.id));
+            }
+            if s.start_line > s.end_line {
+                return Err(format!(
+                    "section [{}] has inverted range L{}-{}",
+                    s.id, s.start_line, s.end_line
+                ));
+            }
+            if s.end_line > total_lines {
+                return Err(format!(
+                    "section [{}] ends at L{} beyond file end L{}",
+                    s.id, s.end_line, total_lines
+                ));
+            }
+            if let Some((ps, pe)) = parent {
+                if s.start_line < ps || s.end_line > pe {
+                    return Err(format!(
+                        "section [{}] L{}-{} escapes parent L{}-{}",
+                        s.id, s.start_line, s.end_line, ps, pe
+                    ));
+                }
+            }
+            if let Some(pe) = prev_end {
+                if s.start_line <= pe {
+                    return Err(format!(
+                        "sibling sections overlap near L{}",
+                        s.start_line
+                    ));
+                }
+            }
+            prev_end = Some(s.end_line);
+            // Lines in this section's range but in no child's range are
+            // this section's own (header/trailer) lines.
+            for line in s.start_line..=s.end_line {
+                let in_child = s.children.iter().any(|c| line >= c.start_line && line <= c.end_line);
+                if !in_child {
+                    cover[line] += 1;
+                }
+            }
+            walk(&s.children, total_lines, cover, Some((s.start_line, s.end_line)))?;
+        }
+        Ok(())
+    }
+    walk(sections, total_lines, &mut cover, None)?;
+    for (idx, line) in lines.iter().enumerate() {
+        let n = idx + 1;
+        if !is_blank(line) {
+            if cover[n] != 1 {
+                return Err(format!(
+                    "non-blank line L{n} is covered {} times (expected exactly once)",
+                    cover[n]
+                ));
+            }
+        } else if cover[n] > 1 {
+            return Err(format!("blank line L{n} is covered {} times", cover[n]));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Folding.
+// ---------------------------------------------------------------------
+
+/// Set `hidden_descendants` on every section for a depth limit:
+/// a shown section's hidden count is the number of descendants
+/// deeper than `depth_limit` (top-level sections are depth 1).
+/// `depth_limit == 0` hides everything below the header.
+pub fn compute_hidden_counts(sections: &mut [Section], depth_limit: usize) {
+    fn hidden_for(node: &mut Section, depth: usize, limit: usize) -> usize {
+        let mut total = 0;
+        let mut hidden = 0;
+        for child in node.children.iter_mut() {
+            let child_total = hidden_for(child, depth + 1, limit);
+            total += 1 + child_total;
+            if depth + 1 > limit {
+                hidden += 1 + child_total;
+            } else {
+                hidden += child.hidden_descendants;
+            }
+        }
+        node.hidden_descendants = hidden;
+        total
+    }
+    for s in sections.iter_mut() {
+        hidden_for(s, 1, depth_limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::assign_ids;
+
+    fn leaf(kind: &str, start: usize, end: usize) -> Section {
+        Section::new(0, kind, "x", start, end)
+    }
+
+    #[test]
+    fn fnv_hash_is_deterministic() {
+        let a = fnv1a_hex(b"hello world");
+        let b = fnv1a_hex(b"hello world");
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 6);
+        assert_ne!(a, fnv1a_hex(b"hello worle"));
+    }
+
+    #[test]
+    fn normalize_lines_handles_bom_crlf_and_lone_cr() {
+        let lines = normalize_lines("\u{feff}a\r\nb\rc\n");
+        assert_eq!(lines, vec!["a", "b", "c"]);
+        assert!(normalize_lines("").is_empty());
+        assert_eq!(normalize_lines("a\n"), vec!["a"]);
+    }
+
+    #[test]
+    fn truncate_is_unicode_safe() {
+        // CJK (3 bytes each), emoji, combining mark.
+        let s = "你好世界🎉éx";
+        assert_eq!(truncate(s, 3), "你好世…");
+        assert_eq!(truncate(s, 100), s);
+        // Never splits a multi-byte char: every char boundary is kept.
+        let t = truncate("🎉🎉🎉", 2);
+        assert_eq!(t, "🎉🎉…");
+        assert_eq!(t.chars().count(), 3);
+    }
+
+    #[test]
+    fn first_sentence_rules() {
+        assert_eq!(first_sentence("Hello world. More text."), "Hello world.");
+        assert_eq!(first_sentence("No terminator here"), "No terminator here");
+        assert_eq!(first_sentence("Wow! Really? Yes."), "Wow!");
+        assert_eq!(first_sentence("Version 2.0 released today."), "Version 2.0 released today.");
+    }
+
+    #[test]
+    fn strip_comment_variants() {
+        assert_eq!(strip_comment("// hello", &["//"]), Some("hello".to_string()));
+        assert_eq!(strip_comment("/// doc text", &["//"]), Some("doc text".to_string()));
+        assert_eq!(strip_comment("//! module docs", &["//"]), Some("module docs".to_string()));
+        assert_eq!(strip_comment("# comment", &["#"]), Some("comment".to_string()));
+        assert_eq!(strip_comment("/* block */", &["//"]), Some("block".to_string()));
+        assert_eq!(strip_comment("let x = 1;", &["//"]), None);
+    }
+
+    #[test]
+    fn split_oversized_leaf_creates_parts() {
+        let lines: Vec<String> = (0..320).map(|i| format!("line {i}")).collect();
+        let mut sections = vec![leaf("code", 1, 320)];
+        let counts = postprocess(&mut sections, &lines, 150, 4);
+        assert_eq!(counts.splits, 3);
+        assert_eq!(sections[0].children.len(), 3);
+        assert_eq!(sections[0].children[0].kind, "part 1/3");
+        assert_eq!(sections[0].children[2].kind, "part 3/3");
+        assert!(sections[0].children.iter().all(|p| p.line_count() <= 150));
+        assert!(sections[0].children.iter().all(|p| p.synthetic));
+    }
+
+    #[test]
+    fn merge_tiny_runs() {
+        let lines: Vec<String> = (0..6).map(|i| format!("line {i}")).collect();
+        let mut sections: Vec<Section> = (0..6).map(|i| leaf("code", i + 1, i + 1)).collect();
+        let counts = postprocess(&mut sections, &lines, 150, 4);
+        assert_eq!(counts.merges, 1);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].kind, "code (6 items)");
+        assert_eq!((sections[0].start_line, sections[0].end_line), (1, 6));
+    }
+
+    #[test]
+    fn merge_requires_min_run_and_same_kind() {
+        let lines: Vec<String> = (0..3).map(|i| format!("line {i}")).collect();
+        let mut sections: Vec<Section> = (0..3).map(|i| leaf("code", i + 1, i + 1)).collect();
+        let counts = postprocess(&mut sections, &lines, 150, 4);
+        assert_eq!(counts.merges, 0);
+        assert_eq!(sections.len(), 3);
+    }
+
+    #[test]
+    fn verify_tree_accepts_nested_with_header_lines() {
+        // Parent L1-5, child L2-3: L1/L4-5 are the parent's own lines.
+        let mut parent = leaf("fn", 1, 5);
+        parent.children = vec![leaf("code", 2, 3)];
+        let sections = vec![parent];
+        let lines: Vec<String> = (0..5).map(|i| format!("line {i}")).collect();
+        assert!(verify_tree(&sections, 5, &lines).is_ok());
+    }
+
+    #[test]
+    fn verify_tree_rejects_uncovered_line() {
+        let sections = vec![leaf("code", 1, 2)];
+        let lines: Vec<String> = (0..4).map(|i| format!("line {i}")).collect();
+        assert!(verify_tree(&sections, 4, &lines).is_err());
+    }
+
+    #[test]
+    fn verify_tree_rejects_overlapping_siblings() {
+        let sections = vec![leaf("code", 1, 3), leaf("code", 3, 5)];
+        let lines: Vec<String> = (0..5).map(|i| format!("line {i}")).collect();
+        assert!(verify_tree(&sections, 5, &lines).is_err());
+    }
+
+    #[test]
+    fn hidden_counts_fold_at_limit() {
+        let mut root = leaf("fn", 1, 10);
+        let mut child = leaf("code", 2, 9);
+        child.children = vec![leaf("code", 3, 4), leaf("code", 5, 6)];
+        root.children = vec![child];
+        let mut sections = vec![root];
+        assign_ids(&mut sections);
+        compute_hidden_counts(&mut sections, 1);
+        assert_eq!(sections[0].hidden_descendants, 3);
+        compute_hidden_counts(&mut sections, 2);
+        assert_eq!(sections[0].hidden_descendants, 2);
+        assert_eq!(sections[0].children[0].hidden_descendants, 2);
+        compute_hidden_counts(&mut sections, 3);
+        assert_eq!(sections[0].hidden_descendants, 0);
+    }
+
+    #[test]
+    fn id_assignment_is_preorder_from_one() {
+        let mut root = leaf("a", 1, 10);
+        root.children = vec![leaf("b", 2, 3), leaf("c", 4, 5)];
+        let mut sections = vec![root, leaf("d", 6, 7)];
+        assign_ids(&mut sections);
+        assert_eq!(sections[0].id, 1);
+        assert_eq!(sections[0].children[0].id, 2);
+        assert_eq!(sections[0].children[1].id, 3);
+        assert_eq!(sections[1].id, 4);
+    }
+}

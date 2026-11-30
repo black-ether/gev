@@ -3,25 +3,379 @@
 //! Text outline format (spec):
 //! ```text
 //! src/parser.rs  rust  412L  tier=treesitter  @9f3a1c
-//! [1] imports  L1-12
-//! [2] struct Parser  L14-30   // Recursive-descent parser state.
+//! [1] imports                                   L1-12
+//! [2] struct Parser                             L14-30   // Recursive-descent parser state.
+//!   [4] fn new(src: &str) -> Self               L33-41
 //! ```
 //! Two-space indent per nesting level; `(+N)` marks hidden descendants
-//! when folded. `get` prints `  42 | code` lines (`--raw` removes prefixes).
-//!
-//! P0: stub. P1 implements rendering (and the depth folding / `(+N)`
-//! accounting that depends on the complete pre-order ids in `model`).
+//! when folded by the depth limit. The left part (`[id] kind desc`)
+//! is padded to 46 columns so the `L…` ranges align; longer lines get
+//! a single space before the range. `get` prints `  42 | code` lines
+//! (`--raw` removes prefixes).
 
-use crate::model::FileOutline;
+use std::collections::HashMap;
 
-/// Render one file's outline as text at the given depth.
-pub fn render_outline_text(_outline: &FileOutline, _depth: usize) -> String {
-    // TODO(P1)
-    String::new()
+use serde_json::{json, Value};
+
+use crate::model::{FileOutline, Section, Stats};
+use crate::rules::{compute_hidden_counts, estimate_tokens, truncate};
+
+/// Width of the left part (`indent + [id] + kind + description`)
+/// before the `L…` range column.
+pub const RANGE_COLUMN: usize = 46;
+
+/// Rendering options shared by text and JSON output.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderOpts {
+    /// Maximum outline depth (0 = file header only).
+    pub depth: usize,
+    /// Maximum signature/description length (Unicode scalars).
+    pub sig_len: usize,
+    /// Maximum attached-comment length (Unicode scalars).
+    pub comment_len: usize,
+    /// Auto-reduce depth so the outline fits within N tokens.
+    pub max_tokens: Option<usize>,
 }
 
-/// Render one file's outline as JSON.
-pub fn render_outline_json(_outline: &FileOutline) -> String {
-    // TODO(P1)
-    String::new()
+/// Result of rendering one file's outline as text.
+#[derive(Debug, Clone)]
+pub struct RenderedText {
+    /// Full text (including the `# depth reduced …` note when reduced).
+    pub text: String,
+    /// Depth actually used (may be below the requested depth).
+    pub depth_used: usize,
+    /// `(requested, used)` when the depth was reduced, else `None`.
+    pub reduced: Option<(usize, usize)>,
+}
+
+/// Header line for one file:
+/// `src/parser.rs  rust  412L  tier=treesitter  @9f3a1c`.
+pub fn render_header(outline: &FileOutline) -> String {
+    format!(
+        "{}  {}  {}L  tier={}  @{}",
+        outline.path,
+        outline.lang,
+        outline.total_lines,
+        outline.tier.label(),
+        outline.hash
+    )
+}
+
+/// Compute hidden-descendant counts for every section id at a depth
+/// limit, without mutating the outline.
+fn hidden_map(sections: &[Section], depth_limit: usize) -> HashMap<usize, usize> {
+    let mut cloned: Vec<Section> = sections.to_vec();
+    compute_hidden_counts(&mut cloned, depth_limit);
+    let mut map = HashMap::new();
+    fn walk(sections: &[Section], map: &mut HashMap<usize, usize>) {
+        for s in sections {
+            map.insert(s.id, s.hidden_descendants);
+            walk(&s.children, map);
+        }
+    }
+    walk(&cloned, &mut map);
+    map
+}
+
+/// Render one file's outline as text at a fixed depth (no
+/// max-tokens reduction). Always ends with a trailing newline.
+fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> String {
+    let mut out = String::new();
+    out.push_str(&render_header(outline));
+    out.push('\n');
+    if depth == 0 {
+        return out;
+    }
+    let hidden = hidden_map(&outline.sections, depth);
+    render_sections(&outline.sections, 1, depth, opts, &hidden, &mut out);
+    out
+}
+
+fn render_sections(
+    sections: &[Section],
+    depth: usize,
+    depth_limit: usize,
+    opts: &RenderOpts,
+    hidden: &HashMap<usize, usize>,
+    out: &mut String,
+) {
+    for s in sections {
+        if depth > depth_limit {
+            continue;
+        }
+        let indent = "  ".repeat(depth - 1);
+        let desc = truncate(&s.description, opts.sig_len);
+        let left = format!("{}[{}] {} {}", indent, s.id, s.kind, desc);
+        let left_width = left.chars().count();
+        let mut line = if left_width < RANGE_COLUMN {
+            format!("{}{}", left, " ".repeat(RANGE_COLUMN - left_width))
+        } else {
+            format!("{left} ")
+        };
+        if s.start_line == s.end_line {
+            line.push_str(&format!("L{}", s.start_line));
+        } else {
+            line.push_str(&format!("L{}-{}", s.start_line, s.end_line));
+        }
+        if let Some(&h) = hidden.get(&s.id) {
+            if h > 0 {
+                line.push_str(&format!(" (+{h})"));
+            }
+        }
+        if let Some(c) = &s.comment {
+            line.push_str(&format!("   // {}", truncate(c, opts.comment_len)));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        render_sections(&s.children, depth + 1, depth_limit, opts, hidden, out);
+    }
+}
+
+/// Render one file's outline as text, reducing depth automatically
+/// when `--max-tokens` would otherwise be exceeded. The reduction
+/// note (`# depth reduced 3 -> 1 to fit 800 tokens`) is the first
+/// line of the output when it happens.
+pub fn render_outline_text(outline: &FileOutline, opts: &RenderOpts) -> RenderedText {
+    let mut depth_used = opts.depth;
+    let mut text = render_at_depth(outline, depth_used, opts);
+    if let Some(max) = opts.max_tokens {
+        while estimate_tokens(&text) > max && depth_used > 0 {
+            depth_used -= 1;
+            text = render_at_depth(outline, depth_used, opts);
+        }
+        if depth_used < opts.depth {
+            let note = format!(
+                "# depth reduced {} -> {} to fit {} tokens\n",
+                opts.depth, depth_used, max
+            );
+            return RenderedText {
+                text: note + &text,
+                depth_used,
+                reduced: Some((opts.depth, depth_used)),
+            };
+        }
+    }
+    RenderedText { text, depth_used, reduced: None }
+}
+
+/// Prune a section tree to `depth_used` (top-level depth 1) and set
+/// hidden-descendant counts for the pruned view. Used for JSON.
+fn prune_for_json(sections: &[Section], depth_used: usize) -> Vec<Section> {
+    let mut cloned: Vec<Section> = sections.to_vec();
+    compute_hidden_counts(&mut cloned, depth_used);
+    fn prune(sections: Vec<Section>, depth: usize, limit: usize) -> Vec<Section> {
+        sections
+            .into_iter()
+            .filter(|_| depth <= limit)
+            .map(|mut s| {
+                if depth >= limit {
+                    s.children = Vec::new();
+                } else {
+                    s.children = prune(s.children, depth + 1, limit);
+                }
+                s
+            })
+            .collect()
+    }
+    prune(cloned, 1, depth_used)
+}
+
+fn section_json(s: &Section) -> Value {
+    json!({
+        "id": s.id,
+        "kind": s.kind,
+        "description": s.description,
+        "start_line": s.start_line,
+        "end_line": s.end_line,
+        "comment": s.comment,
+        "synthetic": s.synthetic,
+        "hidden_descendants": s.hidden_descendants,
+        "children": s.children.iter().map(section_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Render one file's outline as a single-line JSON object: header
+/// fields, the section tree pruned to `depth_used` (full tree when
+/// the requested depth covers it), and stats. Descriptions and
+/// comments are full (untruncated) here — machines truncate.
+/// `depth_note` is `Some("reduced 3 -> 1 to fit 800 tokens")` when
+/// max-tokens reduction applied.
+pub fn render_outline_json(
+    outline: &FileOutline,
+    depth_used: usize,
+    depth_requested: usize,
+    depth_note: Option<String>,
+) -> String {
+    let mut obj = json!({
+        "path": outline.path,
+        "lang": outline.lang,
+        "tier": outline.tier.label(),
+        "hash": outline.hash,
+        "total_lines": outline.total_lines,
+        "depth_requested": depth_requested,
+        "depth_used": depth_used,
+        "sections": prune_for_json(&outline.sections, depth_used)
+            .iter()
+            .map(section_json)
+            .collect::<Vec<_>>(),
+        "stats": outline.stats,
+    });
+    if let Some(note) = depth_note {
+        obj["depth_note"] = Value::String(note);
+    }
+    serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// One per-file stats line for stderr:
+/// `stats path: synthetic_gap=12.5% sections=23 depths=[5,12,6] …`
+pub fn render_stats_line(path: &str, stats: &Stats) -> String {
+    let depths = stats
+        .sections_by_depth
+        .iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "stats {path}: synthetic_gap={:.1}% sections={} depths=[{depths}] median_len={:.1} max_len={} splits={} merges={} tier={} error_regions={:.1}% parse={:.1}ms",
+        stats.synthetic_gap_line_share * 100.0,
+        stats.total_sections,
+        stats.median_section_len,
+        stats.max_section_len,
+        stats.splits,
+        stats.merges,
+        stats.tier.label(),
+        stats.error_region_line_share * 100.0,
+        stats.parse_time_ms,
+    )
+}
+
+/// Run-total stats line for stderr. The median is the median of the
+/// per-file medians (see `Stats::aggregate`).
+pub fn render_stats_total(stats: &Stats) -> String {
+    render_stats_line("total", stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{assign_ids, FileOutline, Section, Stats, Tier};
+
+    fn sample_outline() -> FileOutline {
+        let mut root = Section::new(0, "fn", "fn main() {", 1, 10);
+        let mut child = Section::new(0, "code", "let x = 1;", 2, 3);
+        child.children = vec![Section::new(0, "code", "nested", 3, 3)];
+        root.children = vec![child];
+        let mut sections = vec![root, Section::new(0, "fn", "fn other() {}", 11, 11)];
+        assign_ids(&mut sections);
+        FileOutline {
+            path: "src/main.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: 11,
+            tier: Tier::Generic,
+            hash: "9f3a1c".to_string(),
+            sections,
+            stats: Stats::default(),
+        }
+    }
+
+    fn opts(depth: usize) -> RenderOpts {
+        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None }
+    }
+
+    #[test]
+    fn text_header_and_depth_folding() {
+        let o = sample_outline();
+        let r = render_outline_text(&o, &opts(1));
+        assert!(r.text.starts_with("src/main.rs  rust  11L  tier=generic  @9f3a1c\n"));
+        // Depth 1: both top-level sections, first folded with (+2).
+        assert!(r.text.contains("[1] fn fn main() {"));
+        assert!(r.text.contains("(+2)"));
+        assert!(r.text.contains("[4] fn fn other() {}"));
+        assert!(!r.text.contains("let x = 1;"));
+        let r2 = render_outline_text(&o, &opts(2));
+        assert!(r2.text.contains("  [2] code let x = 1;"));
+        assert!(r2.text.contains("(+1)"));
+        assert!(!r2.text.contains("nested"));
+        let r3 = render_outline_text(&o, &opts(3));
+        assert!(r3.text.contains("nested"));
+        assert!(!r3.text.contains("(+"));
+    }
+
+    #[test]
+    fn depth_zero_is_header_only() {
+        let o = sample_outline();
+        let r = render_outline_text(&o, &opts(0));
+        assert_eq!(r.text, "src/main.rs  rust  11L  tier=generic  @9f3a1c\n");
+    }
+
+    #[test]
+    fn ids_stable_across_depths() {
+        // Same ids at every depth: ids come from the complete tree.
+        let o = sample_outline();
+        let r1 = render_outline_text(&o, &opts(1));
+        let r3 = render_outline_text(&o, &opts(3));
+        for id in ["[1]", "[2]", "[3]", "[4]"] {
+            assert!(r3.text.contains(id), "depth 3 missing {id}");
+        }
+        assert!(r1.text.contains("[1]"));
+        assert!(r1.text.contains("[4]"));
+    }
+
+    #[test]
+    fn max_tokens_reduces_depth_and_notes_it() {
+        let o = sample_outline();
+        let full = render_outline_text(&o, &opts(3));
+        let full_tokens = full.text.chars().count() / 4;
+        let r = render_outline_text(
+            &o,
+            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1) },
+        );
+        assert!(r.reduced.is_some());
+        assert!(r.depth_used < 3);
+        assert!(r.text.starts_with("# depth reduced 3 ->"));
+        assert!(r.text.contains("to fit"));
+    }
+
+    #[test]
+    fn json_round_trips_and_carries_tier() {
+        let o = sample_outline();
+        let s = render_outline_json(&o, 3, 3, None);
+        let v: Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["path"], "src/main.rs");
+        assert_eq!(v["tier"], "generic");
+        assert_eq!(v["hash"], "9f3a1c");
+        assert_eq!(v["sections"][0]["id"], 1);
+        assert_eq!(v["sections"][0]["children"][0]["id"], 2);
+        assert_eq!(v["sections"][0]["children"][0]["children"][0]["id"], 3);
+    }
+
+    #[test]
+    fn unicode_truncation_in_render() {
+        let mut s = Section::new(0, "fn", "你好世界🎉🎉🎉🎉", 1, 1);
+        s.comment = Some("😀😀😀😀😀".to_string());
+        let o = FileOutline {
+            path: "x".to_string(),
+            lang: "text".to_string(),
+            total_lines: 1,
+            tier: Tier::Generic,
+            hash: "aaaaaa".to_string(),
+            sections: vec![s],
+            stats: Stats::default(),
+        };
+        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None });
+        assert!(r.text.contains("你好世…"));
+        assert!(r.text.contains("// 😀😀…"));
+    }
+
+    #[test]
+    fn stats_line_formats() {
+        let mut st = Stats::default();
+        st.total_sections = 23;
+        st.sections_by_depth = vec![5, 12, 6];
+        st.synthetic_gap_line_share = 0.125;
+        let line = render_stats_line("a.rs", &st);
+        assert!(line.contains("synthetic_gap=12.5%"));
+        assert!(line.contains("sections=23"));
+        assert!(line.contains("depths=[5,12,6]"));
+    }
 }

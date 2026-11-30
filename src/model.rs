@@ -1,26 +1,48 @@
 //! Common section model. Every tier (tree-sitter, TOML profile, generic
-//! fallback) produces this one tree; P1 implements the producers.
+//! fallback) produces this one tree.
 //!
-//! Rules the producers must satisfy (spec):
-//! * Partition guarantee: every non-blank line belongs to exactly one leaf
-//!   section; gaps become synthetic sections.
+//! Rules the producers must satisfy (spec + P1 refinements in
+//! ASSUMPTIONS.md):
+//! * Partition guarantee: every non-blank line is covered exactly once —
+//!   by a leaf section, or as a header/trailer line of the nearest
+//!   ancestor section (a section's own declaration/closing lines).
+//!   Gaps become synthetic sections.
 //! * Oversized leaves split (default 150 lines).
 //! * Tiny same-kind one-line runs merge (default 4+).
-//! * Comments attach by adjacency (Python docstring / Rust `//!` / JSDoc
-//!   exceptions).
+//! * Comments attach by adjacency; license headers are never used as
+//!   descriptions.
 //! * Ranges include decorators/annotations/closing delimiter.
 //! * Ids are per-file pre-order traversal of the COMPLETE section tree
 //!   starting at 1, independent of depth.
+//!
+//! Producer contract (P1): a producer returns a **finalized** tree —
+//! post-processing (split/merge, see [`crate::rules::postprocess`])
+//! applied and ids assigned (see [`assign_ids`]). The CLI pipeline
+//! trusts the tree as returned.
 
 use serde::Serialize;
 
 /// Which tier produced a file's outline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+// P1 constructs only `Generic`; P2/P3 construct the other variants.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Treesitter,
     Profile,
+    #[default]
     Generic,
+}
+
+impl Tier {
+    /// Short label used in the text header (`tier=treesitter`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Tier::Treesitter => "treesitter",
+            Tier::Profile => "profile",
+            Tier::Generic => "generic",
+        }
+    }
 }
 
 /// One section of a file outline.
@@ -42,6 +64,16 @@ pub struct Section {
     pub comment: Option<String>,
     /// Child sections.
     pub children: Vec<Section>,
+    /// True when the section does not correspond to a single
+    /// declaration/heading in the source: gap sections, `part k/n`
+    /// splits, and merged `kind (N items)` groups.
+    pub synthetic: bool,
+    /// True when the section exists only to fill a gap between
+    /// declarations (a subset of synthetic sections). Used for the
+    /// `synthetic_gap_line_share` stat. Part-splits and merges are
+    /// synthetic but not gaps.
+    #[serde(skip)]
+    pub gap: bool,
     /// Number of descendants hidden when this section is folded at the
     /// requested depth. Computed at render time, not stored by producers.
     #[serde(skip)]
@@ -58,6 +90,8 @@ impl Section {
             end_line,
             comment: None,
             children: Vec::new(),
+            synthetic: false,
+            gap: false,
             hidden_descendants: 0,
         }
     }
@@ -65,6 +99,247 @@ impl Section {
     /// Number of lines this section spans (inclusive).
     pub fn line_count(&self) -> usize {
         self.end_line.saturating_sub(self.start_line) + 1
+    }
+
+    /// True when this section has no children (a leaf of the tree).
+    pub fn is_leaf(&self) -> bool {
+        self.children.is_empty()
+    }
+
+    /// Total number of descendants (children, grandchildren, ...).
+    pub fn descendant_count(&self) -> usize {
+        self.children
+            .iter()
+            .map(|c| 1 + c.descendant_count())
+            .sum()
+    }
+}
+
+/// Assign per-file pre-order ids to the COMPLETE tree, starting at 1.
+/// Idempotent: re-running it on an already-numbered tree yields the
+/// same ids. Ids are independent of depth and display options.
+pub fn assign_ids(sections: &mut [Section]) {
+    fn walk(sections: &mut [Section], next: &mut usize) {
+        for s in sections {
+            *next += 1;
+            s.id = *next;
+            walk(&mut s.children, next);
+        }
+    }
+    let mut next = 0;
+    walk(sections, &mut next);
+}
+
+/// Total number of sections in the tree (all depths).
+pub fn count_all(sections: &[Section]) -> usize {
+    sections.iter().map(|s| 1 + count_all(&s.children)).sum()
+}
+
+/// Pre-order flattening of the whole tree.
+pub fn flatten<'a>(sections: &'a [Section], out: &mut Vec<&'a Section>) {
+    for s in sections {
+        out.push(s);
+        flatten(&s.children, out);
+    }
+}
+
+/// Find a section by pre-order id anywhere in the tree.
+pub fn find_by_id<'a>(sections: &'a [Section], id: usize) -> Option<&'a Section> {
+    for s in sections {
+        if s.id == id {
+            return Some(s);
+        }
+        if let Some(found) = find_by_id(&s.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Largest id in the tree (0 when the tree is empty). Since ids are a
+/// dense pre-order numbering, this is also the section count.
+pub fn max_id(sections: &[Section]) -> usize {
+    count_all(sections)
+}
+
+/// Number of sections at each depth: index `d - 1` holds the count at
+/// depth `d` (top-level sections are depth 1).
+pub fn sections_by_depth(sections: &[Section]) -> Vec<usize> {
+    fn walk(sections: &[Section], depth: usize, counts: &mut Vec<usize>) {
+        if sections.is_empty() {
+            return;
+        }
+        if counts.len() < depth {
+            counts.resize(depth, 0);
+        }
+        for s in sections {
+            counts[depth - 1] += 1;
+            walk(&s.children, depth + 1, counts);
+        }
+    }
+    let mut counts = Vec::new();
+    walk(sections, 1, &mut counts);
+    counts
+}
+
+/// Coverage statistics for one file (spec section 4). Computed by
+/// [`Stats::compute`] from the finalized tree plus the source lines.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Stats {
+    /// Total lines in the file (including blanks).
+    pub total_lines: usize,
+    /// Non-blank lines in the file.
+    pub non_blank_lines: usize,
+    /// Total sections (all depths).
+    pub total_sections: usize,
+    /// Section counts by depth (index `d - 1` = depth `d`).
+    pub sections_by_depth: Vec<usize>,
+    /// Median section length in lines (over all sections).
+    pub median_section_len: f64,
+    /// Longest section in lines.
+    pub max_section_len: usize,
+    /// Non-blank lines covered by synthetic gap sections.
+    pub synthetic_gap_lines: usize,
+    /// Share of non-blank lines in synthetic gap sections (0.0–1.0).
+    pub synthetic_gap_line_share: f64,
+    /// Number of `part k/n` sections created by splitting oversized
+    /// leaves.
+    pub splits: usize,
+    /// Number of groups formed by merging tiny one-line runs.
+    pub merges: usize,
+    /// Tier that produced the outline.
+    pub tier: Tier,
+    /// Lines inside parse-error regions (0.0 for the generic tier,
+    /// which has no parser errors).
+    pub error_region_lines: usize,
+    /// Share of lines in error regions (0.0–1.0).
+    pub error_region_line_share: f64,
+    /// Wall time spent outlining this file, milliseconds.
+    pub parse_time_ms: f64,
+}
+
+impl Stats {
+    /// Compute stats from a finalized tree and the file's normalized
+    /// lines. `splits`/`merges` come from the producer's post-processing
+    /// counts; `error_region_line_share` is 0.0 for tiers without a
+    /// parser (generic) and supplied by tree-sitter tiers in P2.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        sections: &[Section],
+        lines: &[String],
+        splits: usize,
+        merges: usize,
+        tier: Tier,
+        error_region_lines: usize,
+        parse_time_ms: f64,
+    ) -> Stats {
+        let total_lines = lines.len();
+        let non_blank_lines = lines.iter().filter(|l| !l.trim().is_empty()).count();
+        let mut all: Vec<&Section> = Vec::new();
+        flatten(sections, &mut all);
+        let mut lengths: Vec<usize> = all.iter().map(|s| s.line_count()).collect();
+        lengths.sort_unstable();
+        let median_section_len = if lengths.is_empty() {
+            0.0
+        } else if lengths.len() % 2 == 1 {
+            lengths[lengths.len() / 2] as f64
+        } else {
+            let m = lengths.len() / 2;
+            (lengths[m - 1] + lengths[m]) as f64 / 2.0
+        };
+        let max_section_len = lengths.last().copied().unwrap_or(0);
+        // Gap lines: non-blank lines inside gap *leaf* sections only,
+        // so nested gap sections (should not occur) cannot double-count.
+        let mut synthetic_gap_lines = 0;
+        for s in &all {
+            if s.gap && s.is_leaf() {
+                synthetic_gap_lines += lines[s.start_line - 1..s.end_line]
+                    .iter()
+                    .filter(|l| !l.trim().is_empty())
+                    .count();
+            }
+        }
+        let synthetic_gap_line_share = if non_blank_lines == 0 {
+            0.0
+        } else {
+            synthetic_gap_lines as f64 / non_blank_lines as f64
+        };
+        let error_region_line_share = if total_lines == 0 {
+            0.0
+        } else {
+            error_region_lines as f64 / total_lines as f64
+        };
+        Stats {
+            total_lines,
+            non_blank_lines,
+            total_sections: all.len(),
+            sections_by_depth: sections_by_depth(sections),
+            median_section_len,
+            max_section_len,
+            synthetic_gap_lines,
+            synthetic_gap_line_share,
+            splits,
+            merges,
+            tier,
+            error_region_lines,
+            error_region_line_share,
+            parse_time_ms,
+        }
+    }
+
+    /// Aggregate per-file stats into a run total. Medians do not
+    /// aggregate, so the total median is the median of the per-file
+    /// medians — an approximation, labelled as such in the text
+    /// rendering by the caller when it matters; prefer recomputing
+    /// from the pooled trees for an exact total median.
+    pub fn aggregate(files: &[Stats]) -> Stats {
+        let mut depths: Vec<usize> = Vec::new();
+        for s in files {
+            if depths.len() < s.sections_by_depth.len() {
+                depths.resize(s.sections_by_depth.len(), 0);
+            }
+            for (i, c) in s.sections_by_depth.iter().enumerate() {
+                depths[i] += c;
+            }
+        }
+        let mut medians: Vec<f64> = files.iter().map(|s| s.median_section_len).collect();
+        medians.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_section_len = if medians.is_empty() {
+            0.0
+        } else if medians.len() % 2 == 1 {
+            medians[medians.len() / 2]
+        } else {
+            let m = medians.len() / 2;
+            (medians[m - 1] + medians[m]) / 2.0
+        };
+        let total_lines: usize = files.iter().map(|s| s.total_lines).sum();
+        let non_blank_lines: usize = files.iter().map(|s| s.non_blank_lines).sum();
+        let synthetic_gap_lines: usize = files.iter().map(|s| s.synthetic_gap_lines).sum();
+        let error_region_lines: usize = files.iter().map(|s| s.error_region_lines).sum();
+        Stats {
+            total_lines,
+            non_blank_lines,
+            total_sections: files.iter().map(|s| s.total_sections).sum(),
+            sections_by_depth: depths,
+            median_section_len,
+            max_section_len: files.iter().map(|s| s.max_section_len).max().unwrap_or(0),
+            synthetic_gap_lines,
+            synthetic_gap_line_share: if non_blank_lines == 0 {
+                0.0
+            } else {
+                synthetic_gap_lines as f64 / non_blank_lines as f64
+            },
+            splits: files.iter().map(|s| s.splits).sum(),
+            merges: files.iter().map(|s| s.merges).sum(),
+            tier: Tier::Generic,
+            error_region_lines,
+            error_region_line_share: if total_lines == 0 {
+                0.0
+            } else {
+                error_region_lines as f64 / total_lines as f64
+            },
+            parse_time_ms: files.iter().map(|s| s.parse_time_ms).sum(),
+        }
     }
 }
 
@@ -84,13 +359,23 @@ pub struct FileOutline {
     pub hash: String,
     /// Top-level sections (children of the implicit file root).
     pub sections: Vec<Section>,
+    /// Coverage statistics for this file.
+    pub stats: Stats,
 }
 
-/// Split/merge thresholds from the spec (P1 makes them configurable if
-/// the spec adds flags; P0 just records the defaults).
+/// Split/merge thresholds from the spec (P1 makes them configurable via
+/// `--max-section-lines` / `--merge-min`; these are the defaults).
 pub mod defaults {
     /// Oversized leaves split above this many lines.
     pub const MAX_LEAF_LINES: usize = 150;
     /// Tiny same-kind one-line runs merge at this count and above.
     pub const MERGE_RUN_MIN: usize = 4;
+    /// Files larger than this are skipped (2 MB).
+    pub const MAX_FILE_BYTES: usize = 2_000_000;
+    /// A line longer than this makes its paragraph one opaque
+    /// `minified` section. 2,000 was picked from the eval corpus
+    /// (2026-11-30): the longest legitimate code line in 2,943 text
+    /// files is 1,926 chars (a Tcl test); the minified lodash.js is
+    /// 4,143 and single-line SVGs are 3,400–10,600.
+    pub const MAX_LINE_CHARS: usize = 2_000;
 }

@@ -5,16 +5,34 @@
 //! rrg get [OPTIONS] <PATH> <ID>...     # fetch sections
 //! ```
 //!
-//! Exit codes: 0 success, 1 partial success (some files failed),
-//! 2 usage error. Diagnostics/warnings go to stderr, outline to stdout.
+//! Exit codes: 0 success, 1 partial success (some files failed /
+//! some ids unknown), 2 usage error. Diagnostics/warnings go to
+//! stderr, outline to stdout.
 //!
-//! P0: parsing + depth-shorthand resolution only. Execution (`run`) is a
-//! stub until P1 wires the tiers in.
+//! P1: full outline + `get` implementation on the generic tier.
+//! `--tier treesitter|profile` print a not-yet-implemented notice
+//! and fall back to generic; the tree-sitter mapping lands in P2.
 
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
+use ignore::{DirEntry, WalkBuilder};
+use rayon::prelude::*;
+
+use crate::detect::{detect_with_content, from_name, Detected};
+use crate::model::{FileOutline, Stats, Tier};
+use crate::output::{
+    render_outline_json, render_outline_text, render_stats_line, render_stats_total, RenderOpts,
+};
+use crate::rules::{fnv1a_hex, normalize_lines};
+use crate::tier3::{outline_generic, Tier3Options};
 
 /// Tier selection for section extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -29,8 +47,8 @@ pub enum TierOpt {
 #[derive(Debug, Args)]
 pub struct OutlineOpts {
     /// Maximum outline depth (default 1; 0 = file header only).
-    #[arg(short, long, value_name = "N", default_value_t = 1)]
-    pub depth: usize,
+    #[arg(short, long, value_name = "N")]
+    pub depth: Option<usize>,
 
     /// Auto-reduce depth so the outline fits within N tokens.
     #[arg(long, value_name = "N")]
@@ -59,6 +77,18 @@ pub struct OutlineOpts {
     /// Print per-file statistics to stderr.
     #[arg(long)]
     pub stats: bool,
+
+    /// Skip files larger than N bytes (default 2000000 = 2 MB).
+    #[arg(long, value_name = "N", default_value_t = crate::model::defaults::MAX_FILE_BYTES)]
+    pub max_file_bytes: usize,
+
+    /// Split leaf sections longer than N lines (default 150).
+    #[arg(long, value_name = "N", default_value_t = 150)]
+    pub max_section_lines: usize,
+
+    /// Merge runs of at least N consecutive one-line same-kind sections (default 4).
+    #[arg(long, value_name = "N", default_value_t = 4)]
+    pub merge_min: usize,
 }
 
 /// Options for `rrg get`.
@@ -85,8 +115,10 @@ pub enum Command {
         opts: GetOpts,
         /// File to read sections from.
         path: String,
-        /// Section ids to fetch, in the order given.
-        #[arg(required = true)]
+        /// Section ids to fetch, in the order given. May be empty at
+        /// the clap level when the path itself carries an id
+        /// (`file.rs#12`); `run_get` validates that at least one id
+        /// was supplied in total.
         ids: Vec<String>,
     },
 }
@@ -139,30 +171,445 @@ pub fn parse() -> Cli {
     Cli::parse()
 }
 
-/// P0 stub: argument parsing works, execution does not yet exist.
-/// P1 replaces this with the real outline/get dispatch.
-pub fn run(args: Cli) -> anyhow::Result<ExitCode> {
+/// Print the once-per-run notice for a tier that is not implemented
+/// yet. P1 implements only the generic tier.
+fn tier_notice(tier: TierOpt) {
+    match tier {
+        TierOpt::Treesitter => {
+            eprintln!("rrg: note: tier 'treesitter' is not yet implemented (P2/P3); falling back to generic");
+        }
+        TierOpt::Profile => {
+            eprintln!("rrg: note: tier 'profile' is not yet implemented (P2/P3); falling back to generic");
+        }
+        _ => {}
+    }
+}
+
+/// Print text to stdout. A closed downstream pipe (`rrg … | head`)
+/// exits quietly instead of panicking on EPIPE the way `print!`
+/// does.
+fn print_stdout(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if out.write_all(text.as_bytes()).is_err() {
+        std::process::exit(0);
+    }
+    let _ = out.flush();
+}
+
+/// Dispatch: outline (default) or `get`.
+pub fn run(args: Cli) -> ExitCode {
     match args.command {
-        Some(Command::Get { .. }) => {
-            anyhow::bail!("`rrg get` is not implemented yet (P1)")
-        }
-        None => {
-            let resolved = resolve_depth(args.paths, None, args.opts.depth);
-            if resolved.paths.is_empty() {
-                anyhow::bail!("usage: rrg [OPTIONS] <PATH>... [DEPTH] | rrg get [OPTIONS] <PATH> <ID>...")
+        Some(Command::Get { opts, path, ids }) => run_get(&args.opts, opts, path, ids),
+        None => run_outline(args),
+    }
+}
+
+// ---------------------------------------------------------------------
+// File loading.
+// ---------------------------------------------------------------------
+
+/// What happened when a single file was processed.
+enum FileOutcome {
+    /// Outlined successfully.
+    Outlined(FileOutline),
+    /// Skipped with a notice (binary, over size limit). Not a failure.
+    Skipped(String),
+    /// Failed with a reason. Counts toward exit code 1.
+    Failed(String),
+}
+
+/// Why a file could not be loaded (before outlining).
+enum LoadError {
+    Failed(String),
+    Skipped(String),
+}
+
+/// Read a file's bytes (memory-mapped above 64 KiB, plain read
+/// below), enforcing the size limit and the binary (NUL) check.
+/// Returns the raw bytes and the lossily decoded text.
+fn load_text_file(display: &str, max_bytes: usize) -> Result<(Vec<u8>, String), LoadError> {
+    let path = Path::new(display);
+    let md = std::fs::metadata(path).map_err(|e| LoadError::Failed(format!("cannot read file: {e}")))?;
+    if md.is_dir() {
+        return Err(LoadError::Failed("is a directory".to_string()));
+    }
+    let size = md.len() as usize;
+    if size > max_bytes {
+        return Err(LoadError::Skipped(format!(
+            "NOTICE {display} skipped: file is {size} bytes, over --max-file-bytes {max_bytes}"
+        )));
+    }
+    let bytes = read_bytes(path, size).map_err(|e| LoadError::Failed(format!("cannot read file: {e}")))?;
+    if memchr::memchr(0, &bytes).is_some() {
+        return Err(LoadError::Skipped(format!(
+            "NOTICE {display} skipped: binary file (contains NUL bytes)"
+        )));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok((bytes, text))
+}
+
+fn read_bytes(path: &Path, size: usize) -> std::io::Result<Vec<u8>> {
+    if size > 64 * 1024 {
+        if let Ok(file) = File::open(path) {
+            // Memory-map large files; fall back to a plain read when
+            // mapping fails (empty files, odd filesystems).
+            if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                return Ok(mmap.to_vec());
             }
-            anyhow::bail!(
-                "outline for {:?} (depth {}) is not implemented yet (P1)",
-                resolved.paths,
-                resolved.depth
-            )
         }
+    }
+    let mut buf = Vec::with_capacity(size);
+    File::open(path)?.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Outline already-loaded file content with the generic tier (P1).
+/// Panics inside the tier are isolated per file (spec: never crash).
+fn outline_loaded(display: &str, bytes: &[u8], text: &str, opts: &OutlineOpts) -> FileOutline {
+    let detected: Detected = match &opts.lang {
+        Some(name) => from_name(name),
+        None => detect_with_content(display, text),
+    };
+    let lines = normalize_lines(text);
+    let t3opts = Tier3Options {
+        lang: detected.lang.clone(),
+        max_section_lines: opts.max_section_lines,
+        merge_run_min: opts.merge_min,
+    };
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        outline_generic(text, &t3opts)
+    }));
+    let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (sections, splits, merges) = match outcome {
+        Ok(o) => (o.sections, o.splits, o.merges),
+        Err(_) => (Vec::new(), 0, 0),
+    };
+    let stats = Stats::compute(&sections, &lines, splits, merges, Tier::Generic, 0, parse_ms);
+    FileOutline {
+        path: display.to_string(),
+        lang: detected.lang,
+        total_lines: lines.len(),
+        tier: Tier::Generic,
+        hash: fnv1a_hex(bytes),
+        sections,
+        stats,
+    }
+}
+
+/// Process one file end to end (load + outline).
+fn process_file(display: &str, opts: &OutlineOpts) -> FileOutcome {
+    match load_text_file(display, opts.max_file_bytes) {
+        Ok((bytes, text)) => FileOutcome::Outlined(outline_loaded(display, &bytes, &text, opts)),
+        Err(LoadError::Skipped(notice)) => FileOutcome::Skipped(notice),
+        Err(LoadError::Failed(reason)) => FileOutcome::Failed(reason),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Directory walking.
+// ---------------------------------------------------------------------
+
+/// Collect the files for the outline command: direct file args pass
+/// through; directories are walked recursively (gitignore-respecting,
+/// deterministic sorted order). Returns `(files, errors)` where
+/// errors are already-formatted `ERROR …` lines for stderr.
+fn collect_files(inputs: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut files: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for input in inputs {
+        let path = Path::new(input);
+        match std::fs::symlink_metadata(path) {
+            Err(_) => {
+                errors.push(format!("ERROR {input} not found"));
+            }
+            Ok(md) if md.is_dir() => {
+                walk_dir(path, &mut files, &mut errors);
+            }
+            Ok(_) => {
+                files.push(input.clone());
+            }
+        }
+    }
+    (files, errors)
+}
+
+/// Walk one directory with the `ignore` crate: respects .gitignore,
+/// skips hidden files, deterministic order. A visited-inode guard
+/// keeps symlink loops from hanging the walk even if a symlinked
+/// directory is ever followed.
+fn walk_dir(dir: &Path, files: &mut Vec<String>, errors: &mut Vec<String>) {
+    let seen: Arc<Mutex<HashSet<(u64, u64)>>> = Arc::new(Mutex::new(HashSet::new()));
+    let seen_filter = Arc::clone(&seen);
+    let mut builder = WalkBuilder::new(dir);
+    builder
+        .require_git(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(move |entry: &DirEntry| {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if !is_dir {
+                return true;
+            }
+            if let Ok(md) = entry.metadata() {
+                let key = (md.dev(), md.ino());
+                let mut guard = seen_filter.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.contains(&key) {
+                    return false;
+                }
+                guard.insert(key);
+            }
+            true
+        });
+    for entry in builder.build() {
+        match entry {
+            Ok(e) => {
+                if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    files.push(e.path().to_string_lossy().into_owned());
+                }
+            }
+            Err(err) => {
+                // `ignore::Error`'s Display already carries the path
+                // for path-bearing variants.
+                errors.push(format!("ERROR {err}"));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Outline command.
+// ---------------------------------------------------------------------
+
+fn run_outline(args: Cli) -> ExitCode {
+    let resolved = resolve_depth(args.paths, args.opts.depth, 1);
+    if resolved.paths.is_empty() {
+        eprintln!("rrg: usage: rrg [OPTIONS] <PATH>... [DEPTH] | rrg get [OPTIONS] <PATH> <ID>...");
+        return ExitCode::from(2);
+    }
+    tier_notice(args.opts.tier);
+    let (files, mut stderr_lines) = collect_files(&resolved.paths);
+    // A collection error (e.g. nonexistent path) is a failure too.
+    let mut any_failed = !stderr_lines.is_empty();
+    let opts = &args.opts;
+    let render_opts = RenderOpts {
+        depth: resolved.depth,
+        sig_len: opts.sig_len,
+        comment_len: opts.comment_len,
+        max_tokens: opts.max_tokens,
+    };
+    // Outline in parallel; `collect` preserves input order, so the
+    // output stays deterministic.
+    let outcomes: Vec<(String, FileOutcome)> = files
+        .par_iter()
+        .map(|f| (f.clone(), process_file(f, opts)))
+        .collect();
+    let mut stdout_text = String::new();
+    let mut outlined: Vec<&FileOutline> = Vec::new();
+    for (_path, outcome) in &outcomes {
+        match outcome {
+            FileOutcome::Outlined(o) => {
+                outlined.push(o);
+                let rendered = render_outline_text(o, &render_opts);
+                if opts.json {
+                    let note = rendered.reduced.map(|(from, to)| {
+                        format!("reduced {from} -> {to} to fit {} tokens", opts.max_tokens.unwrap_or(0))
+                    });
+                    stdout_text.push_str(&render_outline_json(o, rendered.depth_used, render_opts.depth, note));
+                    stdout_text.push('\n');
+                } else {
+                    stdout_text.push_str(&rendered.text);
+                }
+            }
+            FileOutcome::Skipped(notice) => {
+                stderr_lines.push(notice.clone());
+            }
+            FileOutcome::Failed(reason) => {
+                any_failed = true;
+                stderr_lines.push(format!("ERROR {_path} {reason}"));
+            }
+        }
+    }
+    if opts.stats && !outlined.is_empty() {
+        for o in &outlined {
+            stderr_lines.push(render_stats_line(&o.path, &o.stats));
+        }
+        stderr_lines.push(render_stats_total(&total_stats(&outlined)));
+    }
+    if !stdout_text.is_empty() {
+        print_stdout(&stdout_text);
+    }
+    for line in stderr_lines {
+        eprintln!("{line}");
+    }
+    if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
+}
+
+/// Run-total stats with the exact pooled median section length
+/// (recomputed from the outlined trees, not the median-of-medians
+/// approximation in `Stats::aggregate`).
+fn total_stats(outlined: &[&FileOutline]) -> Stats {
+    let per_file: Vec<Stats> = outlined.iter().map(|o| o.stats.clone()).collect();
+    let mut agg = Stats::aggregate(&per_file);
+    let mut lengths: Vec<usize> = Vec::new();
+    for o in outlined {
+        let mut flat: Vec<&crate::model::Section> = Vec::new();
+        crate::model::flatten(&o.sections, &mut flat);
+        lengths.extend(flat.iter().map(|s| s.line_count()));
+    }
+    lengths.sort_unstable();
+    agg.median_section_len = if lengths.is_empty() {
+        0.0
+    } else if lengths.len() % 2 == 1 {
+        lengths[lengths.len() / 2] as f64
+    } else {
+        let m = lengths.len() / 2;
+        (lengths[m - 1] + lengths[m]) as f64 / 2.0
+    };
+    agg
+}
+
+// ---------------------------------------------------------------------
+// `get` command.
+// ---------------------------------------------------------------------
+
+/// Split a `PATH#ID` argument on the LAST `#`. Returns
+/// `(path, Some(id))` only when the suffix after the last `#` is a
+/// non-empty run of digits; otherwise the whole argument is a path
+/// (paths containing `#` still work).
+fn split_path_id(arg: &str) -> (String, Option<String>) {
+    match arg.rfind('#') {
+        Some(idx) => {
+            let (path, suffix) = arg.split_at(idx);
+            let id_part = &suffix[1..];
+            if !id_part.is_empty() && id_part.chars().all(|c| c.is_ascii_digit()) {
+                (path.to_string(), Some(id_part.to_string()))
+            } else {
+                (arg.to_string(), None)
+            }
+        }
+        None => (arg.to_string(), None),
+    }
+}
+
+fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args: Vec<String>) -> ExitCode {
+    tier_notice(top_opts.tier);
+    // The path argument may itself carry an id (`file.rs#12`).
+    let (main_path, first_id) = split_path_id(&path_arg);
+    let mut raw_ids: Vec<String> = Vec::new();
+    if let Some(id) = first_id {
+        raw_ids.push(id);
+    }
+    for arg in &id_args {
+        let (p, id) = split_path_id(arg);
+        match id {
+            Some(id) => {
+                if p != main_path {
+                    eprintln!(
+                        "rrg: get takes a single file; '{arg}' names a different file than '{main_path}'"
+                    );
+                    return ExitCode::from(2);
+                }
+                raw_ids.push(id);
+            }
+            None => raw_ids.push(arg.clone()),
+        }
+    }
+    if raw_ids.is_empty() {
+        eprintln!("rrg: usage: rrg get [OPTIONS] <PATH> <ID>...");
+        return ExitCode::from(2);
+    }
+    // Load + outline the file (full tree: ids come from the complete
+    // tree, independent of depth).
+    let (outline, lines) = match load_text_file(&main_path, top_opts.max_file_bytes) {
+        Ok((bytes, text)) => {
+            let outline = outline_loaded(&main_path, &bytes, &text, top_opts);
+            let lines = normalize_lines(&text);
+            (outline, lines)
+        }
+        Err(LoadError::Skipped(notice)) => {
+            eprintln!("{notice}");
+            return ExitCode::from(1);
+        }
+        Err(LoadError::Failed(reason)) => {
+            eprintln!("ERROR {main_path} {reason}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(want) = &get_opts.hash {
+        let want = want.strip_prefix('@').unwrap_or(want).to_lowercase();
+        if want != outline.hash {
+            eprintln!(
+                "warning: hash mismatch for {main_path}: expected {want}, actual {}; ids may be stale",
+                outline.hash
+            );
+        }
+    }
+    let total = outline.total_lines;
+    let max_id = crate::model::max_id(&outline.sections);
+    let mut any_failed = false;
+    let mut out = String::new();
+    for raw in &raw_ids {
+        let id: usize = match raw.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("ERROR invalid id `{raw}`: ids are positive integers");
+                any_failed = true;
+                continue;
+            }
+        };
+        match crate::model::find_by_id(&outline.sections, id) {
+            None => {
+                any_failed = true;
+                if max_id == 0 {
+                    eprintln!("ERROR id {id} not found; file has no sections");
+                } else {
+                    eprintln!("ERROR id {id} not found; valid ids: 1-{max_id}");
+                }
+            }
+            Some(section) => {
+                let range = if section.start_line == section.end_line {
+                    format!("L{}", section.start_line)
+                } else {
+                    format!("L{}-{}", section.start_line, section.end_line)
+                };
+                out.push_str(&format!("--- {main_path}#{id} {range} ---\n"));
+                let lo = section.start_line.saturating_sub(get_opts.context).max(1);
+                let hi = (section.end_line + get_opts.context).min(total);
+                if lo <= hi {
+                    let width = hi.to_string().len();
+                    for n in lo..=hi {
+                        let line = lines.get(n - 1).map(|s| s.as_str()).unwrap_or("");
+                        if get_opts.raw {
+                            out.push_str(line);
+                            out.push('\n');
+                        } else {
+                            out.push_str(&format!("{n:>width$} | {line}\n"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        print_stdout(&out);
+    }
+    if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::verify_tree;
 
     #[test]
     fn depth_shorthand_numeric_last_arg() {
@@ -197,5 +644,57 @@ mod tests {
         let r = resolve_depth(vec!["a.rs".into(), "b.rs".into()], None, 1);
         assert_eq!(r.paths, vec!["a.rs", "b.rs"]);
         assert_eq!(r.depth, 1);
+    }
+
+    #[test]
+    fn path_hash_id_splitting() {
+        assert_eq!(split_path_id("src/a.rs#12"), ("src/a.rs".to_string(), Some("12".to_string())));
+        // Split on the LAST `#`: a path containing `#` still works.
+        assert_eq!(
+            split_path_id("src/a#b.rs#7"),
+            ("src/a#b.rs".to_string(), Some("7".to_string()))
+        );
+        // Non-numeric suffix: the whole thing is a path.
+        assert_eq!(split_path_id("src/a#b.rs"), ("src/a#b.rs".to_string(), None));
+        assert_eq!(split_path_id("plain.rs"), ("plain.rs".to_string(), None));
+        assert_eq!(split_path_id("a.rs#"), ("a.rs#".to_string(), None));
+    }
+
+    #[test]
+    fn outline_loaded_assigns_stable_ids() {
+        let text = "fn a() {\n    x();\n}\n\nfn b() {}\n";
+        let opts = OutlineOpts {
+            depth: None,
+            max_tokens: None,
+            sig_len: 100,
+            comment_len: 80,
+            json: false,
+            tier: TierOpt::Auto,
+            lang: Some("rust".to_string()),
+            stats: false,
+            max_file_bytes: 2_000_000,
+            max_section_lines: 150,
+            merge_min: 4,
+        };
+        let o1 = outline_loaded("a.rs", text.as_bytes(), text, &opts);
+        let o2 = outline_loaded("a.rs", text.as_bytes(), text, &opts);
+        let ids1: Vec<usize> = {
+            let mut f = Vec::new();
+            crate::model::flatten(&o1.sections, &mut f);
+            f.iter().map(|s| s.id).collect()
+        };
+        let ids2: Vec<usize> = {
+            let mut f = Vec::new();
+            crate::model::flatten(&o2.sections, &mut f);
+            f.iter().map(|s| s.id).collect()
+        };
+        assert_eq!(ids1, ids2);
+        assert_eq!(ids1, vec![1, 2, 3]);
+        // Ranges are nested and inside the file; leaves partition.
+        let lines = normalize_lines(text);
+        assert!(verify_tree(&o1.sections, lines.len(), &lines).is_ok());
+        // Hash is deterministic and independent of the path label.
+        assert_eq!(o1.hash, o2.hash);
+        assert_eq!(o1.hash.len(), 6);
     }
 }
