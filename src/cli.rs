@@ -16,8 +16,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -444,12 +443,23 @@ fn collect_files(inputs: &[String]) -> (Vec<String>, Vec<String>) {
     (files, errors)
 }
 
+/// Identity for a directory, used by the symlink-loop guard: the
+/// canonical path. Symlinks, `.`/`..`, and Windows junctions all
+/// resolve to one spelling, so reaching the same directory twice
+/// means a loop. Deliberately portable: the stable `MetadataExt`
+/// file-identity APIs are Unix-only — on Windows
+/// `volume_serial_number`/`file_index` still need nightly
+/// (`windows_by_handle`), so there is no stable std file id there.
+fn dir_key(entry: &DirEntry) -> Option<PathBuf> {
+    entry.path().canonicalize().ok()
+}
+
 /// Walk one directory with the `ignore` crate: respects .gitignore,
-/// skips hidden files, deterministic order. A visited-inode guard
+/// skips hidden files, deterministic order. A visited-directory guard
 /// keeps symlink loops from hanging the walk even if a symlinked
 /// directory is ever followed.
 fn walk_dir(dir: &Path, files: &mut Vec<String>, errors: &mut Vec<String>) {
-    let seen: Arc<Mutex<HashSet<(u64, u64)>>> = Arc::new(Mutex::new(HashSet::new()));
+    let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
     let seen_filter = Arc::clone(&seen);
     let mut builder = WalkBuilder::new(dir);
     builder
@@ -460,8 +470,7 @@ fn walk_dir(dir: &Path, files: &mut Vec<String>, errors: &mut Vec<String>) {
             if !is_dir {
                 return true;
             }
-            if let Ok(md) = entry.metadata() {
-                let key = (md.dev(), md.ino());
+            if let Some(key) = dir_key(entry) {
                 let mut guard = seen_filter.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.contains(&key) {
                     return false;

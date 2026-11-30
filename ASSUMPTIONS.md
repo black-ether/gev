@@ -505,3 +505,18 @@ explicit, the spec wins.
     `results/e6-traces/*.json` + `eval/e6-queries.json`
     (h@1 24/42 = 0.571 and h@5 34/42 = 0.810 reproduce the
     published E6 totals exactly).
+
+76. **Windows build (fixed 2026-11-30, post-P6):** `src/cli.rs` used
+    `std::os::unix::fs::MetadataExt` (`dev()`/`ino()`) for the
+    symlink-loop guard, so the crate did not compile on Windows
+    (E0433/E0599). Fixed by keying the guard on the canonical
+    directory path instead — portable, and the same code path the
+    Linux symlink-loop test exercises. The obvious Windows
+    alternative (`volume_serial_number()`/`file_index()`) is
+    nightly-only (`windows_by_handle`, rust-lang/rust#63010), so it
+    cannot be used on stable. Verified: 140 tests pass on Linux;
+    the exact function type-checks for `x86_64-pc-windows-msvc`
+    in a scratch crate under `.tmp/wincheck/` (full cross-compile
+    of rrg itself is blocked on this Linux box by the missing MSVC
+    `lib.exe` for the tree-sitter C build, so Jo's Windows build
+    is the final check).
