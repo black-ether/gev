@@ -444,7 +444,6 @@ fn leading_block(lines: &[String]) -> Option<(usize, usize)> {
 /// first content line. (R2)
 fn leading_header(lines: &[String]) -> Option<TNode> {
     let (start, end) = leading_block(lines)?;
-    let mut summary: Option<String> = None;
     let mut copyright: Option<String> = None;
     let mut license: Option<String> = None;
     for line in &lines[start - 1..end.min(lines.len())] {
@@ -463,7 +462,7 @@ fn leading_header(lines: &[String]) -> Option<TNode> {
             license = Some(if version.is_empty() { name.to_string() } else { format!("{name} {version}") });
         }
     }
-    summary = match (copyright, license) {
+    let summary = match (copyright, license) {
         (Some(c), Some(l)) => Some(format!("{c}, {l}")),
         (Some(c), None) => Some(c),
         (None, Some(l)) => Some(l),

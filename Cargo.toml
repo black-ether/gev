@@ -50,7 +50,6 @@ ignore = "=0.4.35"
 toml = "=1.2.3"
 memchr = "=2.8.3"
 memmap2 = "=0.9.12"
-anyhow = "=1.0.105"
 # P3: profile declaration regexes.
 regex = "=1.12.4"
 

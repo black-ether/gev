@@ -2091,7 +2091,6 @@ name_group = "name"
     }
 
     #[test]
-    #[test]
     fn c_function_pattern_does_not_claim_if_statements() {
         let src = "int f(int x) {\n    if (x > 0) {\n        return 1;\n    }\n    return 0;\n}\n";
         let o = outline_source(src, "c");

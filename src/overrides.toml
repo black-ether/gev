@@ -32,10 +32,6 @@
 #                     defined name is the call's first argument)
 #     label           fixed kind label for the section
 #     label_by_target label chosen by the target text (Elixir)
-#   label_rule   relabel a generically-selected section when a field
-#                is present (currently unused; Go methods are
-#                `method_declaration` nodes in tree-sitter-go, so no
-#                rule is needed — kept as schema for P3 if needed).
 
 [[language]]
 id = "rust"

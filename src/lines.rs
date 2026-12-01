@@ -111,7 +111,7 @@ pub fn merge_windows(targets: &[usize], context: usize, total: usize) -> Vec<(us
 pub fn label_for(targets_in_window: &[usize]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut run: Option<(usize, usize)> = None;
-    let mut flush = |run: &mut Option<(usize, usize)>, parts: &mut Vec<String>| {
+    let flush = |run: &mut Option<(usize, usize)>, parts: &mut Vec<String>| {
         if let Some((a, b)) = run.take() {
             if a == b {
                 parts.push(format!("L{a}"));

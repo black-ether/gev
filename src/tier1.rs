@@ -280,11 +280,14 @@ struct LanguageOverrides {
     #[serde(default)]
     body_fields: Vec<String>,
     #[serde(default)]
+    // `handler` is documentary config, not code: overrides.toml says
+    // `"generic"` means tier 1 has no grammar for the language and
+    // tier 3 handles it; no production code reads it (a test pins the
+    // markdown entry). Kept so the TOML stays self-describing.
+    #[allow(dead_code)]
     handler: Option<String>,
     #[serde(default)]
     extra_section: Vec<ExtraSection>,
-    #[serde(default)]
-    label_rule: Vec<LabelRule>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -308,13 +311,6 @@ struct ExtraSection {
     label: Option<String>,
     #[serde(default)]
     label_by_target: HashMap<String, String>,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-struct LabelRule {
-    kind: String,
-    when_field: String,
-    label: String,
 }
 
 fn overrides() -> &'static OverridesFile {
