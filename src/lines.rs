@@ -1,17 +1,11 @@
-//! `line` and `find` display. `find` shows exact matching lines
-//! with surrounding context and searches files for a regex,
-//! sharing `get`'s rendering style (`  42 | code` lines) with `>`
-//! marking the matching lines and `|` marking context lines.
+//! `line` and `find` display. `find` shows the exact matching
+//! lines and searches files for a regex, sharing `get`'s rendering
+//! style (`  42 | code` lines) with `>` marking the matching lines.
 //! `line` renders the file's outline with the requested lines
 //! inlined as code under their section (see `output`), so a line
 //! is highlighted without leaving the outline view.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
-
-/// Default context lines on each side of a shown line, when
-/// neither the `--context` flag nor the config file sets one.
-pub const DEFAULT_CONTEXT: usize = 2;
 
 /// One requested target: a single line or an inclusive range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,15 +81,16 @@ pub fn target_lines(targets: &[LineTarget]) -> Vec<usize> {
     v
 }
 
-/// Merge the context windows around `targets` (sorted, deduped)
-/// into `(lo, hi)` blocks, each line in `1..=total`. Windows that
-/// overlap or touch (no line between them) merge into one block,
-/// so no line is ever printed twice.
-pub fn merge_windows(targets: &[usize], context: usize, total: usize) -> Vec<(usize, usize)> {
+/// Merge consecutive `targets` (sorted, deduped) into `(lo, hi)`
+/// blocks, each line in `1..=total`. Runs that touch (no line
+/// between them) merge into one block, so no line is ever printed
+/// twice. There is no context: `line` and `find` show exactly the
+/// requested / matching lines, nothing extra.
+pub fn merge_runs(targets: &[usize], total: usize) -> Vec<(usize, usize)> {
     let mut windows: Vec<(usize, usize)> = Vec::new();
     for &n in targets {
-        let lo = n.saturating_sub(context).max(1);
-        let hi = (n + context).min(total);
+        let lo = n.max(1);
+        let hi = n.min(total);
         match windows.last_mut() {
             Some((_, cur_hi)) if lo <= *cur_hi + 1 => {
                 *cur_hi = (*cur_hi).max(hi);
@@ -151,66 +146,6 @@ pub fn render_block(path: &str, label: &str, lines: &[String], lo: usize, hi: us
     out
 }
 
-// ---------------------------------------------------------------------
-// Config file.
-// ---------------------------------------------------------------------
-
-/// Persistent settings from `~/.config/rrg/config.toml` (see
-/// README). Unknown keys are ignored; either key may be absent.
-#[derive(Debug, Default, serde::Deserialize)]
-pub struct RrgConfig {
-    pub line_context: Option<usize>,
-    pub find_context: Option<usize>,
-}
-
-/// Config file path: `$RRG_CONFIG` when set and non-empty, else
-/// `$HOME/.config/rrg/config.toml`. `None` when neither resolves
-/// (no `$HOME` set).
-pub fn config_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("RRG_CONFIG") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("rrg").join("config.toml"))
-}
-
-/// Load the config file. A missing file is not an error (defaults
-/// apply); an unreadable or unparsable file warns on stderr (as the
-/// returned message) and defaults apply instead of failing the run.
-pub fn load_config() -> (RrgConfig, Option<String>) {
-    match config_path() {
-        None => (RrgConfig::default(), None),
-        Some(path) => load_config_from(&path),
-    }
-}
-
-fn load_config_from(path: &std::path::Path) -> (RrgConfig, Option<String>) {
-    match std::fs::read_to_string(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (RrgConfig::default(), None),
-        Err(e) => (
-            RrgConfig::default(),
-            Some(format!("rrg: warning: cannot read config {}: {e}; using defaults", path.display())),
-        ),
-        Ok(text) => match toml::from_str::<RrgConfig>(&text) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (
-                RrgConfig::default(),
-                Some(format!(
-                    "rrg: warning: invalid config {}: {e}; using defaults",
-                    path.display()
-                )),
-            ),
-        },
-    }
-}
-
-/// Context resolution: the `--context` flag wins, then the config
-/// value, then the default (2 lines each side).
-pub fn resolve_context(flag: Option<usize>, config_value: Option<usize>) -> usize {
-    flag.or(config_value).unwrap_or(DEFAULT_CONTEXT)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,17 +181,16 @@ mod tests {
     }
 
     #[test]
-    fn windows_merge_overlap_and_touch() {
-        // Context 2: windows [1,5] and [5,9] overlap -> one block.
-        assert_eq!(merge_windows(&[3, 7], 2, 20), vec![(1, 9)]);
-        // Windows [1,3] and [5,7] touch (line 4 between them would
-        // be context either way) -> merged.
-        assert_eq!(merge_windows(&[1, 5], 2, 20), vec![(1, 7)]);
+    fn runs_merge_touching_targets() {
+        // Consecutive targets merge into one block.
+        assert_eq!(merge_runs(&[3, 4, 7], 20), vec![(3, 4), (7, 7)]);
+        // Touching runs (no line between them) merge.
+        assert_eq!(merge_runs(&[1, 2, 5], 20), vec![(1, 2), (5, 5)]);
         // Far apart: separate blocks.
-        assert_eq!(merge_windows(&[3, 30], 2, 40), vec![(1, 5), (28, 32)]);
+        assert_eq!(merge_runs(&[3, 30], 40), vec![(3, 3), (30, 30)]);
         // Clamped at the file edges.
-        assert_eq!(merge_windows(&[1], 2, 3), vec![(1, 3)]);
-        assert_eq!(merge_windows(&[3], 2, 3), vec![(1, 3)]);
+        assert_eq!(merge_runs(&[1], 3), vec![(1, 1)]);
+        assert_eq!(merge_runs(&[3], 3), vec![(3, 3)]);
     }
 
     #[test]
@@ -279,31 +213,5 @@ mod tests {
         let out = render_block("a.rs", "L12", &lines, 10, 12, &[12].into_iter().collect());
         assert!(out.contains("10 | line 10\n"), "{out}");
         assert!(out.contains("12 > line 12\n"), "{out}");
-    }
-
-    #[test]
-    fn config_file_parses_and_flag_wins() {
-        let dir = std::env::temp_dir().join("rrg-test-config");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, "line_context = 5\nfind_context = 0\nunknown_key = 1\n").unwrap();
-        let (cfg, warning) = load_config_from(&path);
-        assert!(warning.is_none());
-        assert_eq!(cfg.line_context, Some(5));
-        assert_eq!(cfg.find_context, Some(0));
-        assert_eq!(resolve_context(None, cfg.line_context), 5);
-        assert_eq!(resolve_context(Some(1), cfg.line_context), 1);
-        assert_eq!(resolve_context(None, None), DEFAULT_CONTEXT);
-        // Missing file: defaults, no warning.
-        let (cfg, warning) = load_config_from(&dir.join("absent.toml"));
-        assert!(warning.is_none());
-        assert_eq!(cfg.line_context, None);
-        // Invalid TOML: defaults plus a warning.
-        let bad = dir.join("bad.toml");
-        std::fs::write(&bad, "line_context = \"nope\"\n").unwrap();
-        let (_, warning) = load_config_from(&bad);
-        assert!(warning.unwrap().contains("invalid config"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

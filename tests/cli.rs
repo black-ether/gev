@@ -29,15 +29,6 @@ fn run_in(dir: &Path, args: &[&str]) -> Output {
         .expect("rrg binary must run")
 }
 
-fn run_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(rrg_bin());
-    cmd.args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.output().expect("rrg binary must run")
-}
-
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -377,7 +368,7 @@ fn get_exact_range_with_line_numbers() {
 }
 
 #[test]
-fn get_raw_removes_prefixes_and_context_adds_lines() {
+fn get_raw_removes_prefixes() {
     let d = TempDir::new("getraw");
     let f = d.write("a.py", PY);
     let o = run(&["get", "--raw", f.to_str().unwrap(), "2"]);
@@ -385,12 +376,6 @@ fn get_raw_removes_prefixes_and_context_adds_lines() {
     let out = stdout(&o);
     assert!(out.contains("def foo():"), "{out}");
     assert!(!out.contains(" | "), "{out}");
-    let o2 = run(&["get", "--context", "1", f.to_str().unwrap(), "2"]);
-    assert_eq!(o2.status.code(), Some(0));
-    let out2 = stdout(&o2);
-    // One line before (blank L2) and one after (blank L6).
-    assert!(out2.contains("2 |"), "{out2}");
-    assert!(out2.contains("6 |"), "{out2}");
 }
 
 #[test]
@@ -801,23 +786,23 @@ fn standalone_comments_flag_applies_in_tree_mode() {
 const LINE_RS: &str = "// Header comment.\nfn alpha() {\n    let a = 1;\n    let b = 2;\n}\n\nfn beta() {\n    let c = 3;\n}\n";
 
 #[test]
-fn line_single_shows_target_with_default_context() {
+fn line_single_shows_only_the_target_line() {
     let d = TempDir::new("line-single");
     let f = d.write("a.rs", LINE_RS);
     let o = run(&["line", "3", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    // The outline is the base view, with the requested lines
-    // inlined as code under their section.
+    // The outline is the base view, with the requested line
+    // inlined as code under its section. No context lines: only
+    // the target shows.
     assert!(out.contains("a.rs  rust  9L"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
     assert!(out.contains("L7-9 | fn beta()"), "{out}");
-    // The target line is marked `>`, two context lines each side.
     assert!(out.contains("3 >     let a = 1;"), "{out}");
-    assert!(out.contains("1 | // Header comment."), "{out}");
-    assert!(out.contains("5 | }"), "{out}");
-    assert!(!out.contains("  6 |"), "{out}");
-    assert!(!out.contains("  7 |"), "{out}");
+    assert!(!out.contains("  1 |"), "{out}");
+    assert!(!out.contains("  2 |"), "{out}");
+    assert!(!out.contains("  4 |"), "{out}");
+    assert!(!out.contains("  5 |"), "{out}");
     // The code sits under its section: after `alpha`, before `beta`.
     let alpha = out.find("fn alpha()").unwrap();
     let code = out.find("3 >").unwrap();
@@ -868,58 +853,17 @@ fn line_out_of_range_and_bad_spec_exit_1() {
 }
 
 #[test]
-fn line_context_flag_and_config() {
-    let d = TempDir::new("line-ctx");
-    let f = d.write("a.rs", LINE_RS);
-    // Flag: zero context shows only the target line.
-    let o = run(&["line", "--context", "0", "3", f.to_str().unwrap()]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("3 >"), "{out}");
-    // Negative checks use the indented code-line form (`  2 |`),
-    // so they don't match the outline ranges (`L1-5 |`).
-    assert!(!out.contains("  2 |"), "{out}");
-    assert!(!out.contains("  4 |"), "{out}");
-    // Config file via RRG_CONFIG: line_context=1, find_context=0.
-    let cfg = d.write("config.toml", "line_context = 1\nfind_context = 0\n");
-    let o = run_env(
-        &["line", "3", f.to_str().unwrap()],
-        &[("RRG_CONFIG", cfg.to_str().unwrap())],
-    );
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("2 | fn alpha() {"), "{out}");
-    assert!(out.contains("4 |     let b = 2;"), "{out}");
-    assert!(!out.contains("  1 |"), "{out}");
-    assert!(!out.contains("  5 |"), "{out}");
-    // The flag overrides the config value.
-    let o = run_env(
-        &["line", "--context", "0", "3", f.to_str().unwrap()],
-        &[("RRG_CONFIG", cfg.to_str().unwrap())],
-    );
-    assert!(!stdout(&o).contains("2 |"), "{}", stdout(&o));
-    // find_context is separate from line_context: find uses 0.
-    let o = run_env(
-        &["find", "let a", f.to_str().unwrap()],
-        &[("RRG_CONFIG", cfg.to_str().unwrap())],
-    );
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("3 >"), "{out}");
-    assert!(!out.contains("2 |"), "{out}");
-    assert!(!out.contains("4 |"), "{out}");
-}
-
-#[test]
 fn find_regex_literal_folder_and_no_match() {
     let d = TempDir::new("find-all");
     let a = d.write("sub/a.py", "def foo():\n    return 1\n\ndef bar():\n    return 2\n");
     let b = d.write("sub/b.py", "x = 1\n# def not-a-def\n");
-    // Regex across a directory: matches grouped by file.
+    // Regex across a directory: matches grouped by file. Each
+    // match is its own block (no context lines).
     let o = run(&["find", "def \\w+", d.path.join("sub").to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("a.py L1, L4"), "{out}");
+    assert!(out.contains("a.py L1"), "{out}");
+    assert!(out.contains("a.py L4"), "{out}");
     assert!(out.contains("1 > def foo():"), "{out}");
     assert!(out.contains("4 > def bar():"), "{out}");
     assert!(out.contains("b.py L2"), "{out}");
@@ -954,6 +898,27 @@ fn line_no_comments_still_shows_comment_lines() {
     let alpha = line_with(&out, "fn alpha()");
     assert!(alpha.starts_with('L'), "{alpha}");
     assert!(!alpha.contains("//"), "{alpha}");
+}
+
+#[test]
+fn line_outline_flags_work_after_subcommand() {
+    let d = TempDir::new("line-globalflags");
+    let f = d.write("a.rs", LINE_RS);
+    // Outline-shaping flags are global, so they work after the
+    // subcommand too (`rrg line 1 file --no-comments`), not just
+    // before it.
+    let o = run(&["line", "1", f.to_str().unwrap(), "--no-comments"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("1 > // Header comment."), "{out}");
+    let alpha = line_with(&out, "fn alpha()");
+    assert!(alpha.starts_with('L'), "{alpha}");
+    assert!(!alpha.contains("//"), "{alpha}");
+    // `-d` after the subcommand also works (depth 2 shows the
+    // `beta` child folded at depth 1 as its own line).
+    let o = run(&["line", "1", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("L7-9 | fn beta()"), "{}", stdout(&o));
 }
 
 #[test]

@@ -44,11 +44,15 @@ pub enum TierOpt {
     Generic,
 }
 
-/// Options shared by the outline command.
+/// Options shared by the outline command. The outline-shaping
+/// flags are `global`, so they also work after a subcommand
+/// (`rrg line 3 file --no-comments`); `--json`, `--tree`,
+/// `--stats`, and `--max-tokens` stay top-level-only because the
+/// subcommands ignore them.
 #[derive(Debug, Args)]
 pub struct OutlineOpts {
     /// Maximum outline depth (default 1; 0 = file header only).
-    #[arg(short, long, value_name = "N")]
+    #[arg(short, long, value_name = "N", global = true)]
     pub depth: Option<usize>,
 
     /// Auto-reduce depth so the outline fits within N tokens.
@@ -56,11 +60,11 @@ pub struct OutlineOpts {
     pub max_tokens: Option<usize>,
 
     /// Maximum signature/description length.
-    #[arg(long, value_name = "N", default_value_t = 100)]
+    #[arg(long, value_name = "N", default_value_t = 100, global = true)]
     pub sig_len: usize,
 
     /// Maximum attached-comment length.
-    #[arg(long, value_name = "N", default_value_t = 80)]
+    #[arg(long, value_name = "N", default_value_t = 80, global = true)]
     pub comment_len: usize,
 
     /// Emit JSON instead of the text outline.
@@ -82,7 +86,7 @@ pub struct OutlineOpts {
     /// the item below them. Applies to the tree-sitter and profile
     /// tiers; the generic fallback keeps its leading-comment
     /// annotation (see ASSUMPTIONS.md).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub standalone_comments: bool,
 
     /// Show section ids (`[N]`) in the text outline. Off by
@@ -90,7 +94,8 @@ pub struct OutlineOpts {
     /// comment-section script, and ids are only needed when
     /// addressing sections with `rrg get`. Ignored when --json is
     /// set (JSON carries ids) and when --tree is set (tree mode is
-    /// already ID-free).
+    /// already ID-free). Top-level-only: making it global would
+    /// collide with `get`'s `ids` positional in clap.
     #[arg(long)]
     pub ids: bool,
 
@@ -102,20 +107,20 @@ pub struct OutlineOpts {
     /// as blank for gap purposes (they do not become gap leaves).
     /// Applies to the tree-sitter and profile tiers; the generic
     /// fallback keeps its leading-comment annotation.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub no_comments: bool,
 
     /// Which extraction tier to use.
-    #[arg(long, value_enum, default_value_t = TierOpt::Auto)]
+    #[arg(long, value_enum, default_value_t = TierOpt::Auto, global = true)]
     pub tier: TierOpt,
 
     /// Directory of extra TOML profiles (overrides embedded and
     /// `~/.config/rrg/profiles/` profiles by id).
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", global = true)]
     pub profile_dir: Option<std::path::PathBuf>,
 
     /// Force a language (e.g. `rust`, `python`) instead of detecting it.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", global = true)]
     pub lang: Option<String>,
 
     /// Print per-file statistics to stderr.
@@ -123,15 +128,15 @@ pub struct OutlineOpts {
     pub stats: bool,
 
     /// Skip files larger than N bytes (default 2000000 = 2 MB).
-    #[arg(long, value_name = "N", default_value_t = crate::model::defaults::MAX_FILE_BYTES)]
+    #[arg(long, value_name = "N", default_value_t = crate::model::defaults::MAX_FILE_BYTES, global = true)]
     pub max_file_bytes: usize,
 
     /// Split leaf sections longer than N lines (default 150).
-    #[arg(long, value_name = "N", default_value_t = 150)]
+    #[arg(long, value_name = "N", default_value_t = 150, global = true)]
     pub max_section_lines: usize,
 
     /// Merge runs of at least N consecutive one-line same-kind sections (default 4).
-    #[arg(long, value_name = "N", default_value_t = 4)]
+    #[arg(long, value_name = "N", default_value_t = 4, global = true)]
     pub merge_min: usize,
 }
 
@@ -142,24 +147,9 @@ pub struct GetOpts {
     #[arg(long)]
     pub raw: bool,
 
-    /// Add N lines of context before/after each section.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    pub context: usize,
-
     /// Warn on stderr if the file changed since this hash was recorded.
     #[arg(long, value_name = "H")]
     pub hash: Option<String>,
-}
-
-/// Options shared by `rrg line` and `rrg find`: context lines
-/// around shown lines.
-#[derive(Debug, Args)]
-pub struct FocusOpts {
-    /// Lines of context before/after each shown line (default 2;
-    /// overrides `line_context` / `find_context` in
-    /// ~/.config/rrg/config.toml — see README).
-    #[arg(long, value_name = "N")]
-    pub context: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -180,19 +170,15 @@ pub enum Command {
     /// under its section, so the line is highlighted without
     /// leaving the outline view.
     Line {
-        #[command(flatten)]
-        opts: FocusOpts,
         /// Line spec: a number, a range `A-B`, or comma-separated
         /// items (`3,10-12`).
         spec: String,
         /// File to read lines from.
         path: String,
     },
-    /// Search a file or directory for a regex, showing matches
-    /// with surrounding context.
+    /// Search a file or directory for a regex, showing the matching
+    /// lines.
     Find {
-        #[command(flatten)]
-        opts: FocusOpts,
         /// Match the pattern literally instead of as a regex.
         #[arg(long, short = 'F')]
         fixed_strings: bool,
@@ -267,9 +253,9 @@ fn print_stdout(text: &str) {
 pub fn run(args: Cli) -> ExitCode {
     match args.command {
         Some(Command::Get { opts, path, ids }) => run_get(&args.opts, opts, path, ids),
-        Some(Command::Line { opts, spec, path }) => run_line(&args.opts, opts, spec, path),
-        Some(Command::Find { opts, fixed_strings, pattern, path }) => {
-            run_find(&args.opts, opts, fixed_strings, pattern, path)
+        Some(Command::Line { spec, path }) => run_line(&args.opts, spec, path),
+        Some(Command::Find { fixed_strings, pattern, path }) => {
+            run_find(&args.opts, fixed_strings, pattern, path)
         }
         None => run_outline(args),
     }
@@ -814,8 +800,8 @@ fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args:
                     format!("L{}-{}", section.start_line, section.end_line)
                 };
                 out.push_str(&format!("--- {main_path}#{id} {range} ---\n"));
-                let lo = section.start_line.saturating_sub(get_opts.context).max(1);
-                let hi = (section.end_line + get_opts.context).min(total);
+                let lo = section.start_line;
+                let hi = section.end_line;
                 if lo <= hi {
                     let width = hi.to_string().len();
                     for n in lo..=hi {
@@ -845,7 +831,7 @@ fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args:
 // `line` and `find` commands.
 // ---------------------------------------------------------------------
 
-fn run_line(top_opts: &OutlineOpts, opts: FocusOpts, spec: String, path: String) -> ExitCode {
+fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
     let targets = match crate::lines::parse_line_spec(&spec) {
         Ok(t) => t,
         Err(e) => {
@@ -853,11 +839,6 @@ fn run_line(top_opts: &OutlineOpts, opts: FocusOpts, spec: String, path: String)
             return ExitCode::from(1);
         }
     };
-    let (cfg, warning) = crate::lines::load_config();
-    if let Some(w) = warning {
-        eprintln!("{w}");
-    }
-    let context = crate::lines::resolve_context(opts.context, cfg.line_context);
     let (bytes, text) = match load_text_file(&path, top_opts.max_file_bytes) {
         Ok(pair) => pair,
         Err(LoadError::Skipped(notice)) => {
@@ -899,11 +880,11 @@ fn run_line(top_opts: &OutlineOpts, opts: FocusOpts, spec: String, path: String)
     }
     let mut sorted: Vec<usize> = target_set.iter().copied().collect();
     sorted.sort_unstable();
-    // The lines to show inline: each target plus `context` lines
-    // around it, merged so no line is shown twice. Targets are
-    // marked `>`, context lines `|`.
+    // The lines to show inline: exactly the targets, merged into
+    // consecutive runs so no line is shown twice. Every shown line
+    // is a target, marked `>`.
     let mut show: Vec<(usize, bool)> = Vec::new();
-    for (lo, hi) in crate::lines::merge_windows(&sorted, context, total) {
+    for (lo, hi) in crate::lines::merge_runs(&sorted, total) {
         for n in lo..=hi {
             show.push((n, target_set.contains(&n)));
         }
@@ -937,7 +918,6 @@ fn run_line(top_opts: &OutlineOpts, opts: FocusOpts, spec: String, path: String)
 
 fn run_find(
     top_opts: &OutlineOpts,
-    opts: FocusOpts,
     fixed_strings: bool,
     pattern: String,
     path: String,
@@ -965,11 +945,6 @@ fn run_find(
             }
         }
     };
-    let (cfg, warning) = crate::lines::load_config();
-    if let Some(w) = warning {
-        eprintln!("{w}");
-    }
-    let context = crate::lines::resolve_context(opts.context, cfg.find_context);
     let (files, collect_errors) = collect_files(&[path.clone()]);
     let mut any_failed = !collect_errors.is_empty();
     let mut stderr_lines: Vec<String> = collect_errors;
@@ -1003,7 +978,7 @@ fn run_find(
         }
         any_match = true;
         let match_set: HashSet<usize> = matches.iter().copied().collect();
-        for (lo, hi) in crate::lines::merge_windows(&matches, context, total) {
+        for (lo, hi) in crate::lines::merge_runs(&matches, total) {
             let in_window: Vec<usize> =
                 matches.iter().copied().filter(|n| *n >= lo && *n <= hi).collect();
             let label = crate::lines::label_for(&in_window);

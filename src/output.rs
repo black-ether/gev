@@ -120,13 +120,11 @@ struct InlineCtx<'a> {
 /// Render one file's outline as text, injecting the given source
 /// lines inline after the outline line of the deepest displayed
 /// section containing each line. Used by `rrg line`: the outline
-/// is the base view, and the requested lines (plus `--context`
-/// lines around them) appear as code directly under their section,
-/// marked `>` for requested lines and `|` for context lines, so a
-/// line is highlighted without leaving the outline. The source
-/// text is shown verbatim — comments included — whatever
-/// `--no-comments` does to the outline. Always ends with a
-/// trailing newline.
+/// is the base view, and the requested lines appear as code
+/// directly under their section, marked `>`, so a line is
+/// highlighted without leaving the outline. The source text is
+/// shown verbatim — comments included — whatever `--no-comments`
+/// does to the outline. Always ends with a trailing newline.
 pub fn render_outline_text_with_lines(
     outline: &FileOutline,
     opts: &RenderOpts,
