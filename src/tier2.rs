@@ -917,6 +917,10 @@ pub struct Tier2Options {
     /// Show comments as their own sections instead of attaching
     /// them to the following declaration (`--standalone-comments`).
     pub standalone_comments: bool,
+    /// Drop comments from the outline entirely (`--no-comments`):
+    /// no trailing annotation on items, and no `comment` sections
+    /// for unattached comment blocks.
+    pub no_comments: bool,
 }
 
 impl Default for Tier2Options {
@@ -926,6 +930,7 @@ impl Default for Tier2Options {
             max_section_lines: crate::model::defaults::MAX_LEAF_LINES,
             merge_run_min: crate::model::defaults::MERGE_RUN_MIN,
             standalone_comments: false,
+            no_comments: false,
         }
     }
 }
@@ -1450,6 +1455,7 @@ fn attach_comment(
     lexed: &Lexed,
     profile: &CompiledProfile,
     standalone: bool,
+    no_comments: bool,
 ) {
     let p = &profile.profile;
     // Decorators / attributes directly above the declaration.
@@ -1467,7 +1473,11 @@ fn attach_comment(
     // Standalone comments (`--standalone-comments`): keep the
     // decorator extension above but skip the comment block, so it
     // stays uncovered and gap filling turns it into its own
-    // `comment` section.
+    // `comment` section. Dropped comments (`--no-comments`) are
+    // handled below instead: no text is stored, but the
+    // declaration's range still extends to cover the comment block
+    // as header lines, so the lines stay covered without a
+    // `comment` section (see `rules::verify_tree`'s partition rule).
     if standalone {
         return;
     }
@@ -1503,6 +1513,13 @@ fn attach_comment(
     }
     block.reverse();
     let joined = normalize_ws(&block.join(" "));
+    if no_comments {
+        // No text, but cover the block as header lines — even a
+        // license block, which otherwise becomes a `header`
+        // section of its own.
+        decl.start = first;
+        return;
+    }
     if joined.is_empty() || looks_like_license(&joined) {
         return;
     }
@@ -1589,10 +1606,14 @@ fn gap_leaves(
     lang: &str,
     lexed: &Lexed,
     standalone: bool,
+    no_comments: bool,
     profile: &CompiledProfile,
 ) -> Vec<Section> {
     let mut out = Vec::new();
     let mut i = start;
+    // A comment-only run held for the next code leaf (leading
+    // comments before the first code line of the gap).
+    let mut pending: Option<(usize, usize)> = None;
     while i <= end {
         while i <= end && is_blank(&lines[i - 1]) {
             i += 1;
@@ -1614,23 +1635,82 @@ fn gap_leaves(
                 while m < j && gap_comment_line(m, lines, lang, lexed, profile) == is_c {
                     m += 1;
                 }
-                out.push(gap_leaf(lines, k, m - 1, lang, lexed));
+                out.push(gap_leaf(lines, k, m - 1, lang, lexed, profile, false));
+                k = m;
+            }
+        } else if no_comments {
+            // Split into comment/code sub-runs; fold each comment
+            // sub-run into the adjacent code leaf, so no comment
+            // text appears and every line stays covered. The caller
+            // guarantees the gap holds at least one code line (see
+            // `outline_profile`), so every comment sub-run finds a
+            // code leaf to fold into.
+            let mut k = i;
+            while k < j {
+                let is_c = gap_comment_line(k, lines, lang, lexed, profile);
+                let mut m = k + 1;
+                while m < j && gap_comment_line(m, lines, lang, lexed, profile) == is_c {
+                    m += 1;
+                }
+                if is_c {
+                    if let Some(last) = out.last_mut() {
+                        last.end_line = m - 1;
+                    } else {
+                        // No code leaf yet: accumulate into the
+                        // pending span (keep the earliest start,
+                        // extend to the latest end) so the first
+                        // code leaf covers every comment run before
+                        // it, even across blank lines.
+                        pending = Some(match pending {
+                            Some((ps, _)) => (ps, m - 1),
+                            None => (k, m - 1),
+                        });
+                    }
+                } else {
+                    let leaf_start = pending.map(|(ps, _)| ps).unwrap_or(k);
+                    pending = None;
+                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, lexed, profile, true));
+                }
                 k = m;
             }
         } else {
-            out.push(gap_leaf(lines, i, j - 1, lang, lexed));
+            out.push(gap_leaf(lines, i, j - 1, lang, lexed, profile, false));
         }
         i = j;
+    }
+    // A trailing comment run with no following code in this gap:
+    // fold it into the last code leaf (there is one — the caller
+    // guarantees a code line in the gap).
+    if let Some((_, pe)) = pending {
+        if let Some(last) = out.last_mut() {
+            last.end_line = pe;
+        }
     }
     out
 }
 
+/// True when the line span holds at least one code line (a
+/// non-blank line that is not entirely a comment). Used by
+/// `outline_profile` in no-comments mode to decide whether a gap
+/// can be folded into a neighbouring section instead of getting
+/// gap leaves.
+fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed, profile: &CompiledProfile) -> bool {
+    (start..=end).any(|n| !is_blank(&lines[n - 1]) && !gap_comment_line(n, lines, lang, lexed, profile))
+}
+
 /// One gap leaf for a line span: a maximal non-blank run, or one
 /// comment/code sub-run of it in standalone mode.
-fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed) -> Section {
+fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed, profile: &CompiledProfile, no_comments: bool) -> Section {
     let top_of_file = start == 1;
     let (kind, synthetic, gap) = gap_kind(lines, start, end, lang, top_of_file, lexed);
-    let desc_line = (start..=end).find(|&n| !lines[n - 1].trim_start().starts_with("#!")).unwrap_or(start);
+    // A shebang line never describes a section (P1 rule); use
+    // the next line of the run for the description instead. In
+    // no-comments mode the description must also come from a code
+    // line, never a folded-in comment line.
+    let desc_line = (start..=end).find(|&n| {
+        !lines[n - 1].trim_start().starts_with("#!")
+            && (!no_comments || !gap_comment_line(n, lines, lang, lexed, profile))
+    }).unwrap_or(start);
     let desc = normalize_ws(&lines[desc_line - 1]);
     let mut section = Section::new(0, &kind, &desc, start, end);
     section.synthetic = synthetic;
@@ -1726,7 +1806,7 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
         stack.push(idx);
     }
     for d in decls.iter_mut() {
-        attach_comment(d, &lines, &lexed, profile, opts.standalone_comments);
+        attach_comment(d, &lines, &lexed, profile, opts.standalone_comments, opts.no_comments);
     }
     // Arena build (children have higher indices than parents).
     struct Arena {
@@ -1766,15 +1846,38 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     sections.sort_by_key(|s| s.start_line);
     let mut out: Vec<Section> = Vec::new();
     let mut cursor = 1usize;
-    for s in sections {
+    for mut s in sections {
         if s.start_line > cursor {
-            out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, profile));
+            if opts.no_comments && !gap_has_code(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, profile) {
+                // Comment-only gap: fold it into this section as
+                // header lines instead of a `comment` section, so
+                // the lines stay covered (partition rule) without
+                // appearing in the outline.
+                let first = (cursor..s.start_line)
+                    .find(|&n| !is_blank(&lines[n - 1]))
+                    .unwrap_or(cursor);
+                s.start_line = first;
+            } else {
+                out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, opts.no_comments, profile));
+            }
         }
         cursor = s.end_line + 1;
         out.push(s);
     }
     if cursor <= total {
-        out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, profile));
+        if opts.no_comments && !gap_has_code(&lines, cursor, total, &opts.lang, &lexed, profile) {
+            // Trailing comment-only gap: fold it into the last
+            // section as trailer lines. (If the file has no sections
+            // at all — only comments — there is nothing to fold into
+            // and the outline is empty.)
+            if let Some(last) = out.last_mut() {
+                if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
+                    last.end_line = n;
+                }
+            }
+        } else {
+            out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, opts.no_comments, profile));
+        }
     }
     let counts = postprocess(&mut out, &lines, opts.max_section_lines, opts.merge_run_min, opts.standalone_comments);
     assign_ids(&mut out);
@@ -2247,6 +2350,56 @@ pattern = '^\s*\}\s*else\s*\{'
         assert!(flat.iter().all(|s| s.kind != "comment" || s.start_line != 3), "no comment section at L3 by default");
         let ifs = flat.iter().find(|s| s.kind == "if").expect("if section");
         assert_eq!(ifs.comment.as_deref(), Some("0.3| Set Configuration"));
+    }
+
+    #[test]
+    fn no_comments_drops_annotations_and_comment_sections() {
+        // Same fixture shape as the standalone test, with
+        // no-comments on: the `#0.3| ...` comment leaves no trace
+        // at all — no `comment` section, no annotation on the `if`
+        // — while the `if` still covers the comment line as a
+        // header line (partition rule) and the assignment lines
+        // above it stay a plain `code` leaf.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "$configFileName = \"pp_settings.json\"\n$more = 1\n#0.3| Set Configuration\nif ($configFilePath) {\n    Write-Host ok\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { no_comments: true, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment sections");
+        assert!(flat.iter().all(|s| s.comment.is_none()), "no annotations");
+        let ifs = flat.iter().find(|s| s.kind == "if").expect("if section");
+        assert_eq!(ifs.start_line, 3, "if covers its comment as a header line");
+        let code = flat.iter().find(|s| s.kind == "code").expect("code leaf");
+        assert_eq!((code.start_line, code.end_line), (1, 2));
+        // A license-style block comment split by blank lines
+        // before the first code line: every comment run folds into
+        // the one code leaf, so no line is left uncovered (the
+        // pending span must accumulate, not reset per run).
+        let src = "<#\n  File: x.ps1\n\n  Copyright 2025\n\n  Licensed under the Apache License.\n#>\n[CmdletBinding()]\nparam(\n)\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { no_comments: true, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment sections");
+        assert!(flat.iter().all(|s| s.comment.is_none()), "no annotations");
+        let code = flat.iter().find(|s| s.kind == "code").expect("code leaf");
+        assert_eq!(code.start_line, 1, "code leaf covers the whole header block");
+        assert_eq!(code.description, "[CmdletBinding()]");
     }
 
     #[test]

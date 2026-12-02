@@ -68,6 +68,11 @@ pub struct Tier1Options {
     /// Show comments as their own sections instead of attaching
     /// them to the following declaration (`--standalone-comments`).
     pub standalone_comments: bool,
+    /// Drop comments from the outline entirely (`--no-comments`):
+    /// no trailing `// ...` annotation on items, and no `comment`
+    /// sections for unattached comment blocks. Comment lines are
+    /// treated as blank for gap purposes.
+    pub no_comments: bool,
 }
 
 /// Share of error lines above which the whole file falls back.
@@ -85,6 +90,7 @@ impl Default for Tier1Options {
             error_share_fallback: DEFAULT_ERROR_SHARE_FALLBACK,
             parse_timeout_micros: DEFAULT_PARSE_TIMEOUT_MICROS,
             standalone_comments: false,
+            no_comments: false,
         }
     }
 }
@@ -931,6 +937,7 @@ fn attach_comment(
     source: &str,
     lines: &[String],
     standalone: bool,
+    no_comments: bool,
 ) -> (Option<String>, Option<usize>) {
     // 0. Attribute lines between a comment block and the section
     // (Rust `#[derive(...)]` / `#[cfg(...)]`: tree-sitter keeps the
@@ -961,7 +968,11 @@ fn attach_comment(
     // attribute extension above (so `#[derive(...)]` still joins
     // its item) but skip every attachment step, so the comment
     // block stays uncovered and gap filling turns it into its own
-    // `comment` section.
+    // `comment` section. Dropped comments (`--no-comments`) are
+    // handled per step below instead: no text is stored, but the
+    // section's range still extends to cover the comment block as
+    // header lines, so the lines stay covered without a `comment`
+    // section (see `rules::verify_tree`'s partition rule).
     if standalone {
         return (None, attr_first);
     }
@@ -987,6 +998,12 @@ fn attach_comment(
     if !block.is_empty() {
         block.reverse();
         let joined = block.iter().map(|c| clean_comment_text(&c.text)).collect::<Vec<_>>().join(" ");
+        if no_comments {
+            // No text, but cover the block as header lines — even a
+            // license block, which otherwise becomes a `header`
+            // section of its own.
+            return (None, Some(block[0].start_line));
+        }
         if !joined.is_empty() && !looks_like_license(&joined) {
             return (comment_block_sentence(&[joined]), Some(block[0].start_line));
         }
@@ -994,6 +1011,11 @@ fn attach_comment(
     }
     // 2. Docstring: first statement of the body is a string literal.
     if let Some(doc) = docstring_of(candidate.node, source) {
+        if no_comments {
+            // No text; the docstring lines are already inside the
+            // section's range, so they stay covered.
+            return (None, attr_first);
+        }
         if !looks_like_license(&doc) {
             return (Some(first_sentence(&doc)), attr_first);
         }
@@ -1012,6 +1034,11 @@ fn attach_comment(
     }
     if !inner.is_empty() {
         let joined = inner.join(" ");
+        if no_comments {
+            // No text; the inner-doc lines are already inside the
+            // section's range, so they stay covered.
+            return (None, attr_first);
+        }
         if !looks_like_license(&joined) {
             return (comment_block_sentence(&[joined]), attr_first);
         }
@@ -1064,6 +1091,7 @@ fn build_tree(
     source: &str,
     lines: &[String],
     standalone_comments: bool,
+    no_comments: bool,
 ) -> Vec<Section> {
     struct Arena {
         section: Section,
@@ -1077,7 +1105,7 @@ fn build_tree(
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
         let mut section = Section::new(0, &c.kind, &desc, c.start_line, c.end_line);
-        let (comment, range_start) = attach_comment(c, comments, source, lines, standalone_comments);
+        let (comment, range_start) = attach_comment(c, comments, source, lines, standalone_comments, no_comments);
         section.comment = comment;
         if let Some(first) = range_start {
             section.start_line = first;
@@ -1182,6 +1210,7 @@ fn fill_top_level(
     lines: &[String],
     lang: &str,
     standalone_comments: bool,
+    no_comments: bool,
     comments: &[CommentNode],
 ) -> Vec<Section> {
     let total = lines.len();
@@ -1215,15 +1244,38 @@ fn fill_top_level(
     // Gap leaves for uncovered line spans.
     let mut out: Vec<Section> = Vec::new();
     let mut cursor = 1usize;
-    for s in sections {
+    for mut s in sections {
         if s.start_line > cursor {
-            out.extend(gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, comments));
+            if no_comments && !gap_has_code(lines, cursor, s.start_line - 1, lang, comments) {
+                // Comment-only gap: fold it into this section as
+                // header lines instead of a `comment` section, so
+                // the lines stay covered (partition rule) without
+                // appearing in the outline.
+                let first = (cursor..s.start_line)
+                    .find(|&n| !is_blank(&lines[n - 1]))
+                    .unwrap_or(cursor);
+                s.start_line = first;
+            } else {
+                out.extend(gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, no_comments, comments));
+            }
         }
         cursor = s.end_line + 1;
         out.push(s);
     }
     if cursor <= total {
-        out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, comments));
+        if no_comments && !gap_has_code(lines, cursor, total, lang, comments) {
+            // Trailing comment-only gap: fold it into the last
+            // section as trailer lines. (If the file has no sections
+            // at all — only comments — there is nothing to fold into
+            // and the outline is empty.)
+            if let Some(last) = out.last_mut() {
+                if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
+                    last.end_line = n;
+                }
+            }
+        } else {
+            out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, no_comments, comments));
+        }
     }
     out
 }
@@ -1235,17 +1287,27 @@ fn fill_top_level(
 /// boundaries so comment-only lines form their own `comment`
 /// leaves instead of being swallowed into a neighbouring `code`
 /// leaf (e.g. a doc comment directly above a declaration, with
-/// uncovered code directly above the comment).
+/// uncovered code directly above the comment). With no-comments on,
+/// a run is split the same way but each comment sub-run is folded
+/// into the adjacent code leaf (its range extends over the comment
+/// lines), so no comment text appears and every line stays
+/// covered. The caller guarantees the gap holds at least one code
+/// line (see `fill_top_level`), so every comment sub-run finds a
+/// code leaf to fold into.
 fn gap_leaves(
     lines: &[String],
     start: usize,
     end: usize,
     lang: &str,
     standalone: bool,
+    no_comments: bool,
     comments: &[CommentNode],
 ) -> Vec<Section> {
     let mut out = Vec::new();
     let mut i = start;
+    // A comment-only run held for the next code leaf (leading
+    // comments before the first code line of the gap).
+    let mut pending: Option<(usize, usize)> = None;
     while i <= end {
         while i <= end && is_blank(&lines[i - 1]) {
             i += 1;
@@ -1267,25 +1329,78 @@ fn gap_leaves(
                 while m < j && gap_comment_line(m, lines, lang, comments) == is_c {
                     m += 1;
                 }
-                out.push(gap_leaf(lines, k, m - 1, lang));
+                out.push(gap_leaf(lines, k, m - 1, lang, comments, false));
+                k = m;
+            }
+        } else if no_comments {
+            // Split into comment/code sub-runs; fold each comment
+            // sub-run into the adjacent code leaf.
+            let mut k = i;
+            while k < j {
+                let is_c = gap_comment_line(k, lines, lang, comments);
+                let mut m = k + 1;
+                while m < j && gap_comment_line(m, lines, lang, comments) == is_c {
+                    m += 1;
+                }
+                if is_c {
+                    if let Some(last) = out.last_mut() {
+                        last.end_line = m - 1;
+                    } else {
+                        // No code leaf yet: accumulate into the
+                        // pending span (keep the earliest start,
+                        // extend to the latest end) so the first
+                        // code leaf covers every comment run before
+                        // it, even across blank lines.
+                        pending = Some(match pending {
+                            Some((ps, _)) => (ps, m - 1),
+                            None => (k, m - 1),
+                        });
+                    }
+                } else {
+                    let leaf_start = pending.map(|(ps, _)| ps).unwrap_or(k);
+                    pending = None;
+                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, comments, true));
+                }
                 k = m;
             }
         } else {
-            out.push(gap_leaf(lines, i, j - 1, lang));
+            out.push(gap_leaf(lines, i, j - 1, lang, comments, false));
         }
         i = j;
+    }
+    // A trailing comment run with no following code in this gap:
+    // fold it into the last code leaf (there is one — the caller
+    // guarantees a code line in the gap).
+    if let Some((_, pe)) = pending {
+        if let Some(last) = out.last_mut() {
+            last.end_line = pe;
+        }
     }
     out
 }
 
+/// True when the line span holds at least one code line (a
+/// non-blank line that is not entirely a comment). Used by
+/// `fill_top_level` in no-comments mode to decide whether a gap
+/// can be folded into a neighbouring section instead of getting
+/// gap leaves.
+fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode]) -> bool {
+    (start..=end).any(|n| !is_blank(&lines[n - 1]) && !gap_comment_line(n, lines, lang, comments))
+}
+
 /// One gap leaf for a line span: a maximal non-blank run, or one
 /// comment/code sub-run of it in standalone mode.
-fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str) -> Section {
+fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode], no_comments: bool) -> Section {
     let top_of_file = start == 1;
     let (kind, synthetic, gap) = gap_kind(lines, start, end, lang, top_of_file);
     // A shebang line never describes a section (P1 rule); use
-    // the next line of the run for the description instead.
-    let desc_line = (start..=end).find(|&n| !lines[n - 1].trim_start().starts_with("#!")).unwrap_or(start);
+    // the next line of the run for the description instead. In
+    // no-comments mode the description must also come from a code
+    // line, never a folded-in comment line.
+    let desc_line = (start..=end).find(|&n| {
+        !lines[n - 1].trim_start().starts_with("#!")
+            && (!no_comments || !gap_comment_line(n, lines, lang, comments))
+    }).unwrap_or(start);
     let desc = normalize_ws(&lines[desc_line - 1]);
     let mut section = Section::new(0, &kind, &desc, start, end);
     section.synthetic = synthetic;
@@ -1379,8 +1494,8 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
         return fallback("no-sections", err_lines);
     }
     let mut sections = crate::timing::span("t1-build", || {
-        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, opts.standalone_comments);
-        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, &walk.comments);
+        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, opts.standalone_comments, opts.no_comments);
+        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.no_comments, &walk.comments);
         sections
     });
     let counts = crate::timing::span("t1-postprocess", || {
@@ -1759,6 +1874,58 @@ mod tests {
         assert_eq!(flat[1].start_line, 2);
         assert_eq!(flat[1].end_line, 2);
         assert_eq!(flat[2].kind, "fn");
+    }
+
+    #[test]
+    fn no_comments_drops_annotations_and_comment_sections() {
+        // Same fixture shape as the standalone test, with
+        // no-comments on: the doc comment leaves no trace at all —
+        // no `comment` section, no annotation on the struct — while
+        // the `#[derive]` line still joins the struct's range and
+        // the doc comment lines are covered as the struct's header
+        // lines (partition rule).
+        let src = "/// A simple regex matcher.\n///\n/// More detail here.\n#[derive(Clone, Debug)]\npub struct RegexMatcher {\n    x: i32,\n}\n";
+        let o = outline_treesitter(
+            src,
+            &Tier1Options { no_comments: true, ..opts("rust") },
+        );
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment sections");
+        assert!(flat.iter().all(|s| s.comment.is_none()), "no annotations");
+        let strukt = flat.iter().find(|s| s.kind == "struct").expect("struct");
+        assert_eq!(strukt.start_line, 1, "struct covers its doc comment as header lines");
+        // A comment directly above a fn is covered as the fn's
+        // header line, not split out as its own section.
+        let src = "x = 1\n# Comment about foo.\ndef foo():\n    pass\n";
+        let o = outline_treesitter(
+            src,
+            &Tier1Options { no_comments: true, ..opts("python") },
+        );
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment sections");
+        assert!(flat.iter().all(|s| s.comment.is_none()), "no annotations");
+        assert_eq!(flat[0].kind, "code");
+        assert_eq!(flat[0].end_line, 1);
+        let f = flat.iter().find(|s| s.kind == "fn").expect("fn");
+        assert_eq!(f.start_line, 2, "fn covers its comment as a header line");
+        // A separator comment separated by blank lines from the
+        // following fn is folded into that fn as a header line.
+        let src = "fn a() {\n    x();\n}\n\n// ----- separator -----\n\nfn b() {\n    y();\n}\n";
+        let o = outline_treesitter(
+            src,
+            &Tier1Options { no_comments: true, ..opts("rust") },
+        );
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment sections");
+        assert!(flat.iter().all(|s| s.comment.is_none()), "no annotations");
+        let b = flat.iter().find(|s| s.description == "fn b() {").expect("fn b");
+        assert_eq!(b.start_line, 5, "fn b covers the separator as a header line");
     }
 
     // -----------------------------------------------------------------

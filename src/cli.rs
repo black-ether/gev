@@ -85,6 +85,17 @@ pub struct OutlineOpts {
     #[arg(long)]
     pub standalone_comments: bool,
 
+    /// Drop comments from the outline entirely: no trailing
+    /// `// ...` annotation on items, and no `comment` sections for
+    /// unattached comment blocks. The outline shows code structure
+    /// only, like codecore's, so the two can be compared
+    /// head-to-head on structure alone. Comment lines are treated
+    /// as blank for gap purposes (they do not become gap leaves).
+    /// Applies to the tree-sitter and profile tiers; the generic
+    /// fallback keeps its leading-comment annotation.
+    #[arg(long)]
+    pub no_comments: bool,
+
     /// Which extraction tier to use.
     #[arg(long, value_enum, default_value_t = TierOpt::Auto)]
     pub tier: TierOpt,
@@ -362,6 +373,7 @@ fn outline_loaded(
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
         standalone_comments: opts.standalone_comments,
+        no_comments: opts.no_comments,
         ..crate::tier1::Tier1Options::default()
     };
     let t2opts = crate::tier2::Tier2Options {
@@ -369,6 +381,7 @@ fn outline_loaded(
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
         standalone_comments: opts.standalone_comments,
+        no_comments: opts.no_comments,
     };
     // The profile for this file is resolved lazily (P4): looking
     // it up loads the whole profile set (~10 ms), so it happens
@@ -1099,6 +1112,7 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
+            no_comments: false,
         };
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let (o1, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
@@ -1139,6 +1153,7 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
+            no_comments: false,
         }
     }
 
