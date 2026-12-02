@@ -799,32 +799,43 @@ fn line_single_shows_target_with_default_context() {
     let o = run(&["line", "3", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("---"), "{out}");
-    assert!(out.contains("L3"), "{out}");
+    // The outline is the base view, with the requested lines
+    // inlined as code under their section.
+    assert!(out.contains("a.rs  rust  9L  tier=treesitter"), "{out}");
+    assert!(out.contains("L1-5 | fn alpha()"), "{out}");
+    assert!(out.contains("L7-9 | fn beta()"), "{out}");
+    // The target line is marked `>`, two context lines each side.
     assert!(out.contains("3 >     let a = 1;"), "{out}");
-    // Two context lines each side, no more.
     assert!(out.contains("1 | // Header comment."), "{out}");
     assert!(out.contains("5 | }"), "{out}");
-    assert!(!out.contains("6 |"), "{out}");
-    assert!(!out.contains("7 |"), "{out}");
+    assert!(!out.contains("  6 |"), "{out}");
+    assert!(!out.contains("  7 |"), "{out}");
+    // The code sits under its section: after `alpha`, before `beta`.
+    let alpha = out.find("fn alpha()").unwrap();
+    let code = out.find("3 >").unwrap();
+    let beta = out.find("fn beta()").unwrap();
+    assert!(alpha < code && code < beta, "{out}");
 }
 
 #[test]
-fn line_list_gives_two_blocks_and_range_one_block() {
+fn line_list_highlights_each_target() {
     let d = TempDir::new("line-list");
     let f = d.write("a.rs", LINE_RS);
     let o = run(&["line", "3,8", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("L3"), "{out}");
-    assert!(out.contains("L8"), "{out}");
+    // One outline, both targets marked `>`, each under its own section.
     assert!(out.contains("3 >     let a = 1;"), "{out}");
     assert!(out.contains("8 >     let c = 3;"), "{out}");
+    let alpha = out.find("fn alpha()").unwrap();
+    let first = out.find("3 >").unwrap();
+    let beta = out.find("fn beta()").unwrap();
+    let second = out.find("8 >").unwrap();
+    assert!(alpha < first && first < beta && beta < second, "{out}");
     // Range: every line in it is a target.
     let o = run(&["line", "3-4", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("L3-4"), "{out}");
     assert!(out.contains("3 >     let a = 1;"), "{out}");
     assert!(out.contains("4 >     let b = 2;"), "{out}");
 }
@@ -857,8 +868,10 @@ fn line_context_flag_and_config() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("3 >"), "{out}");
-    assert!(!out.contains("2 |"), "{out}");
-    assert!(!out.contains("4 |"), "{out}");
+    // Negative checks use the indented code-line form (`  2 |`),
+    // so they don't match the outline ranges (`L1-5 |`).
+    assert!(!out.contains("  2 |"), "{out}");
+    assert!(!out.contains("  4 |"), "{out}");
     // Config file via RRG_CONFIG: line_context=1, find_context=0.
     let cfg = d.write("config.toml", "line_context = 1\nfind_context = 0\n");
     let o = run_env(
@@ -869,8 +882,8 @@ fn line_context_flag_and_config() {
     let out = stdout(&o);
     assert!(out.contains("2 | fn alpha() {"), "{out}");
     assert!(out.contains("4 |     let b = 2;"), "{out}");
-    assert!(!out.contains("1 |"), "{out}");
-    assert!(!out.contains("5 |"), "{out}");
+    assert!(!out.contains("  1 |"), "{out}");
+    assert!(!out.contains("  5 |"), "{out}");
     // The flag overrides the config value.
     let o = run_env(
         &["line", "--context", "0", "3", f.to_str().unwrap()],
@@ -919,39 +932,40 @@ fn find_regex_literal_folder_and_no_match() {
 }
 
 #[test]
-fn showrest_on_line_marks_containing_section() {
-    let d = TempDir::new("showrest-line");
+fn line_no_comments_still_shows_comment_lines() {
+    let d = TempDir::new("line-nocomments");
     let f = d.write("a.rs", LINE_RS);
-    let o = run(&["line", "--showrest", "3", f.to_str().unwrap()]);
+    // `--no-comments` hides comments from the outline, but the
+    // inlined code is verbatim source: a comment target still
+    // shows, marked `>`.
+    let o = run(&["--no-comments", "line", "1", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("3 >     let a = 1;"), "{out}");
-    // The depth-1 outline follows, with the section holding
-    // line 3 marked ` *` and the other one unmarked.
-    assert!(out.contains("a.rs  rust  9L  tier=treesitter"), "{out}");
-    assert!(out.contains("fn alpha() {"), "{out}");
-    // The outline lines carry the `L…` ranges; the focused block
-    // above also mentions the names, so match on the range.
-    let alpha = out.lines().find(|l| l.contains("fn alpha()") && l.contains("L1-5")).unwrap();
-    assert!(alpha.contains(" *"), "{alpha}");
-    let beta = out.lines().find(|l| l.contains("fn beta()") && l.contains("L7-9")).unwrap();
-    assert!(!beta.contains(" *"), "{beta}");
-    // Without --showrest there is no outline.
-    let o = run(&["line", "3", f.to_str().unwrap()]);
-    assert!(!stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
+    assert!(out.contains("1 > // Header comment."), "{out}");
+    // The outline's `alpha` line carries no comment annotation.
+    let alpha = line_with(&out, "fn alpha()");
+    assert!(alpha.starts_with('L'), "{alpha}");
+    assert!(!alpha.contains("//"), "{alpha}");
 }
 
 #[test]
-fn showrest_on_find_marks_each_matched_file() {
-    let d = TempDir::new("showrest-find");
-    let f = d.write("a.rs", LINE_RS);
-    let o = run(&["find", "--showrest", "let c", f.to_str().unwrap()]);
+fn line_depth_two_interleaves_code_with_children() {
+    let d = TempDir::new("line-depth2");
+    let f = d.write(
+        "a.py",
+        "class Parser:\n    def __init__(self, src):\n        self.src = src\n\n    marker = 1\n\n    def next_token(self):\n        return None\n",
+    );
+    // Target range 3-7 spans `__init__` and the class-level line
+    // after it. The code must read in source order: `__init__`'s
+    // lines first, then the class-level lines, then `next_token`.
+    let o = run(&["-d", "2", "line", "3-7", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("8 >     let c = 3;"), "{out}");
-    assert!(out.contains("a.rs  rust  9L  tier=treesitter"), "{out}");
-    let beta = out.lines().find(|l| l.contains("fn beta()") && l.contains("L7-9")).unwrap();
-    assert!(beta.contains(" *"), "{beta}");
-    let alpha = out.lines().find(|l| l.contains("fn alpha()") && l.contains("L1-5")).unwrap();
-    assert!(!alpha.contains(" *"), "{alpha}");
+    assert!(out.contains("3 >         self.src = src"), "{out}");
+    assert!(out.contains("5 >     marker = 1"), "{out}");
+    assert!(out.contains("7 >     def next_token(self):"), "{out}");
+    let init = out.find("fn __init__").unwrap();
+    let marker = out.find("5 >").unwrap();
+    let next = out.find("fn next_token").unwrap();
+    assert!(init < marker && marker < next, "{out}");
 }

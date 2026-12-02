@@ -153,18 +153,53 @@ exit 1 if any id fails.
 
 ```sh
 ./target/release/rrg line 19 fixtures/python/sample.py
-./target/release/rrg line 23,67 file.rs                # several lines, one block each
+./target/release/rrg line 23,67 file.rs                # several lines, highlighted in place
 ./target/release/rrg line 10-32 file.rs                # exact range
 ./target/release/rrg line 3,10-12 --context 0 file.rs  # no context lines
-./target/release/rrg line --showrest 3 file.rs         # lines plus the root outline
 ./target/release/rrg find 'def \w+' src/              # regex, recursive, gitignore-aware
 ./target/release/rrg find -F 'a.b' file.rs             # literal match, not a regex
-./target/release/rrg find --showrest 'TODO' src/
 ```
 
-Both commands print the shown lines the way `get` does (`  42 |
-code`), with the requested or matching lines marked `>` instead of
-`|`, and two lines of context on each side by default:
+`line` takes a spec — a single number, a range `A-B`, or
+comma-separated items (`3,10-12`) — and one file. It prints the
+file's outline (depth from `-d`, default 1) with the requested
+lines inlined as code directly under their section, so a line or
+range is highlighted without leaving the outline view. The
+requested lines are marked `>` and the context lines `|`, the
+same `N > code` / `N | code` style as `get`, indented one level
+under their section; the rest of the outline is unchanged. Code
+lines are interleaved with child sections in source order, so a
+range spanning a section boundary still reads top to bottom.
+The inlined code is the verbatim source — comments included —
+whatever `--no-comments` does to the outline. Two lines of
+context print on each side by default, and overlapping or
+adjacent windows merge, so a line is never printed twice:
+
+```text
+fixtures/python/sample.py  python  63L  tier=treesitter  @fa68f6
+L16-30 | class Parser: (+2)   // A tiny parser state holder.
+  17 |     """A tiny parser state holder."""
+  18 |
+  19 >     def __init__(self, src):
+  20 |         # Source text being parsed.
+  21 |         self.src = src
+L33-40 | fn main():   // Entry point: parse stdin and print tokens.
+...
+```
+
+A target past the end of the file is an error
+(`ERROR line 99 out of range; file has 9 lines`, exit 1); a range
+whose start is in range but whose end runs past the end is clamped
+with a warning on stderr instead of failing. `0`, a reversed
+range, and non-numeric input are spec errors (exit 1).
+
+`find` takes a regex and a file or a directory (recursive,
+respecting `.gitignore`, sorted — the same walk as the outline
+command) and prints one block per match window, grouped by file
+with a file header per block. The shown lines are printed the
+way `get` does (`  42 | code`), with the matching lines marked
+`>` instead of `|`, and two lines of context on each side by
+default:
 
 ```text
 --- fixtures/python/sample.py L19 ---
@@ -175,33 +210,11 @@ code`), with the requested or matching lines marked `>` instead of
 21 |         self.src = src
 ```
 
-`line` takes a spec — a single number, a range `A-B`, or
-comma-separated items (`3,10-12`) — and one file. Overlapping or
-adjacent context windows merge into a single block, so a line is
-never printed twice; each block gets its own `--- path L… ---`
-header naming the target lines inside it (ranges collapsed:
-`L3, L10-12`). A target past the end of the file is an error
-(`ERROR line 99 out of range; file has 9 lines`, exit 1); a range
-whose start is in range but whose end runs past the end is clamped
-with a warning on stderr instead of failing. `0`, a reversed
-range, and non-numeric input are spec errors (exit 1).
-
-`find` takes a regex and a file or a directory (recursive,
-respecting `.gitignore`, sorted — the same walk as the outline
-command) and prints one block per match window, grouped by file
-with a file header per block. `-F/--fixed-strings` matches the
-pattern literally. An invalid regex is a usage error (exit 2).
-No matches prints `rrg: no matches for '<pattern>' in <path>` on
-stdout and exits 1 (grep convention). Binary files are skipped
-with a notice, as elsewhere.
-
-`--showrest` (both commands) appends the file's depth-1 outline
-after the focused lines — the same root outline the outline
-command prints, header included — so you can see where the shown
-lines sit in the whole file. The section containing the shown
-lines is marked ` *` after its range (`[36] switch (...) {
-L191-2566 * (+420)`); with `find` each matched file gets its own
-outline after its matches, marked with that file's match lines.
+`-F/--fixed-strings` matches the pattern literally. An invalid
+regex is a usage error (exit 2). No matches prints
+`rrg: no matches for '<pattern>' in <path>` on stdout and exits 1
+(grep convention). Binary files are skipped with a notice, as
+elsewhere.
 
 Context is configurable: `--context N` on either subcommand
 wins, then the config file, then the default of 2. The config

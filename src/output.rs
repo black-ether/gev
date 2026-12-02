@@ -15,10 +15,12 @@
 //! descendants when folded by the depth limit. Section ids (`[N]`)
 //! appear only with `--ids`, after the separator, so the range
 //! column stays aligned in both modes. `get` prints `  42 | code`
-//! lines (`--raw` removes prefixes).
+//! lines (`--raw` removes prefixes). `line` prints the outline
+//! with the requested lines inlined as code directly under their
+//! section, `>` on requested lines and `|` on context lines, so a
+//! line is highlighted without leaving the outline view.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
@@ -86,19 +88,6 @@ fn hidden_map(sections: &[Section], depth_limit: usize) -> HashMap<usize, usize>
 /// Render one file's outline as text at a fixed depth (no
 /// max-tokens reduction). Always ends with a trailing newline.
 fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> String {
-    render_at_depth_marked(outline, depth, opts, None)
-}
-
-/// As `render_at_depth`, but sections whose line range contains
-/// any of `targets` get ` *` after their range. Used by
-/// `line`/`find --showrest` so the reader sees which root section
-/// holds the focused lines.
-fn render_at_depth_marked(
-    outline: &FileOutline,
-    depth: usize,
-    opts: &RenderOpts,
-    targets: Option<&HashSet<usize>>,
-) -> String {
     let mut out = String::new();
     out.push_str(&render_header(outline));
     out.push('\n');
@@ -106,18 +95,127 @@ fn render_at_depth_marked(
         return out;
     }
     let hidden = hidden_map(&outline.sections, depth);
-    render_sections(&outline.sections, 1, depth, opts, &hidden, targets, &mut out);
+    render_sections(&outline.sections, 1, depth, opts, &hidden, None, &mut out);
     out
 }
 
-/// Render one file's outline as text at depth 1 (the root
-/// outline), marking sections that contain any of `targets` with
-/// ` *`. Used by `line`/`find --showrest`. The depth is fixed at
-/// 1: `--showrest` always shows the root level, whatever depth
-/// the outline command would use. Always ends with a trailing
-/// newline.
-pub fn render_outline_text_marked(outline: &FileOutline, opts: &RenderOpts, targets: &HashSet<usize>) -> String {
-    render_at_depth_marked(outline, 1, opts, Some(targets))
+/// One source line to inject inline after a section in `rrg line`.
+#[derive(Debug, Clone)]
+struct InlineLine {
+    /// 1-based line number.
+    line_no: usize,
+    /// True for a requested (target) line, false for a context line.
+    is_target: bool,
+    /// The source line text, verbatim.
+    text: String,
+}
+
+/// Code lines to inject after a section's outline line in `rrg line`,
+/// keyed by section id, plus the line-number width for alignment.
+struct InlineCtx<'a> {
+    by_section: &'a HashMap<usize, Vec<InlineLine>>,
+    num_width: usize,
+}
+
+/// Render one file's outline as text, injecting the given source
+/// lines inline after the outline line of the deepest displayed
+/// section containing each line. Used by `rrg line`: the outline
+/// is the base view, and the requested lines (plus `--context`
+/// lines around them) appear as code directly under their section,
+/// marked `>` for requested lines and `|` for context lines, so a
+/// line is highlighted without leaving the outline. The source
+/// text is shown verbatim — comments included — whatever
+/// `--no-comments` does to the outline. Always ends with a
+/// trailing newline.
+pub fn render_outline_text_with_lines(
+    outline: &FileOutline,
+    opts: &RenderOpts,
+    source_lines: &[String],
+    show: &[(usize, bool)],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&render_header(outline));
+    out.push('\n');
+    if opts.depth == 0 {
+        return out;
+    }
+    let hidden = hidden_map(&outline.sections, opts.depth);
+    let (by_section, num_width) =
+        assign_inline_lines(&outline.sections, opts.depth, source_lines, show);
+    let inline = InlineCtx { by_section: &by_section, num_width };
+    render_sections(&outline.sections, 1, opts.depth, opts, &hidden, Some(&inline), &mut out);
+    out
+}
+
+/// Assign each (line_no, is_target) to the deepest displayed
+/// section containing it, and collect the source text. Lines that
+/// fall in a gap (no displayed section contains them — a blank
+/// line between sections, or a comment dropped by
+/// `--no-comments`) attach to the nearest preceding displayed
+/// section, or the first section when there is none, so the code
+/// block stays together and in order. Returns the map keyed by
+/// section id and the line-number width (digits of the largest
+/// shown line).
+fn assign_inline_lines(
+    sections: &[Section],
+    depth_limit: usize,
+    source_lines: &[String],
+    show: &[(usize, bool)],
+) -> (HashMap<usize, Vec<InlineLine>>, usize) {
+    // Displayed sections in pre-order: (id, start, end, depth).
+    let mut displayed: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut stack: Vec<(&Section, usize)> = sections.iter().rev().map(|s| (s, 1)).collect();
+    while let Some((s, d)) = stack.pop() {
+        if d > depth_limit {
+            continue;
+        }
+        displayed.push((s.id, s.start_line, s.end_line, d));
+        stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
+    }
+    let num_width = show
+        .iter()
+        .map(|(n, _)| n.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let mut by_section: HashMap<usize, Vec<InlineLine>> = HashMap::new();
+    if displayed.is_empty() {
+        return (by_section, num_width);
+    }
+    for &(line_no, is_target) in show {
+        // Deepest displayed section containing this line.
+        let mut best: Option<(usize, usize)> = None; // (depth, id)
+        for &(id, start, end, d) in &displayed {
+            if start <= line_no && line_no <= end && best.map_or(true, |(bd, _)| d > bd) {
+                best = Some((d, id));
+            }
+        }
+        let id = match best {
+            Some((_, id)) => id,
+            None => {
+                // Gap line: nearest preceding displayed section
+                // (largest end < line_no), else the first section.
+                let mut prev: Option<(usize, usize)> = None; // (end, id)
+                for &(id, _, end, _) in &displayed {
+                    if end < line_no && prev.map_or(true, |(pe, _)| end > pe) {
+                        prev = Some((end, id));
+                    }
+                }
+                match prev {
+                    Some((_, id)) => id,
+                    None => displayed[0].0,
+                }
+            }
+        };
+        let text = source_lines
+            .get(line_no - 1)
+            .cloned()
+            .unwrap_or_default();
+        by_section
+            .entry(id)
+            .or_default()
+            .push(InlineLine { line_no, is_target, text });
+    }
+    (by_section, num_width)
 }
 
 /// First whitespace-delimited token of `s` and the trimmed rest.
@@ -262,47 +360,90 @@ fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
 /// and the structure shows in the description. Ids are shown only
 /// with `--ids` (after the separator, so the range column stays
 /// aligned in both modes): `L14-95 | [3] fn helpText() string {`.
+/// One item in the `render_sections` work stack: a section to
+/// render, or a source line to inject inline under its section
+/// (with the indent depth of the section it belongs to).
+enum RenderItem<'a> {
+    Section(&'a Section, usize),
+    CodeLine(&'a InlineLine, usize),
+}
+
 fn render_sections(
     sections: &[Section],
     depth: usize,
     depth_limit: usize,
     opts: &RenderOpts,
     hidden: &HashMap<usize, usize>,
-    mark: Option<&HashSet<usize>>,
+    inline: Option<&InlineCtx<'_>>,
     out: &mut String,
 ) {
     let width = max_range_width(sections, depth_limit);
-    let mut stack: Vec<(&Section, usize)> =
-        sections.iter().rev().map(|s| (s, depth)).collect();
-    while let Some((s, d)) = stack.pop() {
-        if d > depth_limit {
-            continue;
-        }
-        let indent = "  ".repeat(d - 1);
-        let desc = truncate(&dedup_kind_prefix(&s.kind, &s.description), opts.sig_len);
-        let range = range_str(s);
-        let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
-        let mut line = if opts.show_ids {
-            format!("{range_padded} | {indent}[{}] {} {}", s.id, s.kind, desc)
-        } else {
-            format!("{range_padded} | {indent}{} {}", s.kind, desc)
-        };
-        if let Some(m) = mark {
-            if m.iter().any(|&t| t >= s.start_line && t <= s.end_line) {
-                line.push_str(" *");
+    let num_width = inline.map(|c| c.num_width).unwrap_or(1);
+    let mut stack: Vec<RenderItem<'_>> = sections
+        .iter()
+        .rev()
+        .map(|s| RenderItem::Section(s, depth))
+        .collect();
+    while let Some(item) = stack.pop() {
+        match item {
+            RenderItem::Section(s, d) => {
+                if d > depth_limit {
+                    continue;
+                }
+                let indent = "  ".repeat(d - 1);
+                let desc = truncate(&dedup_kind_prefix(&s.kind, &s.description), opts.sig_len);
+                let range = range_str(s);
+                let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
+                let mut line = if opts.show_ids {
+                    format!("{range_padded} | {indent}[{}] {} {}", s.id, s.kind, desc)
+                } else {
+                    format!("{range_padded} | {indent}{} {}", s.kind, desc)
+                };
+                if let Some(&h) = hidden.get(&s.id) {
+                    if h > 0 {
+                        line.push_str(&format!(" (+{h})"));
+                    }
+                }
+                if let Some(c) = &s.comment {
+                    line.push_str(&format!("   // {}", truncate(c, opts.comment_len)));
+                }
+                out.push_str(&line);
+                out.push('\n');
+                // The section's own code lines and its children,
+                // interleaved in source order so the output reads
+                // top to bottom the way the file does: a line of
+                // the section's own code that sits between two
+                // children prints between them, not bunched up
+                // under the section header.
+                let mut items: Vec<(usize, RenderItem<'_>)> = Vec::new();
+                if let Some(ctx) = inline {
+                    if let Some(lines) = ctx.by_section.get(&s.id) {
+                        for l in lines {
+                            items.push((l.line_no, RenderItem::CodeLine(l, d)));
+                        }
+                    }
+                }
+                for c in &s.children {
+                    items.push((c.start_line, RenderItem::Section(c, d + 1)));
+                }
+                items.sort_by_key(|(k, _)| *k);
+                for (_, it) in items.into_iter().rev() {
+                    stack.push(it);
+                }
+            }
+            RenderItem::CodeLine(l, indent_depth) => {
+                // Same `N > code` / `N | code` style as
+                // `get`/`find`, indented one level under the
+                // section the line belongs to.
+                let mark = if l.is_target { '>' } else { '|' };
+                let indent = "  ".repeat(indent_depth);
+                out.push_str(&format!(
+                    "{}{:>num_width$} {} {}\n",
+                    indent, l.line_no, mark, l.text,
+                    num_width = num_width
+                ));
             }
         }
-        if let Some(&h) = hidden.get(&s.id) {
-            if h > 0 {
-                line.push_str(&format!(" (+{h})"));
-            }
-        }
-        if let Some(c) = &s.comment {
-            line.push_str(&format!("   // {}", truncate(c, opts.comment_len)));
-        }
-        out.push_str(&line);
-        out.push('\n');
-        stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
     }
 }
 
