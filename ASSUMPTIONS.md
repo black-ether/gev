@@ -111,11 +111,12 @@ explicit, the spec wins.
     `kind (1 items)`). `--sig-len`/`--comment-len` truncate to N
     Unicode scalar values and append `…` (total N+1 scalars).
 24. **Text layout.** Range-first, like the comment-section
-    script: the range (`L{start}` or `L{start}-{end}`) is the
+    script: the range (`L{start}` or `L{start}-{end}`) is a flat
     left column, padded to the widest displayed range so the `|`
-    separator aligns (`|` aligns within each depth level; nested
-    sections are indented two spaces per level). Then ` | `, then
-    the kind and description. Section ids (`[N]`) appear only
+    separator lands at one column; the depth indent (two spaces
+    per level) goes after the `|`, before the kind, so the
+    structure shows in the description. Then ` | `, then the
+    kind and description. Section ids (`[N]`) appear only
     with `--ids`, after the separator, so the range column stays
     aligned in both modes. `(+N)` (hidden descendants) and ` *`
     (line/find mark) follow the description; comment renders as
@@ -685,3 +686,42 @@ explicit, the spec wins.
     slightly (down, since ranges are shorter than 46 columns)
     but not boundaries. 19 golden snapshots regenerated; 179
     tests pass, 0 warnings.
+
+87. **Global `|` alignment (2026-12-02):** the range-first layout
+    first padded the range to the widest range string, so the `|`
+    stepped right 2 columns per depth level (the indent sits before
+    the range). Jo found depth 2+ messy; the fix pads to the widest
+    `indent + range` instead (`max_range_width` renamed
+    `max_prefix_width`), so the `|` lands at one column across all
+    depths and shallow lines absorb the extra padding (2 spaces per
+    depth level present). Depth-1 output is byte-identical; 15
+    golden snapshots regenerated (nested lines unchanged, top-level
+    lines gained the indent's worth of padding); 179 tests pass,
+    0 warnings.
+
+88. **Indent after the `|` (2026-12-02):** the global-`|` fix
+    (item 87) aligned the separator but made descriptions flush,
+    so depth showed only in the range's small indent. Jo asked
+    whether that removed the depth structure; the answer is it
+    weakened it. The indent now goes after the `|`, before the
+    kind: the range is a flat left column, the `|` aligns, and
+    the description indents two spaces per level. `max_prefix_width`
+    reverted to `max_range_width` (widest range string only).
+    Depth-1 output is byte-identical to the range-first layout;
+    15 golden snapshots regenerated; 179 tests pass except one
+    pre-existing property failure (see item 89).
+
+89. **Pre-existing tier1 property failure (2026-12-02, found by
+    proptest during the Option B run, NOT caused by the format
+    change):** `mutated_inputs_keep_tier1_invariants` fails on
+    `struct S { f: i32, }impl S { ... }` — when `}` and `impl`
+    share one line, tier1 produces overlapping sibling sections
+    near L3 (`verify_tree` Err "sibling sections overlap near
+    L3"). Verified pre-existing by running the property test on
+    the clean tree (stashed format changes): same failure.
+    Proptest saved the seed to `tests/property.proptest-regressions`
+    (untracked), so the failure replays on every run until tier1
+    is fixed. The format change itself is unaffected (renderer
+    only). Fixing the tier1 boundary is a separate task.
+
+90. **`line` redesigned: outline + inline code, `--showrest` removed (2026-12-03):** Jo: the old `line` (exact lines with context, `--- path L… ---` blocks) was grep-replaceable, so it now prints the file's outline with the requested lines inlined as code directly under their section — the outline is the base view, the requested line/range is highlighted, the rest is unchanged. Rendering: `render_outline_text_with_lines` in `output.rs`; each shown line goes after the outline line of the deepest *displayed* section containing it (depth from `-d`, default 1), marked `>` for targets and `|` for context lines, same `N > code` / `N | code` style as `get`/`find`, indented one level under its section. Code lines are interleaved with child sections in source order (a section's own code between two children prints between them, not bunched under the header) — implemented by turning `render_sections` into a work-item stack (`RenderItem::Section` / `RenderItem::CodeLine`) that merges each section's code lines with its children by line number. Lines in a gap (blank line between sections, or a comment dropped by `--no-comments`) attach to the nearest preceding displayed section, else the first section. The inlined code is verbatim source — comments included — whatever `--no-comments` does to the outline (verified: `--no-comments line 1` on a comment target shows `1 > // Header comment.` while the outline drops the annotation). `--showrest` is gone entirely (flag, `showrest_outline`, `render_outline_text_marked`, and the ` *` mark mechanism in `render_sections`/`render_at_depth_marked` all removed); `find` keeps its block output and loses `--showrest` too — its own inline treatment is a later decision. `--context` keeps its meaning (code lines around each target, default 2, flag > config > default); spec parsing, validation, clamping, and exit codes unchanged. `line` always renders the numbered text outline (ignores `--json`/`--tree`); depth 0 is clamped to 1. Tests: `line_single` / `line_list` rewritten for the new format, `line_context` negative checks use the indented code-line form (`  5 |`) so they don't match outline ranges (`L1-5 |`); new tests for the `--no-comments` case and depth-2 interleaving. 122 lib + 51 CLI tests pass; the only failure is the pre-existing tier1 property seed from item 89, unchanged. E1/E5/E6 not re-run (no model change; `line` is a display change only).

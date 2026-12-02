@@ -5,5 +5,5 @@ L5-9   | interface export interface User {   // A user record.
 L11-14 | type export type Status =   // A string union type.
 L16-20 | enum export enum Fruit {   // Kinds of fruit.
 L22-28 | class export class Store {
-  L25-27 | method add(user: User): void {
+L25-27 |   method add(user: User): void {
 L30-32 | fn export const greet = (name: string): string => {

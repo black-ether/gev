@@ -3,11 +3,11 @@ L1-3   | comment // Sample Rust fixture for the P0 tree-sitter smoke test.
 L5     | imports use std::collections::HashMap;
 L7-12  | struct Parser {   // A tiny parser state holder.
 L14-31 | impl Parser {   // Line comment attached to the impl below.
-  L16-19 | fn new(src: String) -> Self {   // Create a new parser over `src`.
-  L21-30 | fn next_token(&mut self) -> Option<String> {
+L16-19 |   fn new(src: String) -> Self {   // Create a new parser over `src`.
+L21-30 |   fn next_token(&mut self) -> Option<String> {
 L33-40 | fn main() {
 L42-46 | trait Parsable {   // A trait for parsing.
 L48-52 | impl Parsable for Parser {
-  L49-51 | fn parse(&mut self) -> Option<String> {
+L49-51 |   fn parse(&mut self) -> Option<String> {
 L54-59 | mod helpers {
-  L55-58 | fn double(n: i32) -> i32 {   // Double a number.
+L55-58 |   fn double(n: i32) -> i32 {   // Double a number.

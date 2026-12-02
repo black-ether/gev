@@ -1,9 +1,10 @@
-//! `line` and `find` display: show exact lines with surrounding
-//! context, and search files for a regex. Shares `get`'s rendering
-//! style (`  42 | code` lines) with `>` marking the requested /
-//! matching lines and `|` marking context lines. The `line`
-//! command needs no outline; `find` walks files; `--showrest`
-//! appends the file's depth-1 outline (see `output`).
+//! `line` and `find` display. `find` shows exact matching lines
+//! with surrounding context and searches files for a regex,
+//! sharing `get`'s rendering style (`  42 | code` lines) with `>`
+//! marking the matching lines and `|` marking context lines.
+//! `line` renders the file's outline with the requested lines
+//! inlined as code under their section (see `output`), so a line
+//! is highlighted without leaving the outline view.
 
 use std::collections::HashSet;
 use std::path::PathBuf;

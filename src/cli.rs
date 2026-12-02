@@ -152,7 +152,7 @@ pub struct GetOpts {
 }
 
 /// Options shared by `rrg line` and `rrg find`: context lines
-/// around shown lines, and `--showrest`.
+/// around shown lines.
 #[derive(Debug, Args)]
 pub struct FocusOpts {
     /// Lines of context before/after each shown line (default 2;
@@ -160,12 +160,6 @@ pub struct FocusOpts {
     /// ~/.config/rrg/config.toml — see README).
     #[arg(long, value_name = "N")]
     pub context: Option<usize>,
-
-    /// Also show the rest of the file folded at root level: the
-    /// depth-1 outline, with the section containing the shown
-    /// lines marked ` *`.
-    #[arg(long)]
-    pub showrest: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,7 +176,9 @@ pub enum Command {
         /// was supplied in total.
         ids: Vec<String>,
     },
-    /// Show exact lines with surrounding context.
+    /// Outline the file with a line or range shown inline as code
+    /// under its section, so the line is highlighted without
+    /// leaving the outline view.
     Line {
         #[command(flatten)]
         opts: FocusOpts,
@@ -849,33 +845,6 @@ fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args:
 // `line` and `find` commands.
 // ---------------------------------------------------------------------
 
-/// Render the depth-1 outline of already-loaded file content for
-/// `--showrest`, marking sections that contain any of `targets`
-/// with ` *`. The outline is the same root outline the outline
-/// command prints (header included); a tier-fallback note goes to
-/// stderr, as in `run_get`.
-fn showrest_outline(
-    display: &str,
-    bytes: &[u8],
-    text: &str,
-    top_opts: &OutlineOpts,
-    profiles: &crate::tier2::LazyProfiles,
-    targets: &HashSet<usize>,
-) -> String {
-    let (outline, note, _lines) = outline_loaded(display, bytes, text, top_opts, profiles);
-    if let Some(n) = note {
-        eprintln!("{n}");
-    }
-    let render_opts = RenderOpts {
-        depth: 1,
-        sig_len: top_opts.sig_len,
-        comment_len: top_opts.comment_len,
-        max_tokens: None,
-        show_ids: top_opts.ids,
-    };
-    crate::output::render_outline_text_marked(&outline, &render_opts, targets)
-}
-
 fn run_line(top_opts: &OutlineOpts, opts: FocusOpts, spec: String, path: String) -> ExitCode {
     let targets = match crate::lines::parse_line_spec(&spec) {
         Ok(t) => t,
@@ -930,16 +899,32 @@ fn run_line(top_opts: &OutlineOpts, opts: FocusOpts, spec: String, path: String)
     }
     let mut sorted: Vec<usize> = target_set.iter().copied().collect();
     sorted.sort_unstable();
-    let mut out = String::new();
+    // The lines to show inline: each target plus `context` lines
+    // around it, merged so no line is shown twice. Targets are
+    // marked `>`, context lines `|`.
+    let mut show: Vec<(usize, bool)> = Vec::new();
     for (lo, hi) in crate::lines::merge_windows(&sorted, context, total) {
-        let in_window: Vec<usize> = sorted.iter().copied().filter(|n| *n >= lo && *n <= hi).collect();
-        let label = crate::lines::label_for(&in_window);
-        out.push_str(&crate::lines::render_block(&path, &label, &lines, lo, hi, &target_set));
+        for n in lo..=hi {
+            show.push((n, target_set.contains(&n)));
+        }
     }
-    if opts.showrest {
-        let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
-        out.push_str(&showrest_outline(&path, &bytes, &text, top_opts, &profiles, &target_set));
+    // The outline is the base view (depth from `-d`, default 1),
+    // with the shown lines injected inline under their section.
+    // A tier-fallback note goes to stderr, as in `run_get`.
+    let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
+    let (outline, note, _lines) = outline_loaded(&path, &bytes, &text, top_opts, &profiles);
+    if let Some(n) = note {
+        eprintln!("{n}");
     }
+    let depth = top_opts.depth.unwrap_or(1).max(1);
+    let render_opts = RenderOpts {
+        depth,
+        sig_len: top_opts.sig_len,
+        comment_len: top_opts.comment_len,
+        max_tokens: None,
+        show_ids: top_opts.ids,
+    };
+    let out = crate::output::render_outline_text_with_lines(&outline, &render_opts, &lines, &show);
     if !out.is_empty() {
         print_stdout(&out);
     }
@@ -988,12 +973,11 @@ fn run_find(
     let (files, collect_errors) = collect_files(&[path.clone()]);
     let mut any_failed = !collect_errors.is_empty();
     let mut stderr_lines: Vec<String> = collect_errors;
-    let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
     let mut any_match = false;
     let mut searched_any = false;
     let mut out = String::new();
     for file in &files {
-        let (bytes, text) = match load_text_file(file, top_opts.max_file_bytes) {
+        let (_bytes, text) = match load_text_file(file, top_opts.max_file_bytes) {
             Ok(pair) => pair,
             Err(LoadError::Skipped(notice)) => {
                 stderr_lines.push(notice);
@@ -1024,9 +1008,6 @@ fn run_find(
                 matches.iter().copied().filter(|n| *n >= lo && *n <= hi).collect();
             let label = crate::lines::label_for(&in_window);
             out.push_str(&crate::lines::render_block(file, &label, &lines, lo, hi, &match_set));
-        }
-        if opts.showrest {
-            out.push_str(&showrest_outline(file, &bytes, &text, top_opts, &profiles, &match_set));
         }
     }
     if !out.is_empty() {

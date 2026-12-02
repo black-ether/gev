@@ -1,6 +1,6 @@
 fixtures/scala/sample.scala  scala  25L  tier=treesitter  @14e4e8
 L1-2   | code // Sample Scala fixture for rrg tier-1 tests.
 L4-18  | class Parser(src: String) {   // A tiny parser state holder.
-  L8-17  | fn nextToken(): String = {   // Return the next token, or empty at end of input.
+L8-17  |   fn nextToken(): String = {   // Return the next token, or empty at end of input.
 L20-25 | object Main {
-  L21-24 | fn main(args: Array[String]): Unit = {
+L21-24 |   fn main(args: Array[String]): Unit = {
