@@ -85,6 +85,26 @@ pub struct OutlineOpts {
     #[arg(long)]
     pub standalone_comments: bool,
 
+    /// Show section ids (`[N]`) in the text outline. Off by
+    /// default: the range-first layout reads like the
+    /// comment-section script, and ids are only needed when
+    /// addressing sections with `rrg get`. Ignored when --json is
+    /// set (JSON carries ids) and when --tree is set (tree mode is
+    /// already ID-free).
+    #[arg(long)]
+    pub ids: bool,
+
+    /// Drop comments from the outline entirely: no trailing
+    /// `// ...` annotation on items, and no `comment` sections for
+    /// unattached comment blocks. The outline shows code structure
+    /// only, like codecore's, so the two can be compared
+    /// head-to-head on structure alone. Comment lines are treated
+    /// as blank for gap purposes (they do not become gap leaves).
+    /// Applies to the tree-sitter and profile tiers; the generic
+    /// fallback keeps its leading-comment annotation.
+    #[arg(long)]
+    pub no_comments: bool,
+
     /// Which extraction tier to use.
     #[arg(long, value_enum, default_value_t = TierOpt::Auto)]
     pub tier: TierOpt,
@@ -362,6 +382,7 @@ fn outline_loaded(
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
         standalone_comments: opts.standalone_comments,
+        no_comments: opts.no_comments,
         ..crate::tier1::Tier1Options::default()
     };
     let t2opts = crate::tier2::Tier2Options {
@@ -369,6 +390,7 @@ fn outline_loaded(
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
         standalone_comments: opts.standalone_comments,
+        no_comments: opts.no_comments,
     };
     // The profile for this file is resolved lazily (P4): looking
     // it up loads the whole profile set (~10 ms), so it happens
@@ -591,6 +613,7 @@ fn run_outline(args: Cli) -> ExitCode {
         sig_len: opts.sig_len,
         comment_len: opts.comment_len,
         max_tokens: opts.max_tokens,
+        show_ids: opts.ids,
     };
     // Outline in parallel; `collect` preserves input order, so the
     // output stays deterministic.
@@ -848,6 +871,7 @@ fn showrest_outline(
         sig_len: top_opts.sig_len,
         comment_len: top_opts.comment_len,
         max_tokens: None,
+        show_ids: top_opts.ids,
     };
     crate::output::render_outline_text_marked(&outline, &render_opts, targets)
 }
@@ -1099,6 +1123,8 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
+            no_comments: false,
+            ids: false,
         };
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let (o1, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
@@ -1139,6 +1165,8 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
+            no_comments: false,
+            ids: false,
         }
     }
 

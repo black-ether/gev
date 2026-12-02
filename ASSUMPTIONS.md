@@ -110,11 +110,18 @@ explicit, the spec wins.
     `--merge-min` to ≥ 2 (a value of 1 would merge singletons into
     `kind (1 items)`). `--sig-len`/`--comment-len` truncate to N
     Unicode scalar values and append `…` (total N+1 scalars).
-24. **Text layout.** The left part (`indent + [id] + kind +
-    description`) is padded to 46 columns before the `L…` range;
-    longer lines get one space. Comment renders as `   // …`
-    regardless of language. A closed downstream pipe (`rrg … | head`)
-    exits quietly with 0 instead of panicking on EPIPE.
+24. **Text layout.** Range-first, like the comment-section
+    script: the range (`L{start}` or `L{start}-{end}`) is the
+    left column, padded to the widest displayed range so the `|`
+    separator aligns (`|` aligns within each depth level; nested
+    sections are indented two spaces per level). Then ` | `, then
+    the kind and description. Section ids (`[N]`) appear only
+    with `--ids`, after the separator, so the range column stays
+    aligned in both modes. `(+N)` (hidden descendants) and ` *`
+    (line/find mark) follow the description; comment renders as
+    `   // …` regardless of language. A closed downstream pipe
+    (`rrg … | head`) exits quietly with 0 instead of panicking
+    on EPIPE.
 25. **Directory walk.** `ignore` crate with `require_git(false)` so
     `.gitignore` is respected outside git repos too; hidden files are
     skipped; symlinks are not followed, plus a visited-inode guard,
@@ -656,3 +663,25 @@ explicit, the spec wins.
     outline, not a re-measurement of the same one).
 
 84. **`line` / `find` subcommands and `--showrest` (2026-12-01):** `rrg line <spec> <file>` shows exact lines with 2 lines of context each side; spec is a number, a range `A-B`, or comma-separated items (`3,10-12`); `rrg find <regex> <path>` searches a file or a directory (recursive, gitignore-respecting, sorted — the `collect_files` walk) with the same display. Rendering follows `get`: `  42 | code` lines, `>` on requested/matching lines, `|` on context lines, one `--- path L… ---` header per block (labels collapse consecutive targets to ranges, e.g. `L3, L10-12`); overlapping or touching context windows merge so no line prints twice. A target past the end of the file is an error (exit 1); a range whose start is in range but whose end runs past the end is clamped with a stderr warning, never silently. `0`, reversed ranges and non-numeric specs are errors (exit 1). Context: `--context N` flag wins, then the config file, then default 2; the config file is `~/.config/rrg/config.toml` (`$RRG_CONFIG` overrides the path, for tests), keys `line_context` and `find_context` kept separate deliberately; a missing file is fine, an unreadable/invalid one warns on stderr and defaults apply. `find` uses the `regex` crate (already a dependency — no new crates); `-F/--fixed-strings` is literal `str::contains`. Invalid regex is a usage error (exit 2); no matches prints `rrg: no matches for '<pattern>' in <path>` on stdout and exits 1 (grep convention). `--showrest` (both commands) appends the file's depth-1 outline exactly as the outline command prints it (header included), with sections containing shown lines marked ` *` after their range (implemented as `render_outline_text_marked` in `output.rs`; the normal path passes `None` and is unchanged — golden snapshots unmodified, default output byte-identical). With `find`, each matched file gets its own outline after its matches, marked with that file's match lines. File loading reuses `load_text_file` with `--max-file-bytes` (default 2 MB) and the NUL/binary guard; `line` needs no outline unless `--showrest` is given. E1 was not re-run (no model change). No new dependencies were added.
+
+85. **Compiler warnings cleanup (2026-12-01):** Jo's Windows release build showed 5 warnings (build still succeeded); all 5 are platform-independent and were reproduced on Linux. Fixes: (1) `lines.rs` `label_for`: `let mut flush` → `let flush` — the closure takes its state as parameters and captures nothing mutably. (2) `tree.rs` `leading_header`: `summary` is now a single `let summary = match (copyright, license) {...}` instead of `let mut summary = None` reassigned later. (3) `LanguageOverrides.handler`: kept, with `#[allow(dead_code)]` and a comment — it is documentary config (overrides.toml: `"generic"` means tier 1 has no grammar and tier 3 handles it), populated for 4 languages and pinned by a test; no production code reads it. This is the one deliberate `allow` in the fix; no blanket allows were added. (4) `LanguageOverrides.label_rule` and the `LabelRule` struct: removed — nothing read them anywhere, no entries in overrides.toml used them, and the TOML itself said "currently unused ... kept as schema for P3 if needed"; the TOML doc lines were removed too. Serde ignores unknown keys, so a future TOML entry would be ignored rather than breaking the load; verified by the full suite and outline runs. (5) `anyhow`: removed from Cargo.toml (and Cargo.lock) — grep showed no use in src/, tests/, or build.rs. A sixth warning surfaced in the test build only: a duplicated `#[test]` attribute on `c_function_pattern_does_not_claim_if_statements` in tier2.rs (pre-existing typo, not in Jo's list); removing the duplicate dropped the lib test count 121 → 120 — the duplicated attribute had registered the same test twice, so no test was lost. Final state: `cargo build --release`, `cargo build`, `cargo test --release`, and `cargo test` all produce zero warnings; 177 tests pass (120 lib + 51 CLI + 4 property + 2 snapshot) in both profiles. Outline output byte-identical before/after on cli.rs (36 lines) and pp.ps1 (28 lines). E1 was not re-run (no model change).
+
+86. **Range-first text layout + `--ids` flag (2026-12-02):** the
+    numbered text format changed from `[id] kind desc ... L…`
+    (left part padded to a fixed 46 columns) to range-first,
+    mirroring the comment-section script: `L{start}[-{end}]`
+    (padded to the widest displayed range) ` | ` kind + desc,
+    with `(+N)` and ` *` after the description instead of after
+    the range, and `   // …` still last. Section ids are off by
+    default and appear only with `--ids`, after the separator
+    (`L14-95 | [3] fn helpText() string {`), so the range column
+    stays aligned in both modes. The `RANGE_COLUMN` constant is
+    gone. `--tree` mode is unaffected (already ID-free and
+    range-first for detail lines); JSON is unaffected (still
+    carries ids); E6 uses `rrg_json`, so it is unaffected too.
+    The E1/E5 numbers in `results/` and REPORT.md were measured
+    with the old 46-column layout — the model is unchanged, only
+    the text rendering, so a re-run would shift token counts
+    slightly (down, since ranges are shorter than 46 columns)
+    but not boundaries. 19 golden snapshots regenerated; 179
+    tests pass, 0 warnings.

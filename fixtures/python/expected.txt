@@ -1,14 +1,14 @@
 fixtures/python/sample.py  python  63L  tier=treesitter  @fa68f6
-[1] code """Sample Python fixture for rrg tier-3 tests. L1-2
-[2] code Covers imports, module constants, a class with methods, and a free L4-6
-[3] imports import os                         L8-10
-[4] code VERSION = "1.0.0"                    L12-13
-[5] class Parser:                             L16-30   // A tiny parser state holder.
-  [6] fn def __init__(self, src):             L19-22
-  [7] fn def next_token(self):                L24-30   // Return the next token, or None at end of input.
-[8] fn def main():                            L33-40   // Entry point: parse stdin and print tokens.
-[9] code if __name__ == "__main__":           L43-44
-[10] fn def logged(fn):                       L47-49   // Wrap fn with logging.
-[11] fn def greet(name):                      L52-55   // Greet somebody by name.
-[12] class Greeter:                           L58-63   // Greets people.
-  [13] fn def __init__(self, name):           L62-63
+L1-2   | code """Sample Python fixture for rrg tier-3 tests.
+L4-6   | code Covers imports, module constants, a class with methods, and a free
+L8-10  | imports import os
+L12-13 | code VERSION = "1.0.0"
+L16-30 | class Parser:   // A tiny parser state holder.
+  L19-22 | fn __init__(self, src):
+  L24-30 | fn next_token(self):   // Return the next token, or None at end of input.
+L33-40 | fn main():   // Entry point: parse stdin and print tokens.
+L43-44 | code if __name__ == "__main__":
+L47-49 | fn logged(fn):   // Wrap fn with logging.
+L52-55 | fn greet(name):   // Greet somebody by name.
+L58-63 | class Greeter:   // Greets people.
+  L62-63 | fn __init__(self, name):
