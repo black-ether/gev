@@ -1,13 +1,13 @@
 fixtures/markdown/sample.md  markdown  27L  tier=generic  @3c50e0
-L1-27  | heading Project Notes (+1)
-  L3-4   | text A short document for heading and paragraph tests. It has an
-  L6-13  | heading Getting started (+1)
+L1-27      | heading Project Notes (+1)
+  L3-4     | text A short document for heading and paragraph tests. It has an
+  L6-13    | heading Getting started (+1)
     L8-9   | text Install the tool, then run it on a file. The outline prints one
     L11-13 | heading Installation (+1)
-  L15-23 | heading Usage
+  L15-23   | heading Usage
     L17    | code Outline a single file:
     L19    | text rrg src/main.rs
     L21    | code Outline a directory:
     L23    | text rrg src/
-  L25-27 | heading License
+  L25-27   | heading License
     L27    | text Released under the MIT license.

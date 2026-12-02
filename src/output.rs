@@ -3,14 +3,14 @@
 //! Text outline format (spec):
 //! ```text
 //! src/parser.rs  rust  412L  tier=treesitter  @9f3a1c
-//! L1-12  | imports
-//! L14-30 | struct Parser   // Recursive-descent parser state.
+//! L1-12    | imports
+//! L14-30   | struct Parser   // Recursive-descent parser state.
 //!   L33-41 | fn new(src: &str) -> Self
 //! ```
 //! Range-first, like the comment-section script: the range is the
-//! left column, padded to the widest displayed range so the `|`
-//! separator aligns; the `|` aligns within each depth level (nested
-//! sections are indented two spaces per level). `(+N)` marks hidden
+//! left column, padded so the `|` separator aligns at one column
+//! across all depths (nested sections are indented two spaces per
+//! level, and the range padding absorbs the indent). `(+N)` marks hidden
 //! descendants when folded by the depth limit. Section ids (`[N]`)
 //! appear only with `--ids`, after the separator, so the range
 //! column stays aligned in both modes. `get` prints `  42 | code`
@@ -229,12 +229,13 @@ fn range_str(s: &Section) -> String {
     }
 }
 
-/// Widest range string among the sections that will be displayed
-/// at a depth limit (pre-order, same walk as `render_sections`).
-/// The range column is padded to this width so the `|` separator
-/// aligns, mirroring the comment-section script's per-file range
-/// padding.
-fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
+/// Widest `indent + range` prefix among the sections that will be
+/// displayed at a depth limit (pre-order, same walk as
+/// `render_sections`). The range is padded to
+/// `width - indent.len()` so the `|` separator lands at one column
+/// across all depths, mirroring the comment-section script's
+/// per-file range padding but without the per-level step.
+fn max_prefix_width(sections: &[Section], depth_limit: usize) -> usize {
     let mut max = 0;
     let mut stack: Vec<(&Section, usize)> =
         sections.iter().rev().map(|s| (s, 1)).collect();
@@ -242,7 +243,7 @@ fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
         if d > depth_limit {
             continue;
         }
-        max = max.max(range_str(s).chars().count());
+        max = max.max(2 * (d - 1) + range_str(s).chars().count());
         stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
     }
     max
@@ -255,8 +256,10 @@ fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
 /// subtree, exactly as before.
 ///
 /// Layout is range-first, like the comment-section script: the
-/// range is the left column, padded to the widest displayed range,
-/// then ` | `, then the kind and description. Ids are shown only
+/// range is the left column, padded so the `|` separator lands at
+/// one column across all depths (the padding absorbs the two-space
+/// per-level indent), then ` | `, then the kind and description.
+/// Ids are shown only
 /// with `--ids` (after the separator, so the range column stays
 /// aligned in both modes): `L14-95 | [3] fn helpText() string {`.
 fn render_sections(
@@ -268,7 +271,7 @@ fn render_sections(
     mark: Option<&HashSet<usize>>,
     out: &mut String,
 ) {
-    let width = max_range_width(sections, depth_limit);
+    let width = max_prefix_width(sections, depth_limit);
     let mut stack: Vec<(&Section, usize)> =
         sections.iter().rev().map(|s| (s, depth)).collect();
     while let Some((s, d)) = stack.pop() {
@@ -278,7 +281,11 @@ fn render_sections(
         let indent = "  ".repeat(d - 1);
         let desc = truncate(&dedup_kind_prefix(&s.kind, &s.description), opts.sig_len);
         let range = range_str(s);
-        let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
+        let range_padded = format!(
+            "{}{}",
+            range,
+            " ".repeat(width - indent.len() - range.chars().count())
+        );
         let mut line = if opts.show_ids {
             format!("{indent}{range_padded} | [{}] {} {}", s.id, s.kind, desc)
         } else {

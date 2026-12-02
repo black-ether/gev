@@ -112,9 +112,10 @@ explicit, the spec wins.
     Unicode scalar values and append `…` (total N+1 scalars).
 24. **Text layout.** Range-first, like the comment-section
     script: the range (`L{start}` or `L{start}-{end}`) is the
-    left column, padded to the widest displayed range so the `|`
-    separator aligns (`|` aligns within each depth level; nested
-    sections are indented two spaces per level). Then ` | `, then
+    left column, padded so the `|` separator lands at one column
+    across all depths (nested sections are indented two spaces
+    per level, and the range padding absorbs the indent — the
+    widest `indent + range` sets the column). Then ` | `, then
     the kind and description. Section ids (`[N]`) appear only
     with `--ids`, after the separator, so the range column stays
     aligned in both modes. `(+N)` (hidden descendants) and ` *`
@@ -685,3 +686,15 @@ explicit, the spec wins.
     slightly (down, since ranges are shorter than 46 columns)
     but not boundaries. 19 golden snapshots regenerated; 179
     tests pass, 0 warnings.
+
+87. **Global `|` alignment (2026-12-02):** the range-first layout
+    first padded the range to the widest range string, so the `|`
+    stepped right 2 columns per depth level (the indent sits before
+    the range). Jo found depth 2+ messy; the fix pads to the widest
+    `indent + range` instead (`max_range_width` renamed
+    `max_prefix_width`), so the `|` lands at one column across all
+    depths and shallow lines absorb the extra padding (2 spaces per
+    depth level present). Depth-1 output is byte-identical; 15
+    golden snapshots regenerated (nested lines unchanged, top-level
+    lines gained the indent's worth of padding); 179 tests pass,
+    0 warnings.
