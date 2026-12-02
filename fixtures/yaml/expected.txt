@@ -1,11 +1,11 @@
 fixtures/yaml/sample.yaml  yaml  21L  tier=generic  @118bc8
-L1-5       | code app:   // Sample YAML fixture for rrg tier-3 tests.
-  L3-5     | text name: rrg-demo
-L7-12      | code server:
-  L8-9     | text host: localhost
-  L10-12   | code timeouts:
-    L11-12 | text connect: 5
-L14-17     | code features:
-  L15-17   | text - outlines
-L19-21     | code logging:
-  L20-21   | text level: info
+L1-5   | code app:   // Sample YAML fixture for rrg tier-3 tests.
+L3-5   |   text name: rrg-demo
+L7-12  | code server:
+L8-9   |   text host: localhost
+L10-12 |   code timeouts:
+L11-12 |     text connect: 5
+L14-17 | code features:
+L15-17 |   text - outlines
+L19-21 | code logging:
+L20-21 |   text level: info

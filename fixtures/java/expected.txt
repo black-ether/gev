@@ -1,7 +1,7 @@
 fixtures/java/sample.java  java  31L  tier=treesitter  @7482ec
-L1-2     | code // Sample Java fixture for rrg tier-1 tests.
-L4       | imports import java.util.List;
-L6-31    | class public class Parser {   // A tiny parser state holder.
-  L13-15 | constructor public Parser(String src) {
-  L17-25 | method public String nextToken() {   // Return the next token, or null at end of input.
-  L27-30 | method public static void main(String[] args) {
+L1-2   | code // Sample Java fixture for rrg tier-1 tests.
+L4     | imports import java.util.List;
+L6-31  | class public class Parser {   // A tiny parser state holder.
+L13-15 |   constructor public Parser(String src) {
+L17-25 |   method public String nextToken() {   // Return the next token, or null at end of input.
+L27-30 |   method public static void main(String[] args) {

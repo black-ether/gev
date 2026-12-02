@@ -111,12 +111,12 @@ explicit, the spec wins.
     `kind (1 items)`). `--sig-len`/`--comment-len` truncate to N
     Unicode scalar values and append `…` (total N+1 scalars).
 24. **Text layout.** Range-first, like the comment-section
-    script: the range (`L{start}` or `L{start}-{end}`) is the
-    left column, padded so the `|` separator lands at one column
-    across all depths (nested sections are indented two spaces
-    per level, and the range padding absorbs the indent — the
-    widest `indent + range` sets the column). Then ` | `, then
-    the kind and description. Section ids (`[N]`) appear only
+    script: the range (`L{start}` or `L{start}-{end}`) is a flat
+    left column, padded to the widest displayed range so the `|`
+    separator lands at one column; the depth indent (two spaces
+    per level) goes after the `|`, before the kind, so the
+    structure shows in the description. Then ` | `, then the
+    kind and description. Section ids (`[N]`) appear only
     with `--ids`, after the separator, so the range column stays
     aligned in both modes. `(+N)` (hidden descendants) and ` *`
     (line/find mark) follow the description; comment renders as
@@ -698,3 +698,28 @@ explicit, the spec wins.
     golden snapshots regenerated (nested lines unchanged, top-level
     lines gained the indent's worth of padding); 179 tests pass,
     0 warnings.
+
+88. **Indent after the `|` (2026-12-02):** the global-`|` fix
+    (item 87) aligned the separator but made descriptions flush,
+    so depth showed only in the range's small indent. Jo asked
+    whether that removed the depth structure; the answer is it
+    weakened it. The indent now goes after the `|`, before the
+    kind: the range is a flat left column, the `|` aligns, and
+    the description indents two spaces per level. `max_prefix_width`
+    reverted to `max_range_width` (widest range string only).
+    Depth-1 output is byte-identical to the range-first layout;
+    15 golden snapshots regenerated; 179 tests pass except one
+    pre-existing property failure (see item 89).
+
+89. **Pre-existing tier1 property failure (2026-12-02, found by
+    proptest during the Option B run, NOT caused by the format
+    change):** `mutated_inputs_keep_tier1_invariants` fails on
+    `struct S { f: i32, }impl S { ... }` — when `}` and `impl`
+    share one line, tier1 produces overlapping sibling sections
+    near L3 (`verify_tree` Err "sibling sections overlap near
+    L3"). Verified pre-existing by running the property test on
+    the clean tree (stashed format changes): same failure.
+    Proptest saved the seed to `tests/property.proptest-regressions`
+    (untracked), so the failure replays on every run until tier1
+    is fixed. The format change itself is unaffected (renderer
+    only). Fixing the tier1 boundary is a separate task.

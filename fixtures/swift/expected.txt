@@ -1,6 +1,6 @@
 fixtures/swift/sample.swift  swift  27L  tier=treesitter  @76395a
-L1       | comment // Sample Swift fixture for rrg tier-1 tests.
-L2       | imports import Foundation
-L4-22    | class public class Parser {   // A tiny parser state holder.
-  L13-21 | fn public func nextToken() -> String? {   // Return the next token, or nil at end of input.
-L24-27   | fn public func double(_ n: Int) -> Int {   // Double a number.
+L1     | comment // Sample Swift fixture for rrg tier-1 tests.
+L2     | imports import Foundation
+L4-22  | class public class Parser {   // A tiny parser state holder.
+L13-21 |   fn public func nextToken() -> String? {   // Return the next token, or nil at end of input.
+L24-27 | fn public func double(_ n: Int) -> Int {   // Double a number.

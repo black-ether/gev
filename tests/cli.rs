@@ -123,7 +123,7 @@ fn depth_positional_shorthand() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     // Depth 2 shows the method (indented child line).
-    assert!(out.contains("  L2-3 | fn greet(self):"), "{out}");
+    assert!(out.contains("L2-3 |   fn greet(self):"), "{out}");
 }
 
 #[test]
