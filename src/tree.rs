@@ -45,8 +45,7 @@ const EXPAND_MAX_LINES: usize = 20;
 const HEADER_MIN_LINES: usize = 3;
 
 /// Cap for the range column on label-first lines, so one very long
-/// title cannot push every range far to the right (mirrors the
-/// numbered format's `RANGE_COLUMN` behaviour).
+/// title cannot push every range far to the right.
 const TITLE_COL_CAP: usize = 64;
 
 /// A display node: a group, a section, or a statement detail line.

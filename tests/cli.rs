@@ -99,7 +99,7 @@ fn outline_single_file_exit_0_and_header() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     assert!(out.contains("a.py  python  8L  tier=treesitter  @"), "{out}");
-    assert!(out.contains("[1]"));
+    assert!(out.contains(" | "), "{out}");
     assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
 }
 
@@ -111,7 +111,7 @@ fn depth_zero_is_header_only() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     assert!(out.contains("8L"));
-    assert!(!out.contains("[1]"), "{out}");
+    assert!(!out.contains(" | "), "{out}");
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn depth_positional_shorthand() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     // Depth 2 shows the method (indented child line).
-    assert!(out.contains("  [2]"), "{out}");
+    assert!(out.contains("  L2-3 | fn greet(self):"), "{out}");
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn file_literally_named_3_is_a_path_not_depth() {
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("3  unknown  2L"), "{out}");
-    assert!(out.contains("[1]"), "{out}");
+    assert!(out.contains("L1-2 | text hello"), "{out}");
     // And `rrg 3 2` outlines file "3" at depth 2.
     let o2 = run_in(&d.path, &["3", "2"]);
     assert_eq!(o2.status.code(), Some(0), "stderr: {}", stderr(&o2));
@@ -275,7 +275,7 @@ fn stats_go_to_stderr_with_total() {
     // The run total agrees with the single file's tier.
     let total = err.lines().find(|l| l.starts_with("stats total:")).unwrap();
     assert!(total.contains("tier=treesitter"), "{total}");
-    assert!(stdout(&o).contains("[1]"), "{}", stdout(&o));
+    assert!(stdout(&o).contains(" | "), "{}", stdout(&o));
     // A run mixing tiers reports the total as mixed.
     let g = d.write("b.md", "# Title\n\nText.\n");
     let o2 = run(&["--stats", f.to_str().unwrap(), g.to_str().unwrap()]);
@@ -340,7 +340,7 @@ fn minified_file_is_one_opaque_section() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     assert!(out.contains("minified"), "{out}");
-    assert_eq!(out.matches("[1]").count(), 1, "{out}");
+    assert_eq!(out.matches(" | ").count(), 1, "{out}");
 }
 
 #[test]
@@ -530,7 +530,7 @@ fn outline_fixtures_do_not_error() {
         let p = manifest.join(rel);
         let o = run(&[p.to_str().unwrap(), "2"]);
         assert_eq!(o.status.code(), Some(0), "{rel}: {}", stderr(&o));
-        assert!(stdout(&o).contains("[1]"), "{rel}: {}", stdout(&o));
+        assert!(stdout(&o).contains(" | "), "{rel}: {}", stdout(&o));
     }
 }
 
@@ -607,7 +607,7 @@ fn empty_file_outlines_to_header_only_exit_0() {
     let out = stdout(&o);
     assert!(out.contains("  text  0L"), "{out}");
     assert!(out.contains("tier=generic"), "{out}");
-    assert!(!out.contains("[1]"), "{out}");
+    assert!(!out.contains(" | "), "{out}");
 }
 
 #[test]
@@ -616,7 +616,7 @@ fn comments_only_file_has_at_least_one_section() {
     let f = d.write("a.py", "# one\n# two\n# three\n");
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("[1]"), "{}", stdout(&o));
+    assert!(stdout(&o).contains(" | "), "{}", stdout(&o));
 }
 
 #[test]
@@ -660,7 +660,7 @@ fn deep_indent_file_outlines_end_to_end() {
         src.push_str(&format!("level{i}\n"));
     }
     let f = d.write("deep.txt", &src);
-    let o = run(&["--max-file-bytes", "10000000", "-d", "1990", f.to_str().unwrap()]);
+    let o = run(&["--ids", "--max-file-bytes", "10000000", "-d", "1990", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("[1990]"), "{out}");
@@ -676,7 +676,7 @@ fn fifty_mb_single_line_is_minified_via_cli() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("minified"), "{out}");
-    assert_eq!(out.matches("[1]").count(), 1, "{out}");
+    assert_eq!(out.matches(" | ").count(), 1, "{out}");
 }
 
 #[test]
@@ -704,8 +704,8 @@ fn tree_mode_has_no_ids_and_draws_branches() {
     // Tree-drawing characters and the file title line are present.
     assert!(out.contains("├──") || out.contains("└──"), "{out}");
     assert!(out.lines().next().unwrap().starts_with("a.py"), "{out}");
-    // The default format for the same file does carry ids.
-    let o2 = run(&[f.to_str().unwrap()]);
+    // The --ids format for the same file does carry ids.
+    let o2 = run(&["--ids", f.to_str().unwrap()]);
     assert!(stdout(&o2).contains("[1]"));
 }
 
@@ -748,11 +748,11 @@ fn standalone_comments_flag_on_rust() {
     let on = run(&["--standalone-comments", f.to_str().unwrap()]);
     assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
     let out = stdout(&on);
-    assert!(out.contains("] comment /// Does the thing."), "{out}");
+    assert!(out.contains("| comment /// Does the thing."), "{out}");
     assert!(!line_with(&out, "struct Widget").contains("//"), "{out}");
     let off = run(&[f.to_str().unwrap()]);
     let out = stdout(&off);
-    assert!(!out.contains("] comment /// Does the thing."), "{out}");
+    assert!(!out.contains("| comment /// Does the thing."), "{out}");
     assert!(line_with(&out, "struct Widget").contains("// Does the thing."), "{out}");
 }
 
@@ -762,7 +762,7 @@ fn standalone_comments_flag_on_python_and_powershell() {
     let py = d.write("a.py", PY_DOC);
     let on = run(&["--standalone-comments", py.to_str().unwrap()]);
     let out = stdout(&on);
-    assert!(out.contains("] comment # Comment about foo."), "{out}");
+    assert!(out.contains("| comment # Comment about foo."), "{out}");
     assert!(!line_with(&out, "fn foo").contains("//"), "{out}");
     let off = run(&[py.to_str().unwrap()]);
     let out = stdout(&off);
@@ -771,7 +771,7 @@ fn standalone_comments_flag_on_python_and_powershell() {
     let ps = d.write("a.ps1", PS_DOC);
     let on = run(&["--standalone-comments", ps.to_str().unwrap()]);
     let out = stdout(&on);
-    assert!(out.contains("] comment #0.3| Set Configuration"), "{out}");
+    assert!(out.contains("| comment #0.3| Set Configuration"), "{out}");
     assert!(!line_with(&out, "if ($configFilePath)").contains("//"), "{out}");
     let off = run(&[ps.to_str().unwrap()]);
     let out = stdout(&off);

@@ -3,15 +3,18 @@
 //! Text outline format (spec):
 //! ```text
 //! src/parser.rs  rust  412L  tier=treesitter  @9f3a1c
-//! [1] imports                                   L1-12
-//! [2] struct Parser                             L14-30   // Recursive-descent parser state.
-//!   [4] fn new(src: &str) -> Self               L33-41
+//! L1-12  | imports
+//! L14-30 | struct Parser   // Recursive-descent parser state.
+//!   L33-41 | fn new(src: &str) -> Self
 //! ```
-//! Two-space indent per nesting level; `(+N)` marks hidden descendants
-//! when folded by the depth limit. The left part (`[id] kind desc`)
-//! is padded to 46 columns so the `L…` ranges align; longer lines get
-//! a single space before the range. `get` prints `  42 | code` lines
-//! (`--raw` removes prefixes).
+//! Range-first, like the comment-section script: the range is the
+//! left column, padded to the widest displayed range so the `|`
+//! separator aligns; the `|` aligns within each depth level (nested
+//! sections are indented two spaces per level). `(+N)` marks hidden
+//! descendants when folded by the depth limit. Section ids (`[N]`)
+//! appear only with `--ids`, after the separator, so the range
+//! column stays aligned in both modes. `get` prints `  42 | code`
+//! lines (`--raw` removes prefixes).
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -20,10 +23,6 @@ use serde_json::{json, Value};
 
 use crate::model::{FileOutline, Section, Stats};
 use crate::rules::{compute_hidden_counts, estimate_tokens, truncate};
-
-/// Width of the left part (`indent + [id] + kind + description`)
-/// before the `L…` range column.
-pub const RANGE_COLUMN: usize = 46;
 
 /// Rendering options shared by text and JSON output.
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +35,11 @@ pub struct RenderOpts {
     pub comment_len: usize,
     /// Auto-reduce depth so the outline fits within N tokens.
     pub max_tokens: Option<usize>,
+    /// Show section ids (`[N]`) in the text outline. Off by
+    /// default: the range-first layout reads like the
+    /// comment-section script, and ids are only needed when
+    /// addressing sections with `rrg get`.
+    pub show_ids: bool,
 }
 
 /// Result of rendering one file's outline as text.
@@ -215,11 +219,46 @@ fn dedup_kind_prefix(kind: &str, desc: &str) -> String {
     }
 }
 
+/// Range string for a section: `L{start}` for a single line,
+/// `L{start}-{end}` otherwise.
+fn range_str(s: &Section) -> String {
+    if s.start_line == s.end_line {
+        format!("L{}", s.start_line)
+    } else {
+        format!("L{}-{}", s.start_line, s.end_line)
+    }
+}
+
+/// Widest range string among the sections that will be displayed
+/// at a depth limit (pre-order, same walk as `render_sections`).
+/// The range column is padded to this width so the `|` separator
+/// aligns, mirroring the comment-section script's per-file range
+/// padding.
+fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
+    let mut max = 0;
+    let mut stack: Vec<(&Section, usize)> =
+        sections.iter().rev().map(|s| (s, 1)).collect();
+    while let Some((s, d)) = stack.pop() {
+        if d > depth_limit {
+            continue;
+        }
+        max = max.max(range_str(s).chars().count());
+        stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
+    }
+    max
+}
+
 /// Render sections pre-order at a depth limit. Iterative
 /// (explicit stack): the old version recursed once per depth level,
 /// so rendering a very deep tree at a large `-d` could overflow.
 /// A section deeper than the limit is skipped along with its
 /// subtree, exactly as before.
+///
+/// Layout is range-first, like the comment-section script: the
+/// range is the left column, padded to the widest displayed range,
+/// then ` | `, then the kind and description. Ids are shown only
+/// with `--ids` (after the separator, so the range column stays
+/// aligned in both modes): `L14-95 | [3] fn helpText() string {`.
 fn render_sections(
     sections: &[Section],
     depth: usize,
@@ -229,6 +268,7 @@ fn render_sections(
     mark: Option<&HashSet<usize>>,
     out: &mut String,
 ) {
+    let width = max_range_width(sections, depth_limit);
     let mut stack: Vec<(&Section, usize)> =
         sections.iter().rev().map(|s| (s, depth)).collect();
     while let Some((s, d)) = stack.pop() {
@@ -237,18 +277,13 @@ fn render_sections(
         }
         let indent = "  ".repeat(d - 1);
         let desc = truncate(&dedup_kind_prefix(&s.kind, &s.description), opts.sig_len);
-        let left = format!("{}[{}] {} {}", indent, s.id, s.kind, desc);
-        let left_width = left.chars().count();
-        let mut line = if left_width < RANGE_COLUMN {
-            format!("{}{}", left, " ".repeat(RANGE_COLUMN - left_width))
+        let range = range_str(s);
+        let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
+        let mut line = if opts.show_ids {
+            format!("{indent}{range_padded} | [{}] {} {}", s.id, s.kind, desc)
         } else {
-            format!("{left} ")
+            format!("{indent}{range_padded} | {} {}", s.kind, desc)
         };
-        if s.start_line == s.end_line {
-            line.push_str(&format!("L{}", s.start_line));
-        } else {
-            line.push_str(&format!("L{}-{}", s.start_line, s.end_line));
-        }
         if let Some(m) = mark {
             if m.iter().any(|&t| t >= s.start_line && t <= s.end_line) {
                 line.push_str(" *");
@@ -444,7 +479,7 @@ mod tests {
     }
 
     fn opts(depth: usize) -> RenderOpts {
-        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None }
+        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_ids: false }
     }
 
     #[test]
@@ -455,13 +490,15 @@ mod tests {
         // Depth 1: both top-level sections, first folded with (+2).
         // The kind keyword is de-duplicated in text rendering:
         // `fn fn main() {` would repeat the kind, so it renders
-        // as `fn main() {`.
-        assert!(r.text.contains("[1] fn main() {"));
+        // as `fn main() {`. Ranges are range-first, padded to the
+        // widest displayed range (`L1-10` here, so `L11` is padded).
+        assert!(r.text.contains("L1-10 | fn main() {"));
         assert!(r.text.contains("(+2)"));
-        assert!(r.text.contains("[4] fn other() {}"));
+        assert!(r.text.contains("| fn other() {}"));
         assert!(!r.text.contains("let x = 1;"));
         let r2 = render_outline_text(&o, &opts(2));
-        assert!(r2.text.contains("  [2] code let x = 1;"));
+        assert!(r2.text.contains("  L2-3"));
+        assert!(r2.text.contains("| code let x = 1;"));
         assert!(r2.text.contains("(+1)"));
         assert!(!r2.text.contains("nested"));
         let r3 = render_outline_text(&o, &opts(3));
@@ -525,12 +562,18 @@ mod tests {
         assert_eq!(r.text, "src/main.rs  rust  11L  tier=generic  @9f3a1c\n");
     }
 
+    fn opts_ids(depth: usize) -> RenderOpts {
+        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_ids: true }
+    }
+
     #[test]
     fn ids_stable_across_depths() {
         // Same ids at every depth: ids come from the complete tree.
+        // Ids appear only with --ids, so this test renders with
+        // show_ids on.
         let o = sample_outline();
-        let r1 = render_outline_text(&o, &opts(1));
-        let r3 = render_outline_text(&o, &opts(3));
+        let r1 = render_outline_text(&o, &opts_ids(1));
+        let r3 = render_outline_text(&o, &opts_ids(3));
         for id in ["[1]", "[2]", "[3]", "[4]"] {
             assert!(r3.text.contains(id), "depth 3 missing {id}");
         }
@@ -545,7 +588,7 @@ mod tests {
         let full_tokens = full.text.chars().count() / 4;
         let r = render_outline_text(
             &o,
-            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1) },
+            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1), show_ids: false },
         );
         assert!(r.reduced.is_some());
         assert!(r.depth_used < 3);
@@ -579,7 +622,7 @@ mod tests {
             sections: vec![s],
             stats: Stats::default(),
         };
-        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None });
+        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None, show_ids: false });
         assert!(r.text.contains("你好世…"));
         assert!(r.text.contains("// 😀😀…"));
     }

@@ -2046,7 +2046,7 @@ mod tests {
         for depth in 1..=3 {
             let rendered = crate::output::render_outline_text(
                 &outline,
-                &crate::output::RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None },
+                &crate::output::RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_ids: true },
             );
             assert!(rendered.text.contains("[1]"), "depth {depth}");
             if depth >= 2 {
