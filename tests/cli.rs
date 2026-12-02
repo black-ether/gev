@@ -763,10 +763,10 @@ fn standalone_comments_flag_on_python_and_powershell() {
     let on = run(&["--standalone-comments", py.to_str().unwrap()]);
     let out = stdout(&on);
     assert!(out.contains("] comment # Comment about foo."), "{out}");
-    assert!(!line_with(&out, "def foo").contains("//"), "{out}");
+    assert!(!line_with(&out, "fn foo").contains("//"), "{out}");
     let off = run(&[py.to_str().unwrap()]);
     let out = stdout(&off);
-    assert!(line_with(&out, "def foo").contains("// Comment about foo."), "{out}");
+    assert!(line_with(&out, "fn foo").contains("// Comment about foo."), "{out}");
 
     let ps = d.write("a.ps1", PS_DOC);
     let on = run(&["--standalone-comments", ps.to_str().unwrap()]);

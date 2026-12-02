@@ -3,6 +3,6 @@ fixtures/go/sample.go  go  34L  tier=treesitter  @c9f802
 [2] code package sample                       L3
 [3] imports import (                          L5-8
 [4] type Parser struct {                      L10-14   // Parser holds parse state.
-[5] fn func NewParser(src string) *Parser {   L16-19   // NewParser creates a Parser over src.
+[5] fn NewParser(src string) *Parser {        L16-19   // NewParser creates a Parser over src.
 [6] method func (p *Parser) NextToken() string { L21-29   // NextToken returns the next token, or "" at end of input.
-[7] fn func main() {                          L31-34
+[7] fn main() {                               L31-34

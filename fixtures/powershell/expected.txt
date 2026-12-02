@@ -1,7 +1,7 @@
 fixtures/powershell/sample.ps1  powershell  48L  tier=profile  @362586
 [1] code # Sample PowerShell fixture for rrg tier-2 tests. L1-8
 [2] param param(                              L9-15
-[3] fn function Get-Greeting {                L17-26
+[3] fn Get-Greeting {                         L17-26
   [4] param param([string]$Who)               L18
   [5] if ($Loud) {                            L19-20
   [6] elseif ($Who -eq "World") {             L21-22

@@ -199,9 +199,16 @@ fn dedup_kind_prefix(kind: &str, desc: &str) -> String {
             }
         }
     }
-    // The kind keyword itself.
+    // The kind keyword itself. For `fn`, the keyword varies by
+    // language (`fn` in Rust, `func` in Go, `def` in Python,
+    // `function` in JS/Lua/PHP/PowerShell), so all of them match —
+    // otherwise `fn func foo()` / `fn def foo()` / `fn function
+    // foo()` keep the duplication the exact-equality check was
+    // meant to remove.
     let (tok, after) = first_token(rest);
-    if tok == kind && after.chars().any(|c| c.is_alphabetic()) {
+    let matches = tok == kind
+        || (kind == "fn" && matches!(tok, "func" | "def" | "function"));
+    if matches && after.chars().any(|c| c.is_alphabetic()) {
         after.to_string()
     } else {
         desc.to_string()
@@ -471,6 +478,16 @@ mod tests {
             ("fn", "pub async fn fetch() {", "fetch() {"),
             ("fn", "pub unsafe extern \"C\" fn f() {", "f() {"),
             ("fn", "const fn make() -> u8 {", "make() -> u8 {"),
+            // `fn` synonyms by language: Go `func`, Python `def`,
+            // JS/Lua/PHP/PowerShell `function`.
+            ("fn", "func NewParser(src string) *Parser {", "NewParser(src string) *Parser {"),
+            ("fn", "func main() {", "main() {"),
+            ("fn", "def __init__(self, src):", "__init__(self, src):"),
+            ("fn", "def greet(name):", "greet(name):"),
+            ("fn", "function Get-Greeting {", "Get-Greeting {"),
+            ("fn", "function double(int $n): int {", "double(int $n): int {"),
+            // Bare synonym alone is unchanged (no letter in remainder).
+            ("fn", "func", "func"),
             ("enum", "pub enum TierOpt {", "TierOpt {"),
             ("struct", "pub struct OutlineOpts {", "OutlineOpts {"),
             ("struct", "pub(crate) struct Foo {", "Foo {"),
