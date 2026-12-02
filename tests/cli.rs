@@ -89,7 +89,7 @@ fn outline_single_file_exit_0_and_header() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("a.py  python  8L"), "{out}");
+    assert!(out.lines().next().unwrap().ends_with("a.py"), "{out}");
     assert!(out.contains(" | "), "{out}");
     assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
 }
@@ -101,7 +101,7 @@ fn depth_zero_is_header_only() {
     let o = run(&[f.to_str().unwrap(), "-d", "0"]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("8L"));
+    assert!(out.lines().next().unwrap().ends_with("a.py"), "{out}");
     assert!(!out.contains(" | "), "{out}");
 }
 
@@ -114,7 +114,7 @@ fn depth_positional_shorthand() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     // Depth 2 shows the method (indented child line).
-    assert!(out.contains("L2-3 |   fn greet(self):"), "{out}");
+    assert!(out.contains("L2-3 |   def greet(self):"), "{out}");
 }
 
 #[test]
@@ -125,8 +125,8 @@ fn file_literally_named_3_is_a_path_not_depth() {
     let o = run_in(&d.path, &["3"]);
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("3  unknown  2L"), "{out}");
-    assert!(out.contains("L1-2 | text hello"), "{out}");
+    assert_eq!(out.lines().next().unwrap(), "3", "{out}");
+    assert!(out.contains("L1-2 | hello"), "{out}");
     // And `rrg 3 2` outlines file "3" at depth 2.
     let o2 = run_in(&d.path, &["3", "2"]);
     assert_eq!(o2.status.code(), Some(0), "stderr: {}", stderr(&o2));
@@ -175,7 +175,7 @@ fn nonexistent_path_errors_but_others_succeed_exit_1() {
     let err = stderr(&o);
     assert!(err.contains("ERROR no-such-file.rs not found"), "{err}");
     // The good file is still outlined on stdout.
-    assert!(stdout(&o).contains("a.py  python"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("a.py\n"), "{}", stdout(&o));
 }
 
 #[test]
@@ -319,9 +319,10 @@ fn tier_flag_treesitter_works_and_profile_notices() {
 fn lang_override_changes_label() {
     let d = TempDir::new("lang");
     let f = d.write("a.txt", "x = 1\n");
-    let o = run(&["--lang", "python", f.to_str().unwrap()]);
+    let o = run(&["--lang", "python", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
-    assert!(stdout(&o).contains("python"), "{}", stdout(&o));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert_eq!(v["lang"], "python");
 }
 
 #[test]
@@ -332,7 +333,8 @@ fn minified_file_is_one_opaque_section() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("minified"), "{out}");
+    // One opaque section, truncated (the ellipsis), not the whole 50 MB line.
+    assert!(out.contains("…"), "{out}");
     assert_eq!(out.matches(" | ").count(), 1, "{out}");
 }
 
@@ -367,11 +369,11 @@ fn broken_pipe_exits_quietly_not_panic() {
         .unwrap();
     // Read one line, then close the pipe: the child must exit
     // quietly (0), not panic on EPIPE (101). The first line is the
-    // header (2,000 single-line fns = 4,000 lines).
+    // header (just the path now; 2,000 single-line fns = 4,000 lines).
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert!(line.contains("a.rs  rust  4000L"), "{line}");
+    assert!(line.trim_end().ends_with("a.rs"), "{line}");
     drop(reader);
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0), "exit was {status:?}");
@@ -493,7 +495,7 @@ fn empty_file_outlines_to_header_only_exit_0() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("  text  0L"), "{out}");
+    assert!(out.lines().next().unwrap().ends_with("a.txt"), "{out}");
     assert!(!out.contains(" | "), "{out}");
     // The tier fallback (generic, no grammar for text) is observed
     // via JSON.
@@ -532,7 +534,7 @@ fn huge_directory_outlines() {
     }
     let o = run(&[d.path.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert_eq!(stdout(&o).matches("python").count(), 300, "{}", stdout(&o).lines().count());
+    assert_eq!(stdout(&o).lines().filter(|l| l.ends_with(".py")).count(), 300, "{}", stdout(&o).lines().count());
 }
 
 #[test]
@@ -565,7 +567,8 @@ fn fifty_mb_single_line_is_minified_via_cli() {
     let o = run(&["--max-file-bytes", "60000000", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("minified"), "{out}");
+    // One opaque section, truncated (the ellipsis), not the whole 50 MB line.
+    assert!(out.contains("…"), "{out}");
     assert_eq!(out.matches(" | ").count(), 1, "{out}");
 }
 
@@ -579,7 +582,7 @@ fn failing_file_does_not_abort_the_run() {
     let o = run(&[good.to_str().unwrap(), link.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("good.py  python"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("good.py\n"), "{}", stdout(&o));
 }
 
 #[test]
@@ -622,11 +625,11 @@ fn standalone_comments_flag_on_rust() {
     let on = run(&["--standalone-comments", f.to_str().unwrap()]);
     assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
     let out = stdout(&on);
-    assert!(out.contains("| comment /// Does the thing."), "{out}");
+    assert!(out.contains("| /// Does the thing."), "{out}");
     assert!(!line_with(&out, "struct Widget").contains("//"), "{out}");
     let off = run(&[f.to_str().unwrap()]);
     let out = stdout(&off);
-    assert!(!out.contains("| comment /// Does the thing."), "{out}");
+    assert!(!out.contains("| /// Does the thing."), "{out}");
     assert!(line_with(&out, "struct Widget").contains("// Does the thing."), "{out}");
 }
 
@@ -636,16 +639,16 @@ fn standalone_comments_flag_on_python_and_powershell() {
     let py = d.write("a.py", PY_DOC);
     let on = run(&["--standalone-comments", py.to_str().unwrap()]);
     let out = stdout(&on);
-    assert!(out.contains("| comment # Comment about foo."), "{out}");
-    assert!(!line_with(&out, "fn foo").contains("//"), "{out}");
+    assert!(out.contains("| # Comment about foo."), "{out}");
+    assert!(!line_with(&out, "def foo").contains("//"), "{out}");
     let off = run(&[py.to_str().unwrap()]);
     let out = stdout(&off);
-    assert!(line_with(&out, "fn foo").contains("// Comment about foo."), "{out}");
+    assert!(line_with(&out, "def foo").contains("// Comment about foo."), "{out}");
 
     let ps = d.write("a.ps1", PS_DOC);
     let on = run(&["--standalone-comments", ps.to_str().unwrap()]);
     let out = stdout(&on);
-    assert!(out.contains("| comment #0.3| Set Configuration"), "{out}");
+    assert!(out.contains("| #0.3| Set Configuration"), "{out}");
     assert!(!line_with(&out, "if ($configFilePath)").contains("//"), "{out}");
     let off = run(&[ps.to_str().unwrap()]);
     let out = stdout(&off);
@@ -676,7 +679,7 @@ fn line_single_shows_only_the_target_line() {
     // The outline is the base view, with the requested line
     // inlined as code under its section. No context lines: only
     // the target shows.
-    assert!(out.contains("a.rs  rust  9L"), "{out}");
+    assert!(out.lines().next().unwrap().ends_with("a.rs"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
     assert!(out.contains("L7-9 | fn beta()"), "{out}");
     assert!(out.contains("3 >     let a = 1;"), "{out}");
@@ -818,8 +821,8 @@ fn line_depth_two_interleaves_code_with_children() {
     assert!(out.contains("3 >         self.src = src"), "{out}");
     assert!(out.contains("5 >     marker = 1"), "{out}");
     assert!(out.contains("7 >     def next_token(self):"), "{out}");
-    let init = out.find("fn __init__").unwrap();
+    let init = out.find("def __init__").unwrap();
     let marker = out.find("5 >").unwrap();
-    let next = out.find("fn next_token").unwrap();
+    let next = out.find("def next_token").unwrap();
     assert!(init < marker && marker < next, "{out}");
 }

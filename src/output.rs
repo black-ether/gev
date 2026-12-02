@@ -48,52 +48,11 @@ pub struct RenderedText {
     pub reduced: Option<(usize, usize)>,
 }
 
-/// Header line for one file: path, language, and line count, e.g.
-/// `src/parser.rs  rust  412L`. The tier and content hash are not
-/// shown here (the tier is in JSON output and `--stats`; the hash
-/// is kept in the model for `rrg get --hash` staleness warnings).
+/// Header line for one file: just the path. Language, line count,
+/// tier, and hash are labels, not source, so they are not shown
+/// here (they are still in JSON output and `--stats`).
 pub fn render_header(outline: &FileOutline) -> String {
-    format!(
-        "{}  {}  {}L",
-        outline.path,
-        outline.lang,
-        outline.total_lines,
-    )
-}
-
-/// Compute hidden-descendant counts for every section at a depth
-/// limit, without mutating the outline. Keyed by section address
-/// (the original sections', so `render_sections` can look them up).
-fn hidden_map(sections: &[Section], depth_limit: usize) -> HashMap<*const Section, usize> {
-    // Post-order: children before parents. Totals and hidden
-    // counts are computed bottom-up, keyed by section address.
-    let mut totals: HashMap<*const Section, usize> = HashMap::new();
-    let mut hidden: HashMap<*const Section, usize> = HashMap::new();
-    let mut stack: Vec<(&Section, usize, bool)> = sections.iter().map(|s| (s, 1, false)).collect();
-    while let Some((s, depth, visited)) = stack.pop() {
-        if !visited {
-            stack.push((s, depth, true));
-            for c in s.children.iter().rev() {
-                stack.push((c, depth + 1, false));
-            }
-        } else {
-            let mut total = 0;
-            let mut h = 0;
-            for c in &s.children {
-                let ct = totals[&(c as *const Section)];
-                let ch = hidden[&(c as *const Section)];
-                total += 1 + ct;
-                if depth + 1 > depth_limit {
-                    h += 1 + ct;
-                } else {
-                    h += ch;
-                }
-            }
-            totals.insert(s as *const Section, total);
-            hidden.insert(s as *const Section, h);
-        }
-    }
-    hidden
+    outline.path.clone()
 }
 
 /// Render one file's outline as text at a fixed depth (no
@@ -105,8 +64,7 @@ fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> St
     if depth == 0 {
         return out;
     }
-    let hidden = hidden_map(&outline.sections, depth);
-    render_sections(&outline.sections, 1, depth, opts, &hidden, None, &mut out);
+    render_sections(&outline.sections, 1, depth, opts, None, &mut out);
     out
 }
 
@@ -148,11 +106,10 @@ pub fn render_outline_text_with_lines(
     if opts.depth == 0 {
         return out;
     }
-    let hidden = hidden_map(&outline.sections, opts.depth);
     let (by_section, num_width) =
         assign_inline_lines(&outline.sections, opts.depth, source_lines, show);
     let inline = InlineCtx { by_section: &by_section, num_width };
-    render_sections(&outline.sections, 1, opts.depth, opts, &hidden, Some(&inline), &mut out);
+    render_sections(&outline.sections, 1, opts.depth, opts, Some(&inline), &mut out);
     out
 }
 
@@ -227,106 +184,6 @@ fn assign_inline_lines(
     (by_section, num_width)
 }
 
-/// First whitespace-delimited token of `s` and the trimmed rest.
-fn first_token(s: &str) -> (&str, &str) {
-    let s = s.trim_start();
-    match s.find(char::is_whitespace) {
-        Some(i) => (&s[..i], s[i..].trim_start()),
-        None => (s, ""),
-    }
-}
-
-/// Strip a redundant leading kind keyword from a description, for
-/// text rendering only. The stored model, JSON output, and `get`
-/// are unaffected: they keep the full description.
-///
-/// Rules (generic across tiers; no per-language keywords beyond
-/// the kind-equality check and the small modifier list):
-/// * a leading `}` (else/elseif/catch chains) is skipped;
-/// * a leading visibility qualifier is skipped: `pub`, or
-///   `pub(...)`, possibly spanning tokens (`pub(in crate::x)`);
-/// * for kind `fn`, the modifiers `async`, `const`, `unsafe`,
-///   `extern` (any order) are skipped, plus an ABI string after
-///   `extern` (e.g. `"C"`);
-/// * if the next token then equals the kind exactly, it is stripped
-///   — but only when the remainder still contains a letter, so a bare
-///   `param(` (remainder `(`) is left alone, and so is a statement
-///   that merely starts with a word equal to its kind (e.g. kind
-///   `code`, description `code = 5`, which would otherwise mangle
-///   to `= 5`). The brief specified an alphanumeric remainder check;
-///   the letter check is a deliberate strengthening of it for this
-///   case, recorded in ASSUMPTIONS.md.
-/// Otherwise the description is returned unchanged.
-fn dedup_kind_prefix(kind: &str, desc: &str) -> String {
-    let mut rest = desc;
-    // Leading closing brace of an else/elseif/catch chain.
-    let (tok, after) = first_token(rest);
-    if tok == "}" {
-        rest = after;
-    }
-    // Visibility qualifiers.
-    loop {
-        let (tok, after) = first_token(rest);
-        if tok == "pub" {
-            rest = after;
-        } else if tok.starts_with("pub(") {
-            if tok.ends_with(')') {
-                rest = after;
-            } else {
-                // `pub(in ...)` spans tokens until the closing paren.
-                let mut r = after;
-                let mut closed = false;
-                while !r.is_empty() {
-                    let (t, a) = first_token(r);
-                    r = a;
-                    if t.ends_with(')') {
-                        closed = true;
-                        break;
-                    }
-                }
-                if !closed {
-                    return desc.to_string();
-                }
-                rest = r;
-            }
-        } else {
-            break;
-        }
-    }
-    // `fn` modifiers.
-    if kind == "fn" {
-        loop {
-            let (tok, after) = first_token(rest);
-            match tok {
-                "async" | "const" | "unsafe" => rest = after,
-                "extern" => {
-                    rest = after;
-                    // `extern "C" fn ...`: skip the ABI string too.
-                    let (t, a) = first_token(rest);
-                    if t.starts_with('"') {
-                        rest = a;
-                    }
-                }
-                _ => break,
-            }
-        }
-    }
-    // The kind keyword itself. For `fn`, the keyword varies by
-    // language (`fn` in Rust, `func` in Go, `def` in Python,
-    // `function` in JS/Lua/PHP/PowerShell), so all of them match —
-    // otherwise `fn func foo()` / `fn def foo()` / `fn function
-    // foo()` keep the duplication the exact-equality check was
-    // meant to remove.
-    let (tok, after) = first_token(rest);
-    let matches = tok == kind
-        || (kind == "fn" && matches!(tok, "func" | "def" | "function"));
-    if matches && after.chars().any(|c| c.is_alphabetic()) {
-        after.to_string()
-    } else {
-        desc.to_string()
-    }
-}
-
 /// Range string for a section: `L{start}` for a single line,
 /// `L{start}-{end}` otherwise.
 fn range_str(s: &Section) -> String {
@@ -382,7 +239,6 @@ fn render_sections(
     depth: usize,
     depth_limit: usize,
     opts: &RenderOpts,
-    hidden: &HashMap<*const Section, usize>,
     inline: Option<&InlineCtx<'_>>,
     out: &mut String,
 ) {
@@ -400,15 +256,10 @@ fn render_sections(
                     continue;
                 }
                 let indent = "  ".repeat(d - 1);
-                let desc = truncate(&dedup_kind_prefix(&s.kind, &s.description), opts.sig_len);
+                let desc = truncate(&s.description, opts.sig_len);
                 let range = range_str(s);
                 let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
-                let mut line = format!("{range_padded} | {indent}{} {}", s.kind, desc);
-                if let Some(&h) = hidden.get(&(s as *const Section)) {
-                    if h > 0 {
-                        line.push_str(&format!(" (+{h})"));
-                    }
-                }
+                let mut line = format!("{range_padded} | {indent}{desc}");
                 if let Some(c) = &s.comment {
                     line.push_str(&format!("   // {}", truncate(c, opts.comment_len)));
                 }
@@ -627,23 +478,21 @@ mod tests {
     fn text_header_and_depth_folding() {
         let o = sample_outline();
         let r = render_outline_text(&o, &opts(1));
-        assert!(r.text.starts_with("src/main.rs  rust  11L\n"));
-        // Depth 1: both top-level sections, first folded with (+2).
-        // The kind keyword is de-duplicated in text rendering:
-        // `fn fn main() {` would repeat the kind, so it renders
-        // as `fn main() {`. Ranges are range-first, padded to the
+        assert!(r.text.starts_with("src/main.rs\n"));
+        // Depth 1: both top-level sections, first folded (its children
+        // hidden, no (+N) label). Ranges are range-first, padded to the
         // widest displayed range (`L1-10` here, so `L11` is padded).
         assert!(r.text.contains("L1-10 | fn main() {"));
-        assert!(r.text.contains("(+2)"));
+        assert!(!r.text.contains("(+"));
         assert!(r.text.contains("| fn other() {}"));
         assert!(!r.text.contains("let x = 1;"));
         let r2 = render_outline_text(&o, &opts(2));
         // Depth 2: the nested section's range is flat (no indent
         // before it); the depth indent goes after the `|`, so the
         // description is indented two spaces.
-        assert!(r2.text.contains("L2-3  |   code let x = 1;"));
-        assert!(r2.text.contains("|   code let x = 1;"));
-        assert!(r2.text.contains("(+1)"));
+        assert!(r2.text.contains("L2-3  |   let x = 1;"));
+        assert!(r2.text.contains("|   let x = 1;"));
+        assert!(!r2.text.contains("(+"));
         assert!(!r2.text.contains("nested"));
         let r3 = render_outline_text(&o, &opts(3));
         assert!(r3.text.contains("nested"));
@@ -651,59 +500,10 @@ mod tests {
     }
 
     #[test]
-    fn dedup_kind_prefix_strips_leading_keyword() {
-        // (kind, description) -> rendered description.
-        let cases: &[(&str, &str, &str)] = &[
-            ("fn", "pub fn parse() -> Cli {", "parse() -> Cli {"),
-            ("fn", "fn main() {", "main() {"),
-            ("fn", "pub async fn fetch() {", "fetch() {"),
-            ("fn", "pub unsafe extern \"C\" fn f() {", "f() {"),
-            ("fn", "const fn make() -> u8 {", "make() -> u8 {"),
-            // `fn` synonyms by language: Go `func`, Python `def`,
-            // JS/Lua/PHP/PowerShell `function`.
-            ("fn", "func NewParser(src string) *Parser {", "NewParser(src string) *Parser {"),
-            ("fn", "func main() {", "main() {"),
-            ("fn", "def __init__(self, src):", "__init__(self, src):"),
-            ("fn", "def greet(name):", "greet(name):"),
-            ("fn", "function Get-Greeting {", "Get-Greeting {"),
-            ("fn", "function double(int $n): int {", "double(int $n): int {"),
-            // Bare synonym alone is unchanged (no letter in remainder).
-            ("fn", "func", "func"),
-            ("enum", "pub enum TierOpt {", "TierOpt {"),
-            ("struct", "pub struct OutlineOpts {", "OutlineOpts {"),
-            ("struct", "pub(crate) struct Foo {", "Foo {"),
-            ("struct", "pub(in crate::x) struct Bar {", "Bar {"),
-            ("mod", "mod tests {", "tests {"),
-            ("switch", "switch ($Command.ToLower()) {", "($Command.ToLower()) {"),
-            ("if", "if ($configFilePath -and (Test-Path $configFilePath)) {", "($configFilePath -and (Test-Path $configFilePath)) {"),
-            ("elseif", "} elseif (Test-Path $x) {", "(Test-Path $x) {"),
-            ("else", "} else {", "} else {"),
-            // Guard: bare `param(` must not become `(`.
-            ("param", "param(", "param("),
-            // Bare kind alone is unchanged.
-            ("fn", "fn", "fn"),
-            // Kinds whose descriptions never start with the keyword.
-            ("comment", "// hello", "// hello"),
-            ("comment", "#region T1|0.2 Initial Setup", "#region T1|0.2 Initial Setup"),
-            ("code", "let x = 1;", "let x = 1;"),
-            ("code", "code = 5", "code = 5"),
-            ("imports", "use std::collections::HashSet;", "use std::collections::HashSet;"),
-            // Kind word later in the line, not first: unchanged.
-            ("fn", "x fn y", "x fn y"),
-            ("fn", "call_fn(x)", "call_fn(x)"),
-            // Unbalanced `pub(`: give up, return unchanged.
-            ("struct", "pub(incomplete struct Foo", "pub(incomplete struct Foo"),
-        ];
-        for (kind, desc, want) in cases {
-            assert_eq!(dedup_kind_prefix(kind, desc), *want, "kind={kind} desc={desc}");
-        }
-    }
-
-    #[test]
     fn depth_zero_is_header_only() {
         let o = sample_outline();
         let r = render_outline_text(&o, &opts(0));
-        assert_eq!(r.text, "src/main.rs  rust  11L\n");
+        assert_eq!(r.text, "src/main.rs\n");
     }
 
     #[test]
