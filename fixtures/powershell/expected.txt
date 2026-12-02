@@ -1,4 +1,4 @@
-fixtures/powershell/sample.ps1  powershell  48L  tier=profile  @362586
+fixtures/powershell/sample.ps1  powershell  48L
 L1-8   | code # Sample PowerShell fixture for rrg tier-2 tests.
 L9-15  | param param(
 L17-26 | fn Get-Greeting {

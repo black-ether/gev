@@ -1,4 +1,4 @@
-fixtures/typescript/sample.ts  typescript  32L  tier=treesitter  @fffd19
+fixtures/typescript/sample.ts  typescript  32L
 L1     | comment // Sample TypeScript fixture for rrg tier-1 tests.
 L3     | imports import { Parser } from "./parser";
 L5-9   | interface export interface User {   // A user record.

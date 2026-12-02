@@ -1,4 +1,4 @@
-fixtures/javascript/sample.js  javascript  37L  tier=treesitter  @bcd879
+fixtures/javascript/sample.js  javascript  37L
 L1-3   | comment // Sample JavaScript fixture for rrg tier-1 tests.
 L5     | imports import { readFile } from "node:fs";
 L7-26  | class export class Parser {   // A tiny parser state holder.

@@ -98,7 +98,7 @@ fn outline_single_file_exit_0_and_header() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("a.py  python  8L  tier=treesitter  @"), "{out}");
+    assert!(out.contains("a.py  python  8L"), "{out}");
     assert!(out.contains(" | "), "{out}");
     assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
 }
@@ -290,36 +290,37 @@ fn tier_flag_treesitter_works_and_profile_notices() {
     let d = TempDir::new("tierflag");
     let f = d.write("a.py", PY);
     // P2: the tree-sitter tier is implemented — no notice, tier is
-    // treesitter.
-    let o = run(&["--tier", "treesitter", f.to_str().unwrap()]);
+    // treesitter. The tier is observed via `--json` (the text header
+    // no longer shows it).
+    let o = run(&["--tier", "treesitter", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"treesitter\""), "{}", stdout(&o));
     // P3: the profile tier is implemented — no notice, tier is
     // profile.
-    let o = run(&["--tier", "profile", f.to_str().unwrap()]);
+    let o = run(&["--tier", "profile", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
     // `--tier profile` on a language with no profile notes it once
     // and falls back to generic.
     let g2 = d.write("c.json", "{\"a\": 1}\n");
-    let o = run(&["--tier", "profile", g2.to_str().unwrap()]);
+    let o = run(&["--tier", "profile", "--json", g2.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(stderr(&o).contains("has no profile for 'json'"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"generic\""), "{}", stdout(&o));
     // `--tier generic` is explicit and silent.
-    let o = run(&["--tier", "generic", f.to_str().unwrap()]);
+    let o = run(&["--tier", "generic", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"generic\""), "{}", stdout(&o));
     // `--tier treesitter` on a language with no grammar notes it
     // once and falls back to generic.
     let g = d.write("b.txt", "x = 1\n");
-    let o = run(&["--tier", "treesitter", g.to_str().unwrap()]);
+    let o = run(&["--tier", "treesitter", "--json", g.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(stderr(&o).contains("has no grammar for 'text'"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"generic\""), "{}", stdout(&o));
 }
 
 #[test]
@@ -444,16 +445,16 @@ fn get_stale_hash_warns_but_still_prints() {
     assert!(err.contains("hash mismatch"), "{err}");
     assert!(err.contains("ids may be stale"), "{err}");
     assert!(stdout(&o).contains("def foo():"), "{}", stdout(&o));
-    // Matching hash: no warning.
-    let header = stdout(&run(&[f.to_str().unwrap()]));
-    let hash = header
-        .lines()
-        .next()
+    // Matching hash: no warning. The hash is observed via `--json`
+    // (the text header no longer shows it).
+    let json = stdout(&run(&["--json", f.to_str().unwrap()]));
+    let hash = json
+        .split("\"hash\":\"")
+        .nth(1)
         .unwrap()
-        .rsplit('@')
-        .next()
-        .unwrap()
-        .to_string();
+        .chars()
+        .take(6)
+        .collect::<String>();
     let o2 = run(&["get", "--hash", &hash, f.to_str().unwrap(), "2"]);
     assert_eq!(o2.status.code(), Some(0));
     assert!(!stderr(&o2).contains("hash mismatch"), "{}", stderr(&o2));
@@ -482,13 +483,12 @@ fn broken_pipe_exits_quietly_not_panic() {
         .spawn()
         .unwrap();
     // Read one line, then close the pipe: the child must exit
-    // quietly (0), not panic on EPIPE (101). The header tier is
-    // profile here: 2,000 single-line fns yield zero tier-1
-    // sections, so the tier-1 fallback routes to the Rust profile.
+    // quietly (0), not panic on EPIPE (101). The first line is the
+    // header (2,000 single-line fns = 4,000 lines).
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert!(line.contains("tier=profile"));
+    assert!(line.contains("a.rs  rust  4000L"), "{line}");
     drop(reader);
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0), "exit was {status:?}");
@@ -547,14 +547,14 @@ fn profile_dir_loads_custom_profile_and_skips_malformed() {
     fs::write(pdir.join("broken.toml"), "id = \n").unwrap();
     let f = d.write("a.klingon", "Qapla' greet {\n    print 1;\n}\n");
     let o = Command::new(rrg_bin())
-        .args(["--tier", "profile", "--profile-dir", pdir.to_str().unwrap(), f.to_str().unwrap()])
+        .args(["--tier", "profile", "--profile-dir", pdir.to_str().unwrap(), "--json", f.to_str().unwrap()])
         .output()
         .expect("rrg binary must run");
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     // Malformed profile is reported on stderr and skipped, no panic.
     assert!(stderr(&o).contains("skipping malformed profile"), "{}", stderr(&o));
     assert!(stderr(&o).contains("broken.toml"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
     assert!(stdout(&o).contains("Qapla' greet {"), "{}", stdout(&o));
 }
 
@@ -574,24 +574,29 @@ fn user_profile_dir_loads_profiles() {
     let f = d.write("a.klingon", "Qapla' greet {\n    print 1;\n}\n");
     let o = Command::new(rrg_bin())
         .env("HOME", &home)
-        .args(["--tier", "profile", f.to_str().unwrap()])
+        .args(["--tier", "profile", "--json", f.to_str().unwrap()])
         .output()
         .expect("rrg binary must run");
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
 }
 
 #[test]
 fn auto_tier_uses_profile_for_perl_and_treesitter_for_rust() {
     let d = TempDir::new("autotier");
     let pl = d.write("a.pl", "sub greet {\n    print 1;\n}\n");
-    let o = run(&[pl.to_str().unwrap()]);
+    let o = run(&["--json", pl.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
     assert!(stdout(&o).contains("sub greet {"), "{}", stdout(&o));
     let rs = d.write("a.rs", "fn a() {\n    x();\n}\n");
-    let o = run(&[rs.to_str().unwrap()]);
-    assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
+    let o = run(&["--json", rs.to_str().unwrap()]);
+    assert!(stdout(&o).contains("\"tier\":\"treesitter\""), "{}", stdout(&o));
+    // A Rust file of only single-line fns yields zero tier-1
+    // sections, so the tier-1 fallback routes to the profile tier.
+    let sl = d.write("b.rs", "fn f0() {}\nfn f1() {}\n");
+    let o = run(&["--json", sl.to_str().unwrap()]);
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
 }
 
 // ---------------------------------------------------------------------
@@ -606,8 +611,11 @@ fn empty_file_outlines_to_header_only_exit_0() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("  text  0L"), "{out}");
-    assert!(out.contains("tier=generic"), "{out}");
     assert!(!out.contains(" | "), "{out}");
+    // The tier fallback (generic, no grammar for text) is observed
+    // via JSON.
+    let o2 = run(&["--json", f.to_str().unwrap()]);
+    assert!(stdout(&o2).contains("\"tier\":\"generic\""), "{}", stdout(&o2));
 }
 
 #[test]
@@ -801,7 +809,7 @@ fn line_single_shows_target_with_default_context() {
     let out = stdout(&o);
     // The outline is the base view, with the requested lines
     // inlined as code under their section.
-    assert!(out.contains("a.rs  rust  9L  tier=treesitter"), "{out}");
+    assert!(out.contains("a.rs  rust  9L"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
     assert!(out.contains("L7-9 | fn beta()"), "{out}");
     // The target line is marked `>`, two context lines each side.

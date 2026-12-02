@@ -38,7 +38,8 @@ pub enum Tier {
 }
 
 impl Tier {
-    /// Short label used in the text header (`tier=treesitter`).
+    /// Short label used in JSON output (`"tier":"treesitter"`) and
+    /// `--stats`.
     pub fn label(self) -> &'static str {
         match self {
             Tier::Treesitter => "treesitter",
@@ -388,8 +389,8 @@ pub struct FileOutline {
     pub total_lines: usize,
     /// Tier that produced this outline.
     pub tier: Tier,
-    /// Short content hash (first 6 hex chars) for the header line
-    /// (`@9f3a1c`) and for `rrg get --hash` staleness warnings.
+    /// Short content hash (first 6 hex chars), in JSON output and
+    /// for `rrg get --hash` staleness warnings.
     pub hash: String,
     /// Top-level sections (children of the implicit file root).
     pub sections: Vec<Section>,

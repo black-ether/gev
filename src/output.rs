@@ -2,7 +2,7 @@
 //!
 //! Text outline format (spec):
 //! ```text
-//! src/parser.rs  rust  412L  tier=treesitter  @9f3a1c
+//! src/parser.rs  rust  412L
 //! L1-12  | imports
 //! L14-30 | struct Parser   // Recursive-descent parser state.
 //! L33-41 |   fn new(src: &str) -> Self
@@ -56,16 +56,16 @@ pub struct RenderedText {
     pub reduced: Option<(usize, usize)>,
 }
 
-/// Header line for one file:
-/// `src/parser.rs  rust  412L  tier=treesitter  @9f3a1c`.
+/// Header line for one file: path, language, and line count, e.g.
+/// `src/parser.rs  rust  412L`. The tier and content hash are not
+/// shown here (the tier is in JSON output and `--stats`; the hash
+/// is kept in the model for `rrg get --hash` staleness warnings).
 pub fn render_header(outline: &FileOutline) -> String {
     format!(
-        "{}  {}  {}L  tier={}  @{}",
+        "{}  {}  {}L",
         outline.path,
         outline.lang,
         outline.total_lines,
-        outline.tier.label(),
-        outline.hash
     )
 }
 
@@ -630,7 +630,7 @@ mod tests {
     fn text_header_and_depth_folding() {
         let o = sample_outline();
         let r = render_outline_text(&o, &opts(1));
-        assert!(r.text.starts_with("src/main.rs  rust  11L  tier=generic  @9f3a1c\n"));
+        assert!(r.text.starts_with("src/main.rs  rust  11L\n"));
         // Depth 1: both top-level sections, first folded with (+2).
         // The kind keyword is de-duplicated in text rendering:
         // `fn fn main() {` would repeat the kind, so it renders
@@ -706,7 +706,7 @@ mod tests {
     fn depth_zero_is_header_only() {
         let o = sample_outline();
         let r = render_outline_text(&o, &opts(0));
-        assert_eq!(r.text, "src/main.rs  rust  11L  tier=generic  @9f3a1c\n");
+        assert_eq!(r.text, "src/main.rs  rust  11L\n");
     }
 
     fn opts_ids(depth: usize) -> RenderOpts {

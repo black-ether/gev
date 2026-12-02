@@ -1,4 +1,4 @@
-fixtures/python/sample.py  python  63L  tier=treesitter  @fa68f6
+fixtures/python/sample.py  python  63L
 L1-2   | code """Sample Python fixture for rrg tier-3 tests.
 L4-6   | code Covers imports, module constants, a class with methods, and a free
 L8-10  | imports import os

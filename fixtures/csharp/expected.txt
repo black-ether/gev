@@ -1,4 +1,4 @@
-fixtures/csharp/sample.cs  csharp  28L  tier=treesitter  @26008d
+fixtures/csharp/sample.cs  csharp  28L
 L1     | comment // Sample C# fixture for rrg tier-1 tests.
 L2-3   | imports using System;
 L5-28  | namespace Sample

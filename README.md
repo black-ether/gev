@@ -86,7 +86,7 @@ Output (one header line per file, then one line per section, 2-space
 indent per level; `(+N)` = hidden descendants when folded):
 
 ```text
-fixtures/rust/sample.rs  rust  59L  tier=treesitter  @62d350
+fixtures/rust/sample.rs  rust  59L
 [1] comment // Sample Rust fixture for the P0 tree-sitter smoke test. L1-3
 [2] imports use std::collections::HashMap;    L5
 [3] struct pub struct Parser {                L7-12   // A tiny parser state holder.
@@ -176,7 +176,7 @@ context print on each side by default, and overlapping or
 adjacent windows merge, so a line is never printed twice:
 
 ```text
-fixtures/python/sample.py  python  63L  tier=treesitter  @fa68f6
+fixtures/python/sample.py  python  63L
 L16-30 | class Parser: (+2)   // A tiny parser state holder.
   17 |     """A tiny parser state holder."""
   18 |

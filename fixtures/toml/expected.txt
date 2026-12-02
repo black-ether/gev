@@ -1,4 +1,4 @@
-fixtures/toml/sample.toml  toml  13L  tier=generic  @ce4f96
+fixtures/toml/sample.toml  toml  13L
 L1     | comment Sample TOML fixture for rrg tier-3 tests.
 L2-5   | heading package
 L3-5   |   code name = "rrg-demo"
