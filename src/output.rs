@@ -1,4 +1,4 @@
-//! Text and JSON rendering of outlines and `get` output.
+//! Text and JSON rendering of outlines.
 //!
 //! Text outline format (spec):
 //! ```text
@@ -12,12 +12,9 @@
 //! `|` separator aligns; the depth indent (two spaces per level)
 //! goes after the `|`, before the kind, so the structure shows in
 //! the description. `(+N)` marks hidden
-//! descendants when folded by the depth limit. Section ids (`[N]`)
-//! appear only with `--ids`, after the separator, so the range
-//! column stays aligned in both modes. `get` prints `  42 | code`
-//! lines (`--raw` removes prefixes). `line` prints the outline
+//! descendants when folded by the depth limit. `line` prints the outline
 //! with the requested lines inlined as code directly under their
-//! section, `>` on requested lines and `|` on context lines, so a
+//! section, `>` on requested lines, so a
 //! line is highlighted without leaving the outline view.
 
 use std::collections::HashMap;
@@ -38,11 +35,6 @@ pub struct RenderOpts {
     pub comment_len: usize,
     /// Auto-reduce depth so the outline fits within N tokens.
     pub max_tokens: Option<usize>,
-    /// Show section ids (`[N]`) in the text outline. Off by
-    /// default: the range-first layout reads like the
-    /// comment-section script, and ids are only needed when
-    /// addressing sections with `rrg get`.
-    pub show_ids: bool,
 }
 
 /// Result of rendering one file's outline as text.
@@ -69,20 +61,39 @@ pub fn render_header(outline: &FileOutline) -> String {
     )
 }
 
-/// Compute hidden-descendant counts for every section id at a depth
-/// limit, without mutating the outline.
-fn hidden_map(sections: &[Section], depth_limit: usize) -> HashMap<usize, usize> {
-    let mut cloned: Vec<Section> = sections.to_vec();
-    compute_hidden_counts(&mut cloned, depth_limit);
-    let mut map = HashMap::new();
-    // Iterative: the old recursive walk overflowed on very deep
-    // trees (same class of bug as the tier-3 recursion fixed in P4).
-    let mut stack: Vec<&Section> = cloned.iter().collect();
-    while let Some(s) = stack.pop() {
-        map.insert(s.id, s.hidden_descendants);
-        stack.extend(s.children.iter());
+/// Compute hidden-descendant counts for every section at a depth
+/// limit, without mutating the outline. Keyed by section address
+/// (the original sections', so `render_sections` can look them up).
+fn hidden_map(sections: &[Section], depth_limit: usize) -> HashMap<*const Section, usize> {
+    // Post-order: children before parents. Totals and hidden
+    // counts are computed bottom-up, keyed by section address.
+    let mut totals: HashMap<*const Section, usize> = HashMap::new();
+    let mut hidden: HashMap<*const Section, usize> = HashMap::new();
+    let mut stack: Vec<(&Section, usize, bool)> = sections.iter().map(|s| (s, 1, false)).collect();
+    while let Some((s, depth, visited)) = stack.pop() {
+        if !visited {
+            stack.push((s, depth, true));
+            for c in s.children.iter().rev() {
+                stack.push((c, depth + 1, false));
+            }
+        } else {
+            let mut total = 0;
+            let mut h = 0;
+            for c in &s.children {
+                let ct = totals[&(c as *const Section)];
+                let ch = hidden[&(c as *const Section)];
+                total += 1 + ct;
+                if depth + 1 > depth_limit {
+                    h += 1 + ct;
+                } else {
+                    h += ch;
+                }
+            }
+            totals.insert(s as *const Section, total);
+            hidden.insert(s as *const Section, h);
+        }
     }
-    map
+    hidden
 }
 
 /// Render one file's outline as text at a fixed depth (no
@@ -111,9 +122,9 @@ struct InlineLine {
 }
 
 /// Code lines to inject after a section's outline line in `rrg line`,
-/// keyed by section id, plus the line-number width for alignment.
+/// keyed by section address, plus the line-number width for alignment.
 struct InlineCtx<'a> {
-    by_section: &'a HashMap<usize, Vec<InlineLine>>,
+    by_section: &'a HashMap<*const Section, Vec<InlineLine>>,
     num_width: usize,
 }
 
@@ -152,22 +163,22 @@ pub fn render_outline_text_with_lines(
 /// `--no-comments`) attach to the nearest preceding displayed
 /// section, or the first section when there is none, so the code
 /// block stays together and in order. Returns the map keyed by
-/// section id and the line-number width (digits of the largest
+/// section address and the line-number width (digits of the largest
 /// shown line).
 fn assign_inline_lines(
     sections: &[Section],
     depth_limit: usize,
     source_lines: &[String],
     show: &[(usize, bool)],
-) -> (HashMap<usize, Vec<InlineLine>>, usize) {
-    // Displayed sections in pre-order: (id, start, end, depth).
-    let mut displayed: Vec<(usize, usize, usize, usize)> = Vec::new();
+) -> (HashMap<*const Section, Vec<InlineLine>>, usize) {
+    // Displayed sections in pre-order: (address, start, end, depth).
+    let mut displayed: Vec<(*const Section, usize, usize, usize)> = Vec::new();
     let mut stack: Vec<(&Section, usize)> = sections.iter().rev().map(|s| (s, 1)).collect();
     while let Some((s, d)) = stack.pop() {
         if d > depth_limit {
             continue;
         }
-        displayed.push((s.id, s.start_line, s.end_line, d));
+        displayed.push((s as *const Section, s.start_line, s.end_line, d));
         stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
     }
     let num_width = show
@@ -175,31 +186,31 @@ fn assign_inline_lines(
         .map(|(n, _)| n.to_string().len())
         .max()
         .unwrap_or(1);
-    let mut by_section: HashMap<usize, Vec<InlineLine>> = HashMap::new();
+    let mut by_section: HashMap<*const Section, Vec<InlineLine>> = HashMap::new();
     if displayed.is_empty() {
         return (by_section, num_width);
     }
     for &(line_no, is_target) in show {
         // Deepest displayed section containing this line.
-        let mut best: Option<(usize, usize)> = None; // (depth, id)
-        for &(id, start, end, d) in &displayed {
+        let mut best: Option<(usize, *const Section)> = None; // (depth, address)
+        for &(ptr, start, end, d) in &displayed {
             if start <= line_no && line_no <= end && best.map_or(true, |(bd, _)| d > bd) {
-                best = Some((d, id));
+                best = Some((d, ptr));
             }
         }
-        let id = match best {
-            Some((_, id)) => id,
+        let ptr = match best {
+            Some((_, ptr)) => ptr,
             None => {
                 // Gap line: nearest preceding displayed section
                 // (largest end < line_no), else the first section.
-                let mut prev: Option<(usize, usize)> = None; // (end, id)
-                for &(id, _, end, _) in &displayed {
+                let mut prev: Option<(usize, *const Section)> = None; // (end, address)
+                for &(ptr, _, end, _) in &displayed {
                     if end < line_no && prev.map_or(true, |(pe, _)| end > pe) {
-                        prev = Some((end, id));
+                        prev = Some((end, ptr));
                     }
                 }
                 match prev {
-                    Some((_, id)) => id,
+                    Some((_, ptr)) => ptr,
                     None => displayed[0].0,
                 }
             }
@@ -209,7 +220,7 @@ fn assign_inline_lines(
             .cloned()
             .unwrap_or_default();
         by_section
-            .entry(id)
+            .entry(ptr)
             .or_default()
             .push(InlineLine { line_no, is_target, text });
     }
@@ -371,7 +382,7 @@ fn render_sections(
     depth: usize,
     depth_limit: usize,
     opts: &RenderOpts,
-    hidden: &HashMap<usize, usize>,
+    hidden: &HashMap<*const Section, usize>,
     inline: Option<&InlineCtx<'_>>,
     out: &mut String,
 ) {
@@ -392,12 +403,8 @@ fn render_sections(
                 let desc = truncate(&dedup_kind_prefix(&s.kind, &s.description), opts.sig_len);
                 let range = range_str(s);
                 let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
-                let mut line = if opts.show_ids {
-                    format!("{range_padded} | {indent}[{}] {} {}", s.id, s.kind, desc)
-                } else {
-                    format!("{range_padded} | {indent}{} {}", s.kind, desc)
-                };
-                if let Some(&h) = hidden.get(&s.id) {
+                let mut line = format!("{range_padded} | {indent}{} {}", s.kind, desc);
+                if let Some(&h) = hidden.get(&(s as *const Section)) {
                     if h > 0 {
                         line.push_str(&format!(" (+{h})"));
                     }
@@ -415,7 +422,7 @@ fn render_sections(
                 // under the section header.
                 let mut items: Vec<(usize, RenderItem<'_>)> = Vec::new();
                 if let Some(ctx) = inline {
-                    if let Some(lines) = ctx.by_section.get(&s.id) {
+                    if let Some(lines) = ctx.by_section.get(&(s as *const Section)) {
                         for l in lines {
                             items.push((l.line_no, RenderItem::CodeLine(l, d)));
                         }
@@ -431,7 +438,7 @@ fn render_sections(
             }
             RenderItem::CodeLine(l, indent_depth) => {
                 // Same `N > code` / `N | code` style as
-                // `get`/`find`, indented one level under the
+                // `find`, indented one level under the
                 // section the line belongs to.
                 let mark = if l.is_target { '>' } else { '|' };
                 let indent = "  ".repeat(indent_depth);
@@ -495,7 +502,6 @@ fn prune_for_json(sections: &[Section], depth_used: usize) -> Vec<Section> {
 
 fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
     json!({
-        "id": s.id,
         "kind": s.kind,
         "description": s.description,
         "start_line": s.start_line,
@@ -508,32 +514,26 @@ fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
 }
 
 /// Build the JSON value for a section tree, bottom-up and
-/// iterative: children are converted before their parents (ids are
-/// dense pre-order, so a per-id vector holds the results) — a
-/// 10,000-deep tree must not overflow.
+/// iterative: children are converted before their parents, keyed
+/// by section address — a 10,000-deep tree must not overflow.
 fn section_json(s: &Section) -> Value {
     // Post-order listing.
     let mut order: Vec<&Section> = Vec::new();
     let mut stack: Vec<&Section> = vec![s];
-    let mut max_id = 0;
     while let Some(n) = stack.pop() {
-        max_id = max_id.max(n.id);
         order.push(n);
         stack.extend(n.children.iter());
     }
-    let mut built: Vec<Option<Value>> = Vec::with_capacity(max_id + 1);
-    built.resize_with(max_id + 1, || None);
+    let mut built: HashMap<*const Section, Value> = HashMap::new();
     for n in order.iter().rev() {
-        // Defensive: a child id missing from `built` (a malformed
-        // tree with non-dense ids) is skipped instead of panicking.
         let children: Vec<Value> = n
             .children
             .iter()
-            .filter_map(|c| built.get_mut(c.id).and_then(|v| v.take()))
+            .filter_map(|c| built.remove(&(c as *const Section)))
             .collect();
-        built[n.id] = Some(section_json_value(n, children));
+        built.insert(*n as *const Section, section_json_value(n, children));
     }
-    built[s.id].take().unwrap_or(Value::Null)
+    built.remove(&(s as *const Section)).unwrap_or(Value::Null)
 }
 
 /// Render one file's outline as a single-line JSON object: header
@@ -600,15 +600,14 @@ pub fn render_stats_total(stats: &Stats) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{assign_ids, FileOutline, Section, Stats, Tier};
+    use crate::model::{FileOutline, Section, Stats, Tier};
 
     fn sample_outline() -> FileOutline {
-        let mut root = Section::new(0, "fn", "fn main() {", 1, 10);
-        let mut child = Section::new(0, "code", "let x = 1;", 2, 3);
-        child.children = vec![Section::new(0, "code", "nested", 3, 3)];
+        let mut root = Section::new("fn", "fn main() {", 1, 10);
+        let mut child = Section::new("code", "let x = 1;", 2, 3);
+        child.children = vec![Section::new("code", "nested", 3, 3)];
         root.children = vec![child];
-        let mut sections = vec![root, Section::new(0, "fn", "fn other() {}", 11, 11)];
-        assign_ids(&mut sections);
+        let sections = vec![root, Section::new("fn", "fn other() {}", 11, 11)];
         FileOutline {
             path: "src/main.rs".to_string(),
             lang: "rust".to_string(),
@@ -621,7 +620,7 @@ mod tests {
     }
 
     fn opts(depth: usize) -> RenderOpts {
-        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_ids: false }
+        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None }
     }
 
     #[test]
@@ -707,25 +706,6 @@ mod tests {
         assert_eq!(r.text, "src/main.rs  rust  11L\n");
     }
 
-    fn opts_ids(depth: usize) -> RenderOpts {
-        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_ids: true }
-    }
-
-    #[test]
-    fn ids_stable_across_depths() {
-        // Same ids at every depth: ids come from the complete tree.
-        // Ids appear only with --ids, so this test renders with
-        // show_ids on.
-        let o = sample_outline();
-        let r1 = render_outline_text(&o, &opts_ids(1));
-        let r3 = render_outline_text(&o, &opts_ids(3));
-        for id in ["[1]", "[2]", "[3]", "[4]"] {
-            assert!(r3.text.contains(id), "depth 3 missing {id}");
-        }
-        assert!(r1.text.contains("[1]"));
-        assert!(r1.text.contains("[4]"));
-    }
-
     #[test]
     fn max_tokens_reduces_depth_and_notes_it() {
         let o = sample_outline();
@@ -733,7 +713,7 @@ mod tests {
         let full_tokens = full.text.chars().count() / 4;
         let r = render_outline_text(
             &o,
-            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1), show_ids: false },
+            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1) },
         );
         assert!(r.reduced.is_some());
         assert!(r.depth_used < 3);
@@ -749,14 +729,16 @@ mod tests {
         assert_eq!(v["path"], "src/main.rs");
         assert_eq!(v["tier"], "generic");
         assert_eq!(v["hash"], "9f3a1c");
-        assert_eq!(v["sections"][0]["id"], 1);
-        assert_eq!(v["sections"][0]["children"][0]["id"], 2);
-        assert_eq!(v["sections"][0]["children"][0]["children"][0]["id"], 3);
+        // No ids: sections are addressed by position, not id.
+        assert!(v["sections"][0].get("id").is_none());
+        assert_eq!(v["sections"][0]["kind"], "fn");
+        assert_eq!(v["sections"][0]["children"][0]["kind"], "code");
+        assert_eq!(v["sections"][0]["children"][0]["children"][0]["kind"], "code");
     }
 
     #[test]
     fn unicode_truncation_in_render() {
-        let mut s = Section::new(0, "fn", "你好世界🎉🎉🎉🎉", 1, 1);
+        let mut s = Section::new("fn", "你好世界🎉🎉🎉🎉", 1, 1);
         s.comment = Some("😀😀😀😀😀".to_string());
         let o = FileOutline {
             path: "x".to_string(),
@@ -767,7 +749,7 @@ mod tests {
             sections: vec![s],
             stats: Stats::default(),
         };
-        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None, show_ids: false });
+        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None });
         assert!(r.text.contains("你好世…"));
         assert!(r.text.contains("// 😀😀…"));
     }

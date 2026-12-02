@@ -10,8 +10,7 @@ overlap with tier 1 and 9 have no grammar in this build. `--tier auto`
 prefers tree-sitter, then profile, then generic; `--tier profile`
 forces tier 2 (falling back to generic with a notice when no profile
 exists for the language); `--tier treesitter` falls back to profile,
-then generic. All tiers produce the same section tree; ids are
-per-file pre-order, stable across depths. P4 made the generic tier
+then generic. All tiers produce the same section tree. P4 made the generic tier
 fully iterative (10,000-level indentation no longer overflows),
 hardened every tier against panics on untrusted input (per-file
 isolation, `ERROR path reason`, run continues), and added
@@ -60,9 +59,8 @@ cargo build --release
 
 ```text
 rrg [OPTIONS] <PATH>... [DEPTH]      # outline one or more files/dirs
-rrg get [OPTIONS] <PATH> <ID>...     # fetch sections by id
-rrg line [OPTIONS] <SPEC> <PATH>     # show exact lines with context
-rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex with context
+rrg line [OPTIONS] <SPEC> <PATH>     # show exact lines, inlined in the outline
+rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex
 ```
 
 ### Outline
@@ -73,7 +71,7 @@ rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex with context
 ./target/release/rrg -d 2 fixtures/markdown/sample.md
 ./target/release/rrg src/                            # directory, recursive, gitignore-aware
 ./target/release/rrg a.py b.rs --json                # one JSON object per file
-./target/release/rrg --tree fixtures/powershell/sample.ps1   # tree view, no [N] ids
+./target/release/rrg --tree fixtures/powershell/sample.ps1   # tree view
 ./target/release/rrg --standalone-comments fixtures/rust/sample.rs  # comments as sections, not annotations
 ./target/release/rrg --stats a.py b.py               # coverage stats on stderr
 ./target/release/rrg --max-tokens 800 a.py           # auto-reduce depth to fit
@@ -97,10 +95,8 @@ positional arg is treated as depth if it parses as an unsigned int and
 does not exist as a path (`rrg file.rs 3`); an explicit `-d` always
 wins, and a file literally named `3` stays a path.
 
-`--tree` renders the same outline as a tree view with no `[N]` ids —
-the ID-free reading view. The default numbered format keeps its ids,
-and `rrg get` still addresses sections by id. `--json` wins over
-`--tree` when both are given. The tree groups a file by its author
+`--tree` renders the same outline as a tree view.
+`--json` wins over `--tree` when both are given. The tree groups a file by its author
 markers (`#region …` / `#T<digits>|…`), titles it from the leading
 comment block, and expands short statement runs into one detail line
 per statement (`$x → <rhs>`, commands with flags, condition
@@ -137,25 +133,13 @@ merges runs of one-line same-kind sections.
 
 ### Get
 
-```sh
-./target/release/rrg get fixtures/python/sample.py 2
-./target/release/rrg get fixtures/python/sample.py#2        # PATH#ID form
-./target/release/rrg get --raw --context 2 file.py 2 4      # raw lines, context, several ids
-./target/release/rrg get --hash fa68f6 fixtures/python/sample.py 2   # warns if the file changed
-```
-
-Prints each requested section's lines (descendants included) with
-line numbers (`  42 | code`), separated by `--- path#id L40-92 ---`
-lines. Unknown id: `ERROR id 99 not found; valid ids: 1-37` on stderr,
-exit 1 if any id fails.
-
 ### Line and find
 
 ```sh
 ./target/release/rrg line 19 fixtures/python/sample.py
 ./target/release/rrg line 23,67 file.rs                # several lines, highlighted in place
 ./target/release/rrg line 10-32 file.rs                # exact range
-./target/release/rrg line 3,10-12 --context 0 file.rs  # no context lines
+./target/release/rrg line 3,10-12 file.rs                # several lines, highlighted in place
 ./target/release/rrg find 'def \w+' src/              # regex, recursive, gitignore-aware
 ./target/release/rrg find -F 'a.b' file.rs             # literal match, not a regex
 ```
@@ -166,23 +150,19 @@ file's outline (depth from `-d`, default 1) with the requested
 lines inlined as code directly under their section, so a line or
 range is highlighted without leaving the outline view. The
 requested lines are marked `>` and the context lines `|`, the
-same `N > code` / `N | code` style as `get`, indented one level
+same `N > code` style as `find`, indented one level
 under their section; the rest of the outline is unchanged. Code
 lines are interleaved with child sections in source order, so a
 range spanning a section boundary still reads top to bottom.
 The inlined code is the verbatim source — comments included —
-whatever `--no-comments` does to the outline. Two lines of
-context print on each side by default, and overlapping or
-adjacent windows merge, so a line is never printed twice:
+whatever `--no-comments` does to the outline. Exactly the
+requested lines print — no context lines — and consecutive
+requested lines merge into one block:
 
 ```text
 fixtures/python/sample.py  python  63L
 L16-30 | class Parser: (+2)   // A tiny parser state holder.
-  17 |     """A tiny parser state holder."""
-  18 |
   19 >     def __init__(self, src):
-  20 |         # Source text being parsed.
-  21 |         self.src = src
 L33-40 | fn main():   // Entry point: parse stdin and print tokens.
 ...
 ```
@@ -195,42 +175,20 @@ range, and non-numeric input are spec errors (exit 1).
 
 `find` takes a regex and a file or a directory (recursive,
 respecting `.gitignore`, sorted — the same walk as the outline
-command) and prints one block per match window, grouped by file
-with a file header per block. The shown lines are printed the
-way `get` does (`  42 | code`), with the matching lines marked
-`>` instead of `|`, and two lines of context on each side by
-default:
+command) and prints one block per match, grouped by file
+with a file header per block. Only the matching lines print
+(`  42 | code`), each marked `>`:
 
 ```text
 --- fixtures/python/sample.py L19 ---
-17 |     """A tiny parser state holder."""
-18 |
 19 >     def __init__(self, src):
-20 |         # Source text being parsed.
-21 |         self.src = src
 ```
 
 `-F/--fixed-strings` matches the pattern literally. An invalid
 regex is a usage error (exit 2). No matches prints
 `rrg: no matches for '<pattern>' in <path>` on stdout and exits 1
 (grep convention). Binary files are skipped with a notice, as
-elsewhere.
-
-Context is configurable: `--context N` on either subcommand
-wins, then the config file, then the default of 2. The config
-file is `~/.config/rrg/config.toml` (`$RRG_CONFIG` overrides the
-path, which is how tests point at a temp file):
-
-```toml
-line_context = 1
-find_context = 0
-```
-
-The two commands have separate keys on purpose: the context you
-want around an exact line is not necessarily the context you
-want around a search hit. A missing config file is fine
-(defaults apply); an unreadable or invalid one warns on stderr
-and defaults apply. Both commands reuse the outline command's
+elsewhere. Both commands reuse the outline command's
 file loading: files over `--max-file-bytes` (default 2 MB) and
 files containing NUL bytes are skipped with a notice.
 
@@ -251,15 +209,14 @@ minified files, oversized splits, tiny merges, detection
 exit codes 0/1/2, multiple files, directories (sorted, gitignore),
 unreadable files (dangling symlink — the suite runs as root, so
 permission bits do not block reads), nonexistent paths, stdout vs
-stderr separation, binary/oversized skips, `get` (exact range,
-`--context`, multiple ids, unknown id, stale hash, `path#id`), and a
+stderr separation, binary/oversized skips, and a
 file literally named `3`. Tier-1 tests cover: one smoke test per
 grammar (root kind, zero/few ERROR nodes, expected named nodes), the
 generic selection policy, comment attachment exceptions (Python
 docstrings, Rust `//!`, JSDoc/Javadoc), health-check fallback
 (partially and mostly broken files), parse timeout on a pathological
-input, 10,000-level nesting without stack overflow, partition/range
-invariants on tier-1 output, and id stability at depths 1/2/3.
+input, 10,000-level nesting without stack overflow, and partition/range
+invariants on tier-1 output.
 Tier-2 tests cover: profile loading (embedded 19, malformed rejected,
 directory override, missing dir silent, path matching), the
 lexer-aware matcher (braces in strings/comments, raw and template
@@ -282,7 +239,7 @@ hcl, protobuf).
 
 ```sh
 python3 bench/measure.py     # hyperfine-based: cold start, 100k LOC dir
-                             # per tier + thread scaling, RSS, `get` latency
+                             # per tier + thread scaling, RSS
 cargo +nightly fuzz run outline -- -max_total_time=120 -max_len=4096
 ```
 
@@ -294,9 +251,9 @@ fuzz setup (nightly 1.102.0, cargo-fuzz).
 
 ## Exit codes
 
-0 success · 1 partial success (some files failed / some ids unknown) ·
+0 success · 1 partial success (some files failed) ·
 2 usage error. Diagnostics, warnings, notices and `--stats` go to
-stderr; outline and `get` output go to stdout. Binary files (NUL
+stderr; outline output goes to stdout. Binary files (NUL
 bytes) and files over `--max-file-bytes` are skipped with a notice and
 do not fail the run. A closed downstream pipe (`rrg … | head`) exits
 quietly with 0 instead of panicking. `line` exits 1 on a bad spec or

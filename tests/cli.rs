@@ -218,7 +218,7 @@ fn no_args_is_usage_error_exit_2() {
 }
 
 #[test]
-fn json_output_is_valid_and_carries_tier_and_ids() {
+fn json_output_is_valid_and_carries_tier() {
     let d = TempDir::new("json");
     let f = d.write("a.py", PY);
     let o = run(&["--json", f.to_str().unwrap()]);
@@ -227,7 +227,8 @@ fn json_output_is_valid_and_carries_tier_and_ids() {
     let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
     assert_eq!(v["tier"], "treesitter");
     assert_eq!(v["lang"], "python");
-    assert_eq!(v["sections"][0]["id"], 1);
+    assert!(v["sections"][0].get("id").is_none());
+    assert_eq!(v["sections"][0]["kind"], "imports");
     assert!(v["hash"].as_str().unwrap().len() == 6);
     assert!(v["stats"]["total_sections"].as_u64().unwrap() >= 3);
 }
@@ -347,109 +348,6 @@ fn crlf_bom_and_invalid_utf8_outline() {
     let o2 = run(&[g.to_str().unwrap()]);
     assert_eq!(o2.status.code(), Some(0));
     assert!(stdout(&o2).contains("good line"), "{}", stdout(&o2));
-}
-
-// ---------------------------------------------------------------------
-// `get`
-// ---------------------------------------------------------------------
-
-#[test]
-fn get_exact_range_with_line_numbers() {
-    let d = TempDir::new("get1");
-    let f = d.write("a.py", PY);
-    // [2] is `def foo():` L3-5 (see outline: ids 1=import, 2=foo).
-    let o = run(&["get", f.to_str().unwrap(), "2"]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("---"), "{out}");
-    assert!(out.contains("3 | def foo():"), "{out}");
-    assert!(out.contains("5 |     return x"), "{out}");
-    assert!(!out.contains("1 |"), "{out}");
-}
-
-#[test]
-fn get_raw_removes_prefixes() {
-    let d = TempDir::new("getraw");
-    let f = d.write("a.py", PY);
-    let o = run(&["get", "--raw", f.to_str().unwrap(), "2"]);
-    assert_eq!(o.status.code(), Some(0));
-    let out = stdout(&o);
-    assert!(out.contains("def foo():"), "{out}");
-    assert!(!out.contains(" | "), "{out}");
-}
-
-#[test]
-fn get_multiple_ids_in_order_and_descendant_inclusive() {
-    let d = TempDir::new("getmulti");
-    let f = d.write("a.py", PY);
-    // Tier 1 ids: 1 = import, 2 = def foo (L3-5), 3 = def bar (L7-8);
-    // ask in reverse order.
-    let o = run(&["get", f.to_str().unwrap(), "3", "2"]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let out = stdout(&o);
-    let pbar = out.find("def bar():").unwrap();
-    let pfoo = out.find("def foo():").unwrap();
-    assert!(pbar < pfoo, "{out}");
-    // Descendant-inclusive: fetching foo also returns its body lines.
-    assert!(out.contains("return x"), "{out}");
-    assert_eq!(out.matches("--- ").count(), 2, "{out}");
-}
-
-#[test]
-fn get_unknown_id_errors_with_valid_range_exit_1() {
-    let d = TempDir::new("getbad");
-    let f = d.write("a.py", PY);
-    let o = run(&["get", f.to_str().unwrap(), "99"]);
-    assert_eq!(o.status.code(), Some(1));
-    let err = stderr(&o);
-    assert!(err.contains("id 99 not found"), "{err}");
-    assert!(err.contains("valid ids: 1-"), "{err}");
-    // A good id alongside a bad one still prints, exit stays 1.
-    let o2 = run(&["get", f.to_str().unwrap(), "2", "99"]);
-    assert_eq!(o2.status.code(), Some(1));
-    assert!(stdout(&o2).contains("def foo():"), "{}", stdout(&o2));
-}
-
-#[test]
-fn get_path_hash_id_parsing() {
-    let d = TempDir::new("gethashid");
-    let f = d.write("a.py", PY);
-    let arg = format!("{}#2", f.to_str().unwrap());
-    let o = run(&["get", &arg]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    assert!(stdout(&o).contains("def foo():"), "{}", stdout(&o));
-}
-
-#[test]
-fn get_stale_hash_warns_but_still_prints() {
-    let d = TempDir::new("getstale");
-    let f = d.write("a.py", PY);
-    let o = run(&["get", "--hash", "000000", f.to_str().unwrap(), "2"]);
-    assert_eq!(o.status.code(), Some(0));
-    let err = stderr(&o);
-    assert!(err.contains("hash mismatch"), "{err}");
-    assert!(err.contains("ids may be stale"), "{err}");
-    assert!(stdout(&o).contains("def foo():"), "{}", stdout(&o));
-    // Matching hash: no warning. The hash is observed via `--json`
-    // (the text header no longer shows it).
-    let json = stdout(&run(&["--json", f.to_str().unwrap()]));
-    let hash = json
-        .split("\"hash\":\"")
-        .nth(1)
-        .unwrap()
-        .chars()
-        .take(6)
-        .collect::<String>();
-    let o2 = run(&["get", "--hash", &hash, f.to_str().unwrap(), "2"]);
-    assert_eq!(o2.status.code(), Some(0));
-    assert!(!stderr(&o2).contains("hash mismatch"), "{}", stderr(&o2));
-}
-
-#[test]
-fn get_missing_file_exit_1() {
-    let o = run(&["get", "no-such.py", "1"]);
-    assert_eq!(o.status.code(), Some(1));
-    assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
 }
 
 #[test]
@@ -653,10 +551,9 @@ fn deep_indent_file_outlines_end_to_end() {
         src.push_str(&format!("level{i}\n"));
     }
     let f = d.write("deep.txt", &src);
-    let o = run(&["--ids", "--max-file-bytes", "10000000", "-d", "1990", f.to_str().unwrap()]);
+    let o = run(&["--max-file-bytes", "10000000", "-d", "1990", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("[1990]"), "{out}");
     assert!(out.contains("level1989"), "{out}");
 }
 
@@ -686,20 +583,15 @@ fn failing_file_does_not_abort_the_run() {
 }
 
 #[test]
-fn tree_mode_has_no_ids_and_draws_branches() {
+fn tree_mode_draws_branches() {
     let d = TempDir::new("tree");
     let f = d.write("a.py", PY);
     let o = run(&["--tree", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    // No `[N]` section ids anywhere in tree mode.
-    assert!(!out.contains("[1]") && !out.contains("[2]"), "{out}");
     // Tree-drawing characters and the file title line are present.
     assert!(out.contains("├──") || out.contains("└──"), "{out}");
     assert!(out.lines().next().unwrap().starts_with("a.py"), "{out}");
-    // The --ids format for the same file does carry ids.
-    let o2 = run(&["--ids", f.to_str().unwrap()]);
-    assert!(stdout(&o2).contains("[1]"));
 }
 
 #[test]
@@ -712,17 +604,6 @@ fn tree_mode_json_wins_over_tree() {
     let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
     assert_eq!(v["lang"], "python");
     assert!(!out.contains("├──"), "{out}");
-}
-
-#[test]
-fn tree_mode_get_still_addresses_sections_by_id() {
-    let d = TempDir::new("treeget");
-    let f = d.write("a.py", PY);
-    // `get` is unaffected by the tree flag: it addresses the default
-    // numbered ids (here section 1, the import).
-    let o = run(&["get", f.to_str().unwrap(), "1"]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("import os"), "{}", stdout(&o));
 }
 
 const RS_DOC: &str = "/// Does the thing.\n#[derive(Clone, Debug)]\npub struct Widget {\n    x: i32,\n}\n";

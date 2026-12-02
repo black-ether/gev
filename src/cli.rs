@@ -89,16 +89,6 @@ pub struct OutlineOpts {
     #[arg(long, global = true)]
     pub standalone_comments: bool,
 
-    /// Show section ids (`[N]`) in the text outline. Off by
-    /// default: the range-first layout reads like the
-    /// comment-section script, and ids are only needed when
-    /// addressing sections with `rrg get`. Ignored when --json is
-    /// set (JSON carries ids) and when --tree is set (tree mode is
-    /// already ID-free). Top-level-only: making it global would
-    /// collide with `get`'s `ids` positional in clap.
-    #[arg(long)]
-    pub ids: bool,
-
     /// Drop comments from the outline entirely: no trailing
     /// `// ...` annotation on items, and no `comment` sections for
     /// unattached comment blocks. The outline shows code structure
@@ -140,32 +130,8 @@ pub struct OutlineOpts {
     pub merge_min: usize,
 }
 
-/// Options for `rrg get`.
-#[derive(Debug, Args)]
-pub struct GetOpts {
-    /// Print section lines without `NNN | ` prefixes.
-    #[arg(long)]
-    pub raw: bool,
-
-    /// Warn on stderr if the file changed since this hash was recorded.
-    #[arg(long, value_name = "H")]
-    pub hash: Option<String>,
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Fetch sections by id (prints lines, prefixed with line numbers).
-    Get {
-        #[command(flatten)]
-        opts: GetOpts,
-        /// File to read sections from.
-        path: String,
-        /// Section ids to fetch, in the order given. May be empty at
-        /// the clap level when the path itself carries an id
-        /// (`file.rs#12`); `run_get` validates that at least one id
-        /// was supplied in total.
-        ids: Vec<String>,
-    },
     /// Outline the file with a line or range shown inline as code
     /// under its section, so the line is highlighted without
     /// leaving the outline view.
@@ -249,10 +215,9 @@ fn print_stdout(text: &str) {
     let _ = out.flush();
 }
 
-/// Dispatch: outline (default), `get`, `line`, or `find`.
+/// Dispatch: outline (default), `line`, or `find`.
 pub fn run(args: Cli) -> ExitCode {
     match args.command {
-        Some(Command::Get { opts, path, ids }) => run_get(&args.opts, opts, path, ids),
         Some(Command::Line { spec, path }) => run_line(&args.opts, spec, path),
         Some(Command::Find { fixed_strings, pattern, path }) => {
             run_find(&args.opts, fixed_strings, pattern, path)
@@ -595,7 +560,6 @@ fn run_outline(args: Cli) -> ExitCode {
         sig_len: opts.sig_len,
         comment_len: opts.comment_len,
         max_tokens: opts.max_tokens,
-        show_ids: opts.ids,
     };
     // Outline in parallel; `collect` preserves input order, so the
     // output stays deterministic.
@@ -700,137 +664,6 @@ fn total_stats(outlined: &[&FileOutline]) -> Stats {
 /// `(path, Some(id))` only when the suffix after the last `#` is a
 /// non-empty run of digits; otherwise the whole argument is a path
 /// (paths containing `#` still work).
-fn split_path_id(arg: &str) -> (String, Option<String>) {
-    match arg.rfind('#') {
-        Some(idx) => {
-            let (path, suffix) = arg.split_at(idx);
-            let id_part = &suffix[1..];
-            if !id_part.is_empty() && id_part.chars().all(|c| c.is_ascii_digit()) {
-                (path.to_string(), Some(id_part.to_string()))
-            } else {
-                (arg.to_string(), None)
-            }
-        }
-        None => (arg.to_string(), None),
-    }
-}
-
-fn run_get(top_opts: &OutlineOpts, get_opts: GetOpts, path_arg: String, id_args: Vec<String>) -> ExitCode {
-    // Profiles load lazily (P4); errors print on first use.
-    let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
-    // The path argument may itself carry an id (`file.rs#12`).
-    let (main_path, first_id) = split_path_id(&path_arg);
-    let mut raw_ids: Vec<String> = Vec::new();
-    if let Some(id) = first_id {
-        raw_ids.push(id);
-    }
-    for arg in &id_args {
-        let (p, id) = split_path_id(arg);
-        match id {
-            Some(id) => {
-                if p != main_path {
-                    eprintln!(
-                        "rrg: get takes a single file; '{arg}' names a different file than '{main_path}'"
-                    );
-                    return ExitCode::from(2);
-                }
-                raw_ids.push(id);
-            }
-            None => raw_ids.push(arg.clone()),
-        }
-    }
-    if raw_ids.is_empty() {
-        eprintln!("rrg: usage: rrg get [OPTIONS] <PATH> <ID>...");
-        return ExitCode::from(2);
-    }
-    // Load + outline the file (full tree: ids come from the complete
-    // tree, independent of depth).
-    let (outline, lines) = match load_text_file(&main_path, top_opts.max_file_bytes) {
-        Ok((bytes, text)) => {
-            let (outline, note, lines) = outline_loaded(&main_path, &bytes, &text, top_opts, &profiles);
-            if let Some(n) = note {
-                eprintln!("{n}");
-            }
-            (outline, lines)
-        }
-        Err(LoadError::Skipped(notice)) => {
-            eprintln!("{notice}");
-            return ExitCode::from(1);
-        }
-        Err(LoadError::Failed(reason)) => {
-            eprintln!("ERROR {main_path} {reason}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Some(want) = &get_opts.hash {
-        let want = want.strip_prefix('@').unwrap_or(want).to_lowercase();
-        if want != outline.hash {
-            eprintln!(
-                "warning: hash mismatch for {main_path}: expected {want}, actual {}; ids may be stale",
-                outline.hash
-            );
-        }
-    }
-    let total = outline.total_lines;
-    let max_id = crate::model::max_id(&outline.sections);
-    let mut any_failed = false;
-    let mut out = String::new();
-    for raw in &raw_ids {
-        let id: usize = match raw.parse() {
-            Ok(n) => n,
-            Err(_) => {
-                eprintln!("ERROR invalid id `{raw}`: ids are positive integers");
-                any_failed = true;
-                continue;
-            }
-        };
-        match crate::model::find_by_id(&outline.sections, id) {
-            None => {
-                any_failed = true;
-                if max_id == 0 {
-                    eprintln!("ERROR id {id} not found; file has no sections");
-                } else {
-                    eprintln!("ERROR id {id} not found; valid ids: 1-{max_id}");
-                }
-            }
-            Some(section) => {
-                let range = if section.start_line == section.end_line {
-                    format!("L{}", section.start_line)
-                } else {
-                    format!("L{}-{}", section.start_line, section.end_line)
-                };
-                out.push_str(&format!("--- {main_path}#{id} {range} ---\n"));
-                let lo = section.start_line;
-                let hi = section.end_line;
-                if lo <= hi {
-                    let width = hi.to_string().len();
-                    for n in lo..=hi {
-                        let line = lines.get(n - 1).map(|s| s.as_str()).unwrap_or("");
-                        if get_opts.raw {
-                            out.push_str(line);
-                            out.push('\n');
-                        } else {
-                            out.push_str(&format!("{n:>width$} | {line}\n"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !out.is_empty() {
-        print_stdout(&out);
-    }
-    if any_failed {
-        ExitCode::from(1)
-    } else {
-        ExitCode::from(0)
-    }
-}
-
-// ---------------------------------------------------------------------
-// `line` and `find` commands.
-// ---------------------------------------------------------------------
-
 fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
     let targets = match crate::lines::parse_line_spec(&spec) {
         Ok(t) => t,
@@ -891,7 +724,7 @@ fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
     }
     // The outline is the base view (depth from `-d`, default 1),
     // with the shown lines injected inline under their section.
-    // A tier-fallback note goes to stderr, as in `run_get`.
+    // A tier-fallback note goes to stderr, as in the outline path.
     let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
     let (outline, note, _lines) = outline_loaded(&path, &bytes, &text, top_opts, &profiles);
     if let Some(n) = note {
@@ -903,7 +736,6 @@ fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
         sig_len: top_opts.sig_len,
         comment_len: top_opts.comment_len,
         max_tokens: None,
-        show_ids: top_opts.ids,
     };
     let out = crate::output::render_outline_text_with_lines(&outline, &render_opts, &lines, &show);
     if !out.is_empty() {
@@ -1045,21 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn path_hash_id_splitting() {
-        assert_eq!(split_path_id("src/a.rs#12"), ("src/a.rs".to_string(), Some("12".to_string())));
-        // Split on the LAST `#`: a path containing `#` still works.
-        assert_eq!(
-            split_path_id("src/a#b.rs#7"),
-            ("src/a#b.rs".to_string(), Some("7".to_string()))
-        );
-        // Non-numeric suffix: the whole thing is a path.
-        assert_eq!(split_path_id("src/a#b.rs"), ("src/a#b.rs".to_string(), None));
-        assert_eq!(split_path_id("plain.rs"), ("plain.rs".to_string(), None));
-        assert_eq!(split_path_id("a.rs#"), ("a.rs#".to_string(), None));
-    }
-
-    #[test]
-    fn outline_loaded_assigns_stable_ids() {
+    fn outline_loaded_is_deterministic() {
         // Tier 1 (rust): `fn a` and `fn b` are sections; the struct
         // between them is the third. (`fn b() {}` alone would be a
         // single-line non-section, so it is written multi-line.)
@@ -1080,23 +898,23 @@ mod tests {
             merge_min: 4,
             standalone_comments: false,
             no_comments: false,
-            ids: false,
         };
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let (o1, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
         let (o2, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
-        let ids1: Vec<usize> = {
+        // Same outline structure, same order, on repeat runs.
+        let descs1: Vec<&str> = {
             let mut f = Vec::new();
             crate::model::flatten(&o1.sections, &mut f);
-            f.iter().map(|s| s.id).collect()
+            f.iter().map(|s| s.description.as_str()).collect()
         };
-        let ids2: Vec<usize> = {
+        let descs2: Vec<&str> = {
             let mut f = Vec::new();
             crate::model::flatten(&o2.sections, &mut f);
-            f.iter().map(|s| s.id).collect()
+            f.iter().map(|s| s.description.as_str()).collect()
         };
-        assert_eq!(ids1, ids2);
-        assert_eq!(ids1, vec![1, 2, 3]);
+        assert_eq!(descs1, descs2);
+        assert_eq!(descs1, vec!["fn a() {", "struct S {", "fn b() {"]);
         // Ranges are nested and inside the file; leaves partition.
         let lines = normalize_lines(text);
         assert!(verify_tree(&o1.sections, lines.len(), &lines).is_ok());
@@ -1122,7 +940,6 @@ mod tests {
             merge_min: 4,
             standalone_comments: false,
             no_comments: false,
-            ids: false,
         }
     }
 

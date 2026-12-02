@@ -12,13 +12,9 @@
 //! * Comments attach by adjacency; license headers are never used as
 //!   descriptions.
 //! * Ranges include decorators/annotations/closing delimiter.
-//! * Ids are per-file pre-order traversal of the COMPLETE section tree
-//!   starting at 1, independent of depth.
-//!
 //! Producer contract (P1): a producer returns a **finalized** tree —
 //! post-processing (split/merge, see [`crate::rules::postprocess`])
-//! applied and ids assigned (see [`assign_ids`]). The CLI pipeline
-//! trusts the tree as returned.
+//! applied. The CLI pipeline trusts the tree as returned.
 
 use serde::Serialize;
 
@@ -53,8 +49,6 @@ impl Tier {
 /// One section of a file outline.
 #[derive(Debug, Clone, Serialize)]
 pub struct Section {
-    /// Per-file pre-order id of the COMPLETE tree, starting at 1.
-    pub id: usize,
     /// Kind label, e.g. `struct`, `fn`, `imports`, `top-level code`,
     /// `consts (12 items)`, `part 2/3`.
     pub kind: String,
@@ -86,9 +80,8 @@ pub struct Section {
 }
 
 impl Section {
-    pub fn new(id: usize, kind: &str, description: &str, start_line: usize, end_line: usize) -> Self {
+    pub fn new(kind: &str, description: &str, start_line: usize, end_line: usize) -> Self {
         Self {
-            id,
             kind: kind.to_string(),
             description: description.to_string(),
             start_line,
@@ -126,26 +119,6 @@ impl Section {
     }
 }
 
-/// Assign per-file pre-order ids to the COMPLETE tree, starting at 1.
-/// Idempotent: re-running it on an already-numbered tree yields the
-/// same ids. Ids are independent of depth and display options.
-/// Iterative (explicit stack): a 10,000-deep tree must not overflow.
-pub fn assign_ids(sections: &mut [Section]) {
-    let mut next = 0;
-    let mut stack: Vec<&mut Section> = sections.iter_mut().collect();
-    // NB: collect-then-reverse would be pre-order only with a LIFO
-    // stack if children are pushed reversed; but `iter_mut` on the
-    // top level yields them in order, so push them reversed.
-    stack.reverse();
-    while let Some(s) = stack.pop() {
-        next += 1;
-        s.id = next;
-        let mut children: Vec<&mut Section> = s.children.iter_mut().collect();
-        children.reverse();
-        stack.extend(children);
-    }
-}
-
 /// Total number of sections in the tree (all depths).
 /// Iterative: a 10,000-deep tree must not overflow.
 pub fn count_all(sections: &[Section]) -> usize {
@@ -166,25 +139,6 @@ pub fn flatten<'a>(sections: &'a [Section], out: &mut Vec<&'a Section>) {
         out.push(s);
         stack.extend(s.children.iter().rev());
     }
-}
-
-/// Find a section by pre-order id anywhere in the tree.
-/// Iterative: a 10,000-deep tree must not overflow.
-pub fn find_by_id<'a>(sections: &'a [Section], id: usize) -> Option<&'a Section> {
-    let mut stack: Vec<&'a Section> = sections.iter().rev().collect();
-    while let Some(s) = stack.pop() {
-        if s.id == id {
-            return Some(s);
-        }
-        stack.extend(s.children.iter().rev());
-    }
-    None
-}
-
-/// Largest id in the tree (0 when the tree is empty). Since ids are a
-/// dense pre-order numbering, this is also the section count.
-pub fn max_id(sections: &[Section]) -> usize {
-    count_all(sections)
 }
 
 /// Number of sections at each depth: index `d - 1` holds the count at

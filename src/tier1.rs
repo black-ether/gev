@@ -41,7 +41,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use tree_sitter::{Language, Node, Parser, Tree};
 
-use crate::model::{assign_ids, Section, Tier};
+use crate::model::{Section, Tier};
 use crate::rules::{
     comment_block_sentence, first_sentence, is_blank, looks_like_license, normalize_lines,
     normalize_ws, postprocess, strip_comment,
@@ -1104,7 +1104,7 @@ fn build_tree(
             .get(c.desc_line - 1)
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
-        let mut section = Section::new(0, &c.kind, &desc, c.start_line, c.end_line);
+        let mut section = Section::new(&c.kind, &desc, c.start_line, c.end_line);
         let (comment, range_start) = attach_comment(c, comments, source, lines, standalone_comments, no_comments);
         section.comment = comment;
         if let Some(first) = range_start {
@@ -1236,7 +1236,7 @@ fn fill_top_level(
             .get(*s - 1)
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
-        let mut section = Section::new(0, "imports", &desc, *s, *e);
+        let mut section = Section::new("imports", &desc, *s, *e);
         section.synthetic = true;
         sections.push(section);
     }
@@ -1402,7 +1402,7 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[
             && (!no_comments || !gap_comment_line(n, lines, lang, comments))
     }).unwrap_or(start);
     let desc = normalize_ws(&lines[desc_line - 1]);
-    let mut section = Section::new(0, &kind, &desc, start, end);
+    let mut section = Section::new(&kind, &desc, start, end);
     section.synthetic = synthetic;
     section.gap = gap;
     section
@@ -1500,7 +1500,6 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
     });
     let counts = crate::timing::span("t1-postprocess", || {
         let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min, opts.standalone_comments);
-        assign_ids(&mut sections);
         counts
     });
     Tier1Outcome {
@@ -1524,7 +1523,7 @@ pub fn outline_rust(_source: &str) -> Vec<crate::model::Section> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{count_all, find_by_id, flatten};
+    use crate::model::{count_all, flatten};
     use crate::rules::verify_tree;
 
     fn opts(lang: &str) -> Tier1Options {
@@ -1658,11 +1657,6 @@ mod tests {
             assert_eq!(outcome.tier, Tier::Treesitter, "{lang}");
             assert!(!outcome.sections.is_empty(), "{lang}: empty outline");
             check_ok(&outcome, &src);
-            // Ids are dense pre-order from 1.
-            let mut flat = Vec::new();
-            flatten(&outcome.sections, &mut flat);
-            let ids: Vec<usize> = flat.iter().map(|s| s.id).collect();
-            assert_eq!(ids, (1..=flat.len()).collect::<Vec<_>>(), "{lang}: ids must be dense pre-order");
             assert_eq!(outcome.error_region_lines, 0, "{lang}: fixture must have no error lines");
         }
     }
@@ -1995,7 +1989,7 @@ mod tests {
         // and parse, unlike 10,000 Python defs, whose growing
         // indentation is ~200 MB of source and parses too slowly
         // for the default timeout): parser, iterative walk, arena
-        // build, id assignment and verification must all cope.
+        // build and verification must all cope.
         let mut src = String::new();
         for i in 0..10_000 {
             src.push_str(&format!("mod m{i} {{\n"));
@@ -2008,7 +2002,10 @@ mod tests {
         assert!(!o.fallback, "nested mods must stay tier 1: {:?}", o.fallback_reason);
         assert_eq!(count_all(&o.sections), 10_001);
         assert_eq!(o.sections.len(), 1);
-        assert_eq!(find_by_id(&o.sections, 10_001).unwrap().description, "fn f() {");
+        // The deepest section is the innermost `fn f()`.
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert_eq!(flat.last().unwrap().description, "fn f() {");
         check_ok(&o, &src);
         // And 500 nested Python defs, for the indent-language path.
         let mut src = String::new();
@@ -2022,40 +2019,6 @@ mod tests {
         assert!(!o.fallback, "nested defs must stay tier 1: {:?}", o.fallback_reason);
         assert_eq!(count_all(&o.sections), 500);
         check_ok(&o, &src);
-    }
-
-    #[test]
-    fn id_stability_under_tier1_at_depths() {
-        let src = "mod a {\n    mod b {\n        fn c() {\n            x();\n        }\n    }\n}\n";
-        let o = outline_treesitter(src, &opts("rust"));
-        check_ok(&o, src);
-        let mut flat = Vec::new();
-        flatten(&o.sections, &mut flat);
-        assert_eq!(flat.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
-        assert_eq!(find_by_id(&o.sections, 3).unwrap().description, "fn c() {");
-        // Rendering at each depth keeps the same ids.
-        let outline = crate::model::FileOutline {
-            path: "a.rs".to_string(),
-            lang: "rust".to_string(),
-            total_lines: 7,
-            tier: Tier::Treesitter,
-            hash: "aaaaaa".to_string(),
-            sections: o.sections,
-            stats: crate::model::Stats::default(),
-        };
-        for depth in 1..=3 {
-            let rendered = crate::output::render_outline_text(
-                &outline,
-                &crate::output::RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_ids: true },
-            );
-            assert!(rendered.text.contains("[1]"), "depth {depth}");
-            if depth >= 2 {
-                assert!(rendered.text.contains("[2]"), "depth {depth}");
-            }
-            if depth >= 3 {
-                assert!(rendered.text.contains("[3]"), "depth {depth}");
-            }
-        }
     }
 
     #[test]

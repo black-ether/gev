@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::model::{assign_ids, Section, Tier};
+use crate::model::{Section, Tier};
 use crate::rules::{
     comment_block_sentence, indent_of, is_blank, looks_like_license, normalize_lines,
     normalize_ws, postprocess, strip_comment,
@@ -1712,7 +1712,7 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexe
             && (!no_comments || !gap_comment_line(n, lines, lang, lexed, profile))
     }).unwrap_or(start);
     let desc = normalize_ws(&lines[desc_line - 1]);
-    let mut section = Section::new(0, &kind, &desc, start, end);
+    let mut section = Section::new(&kind, &desc, start, end);
     section.synthetic = synthetic;
     section.gap = gap;
     section
@@ -1817,7 +1817,7 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     let mut roots: Vec<usize> = Vec::new();
     for (idx, d) in decls.iter().enumerate() {
         let desc = lines.get(d.line).map(|l| normalize_ws(l)).unwrap_or_default();
-        let mut section = Section::new(0, &d.kind, &desc, d.start + 1, d.end + 1);
+        let mut section = Section::new(&d.kind, &desc, d.start + 1, d.end + 1);
         section.comment = d.comment.clone();
         arena.push(Arena { section, children: Vec::new() });
         match parent[idx] {
@@ -1880,7 +1880,6 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
         }
     }
     let counts = postprocess(&mut out, &lines, opts.max_section_lines, opts.merge_run_min, opts.standalone_comments);
-    assign_ids(&mut out);
     Tier2Outcome {
         sections: out,
         splits: counts.splits,
