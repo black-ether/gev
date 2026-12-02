@@ -1,4 +1,4 @@
-fixtures/c/sample.c  c  24L  tier=treesitter  @5b4309
+fixtures/c/sample.c  c  24L
 L1     | comment // Sample C fixture for rrg tier-1 tests.
 L2-4   | imports #include <stdio.h>
 L6-10  | struct Parser {   // A tiny parser state holder.

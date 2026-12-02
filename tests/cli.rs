@@ -29,15 +29,6 @@ fn run_in(dir: &Path, args: &[&str]) -> Output {
         .expect("rrg binary must run")
 }
 
-fn run_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(rrg_bin());
-    cmd.args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.output().expect("rrg binary must run")
-}
-
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -98,7 +89,7 @@ fn outline_single_file_exit_0_and_header() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("a.py  python  8L  tier=treesitter  @"), "{out}");
+    assert!(out.lines().next().unwrap().ends_with("a.py"), "{out}");
     assert!(out.contains(" | "), "{out}");
     assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
 }
@@ -110,7 +101,7 @@ fn depth_zero_is_header_only() {
     let o = run(&[f.to_str().unwrap(), "-d", "0"]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("8L"));
+    assert!(out.lines().next().unwrap().ends_with("a.py"), "{out}");
     assert!(!out.contains(" | "), "{out}");
 }
 
@@ -123,7 +114,7 @@ fn depth_positional_shorthand() {
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
     // Depth 2 shows the method (indented child line).
-    assert!(out.contains("L2-3 |   fn greet(self):"), "{out}");
+    assert!(out.contains("L2-3 |   def greet(self):"), "{out}");
 }
 
 #[test]
@@ -134,8 +125,8 @@ fn file_literally_named_3_is_a_path_not_depth() {
     let o = run_in(&d.path, &["3"]);
     assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("3  unknown  2L"), "{out}");
-    assert!(out.contains("L1-2 | text hello"), "{out}");
+    assert_eq!(out.lines().next().unwrap(), "3", "{out}");
+    assert!(out.contains("L1-2 | hello"), "{out}");
     // And `rrg 3 2` outlines file "3" at depth 2.
     let o2 = run_in(&d.path, &["3", "2"]);
     assert_eq!(o2.status.code(), Some(0), "stderr: {}", stderr(&o2));
@@ -184,7 +175,7 @@ fn nonexistent_path_errors_but_others_succeed_exit_1() {
     let err = stderr(&o);
     assert!(err.contains("ERROR no-such-file.rs not found"), "{err}");
     // The good file is still outlined on stdout.
-    assert!(stdout(&o).contains("a.py  python"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("a.py\n"), "{}", stdout(&o));
 }
 
 #[test]
@@ -227,7 +218,7 @@ fn no_args_is_usage_error_exit_2() {
 }
 
 #[test]
-fn json_output_is_valid_and_carries_tier_and_ids() {
+fn json_output_is_valid_and_carries_tier() {
     let d = TempDir::new("json");
     let f = d.write("a.py", PY);
     let o = run(&["--json", f.to_str().unwrap()]);
@@ -236,7 +227,9 @@ fn json_output_is_valid_and_carries_tier_and_ids() {
     let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
     assert_eq!(v["tier"], "treesitter");
     assert_eq!(v["lang"], "python");
-    assert_eq!(v["sections"][0]["id"], 1);
+    assert!(v["sections"][0].get("id").is_none());
+    assert!(v["sections"][0].get("kind").is_none());
+    assert_eq!(v["sections"][0]["description"], "import os");
     assert!(v["hash"].as_str().unwrap().len() == 6);
     assert!(v["stats"]["total_sections"].as_u64().unwrap() >= 3);
 }
@@ -290,45 +283,47 @@ fn tier_flag_treesitter_works_and_profile_notices() {
     let d = TempDir::new("tierflag");
     let f = d.write("a.py", PY);
     // P2: the tree-sitter tier is implemented — no notice, tier is
-    // treesitter.
-    let o = run(&["--tier", "treesitter", f.to_str().unwrap()]);
+    // treesitter. The tier is observed via `--json` (the text header
+    // no longer shows it).
+    let o = run(&["--tier", "treesitter", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"treesitter\""), "{}", stdout(&o));
     // P3: the profile tier is implemented — no notice, tier is
     // profile.
-    let o = run(&["--tier", "profile", f.to_str().unwrap()]);
+    let o = run(&["--tier", "profile", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
     // `--tier profile` on a language with no profile notes it once
     // and falls back to generic.
     let g2 = d.write("c.json", "{\"a\": 1}\n");
-    let o = run(&["--tier", "profile", g2.to_str().unwrap()]);
+    let o = run(&["--tier", "profile", "--json", g2.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(stderr(&o).contains("has no profile for 'json'"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"generic\""), "{}", stdout(&o));
     // `--tier generic` is explicit and silent.
-    let o = run(&["--tier", "generic", f.to_str().unwrap()]);
+    let o = run(&["--tier", "generic", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(!stderr(&o).contains("not yet implemented"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"generic\""), "{}", stdout(&o));
     // `--tier treesitter` on a language with no grammar notes it
     // once and falls back to generic.
     let g = d.write("b.txt", "x = 1\n");
-    let o = run(&["--tier", "treesitter", g.to_str().unwrap()]);
+    let o = run(&["--tier", "treesitter", "--json", g.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     assert!(stderr(&o).contains("has no grammar for 'text'"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=generic"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"generic\""), "{}", stdout(&o));
 }
 
 #[test]
 fn lang_override_changes_label() {
     let d = TempDir::new("lang");
     let f = d.write("a.txt", "x = 1\n");
-    let o = run(&["--lang", "python", f.to_str().unwrap()]);
+    let o = run(&["--lang", "python", "--json", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
-    assert!(stdout(&o).contains("python"), "{}", stdout(&o));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert_eq!(v["lang"], "python");
 }
 
 #[test]
@@ -339,7 +334,8 @@ fn minified_file_is_one_opaque_section() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0));
     let out = stdout(&o);
-    assert!(out.contains("minified"), "{out}");
+    // One opaque section, truncated (the ellipsis), not the whole 50 MB line.
+    assert!(out.contains("…"), "{out}");
     assert_eq!(out.matches(" | ").count(), 1, "{out}");
 }
 
@@ -355,115 +351,6 @@ fn crlf_bom_and_invalid_utf8_outline() {
     let o2 = run(&[g.to_str().unwrap()]);
     assert_eq!(o2.status.code(), Some(0));
     assert!(stdout(&o2).contains("good line"), "{}", stdout(&o2));
-}
-
-// ---------------------------------------------------------------------
-// `get`
-// ---------------------------------------------------------------------
-
-#[test]
-fn get_exact_range_with_line_numbers() {
-    let d = TempDir::new("get1");
-    let f = d.write("a.py", PY);
-    // [2] is `def foo():` L3-5 (see outline: ids 1=import, 2=foo).
-    let o = run(&["get", f.to_str().unwrap(), "2"]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("---"), "{out}");
-    assert!(out.contains("3 | def foo():"), "{out}");
-    assert!(out.contains("5 |     return x"), "{out}");
-    assert!(!out.contains("1 |"), "{out}");
-}
-
-#[test]
-fn get_raw_removes_prefixes_and_context_adds_lines() {
-    let d = TempDir::new("getraw");
-    let f = d.write("a.py", PY);
-    let o = run(&["get", "--raw", f.to_str().unwrap(), "2"]);
-    assert_eq!(o.status.code(), Some(0));
-    let out = stdout(&o);
-    assert!(out.contains("def foo():"), "{out}");
-    assert!(!out.contains(" | "), "{out}");
-    let o2 = run(&["get", "--context", "1", f.to_str().unwrap(), "2"]);
-    assert_eq!(o2.status.code(), Some(0));
-    let out2 = stdout(&o2);
-    // One line before (blank L2) and one after (blank L6).
-    assert!(out2.contains("2 |"), "{out2}");
-    assert!(out2.contains("6 |"), "{out2}");
-}
-
-#[test]
-fn get_multiple_ids_in_order_and_descendant_inclusive() {
-    let d = TempDir::new("getmulti");
-    let f = d.write("a.py", PY);
-    // Tier 1 ids: 1 = import, 2 = def foo (L3-5), 3 = def bar (L7-8);
-    // ask in reverse order.
-    let o = run(&["get", f.to_str().unwrap(), "3", "2"]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let out = stdout(&o);
-    let pbar = out.find("def bar():").unwrap();
-    let pfoo = out.find("def foo():").unwrap();
-    assert!(pbar < pfoo, "{out}");
-    // Descendant-inclusive: fetching foo also returns its body lines.
-    assert!(out.contains("return x"), "{out}");
-    assert_eq!(out.matches("--- ").count(), 2, "{out}");
-}
-
-#[test]
-fn get_unknown_id_errors_with_valid_range_exit_1() {
-    let d = TempDir::new("getbad");
-    let f = d.write("a.py", PY);
-    let o = run(&["get", f.to_str().unwrap(), "99"]);
-    assert_eq!(o.status.code(), Some(1));
-    let err = stderr(&o);
-    assert!(err.contains("id 99 not found"), "{err}");
-    assert!(err.contains("valid ids: 1-"), "{err}");
-    // A good id alongside a bad one still prints, exit stays 1.
-    let o2 = run(&["get", f.to_str().unwrap(), "2", "99"]);
-    assert_eq!(o2.status.code(), Some(1));
-    assert!(stdout(&o2).contains("def foo():"), "{}", stdout(&o2));
-}
-
-#[test]
-fn get_path_hash_id_parsing() {
-    let d = TempDir::new("gethashid");
-    let f = d.write("a.py", PY);
-    let arg = format!("{}#2", f.to_str().unwrap());
-    let o = run(&["get", &arg]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    assert!(stdout(&o).contains("def foo():"), "{}", stdout(&o));
-}
-
-#[test]
-fn get_stale_hash_warns_but_still_prints() {
-    let d = TempDir::new("getstale");
-    let f = d.write("a.py", PY);
-    let o = run(&["get", "--hash", "000000", f.to_str().unwrap(), "2"]);
-    assert_eq!(o.status.code(), Some(0));
-    let err = stderr(&o);
-    assert!(err.contains("hash mismatch"), "{err}");
-    assert!(err.contains("ids may be stale"), "{err}");
-    assert!(stdout(&o).contains("def foo():"), "{}", stdout(&o));
-    // Matching hash: no warning.
-    let header = stdout(&run(&[f.to_str().unwrap()]));
-    let hash = header
-        .lines()
-        .next()
-        .unwrap()
-        .rsplit('@')
-        .next()
-        .unwrap()
-        .to_string();
-    let o2 = run(&["get", "--hash", &hash, f.to_str().unwrap(), "2"]);
-    assert_eq!(o2.status.code(), Some(0));
-    assert!(!stderr(&o2).contains("hash mismatch"), "{}", stderr(&o2));
-}
-
-#[test]
-fn get_missing_file_exit_1() {
-    let o = run(&["get", "no-such.py", "1"]);
-    assert_eq!(o.status.code(), Some(1));
-    assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
 }
 
 #[test]
@@ -482,13 +369,12 @@ fn broken_pipe_exits_quietly_not_panic() {
         .spawn()
         .unwrap();
     // Read one line, then close the pipe: the child must exit
-    // quietly (0), not panic on EPIPE (101). The header tier is
-    // profile here: 2,000 single-line fns yield zero tier-1
-    // sections, so the tier-1 fallback routes to the Rust profile.
+    // quietly (0), not panic on EPIPE (101). The first line is the
+    // header (just the path now; 2,000 single-line fns = 4,000 lines).
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert!(line.contains("tier=profile"));
+    assert!(line.trim_end().ends_with("a.rs"), "{line}");
     drop(reader);
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0), "exit was {status:?}");
@@ -547,14 +433,14 @@ fn profile_dir_loads_custom_profile_and_skips_malformed() {
     fs::write(pdir.join("broken.toml"), "id = \n").unwrap();
     let f = d.write("a.klingon", "Qapla' greet {\n    print 1;\n}\n");
     let o = Command::new(rrg_bin())
-        .args(["--tier", "profile", "--profile-dir", pdir.to_str().unwrap(), f.to_str().unwrap()])
+        .args(["--tier", "profile", "--profile-dir", pdir.to_str().unwrap(), "--json", f.to_str().unwrap()])
         .output()
         .expect("rrg binary must run");
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     // Malformed profile is reported on stderr and skipped, no panic.
     assert!(stderr(&o).contains("skipping malformed profile"), "{}", stderr(&o));
     assert!(stderr(&o).contains("broken.toml"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
     assert!(stdout(&o).contains("Qapla' greet {"), "{}", stdout(&o));
 }
 
@@ -574,24 +460,29 @@ fn user_profile_dir_loads_profiles() {
     let f = d.write("a.klingon", "Qapla' greet {\n    print 1;\n}\n");
     let o = Command::new(rrg_bin())
         .env("HOME", &home)
-        .args(["--tier", "profile", f.to_str().unwrap()])
+        .args(["--tier", "profile", "--json", f.to_str().unwrap()])
         .output()
         .expect("rrg binary must run");
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
 }
 
 #[test]
 fn auto_tier_uses_profile_for_perl_and_treesitter_for_rust() {
     let d = TempDir::new("autotier");
     let pl = d.write("a.pl", "sub greet {\n    print 1;\n}\n");
-    let o = run(&[pl.to_str().unwrap()]);
+    let o = run(&["--json", pl.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("tier=profile"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
     assert!(stdout(&o).contains("sub greet {"), "{}", stdout(&o));
     let rs = d.write("a.rs", "fn a() {\n    x();\n}\n");
-    let o = run(&[rs.to_str().unwrap()]);
-    assert!(stdout(&o).contains("tier=treesitter"), "{}", stdout(&o));
+    let o = run(&["--json", rs.to_str().unwrap()]);
+    assert!(stdout(&o).contains("\"tier\":\"treesitter\""), "{}", stdout(&o));
+    // A Rust file of only single-line fns yields zero tier-1
+    // sections, so the tier-1 fallback routes to the profile tier.
+    let sl = d.write("b.rs", "fn f0() {}\nfn f1() {}\n");
+    let o = run(&["--json", sl.to_str().unwrap()]);
+    assert!(stdout(&o).contains("\"tier\":\"profile\""), "{}", stdout(&o));
 }
 
 // ---------------------------------------------------------------------
@@ -605,9 +496,12 @@ fn empty_file_outlines_to_header_only_exit_0() {
     let o = run(&[f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("  text  0L"), "{out}");
-    assert!(out.contains("tier=generic"), "{out}");
+    assert!(out.lines().next().unwrap().ends_with("a.txt"), "{out}");
     assert!(!out.contains(" | "), "{out}");
+    // The tier fallback (generic, no grammar for text) is observed
+    // via JSON.
+    let o2 = run(&["--json", f.to_str().unwrap()]);
+    assert!(stdout(&o2).contains("\"tier\":\"generic\""), "{}", stdout(&o2));
 }
 
 #[test]
@@ -641,7 +535,7 @@ fn huge_directory_outlines() {
     }
     let o = run(&[d.path.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert_eq!(stdout(&o).matches("python").count(), 300, "{}", stdout(&o).lines().count());
+    assert_eq!(stdout(&o).lines().filter(|l| l.ends_with(".py")).count(), 300, "{}", stdout(&o).lines().count());
 }
 
 #[test]
@@ -660,10 +554,9 @@ fn deep_indent_file_outlines_end_to_end() {
         src.push_str(&format!("level{i}\n"));
     }
     let f = d.write("deep.txt", &src);
-    let o = run(&["--ids", "--max-file-bytes", "10000000", "-d", "1990", f.to_str().unwrap()]);
+    let o = run(&["--max-file-bytes", "10000000", "-d", "1990", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("[1990]"), "{out}");
     assert!(out.contains("level1989"), "{out}");
 }
 
@@ -675,7 +568,8 @@ fn fifty_mb_single_line_is_minified_via_cli() {
     let o = run(&["--max-file-bytes", "60000000", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("minified"), "{out}");
+    // One opaque section, truncated (the ellipsis), not the whole 50 MB line.
+    assert!(out.contains("…"), "{out}");
     assert_eq!(out.matches(" | ").count(), 1, "{out}");
 }
 
@@ -689,24 +583,19 @@ fn failing_file_does_not_abort_the_run() {
     let o = run(&[good.to_str().unwrap(), link.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(stderr(&o).contains("ERROR"), "{}", stderr(&o));
-    assert!(stdout(&o).contains("good.py  python"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("good.py\n"), "{}", stdout(&o));
 }
 
 #[test]
-fn tree_mode_has_no_ids_and_draws_branches() {
+fn tree_mode_draws_branches() {
     let d = TempDir::new("tree");
     let f = d.write("a.py", PY);
     let o = run(&["--tree", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    // No `[N]` section ids anywhere in tree mode.
-    assert!(!out.contains("[1]") && !out.contains("[2]"), "{out}");
     // Tree-drawing characters and the file title line are present.
     assert!(out.contains("├──") || out.contains("└──"), "{out}");
     assert!(out.lines().next().unwrap().starts_with("a.py"), "{out}");
-    // The --ids format for the same file does carry ids.
-    let o2 = run(&["--ids", f.to_str().unwrap()]);
-    assert!(stdout(&o2).contains("[1]"));
 }
 
 #[test]
@@ -719,17 +608,6 @@ fn tree_mode_json_wins_over_tree() {
     let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
     assert_eq!(v["lang"], "python");
     assert!(!out.contains("├──"), "{out}");
-}
-
-#[test]
-fn tree_mode_get_still_addresses_sections_by_id() {
-    let d = TempDir::new("treeget");
-    let f = d.write("a.py", PY);
-    // `get` is unaffected by the tree flag: it addresses the default
-    // numbered ids (here section 1, the import).
-    let o = run(&["get", f.to_str().unwrap(), "1"]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("import os"), "{}", stdout(&o));
 }
 
 const RS_DOC: &str = "/// Does the thing.\n#[derive(Clone, Debug)]\npub struct Widget {\n    x: i32,\n}\n";
@@ -748,11 +626,11 @@ fn standalone_comments_flag_on_rust() {
     let on = run(&["--standalone-comments", f.to_str().unwrap()]);
     assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
     let out = stdout(&on);
-    assert!(out.contains("| comment /// Does the thing."), "{out}");
+    assert!(out.contains("| /// Does the thing."), "{out}");
     assert!(!line_with(&out, "struct Widget").contains("//"), "{out}");
     let off = run(&[f.to_str().unwrap()]);
     let out = stdout(&off);
-    assert!(!out.contains("| comment /// Does the thing."), "{out}");
+    assert!(!out.contains("| /// Does the thing."), "{out}");
     assert!(line_with(&out, "struct Widget").contains("// Does the thing."), "{out}");
 }
 
@@ -762,16 +640,16 @@ fn standalone_comments_flag_on_python_and_powershell() {
     let py = d.write("a.py", PY_DOC);
     let on = run(&["--standalone-comments", py.to_str().unwrap()]);
     let out = stdout(&on);
-    assert!(out.contains("| comment # Comment about foo."), "{out}");
-    assert!(!line_with(&out, "fn foo").contains("//"), "{out}");
+    assert!(out.contains("| # Comment about foo."), "{out}");
+    assert!(!line_with(&out, "def foo").contains("//"), "{out}");
     let off = run(&[py.to_str().unwrap()]);
     let out = stdout(&off);
-    assert!(line_with(&out, "fn foo").contains("// Comment about foo."), "{out}");
+    assert!(line_with(&out, "def foo").contains("// Comment about foo."), "{out}");
 
     let ps = d.write("a.ps1", PS_DOC);
     let on = run(&["--standalone-comments", ps.to_str().unwrap()]);
     let out = stdout(&on);
-    assert!(out.contains("| comment #0.3| Set Configuration"), "{out}");
+    assert!(out.contains("| #0.3| Set Configuration"), "{out}");
     assert!(!line_with(&out, "if ($configFilePath)").contains("//"), "{out}");
     let off = run(&[ps.to_str().unwrap()]);
     let out = stdout(&off);
@@ -793,23 +671,23 @@ fn standalone_comments_flag_applies_in_tree_mode() {
 const LINE_RS: &str = "// Header comment.\nfn alpha() {\n    let a = 1;\n    let b = 2;\n}\n\nfn beta() {\n    let c = 3;\n}\n";
 
 #[test]
-fn line_single_shows_target_with_default_context() {
+fn line_single_shows_only_the_target_line() {
     let d = TempDir::new("line-single");
     let f = d.write("a.rs", LINE_RS);
     let o = run(&["line", "3", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    // The outline is the base view, with the requested lines
-    // inlined as code under their section.
-    assert!(out.contains("a.rs  rust  9L  tier=treesitter"), "{out}");
+    // The outline is the base view, with the requested line
+    // inlined as code under its section. No context lines: only
+    // the target shows.
+    assert!(out.lines().next().unwrap().ends_with("a.rs"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
     assert!(out.contains("L7-9 | fn beta()"), "{out}");
-    // The target line is marked `>`, two context lines each side.
     assert!(out.contains("3 >     let a = 1;"), "{out}");
-    assert!(out.contains("1 | // Header comment."), "{out}");
-    assert!(out.contains("5 | }"), "{out}");
-    assert!(!out.contains("  6 |"), "{out}");
-    assert!(!out.contains("  7 |"), "{out}");
+    assert!(!out.contains("  1 |"), "{out}");
+    assert!(!out.contains("  2 |"), "{out}");
+    assert!(!out.contains("  4 |"), "{out}");
+    assert!(!out.contains("  5 |"), "{out}");
     // The code sits under its section: after `alpha`, before `beta`.
     let alpha = out.find("fn alpha()").unwrap();
     let code = out.find("3 >").unwrap();
@@ -860,58 +738,17 @@ fn line_out_of_range_and_bad_spec_exit_1() {
 }
 
 #[test]
-fn line_context_flag_and_config() {
-    let d = TempDir::new("line-ctx");
-    let f = d.write("a.rs", LINE_RS);
-    // Flag: zero context shows only the target line.
-    let o = run(&["line", "--context", "0", "3", f.to_str().unwrap()]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("3 >"), "{out}");
-    // Negative checks use the indented code-line form (`  2 |`),
-    // so they don't match the outline ranges (`L1-5 |`).
-    assert!(!out.contains("  2 |"), "{out}");
-    assert!(!out.contains("  4 |"), "{out}");
-    // Config file via RRG_CONFIG: line_context=1, find_context=0.
-    let cfg = d.write("config.toml", "line_context = 1\nfind_context = 0\n");
-    let o = run_env(
-        &["line", "3", f.to_str().unwrap()],
-        &[("RRG_CONFIG", cfg.to_str().unwrap())],
-    );
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("2 | fn alpha() {"), "{out}");
-    assert!(out.contains("4 |     let b = 2;"), "{out}");
-    assert!(!out.contains("  1 |"), "{out}");
-    assert!(!out.contains("  5 |"), "{out}");
-    // The flag overrides the config value.
-    let o = run_env(
-        &["line", "--context", "0", "3", f.to_str().unwrap()],
-        &[("RRG_CONFIG", cfg.to_str().unwrap())],
-    );
-    assert!(!stdout(&o).contains("2 |"), "{}", stdout(&o));
-    // find_context is separate from line_context: find uses 0.
-    let o = run_env(
-        &["find", "let a", f.to_str().unwrap()],
-        &[("RRG_CONFIG", cfg.to_str().unwrap())],
-    );
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let out = stdout(&o);
-    assert!(out.contains("3 >"), "{out}");
-    assert!(!out.contains("2 |"), "{out}");
-    assert!(!out.contains("4 |"), "{out}");
-}
-
-#[test]
 fn find_regex_literal_folder_and_no_match() {
     let d = TempDir::new("find-all");
     let a = d.write("sub/a.py", "def foo():\n    return 1\n\ndef bar():\n    return 2\n");
     let b = d.write("sub/b.py", "x = 1\n# def not-a-def\n");
-    // Regex across a directory: matches grouped by file.
+    // Regex across a directory: matches grouped by file. Each
+    // match is its own block (no context lines).
     let o = run(&["find", "def \\w+", d.path.join("sub").to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("a.py L1, L4"), "{out}");
+    assert!(out.contains("a.py L1"), "{out}");
+    assert!(out.contains("a.py L4"), "{out}");
     assert!(out.contains("1 > def foo():"), "{out}");
     assert!(out.contains("4 > def bar():"), "{out}");
     assert!(out.contains("b.py L2"), "{out}");
@@ -949,6 +786,27 @@ fn line_no_comments_still_shows_comment_lines() {
 }
 
 #[test]
+fn line_outline_flags_work_after_subcommand() {
+    let d = TempDir::new("line-globalflags");
+    let f = d.write("a.rs", LINE_RS);
+    // Outline-shaping flags are global, so they work after the
+    // subcommand too (`rrg line 1 file --no-comments`), not just
+    // before it.
+    let o = run(&["line", "1", f.to_str().unwrap(), "--no-comments"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("1 > // Header comment."), "{out}");
+    let alpha = line_with(&out, "fn alpha()");
+    assert!(alpha.starts_with('L'), "{alpha}");
+    assert!(!alpha.contains("//"), "{alpha}");
+    // `-d` after the subcommand also works (depth 2 shows the
+    // `beta` child folded at depth 1 as its own line).
+    let o = run(&["line", "1", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("L7-9 | fn beta()"), "{}", stdout(&o));
+}
+
+#[test]
 fn line_depth_two_interleaves_code_with_children() {
     let d = TempDir::new("line-depth2");
     let f = d.write(
@@ -964,8 +822,8 @@ fn line_depth_two_interleaves_code_with_children() {
     assert!(out.contains("3 >         self.src = src"), "{out}");
     assert!(out.contains("5 >     marker = 1"), "{out}");
     assert!(out.contains("7 >     def next_token(self):"), "{out}");
-    let init = out.find("fn __init__").unwrap();
+    let init = out.find("def __init__").unwrap();
     let marker = out.find("5 >").unwrap();
-    let next = out.find("fn next_token").unwrap();
+    let next = out.find("def next_token").unwrap();
     assert!(init < marker && marker < next, "{out}");
 }

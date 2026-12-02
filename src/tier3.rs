@@ -26,7 +26,7 @@
 //!   they fit on one line; multi-line block comments are treated as
 //!   ordinary text lines.
 
-use crate::model::{assign_ids, Section};
+use crate::model::Section;
 use crate::rules::{
     comment_block_sentence, indent_of, is_blank, is_closer_line, is_comment_line,
     line_comment_markers, looks_like_code_line, looks_like_license, normalize_lines,
@@ -82,7 +82,6 @@ pub fn outline_generic(source: &str, opts: &Tier3Options) -> Tier3Outcome {
         // splitting it out would need re-splitting sections in
         // finalize), so its comment leaves keep merging as before.
         let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min, false);
-        assign_ids(&mut sections);
         counts
     });
     Tier3Outcome { sections, splits, merges }
@@ -301,7 +300,7 @@ fn build_heading(
     }
     let start = h.start + 1;
     let end = last_non_blank(lines, h.start, content_end).map(|i| i + 1).unwrap_or(h.end + 1);
-    let mut node = Section::new(0, "heading", &h.text, start, end);
+    let mut node = Section::new("heading", &h.text, start, end);
     node.children = children;
     node
 }
@@ -382,13 +381,13 @@ fn build_paragraph(
         .any(|l| l.chars().count() > crate::model::defaults::MAX_LINE_CHARS)
     {
         let desc = normalize_ws(&lines[start]);
-        return vec![Section::new(0, "minified", &desc, start + 1, end + 1)];
+        return vec![Section::new("minified", &desc, start + 1, end + 1)];
     }
     build_indent(lines, indents, start, end, lang)
 }
 
 fn leaf(start0: usize, end0: usize) -> Section {
-    Section::new(0, "", "", start0 + 1, end0 + 1)
+    Section::new("", "", start0 + 1, end0 + 1)
 }
 
 /// One step of the indentation-tree scan at line `i` of level
@@ -470,7 +469,7 @@ fn indent_step(
         let end = if t > b { t - 1 } else { b - 1 };
         IndentStep::Body {
             prefix,
-            node: Section::new(0, "", "", hs + 1, end + 1),
+            node: Section::new("", "", hs + 1, end + 1),
             body_s: j,
             body_e: b - 1,
             resume: end + 1,
@@ -732,7 +731,7 @@ fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{assign_ids, count_all};
+    use crate::model::{count_all, flatten};
     use crate::rules::verify_tree;
 
     fn opts(lang: &str) -> Tier3Options {
@@ -773,12 +772,6 @@ mod tests {
         assert_eq!(o.sections[1].description, "def foo():");
         assert_eq!(o.sections[1].children.len(), 1);
         assert_eq!(o.sections[2].description, "def bar():");
-        // Ids are dense pre-order starting at 1.
-        assert_eq!(o.sections[0].id, 1);
-        assert_eq!(o.sections[1].id, 2);
-        assert_eq!(o.sections[1].children[0].id, 3);
-        assert_eq!(o.sections[2].id, 4);
-        assert_eq!(o.sections[2].children[0].id, 5);
         assert_eq!(count_all(&o.sections), 5);
     }
 
@@ -963,13 +956,12 @@ mod tests {
         let indents: Vec<usize> = (0..n).collect();
         let mut sections = build_indent(&lines, &indents, 0, n - 1, "text");
         finalize_tree(&mut sections, &lines, "text");
-        assign_ids(&mut sections);
         assert_eq!(count_all(&sections), n);
         assert_eq!(sections.len(), 1);
-        assert_eq!(
-            crate::model::find_by_id(&sections, 10_000).unwrap().description,
-            "level9999"
-        );
+        // The deepest section is the last in pre-order.
+        let mut flat = Vec::new();
+        flatten(&sections, &mut flat);
+        assert_eq!(flat.last().unwrap().description, "level9999");
     }
 
     #[test]
@@ -986,10 +978,10 @@ mod tests {
         let o = outline_generic(&src, &opts("text"));
         assert_eq!(count_all(&o.sections), 1900);
         assert_eq!(o.sections.len(), 1);
-        assert_eq!(
-            crate::model::find_by_id(&o.sections, 1900).unwrap().description,
-            "level1899"
-        );
+        // The deepest section is the last in pre-order.
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert_eq!(flat.last().unwrap().description, "level1899");
         check_ok(&o, &src);
     }
 

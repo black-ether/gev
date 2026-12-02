@@ -1,4 +1,4 @@
-fixtures/swift/sample.swift  swift  27L  tier=treesitter  @76395a
+fixtures/swift/sample.swift  swift  27L
 L1     | comment // Sample Swift fixture for rrg tier-1 tests.
 L2     | imports import Foundation
 L4-22  | class public class Parser {   // A tiny parser state holder.

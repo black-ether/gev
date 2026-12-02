@@ -273,7 +273,7 @@ fn split_sections(
                             .map(|l| normalize_ws(l))
                     })
                     .unwrap_or_else(|| s.description.clone());
-                let mut part = Section::new(0, &format!("part {k}/{n}"), &desc, cur, end);
+                let mut part = Section::new(&format!("part {k}/{n}"), &desc, cur, end);
                 part.synthetic = true;
                 parts.push(part);
                 cur = end + 1;
@@ -348,7 +348,6 @@ fn merge_level(
             let first = &sections[i];
             let last = &sections[j - 1];
             let mut merged = Section::new(
-                0,
                 &format!("{kind} ({run} items)"),
                 &first.description.clone(),
                 first.start_line,
@@ -400,25 +399,27 @@ pub fn verify_tree(sections: &[Section], total_lines: usize, lines: &[String]) -
             stack.pop();
             continue;
         };
-        let (id, start, end) = (s.id, s.start_line, s.end_line);
+        let (start, end) = (s.start_line, s.end_line);
         let children: &[Section] = &s.children;
         let parent = frame.parent;
         let prev_end = frame.prev_end;
         if start == 0 || end == 0 {
-            return Err(format!("section [{id}] has a 0 line number"));
+            return Err(format!("section `{}` has a 0 line number", s.description));
         }
         if start > end {
-            return Err(format!("section [{id}] has inverted range L{start}-{end}"));
+            return Err(format!("section `{}` has inverted range L{start}-{end}", s.description));
         }
         if end > total_lines {
             return Err(format!(
-                "section [{id}] ends at L{end} beyond file end L{total_lines}"
+                "section `{}` ends at L{end} beyond file end L{total_lines}",
+                s.description
             ));
         }
         if let Some((ps, pe)) = parent {
             if start < ps || end > pe {
                 return Err(format!(
-                    "section [{id}] L{start}-{end} escapes parent L{ps}-{pe}"
+                    "section `{}` L{start}-{end} escapes parent L{ps}-{pe}",
+                    s.description
                 ));
             }
         }
@@ -471,45 +472,41 @@ pub fn verify_tree(sections: &[Section], total_lines: usize, lines: &[String]) -
 /// deeper than `depth_limit` (top-level sections are depth 1).
 /// `depth_limit == 0` hides everything below the header.
 /// Iterative: totals and hidden counts are computed bottom-up over
-/// a post-order listing (ids are dense pre-order, so per-id vectors
-/// index the results), then applied in a second pass — a
-/// 10,000-deep tree must not overflow.
+/// a post-order traversal, keyed by section address (sections do
+/// not move during the computation), then applied in a second
+/// pass — a 10,000-deep tree must not overflow.
 pub fn compute_hidden_counts(sections: &mut [Section], depth_limit: usize) {
-    // Post-order listing + depth per id.
-    let mut order: Vec<&Section> = Vec::new();
-    let mut depths: Vec<usize> = Vec::new();
-    let mut stack: Vec<(&Section, usize)> = sections.iter().map(|s| (s, 1)).collect();
-    let mut max_id = 0;
-    while let Some((s, depth)) = stack.pop() {
-        max_id = max_id.max(s.id);
-        if depths.len() <= s.id {
-            depths.resize(s.id + 1, 0);
-        }
-        depths[s.id] = depth;
-        order.push(s);
-        stack.extend(s.children.iter().map(|c| (c, depth + 1)));
-    }
-    // Bottom-up: reversed pre-order lists children before parents.
-    let mut total = vec![0usize; max_id + 1];
-    let mut hidden = vec![0usize; max_id + 1];
-    for s in order.iter().rev() {
-        let mut t = 0;
-        let mut h = 0;
-        for c in &s.children {
-            t += 1 + total[c.id];
-            if depths[c.id] > depth_limit {
-                h += 1 + total[c.id];
-            } else {
-                h += hidden[c.id];
+    use std::collections::HashMap;
+    // Post-order: children before parents. `results` maps a
+    // section's address to (total descendants, hidden descendants).
+    let mut results: HashMap<*const Section, (usize, usize)> = HashMap::new();
+    let mut stack: Vec<(&Section, usize, bool)> = sections.iter().map(|s| (s, 1, false)).collect();
+    while let Some((s, depth, visited)) = stack.pop() {
+        if !visited {
+            stack.push((s, depth, true));
+            for c in s.children.iter().rev() {
+                stack.push((c, depth + 1, false));
             }
+        } else {
+            let mut total = 0;
+            let mut hidden = 0;
+            for c in &s.children {
+                let (ct, ch) = results[&(c as *const Section)];
+                total += 1 + ct;
+                if depth + 1 > depth_limit {
+                    hidden += 1 + ct;
+                } else {
+                    hidden += ch;
+                }
+            }
+            results.insert(s as *const Section, (total, hidden));
         }
-        total[s.id] = t;
-        hidden[s.id] = h;
     }
     // Apply.
     let mut apply: Vec<&mut Section> = sections.iter_mut().collect();
     while let Some(s) = apply.pop() {
-        s.hidden_descendants = hidden[s.id];
+        let (_, hidden) = results[&(s as *const Section)];
+        s.hidden_descendants = hidden;
         apply.extend(s.children.iter_mut());
     }
 }
@@ -517,10 +514,9 @@ pub fn compute_hidden_counts(sections: &mut [Section], depth_limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::assign_ids;
 
     fn leaf(kind: &str, start: usize, end: usize) -> Section {
-        Section::new(0, kind, "x", start, end)
+        Section::new(kind, "x", start, end)
     }
 
     #[test]
@@ -652,7 +648,6 @@ mod tests {
         child.children = vec![leaf("code", 3, 4), leaf("code", 5, 6)];
         root.children = vec![child];
         let mut sections = vec![root];
-        assign_ids(&mut sections);
         compute_hidden_counts(&mut sections, 1);
         assert_eq!(sections[0].hidden_descendants, 3);
         compute_hidden_counts(&mut sections, 2);
@@ -660,17 +655,5 @@ mod tests {
         assert_eq!(sections[0].children[0].hidden_descendants, 2);
         compute_hidden_counts(&mut sections, 3);
         assert_eq!(sections[0].hidden_descendants, 0);
-    }
-
-    #[test]
-    fn id_assignment_is_preorder_from_one() {
-        let mut root = leaf("a", 1, 10);
-        root.children = vec![leaf("b", 2, 3), leaf("c", 4, 5)];
-        let mut sections = vec![root, leaf("d", 6, 7)];
-        assign_ids(&mut sections);
-        assert_eq!(sections[0].id, 1);
-        assert_eq!(sections[0].children[0].id, 2);
-        assert_eq!(sections[0].children[1].id, 3);
-        assert_eq!(sections[1].id, 4);
     }
 }

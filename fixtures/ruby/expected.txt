@@ -1,4 +1,4 @@
-fixtures/ruby/sample.rb  ruby  25L  tier=treesitter  @027b04
+fixtures/ruby/sample.rb  ruby  25L
 L1-2   | code # Sample Ruby fixture for rrg tier-1 tests.
 L4-18  | class Parser   // A tiny parser state holder.
 L6-9   |   method def initialize(src)

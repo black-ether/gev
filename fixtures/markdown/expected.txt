@@ -1,4 +1,4 @@
-fixtures/markdown/sample.md  markdown  27L  tier=generic  @3c50e0
+fixtures/markdown/sample.md  markdown  27L
 L1-27  | heading Project Notes (+1)
 L3-4   |   text A short document for heading and paragraph tests. It has an
 L6-13  |   heading Getting started (+1)

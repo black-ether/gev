@@ -1,4 +1,4 @@
-fixtures/lua/sample.lua  lua  23L  tier=treesitter  @d617e6
+fixtures/lua/sample.lua  lua  23L
 L1-2   | code -- Sample Lua fixture for rrg tier-1 tests.
 L4-8   | fn Parser.new(src)   // Create a parser over a string.
 L10-18 | fn Parser:next_token()   // Return the next token, or nil at end of input.

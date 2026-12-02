@@ -1,4 +1,4 @@
-fixtures/rust/sample.rs  rust  59L  tier=treesitter  @62d350
+fixtures/rust/sample.rs  rust  59L
 L1-3   | comment // Sample Rust fixture for the P0 tree-sitter smoke test.
 L5     | imports use std::collections::HashMap;
 L7-12  | struct Parser {   // A tiny parser state holder.

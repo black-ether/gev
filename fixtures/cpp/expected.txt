@@ -1,4 +1,4 @@
-fixtures/cpp/sample.cpp  cpp  31L  tier=treesitter  @b3420b
+fixtures/cpp/sample.cpp  cpp  31L
 L1     | comment // Sample C++ fixture for rrg tier-1 tests.
 L2-3   | imports #include <string>
 L5-31  | namespace sample {

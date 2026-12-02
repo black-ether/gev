@@ -1,4 +1,4 @@
-fixtures/yaml/sample.yaml  yaml  21L  tier=generic  @118bc8
+fixtures/yaml/sample.yaml  yaml  21L
 L1-5   | code app:   // Sample YAML fixture for rrg tier-3 tests.
 L3-5   |   text name: rrg-demo
 L7-12  | code server:

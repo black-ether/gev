@@ -35,11 +35,6 @@ use crate::output::{RenderOpts, RenderedText};
 use crate::rules::{estimate_tokens, truncate};
 
 /// Maximum leaf span (lines) expanded into per-statement detail lines.
-/// Larger leaves collapse to one line. 20 sits between the leaves the
-/// pp.ps1 reference expands (at most 11 lines) and the ones it folds
-/// (the 57-line `param`, the 2,376-line `switch`).
-const EXPAND_MAX_LINES: usize = 20;
-
 /// Minimum length (lines) of a leading comment run to become a Header
 /// node. A one- or two-line leading comment stays an ordinary section.
 const HEADER_MIN_LINES: usize = 3;
@@ -736,7 +731,7 @@ fn build_section_node(
     // declaration line, with no suffix of its own — the container
     // carries the collapse count), followed by its children when shown.
     if let Some(title) = member_title(s) {
-        let mut self_leaf = self_leaf_line(s, lines, depth, cur_depth);
+        let mut self_leaf = self_leaf_line(s, lines);
         self_leaf.suffix = String::new();
         let mut children = vec![self_leaf];
         if cur_depth < depth {
@@ -744,9 +739,8 @@ fn build_section_node(
                 children.push(build_section_node(c, lines, depth, cur_depth + 1, opts));
             }
         }
-        let mut node = TNode::container(&title, s.start_line, extend_end(lines, s.end_line), children);
-        node.suffix = collapse_suffix(s, cur_depth < depth);
-        return node;
+        let node = TNode::container(&title, s.start_line, extend_end(lines, s.end_line), children);
+            return node;
     }
     // A childless code/imports section headed by a comment becomes a
     // container titled by the comment, with one detail line per
@@ -771,7 +765,7 @@ fn build_section_node(
             .collect();
         return TNode::container(&label, s.start_line, extend_end(lines, s.end_line), children);
     }
-    self_leaf_line(s, lines, depth, cur_depth)
+    self_leaf_line(s, lines)
 }
 
 /// The heading comment of a childless section, if any: the
@@ -796,29 +790,12 @@ fn heading_comment(s: &Section, lines: &[String]) -> Option<usize> {
 
 /// The section rendered as a single leaf line: its declaration
 /// summary (condition paraphrase for if-kinds, folded declaration
-/// otherwise), ranged on the declaration line only, with a collapse
-/// suffix when children are hidden or the span is large. (R5, R6)
-fn self_leaf_line(s: &Section, _lines: &[String], depth: usize, cur_depth: usize) -> TNode {
+/// otherwise), ranged on the declaration line only. (R5, R6)
+fn self_leaf_line(s: &Section, _lines: &[String]) -> TNode {
     let decl = decl_line(s, _lines);
     let label = leaf_summary(s, _lines);
-    let mut node = TNode::leaf(&label, decl, decl);
-    node.suffix = collapse_suffix(s, cur_depth < depth);
+    let node = TNode::leaf(&label, decl, decl);
     node
-}
-
-/// Suffix for a leaf line: ` (N children)` when children are hidden
-/// (N = direct children in the outline tree), ` (N lines)` for a
-/// childless declaration leaf spanning more than the expansion
-/// threshold, else empty. (R6)
-fn collapse_suffix(s: &Section, children_shown: bool) -> String {
-    if !s.children.is_empty() && !children_shown {
-        let n = s.children.len();
-        return if n == 1 { " (1 child)".to_string() } else { format!(" ({n} children)") };
-    }
-    if s.children.is_empty() && s.line_count() > EXPAND_MAX_LINES {
-        return format!(" ({} lines)", s.line_count());
-    }
-    String::new()
 }
 
 /// Title of a section shown as a container: condition paraphrase for

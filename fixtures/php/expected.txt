@@ -1,4 +1,4 @@
-fixtures/php/sample.php  php  31L  tier=treesitter  @80a489
+fixtures/php/sample.php  php  31L
 L1-2   | code <?php
 L4     | code namespace Sample;
 L6-26  | class Parser {   // A tiny parser state holder.

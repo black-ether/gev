@@ -1,4 +1,4 @@
-fixtures/go/sample.go  go  34L  tier=treesitter  @c9f802
+fixtures/go/sample.go  go  34L
 L1     | comment // Sample Go fixture for rrg tier-1 tests.
 L3     | code package sample
 L5-8   | imports import (

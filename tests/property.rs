@@ -131,12 +131,6 @@ fn assert_tier3_invariants(src: &str, lang: &str) {
         "partition/range violation for {src:?}: {:?}",
         verify_tree(&out.sections, lines.len(), &lines)
     );
-    // Ids are dense pre-order from 1.
-    let mut flat = Vec::new();
-    rrg::model::flatten(&out.sections, &mut flat);
-    for (i, s) in flat.iter().enumerate() {
-        assert_eq!(s.id, i + 1, "ids not dense for {src:?}");
-    }
 }
 
 proptest! {
@@ -192,7 +186,7 @@ proptest! {
             sections: out.sections,
             stats: rrg::model::Stats::default(),
         };
-        let render_opts = rrg::output::RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: None, show_ids: false };
+        let render_opts = rrg::output::RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: None };
         let text = rrg::output::render_outline_text(&outline, &render_opts);
         assert!(text.text.contains("fuzz.txt"), "render lost the header: {:?}", text.text);
         // JSON renders and parses back.
