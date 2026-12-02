@@ -228,7 +228,8 @@ fn json_output_is_valid_and_carries_tier() {
     assert_eq!(v["tier"], "treesitter");
     assert_eq!(v["lang"], "python");
     assert!(v["sections"][0].get("id").is_none());
-    assert_eq!(v["sections"][0]["kind"], "imports");
+    assert!(v["sections"][0].get("kind").is_none());
+    assert_eq!(v["sections"][0]["description"], "import os");
     assert!(v["hash"].as_str().unwrap().len() == 6);
     assert!(v["stats"]["total_sections"].as_u64().unwrap() >= 3);
 }

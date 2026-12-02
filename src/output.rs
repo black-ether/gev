@@ -353,7 +353,6 @@ fn prune_for_json(sections: &[Section], depth_used: usize) -> Vec<Section> {
 
 fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
     json!({
-        "kind": s.kind,
         "description": s.description,
         "start_line": s.start_line,
         "end_line": s.end_line,
@@ -529,11 +528,12 @@ mod tests {
         assert_eq!(v["path"], "src/main.rs");
         assert_eq!(v["tier"], "generic");
         assert_eq!(v["hash"], "9f3a1c");
-        // No ids: sections are addressed by position, not id.
+        // No ids, no kind: sections are addressed by position and
+        // described by their source text, not a label.
         assert!(v["sections"][0].get("id").is_none());
-        assert_eq!(v["sections"][0]["kind"], "fn");
-        assert_eq!(v["sections"][0]["children"][0]["kind"], "code");
-        assert_eq!(v["sections"][0]["children"][0]["children"][0]["kind"], "code");
+        assert!(v["sections"][0].get("kind").is_none());
+        assert_eq!(v["sections"][0]["description"], "fn main() {");
+        assert_eq!(v["sections"][0]["children"][0]["description"], "let x = 1;");
     }
 
     #[test]
