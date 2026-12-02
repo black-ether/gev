@@ -94,7 +94,7 @@ struct InlineCtx<'a> {
 /// is the base view, and the requested lines appear as code
 /// directly under their section, marked `>`, so a line is
 /// highlighted without leaving the outline. The source text is
-/// shown verbatim — comments included — whatever `--no-comments`
+/// shown verbatim — comments included — whatever `--show-comments`
 /// does to the outline. Always ends with a trailing newline.
 pub fn render_outline_text_with_lines(
     outline: &FileOutline,
@@ -119,7 +119,7 @@ pub fn render_outline_text_with_lines(
 /// section containing it, and collect the source text. Lines that
 /// fall in a gap (no displayed section contains them — a blank
 /// line between sections, or a comment dropped by
-/// `--no-comments`) attach to the nearest preceding displayed
+/// `--show-comments`) attach to the nearest preceding displayed
 /// section, or the first section when there is none, so the code
 /// block stays together and in order. Returns the map keyed by
 /// section address.

@@ -623,12 +623,12 @@ fn line_with<'a>(out: &'a str, needle: &str) -> &'a str {
 fn standalone_comments_flag_on_rust() {
     let d = TempDir::new("scon-rs");
     let f = d.write("a.rs", RS_DOC);
-    let on = run(&["--standalone-comments", f.to_str().unwrap()]);
+    let on = run(&["--show-comments", "--standalone-comments", f.to_str().unwrap()]);
     assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
     let out = stdout(&on);
     assert!(out.contains("| /// Does the thing."), "{out}");
     assert!(!line_with(&out, "struct Widget").contains("//"), "{out}");
-    let off = run(&[f.to_str().unwrap()]);
+    let off = run(&["--show-comments", f.to_str().unwrap()]);
     let out = stdout(&off);
     assert!(!out.contains("| /// Does the thing."), "{out}");
     assert!(line_with(&out, "struct Widget").contains("// Does the thing."), "{out}");
@@ -638,20 +638,20 @@ fn standalone_comments_flag_on_rust() {
 fn standalone_comments_flag_on_python_and_powershell() {
     let d = TempDir::new("scon-pyps");
     let py = d.write("a.py", PY_DOC);
-    let on = run(&["--standalone-comments", py.to_str().unwrap()]);
+    let on = run(&["--show-comments", "--standalone-comments", py.to_str().unwrap()]);
     let out = stdout(&on);
     assert!(out.contains("| # Comment about foo."), "{out}");
     assert!(!line_with(&out, "def foo").contains("//"), "{out}");
-    let off = run(&[py.to_str().unwrap()]);
+    let off = run(&["--show-comments", py.to_str().unwrap()]);
     let out = stdout(&off);
     assert!(line_with(&out, "def foo").contains("// Comment about foo."), "{out}");
 
     let ps = d.write("a.ps1", PS_DOC);
-    let on = run(&["--standalone-comments", ps.to_str().unwrap()]);
+    let on = run(&["--show-comments", "--standalone-comments", ps.to_str().unwrap()]);
     let out = stdout(&on);
     assert!(out.contains("| #0.3| Set Configuration"), "{out}");
     assert!(!line_with(&out, "if ($configFilePath)").contains("//"), "{out}");
-    let off = run(&[ps.to_str().unwrap()]);
+    let off = run(&["--show-comments", ps.to_str().unwrap()]);
     let out = stdout(&off);
     assert!(line_with(&out, "if ($configFilePath)").contains("// 0.3| Set Configuration"), "{out}");
 }
@@ -660,7 +660,7 @@ fn standalone_comments_flag_on_python_and_powershell() {
 fn standalone_comments_flag_applies_in_tree_mode() {
     let d = TempDir::new("scon-tree");
     let f = d.write("a.rs", RS_DOC);
-    let o = run(&["--tree", "--standalone-comments", f.to_str().unwrap()]);
+    let o = run(&["--tree", "--show-comments", "--standalone-comments", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(!out.contains("[1]") && !out.contains("[2]"), "{out}");
@@ -682,7 +682,7 @@ fn line_single_shows_only_the_target_line() {
     // the target shows.
     assert!(out.lines().next().unwrap().ends_with("a.rs"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
-    assert!(out.contains("L7-9 | fn beta()"), "{out}");
+    assert!(out.contains("L6-9 | fn beta()"), "{out}");
     assert!(out.contains("3 >       let a = 1;"), "{out}");
     assert!(!out.contains("  1 |"), "{out}");
     assert!(!out.contains("  2 |"), "{out}");
@@ -769,13 +769,13 @@ fn find_regex_literal_folder_and_no_match() {
 }
 
 #[test]
-fn line_no_comments_still_shows_comment_lines() {
+fn line_default_drops_comments_but_inline_still_shows_them() {
     let d = TempDir::new("line-nocomments");
     let f = d.write("a.rs", LINE_RS);
-    // `--no-comments` hides comments from the outline, but the
+    // By default comments are dropped from the outline, but the
     // inlined code is verbatim source: a comment target still
     // shows, marked `>`.
-    let o = run(&["--no-comments", "line", "1", f.to_str().unwrap()]);
+    let o = run(&["line", "1", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("1 >   // Header comment."), "{out}");
@@ -783,6 +783,12 @@ fn line_no_comments_still_shows_comment_lines() {
     let alpha = line_with(&out, "fn alpha()");
     assert!(alpha.starts_with('L'), "{alpha}");
     assert!(!alpha.contains("//"), "{alpha}");
+    // `--show-comments` restores the annotation on the outline.
+    let o = run(&["--show-comments", "line", "1", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let alpha = line_with(&out, "fn alpha()");
+    assert!(alpha.contains("// Header comment."), "{alpha}");
 }
 
 #[test]
@@ -790,20 +796,20 @@ fn line_outline_flags_work_after_subcommand() {
     let d = TempDir::new("line-globalflags");
     let f = d.write("a.rs", LINE_RS);
     // Outline-shaping flags are global, so they work after the
-    // subcommand too (`rrg line 1 file --no-comments`), not just
-    // before it.
-    let o = run(&["line", "1", f.to_str().unwrap(), "--no-comments"]);
+    // subcommand too (`rrg line 1 file --show-comments`), not just
+    // before it: the annotation comes back.
+    let o = run(&["line", "1", f.to_str().unwrap(), "--show-comments"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("1 >   // Header comment."), "{out}");
     let alpha = line_with(&out, "fn alpha()");
     assert!(alpha.starts_with('L'), "{alpha}");
-    assert!(!alpha.contains("//"), "{alpha}");
+    assert!(alpha.contains("// Header comment."), "{alpha}");
     // `-d` after the subcommand also works (depth 2 shows the
     // `beta` child folded at depth 1 as its own line).
     let o = run(&["line", "1", f.to_str().unwrap(), "-d", "2"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("L7-9 | fn beta()"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("L6-9 | fn beta()"), "{}", stdout(&o));
 }
 
 #[test]

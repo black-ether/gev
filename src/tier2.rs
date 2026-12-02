@@ -917,10 +917,10 @@ pub struct Tier2Options {
     /// Show comments as their own sections instead of attaching
     /// them to the following declaration (`--standalone-comments`).
     pub standalone_comments: bool,
-    /// Drop comments from the outline entirely (`--no-comments`):
-    /// no trailing annotation on items, and no `comment` sections
-    /// for unattached comment blocks.
-    pub no_comments: bool,
+    /// Show comments in the outline (`--show-comments`). Off by
+    /// default: no trailing annotation on items, and no `comment`
+    /// sections for unattached comment blocks.
+    pub show_comments: bool,
 }
 
 impl Default for Tier2Options {
@@ -930,7 +930,7 @@ impl Default for Tier2Options {
             max_section_lines: crate::model::defaults::MAX_LEAF_LINES,
             merge_run_min: crate::model::defaults::MERGE_RUN_MIN,
             standalone_comments: false,
-            no_comments: false,
+            show_comments: false,
         }
     }
 }
@@ -1455,7 +1455,7 @@ fn attach_comment(
     lexed: &Lexed,
     profile: &CompiledProfile,
     standalone: bool,
-    no_comments: bool,
+    show_comments: bool,
 ) {
     let p = &profile.profile;
     // Decorators / attributes directly above the declaration.
@@ -1473,7 +1473,7 @@ fn attach_comment(
     // Standalone comments (`--standalone-comments`): keep the
     // decorator extension above but skip the comment block, so it
     // stays uncovered and gap filling turns it into its own
-    // `comment` section. Dropped comments (`--no-comments`) are
+    // `comment` section. Dropped comments (`--show-comments`) are
     // handled below instead: no text is stored, but the
     // declaration's range still extends to cover the comment block
     // as header lines, so the lines stay covered without a
@@ -1513,7 +1513,7 @@ fn attach_comment(
     }
     block.reverse();
     let joined = normalize_ws(&block.join(" "));
-    if no_comments {
+    if !show_comments {
         // No text, but cover the block as header lines — even a
         // license block, which otherwise becomes a `header`
         // section of its own.
@@ -1606,7 +1606,7 @@ fn gap_leaves(
     lang: &str,
     lexed: &Lexed,
     standalone: bool,
-    no_comments: bool,
+    show_comments: bool,
     profile: &CompiledProfile,
 ) -> Vec<Section> {
     let mut out = Vec::new();
@@ -1635,10 +1635,10 @@ fn gap_leaves(
                 while m < j && gap_comment_line(m, lines, lang, lexed, profile) == is_c {
                     m += 1;
                 }
-                out.push(gap_leaf(lines, k, m - 1, lang, lexed, profile, false));
+                out.push(gap_leaf(lines, k, m - 1, lang, lexed, profile, true));
                 k = m;
             }
-        } else if no_comments {
+        } else if !show_comments {
             // Split into comment/code sub-runs; fold each comment
             // sub-run into the adjacent code leaf, so no comment
             // text appears and every line stays covered. The caller
@@ -1669,12 +1669,12 @@ fn gap_leaves(
                 } else {
                     let leaf_start = pending.map(|(ps, _)| ps).unwrap_or(k);
                     pending = None;
-                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, lexed, profile, true));
+                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, lexed, profile, false));
                 }
                 k = m;
             }
         } else {
-            out.push(gap_leaf(lines, i, j - 1, lang, lexed, profile, false));
+            out.push(gap_leaf(lines, i, j - 1, lang, lexed, profile, true));
         }
         i = j;
     }
@@ -1691,7 +1691,7 @@ fn gap_leaves(
 
 /// True when the line span holds at least one code line (a
 /// non-blank line that is not entirely a comment). Used by
-/// `outline_profile` in no-comments mode to decide whether a gap
+/// `outline_profile` in comments-dropped mode to decide whether a gap
 /// can be folded into a neighbouring section instead of getting
 /// gap leaves.
 fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed, profile: &CompiledProfile) -> bool {
@@ -1700,16 +1700,17 @@ fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, lexed: &
 
 /// One gap leaf for a line span: a maximal non-blank run, or one
 /// comment/code sub-run of it in standalone mode.
-fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed, profile: &CompiledProfile, no_comments: bool) -> Section {
+fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexed, profile: &CompiledProfile, show_comments: bool) -> Section {
     let top_of_file = start == 1;
     let (kind, synthetic, gap) = gap_kind(lines, start, end, lang, top_of_file, lexed);
     // A shebang line never describes a section (P1 rule); use
     // the next line of the run for the description instead. In
-    // no-comments mode the description must also come from a code
+    // comments-dropped mode: the description must also come from a code
     // line, never a folded-in comment line.
     let desc_line = (start..=end).find(|&n| {
-        !lines[n - 1].trim_start().starts_with("#!")
-            && (!no_comments || !gap_comment_line(n, lines, lang, lexed, profile))
+        !is_blank(&lines[n - 1])
+            && !lines[n - 1].trim_start().starts_with("#!")
+            && (show_comments || !gap_comment_line(n, lines, lang, lexed, profile))
     }).unwrap_or(start);
     let desc = normalize_ws(&lines[desc_line - 1]);
     let mut section = Section::new(&kind, &desc, start, end);
@@ -1760,6 +1761,7 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
                 lang: opts.lang.clone(),
                 max_section_lines: opts.max_section_lines,
                 merge_run_min: opts.merge_run_min,
+                show_comments: opts.show_comments,
             },
         );
         Tier2Outcome {
@@ -1806,7 +1808,7 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
         stack.push(idx);
     }
     for d in decls.iter_mut() {
-        attach_comment(d, &lines, &lexed, profile, opts.standalone_comments, opts.no_comments);
+        attach_comment(d, &lines, &lexed, profile, opts.standalone_comments, opts.show_comments);
     }
     // Arena build (children have higher indices than parents).
     struct Arena {
@@ -1848,7 +1850,7 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     let mut cursor = 1usize;
     for mut s in sections {
         if s.start_line > cursor {
-            if opts.no_comments && !gap_has_code(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, profile) {
+            if !opts.show_comments && !gap_has_code(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, profile) {
                 // Comment-only gap: fold it into this section as
                 // header lines instead of a `comment` section, so
                 // the lines stay covered (partition rule) without
@@ -1858,14 +1860,14 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
                     .unwrap_or(cursor);
                 s.start_line = first;
             } else {
-                out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, opts.no_comments, profile));
+                out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile));
             }
         }
         cursor = s.end_line + 1;
         out.push(s);
     }
     if cursor <= total {
-        if opts.no_comments && !gap_has_code(&lines, cursor, total, &opts.lang, &lexed, profile) {
+        if !opts.show_comments && !gap_has_code(&lines, cursor, total, &opts.lang, &lexed, profile) {
             // Trailing comment-only gap: fold it into the last
             // section as trailer lines. (If the file has no sections
             // at all — only comments — there is nothing to fold into
@@ -1876,7 +1878,7 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
                 }
             }
         } else {
-            out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, opts.no_comments, profile));
+            out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile));
         }
     }
     let counts = postprocess(&mut out, &lines, opts.max_section_lines, opts.merge_run_min, opts.standalone_comments);
@@ -1907,7 +1909,10 @@ mod tests {
     use crate::rules::verify_tree;
 
     fn opts(lang: &str) -> Tier2Options {
-        Tier2Options { lang: lang.to_string(), ..Tier2Options::default() }
+        // Tests here exercise the comment machinery, so they opt
+        // into comments; the drop-by-default is covered by
+        // comments_dropped_by_default_and_restored_by_show_comments.
+        Tier2Options { lang: lang.to_string(), show_comments: true, ..Tier2Options::default() }
     }
 
     fn fixture(lang: &str, file: &str) -> String {
@@ -2352,9 +2357,9 @@ pattern = '^\s*\}\s*else\s*\{'
     }
 
     #[test]
-    fn no_comments_drops_annotations_and_comment_sections() {
+    fn show_comments_drops_annotations_and_comment_sections() {
         // Same fixture shape as the standalone test, with
-        // no-comments on: the `#0.3| ...` comment leaves no trace
+        // comments dropped: the `#0.3| ...` comment leaves no trace
         // at all — no `comment` section, no annotation on the `if`
         // — while the `if` still covers the comment line as a
         // header line (partition rule) and the assignment lines
@@ -2364,7 +2369,7 @@ pattern = '^\s*\}\s*else\s*\{'
         let o = outline_profile(
             src,
             &profile,
-            &Tier2Options { no_comments: true, ..opts("powershell") },
+            &Tier2Options { show_comments: false, ..opts("powershell") },
         );
         check_ok(&o, src);
         let flat: Vec<&Section> = {
@@ -2386,7 +2391,7 @@ pattern = '^\s*\}\s*else\s*\{'
         let o = outline_profile(
             src,
             &profile,
-            &Tier2Options { no_comments: true, ..opts("powershell") },
+            &Tier2Options { show_comments: false, ..opts("powershell") },
         );
         check_ok(&o, src);
         let flat: Vec<&Section> = {

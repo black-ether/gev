@@ -72,7 +72,7 @@ rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex
 ./target/release/rrg src/                            # directory, recursive, gitignore-aware
 ./target/release/rrg a.py b.rs --json                # one JSON object per file
 ./target/release/rrg --tree fixtures/powershell/sample.ps1   # tree view
-./target/release/rrg --standalone-comments fixtures/rust/sample.rs  # comments as sections, not annotations
+./target/release/rrg --show-comments --standalone-comments fixtures/rust/sample.rs  # comments as sections, not annotations
 ./target/release/rrg --stats a.py b.py               # coverage stats on stderr
 ./target/release/rrg --max-tokens 800 a.py           # auto-reduce depth to fit
 ./target/release/rrg --tier generic --lang rust a.txt
@@ -103,9 +103,16 @@ per statement (`$x → <rhs>`, commands with flags, condition
 paraphrases); see `results/powershell-root-outline-experiment.md`
 ("Tree output mode") for the derivation rules and the pp.ps1 diff.
 
+`--show-comments` restores comments in the outline: items carry
+their trailing `// …` annotation again and unattached comment blocks
+become `comment` sections. By default comments are dropped entirely,
+so the outline shows code structure only.
+
 `--standalone-comments` shows comments as their own `comment`
 sections instead of attaching them to the following declaration as a
-trailing `// …` annotation. A comment is either a section or an
+trailing `// …` annotation. It only has an effect together with
+`--show-comments` — with comments dropped (the default) there is
+nothing to make standalone. A comment is either a section or an
 annotation, never both: with the flag on, the items below lose their
 annotations and the comment lines become sections of their own
 (`[3] comment /// Tier selection for section extraction. L36`,
@@ -155,15 +162,19 @@ under their section; the rest of the outline is unchanged. Code
 lines are interleaved with child sections in source order, so a
 range spanning a section boundary still reads top to bottom.
 The inlined code is the verbatim source — comments included —
-whatever `--no-comments` does to the outline. Exactly the
+whatever `--show-comments` does to the outline. Exactly the
 requested lines print — no context lines — and consecutive
 requested lines merge into one block:
 
 ```text
-fixtures/python/sample.py  python  63L
-L16-30 | class Parser: (+2)   // A tiny parser state holder.
-  19 >     def __init__(self, src):
-L33-40 | fn main():   // Entry point: parse stdin and print tokens.
+order_service.py
+L1     | """Order processing module.
+L3-4   | File-level doc comment: the outline should surface this at depth 0.
+L6     | from dataclasses import dataclass
+L8     | MAX_RETRIES = 3 # top-level constant
+L11-22 | class Item: # [L1] class
+    15 >       id: int
+L23-31 | class Order: # [L1] class
 ...
 ```
 
