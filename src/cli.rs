@@ -45,8 +45,8 @@ pub enum TierOpt {
 }
 
 /// Options shared by the outline command. The outline-shaping
-/// flags are `global`, so they also work after a subcommand
-/// (`rrg line 3 file --no-comments`); `--json`, `--tree`,
+/// flags and `--tree` are `global`, so they also work after a
+/// subcommand (`rrg line 3 file --no-comments`); `--json`,
 /// `--stats`, and `--max-tokens` stay top-level-only because the
 /// subcommands ignore them.
 #[derive(Debug, Args)]
@@ -72,10 +72,10 @@ pub struct OutlineOpts {
     pub json: bool,
 
     /// Render the outline as an ID-free tree instead of the numbered
-    /// format. Tree mode is the reading view; the default numbered
-    /// format keeps ids so `rrg get` can address sections. Ignored
-    /// when --json is set (JSON wins).
-    #[arg(long)]
+    /// format. Tree mode is the reading view. Ignored when --json is
+    /// set (JSON wins). With `line`, the requested lines are inlined
+    /// as detail lines under their section.
+    #[arg(long, global = true)]
     pub tree: bool,
 
     /// Show comments as their own sections instead of attaching
@@ -218,7 +218,7 @@ fn print_stdout(text: &str) {
 /// Dispatch: outline (default), `line`, or `find`.
 pub fn run(args: Cli) -> ExitCode {
     match args.command {
-        Some(Command::Line { spec, path }) => run_line(&args.opts, spec, path),
+        Some(Command::Line { spec, path }) => run_line(&args.opts, args.opts.tree, spec, path),
         Some(Command::Find { fixed_strings, pattern, path }) => {
             run_find(&args.opts, fixed_strings, pattern, path)
         }
@@ -593,7 +593,7 @@ fn run_outline(args: Cli) -> ExitCode {
                 } else if opts.tree {
                     // Tree mode is the ID-free reading view; --json
                     // wins over it (see the --tree help text).
-                    let rendered = crate::tree::render_outline_tree(o, lines, &render_opts);
+                    let rendered = crate::tree::render_outline_tree(o, lines, &render_opts, None);
                     stdout_text.push_str(&rendered.text);
                 } else {
                     let rendered = render_outline_text(o, &render_opts);
@@ -664,7 +664,7 @@ fn total_stats(outlined: &[&FileOutline]) -> Stats {
 /// `(path, Some(id))` only when the suffix after the last `#` is a
 /// non-empty run of digits; otherwise the whole argument is a path
 /// (paths containing `#` still work).
-fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
+fn run_line(top_opts: &OutlineOpts, tree: bool, spec: String, path: String) -> ExitCode {
     let targets = match crate::lines::parse_line_spec(&spec) {
         Ok(t) => t,
         Err(e) => {
@@ -737,7 +737,12 @@ fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
         comment_len: top_opts.comment_len,
         max_tokens: None,
     };
-    let out = crate::output::render_outline_text_with_lines(&outline, &render_opts, &lines, &show);
+    let out = if tree {
+        let by_section = crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);
+        crate::tree::render_outline_tree(&outline, &lines, &render_opts, Some(&by_section)).text
+    } else {
+        crate::output::render_outline_text_with_lines(&outline, &render_opts, &lines, &show)
+    };
     if !out.is_empty() {
         print_stdout(&out);
     }

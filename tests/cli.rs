@@ -683,7 +683,7 @@ fn line_single_shows_only_the_target_line() {
     assert!(out.lines().next().unwrap().ends_with("a.rs"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
     assert!(out.contains("L7-9 | fn beta()"), "{out}");
-    assert!(out.contains("3 >     let a = 1;"), "{out}");
+    assert!(out.contains("3 >       let a = 1;"), "{out}");
     assert!(!out.contains("  1 |"), "{out}");
     assert!(!out.contains("  2 |"), "{out}");
     assert!(!out.contains("  4 |"), "{out}");
@@ -703,8 +703,8 @@ fn line_list_highlights_each_target() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     // One outline, both targets marked `>`, each under its own section.
-    assert!(out.contains("3 >     let a = 1;"), "{out}");
-    assert!(out.contains("8 >     let c = 3;"), "{out}");
+    assert!(out.contains("3 >       let a = 1;"), "{out}");
+    assert!(out.contains("8 >       let c = 3;"), "{out}");
     let alpha = out.find("fn alpha()").unwrap();
     let first = out.find("3 >").unwrap();
     let beta = out.find("fn beta()").unwrap();
@@ -714,8 +714,8 @@ fn line_list_highlights_each_target() {
     let o = run(&["line", "3-4", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("3 >     let a = 1;"), "{out}");
-    assert!(out.contains("4 >     let b = 2;"), "{out}");
+    assert!(out.contains("3 >       let a = 1;"), "{out}");
+    assert!(out.contains("4 >       let b = 2;"), "{out}");
 }
 
 #[test]
@@ -778,7 +778,7 @@ fn line_no_comments_still_shows_comment_lines() {
     let o = run(&["--no-comments", "line", "1", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("1 > // Header comment."), "{out}");
+    assert!(out.contains("1 >   // Header comment."), "{out}");
     // The outline's `alpha` line carries no comment annotation.
     let alpha = line_with(&out, "fn alpha()");
     assert!(alpha.starts_with('L'), "{alpha}");
@@ -795,7 +795,7 @@ fn line_outline_flags_work_after_subcommand() {
     let o = run(&["line", "1", f.to_str().unwrap(), "--no-comments"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("1 > // Header comment."), "{out}");
+    assert!(out.contains("1 >   // Header comment."), "{out}");
     let alpha = line_with(&out, "fn alpha()");
     assert!(alpha.starts_with('L'), "{alpha}");
     assert!(!alpha.contains("//"), "{alpha}");
@@ -804,6 +804,25 @@ fn line_outline_flags_work_after_subcommand() {
     let o = run(&["line", "1", f.to_str().unwrap(), "-d", "2"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(stdout(&o).contains("L7-9 | fn beta()"), "{}", stdout(&o));
+}
+
+#[test]
+fn line_tree_shows_inline_lines_as_details() {
+    let d = TempDir::new("line-tree");
+    let f = d.write("a.rs", LINE_RS);
+    // `--tree line` renders the tree, with the requested line as a
+    // detail under its section (`>` marker, range-first, in the
+    // tree's own detail layout — not the numbered format).
+    let o = run(&["--tree", "line", "3", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("├──"), "{out}");
+    assert!(!out.contains("L1-5 |"), "{out}");
+    assert!(out.contains("L3  >     let a = 1;"), "{out}");
+    // `--tree` also works after the subcommand (it is global now).
+    let o = run(&["line", "3", f.to_str().unwrap(), "--tree"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("L3  >     let a = 1;"), "{}", stdout(&o));
 }
 
 #[test]
@@ -819,9 +838,9 @@ fn line_depth_two_interleaves_code_with_children() {
     let o = run(&["-d", "2", "line", "3-7", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("3 >         self.src = src"), "{out}");
-    assert!(out.contains("5 >     marker = 1"), "{out}");
-    assert!(out.contains("7 >     def next_token(self):"), "{out}");
+    assert!(out.contains("3 >             self.src = src"), "{out}");
+    assert!(out.contains("5 >       marker = 1"), "{out}");
+    assert!(out.contains("7 >         def next_token(self):"), "{out}");
     let init = out.find("def __init__").unwrap();
     let marker = out.find("5 >").unwrap();
     let next = out.find("def next_token").unwrap();

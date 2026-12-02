@@ -69,21 +69,23 @@ fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> St
 }
 
 /// One source line to inject inline after a section in `rrg line`.
+/// Shared with the tree renderer, which injects the same lines as
+/// detail leaves when `--tree` is set.
 #[derive(Debug, Clone)]
-struct InlineLine {
+pub(crate) struct InlineLine {
     /// 1-based line number.
-    line_no: usize,
+    pub(crate) line_no: usize,
     /// True for a requested (target) line, false for a context line.
-    is_target: bool,
+    pub(crate) is_target: bool,
     /// The source line text, verbatim.
-    text: String,
+    pub(crate) text: String,
 }
 
 /// Code lines to inject after a section's outline line in `rrg line`,
-/// keyed by section address, plus the line-number width for alignment.
+/// keyed by section address. The line number is right-aligned in the
+/// range column (see render_sections), so no width is stored here.
 struct InlineCtx<'a> {
     by_section: &'a HashMap<*const Section, Vec<InlineLine>>,
-    num_width: usize,
 }
 
 /// Render one file's outline as text, injecting the given source
@@ -106,9 +108,9 @@ pub fn render_outline_text_with_lines(
     if opts.depth == 0 {
         return out;
     }
-    let (by_section, num_width) =
+    let by_section =
         assign_inline_lines(&outline.sections, opts.depth, source_lines, show);
-    let inline = InlineCtx { by_section: &by_section, num_width };
+    let inline = InlineCtx { by_section: &by_section };
     render_sections(&outline.sections, 1, opts.depth, opts, Some(&inline), &mut out);
     out
 }
@@ -120,14 +122,13 @@ pub fn render_outline_text_with_lines(
 /// `--no-comments`) attach to the nearest preceding displayed
 /// section, or the first section when there is none, so the code
 /// block stays together and in order. Returns the map keyed by
-/// section address and the line-number width (digits of the largest
-/// shown line).
-fn assign_inline_lines(
+/// section address.
+pub(crate) fn assign_inline_lines(
     sections: &[Section],
     depth_limit: usize,
     source_lines: &[String],
     show: &[(usize, bool)],
-) -> (HashMap<*const Section, Vec<InlineLine>>, usize) {
+) -> HashMap<*const Section, Vec<InlineLine>> {
     // Displayed sections in pre-order: (address, start, end, depth).
     let mut displayed: Vec<(*const Section, usize, usize, usize)> = Vec::new();
     let mut stack: Vec<(&Section, usize)> = sections.iter().rev().map(|s| (s, 1)).collect();
@@ -138,14 +139,9 @@ fn assign_inline_lines(
         displayed.push((s as *const Section, s.start_line, s.end_line, d));
         stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
     }
-    let num_width = show
-        .iter()
-        .map(|(n, _)| n.to_string().len())
-        .max()
-        .unwrap_or(1);
     let mut by_section: HashMap<*const Section, Vec<InlineLine>> = HashMap::new();
     if displayed.is_empty() {
-        return (by_section, num_width);
+        return by_section;
     }
     for &(line_no, is_target) in show {
         // Deepest displayed section containing this line.
@@ -181,7 +177,7 @@ fn assign_inline_lines(
             .or_default()
             .push(InlineLine { line_no, is_target, text });
     }
-    (by_section, num_width)
+    by_section
 }
 
 /// Range string for a section: `L{start}` for a single line,
@@ -243,7 +239,6 @@ fn render_sections(
     out: &mut String,
 ) {
     let width = max_range_width(sections, depth_limit);
-    let num_width = inline.map(|c| c.num_width).unwrap_or(1);
     let mut stack: Vec<RenderItem<'_>> = sections
         .iter()
         .rev()
@@ -289,14 +284,17 @@ fn render_sections(
             }
             RenderItem::CodeLine(l, indent_depth) => {
                 // Same `N > code` / `N | code` style as
-                // `find`, indented one level under the
-                // section the line belongs to.
+                // `find`: the number is right-aligned in the
+                // range column so the marker lines up under
+                // the outline's `|`, and the depth indent goes
+                // after the marker so the code sits one level
+                // under its section.
                 let mark = if l.is_target { '>' } else { '|' };
                 let indent = "  ".repeat(indent_depth);
                 out.push_str(&format!(
-                    "{}{:>num_width$} {} {}\n",
-                    indent, l.line_no, mark, l.text,
-                    num_width = num_width
+                    "{:>width$} {} {}{}\n",
+                    l.line_no, mark, indent, l.text,
+                    width = width
                 ));
             }
         }

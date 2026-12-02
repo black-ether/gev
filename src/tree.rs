@@ -20,7 +20,6 @@
 //! ├── 0.1 Parameter Definition                          L1-82
 //! │     L20     [CmdletBinding(DefaultParameterSetName = 'Default')]
 //! │     L21     param( … )  (57 lines)
-//! │     L79-81  Write-Debug "DEBUG Post-Param: Set=[…]"  (+2)
 //! ```
 //! Containers (nodes with displayed children) render label-first with
 //! the range right-aligned; leaf lines render range-first. A collapsed
@@ -31,7 +30,7 @@
 use std::collections::HashMap;
 
 use crate::model::{FileOutline, Section};
-use crate::output::{RenderOpts, RenderedText};
+use crate::output::{InlineLine, RenderOpts, RenderedText};
 use crate::rules::{estimate_tokens, truncate};
 
 /// Maximum leaf span (lines) expanded into per-statement detail lines.
@@ -42,6 +41,11 @@ const HEADER_MIN_LINES: usize = 3;
 /// Cap for the range column on label-first lines, so one very long
 /// title cannot push every range far to the right.
 const TITLE_COL_CAP: usize = 64;
+
+/// Inline source lines for `rrg line --tree`, keyed by section
+/// address (the same map `assign_inline_lines` builds for the
+/// numbered format). `None` is the plain `--tree` outline.
+type InlineMap = HashMap<*const Section, Vec<InlineLine>>;
 
 /// A display node: a group, a section, or a statement detail line.
 #[derive(Debug, Clone)]
@@ -56,7 +60,7 @@ struct TNode {
     /// containers/sections (label-first, range right-aligned).
     detail: bool,
     /// Suffix after the range (containers/sections) or after the
-    /// label (details), e.g. ` (3 children)`, ` (57 lines)`, ` (+2)`.
+    /// label (details). Kept for future use; currently always empty.
     suffix: String,
     children: Vec<TNode>,
 }
@@ -90,14 +94,14 @@ enum OutLine {
 /// Render one file's outline as a tree, reducing depth automatically
 /// when `--max-tokens` would otherwise be exceeded (same contract as
 /// `render_outline_text`).
-pub fn render_outline_tree(outline: &FileOutline, lines: &[String], opts: &RenderOpts) -> RenderedText {
+pub(crate) fn render_outline_tree(outline: &FileOutline, lines: &[String], opts: &RenderOpts, inline: Option<&InlineMap>) -> RenderedText {
     let _span = crate::timing::Span::new("render-tree");
     let mut depth_used = opts.depth;
-    let mut text = render_tree_at_depth(outline, lines, depth_used, opts);
+    let mut text = render_tree_at_depth(outline, lines, depth_used, opts, inline);
     if let Some(max) = opts.max_tokens {
         while estimate_tokens(&text) > max && depth_used > 0 {
             depth_used -= 1;
-            text = render_tree_at_depth(outline, lines, depth_used, opts);
+            text = render_tree_at_depth(outline, lines, depth_used, opts, inline);
         }
         if depth_used < opts.depth {
             let note = format!("# depth reduced {} -> {} to fit {} tokens\n", opts.depth, depth_used, max);
@@ -107,14 +111,14 @@ pub fn render_outline_tree(outline: &FileOutline, lines: &[String], opts: &Rende
     RenderedText { text, depth_used, reduced: None }
 }
 
-fn render_tree_at_depth(outline: &FileOutline, lines: &[String], depth: usize, opts: &RenderOpts) -> String {
+fn render_tree_at_depth(outline: &FileOutline, lines: &[String], depth: usize, opts: &RenderOpts, inline: Option<&InlineMap>) -> String {
     let mut out = String::new();
     out.push_str(&file_title(outline, lines));
     out.push('\n');
     if depth == 0 {
         return out;
     }
-    let (header, top, grouped) = build_forest(outline, lines, depth, opts);
+    let (header, top, grouped) = build_forest(outline, lines, depth, opts, inline);
     let mut flat: Vec<OutLine> = Vec::new();
     if let Some(h) = header {
         flat.push(OutLine::Node {
@@ -579,6 +583,7 @@ fn build_forest(
     lines: &[String],
     depth: usize,
     opts: &RenderOpts,
+    inline: Option<&InlineMap>,
 ) -> (Option<TNode>, Vec<TNode>, bool) {
     let total = outline.total_lines;
     let markers = scan_markers(lines);
@@ -589,13 +594,13 @@ fn build_forest(
     if groups.is_empty() {
         let mut i = 0;
         while i < outline.sections.len() {
-            let (nodes, used) = build_member(&outline.sections, i, lines, depth, 1, header_range, opts);
+            let (nodes, used) = build_member(&outline.sections, i, lines, depth, 1, header_range, opts, inline);
             top.extend(nodes);
             i += used.max(1);
         }
     } else {
         for g in &groups {
-            let members = build_group_members(g, &outline.sections, lines, depth, header_range, opts);
+            let members = build_group_members(g, &outline.sections, lines, depth, header_range, opts, inline);
             if members.is_empty() {
                 continue;
             }
@@ -615,6 +620,7 @@ fn build_group_members(
     depth: usize,
     header_range: Option<(usize, usize)>,
     opts: &RenderOpts,
+    inline: Option<&InlineMap>,
 ) -> Vec<TNode> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -624,7 +630,7 @@ fn build_group_members(
             i += 1;
             continue;
         }
-        let (nodes, used) = build_member(sections, i, lines, depth, 1, header_range, opts);
+        let (nodes, used) = build_member(sections, i, lines, depth, 1, header_range, opts, inline);
         out.extend(nodes);
         i += used.max(1);
     }
@@ -688,6 +694,7 @@ fn build_member(
     cur_depth: usize,
     header_range: Option<(usize, usize)>,
     opts: &RenderOpts,
+    inline: Option<&InlineMap>,
 ) -> (Vec<TNode>, usize) {
     let s = &sections[idx];
     if is_marker_section(s) {
@@ -715,7 +722,59 @@ fn build_member(
             return merged;
         }
     }
-    (vec![build_section_node(s, lines, depth, cur_depth, opts)], 1)
+    (vec![build_section_node(s, lines, depth, cur_depth, opts, inline)], 1)
+}
+
+/// A section's inline lines, if `rrg line --tree` asked for any.
+fn inline_lines_for<'a>(s: &Section, inline: Option<&'a InlineMap>) -> &'a [InlineLine] {
+    match inline.and_then(|m| m.get(&(s as *const Section))) {
+        Some(v) => v,
+        None => &[],
+    }
+}
+
+/// A section's inline lines as detail leaves, each (line_no, node).
+/// The label carries the `>` (target) or `|` (context) marker ahead
+/// of the verbatim source line; the range is the single line. The
+/// tree's own detail layout (range-first, under the section's child
+/// prefix) does the rest — no column alignment is needed here.
+fn inline_detail_nodes(s: &Section, inline: Option<&InlineMap>) -> Vec<(usize, TNode)> {
+    inline_lines_for(s, inline)
+        .iter()
+        .map(|l| {
+            let mark = if l.is_target { '>' } else { '|' };
+            (l.line_no, TNode::leaf(&format!("{mark} {}", l.text), l.line_no, l.line_no))
+        })
+        .collect()
+}
+
+/// Merge child section nodes with a section's inline detail lines,
+/// in source order (by start line). An inline line sorts before a
+/// child starting on the same line, matching the numbered format.
+fn merge_inline(children: Vec<TNode>, inline_nodes: Vec<(usize, TNode)>) -> Vec<TNode> {
+    // Inline lines first, then children: the stable sort keeps an
+    // inline line ahead of a child starting on the same line,
+    // matching the numbered format.
+    let mut items: Vec<(usize, TNode)> = inline_nodes;
+    items.extend(children.into_iter().map(|c| (c.start, c)));
+    items.sort_by_key(|(k, _)| *k);
+    items.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Mark detail lines that contain a requested (target) or context
+/// line: prefix the label with `> ` / `| `. For childless
+/// code/imports sections whose lines are already shown as details,
+/// this is how the requested lines stand out instead of being
+/// duplicated as extra nodes.
+fn mark_inline_details(details: &mut [TNode], lines: &[InlineLine]) {
+    for l in lines {
+        let mark = if l.is_target { '>' } else { '|' };
+        if let Some(d) = details.iter_mut().find(|d| d.start <= l.line_no && l.line_no <= d.end) {
+            if !d.label.starts_with('>') && !d.label.starts_with('|') {
+                d.label = format!("{mark} {}", d.label);
+            }
+        }
+    }
 }
 
 /// Render one section as a display node (container or leaf line).
@@ -725,6 +784,7 @@ fn build_section_node(
     depth: usize,
     cur_depth: usize,
     opts: &RenderOpts,
+    inline: Option<&InlineMap>,
 ) -> TNode {
     // A member-title comment makes the section a container titled by
     // the comment; the section itself is the first child (its own
@@ -736,9 +796,10 @@ fn build_section_node(
         let mut children = vec![self_leaf];
         if cur_depth < depth {
             for c in &s.children {
-                children.push(build_section_node(c, lines, depth, cur_depth + 1, opts));
+                children.push(build_section_node(c, lines, depth, cur_depth + 1, opts, inline));
             }
         }
+        let children = merge_inline(children, inline_detail_nodes(s, inline));
         let node = TNode::container(&title, s.start_line, extend_end(lines, s.end_line), children);
             return node;
     }
@@ -749,10 +810,20 @@ fn build_section_node(
     if s.children.is_empty() && (s.kind == "code" || s.kind == "imports") {
         if let Some(head) = heading_comment(s, lines) {
             let title = clean_title(&lines[head - 1]);
-            let details = expand_lines_as_details(lines, head + 1, s.end_line);
+            let mut details = expand_lines_as_details(lines, head + 1, s.end_line);
+            mark_inline_details(&mut details, inline_lines_for(s, inline));
             return TNode::container(&title, s.start_line, extend_end(lines, s.end_line), details);
         }
-        return build_bare_leaf(s, lines);
+        let bare = build_bare_leaf(s, lines);
+        let inline_nodes = inline_detail_nodes(s, inline);
+        if inline_nodes.is_empty() {
+            return bare;
+        }
+        // The container title is the section itself; the inline
+        // lines are its children. (Keeping the bare leaf too would
+        // show the first statement twice.)
+        let children: Vec<TNode> = inline_nodes.into_iter().map(|(_, n)| n).collect();
+        return TNode::container(&s.description, s.start_line, extend_end(lines, s.end_line), children);
     }
     // Ordinary section: a container when its children are shown,
     // else a leaf line.
@@ -761,11 +832,20 @@ fn build_section_node(
         let children: Vec<TNode> = s
             .children
             .iter()
-            .map(|c| build_section_node(c, lines, depth, cur_depth + 1, opts))
+            .map(|c| build_section_node(c, lines, depth, cur_depth + 1, opts, inline))
             .collect();
+        let children = merge_inline(children, inline_detail_nodes(s, inline));
         return TNode::container(&label, s.start_line, extend_end(lines, s.end_line), children);
     }
-    self_leaf_line(s, lines)
+    let inline_nodes = inline_detail_nodes(s, inline);
+    if inline_nodes.is_empty() {
+        return self_leaf_line(s, lines);
+    }
+    // The container title is the section itself; the inline lines
+    // are its children. (Keeping the self-leaf too would show the
+    // declaration twice, once summarized and once verbatim.)
+    let children: Vec<TNode> = inline_nodes.into_iter().map(|(_, n)| n).collect();
+    TNode::container(&section_title(s, lines, opts), s.start_line, extend_end(lines, s.end_line), children)
 }
 
 /// The heading comment of a childless section, if any: the
@@ -953,8 +1033,7 @@ fn first_code_or_comment_line(s: &Section, lines: &[String]) -> Option<usize> {
 }
 
 /// A bare `code` leaf (no leading comment): one line — the first
-/// statement's summary over the leaf's full span, with ` (+N)` for
-/// the remaining statements. (R7)
+/// statement's summary over the leaf's full span. (R7)
 fn build_bare_leaf(s: &Section, lines: &[String]) -> TNode {
     let stmts = split_statements(lines, s.start_line, s.end_line);
     if stmts.is_empty() {
@@ -962,11 +1041,7 @@ fn build_bare_leaf(s: &Section, lines: &[String]) -> TNode {
     }
     let mut vars: HashMap<String, String> = HashMap::new();
     let first = summarize_statement(lines, stmts[0].0, stmts[0].1, &mut vars);
-    let mut node = TNode::leaf(&first, s.start_line, s.end_line);
-    if stmts.len() > 1 {
-        node.suffix = format!(" (+{})", stmts.len() - 1);
-    }
-    node
+    TNode::leaf(&first, s.start_line, s.end_line)
 }
 
 /// Expand a line range into statement detail lines (statement
