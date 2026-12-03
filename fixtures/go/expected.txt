@@ -2,6 +2,8 @@ fixtures/go/sample.go
 L1-3   | package sample
 L5-8   | import (
 L9-14  | type Parser struct {
+L12    |   src string
+L13    |   pos int
 L15-19 | func NewParser(src string) *Parser {
 L20-29 | func (p *Parser) NextToken() string {
 L30-34 | func main() {

@@ -2,5 +2,7 @@ fixtures/csharp/sample.cs
 L1-3   | using System;
 L4-28  | namespace Sample
 L7-27  |   public class Parser
+L10    |     private readonly string _src;
+L11    |     private int _pos;
 L13-16 |     public Parser(string src)
 L18-26 |     public string? NextToken()

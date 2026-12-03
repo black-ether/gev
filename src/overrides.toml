@@ -32,23 +32,81 @@
 #                     defined name is the call's first argument)
 #     label           fixed kind label for the section
 #     label_by_target label chosen by the target text (Elixir)
+#     allow_single_line the rule may match single-line nodes
+#                     (member declarations: fields, interface
+#                     methods, enum variants); for these the rule
+#                     match alone qualifies, since the member has
+#                     no body by nature (see tier1.rs qualifies)
+
+[[language]]
+id = "go"
+[[language.extra_section]]
+kind = "field_declaration"
+allow_single_line = true
+# Struct fields are member declarations: named, no body by nature.
+[[language.extra_section]]
+kind = "method_elem"
+allow_single_line = true
+# Interface methods: named, no body by nature. (Embedded interface
+# types are also method_elem but have no `name` field, so they do
+# not match; embedded struct fields likewise.)
 
 [[language]]
 id = "rust"
 name_fields = ["name", "type"]
 # impl blocks have no `name` field; their `type` field is the name.
 # trait/mod/enum/struct/fn all have `name` + `body`.
+[[language.extra_section]]
+kind = "field_declaration"
+allow_single_line = true
+# Struct fields are member declarations: named, no body by nature.
+[[language.extra_section]]
+kind = "enum_variant"
+allow_single_line = true
+# Enum variants: named; a variant with a body already qualifies
+# generically when multi-line, this covers the single-line ones.
+[[language.extra_section]]
+kind = "function_signature_item"
+allow_single_line = true
+# Trait method declarations: named, no body by nature.
 
 [[language]]
 id = "c"
 name_fields = ["name", "declarator"]
 # C functions carry their name inside `declarator`, not a `name` field.
+[[language.extra_section]]
+kind = "field_declaration"
+name_field = "declarator"
+allow_single_line = true
+# Struct/union fields: the name lives in `declarator`.
 
 [[language]]
 id = "cpp"
 name_fields = ["name", "declarator"]
 # As C, plus template_declaration wrappers (handled generically in
 # tier1.rs) and namespaces (name + body, generic).
+[[language.extra_section]]
+kind = "field_declaration"
+name_field = "declarator"
+allow_single_line = true
+# Struct/class fields: the name lives in `declarator`.
+
+[[language]]
+id = "java"
+[[language.extra_section]]
+kind = "field_declaration"
+name_field = "declarator"
+allow_single_line = true
+# Class fields: the name lives in `declarator`.
+
+[[language]]
+id = "csharp"
+[[language.extra_section]]
+kind = "field_declaration"
+name_child_kind = "variable_declaration"
+allow_single_line = true
+# Class/struct fields: the name lives in the `variable_declaration`
+# child (which holds the `variable_declarator`s).
 
 [[language]]
 id = "dart"
@@ -71,6 +129,11 @@ label = "fn"
 # the declarator has a name but no body field; the function value
 # is the body. The enclosing lexical/variable declaration extends
 # the range generically (wrapper rule in tier1.rs).
+[[language.extra_section]]
+kind = "field_definition"
+name_field = "property"
+allow_single_line = true
+# Class fields: named, no body by nature.
 
 [[language]]
 id = "typescript"
@@ -81,6 +144,18 @@ label = "fn"
 # As JavaScript. Interfaces, type aliases and enums are generic:
 # interface/enum declarations have name + body; a type alias whose
 # value is an object type counts via the body-like child rule.
+[[language.extra_section]]
+kind = "property_signature"
+allow_single_line = true
+# Interface/type-literal properties: named, no body by nature.
+[[language.extra_section]]
+kind = "method_signature"
+allow_single_line = true
+# Interface methods: named, no body by nature.
+[[language.extra_section]]
+kind = "public_field_definition"
+allow_single_line = true
+# Class fields: named, no body by nature.
 
 [[language]]
 id = "elixir"
