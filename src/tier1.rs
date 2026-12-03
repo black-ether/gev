@@ -530,7 +530,7 @@ fn kind_label(kind: &str) -> String {
         }
     }
     let label = match stem {
-        "function" | "subroutine" | "local_function" | "fun" | "function_clause"
+        "function" | "function_expression" | "arrow_function" | "subroutine" | "local_function" | "fun" | "function_clause"
         | "fun_clause" | "bind" => "fn",
         "method" | "singleton_method" => "method",
         "class" | "abstract_class" => "class",
@@ -650,6 +650,7 @@ fn qualifies<'a>(
     name_fields: &[&str],
     body_fields: &[&str],
     source: &str,
+    ancestors: &[&str],
 ) -> Option<(String, Node<'a>)> {
     let kind = node.kind();
     if !node.is_named() || is_excluded_kind(kind) {
@@ -674,7 +675,32 @@ fn qualifies<'a>(
         }
     }
     // Override-table extra shapes (multi-line).
-    extra_section_hit(node, lang, body_fields, source, false)
+    if let Some(hit) = extra_section_hit(node, lang, body_fields, source, false) {
+        return Some(hit);
+    }
+    // Anonymous functions: a multi-line node whose kind is
+    // function-like and which has a body, but no name field (Lua
+    // `function_definition`, JS/TS `function_expression` /
+    // `arrow_function`, an anonymous `function_declaration` such as
+    // `export default function() {}`). The node itself is the
+    // description node. Single-line nodes never reach here (spec
+    // item 33). A function that is the value of a
+    // `variable_declarator` (JS/TS `const f = () => {}`) or the
+    // rhs of an R assignment is already its parent's section via
+    // the override table — the anonymous rule must not nest a
+    // duplicate inside it, so it does not fire when the direct
+    // parent is one of those.
+    if matches!(
+        kind,
+        "function_definition" | "function_expression" | "arrow_function" | "function_declaration"
+    ) && has_body_like(node, body_fields)
+        && !ancestors
+            .last()
+            .is_some_and(|k| *k == "variable_declarator" || *k == "binary_operator")
+    {
+        return Some((kind_label(kind), *node));
+    }
+    None
 }
 
 /// Evaluate one override-table extra-section rule against a node.
@@ -802,6 +828,7 @@ fn wrapper_child<'a>(
     name_fields: &[&str],
     body_fields: &[&str],
     source: &str,
+    ancestors: &[&str],
     depth: u32,
 ) -> Option<Node<'a>> {
     if depth > 16 {
@@ -809,18 +836,23 @@ fn wrapper_child<'a>(
     }
     let mut found: Option<Node<'a>> = None;
     let mut cursor = node.walk();
+    // The node's own children see this node as their direct parent.
+    let mut child_ancestors: Vec<&str> = ancestors.to_vec();
+    if node.is_named() {
+        child_ancestors.push(node.kind());
+    }
     for child in node.children(&mut cursor) {
         if !child.is_named() || child.kind() == "decorator" {
             continue;
         }
-        if qualifies(&child, lang, name_fields, body_fields, source).is_some() {
+        if qualifies(&child, lang, name_fields, body_fields, source, &child_ancestors).is_some() {
             if found.is_some() {
                 return None;
             }
             found = Some(child);
         } else if is_wrapper_kind(child.kind()) {
             if let Some(inner) =
-                wrapper_child(&child, lang, name_fields, body_fields, source, depth + 1)
+                wrapper_child(&child, lang, name_fields, body_fields, source, &child_ancestors, depth + 1)
             {
                 if found.is_some() {
                     return None;
@@ -851,10 +883,13 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
     let body_fields = body_fields_for(lang);
     let mut walk = Walk { candidates: Vec::new(), comments: Vec::new(), top_imports: Vec::new(), string_spans: Vec::new() };
     // Work item: node, pending wrapper range (1-based lines),
-    // parent candidate index, direct child of the root.
-    let mut stack: Vec<(Node<'a>, Option<(usize, usize)>, Option<usize>, bool)> =
-        vec![(root, None, None, false)];
-    while let Some((node, pending, parent, is_top)) = stack.pop() {
+    // parent candidate index, direct child of the root, and the
+    // kinds of the node's named ancestors (root-to-parent order)
+    // — the parent context the override-table ancestor conditions
+    // and the anonymous-function guard evaluate against.
+    let mut stack: Vec<(Node<'a>, Option<(usize, usize)>, Option<usize>, bool, Vec<&'a str>)> =
+        vec![(root, None, None, false, Vec::new())];
+    while let Some((node, pending, parent, is_top, ancestors)) = stack.pop() {
         let kind = node.kind();
         if node.is_named() && is_comment_kind(kind) {
             walk.comments.push(CommentNode {
@@ -888,7 +923,7 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
             ));
         }
         let qualified = if node != root {
-            qualifies(&node, lang, &name_fields, &body_fields, source)
+            qualifies(&node, lang, &name_fields, &body_fields, source, &ancestors)
         } else {
             None
         };
@@ -914,7 +949,7 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
             None => {
                 let pending = if node != root
                     && is_wrapper_kind(kind)
-                    && wrapper_child(&node, lang, &name_fields, &body_fields, source, 0).is_some()
+                    && wrapper_child(&node, lang, &name_fields, &body_fields, source, &ancestors, 0).is_some()
                 {
                     let ws = node.start_position().row + 1;
                     let we = node_end_line(&node);
@@ -931,10 +966,14 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
         // Descend (children pushed in reverse for document order).
         // Comment nodes are collected but never descended into.
         // Only the root's direct children are top-level.
+        let mut child_ancestors = ancestors.clone();
+        if node.is_named() {
+            child_ancestors.push(kind);
+        }
         let mut cursor = node.walk();
         let children: Vec<Node> = node.children(&mut cursor).collect();
         for child in children.into_iter().rev() {
-            stack.push((child, next_pending, next_parent, node == root));
+            stack.push((child, next_pending, next_parent, node == root, child_ancestors.clone()));
         }
     }
     walk
@@ -2646,6 +2685,82 @@ mod tests {
         let f = flat.iter().find(|s| s.kind == "fn" && s.description.starts_with("def greet")).expect("fn greet");
         assert!(!f.gap, "real fn must have gap=false");
         assert!(!f.synthetic, "real fn must have synthetic=false");
+    }
+
+    #[test]
+    fn anonymous_functions_are_sections() {
+        // P1-2: an anonymous function is a section (multi-line,
+        // function-like kind with a body), using the node itself
+        // as the description node. The Lua case: an outer
+        // `return function(` spans the function, with a named
+        // `inner` function nested inside it — and no gap leaf is
+        // titled `return function(`.
+        let lua = "local M = {}\n\nfunction M.make()\n  return function(x)\n    local function inner(y)\n      return y * 2\n    end\n    return inner(x)\n  end\nend\n\nreturn M\n";
+        let o = outline_treesitter(lua, &opts("lua"));
+        check_ok(&o, lua);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        // ...and no gap leaf is titled `return function(` (the
+        // P1-2 phantom: the anonymous function used to tile into a
+        // `code` leaf named after its first line).
+        assert!(
+            !flat.iter().any(|s| s.kind == "code" && s.description.starts_with("return function(")),
+            "the anonymous function must be an fn section, not a code gap leaf: {descs:?}"
+        );
+        let outer = flat
+            .iter()
+            .find(|s| s.kind == "fn" && s.description.contains("return function(x)"))
+            .expect("anonymous outer function is an fn section");
+        assert_eq!((outer.start_line, outer.end_line), (4, 9));
+        assert!(!outer.gap && !outer.synthetic, "anonymous fn is a real section");
+        let inner = flat
+            .iter()
+            .find(|s| s.kind == "fn" && s.description.contains("local function inner"))
+            .expect("named inner function nested inside");
+        assert_eq!((inner.start_line, inner.end_line), (5, 7));
+        // The named outer function still contains the anonymous one.
+        let make = flat
+            .iter()
+            .find(|s| s.kind == "fn" && s.description.contains("function M.make"))
+            .expect("M.make");
+        assert!(make.start_line <= outer.start_line && make.end_line >= outer.end_line);
+
+        // No duplicate: an arrow function assigned to a const is
+        // already the `variable_declarator` rule's section; the
+        // arrow itself must not nest a second fn section inside it.
+        let js = "const double = (n) => {\n  return n * 2;\n};\n\nconst f = function (x) {\n  return x + 1;\n};\n";
+        let o = outline_treesitter(js, &opts("javascript"));
+        check_ok(&o, js);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let fns: Vec<&&Section> = flat.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(fns.len(), 2, "one fn section per assigned function: {fns:?}");
+        assert!(fns.iter().any(|s| s.description.contains("const double")));
+        assert!(fns.iter().any(|s| s.description.contains("const f = function")));
+
+        // A callback passed to a call is an anonymous section too.
+        let js2 = "items.map((x) => {\n  return x * 2;\n});\n";
+        let o = outline_treesitter(js2, &opts("javascript"));
+        check_ok(&o, js2);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            flat.iter().any(|s| s.kind == "fn" && s.start_line == 1),
+            "map callback is an fn section: {flat:?}"
+        );
+
+        // Single-line policy preserved: a one-line anonymous
+        // function is still a `code` leaf, never an fn section.
+        let js3 = "const g = (x) => x + 1;\n";
+        let o = outline_treesitter(js3, &opts("javascript"));
+        check_ok(&o, js3);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            !flat.iter().any(|s| s.kind == "fn"),
+            "single-line arrow must not be an fn section: {flat:?}"
+        );
     }
 }
 
