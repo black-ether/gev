@@ -64,7 +64,14 @@ fn golden_snapshots() {
         let expected_path = manifest.join(format!("fixtures/{lang}/expected.txt"));
         let expected = fs::read_to_string(&expected_path)
             .unwrap_or_else(|_| panic!("{lang}: missing {}", expected_path.display()));
-        if actual != expected {
+        // Line endings are normalized before comparison: rrg always
+        // emits LF and the golden files are stored LF, but a Windows
+        // checkout with `core.autocrlf=true` converts them to CRLF
+        // (see .gitattributes, which pins them to LF — this is the
+        // backstop). Only the `\r` of a CRLF pair is normalized;
+        // indentation, trailing spaces and all other bytes compare
+        // exactly.
+        if normalize_line_endings(&actual) != normalize_line_endings(&expected) {
             failures.push(format!("--- {lang} ({rel}) ---\n{}", diff(&expected, &actual)));
         }
     }
@@ -76,25 +83,68 @@ fn golden_snapshots() {
     );
 }
 
+/// Normalize line endings for comparison: CRLF becomes LF. Only the
+/// `\r` of a CRLF pair is touched — a lone `\r` (not followed by
+/// `\n`) is preserved, as is every other byte.
+fn normalize_line_endings(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+/// Render a line with invisible characters visible, so a snapshot
+/// diff never shows identical-looking lines on both sides when the
+/// bytes differ: CR as `\r`, tab as `\t`, trailing spaces/tabs
+/// counted explicitly.
+fn show_line(line: &str) -> String {
+    let mut out = String::new();
+    for ch in line.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    let trailing = line.chars().rev().take_while(|c| *c == ' ' || *c == '\t').count();
+    if trailing > 0 {
+        out.push_str(&format!(" [trailing-ws:{trailing}]"));
+    }
+    out
+}
+
+/// Split into lines without stripping a trailing `\r` (unlike
+/// `str::lines`, which hides CRs): a line ending is exactly the
+/// `\n` that terminates it.
+fn split_lines(s: &str) -> Vec<&str> {
+    let mut v: Vec<&str> = s.split('\n').collect();
+    if v.last() == Some(&"") {
+        v.pop();
+    }
+    v
+}
+
 /// Compact line diff: the first differing hunk, with up to 3 lines
-/// of context on each side.
+/// of context on each side. Lines are shown with invisible
+/// characters escaped (see `show_line`), so CR / trailing
+/// whitespace differences are explicitly visible.
 fn diff(expected: &str, actual: &str) -> String {
-    let e: Vec<&str> = expected.lines().collect();
-    let a: Vec<&str> = actual.lines().collect();
+    let e: Vec<&str> = split_lines(expected);
+    let a: Vec<&str> = split_lines(actual);
     let mut i = 0;
     while i < e.len().min(a.len()) && e[i] == a[i] {
         i += 1;
     }
     let start = i.saturating_sub(3);
     let mut out = String::new();
+    if expected.contains('\r') || actual.contains('\r') {
+        out.push_str("  (note: CR characters present — shown as \\r below)\n");
+    }
     for (n, line) in e.iter().enumerate().take(i + 3) {
         if n >= start {
-            out.push_str(&format!("  E{n}: {line}\n"));
+            out.push_str(&format!("  E{n}: {}\n", show_line(line)));
         }
     }
     for (n, line) in a.iter().enumerate().take(i + 3) {
         if n >= start {
-            out.push_str(&format!("  A{n}: {line}\n"));
+            out.push_str(&format!("  A{n}: {}\n", show_line(line)));
         }
     }
     if e.len() != a.len() {
@@ -149,7 +199,8 @@ fn golden_tree_snapshots() {
         let expected_path = manifest.join(format!("fixtures/{lang}/expected-tree.txt"));
         let expected = fs::read_to_string(&expected_path)
             .unwrap_or_else(|_| panic!("{lang}: missing {}", expected_path.display()));
-        if actual != expected {
+        // Line endings normalized as in `golden_snapshots` above.
+        if normalize_line_endings(&actual) != normalize_line_endings(&expected) {
             failures.push(format!("--- {lang} ({rel}) --tree ---\n{}", diff(&expected, &actual)));
         }
     }
