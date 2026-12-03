@@ -1130,6 +1130,7 @@ fn attach_comment(
     comments: &[CommentNode],
     source: &str,
     lines: &[String],
+    lang: &str,
     standalone: bool,
     show_comments: bool,
 ) -> (Option<String>, Option<usize>) {
@@ -1147,11 +1148,32 @@ fn attach_comment(
     // module, not the item below. Multi-line attributes (one whose
     // `]` is not on the `#[` line) are not skipped: limitation,
     // see ASSUMPTIONS.md.
+    //
+    // Generalised (Round C): in C/C++ only, qualifier-only /
+    // declaration-continuation lines are skipped the same way
+    // (`noinline`, `static noinline_for_stack`, `static`, `inline`,
+    // `extern`, `__init`, `__exit` — a conservative allowlist of
+    // tokens that can only be a declaration continuation). A
+    // qualifier line above a function belongs to the function, and
+    // it must not block the doc comment above it from attaching
+    // (P4-5: `format_decode`'s doc comment). The allowlist is
+    // gated to C/C++ — the tokens are C-specific, and other
+    // languages' lines that happen to read the same way (a Rust
+    // `static` item is a real declaration, with a value, so it
+    // never matches anyway) must not be swallowed. A line only
+    // counts when EVERY whitespace-separated token is in the
+    // allowlist, so a real declaration (`static int x;`) never
+    // matches; bare type words (`void`, `unsigned long long`) are
+    // deliberately NOT in the list — the observed parses already
+    // include those lines in the function node itself.
     let mut attr_first: Option<usize> = None;
     let mut above = candidate.start_line.saturating_sub(1);
     while above >= 1 {
         let t = lines.get(above - 1).map(|l| l.trim()).unwrap_or("");
         if t.starts_with("#[") && !t.starts_with("#!") && t.contains(']') {
+            attr_first = Some(above);
+            above -= 1;
+        } else if (lang == "c" || lang == "cpp") && is_qualifier_only_line(t) {
             attr_first = Some(above);
             above -= 1;
         } else {
@@ -1249,6 +1271,26 @@ fn attach_comment(
         }
     }
     (None, attr_first)
+}
+
+/// True when the trimmed line consists only of C/C++ qualifier
+/// tokens (`static`, `noinline`, `noinline_for_stack`, ...): a
+/// declaration-continuation line, never a declaration of its own.
+/// Every whitespace-separated token must be in the allowlist.
+fn is_qualifier_only_line(trimmed: &str) -> bool {
+    const QUALIFIERS: &[&str] = &[
+        "static",
+        "extern",
+        "inline",
+        "__inline",
+        "__inline__",
+        "noinline",
+        "__noinline",
+        "noinline_for_stack",
+        "__init",
+        "__exit",
+    ];
+    !trimmed.is_empty() && trimmed.split_whitespace().all(|t| QUALIFIERS.contains(&t))
 }
 
 /// The docstring of a section, if the first statement of its body
@@ -1364,6 +1406,7 @@ fn build_tree(
     comments: &[CommentNode],
     source: &str,
     lines: &[String],
+    lang: &str,
     standalone_comments: bool,
     show_comments: bool,
 ) -> Vec<Section> {
@@ -1379,7 +1422,7 @@ fn build_tree(
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
         let mut section = Section::new(&c.kind, &desc, c.start_line, c.end_line);
-        let (comment, range_start) = attach_comment(c, comments, source, lines, standalone_comments, show_comments);
+        let (comment, range_start) = attach_comment(c, comments, source, lines, lang, standalone_comments, show_comments);
         section.comment = comment;
         if let Some(first) = range_start {
             section.start_line = first;
@@ -1865,6 +1908,124 @@ fn gap_comment_line(n: usize, lines: &[String], lang: &str, comments: &[CommentN
     })
 }
 
+/// Merge adjacent sections of one Haskell binding into a single
+/// section (P4-6). In Haskell a binding is a signature followed by
+/// any number of equations (`function` / `bind` nodes) sharing one
+/// name, and only the multi-line equations qualify as candidates —
+/// the signature and the single-line equations are gap leaves.
+/// Without this pass `quicksort` splits in two: a `code` leaf for
+/// the signature + single-line clauses, and an `fn` section for
+/// the multi-line clause. The pass runs on sections (after gap
+/// filling, before post-processing), at every level: two adjacent
+/// `fn` sections with the same binding name merge, and a `code`
+/// gap leaf whose every declaration-like line belongs to the
+/// neighbouring `fn` section's binding is absorbed into it
+/// (extending its start or end). A gap leaf is held for the
+/// following section when it does not match the preceding one, so
+/// a signature separated from its clauses by a blank line still
+/// joins them. Lines that are blank or Haskell comments (`--`,
+/// `{-`) never veto an absorption, but a leaf with no
+/// declaration-like line at all is never absorbed. Gated to
+/// Haskell by the caller: Erlang keeps one section per
+/// `function_clause`, and no other language has this
+/// signature-plus-equations shape.
+fn merge_haskell_binds(sections: &mut Vec<Section>, lines: &[String]) {
+    merge_haskell_binds_level(sections, lines);
+    for s in sections.iter_mut() {
+        merge_haskell_binds(&mut s.children, lines);
+    }
+}
+
+fn merge_haskell_binds_level(sections: &mut Vec<Section>, lines: &[String]) {
+    let mut out: Vec<Section> = Vec::with_capacity(sections.len());
+    // Gap leaves held for the following section (in order).
+    let mut pending: Vec<Section> = Vec::new();
+    for mut s in std::mem::take(sections) {
+        if s.gap && s.kind == "code" {
+            // Absorb into the preceding `fn` section when its lines
+            // belong to that binding — but never across a held leaf
+            // (that would extend the section past the held leaf's
+            // lines and overlap it once it is emitted).
+            if pending.is_empty() {
+                if let Some(prev) = out.last_mut() {
+                    if prev.kind == "fn" {
+                        if let Some(name) = bind_name(prev) {
+                            if leaf_belongs_to(&s, &name, lines) {
+                                prev.end_line = s.end_line;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            pending.push(s);
+            continue;
+        }
+        if s.kind == "fn" {
+            if let Some(name) = bind_name(&s) {
+                // Absorb held leaves whose lines belong to this
+                // binding (in order); the rest stay as leaves
+                // before it.
+                let mut kept: Vec<Section> = Vec::new();
+                for p in pending.drain(..) {
+                    if leaf_belongs_to(&p, &name, lines) {
+                        s.start_line = s.start_line.min(p.start_line);
+                    } else {
+                        kept.push(p);
+                    }
+                }
+                out.extend(kept);
+                // Merge with the preceding `fn` section of the same
+                // binding (its children move along).
+                if let Some(prev) = out.last_mut() {
+                    if prev.kind == "fn" && bind_name(prev).as_deref() == Some(name.as_str()) {
+                        prev.end_line = s.end_line;
+                        prev.children.append(&mut s.children);
+                        continue;
+                    }
+                }
+            } else {
+                out.extend(pending.drain(..));
+            }
+        } else {
+            out.extend(pending.drain(..));
+        }
+        out.push(s);
+    }
+    out.extend(pending.drain(..));
+    *sections = out;
+}
+
+/// The binding name of an `fn` section: the first
+/// whitespace-delimited token of its description (the declaration
+/// line, e.g. `quicksort (x:xs) =` -> `quicksort`). `None` when
+/// the description is empty.
+fn bind_name(section: &Section) -> Option<String> {
+    section
+        .description
+        .split_whitespace()
+        .next()
+        .map(|t| t.to_string())
+}
+
+/// True when every declaration-like line of a gap leaf belongs to
+/// the binding `name`: each non-blank, non-comment line's first
+/// token is `name`, and at least one such line exists.
+fn leaf_belongs_to(leaf: &Section, name: &str, lines: &[String]) -> bool {
+    let mut any = false;
+    for n in leaf.start_line..=leaf.end_line {
+        let t = lines.get(n - 1).map(|l| l.trim()).unwrap_or("");
+        if t.is_empty() || t.starts_with("--") || t.starts_with("{-") {
+            continue;
+        }
+        any = true;
+        if t.split_whitespace().next() != Some(name) {
+            return false;
+        }
+    }
+    any
+}
+
 // ---------------------------------------------------------------------
 // Entry point.
 // ---------------------------------------------------------------------
@@ -1925,10 +2086,16 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
     // yields overlapping siblings and fails verification.
     fix_shared_closing_lines(&mut walk.candidates);
     let mut sections = crate::timing::span("t1-build", || {
-        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, opts.standalone_comments, opts.show_comments);
+        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, &opts.lang, opts.standalone_comments, opts.show_comments);
         sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.comments, &walk.string_spans);
         sections
     });
+    // Haskell: adjacent clauses of one binding are a single section
+    // (P4-6); see `merge_haskell_binds`. Runs before post-processing
+    // so the merged sections are still subject to split caps.
+    if opts.lang == "haskell" {
+        merge_haskell_binds(&mut sections, &lines);
+    }
     let counts = crate::timing::span("t1-postprocess", || {
         let counts = postprocess(&mut sections, &lines, opts.max_section_lines, opts.merge_run_min, opts.standalone_comments);
         counts
@@ -2934,6 +3101,90 @@ mod tests {
             "single-line block method must not be a method section: {descs:?}"
         );
         assert!(flat.iter().any(|s| s.kind == "method" && s.description.contains("void P()")));
+    }
+
+    #[test]
+    fn qualifier_lines_join_the_function_below() {
+        // P4-5: a qualifier-only / declaration-continuation line
+        // immediately above a function (`noinline`,
+        // `static noinline_for_stack`) belongs to the function,
+        // not to a gap leaf of its own — and it must not block the
+        // doc comment above it from attaching to the function.
+        let c = "noinline\nstatic unsigned long long simple_strntoull(const char *startp)\n{\n\treturn 0;\n}\n\n/*\n * Helper function to decode printf style format.\n */\nstatic noinline_for_stack\nstruct fmt format_decode(struct fmt fmt)\n{\n\treturn fmt;\n}\n";
+        let o = outline_treesitter(c, &opts("c"));
+        check_ok(&o, c);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        assert!(
+            !flat.iter().any(|s| s.description == "noinline"),
+            "no section titled `noinline`: {descs:?}"
+        );
+        assert!(
+            !flat.iter().any(|s| s.description == "static noinline_for_stack"),
+            "no section titled `static noinline_for_stack`: {descs:?}"
+        );
+        let f1 = flat
+            .iter()
+            .find(|s| s.kind == "fn" && s.description.contains("simple_strntoull"))
+            .expect("simple_strntoull fn");
+        assert_eq!((f1.start_line, f1.end_line), (1, 5));
+        let f2 = flat
+            .iter()
+            .find(|s| s.kind == "fn" && s.description.contains("format_decode"))
+            .expect("format_decode fn");
+        assert_eq!((f2.start_line, f2.end_line), (7, 14));
+        assert!(
+            f2.comment.as_deref().map(|c| c.contains("Helper function")).unwrap_or(false),
+            "doc comment attaches above the qualifier line: {:?}",
+            f2.comment
+        );
+    }
+
+    #[test]
+    fn haskell_same_binding_clauses_merge_into_one_section() {
+        // P4-6: adjacent clauses of one Haskell binding are one
+        // section — the signature and the single-line clauses join
+        // the multi-line clause, and the binding's trailing comment
+        // folds into it, not into the next binding.
+        let hs = "module Sorts.QuickSort where\n\nlistToSort :: [Int]\nlistToSort = [13, 2, 3]\n\nquicksort :: (Ord a) => [a] -> [a]\nquicksort [] = [] -- Empty list is empty.\nquicksort [x] = [x] -- Singleton list is always trivially sorted.\nquicksort (x:xs) =\n  quicksort [a | a <- xs, a <= x] ++ [x] ++ quicksort [a | a <- xs, a > x]\n  -- x is the pivot, left quicksort returns smaller sorted and right quicksort bigger sorted\n\nmain = do\n    putStrLn \"hello\"\n";
+        // Dropped-comments mode, as in the P4-6 report: the trailing
+        // comment folds into the binding, not into `main`.
+        let o = outline_treesitter(hs, &Tier1Options { show_comments: false, ..opts("haskell") });
+        check_ok(&o, hs);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let qs: Vec<&&Section> = flat
+            .iter()
+            .filter(|s| s.kind == "fn" && s.description.starts_with("quicksort"))
+            .collect();
+        assert_eq!(qs.len(), 1, "quicksort is one section: {flat:?}");
+        assert_eq!((qs[0].start_line, qs[0].end_line), (6, 11));
+        // No gap leaf left of the signature + single-line clauses.
+        assert!(
+            !flat.iter().any(|s| s.kind == "code" && s.start_line == 6),
+            "no separate gap leaf for the signature/clauses: {flat:?}"
+        );
+        let main = flat.iter().find(|s| s.kind == "fn" && s.description.starts_with("main")).expect("main");
+        assert_eq!((main.start_line, main.end_line), (13, 14));
+        // The other binding is untouched: its signature + bind stay
+        // one grouped gap leaf.
+        let list = flat.iter().find(|s| s.description.starts_with("listToSort ::")).expect("listToSort");
+        assert_eq!((list.start_line, list.end_line), (3, 4));
+
+        // Nested: two multi-line clauses of one local binding in a
+        // `where` clause merge into one section under the parent.
+        let hs2 = "f x = g x\n  where\n    g 0 =\n      0\n    g n =\n      n + 1\n";
+        let o = outline_treesitter(hs2, &opts("haskell"));
+        check_ok(&o, hs2);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let gs: Vec<&&Section> = flat
+            .iter()
+            .filter(|s| s.kind == "fn" && s.description.starts_with("g "))
+            .collect();
+        assert_eq!(gs.len(), 1, "nested g clauses are one section: {flat:?}");
+        assert_eq!((gs[0].start_line, gs[0].end_line), (3, 6));
     }
 
     #[test]
