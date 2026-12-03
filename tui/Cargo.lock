@@ -1365,6 +1365,8 @@ dependencies = [
  "crossterm",
  "ratatui",
  "rrg",
+ "serde",
+ "toml",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",

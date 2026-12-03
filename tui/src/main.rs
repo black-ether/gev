@@ -6,6 +6,9 @@
 //!   rrg-view --dump <file>  print the collapsed view's rows as
 //!                           plain text and exit (the first frame,
 //!                           for parity checks against `rrg`)
+//!   rrg-view --theme        print the effective highlight
+//!                           theme (and where it came from) and
+//!                           exit; see `docs/tui/THEME.md`
 
 use std::io;
 use std::process::ExitCode;
@@ -14,18 +17,30 @@ use crossterm::ExecutableCommand as _;
 
 use rrg_view::app::{self, Model};
 use rrg_view::outline::{self, LoadError};
+use rrg_view::theme;
 
 fn main() -> ExitCode {
     install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "--theme" {
+        // Print the effective theme and exit, without
+        // opening a file.
+        let loaded = theme::load();
+        print!("{}", theme::format_listing(&loaded));
+        return ExitCode::SUCCESS;
+    }
     let (dump, path) = match args.as_slice() {
         [p] => (false, p.clone()),
         [flag, p] if flag == "--dump" => (true, p.clone()),
         _ => {
-            eprintln!("usage: rrg-view [--dump] <file>");
+            eprintln!("usage: rrg-view [--dump] <file>\n       rrg-view --theme");
             return ExitCode::from(2);
         }
     };
+    // The theme is loaded once, here at startup, and
+    // threaded into the viewer; `--dump` ignores it (its
+    // output is plain text, byte-identical either way).
+    let loaded_theme = theme::load();
     let profiles = rrg::tier2::LazyProfiles::new(None);
     let loaded = match outline::process_file(&path, &profiles) {
         Ok(loaded) => loaded,
@@ -38,7 +53,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let model = Model::new(loaded);
+    let model = Model::with_theme(loaded, loaded_theme);
     if dump {
         let mut out = String::new();
         for row in &model.rows {

@@ -84,6 +84,47 @@ pub enum Group {
 }
 
 impl Group {
+    /// All ten groups, in declaration order — the stable
+    /// order the theme file and the `--theme` listing use.
+    pub const ALL: [Group; 10] = [
+        Group::Keyword,
+        Group::String,
+        Group::Comment,
+        Group::Function,
+        Group::Type,
+        Group::Constant,
+        Group::Property,
+        Group::Variable,
+        Group::Operator,
+        Group::Tag,
+    ];
+
+    /// The group's index in `ALL` (its slot in a theme).
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The group's lowercase theme-file name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Keyword => "keyword",
+            Group::String => "string",
+            Group::Comment => "comment",
+            Group::Function => "function",
+            Group::Type => "type",
+            Group::Constant => "constant",
+            Group::Property => "property",
+            Group::Variable => "variable",
+            Group::Operator => "operator",
+            Group::Tag => "tag",
+        }
+    }
+
+    /// The group with a theme-file name, if any.
+    pub fn from_name(name: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|g| g.name() == name)
+    }
+
     /// The group's style in the default scheme: named ANSI
     /// colours only (no RGB), so the scheme survives light
     /// and dark terminals alike.

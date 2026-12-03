@@ -35,6 +35,7 @@ use rrg::model::FileOutline;
 use crate::highlight::{self, FileHighlights};
 use crate::model::{self, Node, Path, Row, RowKind};
 use crate::outline;
+use crate::theme::{LoadedTheme, Theme};
 
 /// The interactive state (the Elm "model").
 pub struct Model {
@@ -52,6 +53,14 @@ pub struct Model {
     /// once at open (`None` for languages without a grammar —
     /// those render plain, as in Step 0).
     pub highlights: Option<FileHighlights>,
+    /// The highlight theme in effect (built-in defaults, or
+    /// the user's `theme.toml` overrides resolved at
+    /// startup). Header-row and body-row spans alike are
+    /// painted through it — there is one palette.
+    pub theme: Theme,
+    /// The theme file existed but did not parse, so `theme`
+    /// is entirely the defaults; the header line badges it.
+    pub theme_invalid: bool,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// The current visible rows (rebuilt whenever fold state
@@ -73,12 +82,28 @@ pub struct Model {
 
 impl Model {
     pub fn new(loaded: outline::Loaded) -> Model {
+        // No theme file is consulted here: the defaults
+        // apply. `main` loads the real theme once at startup
+        // and passes it to `with_theme`; tests therefore
+        // never depend on the machine's `$HOME`.
+        Model::with_theme(loaded, LoadedTheme::built_in())
+    }
+
+    pub fn with_theme(loaded: outline::Loaded, loaded_theme: LoadedTheme) -> Model {
         let outline::Loaded {
             outline,
             lines,
             tree_warning,
         } = loaded;
-        let header = model::header_line(&outline, tree_warning.as_deref());
+        let LoadedTheme {
+            theme,
+            source: _,
+            invalid: theme_invalid,
+        } = loaded_theme;
+        let mut header = model::header_line(&outline, tree_warning.as_deref());
+        if theme_invalid {
+            header.push_str("  [theme: invalid, using defaults]");
+        }
         let expanded = HashSet::new();
         // Verification is advisory (see `outline::finish`): a
         // warning only badges the header; the tree is built and
@@ -103,6 +128,8 @@ impl Model {
             nodes,
             header,
             highlights,
+            theme,
+            theme_invalid,
             expanded,
             rows,
             selected,
@@ -342,7 +369,7 @@ impl Model {
 /// in the default style, styled runs in their group's style.
 /// The selection's reverse video is added over every span,
 /// coloured or not, exactly as it was over the plain row.
-fn row_line(row: &Row, selected: bool) -> Line<'static> {
+fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
     let base = if selected {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
@@ -362,9 +389,9 @@ fn row_line(row: &Row, selected: bool) -> Line<'static> {
             spans.push(Span::styled(text[byte_idx[pos]..byte_idx[s]].to_string(), base));
         }
         let style = if selected {
-            group.style().add_modifier(Modifier::REVERSED)
+            theme.style(group).add_modifier(Modifier::REVERSED)
         } else {
-            group.style()
+            theme.style(group)
         };
         spans.push(Span::styled(text[byte_idx[s]..byte_idx[e]].to_string(), style));
         pos = e;
@@ -383,7 +410,11 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     let end = (model.scroll + h).min(model.rows.len());
     let mut lines: Vec<Line> = Vec::with_capacity(end - model.scroll);
     for (i, row) in model.rows[model.scroll..end].iter().enumerate() {
-        lines.push(row_line(row, model.scroll + i == model.selected));
+        lines.push(row_line(
+            row,
+            model.scroll + i == model.selected,
+            &model.theme,
+        ));
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -560,6 +591,21 @@ mod tests {
         assert_eq!(
             model.rows[0].text,
             "probe.zzz  [unknown language: generic outline]"
+        );
+    }
+
+    #[test]
+    fn invalid_theme_file_badges_header_and_keeps_defaults() {
+        let loaded_theme = crate::theme::load_from_str(
+            "not [valid toml",
+            Some(std::path::PathBuf::from("/tmp/theme.toml")),
+        );
+        let model = Model::with_theme(loaded_for("sample.rs", "fn main() {\n}\n"), loaded_theme);
+        assert!(model.theme_invalid);
+        assert_eq!(model.theme, crate::theme::Theme::built_in());
+        assert_eq!(
+            model.rows[0].text,
+            "sample.rs  [theme: invalid, using defaults]"
         );
     }
 

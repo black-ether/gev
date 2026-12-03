@@ -11,3 +11,4 @@ pub mod app;
 pub mod highlight;
 pub mod model;
 pub mod outline;
+pub mod theme;
