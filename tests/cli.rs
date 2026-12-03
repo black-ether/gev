@@ -781,7 +781,11 @@ fn find_regex_literal_folder_and_no_match() {
     let o = run(&["find", "def \\w+", d.path.join("sub").to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("sub/a.py"), "{out}");
+    // The header prints each file's path with the platform's
+    // separator, so the expected tail is built with
+    // `MAIN_SEPARATOR` rather than a hardcoded `/`.
+    let sep = std::path::MAIN_SEPARATOR;
+    assert!(out.contains(&format!("sub{sep}a.py")), "{out}");
     assert!(out.contains("L1-2 | def foo():"), "{out}");
     assert!(out.contains("1 >   def foo():"), "{out}");
     // `def bar()` starts on its own line (L4), not the blank line
@@ -789,7 +793,7 @@ fn find_regex_literal_folder_and_no_match() {
     // section's start).
     assert!(out.contains("L4-5 | def bar():"), "{out}");
     assert!(out.contains("4 >   def bar():"), "{out}");
-    assert!(out.contains("sub/b.py"), "{out}");
+    assert!(out.contains(&format!("sub{sep}b.py")), "{out}");
     assert!(out.contains("L1-2 | x = 1"), "{out}");
     assert!(out.contains("2 >   # def not-a-def"), "{out}");
     // `--tree` renders the matches as detail lines under their section.
