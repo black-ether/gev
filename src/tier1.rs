@@ -317,6 +317,8 @@ struct ExtraSection {
     label: Option<String>,
     #[serde(default)]
     label_by_target: HashMap<String, String>,
+    #[serde(default)]
+    allow_single_line: bool,
 }
 
 fn overrides() -> &'static OverridesFile {
@@ -605,6 +607,43 @@ struct Candidate<'a> {
 /// Data for a node that qualifies as a section (generic policy or
 /// an override-table extra rule). Returns the kind label and the
 /// node the description line comes from.
+/// Evaluate one language's override-table extra-section rules.
+/// `allow_single` selects the rules that explicitly allow single-line
+/// nodes (member declarations: fields, interface methods, enum
+/// variants). For those the rule match alone is the qualification,
+/// since the member has no body by nature. The other rules keep the
+/// existing body requirement.
+fn extra_section_hit<'a>(
+    node: &Node<'a>,
+    lang: &str,
+    body_fields: &[&str],
+    source: &str,
+    allow_single: bool,
+) -> Option<(String, Node<'a>)> {
+    let ov = overrides_for(lang)?;
+    for rule in &ov.extra_section {
+        if rule.kind != node.kind() || rule.allow_single_line != allow_single {
+            continue;
+        }
+        if let Some((label, name_node)) = extra_match(node, rule, source) {
+            if allow_single {
+                return Some((label, name_node));
+            }
+            // The matched value/rhs/child is itself the body
+            // (arrow function, container, assigned function);
+            // `def` calls still need their do_block.
+            let body_ok = has_body_like(node, body_fields)
+                || !rule.when_value.is_empty()
+                || !rule.when_rhs_kind.is_empty()
+                || !rule.when_child_kind.is_empty();
+            if body_ok {
+                return Some((label, name_node));
+            }
+        }
+    }
+    None
+}
+
 fn qualifies<'a>(
     node: &Node<'a>,
     lang: &str,
@@ -616,6 +655,14 @@ fn qualifies<'a>(
     if !node.is_named() || is_excluded_kind(kind) {
         return None;
     }
+    // Override-table extra shapes that explicitly allow single-line
+    // nodes (member declarations). Evaluated before the single-line
+    // policy reject: the rule itself is the qualification, and these
+    // members have no body by nature. This does not touch the
+    // single-line policy for functions (spec item 33).
+    if let Some(hit) = extra_section_hit(node, lang, body_fields, source, true) {
+        return Some(hit);
+    }
     if node.start_position().row == node.end_position().row {
         // Single-line nodes are not sections (spec policy).
         return None;
@@ -626,27 +673,8 @@ fn qualifies<'a>(
             return Some((kind_label(kind), name_node));
         }
     }
-    // Override-table extra shapes.
-    if let Some(ov) = overrides_for(lang) {
-        for rule in &ov.extra_section {
-            if rule.kind != kind {
-                continue;
-            }
-            if let Some((label, name_node)) = extra_match(node, rule, source) {
-                // The matched value/rhs/child is itself the body
-                // (arrow function, container, assigned function);
-                // `def` calls still need their do_block.
-                let body_ok = has_body_like(node, body_fields)
-                    || !rule.when_value.is_empty()
-                    || !rule.when_rhs_kind.is_empty()
-                    || !rule.when_child_kind.is_empty();
-                if body_ok {
-                    return Some((label, name_node));
-                }
-            }
-        }
-    }
-    None
+    // Override-table extra shapes (multi-line).
+    extra_section_hit(node, lang, body_fields, source, false)
 }
 
 /// Evaluate one override-table extra-section rule against a node.
@@ -751,6 +779,11 @@ fn extra_name_node<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Op
 struct CommentNode {
     start_line: usize,
     end_line: usize,
+    /// 0-based byte column where the comment starts on its first
+    /// line. A comment with code before it on that line is a
+    /// trailing comment: it belongs to its own line's code, not to
+    /// the section below (see attach_comment step 1).
+    start_col: usize,
     /// Raw source text, including markers.
     text: String,
 }
@@ -822,6 +855,7 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
             walk.comments.push(CommentNode {
                 start_line: node.start_position().row + 1,
                 end_line: node_end_line(&node),
+                start_col: node.start_position().column,
                 text: node_text(&node, source).to_string(),
             });
             continue;
@@ -986,6 +1020,17 @@ fn attach_comment(
             .max_by_key(|c| c.start_line);
         match found {
             Some(c) => {
+                // A trailing comment (code before it on its line)
+                // belongs to its own line's code, not to the section
+                // below; a code line also ends the preceding block.
+                let standalone = lines
+                    .get(c.start_line - 1)
+                    .and_then(|l| l.get(..c.start_col))
+                    .map(|p| p.trim().is_empty())
+                    .unwrap_or(false);
+                if !standalone {
+                    break;
+                }
                 block.push(c);
                 if c.start_line <= 1 {
                     break;
@@ -2043,6 +2088,58 @@ mod tests {
         assert!(o.sections[0].children.iter().all(|p| p.kind.starts_with("part ")));
         // Ranges include the closing delimiter line.
         assert_eq!((o.sections[0].start_line, o.sections[0].end_line), (1, 322));
+    }
+
+    #[test]
+    fn member_declarations_are_sections() {
+        // Struct fields, interface methods, enum variants and trait
+        // methods are member declarations: named, no body by nature.
+        // They are sections via the override table's
+        // `allow_single_line` rules (spec item 101), even though
+        // they are single-line. A single-line *function* is still
+        // not a section (spec item 33): the carve-out is for
+        // members, not functions.
+        let go = "package p\n\ntype S interface {\n\tArea() float64\n}\n\ntype P struct {\n\tX int\n\tY int\n}\n\nfunc f() {}\n";
+        let o = outline_treesitter(go, &opts("go"));
+        check_ok(&o, go);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        assert!(descs.contains(&"Area() float64"), "interface method: {descs:?}");
+        assert!(descs.contains(&"X int"), "struct field: {descs:?}");
+        assert!(descs.contains(&"Y int"), "struct field: {descs:?}");
+        // The single-line fn is still present as a line, but only as
+        // a `code` gap leaf — never as an `fn` section.
+        let f = flat.iter().find(|s| s.description == "func f() {}").expect("single-line fn line");
+        assert_eq!(f.kind, "code", "single-line fn must be a code leaf, not an fn section");
+
+        let rs = "struct P {\n    x: i32,\n}\n\nenum S {\n    A,\n    B(u8),\n}\n\ntrait D {\n    fn draw(&self);\n}\n";
+        let o = outline_treesitter(rs, &opts("rust"));
+        check_ok(&o, rs);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        assert!(descs.contains(&"x: i32,"), "struct field: {descs:?}");
+        assert!(descs.contains(&"A,"), "enum variant: {descs:?}");
+        assert!(descs.contains(&"B(u8),"), "enum variant: {descs:?}");
+        assert!(descs.contains(&"fn draw(&self);"), "trait method: {descs:?}");
+    }
+
+    #[test]
+    fn trailing_comment_does_not_extend_first_member() {
+        // A trailing comment on the parent's declaration line
+        // belongs to that line's code, not to the first member
+        // below: the member's range must start at its own line,
+        // not at the parent's doc comment (spec item 101).
+        let go = "package p\n\n// P is a point.\ntype P struct { // tag\n\tX int\n\tY int\n}\n";
+        let o = outline_treesitter(go, &opts("go"));
+        check_ok(&o, go);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let field = flat.iter().find(|s| s.description == "X int").expect("field X");
+        assert_eq!((field.start_line, field.end_line), (5, 5));
+        let strukt = flat.iter().find(|s| s.description.starts_with("type P struct")).expect("struct");
+        assert_eq!((strukt.start_line, strukt.end_line), (3, 7));
     }
 }
 

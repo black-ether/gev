@@ -1,8 +1,11 @@
 fixtures/typescript/sample.ts
 L1-3   | import { Parser } from "./parser";
 L4-9   | export interface User {
+L7     |   name: string;
+L8     |   age: number;
 L10-14 | export type Status =
 L15-20 | export enum Fruit {
 L21-28 | export class Store {
+L23    |   private users: User[] = [];
 L25-27 |   add(user: User): void {
 L29-32 | export const greet = (name: string): string => {

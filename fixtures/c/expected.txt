@@ -1,5 +1,7 @@
 fixtures/c/sample.c
 L1-4   | #include <stdio.h>
 L5-10  | struct Parser {
+L8     |   const char *src;
+L9     |   int pos;
 L11-18 | struct Parser *parser_new(const char *src) {
 L19-24 | int main(void) {

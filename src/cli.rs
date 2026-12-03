@@ -974,7 +974,7 @@ mod tests {
             f.iter().map(|s| s.description.as_str()).collect()
         };
         assert_eq!(descs1, descs2);
-        assert_eq!(descs1, vec!["fn a() {", "struct S {", "fn b() {"]);
+        assert_eq!(descs1, vec!["fn a() {", "struct S {", "f: i32,", "fn b() {"]);
         // Ranges are nested and inside the file; leaves partition.
         let lines = normalize_lines(text);
         assert!(verify_tree(&o1.sections, lines.len(), &lines).is_ok());
