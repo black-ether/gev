@@ -46,6 +46,20 @@ impl Tier {
     }
 }
 
+/// One grouped item inside a section: a member of an `imports`
+/// group or of a merged `kind (N items)` group. The count that used
+/// to live in the kind string (`code (4 items)`) now lives in
+/// `Section.members.len()`; the JSON kind is the plain kind.
+#[derive(Debug, Clone, Serialize)]
+pub struct Member {
+    /// 1-based line of the item.
+    pub line: usize,
+    /// The item's source text (whitespace-normalized description).
+    pub text: String,
+    /// The item's own kind (e.g. `code`, `import`).
+    pub kind: String,
+}
+
 /// One section of a file outline.
 #[derive(Debug, Clone, Serialize)]
 pub struct Section {
@@ -58,11 +72,31 @@ pub struct Section {
     /// 1-based inclusive line range.
     pub start_line: usize,
     pub end_line: usize,
+    /// Precise source span in byte offsets into the file
+    /// (`start_byte` inclusive, `end_byte` exclusive), when the
+    /// producing tier knows it (tree-sitter tier only, from the
+    /// node's span). Line ranges are display coordinates: two
+    /// sections can legitimately share a boundary line (e.g. a
+    /// closing brace and the next item on one line, `}impl S {`),
+    /// and their line ranges then cannot both be complete without
+    /// overlapping — the byte span is the authoritative span, and
+    /// it never overlaps between siblings. `None` when unknown
+    /// (profile/generic tiers, gap leaves, imports). Omitted
+    /// from JSON when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_byte: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_byte: Option<usize>,
     /// Attached comment: first sentence, rendered with a `//` marker
     /// regardless of language. `None` when no comment attaches.
     pub comment: Option<String>,
     /// Child sections.
     pub children: Vec<Section>,
+    /// Grouped items this section stands for (members of an
+    /// `imports` group or of a merged `kind (N items)` group).
+    /// Empty for ordinary sections; omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Member>,
     /// True when the section does not correspond to a single
     /// declaration/heading in the source: gap sections, `part k/n`
     /// splits, and merged `kind (N items)` groups.
@@ -73,6 +107,16 @@ pub struct Section {
     /// synthetic but not gaps.
     #[serde(skip)]
     pub gap: bool,
+    /// Kind labels of the synthetic-wrapper ancestors between this
+    /// section and its nearest non-wrapper ancestor, outermost
+    /// first (e.g. `["if", "else"]` for a function in the `else`
+    /// branch of a top-level `if`). Empty for ordinary sections.
+    /// The wrapper ancestors themselves are real nodes in the
+    /// tree (see `is_wrapper_link`); this records the promotion
+    /// so JSON consumers see it without walking the tree.
+    /// Omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
     /// Number of descendants hidden when this section is folded at the
     /// requested depth. Computed at render time, not stored by producers.
     #[serde(skip)]
@@ -86,12 +130,40 @@ impl Section {
             description: description.to_string(),
             start_line,
             end_line,
+            start_byte: None,
+            end_byte: None,
             comment: None,
             children: Vec::new(),
+            members: Vec::new(),
             synthetic: false,
             gap: false,
+            skipped: Vec::new(),
             hidden_descendants: 0,
         }
+    }
+
+    /// True when this section is a collapsible wrapper link: a
+    /// synthetic wrapper, or a tier-3 structural grouping header
+    /// (`code`/`text`), with exactly one child. Renderers fold
+    /// such a node into its child — the child's displayed
+    /// description is prefixed with the wrapper chain joined by
+    /// ` › ` — instead of showing it as its own line. A real
+    /// declaration (`fn`, `class`, …) never collapses, however
+    /// few children it has: it always keeps its own line, so a
+    /// function body gaining wrapper children does not change
+    /// `-d1` output. See ASSUMPTIONS.md (Round D).
+    pub fn is_wrapper_link(&self) -> bool {
+        if self.children.len() != 1 {
+            return false;
+        }
+        // Tier-1 synthetic wrappers (`if`/`object`/`call`/…)
+        // and tier-3 grouping headers are structural scaffolding;
+        // a single-child chain of them carries no branching
+        // information, so joining it loses nothing. Gap leaves,
+        // split parts and merged groups are childless, so they
+        // never match; a `code`/`text` section with a child is a
+        // tier-3 header (no tier-1/2 declaration uses those kinds).
+        self.synthetic || matches!(self.kind.as_str(), "code" | "text")
     }
 
     /// Number of lines this section spans (inclusive).
@@ -350,6 +422,23 @@ pub struct FileOutline {
     pub sections: Vec<Section>,
     /// Coverage statistics for this file.
     pub stats: Stats,
+    /// Why the outline fell back to a lower tier (`None` when the
+    /// tier in `tier` is the intended one for the language).
+    /// Values: tier-1 health-check reasons (`"error-share"`,
+    /// `"no-sections"`, `"parse-timeout-or-no-grammar"`),
+    /// `"no-grammar"` / `"no-profile"` (an explicit `--tier`
+    /// request could not be satisfied), `"tier-panic"`. A
+    /// downstream consumer (PREX) must treat a present reason as
+    /// a degraded outline, not a complete structural
+    /// representation. Omitted from JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// True when the requested/detected language is not a
+    /// recognized language (no grammar, no profile, no known
+    /// generic handling): the outline is generic line structure
+    /// for an unsupported language. Omitted from JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lang_unknown: bool,
 }
 
 /// Split/merge thresholds from the spec (P1 makes them configurable via

@@ -24,7 +24,7 @@ escape = "\\"
 
 [[declaration]]
 kind = "fn"
-pattern = '^\s*(?:(?:public|private|protected|internal|open|override|suspend|inline|tailrec|operator|infix)\s+)*fun\s+(?:<[^>]*>\s*)?(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\('
+pattern = '^\s*(?:(?:public|private|protected|internal|open|override|suspend|inline|tailrec|operator|infix)\s+)*fun\s+(?:<(?:[^<>]|<[^<>]*>)*>\s*)?(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\('
 name_group = "name"
 
 [[declaration]]

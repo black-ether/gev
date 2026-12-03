@@ -109,6 +109,25 @@ pattern = '^\s*finally\s*\{'
 kind = "foreach"
 pattern = '^\s*foreach\s*\(.*\{'
 
+# Pipeline scriptblocks: `| ForEach-Object { … }` and its `%` alias,
+# plus the same-shaped `Where-Object` / `?`. The `{` is required — a
+# bare command name with no block is not a section.
+[[declaration]]
+kind = "foreach-object"
+pattern = '^\s*.*\|\s*ForEach-Object\b[^{]*\{'
+
+[[declaration]]
+kind = "foreach-object"
+pattern = '^\s*.*\|\s*%\s*[^{]*\{'
+
+[[declaration]]
+kind = "where-object"
+pattern = '^\s*.*\|\s*Where-Object\b[^{]*\{'
+
+[[declaration]]
+kind = "where-object"
+pattern = '^\s*.*\|\s*\?\s*[^{]*\{'
+
 [[declaration]]
 kind = "for"
 pattern = '^\s*for\s*\(.*\{'

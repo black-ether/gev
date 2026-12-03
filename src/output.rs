@@ -127,6 +127,73 @@ pub fn render_outline_text_with_lines(
 /// Assign each (line_no, is_target) to the deepest displayed
 /// section containing it, and collect the source text. A section
 /// contains a line from its own declaration line (the line its
+/// Follow a wrapper-link chain from `s`, returning the rendered
+/// section and the chain head's section (the outermost wrapper),
+/// or `None` when `s` is not a link. The rendered section displays
+/// at the chain head's display depth, with the head's range — a
+/// link never consumes a depth level, so a deep wrapper chain
+/// still shows at `-d1`. This is the ONE shared promotion rule
+/// (Round D); the tree renderer resolves chains the same way.
+fn resolve_link<'a>(s: &'a Section) -> (&'a Section, Option<&'a Section>) {
+    let mut head = None;
+    let mut cur = s;
+    while cur.is_wrapper_link() {
+        if head.is_none() {
+            head = Some(cur);
+        }
+        cur = &cur.children[0];
+    }
+    (cur, head)
+}
+
+/// The compressed-path prefix for a link chain: the links'
+/// descriptions joined by ` › ` (each truncated to `sig_len`).
+/// A link whose description line is the same as its child's
+/// (same `start_line`, the proxy for the description line — both
+/// descriptions come from that line, e.g. the `call` and the
+/// `object` of `ObjectDefineProperties(fs, {`) is skipped: the
+/// child's description already carries that line. Text equality
+/// alone would wrongly drop two different lines that happen to
+/// read the same.
+fn chain_prefix(s: &Section, sig_len: usize) -> String {
+    let mut prefix = String::new();
+    let mut cur = s;
+    while cur.is_wrapper_link() {
+        let child = &cur.children[0];
+        if cur.start_line != child.start_line {
+            let part = truncate(&cur.description, sig_len);
+            if prefix.is_empty() {
+                prefix = part;
+            } else {
+                prefix = format!("{prefix} › {part}");
+            }
+        }
+        cur = child;
+    }
+    prefix
+}
+
+/// The line a section's description comes from: the first line in
+/// its range whose whitespace-normalized text equals its
+/// description. A section's range can start above that line (a
+/// folded-in header comment), and a parent and its first child can
+/// share that start; using the range start for containment would
+/// let a parent's own declaration line attach to the child.
+/// Sections whose description matches no line (synthetic groups)
+/// fall back to the range start.
+fn own_start_line(s: &Section, source_lines: &[String]) -> usize {
+    if s.description.is_empty() {
+        return s.start_line;
+    }
+    (s.start_line..=s.end_line)
+        .find(|&n| {
+            source_lines
+                .get(n - 1)
+                .is_some_and(|l| normalize_ws(l) == s.description)
+        })
+        .unwrap_or(s.start_line)
+}
+
 /// description comes from) to its end — not from its range start,
 /// which can sit above it on a folded-in header comment. Lines that
 /// fall in a gap (no displayed section contains them — a blank
@@ -148,34 +215,25 @@ pub(crate) fn assign_inline_lines(
     HashMap<*const Section, usize>,
 ) {
     // Displayed sections in pre-order: (address, own_start, end,
-    // depth). `own_start` is the line the section's description
-    // comes from — the first line in its range whose
-    // whitespace-normalized text equals its description. A section's
-    // range can start above that line (a folded-in header comment),
-    // and a parent and its first child can share that start; using
-    // the range start for containment would let a parent's own
-    // declaration line attach to the child. Sections whose
-    // description matches no line (synthetic groups) fall back to
-    // the range start.
+    // depth). Wrapper links are followed, so a displayed row is
+    // the rendered section at the chain head's display depth, with
+    // the head's range and the head's own declaration line (the
+    // row's position in source order is the head's line). Keyed by
+    // the rendered section's address, matching what
+    // `render_sections` looks up.
     let mut displayed: Vec<(*const Section, usize, usize, usize)> = Vec::new();
     let mut stack: Vec<(&Section, usize)> = sections.iter().rev().map(|s| (s, 1)).collect();
     while let Some((s, d)) = stack.pop() {
         if d > depth_limit {
             continue;
         }
-        let own_start = if s.description.is_empty() {
-            s.start_line
-        } else {
-            (s.start_line..=s.end_line)
-                .find(|&n| {
-                    source_lines
-                        .get(n - 1)
-                        .is_some_and(|l| normalize_ws(l) == s.description)
-                })
-                .unwrap_or(s.start_line)
+        let (cur, head) = resolve_link(s);
+        let (own_start, end) = match head {
+            Some(h) => (own_start_line(h, source_lines), h.end_line),
+            None => (own_start_line(cur, source_lines), cur.end_line),
         };
-        displayed.push((s as *const Section, own_start, s.end_line, d));
-        stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
+        displayed.push((cur as *const Section, own_start, end, d));
+        stack.extend(cur.children.iter().rev().map(|c| (c, d + 1)));
     }
     let mut by_section: HashMap<*const Section, Vec<InlineLine>> = HashMap::new();
     let own_start_map: HashMap<*const Section, usize> =
@@ -220,21 +278,23 @@ pub(crate) fn assign_inline_lines(
     (by_section, own_start_map)
 }
 
-/// Range string for a section: `L{start}` for a single line,
+/// Range string for a span: `L{start}` for a single line,
 /// `L{start}-{end}` otherwise.
-fn range_str(s: &Section) -> String {
-    if s.start_line == s.end_line {
-        format!("L{}", s.start_line)
+fn range_str(start: usize, end: usize) -> String {
+    if start == end {
+        format!("L{start}")
     } else {
-        format!("L{}-{}", s.start_line, s.end_line)
+        format!("L{start}-{end}")
     }
 }
 
 /// Widest range string among the sections that will be displayed
-/// at a depth limit (pre-order, same walk as `render_sections`).
-/// The range column is padded to this width so the `|` separator
-/// aligns; the depth indent goes after the `|`, so it does not
-/// affect the range column.
+/// at a depth limit (pre-order, same walk as `render_sections`,
+/// following wrapper links). The range column is padded to this
+/// width so the `|` separator aligns; the depth indent goes after
+/// the `|`, so it does not affect the range column. A compressed
+/// row's range is its chain head's range, which can be wider than
+/// the rendered section's own range.
 fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
     let mut max = 0;
     let mut stack: Vec<(&Section, usize)> =
@@ -243,8 +303,13 @@ fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
         if d > depth_limit {
             continue;
         }
-        max = max.max(range_str(s).chars().count());
-        stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
+        let (cur, head) = resolve_link(s);
+        let (rs, re) = match head {
+            Some(h) => (h.start_line, h.end_line),
+            None => (cur.start_line, cur.end_line),
+        };
+        max = max.max(range_str(rs, re).chars().count());
+        stack.extend(cur.children.iter().rev().map(|c| (c, d + 1)));
     }
     max
 }
@@ -290,12 +355,26 @@ fn render_sections(
                 if d > depth_limit {
                     continue;
                 }
+                // Follow wrapper links: the rendered section shows
+                // at the chain head's depth, its description
+                // prefixed by the compressed path, and the row's
+                // range is the head's range.
+                let (cur, head) = resolve_link(s);
+                let prefix = chain_prefix(s, opts.sig_len);
+                let (rstart, rend) = match head {
+                    Some(h) => (h.start_line, h.end_line),
+                    None => (cur.start_line, cur.end_line),
+                };
                 let indent = "  ".repeat(d - 1);
-                let desc = truncate(&s.description, opts.sig_len);
-                let range = range_str(s);
+                let desc = if prefix.is_empty() {
+                    truncate(&cur.description, opts.sig_len)
+                } else {
+                    format!("{prefix} › {}", truncate(&cur.description, opts.sig_len))
+                };
+                let range = range_str(rstart, rend);
                 let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
                 let mut line = format!("{range_padded} | {indent}{desc}");
-                if let Some(c) = &s.comment {
+                if let Some(c) = &cur.comment {
                     line.push_str(&format!("   // {}", truncate(c, opts.comment_len)));
                 }
                 out.push_str(&line);
@@ -308,13 +387,13 @@ fn render_sections(
                 // under the section header.
                 let mut items: Vec<(usize, RenderItem<'_>)> = Vec::new();
                 if let Some(ctx) = inline {
-                    if let Some(lines) = ctx.by_section.get(&(s as *const Section)) {
+                    if let Some(lines) = ctx.by_section.get(&(cur as *const Section)) {
                         for l in lines {
                             items.push((l.line_no, RenderItem::CodeLine(l, d)));
                         }
                     }
                 }
-                for c in &s.children {
+                for c in &cur.children {
                     // Order a child by its own declaration line,
                     // not its range start: a child that folds the
                     // same header comment as its parent starts
@@ -397,8 +476,24 @@ fn prune_for_json(sections: &[Section], depth_used: usize) -> Vec<Section> {
     cloned
 }
 
+/// Plain kind for JSON output: a merged group's `kind (N items)`
+/// string is normalized to its base kind (`code (6 items)` ->
+/// `code`); the count lives in `members.len()`, not in the kind.
+/// Any other kind passes through unchanged.
+fn normalize_kind(kind: &str) -> &str {
+    if let Some(rest) = kind.strip_suffix(" items)") {
+        if let Some((base, count)) = rest.rsplit_once(" (") {
+            if !base.is_empty() && !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) {
+                return base;
+            }
+        }
+    }
+    kind
+}
+
 fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
-    json!({
+    let mut obj = json!({
+        "kind": normalize_kind(&s.kind),
         "description": s.description,
         "start_line": s.start_line,
         "end_line": s.end_line,
@@ -406,7 +501,20 @@ fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
         "synthetic": s.synthetic,
         "hidden_descendants": s.hidden_descendants,
         "children": children,
-    })
+    });
+    // Precise byte span (Check 2), when the producing tier knows
+    // it — the authoritative source span, unlike the display line
+    // range. Omitted when unknown.
+    if let Some(b) = s.start_byte {
+        obj["start_byte"] = json!(b);
+    }
+    if let Some(b) = s.end_byte {
+        obj["end_byte"] = json!(b);
+    }
+    if !s.members.is_empty() {
+        obj["members"] = json!(s.members);
+    }
+    obj
 }
 
 /// Build the JSON value for a section tree, bottom-up and
@@ -458,6 +566,21 @@ pub fn render_outline_json(
             .collect::<Vec<_>>(),
         "stats": outline.stats,
     });
+    // Degraded-parsing visibility (Check 3): the producing tier
+    // is in `tier`; a fallback reason, an unknown language, and
+    // the `degraded` flag say whether the structure may be
+    // incomplete. `degraded` is true when a fallback occurred or
+    // the parse left error regions. Omitted when the outline is
+    // not degraded, so ordinary output is unchanged.
+    if let Some(reason) = &outline.fallback_reason {
+        obj["fallback_reason"] = Value::String(reason.clone());
+    }
+    if outline.lang_unknown {
+        obj["lang_unknown"] = Value::Bool(true);
+    }
+    if outline.fallback_reason.is_some() || outline.stats.error_region_lines > 0 {
+        obj["degraded"] = Value::Bool(true);
+    }
     if let Some(note) = depth_note {
         obj["depth_note"] = Value::String(note);
     }
@@ -496,7 +619,7 @@ pub fn render_stats_total(stats: &Stats) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FileOutline, Section, Stats, Tier};
+    use crate::model::{FileOutline, Member, Section, Stats, Tier};
 
     fn sample_outline() -> FileOutline {
         let mut root = Section::new("fn", "fn main() {", 1, 10);
@@ -512,6 +635,8 @@ mod tests {
             hash: "9f3a1c".to_string(),
             sections,
             stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
         }
     }
 
@@ -534,11 +659,12 @@ mod tests {
         let r2 = render_outline_text(&o, &opts(2));
         // Depth 2: the nested section's range is flat (no indent
         // before it); the depth indent goes after the `|`, so the
-        // description is indented two spaces.
-        assert!(r2.text.contains("L2-3  |   let x = 1;"));
-        assert!(r2.text.contains("|   let x = 1;"));
-        assert!(!r2.text.contains("(+"));
-        assert!(!r2.text.contains("nested"));
+        // description is indented two spaces. The single-child
+        // `code` chain collapses (Round D): `let x = 1;` is a
+        // wrapper link, so its child `nested` shows at depth 2
+        // as a compressed path, not hidden until depth 3.
+        assert!(r2.text.contains("L2-3  |   let x = 1; › nested"));
+        assert!(!r2.text.contains("(+")); 
         let r3 = render_outline_text(&o, &opts(3));
         assert!(r3.text.contains("nested"));
         assert!(!r3.text.contains("(+"));
@@ -574,12 +700,49 @@ mod tests {
         assert_eq!(v["path"], "src/main.rs");
         assert_eq!(v["tier"], "generic");
         assert_eq!(v["hash"], "9f3a1c");
-        // No ids, no kind: sections are addressed by position and
-        // described by their source text, not a label.
+        // No ids: sections are addressed by position and described
+        // by their source text, not a label. Kind IS in JSON (Round
+        // A: restored, so consumers can tell a real `fn` from a
+        // `code` gap leaf); members are omitted when empty.
         assert!(v["sections"][0].get("id").is_none());
-        assert!(v["sections"][0].get("kind").is_none());
+        assert_eq!(v["sections"][0]["kind"], "fn");
+        assert_eq!(v["sections"][0]["children"][0]["kind"], "code");
+        assert!(v["sections"][0].get("members").is_none());
         assert_eq!(v["sections"][0]["description"], "fn main() {");
         assert_eq!(v["sections"][0]["children"][0]["description"], "let x = 1;");
+    }
+
+    #[test]
+    fn json_members_and_normalized_kind() {
+        // A merged `code (N items)` group: JSON carries the plain
+        // kind `code` (no count embedded) and the grouped items as
+        // `members`, so the count lives in `members.len()`.
+        let mut group = Section::new("code (2 items)", "let x = 1;", 1, 2);
+        group.members = vec![
+            Member { line: 1, text: "let x = 1;".to_string(), kind: "code".to_string() },
+            Member { line: 2, text: "let y = 2;".to_string(), kind: "code".to_string() },
+        ];
+        group.synthetic = true;
+        let o = FileOutline {
+            path: "x".to_string(),
+            lang: "text".to_string(),
+            total_lines: 2,
+            tier: Tier::Generic,
+            hash: "aaaaaa".to_string(),
+            sections: vec![group],
+            stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
+        };
+        let s = render_outline_json(&o, 1, 1, None);
+        let v: Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["sections"][0]["kind"], "code");
+        let members = v["sections"][0]["members"].as_array().expect("members array");
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["line"], 1);
+        assert_eq!(members[0]["text"], "let x = 1;");
+        assert_eq!(members[0]["kind"], "code");
+        assert_eq!(members[1]["line"], 2);
     }
 
     #[test]
@@ -594,6 +757,8 @@ mod tests {
             hash: "aaaaaa".to_string(),
             sections: vec![s],
             stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
         };
         let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None, show_comments: true });
         assert!(r.text.contains("你好世…"));
@@ -610,5 +775,127 @@ mod tests {
         assert!(line.contains("synthetic_gap=12.5%"));
         assert!(line.contains("sections=23"));
         assert!(line.contains("depths=[5,12,6]"));
+    }
+
+    // ---- Round D: compressed-path display for wrapper chains ----
+
+    /// Build a FileOutline from inline JS via tier 1 (wrappers on).
+    fn outline_from_js(src: &str) -> (FileOutline, Vec<String>) {
+        let o = crate::tier1::outline_treesitter(
+            src,
+            &crate::tier1::Tier1Options { lang: "javascript".to_string(), show_comments: true, ..Default::default() },
+        );
+        assert!(!o.fallback, "js must not fall back to generic");
+        let lines = crate::rules::normalize_lines(src);
+        let outline = FileOutline {
+            path: "sample.js".to_string(),
+            lang: "javascript".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Treesitter,
+            hash: "test".to_string(),
+            sections: o.sections,
+            stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
+        };
+        (outline, lines)
+    }
+
+    /// Build a FileOutline from inline YAML via tier 3.
+    fn outline_from_yaml(src: &str) -> (FileOutline, Vec<String>) {
+        let o = crate::tier3::outline_generic(
+            src,
+            &crate::tier3::Tier3Options { lang: "yaml".to_string(), show_comments: true, ..Default::default() },
+        );
+        let lines = crate::rules::normalize_lines(src);
+        let outline = FileOutline {
+            path: "sample.yml".to_string(),
+            lang: "yaml".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: "test".to_string(),
+            sections: o.sections,
+            stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
+        };
+        (outline, lines)
+    }
+
+    #[test]
+    fn text_compressed_path_collapses_wrapper_chains() {
+        // fs.js P3-1 shape: one splitRoot per branch. The `if`
+        // has two children (Windows fn + else wrapper), so it
+        // renders as its own row; the single-child `else` wrapper
+        // collapses into the POSIX fn's row at the same depth.
+        let src = "let splitRoot;\nif (isWindows) {\n  splitRoot = function splitRoot(str) {\n    return str;\n  };\n} else {\n  splitRoot = function splitRoot(str) {\n    return str;\n  };\n}\n";
+        let (o, _) = outline_from_js(src);
+        let r = render_outline_text(&o, &opts(2));
+        assert!(r.text.contains("if (isWindows) {"), "if row:\n{}", r.text);
+        assert!(
+            r.text.contains("} else { › splitRoot = function splitRoot(str) {"),
+            "compressed else row:\n{}",
+            r.text
+        );
+        assert_eq!(
+            r.text.matches("splitRoot = function splitRoot(str) {").count(),
+            2,
+            "both fns shown exactly once:\n{}",
+            r.text
+        );
+    }
+
+    #[test]
+    fn renderers_agree_on_parent_chains_for_if_chains() {
+        // Both renderers must show the same nesting: the POSIX
+        // splitRoot under the else, the Windows splitRoot directly
+        // under the if — each exactly once, no duplication or loss.
+        // (Exact title text may differ per renderer convention:
+        // the tree paraphrases `if` conditions, the text renderer
+        // uses the raw description.)
+        let src = "let splitRoot;\nif (isWindows) {\n  splitRoot = function splitRoot(str) {\n    return str;\n  };\n} else {\n  splitRoot = function splitRoot(str) {\n    return str;\n  };\n}\n";
+        let (o, lines) = outline_from_js(src);
+        let text = render_outline_text(&o, &opts(2)).text;
+        let tree = crate::tree::render_outline_tree(&o, &lines, &opts(2), None).text;
+        // Text: the POSIX fn is the compressed else row; the
+        // Windows fn is a plain row one level under the if.
+        assert!(text.contains("} else { › splitRoot = function splitRoot(str) {"), "text:\n{text}");
+        assert_eq!(text.matches("splitRoot = function splitRoot(str) {").count(), 2, "text:\n{text}");
+        // Tree: the POSIX fn is the compressed else leaf; the
+        // Windows fn is its sibling under the `isWindows` node.
+        assert!(tree.contains("else › splitRoot = function splitRoot(str) {"), "tree:\n{tree}");
+        assert_eq!(tree.matches("splitRoot = function splitRoot(str)").count(), 2, "tree:\n{tree}");
+        // Both agree the if is the parent: exactly one if-parent
+        // in each rendering.
+        assert_eq!(text.matches("if (isWindows) {").count(), 1, "text:\n{text}");
+        assert!(tree.contains("isWindows"), "tree:\n{tree}");
+    }
+
+    #[test]
+    fn text_compressed_path_for_minimal_yaml_chain() {
+        // Every link is single-child, so the whole chain collapses
+        // into one row at -d1 (the real docs.yml does not collapse
+        // this way: `docs` and `steps` have several children).
+        let src = "jobs:\n  docs:\n    steps:\n      - name: Generate docs\n        run: npm run docs\n";
+        let (o, _) = outline_from_yaml(src);
+        let r = render_outline_text(&o, &opts(1));
+        assert!(
+            r.text.contains("jobs: › docs: › steps: › - name: Generate docs › run: npm run docs"),
+            "compressed yaml chain:\n{}",
+            r.text
+        );
+        assert_eq!(r.text.lines().filter(|l| l.contains("jobs:")).count(), 1, "one row:\n{}", r.text);
+    }
+
+    #[test]
+    fn tree_compressed_path_for_minimal_yaml_chain() {
+        let src = "jobs:\n  docs:\n    steps:\n      - name: Generate docs\n        run: npm run docs\n";
+        let (o, lines) = outline_from_yaml(src);
+        let r = crate::tree::render_outline_tree(&o, &lines, &opts(1), None);
+        assert!(
+            r.text.contains("jobs: › docs: › steps: › - name: Generate docs › run: npm run docs"),
+            "compressed yaml chain:\n{}",
+            r.text
+        );
     }
 }

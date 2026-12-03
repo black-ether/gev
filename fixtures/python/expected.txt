@@ -2,13 +2,16 @@ fixtures/python/sample.py
 L1-2   | """Sample Python fixture for rrg tier-3 tests.
 L4-6   | Covers imports, module constants, a class with methods, and a free
 L8-10  | import os
-L12-13 | VERSION = "1.0.0"
+L12    | VERSION = "1.0.0"
+L13    | MAX_ITEMS = 100
 L16-30 | class Parser:
 L19-22 |   def __init__(self, src):
 L24-30 |   def next_token(self):
-L31-40 | def main():
+L26-27 |     if self.pos >= len(self.src):
+L33-40 | def main():
+L36-40 |   while True: › if tok is None:
 L43-44 | if __name__ == "__main__":
 L47-49 | def logged(fn):
-L50-55 | def greet(name):
-L56-63 | class Greeter:
+L52-55 | def greet(name):
+L58-63 | class Greeter:
 L62-63 |   def __init__(self, name):

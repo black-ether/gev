@@ -2,5 +2,6 @@ fixtures/scala/sample.scala
 L1-2   | package sample
 L4-18  | class Parser(src: String) {
 L8-17  |   def nextToken(): String = {
-L19-25 | object Main {
+L10-16 |     if (pos >= src.length) {
+L20-25 | object Main {
 L21-24 |   def main(args: Array[String]): Unit = {
