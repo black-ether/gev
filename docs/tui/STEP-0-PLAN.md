@@ -1,68 +1,88 @@
 # rrg TUI — Step 0 Plan: view-only, simple, clickable
 
-Status: **plan for review — no implementation yet.**
-Branch: `feature/tui-viewer`, based on `origin/fix/structural-reliability` @ `22e451e`
-(Hana's corrected structural parser line, fetched 2026-12-03).
+Status: **plan for review — no implementation yet.** Revised 2026-12-03 per
+Jojo's direction: colouring moved to Step 0.5; Step 0 is "make it work
+first"; the view runs **inline** (no new window, no full-screen takeover)
+and mirrors the **current CLI view** as closely as possible.
+Branch: `feature/tui-viewer`, based on `origin/fix/structural-reliability` @ `22e451e`.
 Working name for the binary: `rrg-view`.
 
 ## Goal
 
 Open one source file and see rrg's folded outline instead of the raw text:
 sections start collapsed, a click (or a key) expands a section to reveal its
-body lines and child sections, and expanded code is syntax-highlighted.
-Progressive disclosure as the primary reading mode — the outline *is* the
-document.
+body lines and child sections. Progressive disclosure as the primary reading
+mode — the outline *is* the document. Step 0 is plain text: structure and
+interaction only, no syntax colouring.
+
+## Display mode — inline, not full-screen
+
+The view must not start a new window or dominate the whole terminal screen.
+
+- **No alternate screen.** The viewer renders into an **inline viewport**
+  (ratatui's `Viewport::Inline`) anchored at the current cursor position,
+  inside the terminal's normal scrollback.
+- Height is content-adaptive: as tall as the visible rows need, up to a cap
+  (default: at most ~80% of the terminal height); longer content scrolls
+  inside the region.
+- On quit, the final frame stays in the scrollback above the shell prompt —
+  the session looks like the outline was printed there, because visually it
+  was. The user's scrollback and shell history are never wiped.
+
+## Look — as close to the current CLI view as possible
+
+The collapsed view must be the CLI's own output, made live:
+
+- Collapsed rows are **byte-identical to what `rrg <file>` prints today** —
+  same section numbers, indentation, header text and markers. Step 0's first
+  implementation task is to inventory the existing renderer's exact line
+  formats and reuse them (call the existing rendering code where it can be
+  reused; mirror it exactly where it can't), not to design a new look.
+- Expanded body lines follow the CLI's existing line-display format (the
+  `line` view's gutter/numbering conventions) so an expanded section reads
+  like something rrg already prints.
+- The only additions to the familiar output are interaction affordances that
+  don't change the text itself: the selected row is highlighted (reverse
+  video), and expanded/collapsed state is shown by the presence of body
+  lines plus the CLI's existing markers where it has them.
 
 ## Non-goals (Step 0)
 
+- No syntax colouring (Step 0.5).
 - No editing of any kind (double-click is reserved for a later step's edit
   mode; in Step 0 it behaves like a single click).
-- No file tree, no multiple files, no search, no configuration, no themes
-  beyond one default.
+- No file tree, no multiple files, no search, no configuration.
 - No changes to rrg's parser, Section model, renderer, or CLI.
 - No use of the extraction modules yet (Markdown/comment lenses are a
-  natural later step; the established decision to keep the representations
-  distinct is preserved by making the outline a pluggable provider behind
-  the view model, with rrg's native Section tree as the Step 0 provider).
+  natural later step; the representations stay distinct, with rrg's native
+  Section tree as the Step 0 outline provider behind the view model).
 
 ## Where the code lives
 
 A standalone crate in `tui/` with its own `Cargo.toml`, depending on the
-rrg library by path (`rrg = { path = ".." }`). It is **not** a workspace
-member and modifies **zero** pre-existing files: rrg's own build, binary,
-and dependency pins are untouched, and the prototype can be deleted by
-removing one directory.
-
-New dependencies (tui crate only, pinned exactly, following the repo's
-DECISION.md convention): `ratatui`, `crossterm`. Tree-sitter highlighting
-reuses the grammar crates rrg already pins, at the same versions.
+rrg library by path (`rrg = { path = ".." }`). Not a workspace member;
+**zero pre-existing files modified** — rrg's own build, binary, and
+dependency pins are untouched, and the prototype can be deleted by removing
+one directory. New dependencies (tui crate only, pinned exactly, following
+the repo's DECISION.md convention): `ratatui`, `crossterm`.
 
 ## Architecture
 
 Hand-rolled Elm-style loop on ratatui — a `Model`, an `update(msg)`
-function, and a `draw(frame)` function. No TUI framework dependency:
-the state is small enough that Bubble Tea-style architecture would buy
-little, and ratatui's immediate-mode rendering gives direct control over
-the visible-rows-only drawing this design relies on.
+function, and a `draw(frame)` function. No TUI framework dependency: the
+state is small, and ratatui's immediate-mode rendering gives direct control
+over visible-rows-only drawing.
 
-**View model.** Built from two inputs the library already produces:
-`&[Section]` (kind, description, `start_line`/`end_line`, `children`,
-`members`) and the file's source lines. A row is either a section header
-(depth + index path + expanded flag) or a body line (line number) of an
-expanded section. Fold state is a set of expanded index paths. The
-visible-row list is recomputed from the tree + fold state on every state
-change — cheap at these sizes, and it keeps exactly one source of truth.
+**View model.** Built from `&[Section]` (kind, description,
+`start_line`/`end_line`, `children`, `members`) plus the file's source
+lines. A row is either a section header (depth + index path + expanded
+flag) or a body line (line number) of an expanded section. Fold state is a
+set of expanded index paths; the visible-row list is recomputed from tree
++ fold state on every change — one source of truth, cheap at these sizes.
 
-**Rendering.** Only visible rows are drawn. Body lines are sliced from
-the in-memory file lines by the section's line range — Step 0 works
-entirely in line coordinates, so the open normalized-vs-original
-byte-coordinate question does not block it (no byte splicing happens in a
-viewer).
-
-**Highlighting.** Tree-sitter highlight queries for the file's language,
-applied to visible body lines only. Languages without an available
-highlight query fall back to plain text — highlighting is an enhancement,
-never a gate.
+**Coordinates.** Step 0 works entirely in line coordinates (body lines are
+sliced from the in-memory file lines by section line ranges), so the open
+normalized-vs-original byte-coordinate question does not block it.
 
 ## Interactions
 
@@ -70,47 +90,64 @@ never a gate.
 | --- | --- |
 | Click section header | Toggle expand/collapse |
 | Click body line | Move selection |
-| Mouse wheel | Scroll |
+| Mouse wheel | Scroll within the inline region |
 | ↑ / ↓ | Move selection |
 | Enter or → | Expand selected section |
 | ← | Collapse selected section |
 | PgUp / PgDn, g / G | Page / jump |
-| q | Quit (terminal always restored, including on error) |
+| q | Quit (final frame remains in scrollback; terminal state restored) |
 
 Every mouse action has a keyboard equivalent; nothing is mouse-only.
 
-## Acceptance criteria
+## Acceptance criteria (Step 0)
 
-1. `rrg-view <file>` opens the file collapsed to its top-level sections.
-2. Clicking (or Enter on) a section expands it in place: body lines and
-   child section headers appear, in source order, with correct line
-   numbers.
-3. Expanded code is syntax-highlighted for languages with highlight
-   queries (at minimum Rust, Go, Python, PowerShell-via-lexer where
-   available); other files render plainly without error.
-4. Wheel and keyboard scrolling work on a file much larger than the
-   screen (test: pp.ps1, ~3,000 lines).
-5. Quit restores the terminal cleanly (no raw-mode residue) on both the
-   happy path and an induced error.
-6. The row-model (tree + fold state → visible rows) is covered by unit
-   tests that run without a terminal.
+1. `rrg-view <file>` runs **inline**: no alternate screen, no window; after
+   quitting, the shell prompt returns below the final frame and prior
+   scrollback is intact.
+2. The collapsed view's rows are **byte-identical** to the current CLI's
+   output for the same file (diff-tested against `rrg <file>`).
+3. Clicking (or Enter on) a section expands it in place: body lines and
+   child headers appear in source order with the CLI's line-number format.
+4. Region height adapts to content up to the cap; wheel and keyboard
+   scrolling work on a file much larger than the region (test: pp.ps1,
+   ~3,000 lines).
+5. Quit restores the terminal cleanly on both the happy path and an
+   induced error.
+6. The row model (tree + fold state → visible rows) and the CLI-parity
+   formatting are covered by unit tests that run without a terminal.
+
+## Step 0.5 — colouring (separate, after Step 0 works)
+
+Syntax highlighting of the visible body lines, inside the same inline
+view: tree-sitter highlight queries for the file's language, reusing the
+grammar crates rrg already pins at the same versions; only visible rows
+are highlighted; languages without an available query fall back to the
+Step 0 plain rendering. One default colour scheme. Acceptance: Step 0's
+criteria unchanged, plus highlighted rendering for at least Rust, Go,
+Python (and PowerShell where the query situation allows), verified by
+snapshot tests of styled spans for fixture files.
 
 ## Risks and unknowns
 
-- Highlight-query availability varies across the pinned grammar crates;
-  the per-language fallback above absorbs this, but the exact Step 0
-  language set will be confirmed at implementation start.
-- Mouse behaviour under tmux and Windows Terminal is terminal-dependent;
-  the keyboard path is the guarantee, and a manual check on Jojo's
-  Windows machine is part of acceptance for the clickable requirement.
+- Inline-viewport mouse handling is the least standardised part: click and
+  wheel events inside the region are reported by crossterm, but behaviour
+  under tmux and Windows Terminal varies — the keyboard path is the
+  guarantee, and a manual check on Jojo's Windows machine is part of
+  acceptance for the clickable requirement.
+- Reusing the CLI's exact line formats may require small refactors *inside
+  the tui crate* (copying format logic) if the library doesn't expose the
+  renderer's pieces — the parity diff test (criterion 2) is what keeps
+  this honest either way. If parity proves impossible without touching the
+  existing renderer, that gets reported before any existing file is
+  modified.
 - Very large files: rendering is bounded by visible rows; parse cost is
-  rrg's existing cost and already measured acceptable.
+  rrg's existing, already-measured cost.
 
 ## Size estimate
 
-Roughly 600–900 lines including tests (estimate, not a commitment):
-~150 view model, ~200 rendering, ~150 event handling, rest tests and
-plumbing.
+Step 0: roughly 450–700 lines including tests (estimate, not a
+commitment) — smaller than the original sketch because colouring moved
+out. Step 0.5 estimated separately when Step 0 lands.
 
 ## Later steps (not this plan)
 
