@@ -1,5 +1,5 @@
 fixtures/lua/sample.lua
 L1-2   | local Parser = {}
 L4-8   | function Parser.new(src)
-L9-18  | function Parser:next_token()
-L19-23 | local function double(n)
+L10-18 | function Parser:next_token()
+L20-23 | local function double(n)

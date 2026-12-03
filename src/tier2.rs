@@ -1733,6 +1733,12 @@ fn gap_comment_line(
     lexed: &Lexed,
     profile: &CompiledProfile,
 ) -> bool {
+    // A shebang line is code, not a comment (same convention as
+    // `gap_leaf`'s description search, which never describes a
+    // section with a `#!` line).
+    if lines[n - 1].trim_start().starts_with("#!") {
+        return false;
+    }
     if crate::rules::is_comment_line(&lines[n - 1], lang) {
         return true;
     }
@@ -1852,14 +1858,37 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     for mut s in sections {
         if s.start_line > cursor {
             if !opts.show_comments && !gap_has_code(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, profile) {
-                // Comment-only gap: fold it into this section as
-                // header lines instead of a `comment` section, so
-                // the lines stay covered (partition rule) without
-                // appearing in the outline.
-                let first = (cursor..s.start_line)
-                    .find(|&n| !is_blank(&lines[n - 1]))
-                    .unwrap_or(cursor);
-                s.start_line = first;
+                // Comment-only (or blank-only) gap: fold it into a
+                // neighbouring section instead of a `comment`
+                // section, so the lines stay covered (partition
+                // rule) without appearing in the outline. A
+                // blank-only gap folds nowhere: the section keeps
+                // its own start line (a blank line is not a header
+                // line). A comment run adjacent to the previous
+                // section's end and separated by a blank from this
+                // section folds into the previous section as
+                // trailer lines; every other comment-only gap folds
+                // into this section (the separator case stays folded
+                // forward).
+                if let Some(first) =
+                    (cursor..s.start_line).find(|&n| !is_blank(&lines[n - 1]))
+                {
+                    let last = (cursor..s.start_line)
+                        .rev()
+                        .find(|&n| !is_blank(&lines[n - 1]))
+                        .unwrap();
+                    let adj_prev =
+                        out.last().map(|p| p.end_line + 1 == first).unwrap_or(false);
+                    let adj_next = last + 1 == s.start_line;
+                    if adj_prev && !adj_next {
+                        if let Some(prev) = out.last_mut() {
+                            prev.end_line = last;
+                        }
+                    } else {
+                        s.start_line = first;
+                    }
+                }
+                // else: blank-only gap — leave the start alone.
             } else {
                 out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile));
             }
@@ -1870,13 +1899,27 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     if cursor <= total {
         if !opts.show_comments && !gap_has_code(&lines, cursor, total, &opts.lang, &lexed, profile) {
             // Trailing comment-only gap: fold it into the last
-            // section as trailer lines. (If the file has no sections
-            // at all — only comments — there is nothing to fold into
-            // and the outline is empty.)
-            if let Some(last) = out.last_mut() {
-                if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
-                    last.end_line = n;
+            // section as trailer lines ONLY when it is contiguous
+            // with the section (no blank line between the section
+            // end and the first comment line). A separated trailing
+            // comment is its own `comment` leaf instead (gap leaves
+            // with comments shown, so the lines stay covered).
+            // (If the file has no sections at all — only comments —
+            // there is nothing to fold into, and the gap leaves are
+            // the outline.)
+            let first = (cursor..=total).find(|&n| !is_blank(&lines[n - 1]));
+            let contiguous = match (first, out.last()) {
+                (Some(f), Some(last)) => f == last.end_line + 1,
+                _ => false,
+            };
+            if contiguous {
+                if let Some(last) = out.last_mut() {
+                    if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
+                        last.end_line = n;
+                    }
                 }
+            } else {
+                out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, true, profile));
             }
         } else {
             out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile));
@@ -2405,6 +2448,153 @@ pattern = '^\s*\}\s*else\s*\{'
         let code = flat.iter().find(|s| s.kind == "code").expect("code leaf");
         assert_eq!(code.start_line, 1, "code leaf covers the whole header block");
         assert_eq!(code.description, "[CmdletBinding()]");
+    }
+
+    // -----------------------------------------------------------------
+    // Round B: gap/fill overhaul — fold fixes (ASSUMPTIONS item 107).
+    // Mirrors of the tier1 fold tests, on the PowerShell profile.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn blank_gap_does_not_extend_section_start() {
+        // P1-6 / R16 (tier2 mirror): blank lines between two
+        // functions must not extend the second function's start
+        // onto the preceding blank line.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n\n\nfunction B {\n    Write-Host b\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let b = flat.iter().find(|s| s.description == "function B {").expect("function B");
+        assert_eq!(b.start_line, 6, "function B must start on its own line");
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 3));
+    }
+
+    #[test]
+    fn trailing_comments_do_not_extend_section_end() {
+        // P1-3 (tier2 mirror): trailing comments separated from the
+        // last section by a blank line are their own `comment` leaf.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n\n# trailing note\n# more notes\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 3), "trailing comments must not extend the fn");
+        let comment = flat.iter().find(|s| s.kind == "comment").expect("trailing comment leaf");
+        assert_eq!((comment.start_line, comment.end_line), (5, 6));
+    }
+
+    #[test]
+    fn contiguous_trailing_comment_still_folds_into_section() {
+        // Mirror: no blank line, so the trailing comment still
+        // folds into the section as trailer lines.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n# trailing note\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 4));
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment section when contiguous");
+    }
+
+    #[test]
+    fn shebang_counts_as_code_not_comment() {
+        // A shebang line is code, not a comment: it must not be
+        // folded into the following section as a header line.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "#!/usr/bin/env pwsh\n\nfunction A {\n    Write-Host a\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!(a.start_line, 3, "function A must not absorb the shebang as a header line");
+        assert!(
+            flat.iter().any(|s| s.start_line == 1 && s.end_line == 1),
+            "shebang leaf must exist: {:?}",
+            flat.iter().map(|s| (s.kind.as_str(), s.start_line, s.end_line)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn comment_gap_adjacent_to_previous_folds_into_previous() {
+        // P4-6 (tier2 mirror): a comment adjacent to the previous
+        // section's end and separated by a blank from the next
+        // folds into the previous as trailer lines.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n# trailing note\n\nfunction B {\n    Write-Host b\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 4), "trailing comment folds into function A");
+        let b = flat.iter().find(|s| s.description == "function B {").expect("function B");
+        assert_eq!(b.start_line, 6, "function B must not absorb the comment above the blank");
+    }
+
+    #[test]
+    fn comment_gap_adjacent_to_next_folds_into_next() {
+        // Mirror: separated from the previous by a blank, adjacent
+        // to the next — the comment folds into the next section.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n\n# doc for B\nfunction B {\n    Write-Host b\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 3));
+        let b = flat.iter().find(|s| s.description == "function B {").expect("function B");
+        assert_eq!(b.start_line, 5, "doc comment folds into function B");
     }
 
     #[test]

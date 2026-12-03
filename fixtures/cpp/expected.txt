@@ -1,6 +1,6 @@
 fixtures/cpp/sample.cpp
 L1-3   | #include <string>
-L4-31  | namespace sample {
+L5-31  | namespace sample {
 L7-24  |   class Parser {
 L10-11 |     explicit Parser(std::string src)
 L13-19 |     std::string next_token() {

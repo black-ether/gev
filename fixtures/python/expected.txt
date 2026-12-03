@@ -6,9 +6,9 @@ L12-13 | VERSION = "1.0.0"
 L16-30 | class Parser:
 L19-22 |   def __init__(self, src):
 L24-30 |   def next_token(self):
-L31-40 | def main():
+L33-40 | def main():
 L43-44 | if __name__ == "__main__":
 L47-49 | def logged(fn):
-L50-55 | def greet(name):
-L56-63 | class Greeter:
+L52-55 | def greet(name):
+L58-63 | class Greeter:
 L62-63 |   def __init__(self, name):

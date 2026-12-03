@@ -684,7 +684,7 @@ fn line_single_shows_only_the_target_line() {
     // the target shows.
     assert!(out.lines().next().unwrap().ends_with("a.rs"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
-    assert!(out.contains("L6-9 | fn beta()"), "{out}");
+    assert!(out.contains("L7-9 | fn beta()"), "{out}");
     assert!(out.contains("3 >       let a = 1;"), "{out}");
     assert!(!out.contains("  1 |"), "{out}");
     assert!(!out.contains("  2 |"), "{out}");
@@ -753,7 +753,10 @@ fn find_regex_literal_folder_and_no_match() {
     assert!(out.contains("sub/a.py"), "{out}");
     assert!(out.contains("L1-2 | def foo():"), "{out}");
     assert!(out.contains("1 >   def foo():"), "{out}");
-    assert!(out.contains("L3-5 | def bar():"), "{out}");
+    // `def bar()` starts on its own line (L4), not the blank line
+    // above it (Round B fold fix: blank-only gaps do not extend a
+    // section's start).
+    assert!(out.contains("L4-5 | def bar():"), "{out}");
     assert!(out.contains("4 >   def bar():"), "{out}");
     assert!(out.contains("sub/b.py"), "{out}");
     assert!(out.contains("L1-2 | x = 1"), "{out}");
@@ -832,7 +835,7 @@ fn line_outline_flags_work_after_subcommand() {
     // `beta` child folded at depth 1 as its own line).
     let o = run(&["line", "1", f.to_str().unwrap(), "-d", "2"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("L6-9 | fn beta()"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("L7-9 | fn beta()"), "{}", stdout(&o));
 }
 
 #[test]

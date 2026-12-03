@@ -1293,14 +1293,37 @@ fn fill_top_level(
     for mut s in sections {
         if s.start_line > cursor {
             if !show_comments && !gap_has_code(lines, cursor, s.start_line - 1, lang, comments) {
-                // Comment-only gap: fold it into this section as
-                // header lines instead of a `comment` section, so
-                // the lines stay covered (partition rule) without
-                // appearing in the outline.
-                let first = (cursor..s.start_line)
-                    .find(|&n| !is_blank(&lines[n - 1]))
-                    .unwrap_or(cursor);
-                s.start_line = first;
+                // Comment-only (or blank-only) gap: fold it into a
+                // neighbouring section instead of a `comment`
+                // section, so the lines stay covered (partition
+                // rule) without appearing in the outline. A
+                // blank-only gap folds nowhere: the section keeps
+                // its own start line (a blank line is not a header
+                // line). A comment run adjacent to the previous
+                // section's end and separated by a blank from this
+                // section folds into the previous section as
+                // trailer lines; every other comment-only gap folds
+                // into this section (the separator case stays folded
+                // forward).
+                if let Some(first) =
+                    (cursor..s.start_line).find(|&n| !is_blank(&lines[n - 1]))
+                {
+                    let last = (cursor..s.start_line)
+                        .rev()
+                        .find(|&n| !is_blank(&lines[n - 1]))
+                        .unwrap();
+                    let adj_prev =
+                        out.last().map(|p| p.end_line + 1 == first).unwrap_or(false);
+                    let adj_next = last + 1 == s.start_line;
+                    if adj_prev && !adj_next {
+                        if let Some(prev) = out.last_mut() {
+                            prev.end_line = last;
+                        }
+                    } else {
+                        s.start_line = first;
+                    }
+                }
+                // else: blank-only gap — leave the start alone.
             } else {
                 out.extend(gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, show_comments, comments));
             }
@@ -1311,13 +1334,27 @@ fn fill_top_level(
     if cursor <= total {
         if !show_comments && !gap_has_code(lines, cursor, total, lang, comments) {
             // Trailing comment-only gap: fold it into the last
-            // section as trailer lines. (If the file has no sections
-            // at all — only comments — there is nothing to fold into
-            // and the outline is empty.)
-            if let Some(last) = out.last_mut() {
-                if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
-                    last.end_line = n;
+            // section as trailer lines ONLY when it is contiguous
+            // with the section (no blank line between the section
+            // end and the first comment line). A separated trailing
+            // comment is its own `comment` leaf instead (gap leaves
+            // with comments shown, so the lines stay covered).
+            // (If the file has no sections at all — only comments —
+            // there is nothing to fold into, and the gap leaves are
+            // the outline.)
+            let first = (cursor..=total).find(|&n| !is_blank(&lines[n - 1]));
+            let contiguous = match (first, out.last()) {
+                (Some(f), Some(last)) => f == last.end_line + 1,
+                _ => false,
+            };
+            if contiguous {
+                if let Some(last) = out.last_mut() {
+                    if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
+                        last.end_line = n;
+                    }
                 }
+            } else {
+                out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, true, comments));
             }
         } else {
             out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, show_comments, comments));
@@ -1462,6 +1499,12 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[
 /// the comment node's own text, so a code line carrying a trailing
 /// comment is not comment-only).
 fn gap_comment_line(n: usize, lines: &[String], lang: &str, comments: &[CommentNode]) -> bool {
+    // A shebang line is code, not a comment (same convention as
+    // `gap_leaf`'s description search, which never describes a
+    // section with a `#!` line).
+    if lines[n - 1].trim_start().starts_with("#!") {
+        return false;
+    }
     if crate::rules::is_comment_line(&lines[n - 1], lang) {
         return true;
     }
@@ -1972,6 +2015,111 @@ mod tests {
         assert!(flat.iter().all(|s| s.comment.is_none()), "no annotations");
         let b = flat.iter().find(|s| s.description == "fn b() {").expect("fn b");
         assert_eq!(b.start_line, 5, "fn b covers the separator as a header line");
+    }
+
+    // -----------------------------------------------------------------
+    // Round B: gap/fill overhaul — fold fixes (ASSUMPTIONS item 107).
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn blank_gap_does_not_extend_section_start() {
+        // P1-6 / R16: a section separated from the previous one by
+        // blank lines only must start on its own declaration line,
+        // not on the preceding blank line (the old fold used the
+        // blank line itself as the start when the gap held no
+        // non-blank line).
+        let src = "fn a() {\n    x();\n}\n\n\nfn b() {\n    y();\n}\n";
+        let o = outline_treesitter(src, &Tier1Options { show_comments: false, ..opts("rust") });
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let b = flat.iter().find(|s| s.description == "fn b() {").expect("fn b");
+        assert_eq!(b.start_line, 6, "fn b must start on its own line, not the blank line above");
+        let a = flat.iter().find(|s| s.description == "fn a() {").expect("fn a");
+        assert_eq!((a.start_line, a.end_line), (1, 3));
+    }
+
+    #[test]
+    fn trailing_comments_do_not_extend_section_end() {
+        // P1-3: trailing commented-out code separated from the last
+        // section by a blank line must not be folded into that
+        // section — it is its own `comment` leaf instead.
+        let src = "fn a() {\n    x();\n}\n\n// commented-out test code\n// var numbers = [1, 2, 3]\n// debugPrint(numbers)\n";
+        let o = outline_treesitter(src, &Tier1Options { show_comments: false, ..opts("rust") });
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let a = flat.iter().find(|s| s.description == "fn a() {").expect("fn a");
+        assert_eq!((a.start_line, a.end_line), (1, 3), "trailing comments must not extend the fn");
+        let comment = flat.iter().find(|s| s.kind == "comment").expect("trailing comment leaf");
+        assert_eq!((comment.start_line, comment.end_line), (5, 7));
+    }
+
+    #[test]
+    fn contiguous_trailing_comment_still_folds_into_section() {
+        // The mirror of the P1-3 case: with no blank line between
+        // the section end and the trailing comment, the comment is
+        // contiguous and still folds in as trailer lines.
+        let src = "fn a() {\n    x();\n}\n// trailing note\n";
+        let o = outline_treesitter(src, &Tier1Options { show_comments: false, ..opts("rust") });
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let a = flat.iter().find(|s| s.description == "fn a() {").expect("fn a");
+        assert_eq!((a.start_line, a.end_line), (1, 4));
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment section when contiguous");
+    }
+
+    #[test]
+    fn shebang_counts_as_code_not_comment() {
+        // A shebang line is code, not a comment: it must not be
+        // folded into the following section as a header line.
+        let src = "#!/usr/bin/env python3\n\ndef f():\n    pass\n";
+        let o = outline_treesitter(src, &Tier1Options { show_comments: false, ..opts("python") });
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let f = flat.iter().find(|s| s.kind == "fn").expect("fn");
+        assert_eq!(f.start_line, 3, "fn must not absorb the shebang as a header line");
+        let leaf = flat
+            .iter()
+            .find(|s| s.start_line == 1 && s.end_line == 1)
+            .expect("shebang leaf");
+        assert_eq!(leaf.start_line, 1);
+    }
+
+    #[test]
+    fn comment_gap_adjacent_to_previous_folds_into_previous() {
+        // P4-6: a comment adjacent to the previous section's end
+        // and separated by a blank from the next folds into the
+        // previous as trailer lines, not into the next as a header
+        // line (the Haskell `main` case: the trailing comment of
+        // `quicksort`'s last clause was attributed to `main`).
+        let src = "fn a() {\n    x();\n}\n// trailing note\n\nfn b() {\n    y();\n}\n";
+        let o = outline_treesitter(src, &Tier1Options { show_comments: false, ..opts("rust") });
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let a = flat.iter().find(|s| s.description == "fn a() {").expect("fn a");
+        assert_eq!((a.start_line, a.end_line), (1, 4), "trailing comment folds into fn a");
+        let b = flat.iter().find(|s| s.description == "fn b() {").expect("fn b");
+        assert_eq!(b.start_line, 6, "fn b must not absorb the comment above the blank");
+    }
+
+    #[test]
+    fn comment_gap_adjacent_to_next_folds_into_next() {
+        // The mirror case: separated from the previous by a blank,
+        // adjacent to the next — the comment folds into the next
+        // section (unchanged behaviour).
+        let src = "fn a() {\n    x();\n}\n\n// doc for b\nfn b() {\n    y();\n}\n";
+        let o = outline_treesitter(src, &Tier1Options { show_comments: false, ..opts("rust") });
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let a = flat.iter().find(|s| s.description == "fn a() {").expect("fn a");
+        assert_eq!((a.start_line, a.end_line), (1, 3));
+        let b = flat.iter().find(|s| s.description == "fn b() {").expect("fn b");
+        assert_eq!(b.start_line, 5, "doc comment folds into fn b");
     }
 
     // -----------------------------------------------------------------
