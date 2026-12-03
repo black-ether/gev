@@ -1,0 +1,442 @@
+/home/hatch/workspace/rrg/.tmp/fetch/powerpath/pp.ps1  yaml  2566L  tier=generic  @a9bda9
+[1] text <#                                   L1-3 (+1)
+[3] text Copyright 2025 Black-Ether (JoJo)    L5
+[4] code Licensed under the Apache License, Version 2.0 (the "License"); L7-9
+[5] text http://www.apache.org/licenses/LICENSE-2.0 L11
+[6] text Unless required by applicable law or agreed to in writing, software L13-17
+[7] code [CmdletBinding(DefaultParameterSetName = 'Default')] L18-20   // > T1|0.1 Parameter Definition
+[8] text param(                               L21-33 (+1)
+[10] code [Parameter(Mandatory = $false, Position = 1, ParameterSetName = 'AddDefault')] L35-38   // --- Add/Set Command ---
+[11] code [Parameter(Mandatory = $true, ParameterSetName = 'Set')] L40-42
+[12] code [Parameter(Mandatory = $true, ParameterSetName = 'AddCommand')][Alias('c')][scriptblock]$CommandScri… L44
+[13] code [Parameter(Mandatory = $false, ParameterSetName = 'AddCommand')] L46-49
+[14] code [Parameter(Mandatory = $true, Position = 1, ParameterSetName = 'Remove')] L51-54   // --- Rename/Remove Command ---
+[15] code [Parameter(Mandatory = $false, ParameterSetName = 'List')][Alias('a')][switch]$All, L56-60   // --- List Command ---
+[16] code [Parameter(Mandatory = $false, ParameterSetName = 'RunCommand')][ValidateNotNullOrEmpty()][Alias('cm… L62-64   // --- Run Command ---
+[17] code [Parameter(Mandatory = $false, ParameterSetName = 'RunCommand')][Alias('b')][switch]$BreakOnError, L66-70
+[18] code [Parameter(Mandatory = $true, ParameterSetName = 'HelpSwitch')][Alias('h')][switch]$Help, L72-73   // --- Help Command ---
+[19] code [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs L75-76   // --- Remaining Arguments ---
+[20] text )                                   L77
+[21] text Write-Debug "DEBUG Post-Param: Set=[$($PSCmdlet.ParameterSetName)]" L79-81
+[22] comment region T1|0.2 Initial Setup      L83
+[23] code $helpModuleDir = Join-Path -Path $PSScriptRoot -ChildPath 'Lib\help' L85-91   // 1.
+[24] code . (Join-Path -Path $PSScriptRoot -ChildPath 'pp_globals.ps1') L93-96   // 2.
+[25] comment endregion                        L98
+[26] comment region T1|0.3 Configuration      L100
+[27] code $configFileName = "pp_settings.json" L102-108   // 0.1| Set Configuration Variables
+[28] code $configFilePath = if (Test-Path $scriptConfPath) { L110-112 (+1)   // 0.2 Check for Configuration File |(Validation)
+[30] code } elseif (Test-Path $currentDirConfPath) { L113-114 (+1)
+[32] code } else {                            L115-118 (+1)
+[34] code $defaultConfig = [PSCustomObject]@{ L119-129 (+3)   // Prepare Default Configuration Object |(Setup)#Config
+[38] code if ($configFilePath -and (Test-Path $configFilePath)) { L130-150 (+9)   // 0.3| Set Configuration
+[48] comment endregion                        L151
+[49] code if ($PSCmdlet.ParameterSetName -eq 'HelpSwitch') { L153-162 (+4)   // region T1|1 Parameter Handling
+[54] code if ($PSCmdlet.ParameterSetName -eq 'Default' -and -not $PSBoundParameters.ContainsKey('Command')) { L163-166 (+1)
+[56] code if ($PSBoundParameters.ContainsKey('Command') -and $Command -eq 'ls') { L167-169 (+1)
+[58] code if (-not (Test-Path variable:global:PowerPathSizeCache)) { L170-173 (+1)
+[60] code if ($Command -eq 'Add' -and $PSCmdlet.ParameterSetName -eq 'AddCommand') { L174-184 (+5)
+[66] code if (($Command -in 'add', 'remove', 'rename') -and (-not ($env:PP_IS_NESTED_RUN -eq 'true'))) { L185-188 (+1)
+[68] comment endregion                        L189
+[69] code switch ($Command.ToLower()) {       L191-198 (+2)   // T1|2 Main Command Processing
+[72] code $resolvedPathToAdd = $null          L200-202
+[73] code if ($PSCmdlet.ParameterSetName -eq 'AddCommand') { L203-229 (+12)   // region T2-)H1Aa-) Command Adding Logic
+[86] code $commandContentString = $commandScriptBlock.ToString() L231-232   // 2| Prepare command record object (Index starts at 0 temporarily)
+[87] code $commandRecord = [PSCustomObject]@{ L233-237 (+1)
+[89] code $fileExists = Test-Path $targetCommandFile L239-241   // 3| Write record to CSV
+[90] code if (-not $fileExists) {             L243-248 (+1)
+[92] code } else {                            L250-295 (+21)
+[114] code $groupMsg = if ($groupNameForMsg) { " to group '$groupNameForMsg'" } else { "" } L296-300   // 4| Report save result (masking path)
+[115] code if (-not [string]::IsNullOrEmpty($userHome)) { L301-303 (+1)
+[117] code $actionVerb = if ($wasOverwrite) { "Overwritten" } else { "Saved" } L304-305
+[118] code } catch {                          L306-308 (+1)
+[120] code } elseif ($PSCmdlet.ParameterSetName -eq 'Default' -or $PSCmdlet.ParameterSetName -eq 'AddDefault' -… L309-311   // endregion region Ab: Add Path Mapping (via -Path and optionally -Name/-Group) (E…
+[121] code if ($PSCmdlet.ParameterSetName -eq 'AddDefault' -and L313-328 (+3)   // region (a1) Determine/Validate Path and Custom Name (Setup/Validation) 1.
+[125] code } else {                           L329-359 (+17)
+[143] comment endregion (a1) Determine/Validate Path and Custom Name (Setup/Validation) L360
+[144] code $potentialVarNameInfo = Get-PowerPathVariableInfo -Path $resolvedPathToAdd -PathIndex 999 -CustomNam… L362-365   // region (b1) Check for Potential Variable Name Conflicts (Validation) 1.
+[145] code if ($potentialVarName) {           L366-373 (+3)   // 2.
+[149] comment endregion (b1) Check for Potential Variable Name Conflicts (Validation) L374
+[150] code if ($PSBoundParameters.ContainsKey('Group')) { L376-381 (+1)   // region (c1) Load or Initialize Mappings List (Setup) 1.
+[152] code } else {                           L382-390 (+4)
+[157] code if (-not $mappings) { $mappings = [System.Collections.Generic.List[object]]::new() } L391-392   // 2.
+[158] code if (-not ($mappings -is [System.Collections.Generic.List[object]])) { L393-395 (+1)
+[160] comment endregion (c1) Load or Initialize Mappings List (Setup) L396
+[161] code $existingMappingIndex = $mappings.FindIndex({$_.Path -eq $resolvedPathToAdd}) L398-401   // region (d1) Check for Existing Mapping (Validation) 1.
+[162] code if ($existingMappingIndex -eq -1) { L403-412 (+3)   // region (e1) Add New Path Mapping (if not existing) (Execution)
+[166] code $reindexedMappings = [System.Collections.Generic.List[object]]::new() L414-416   // 1.2 Re-index mappings list after sorting (Execution).
+[167] code foreach ($mapping in ($mappings | Sort-Object Path)) { L417-425 (+3)   // Sort by Path to ensure stable indexing
+[171] text Set-PowerPathList -reindexedMappings $reindexedMappings -targetDataFile $targetDataFile -Group:$PSBo… L427-428   // 1.3 Save updated mappings list to file (Execution).
+[172] code $groupMsg = if ($PSBoundParameters.ContainsKey('Group')) { " to group '$Group'" } else { " to your s… L430-431   // 1.4 Report successful addition (masking paths) (Egress).
+[173] code $pathDesc = if ($isReinterpretingPathAsName) { "(Current Directory)" } else { L432-436 (+1)
+[175] code $nameMsg = if ($customNameToStore) { " with name '$customNameToStore'" } else { "" } L437-441
+[176] code } catch {                          L443-447 (+2)   // 1.5 Handle errors during add/save process (Error Handling).
+[179] comment endregion (e1) Add New Path Mapping (if not existing) (Execution) L448
+[180] code } else {                           L450-458 (+1)   // region (f1) Handle Existing Path Mapping (if existing) (Execution/Validation)
+[182] code $nameProvided = $PSBoundParameters.ContainsKey('Name') -or $isReinterpretingPathAsName # Was a name … L460-461   // 1.2 Check if name update is required (Validation).
+[183] code if ($nameProvided -and $existingMapping.CustomName -ne $customNameToStore) { L462-465 (+1)
+[185] code $reindexedMappings = [System.Collections.Generic.List[object]]::new() L467-469   // Re-index needed to maintain sorted order consistency, even if only name changed
+[186] code foreach ($mapping in ($mappings | Sort-Object Path)) { L470-477 (+3)
+[190] text Set-PowerPathList -reindexedMappings $reindexedMappings -targetDataFile $targetDataFile -Group:$PSBo… L478-479   // Save the updated list
+[191] code } else {                           L480-484 (+1)
+[193] comment endregion (f1) Handle Existing Path Mapping (if existing) (Execution/Validation) L485
+[194] comment endregion ADD CASE              L487
+[195] code } else {                           L489-492 (+1)   // Mode: Handle Unrecognized Parameter Set (Error Handling)
+[197] text break                              L493
+[198] code }                                  L494-495   // endregion i.
+[199] code 'list' {                           L496-501 (+1)
+[201] code if ($PSBoundParameters.ContainsKey('CommandGroupFilter')) { L503-522 (+7)
+[209] code } else {                           L523-527 (+2)
+[212] code if ($null -eq $foundFiles -or $foundFiles.Count -eq 0) { L529-533 (+1)
+[214] code foreach ($fileItem in $foundFiles) { # Use different loop variable name L535-542 (+4)   // Add all found FileInfo objects to the list
+[219] text Write-Debug "Found $($filesToProcess.Count) potential command files (All)." L543
+[220] code } else {                           L545-549 (+1)
+[222] code if (-not ([string]::IsNullOrWhiteSpace($defaultFilePath))) { L551-563 (+7)
+[230] code } else {                           L564-569 (+1)
+[232] code if ($filesToProcess.Count -eq 0) { L570-575 (+1)
+[234] code $processedCommandData = [System.Collections.Generic.List[object]]::new() L578-580
+[235] code foreach ($fileInfo in $filesToProcess) { L582-585 (+1)   // Loop through all the files identified earlier (either all CSVs or just the speci…
+[237] code if ($fileInfo.Length -eq 0) {      L587-591 (+1)   // Skip empty files before trying to import to avoid errors
+[239] code $commandDataRaw = $null # Reset for each file L593
+[240] code try {                              L594-597 (+1)
+[242] code if ($null -eq $commandDataRaw) {   L599-603 (+1)   // Check if import resulted in null/empty (e.g., only headers)
+[244] text $processedFilePaths.Add($currentFilePath) L605-606   // If we successfully imported data, add this file's path to our list of processed …
+[245] code } catch {                          L608-612 (+1)
+[247] code foreach ($row in @($commandDataRaw)) { L614-620 (+3)   // Ensure iteration works correctly even if CSV has only one data row
+[251] code $objectProperties = @{             L622-629 (+1)   // Create the command object, add the sequential index and the SourceFile
+[253] code if ($props -contains 'Condition') { L630-637 (+3)   // 2.
+[257] code $commandObject = [PSCustomObject]$objectProperties L638-639   // 3.
+[258] text $processedCommandData.Add($commandObject) L641-642   // 4.
+[259] text $currentIndex++                    L644-645   // 5.
+[260] code } else {                           L646-654 (+1)
+[262] code if ($processedCommandData.Count -eq 0) { L656-666 (+1)   // --- Check if *any* valid commands were found across all processed files ---
+[264] code $global:LastListedPaths = $processedCommandData L668-675   // --- Update Global Variables --- Store the accumulated, indexed list (now includi…
+[265] comment 4. Format and Display Commands  L677-679 (+1)
+[267] code $i = 1 # Initialize row counter for odd/even coloring L681
+[268] code foreach ($commandRow in $processedCommandData) { L683-696 (+4)
+[273] code $formattedOutput = Format-PowerPathCommandRow @funcParams L698-700   // Call the new function and write its multi-line output
+[274] text $i++ # Increment row counter       L702
+[275] code }                                  L703
+[276] comment # --- end main command processing logic --- L705-706
+[277] code } else {                           L708-713
+[278] code if ($PSBoundParameters.ContainsKey('ColorMode')) { L715-718 (+1)
+[280] code if ($powerpathConfig -and $powerpathConfig.PSObject.Properties.Match('ColorMode').Count -gt 0) { L720-728 (+4)   // Check if config exists and if the value needs updating
+[285] code } else {                           L729-731 (+1)
+[287] code } elseif ($powerpathConfig -and $powerpathConfig.PSObject.Properties.Match('ColorMode').Count -gt 0)… L733-740 (+4)
+[292] code }                                  L742
+[293] code } else {                           L743-746 (+1)
+[295] code if ($updateConfig -and $configFilePath) { L748-757 (+4)   // --- Save Config if it was Updated ---
+[300] code if ($All) {                        L759-762 (+1)
+[302] code $targetDataFile = if ($Group) {    L764-765 (+1)
+[304] code } else {                           L766-768 (+1)
+[306] code $mappings = Get-PowerPathMappings -FilePath $targetDataFile L769-772
+[307] code if ($mappings.Count -eq 0) {       L773-777 (+1)
+[309] code $groupKey = if ($Group) { $Group.ToLower() } else { 'default' } L778-779   // --- Cache Handling ---
+[310] code if (-not $global:PowerPathSizeCache.ContainsKey($groupKey)) { L780-783 (+1)
+[312] code $currentGroupCache = $global:PowerPathSizeCache[$groupKey] L784-786
+[313] code $showSize = $powerpathConfig.DisplaySize L788-789
+[314] text Write-Host "" # Header Space       L791
+[315] code $mappings | ForEach-Object {       L792-801 (+3)   // --- Main Listing Loop ---
+[319] code if ($item) {                       L803-804 (+1)
+[321] code if ($currentGroupCache.ContainsKey($filePath)) { L806-817 (+5)   // Check if the path exists in the cache for this group
+[327] code } else {                           L818-821 (+1)
+[329] code if (-not $cachedSizeUsed) {        L823-839 (+7)   // If size wasn't retrieved from cache, calculate and update cache
+[337] code } else { # $item is null (path doesn't exist) L840-847 (+3)
+[341] comment --- End Size Calculation/Caching --- L848
+[342] code $rowString = Format-PowerPathListRow -Index $_.Index ` L850-857 (+1)   // --- Format and Output ---
+[344] text Write-Host $rowString              L859-861
+[345] text }# --- End ForEach-Object Process --- L862
+[346] code $cachedPathsToRemove = $currentGroupCache.Keys | Where-Object { -not $currentListingPaths.Contains($… L864-866   // --- Cache Cleanup --- Remove entries from the cache that are no longer in the cu…
+[347] code if ($cachedPathsToRemove) {        L867-872 (+3)
+[351] code }                                  L873-877 (+1)   // --- End of Cache Cleanup ---
+[353] code 'remove' {                         L878-880 (+1)
+[355] code if ($Index -le 0) { Write-Error "Invalid index"; break } L882
+[356] code $validSources = @('powerpath', 'powerpath_commands') # Define valid sources L884-886   // ---=== PRE-CHECKS ===--- 1.
+[357] code if ($null -eq $global:LastListSource -or $global:LastListSource -notin $validSources) { # Added $nul… L887-890 (+1)
+[359] code $removalType = $global:LastListSource L891-893   // Store whether we're removing a path or command
+[360] code if ($null -eq $global:LastListedPaths -or $global:LastListedPaths.Count -eq 0 -or ($removalType -eq … L895-899 (+1)   // 2.
+[362] code $mappings = [System.Collections.Generic.List[object]]@($global:LastListedPaths) L900-901   // Get the list content from globals
+[363] code if ($Index -gt $mappings.Count) { Write-Error "Index $Index out of range. List contains $($mappings.… L903-904   // Check Index validity against the retrieved list
+[364] code $mappingToRemove = $mappings | Where-Object { $_.Index -eq $Index } | Select-Object -First 1 L906-908   // Find the specific item to remove from the list based on Index
+[365] code $nameToRemove = $null # Initialize L910-911   // --- Get key details from the mapping to remove ---
+[366] code if ($mappingToRemove.PSObject.Properties.Name -contains 'CustomName') { L912-913 (+1)
+[368] code } else {                           L914-918 (+1)
+[370] code $contentToRemove = $null # Will hold path string or scriptblock string L920
+[371] code if ($removalType -eq 'powerpath_commands') { L921-928 (+4)
+[376] code } else { # Assumes 'powerpath'     L929-937 (+4)
+[381] text Write-Debug "Details identified for removal: Content='$contentToRemove', CustomName='$nameToRemove'" L938-940   // Initial Debug Log - uses correctly derived values
+[382] code $targetDataFile = $null            L942-944   // ---=== Determine the Correct Target Data File ===--- Initialize variable to hold…
+[383] code if ($removalType -eq 'powerpath_commands') { L946-952 (+2)
+[386] code if (-not (Test-Path $targetDataFile -PathType Leaf)) { L954-958 (+1)   // Extra Check: Ensure the determined file actually exists before proceeding
+[388] code } else {                           L959-963 (+1)
+[390] code } elseif ($removalType -eq 'powerpath') { L964-968 (+1)
+[392] code if (-not (Test-Path $targetDataFile -PathType Leaf)) { L970-974 (+1)   // Extra Check: Ensure the path list file exists
+[394] code } else {                           L975-979 (+1)
+[396] comment ---=== End Target Data File Determination ===--- L980
+[397] code try {                              L982-986 (+1)   // Wrap core logic in Try/Catch for better error handling
+[399] code if ($removalType -eq 'powerpath_commands') { L988-992 (+1)   // Determine name based on removal type
+[401] code } elseif ($removalType -eq 'powerpath') { L993-1015 (+8)
+[410] code if (-not [string]::IsNullOrWhiteSpace($varNameToRemove)) { L1017-1025 (+5)   // Now, only if we successfully determined a name, try to remove the variable
+[416] code } else {                           L1026-1028 (+1)
+[418] comment --- End Variable Removal ---    L1029
+[419] code try {                              L1031-1048 (+8)   // --- Read, Filter, Re-index (if needed), and Save the specific Target File Condit…
+[428] code $indexAsString = $Index.ToString() L1050-1053   // Filter the content read *FROM THE FILE*, excluding the row where content AND Cus…
+[429] code $reindexedContentToSave = $null # Reset before conditional population L1055-1056   // Local variable for re-indexed data, needed ONLY if saving paths AND updating pat…
+[430] code $csvContent = [System.Collections.Generic.List[string]]::new() L1058-1059   // Prepare content for Set-Content based on type
+[431] code if ($removalType -eq 'powerpath') { L1061-1071 (+4)
+[436] text $csvContent.Add('"Index","Path","CustomName"') # Header includes Index L1073
+[437] code $reindexedContentToSave | ForEach-Object { L1074-1079 (+1)
+[439] code $reindexedContentToSave = $reindexedPaths L1080
+[440] code } elseif ($removalType -eq 'powerpath_commands') { L1082-1092 (+3)
+[444] code $props = @{ Index = $currentIndex; CommandScript = $script; CustomName = $name } L1094-1096
+[445] code }                                  L1097-1099
+[446] code $reindexedCommands | ForEach-Object { L1100-1104 (+1)
+[448] comment No need to assign to $reindexedContentToSave as commands don't use it post-save in your original cod… L1105
+[449] code } else {                           L1107-1110 (+1)
+[451] code try {                              L1112-1120 (+3)   // Write the content array to the file, overwriting completely Use try/catch for th…
+[455] code if ($csvContent.Count -gt 0) { # Check if there's anything to write (at least a header) L1122-1124 (+1)
+[457] code } else {                           L1125-1136 (+7)
+[465] code } catch {                          L1137-1140 (+1)
+[467] comment --- End Re-index and Conditional Save --- L1141
+[468] code } catch {                          L1143-1147 (+1)   // This catch handles errors from the file read/filter/reindex/save process
+[470] comment --- END OF FILE PROCESSING BLOCK --- L1148
+[471] code if ($removalType -eq 'powerpath') { L1150-1160 (+5)   // --- Post-Save Actions (Cache Invalidation, Variable Updates) ---
+[477] text Write-Debug "Updating path variables after remove using re-indexed data..." L1162-1164   // --- Update Path Variables --- This ensures remaining variables reflect correct i…
+[478] code if ($null -ne $reindexedContentToSave) { # Use the list re-indexed during the save step L1165-1175 (+5)
+[484] code if ($null -ne $Global:PowerPath_DataFile -and ($targetDataFile -eq $Global:PowerPath_DataFile)) { L1177-1190 (+5)   // --- Update Global Map Cache --- Update $global:powerpathMappings only if it was …
+[490] comment --- End Update Global Map Cache --- L1191
+[491] code } elseif ($removalType -eq 'powerpath_commands') { L1193-1196 (+1)
+[493] comment --- End Post-Save Actions ---   L1197
+[494] code $groupName = $null                 L1199-1202   // --- Final Success Message --- Determine group name from file path for message
+[495] code if ($fileNameNoExt -eq 'pp_commands' -or $fileNameNoExt -eq 'pp_list') { L1203-1205 (+1)
+[497] code } elseif ($fileNameNoExt -match '^pp_(?:list|commands)_(.+)$') { L1206-1209 (+1)
+[499] code $groupMsg = if ($null -ne $groupName) { "from group '$groupName'" } else { 'from default list' } L1211-1214   // Construct the group part of the message
+[500] text Write-Host "Removed index $Index ($itemType $removedItemDisplay) $groupMsg" L1216-1218   // Construct and write message (using $groupMsg)
+[501] code } catch {                          L1220-1226 (+1)   // This is the main Try block's catch
+[503] comment endregion REMOVE COMMAND        L1227
+[504] code }                                  L1228
+[505] code 'rename' {                         L1229-1231 (+1)
+[507] code if ($Index -le 0) { Write-Error "Invalid index '$Index'. Must be positive."; break } L1233-1236   // --- Initial Parameter Validation ---
+[508] code $validSources = @('powerpath', 'powerpath_commands') L1238-1240   // ---=== PRE-CHECKS ===--- 1.
+[509] code if ($null -eq $global:LastListSource -or $global:LastListSource -notin $validSources) { L1241-1244 (+1)
+[511] code $renameType = $global:LastListSource L1245-1246
+[512] code if ($null -eq $global:LastListedPaths -or $global:LastListedPaths.Count -eq 0) { L1248-1252 (+1)   // 2.
+[514] code if ($renameType -eq 'powerpath' -and (-not $global:PowerPathLastListedSourceFile)) { L1253-1257 (+1)   // Check required file info exists for paths
+[516] code $mappings = [System.Collections.Generic.List[object]]@($global:LastListedPaths) L1259-1260   // Get the list content from globals
+[517] code if ($Index -gt $mappings.Count) { Write-Error "Index $Index out of range. List contains $($mappings.… L1262-1263   // Check Index validity AFTER getting mappings
+[518] code $oldMapping = $mappings | Where-Object { $_.Index -eq $Index } | Select-Object -First 1 L1265-1267   // Find the specific item to rename
+[519] code Write-Debug "Validating new name '$NewName'..." L1269-1272   // --- Name Conflict Validation ---
+[520] code if ($renameType -eq 'powerpath_commands') { L1274-1281 (+4)
+[525] code } elseif ($renameType -eq 'powerpath') { L1282-1294 (+5)
+[531] code if ($conflictingDerivedItem) {     L1296-1300 (+1)
+[533] text Write-Debug "- Passed conflict check against other path CustomNames and derived names." L1301
+[534] code }                                  L1302
+[535] code $globalVarExists = Get-Variable -Scope Global -Name $NewName -ErrorAction SilentlyContinue L1304-1311   // Check against Global/Env variables
+[536] code try {                              L1313-1319 (+3)   // Wrap core rename logic in Try/Catch
+[540] code $contentToMatch = $null # Will hold original path string or scriptblock string L1321-1322
+[541] code if ($renameType -eq 'powerpath_commands') { L1323-1327 (+2)
+[544] code } else { # Assumes 'powerpath'     L1328-1333 (+2)
+[547] text Write-Debug "Rename: Original content to match: '$contentToMatch'" L1334-1336
+[548] code $targetDataFile = $null            L1338-1339   // ---=== Determine the Correct Target Data File ===---
+[549] code if ($renameType -eq 'powerpath_commands') { L1340-1351 (+6)
+[556] code } elseif ($renameType -eq 'powerpath') { L1352-1358 (+3)
+[560] code } else {                           L1359-1362 (+1)
+[562] comment ---=== End Target Data File Determination ===--- L1363
+[563] code $oldVarName = $null                L1365-1366   // --- Handle Old Variable ---
+[564] code if ($renameType -eq 'powerpath_commands') { L1367-1369 (+1)   // Determine the OLD variable name based on type
+[566] code } elseif ($renameType -eq 'powerpath') { L1370-1379 (+5)
+[572] text Write-Debug "Rename: Identified OLD variable name as '$($oldVarName -replace "'","''")'" # Escape po… L1380
+[573] code if (-not [string]::IsNullOrWhiteSpace($oldVarName)) { L1382-1390 (+5)   // Remove the old global variable only if we found a valid name
+[579] code } else {                           L1391-1393 (+1)
+[581] comment --- End Handle Old Variable --- L1394
+[582] code try {                              L1396-1412 (+8)   // --- Read, Modify Row, and Save the specific Target File ---
+[591] code $updatedFileContent = [System.Collections.Generic.List[object]]::new() L1414-1417   // Iterate through the file content and create the updated list
+[592] code foreach ($row in $targetFileContent) { L1419
+[593] code if (($row.PSObject.Properties.Name -contains 'Index') -and ($row.Index -eq $indexAsString)) { L1421-1422   // Check if the current row's content AND original name match the item to rename
+[594] code $props = @{                        L1424-1429 (+1)   // Found the row - create a new object with the NEW CustomName and correct content …
+[596] code if ($renameType -eq 'powerpath_commands') { L1431-1434 (+3)
+[600] code } else { # Must be 'powerpath' type L1435-1441 (+3)
+[604] code $updatedFileContent.Add([PSCustomObject]$props) L1442-1445
+[605] code } else {                           L1447-1451 (+1)
+[607] code if (-not $updatePerformed) {       L1453-1458 (+1)   // Check if we actually found and updated the intended row in the file
+[609] code $reindexedContentToSave = $null # Reset before conditional population L1460-1462   // --- Re-index (Paths Only) and Save the Target File Conditionally --- Local varia…
+[610] code $csvContent = [System.Collections.Generic.List[string]]::new() L1464-1465   // Prepare content for Set-Content based on type
+[611] code if ($renameType -eq 'powerpath') { L1467-1480 (+4)
+[616] text $csvContent.Add('"Index","Path","CustomName"') # Header includes Index L1482
+[617] code $reindexedContentToSave | ForEach-Object { L1483-1488 (+1)
+[619] code } elseif ($renameType -eq 'powerpath_commands') { L1490-1501 (+5)
+[625] text Write-Debug "Rename: Saving $($commandsToSave.Count) command items back to $targetDataFile." L1503-1504
+[626] code $commandsToSave | ForEach-Object { # Iterate through the filtered/selected objects L1505-1511 (+1)
+[628] comment NOTE: $reindexedContentToSave remains $null in this branch, which is correct L1512
+[629] code } else {                           L1514-1517 (+1)
+[631] code try {                              L1519-1527 (+3)   // Write the content array to the file, overwriting completely Use try/catch for th…
+[635] code if ($csvContent.Count -gt 0) { # Check if there's anything to write (at least a header) L1529-1531 (+1)
+[637] code } else {                           L1532-1536 (+1)
+[639] code } catch {                          L1537-1540 (+1)
+[641] comment --- End Re-index and Conditional Save --- L1541
+[642] code } catch {                          L1543-1547 (+1)   // This catch handles errors from the file read/filter/reindex/save process
+[644] comment --- END OF FILE PROCESSING BLOCK --- L1548
+[645] comment --- Conditional Post-Save Actions --- L1550-1551
+[646] code if ($renameType -eq 'powerpath') { L1553-1554 (+1)
+[648] code if ($PSBoundParameters.ContainsKey('Debug') -and (-not (Test-Path variable:Global:PowerPath_DataFile… L1556-1557   // --- Cache Invalidation ---
+[649] code if ($null -ne $Global:PowerPath_DataFile) { L1558-1564 (+3)
+[653] text Write-Debug "Updating path variables after rename using re-indexed data..." L1566-1567   // --- Update Path Variables ---
+[654] code if ($null -ne $reindexedContentToSave) { # Ensure the list exists L1568-1578 (+5)
+[660] code if ($null -ne $Global:PowerPath_DataFile -and ($targetDataFile -eq $Global:PowerPath_DataFile)) { L1580-1594 (+6)   // --- Update Global Map Cache ---
+[667] comment --- End Update Global Map Cache --- L1595
+[668] code } elseif ($renameType -eq 'powerpath_commands') { L1597-1611 (+6)
+[675] comment --- End Conditional Post-Save Actions --- L1612
+[676] code $groupName = $null                 L1614-1617   // --- Final Success Message --- Determine group name from file path
+[677] code if ($fileNameNoExt -eq 'pp_commands' -or $fileNameNoExt -eq 'pp_list') { L1618-1619 (+1)
+[679] code } elseif ($fileNameNoExt -match '^pp_(?:list|commands)_(.+)$') { L1620-1622 (+1)
+[681] code $groupMsg = if ($null -ne $groupName) { "in group '$groupName'" } else { 'in default list' } L1623
+[682] code $itemType = if ($renameType -eq 'powerpath_commands') { 'command' } else { 'path' } L1625-1630   // Determine item type for message
+[683] code } catch {                          L1632-1637 (+1)   // This is the main Try block's catch
+[685] comment endregion RENAME COMMAND        L1638
+[686] code }                                  L1639
+[687] code 'run' {                            L1640-1661 (+1)
+[689] code Write-Debug "DEBUG: Run command detected. Set: $($PSCmdlet.ParameterSetName)" L1663-1666   // region RUN COMMAND
+[690] code if ($PSBoundParameters.ContainsKey('CmdListName')) { L1667-1671 (+2)
+[693] code elseif ($RemainingArgs -and $RemainingArgs.Count -gt 0) { L1672-1675 (+1)
+[695] code if ($inputsToResolve.Count -eq 0) { L1677-1680 (+1)
+[697] comment --- End Get Inputs ---          L1681
+[698] code $iterationCount = 1                L1683-1684   // --- Determine Iteration Count ---
+[699] code if ($PSBoundParameters.ContainsKey('RunTimeIteration')) { L1685-1692 (+4)
+[704] comment --- End Determine Iteration Count --- L1693
+[705] code $actionsToPerform = [System.Collections.Generic.List[object]]::new() L1695-1697   // --- Resolve Inputs into Actions ---
+[706] code foreach ($item in ($inputsToResolve | Select-Object -Unique)) { L1699-1740 (+15)
+[722] code if ($actionsToPerform.Count -eq 0) { L1742-1745 (+1)
+[724] comment --- End Resolve Inputs ---      L1746
+[725] comment --- Main Execution ---          L1748
+[726] code $allResultsByList = @{} # For final report L1750-1751
+[727] code $isSingleCommandRun = $false       L1753-1754   // Determine if this is a single command variable run
+[728] code if ($actionsToPerform.Count -eq 1 -and $actionsToPerform[0].Type -eq 'command') { L1755-1757 (+1)
+[730] text Write-Debug "Is single command run? $isSingleCommandRun" L1758
+[731] text try { # Outer Try for Env Var cleanup L1760-1762 (+1)
+[733] code $callerVars = $null                L1764-1765   // Capture caller's global variables ONCE if needed
+[734] code if ($GlobalVariableAccess) {       L1766-1772 (+1)
+[736] code foreach ($action in $actionsToPerform) { L1774-1775   // --- Main Action Execution Loop ---
+[737] code $listName = if ($action.Type -eq 'list') { L1777-1778 (+1)
+[739] code } else { # command type            L1779-1781 (+1)
+[741] code if (-not $isSingleCommandRun) {    L1783-1785 (+1)
+[743] code if ($script:StopPPRun) {           L1787-1790 (+1)
+[745] code $commandsToExecute = [System.Collections.Generic.List[PSCustomObject]]::new() L1792-1795   // --- Prepare the list of CommandInfo objects for this action ---
+[746] text try { # Wrap preparation in try/catch L1797-1813 (+9)
+[756] code [PSCustomObject]@{                 L1815-1826 (+1)
+[758] code if ($null -ne $commandInfoObjects) { $commandsToExecute.AddRange($commandInfoObjects) } L1827-1829
+[759] code }                                  L1830
+[760] code } elseif ($action.Type -eq 'command') { L1832-1843 (+5)
+[766] code if ($listPreparationError) { continue } L1845
+[767] code } catch { Write-Error "Error preparing commands for '$($action.Input)': $($_.Exception.Message)"; co… L1847-1848
+[768] code if ($commandsToExecute.Count -gt 0) { L1850-1854 (+1)   // --- Execute the Prepared Commands ---
+[770] text try { # Wrap execution logic       L1856-1859 (+2)
+[773] code $runInParallel = $Parallel -and ($action.Type -eq 'list') -and ($commandsToExecute.Count -gt 1) L1861
+[774] code if (-not $runInParallel) {         L1863-1890 (+7)
+[782] code $shouldRun = $true # Default assumption L1892-1896   // --- >>> Condition Evaluation Logic (Handles Variables & Lists) <<< ---
+[783] code if ($action.Type -eq 'list') {     L1898-1907 (+4)   // --- Step 1: Get the Condition String Source ---
+[788] code } elseif ($action.Type -eq 'command') { L1908-1931 (+14)
+[803] code if (-not [string]::IsNullOrWhiteSpace($conditionString)) { L1933-1953 (+8)   // --- Step 2: Evaluate the obtained Condition String (if any) ---
+[812] code if (-not $evaluatedViaPattern) {   L1955-1964 (+3)   // If not handled by pattern, evaluate as standard PowerShell
+[816] code } else {                           L1965-1969 (+1)
+[818] code if (-not [string]::IsNullOrWhiteSpace($cmdInfo.Condition) -or ($action.Type -eq 'command' -and -not … L1971-1975 (+1)   // Store the final results of the evaluation IF a condition existed initially.
+[820] text $cmdInfo | Add-Member -MemberType NoteProperty -Name ConditionString -Value $conditionString -Force L1977-1979
+[821] code } else {                           L1980-1986 (+1)
+[823] code if (-not $shouldRun) {             L1988-2006 (+6)   // --- Skip Handling (uses $shouldRun determined above) ---
+[830] code if ($showLiveOutput) {             L2008-2020 (+3)   // $isSingleCommandAction = ($action.Type -eq 'command') $showOutput = (-not $isSin…
+[834] comment --- End Ideal Skip Output ---   L2021
+[835] text continue # Skip to the next command in the foreach loop L2023
+[836] code }                                  L2024
+[837] comment --- <<< END CORRECTED Condition Evaluation Logic <<< --- L2025-2026 (+1)
+[839] code if ($showLiveOutput) {             L2028-2034 (+1)   // --- Ideal Output: Step 2: Print Running Line --- $isSingleCommandAction = ($acti…
+[841] comment --- End Step 2 ---              L2035
+[842] code $invokeParams = @{ CommandInfo = $cmdInfo; CaptureOutput = $true } L2037-2041   // --- Execute the Command (Invoke-CommandTracked captures output) --- Ensure Invok…
+[843] code if ($showLiveOutput) {             L2043-2060 (+9)   // --- Ideal Output: Step 3: Print Captured Output/Error ---
+[853] comment --- End Step 3 ---              L2061
+[854] code if ($cmdResult.Status -eq 'Success') { L2063-2065 (+1)   // --- Update Counters and Handle BreakOnError ---
+[856] code } else { # Failure                 L2066-2073 (+3)
+[860] comment --- End Conditional Output ---  L2074
+[861] code $finalResultObject = $cmdResult # Assign the executed result L2076-2077   // --- Handle execution result (Store or Print) ---
+[862] code if ($isSingleCommandRun) {         L2078-2080 (+1)
+[864] code } else {                           L2081-2093 (+1)
+[866] code $cmdResult = $null # Clear var     L2094-2095   // --- End execution result handling ---
+[867] comment Add result only if executed     L2097
+[868] code if ($script:StopPPRun) { break } # Check StopPPRun after processing result L2098-2100
+[869] code } else {                           L2101-2112 (+4)
+[874] code $progressParams = @{ Activity = "Parallel Processing List: '$listName' (Iter $iter)"; Status = "Exec… L2114-2115
+[875] code $collectedResults = $commandsToExecute | ForEach-Object -Parallel { L2117-2124 (+1)   // Use $using:executionModulePath defined earlier
+[877] code try { Import-Module -Name $modPath -Force -Scope Global -ErrorAction Stop } L2126-2127
+[878] code if ($threadContext.GlobalVariableAccess -and $null -ne $threadContext.GlobalVars) { L2129-2131 (+1)
+[880] code $shouldRun = $true # Default assumption L2133-2136
+[881] code if ($parentAction.Type -eq 'list') { L2138-2146 (+4)   // --- Step 1: Get the Condition String Source ---
+[886] code } elseif ($parentAction.Type -eq 'command') { L2147-2163 (+9)
+[896] code if (-not [string]::IsNullOrWhiteSpace($conditionString)) { L2165-2175 (+4)   // --- Step 2: Evaluate the obtained Condition String (if any) ---
+[901] code if ($null -ne $variableObject -and $variableObject.Description -eq 'PowerPathCommandVar' -and $varia… L2177-2190 (+4)
+[906] code } else {                           L2191-2194 (+1)
+[908] code } else {                           L2195-2199 (+1)
+[910] code if (-not $evaluatedViaPattern) {   L2201-2214 (+4)   // If not handled by pattern, evaluate as standard PowerShell
+[915] code } else {                           L2215-2219 (+1)
+[917] code if (-not $shouldRun) {             L2221-2234 (+1)   // --- Skip Handling (uses $shouldRun determined above) ---
+[919] comment --- <<< END CORRECTED Parallel Condition Evaluation Logic <<< --- L2235
+[920] code if ($threadContext.Sync.Break -and $threadContext.BreakOnError) { L2238-2248 (+1)   // Check for break signal BEFORE executing
+[922] code $singleResult = Invoke-CommandTracked -CommandInfo $cmdInfo -CaptureOutput $true L2250-2252   // Execute the command Capture output is generally true for parallel to get results…
+[923] code if ($singleResult.Status -eq 'Failure' -and $threadContext.BreakOnError) { L2254-2257 (+1)   // Signal break AFTER failure, if applicable
+[925] code return $singleResult               L2259-2260
+[926] text } -ThrottleLimit 10 # Use throttle limit L2261
+[927] text Write-Progress @progressParams -Completed L2263
+[928] code $listSuccessCount = 0; $listFailCount = 0; $listSkipBreakCount = 0; $listSkipConditionCount = 0 L2265-2266   // Post-Parallel Processing
+[929] code if ($null -ne $collectedResults) { L2267-2282 (+5)
+[935] code if ($sync.Break) { $script:StopPPRun = $true } L2283
+[936] code } # End if/else parallel           L2285-2286
+[937] text } # End for iteration loop         L2287
+[938] code } catch { # Catch errors during execution phase L2288-2293 (+2)
+[941] code $finalSuccessCount = ($currentListResults | Where-Object Status -eq 'Success').Count L2294-2299   // === Calculate FINAL counts AFTER iteration loop ===
+[942] comment --- Summary for this Action --- L2301
+[943] comment --- Consolidated Processing Footer (with counts) --- L2302
+[944] code if (-not $isSingleCommandRun) { # Added conditional check from previous step L2303-2312 (+1)
+[946] comment --- End Consolidated Footer --- L2313
+[947] code if (-not [string]::IsNullOrWhiteSpace($listName)) { L2315-2320 (+1)   // Store results for the final report
+[949] code } else { # ($commandsToExecute.Count -eq 0) L2321-2324 (+1)
+[951] comment --- End Execute Prepared Commands --- L2325
+[952] text } # --- End Main Action Execution Loop --- L2327
+[953] text } # End Outer Try for execution    L2329
+[954] code finally {                          L2330-2335 (+1)
+[956] comment --- Final Report Generation --- L2337
+[957] code if (-not $isSingleCommandRun) {    L2338-2356 (+8)
+[966] code $statusIndicator = switch ($result.Status) { L2358-2365 (+1)   // --- 1.
+[968] code $durationString = if ($result.Status -match 'Success|Failure') { L2366-2369 (+2)   // Show duration only if executed (Success or Failure)
+[971] code $outputLine = "$statusIndicator#$($result.OriginalIndex)$durationString > $($result.CommandString)" L2370
+[972] code if ($result.PSObject.Properties.Name -contains 'ConditionString' -and -not [string]::IsNullOrWhiteSp… L2372-2374 (+1)   // --- 2.
+[974] code $condStr = $result.ConditionString L2376-2378
+[975] code $conditionStatusText = ""          L2380-2383   // Determine Status Text & Color
+[976] code if ($null -ne $condEvalError) {    L2385-2388 (+1)
+[978] code } elseif ($null -ne $condResult) { L2389-2391 (+1)
+[980] code } else {                           L2392-2394 (+1)
+[982] code $conditionOutputInfo = @{          L2396-2403 (+1)   // Store details needed for printing
+[984] code if (-not $script:printConditionManually) { L2405-2423 (+11)   // --- 3.
+[996] code }                                  L2424-2439 (+5)
+[1002] code } else {                          L2440-2447 (+1)
+[1004] comment Write-Host "-----------------------------" -ForegroundColor Cyan L2448
+[1005] code }                                 L2449-2451 (+1)
+[1007] code 'set' {                           L2452-2457 (+3)
+[1011] code $targetCsvPath = $null            L2459-2460   // 1.
+[1012] code if ($PSBoundParameters.ContainsKey('Group')) { L2461-2464 (+1)
+[1014] code } else {                          L2465-2468 (+1)
+[1016] code if (-not (Test-Path -LiteralPath $targetCsvPath -PathType Leaf)) { L2470-2475 (+1)   // 2.
+[1018] code $commands = $null                 L2477-2478   // 3.
+[1019] code try {                             L2479-2482 (+1)
+[1021] code } catch {                         L2483-2486 (+1)
+[1023] code if ($null -eq $commands) { $commands = @() } # Ensure it's an empty array, not null L2488-2489   // Handle potentially empty CSV after import
+[1024] code $commandToUpdate = $commands | Where-Object { $_.CustomName -ceq $Name } # Use -ceq for case-sensiti… L2491-2493   // 4.
+[1025] code if ($null -eq $commandToUpdate) { L2495-2500 (+1)   // 5.
+[1027] comment Note: Assuming no duplicates due to 'add' overwriting. If duplicates were possible, check $commandTo… L2501
+[1028] code if ($commands.Count -gt 0 -and $commands[0].PSObject.Properties.Name -notcontains 'Condition') { L2503-2510 (+4)   // 6.
+[1033] code } elseif ($commands.Count -eq 0) { L2511-2519 (+3)
+[1037] code try {                             L2522-2525 (+1)   // 7.
+[1039] code } catch {                         L2526-2529 (+1)
+[1041] code try {                             L2532-2546 (+8)   // 8.
+[1050] code $exportInput | Select-Object $exportColumns | Export-Csv -LiteralPath $targetCsvPath -NoTypeInformat… L2548-2550
+[1051] code } catch {                         L2551-2554 (+1)
+[1053] comment --- End logic for Set Condition --- L2555
+[1054] code } else {                          L2556-2559 (+1)
+[1056] comment endregion                      L2560
+[1057] code }                                 L2561
+[1058] code 'help' {                          L2562-2566 (+1)

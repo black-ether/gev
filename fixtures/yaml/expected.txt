@@ -1,0 +1,11 @@
+fixtures/yaml/sample.yaml
+L1-5   | app:
+L3-5   |   name: rrg-demo
+L7-12  | server:
+L8-9   |   host: localhost
+L10-12 |   timeouts:
+L11-12 |     connect: 5
+L14-17 | features:
+L15-17 |   - outlines
+L19-21 | logging:
+L20-21 |   level: info

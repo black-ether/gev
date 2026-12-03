@@ -1,0 +1,58 @@
+{
+ "qid": "e6-30",
+ "split": "test",
+ "type": "where",
+ "query": "Where is authCommand defined?",
+ "gt": "redis/src/acl.c#133",
+ "tokens": {
+  "outline": 10723.8,
+  "ctags": 5082.2,
+  "first50": 4294.2,
+  "whole": 72699.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/acl.c#133",
+   "redis/src/setproctitle.c#3",
+   "redis/src/acl.c#81",
+   "redis/src/acl.c#132",
+   "redis/src/acl.c#51"
+  ],
+  "ctags": [
+   "redis/src/acl.c#133",
+   "redis/src/acl.c#132",
+   "redis/src/acl.c#81",
+   "redis/src/acl.c#82",
+   "redis/src/redis-benchmark.c#8"
+  ],
+  "first50": [
+   "redis/src/setproctitle.c#3",
+   "redis/src/acl.c#5",
+   "redis/src/acl.c#8",
+   "redis/src/acl.c#9",
+   "redis/src/memory_prefetch.c#4"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

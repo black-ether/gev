@@ -1,0 +1,443 @@
+Query: Where is dictGetDoubleValPtr defined?
+
+redis/src/dict.c#1 header /* Hash Tables Implementation. L1-20
+redis/src/dict.c#2 comment /* Representation of a dict as implemented in this file. The numbers are for L22-172
+  redis/src/dict.c#3 part 1/2 /* Representation of a dict as implemented in this file. The numbers are for L22-97
+  redis/src/dict.c#4 part 2/2 * ------ L98-172
+redis/src/dict.c#5 imports #include "fmacros.h" L174-190
+redis/src/dict.c#6 code /* Using dictSetResizeEnabled() we make possible to disable L192-204
+redis/src/dict.c#7 struct struct dictEntry { L206-215 // types -----------------------------------------
+redis/src/dict.c#8 code /* Bucket layout (64 bytes): L217-233
+redis/src/dict.c#9 struct struct dictBucket { L235-240
+redis/src/dict.c#10 code static_assert(sizeof(dictBucket) == DICT_BUCKET_BYTES, "dictBucket must be one cache line"); L242-242
+redis/src/dict.c#11 code typedef BUCKET_BITS_TYPE bucketBits; L244-244
+redis/src/dict.c#12 comment /* -------------------------- private prototypes ---------------------------- */ L246-246
+redis/src/dict.c#13 code static int _dictExpandIfNeeded(dict *d); L248-255
+redis/src/dict.c#14 code /* -------------------------- unused --------------------------- */ L257-262
+redis/src/dict.c#15 comment /* -------------------------- misc inline functions -------------------------------- */ L264-264
+redis/src/dict.c#16 code typedef int (*keyCmpFunc)(dictCmpCache *cache, const void *key1, const void *key2); L266-266
+redis/src/dict.c#17 fn static inline keyCmpFunc dictGetCmpFunc(dict *d) { L267-271
+redis/src/dict.c#18 fn static const void *dictStoredKey2Key(dict *d, const void *key __stored_key) { L273-275
+redis/src/dict.c#19 comment /* -------------------------- hash functions -------------------------------- */ L277-277
+redis/src/dict.c#20 code static uint8_t dict_hash_function_seed[16]; L279-279
+redis/src/dict.c#21 fn void dictSetHashFunctionSeed(uint8_t *seed) { L281-283
+redis/src/dict.c#22 comment /* The default hashing function uses SipHash implementation L285-286
+redis/src/dict.c#23 code uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k); L288-289
+redis/src/dict.c#24 fn uint64_t dictGenHashFunction(const void *key, size_t len) { L291-293
+redis/src/dict.c#25 fn uint64_t dictGenCaseHashFunction(const unsigned char *buf, size_t len) { L295-297
+redis/src/dict.c#26 fn uint64_t dictIdHash(uint64_t id) { L299-304 // Hash for small sequential integer ids (client ids, template ids).
+redis/src/dict.c#27 comment /* --------------------- dictEntry pointer bit tricks ---------------------- */ L306-306
+redis/src/dict.c#28 comment /* The 3 least significant bits in a pointer to a dictEntry determines what the L308-310
+redis/src/dict.c#29 code #define ENTRY_PTR_MASK 7 /* 111 */ L312-315
+redis/src/dict.c#30 fn static inline int entryIsKey(const dictEntry *de) { L317-321 // Returns 1 if the entry pointer is a pointer to a key, rather than to an allocated entry.
+redis/src/dict.c#31 fn static inline int entryIsNormal(const dictEntry *de) { L323-327 // Returns 1 if the pointer is actually a pointer to a dictEntry struct.
+redis/src/dict.c#32 fn static inline dictEntry *encodeMaskedPtr(const void *ptr, unsigned int bits) { L329-332
+redis/src/dict.c#33 fn static inline void *decodeMaskedPtr(const dictEntry *de) { L334-336
+redis/src/dict.c#34 fn static inline dictEntry *encodeEntryKey(dict *d, void *key) { L338-348 // Encode a key pointer for storage in a no_value dict bucket.
+redis/src/dict.c#35 fn static inline int entryHasValue(const dictEntry *de) { L350-353 // Returns 1 if the entry has a value field and 0 otherwise.
+redis/src/dict.c#36 comment /* ----------------------------- bucket helpers ----------------------------- */ L355-355
+redis/src/dict.c#37 fn static inline uint8_t hashTag(uint64_t hash) { L357-361 // The tag stored per slot is the top byte of the hash; the bucket index uses the low bits, so the two are independent for tables up to 2^56 buckets.
+redis/src/dict.c#38 fn static inline int numBucketPositions(const dictBucket *b) { L363-366 // Returns the number of positions of a bucket that can hold an entry.
+redis/src/dict.c#39 fn static inline int bucketIsFull(const dictBucket *b) { L368-370
+redis/src/dict.c#40 fn static inline int isPositionFilled(const dictBucket *b, int pos) { L372-374
+redis/src/dict.c#41 fn static inline int bucketHasAtMostOneEntry(const dictBucket *b) { L376-380 // Returns 1 if the bucket's own positions hold at most one entry (child buckets are not counted), 0 otherwise.
+redis/src/dict.c#42 fn static inline dictBucket *getChildBucket(const dictBucket *b) { L382-384
+redis/src/dict.c#43 fn static inline void setChildBucket(dictBucket *b, dictBucket *child) { L386-388
+redis/src/dict.c#44 fn static inline int bucketIsEmpty(const dictBucket *b) { L390-393 // A bucket with nothing in it and no child.
+redis/src/dict.c#45 fn static unsigned long chainEntries(const dictBucket *b) { L395-400 // Returns the number of entries in a bucket chain.
+redis/src/dict.c#46 fn static inline int tableIsEmpty(dict *d, int htidx) { L402-407 // Returns 1 if the table holds no entries and no child buckets, 0 otherwise.
+redis/src/dict.c#47 fn static inline bucketBits findHashMatches(const uint8_t *hashes, uint8_t tag) { L409-415 // Returns the mask of the positions whose hash tag is `tag`.
+redis/src/dict.c#48 fn static dictBucket *allocChildBucket(dict *d, int table) { L417-426 // Child buckets are allocated and freed with these functions, which keep child_buckets[] and the bucketChanged callback (which counts top-level and child buckets) in sync.
+redis/src/dict.c#49 fn static void freeChildBucket(dict *d, dictBucket *b, int table) { L428-433
+redis/src/dict.c#50 fn static void moveEntry(dictBucket *to, int pos_to, dictBucket *from, int pos_from) { L435-443 // Move an entry from one bucket position to another.
+redis/src/dict.c#51 fn static void swapEntries(dictBucket *a, int pos_a, dictBucket *b, int pos_b) { L445-454 // Exchange the entries of two filled bucket positions.
+redis/src/dict.c#52 fn static void bucketConvertToChained(dict *d, dictBucket *b, int table) { L456-466 // Converts a full bucket to a chained one, moving its last entry to a new child bucket.
+redis/src/dict.c#53 fn static void pruneLastBucket(dict *d, dictBucket *before_last, dictBucket *last, int table) { L468-482 // Frees the last bucket of a chain, which must be empty or have a single entry.
+redis/src/dict.c#54 fn static void fillBucketHole(dict *d, dictBucket *b, int pos, int table) { L484-510 // After removing an entry from a chained bucket, fill the hole with an entry from the end of the chain and free the last bucket if it becomes (nearly) empty.
+redis/src/dict.c#55 fn static void compactAfterDelete(dict *d, dictBucket *b, dictBucket *parent, int pos, int table) { L512-522 // Compact the chain after removing the entry at `pos` of bucket `b`, unless that is paused.
+redis/src/dict.c#56 fn static void compactBucketChain(dict *d, size_t bucket_index, int table) { L524-551 // Deleting entries while compaction is paused leaves holes.
+redis/src/dict.c#57 fn static dictBucket *findBucketForInsert(dict *d, uint64_t hash, int *pos_out, int *table_out) { L553-570 // Find a free position for an entry with the given hash, in the table that accepts inserts.
+redis/src/dict.c#58 fn static inline int bucketFindKey(dict *d, dictBucket *b, uint8_t tag, const void *key, L572-585 // Search a single bucket (not its child buckets) for the key.
+redis/src/dict.c#59 fn static dictBucket *findBucketForKey(dict *d, uint64_t hash, const void *key, int *pos_out, L587-616 // Find the bucket and position of a key.
+redis/src/dict.c#60 comment /* ----------------------------- API implementation ------------------------- */ L618-618
+redis/src/dict.c#61 fn static void _dictReset(dict *d, int htidx) L620-627 // Reset hash table parameters already initialized with _dictInit()
+redis/src/dict.c#62 fn dict *dictCreate(dictType *type) L629-639 // Create a new hash table
+redis/src/dict.c#63 fn void dictTypeAddMeta(dict **d, dictType *typeWithMeta) { L641-653 // Change dictType of dict to another one with metadata support Rest of dictType's values must stay the same
+redis/src/dict.c#64 fn int _dictInit(dict *d, dictType *type) L655-665 // Initialize the hash table
+redis/src/dict.c#65 fn int _dictResize(dict *d, unsigned long size, int* malloc_failed) L667-736 // Resize or create the hash table, when malloc_failed is non-NULL, it'll avoid panic if malloc fails (in which case it'll be set to 1).
+redis/src/dict.c#66 fn int _dictExpand(dict *d, unsigned long size, int* malloc_failed) { L738-745
+redis/src/dict.c#67 fn int dictExpand(dict *d, unsigned long size) { L747-750 // return DICT_ERR if expand was not performed
+redis/src/dict.c#68 fn int dictTryExpand(dict *d, unsigned long size) { L752-757 // return DICT_ERR if expand failed due to memory allocation failure
+redis/src/dict.c#69 fn int dictShrink(dict *d, unsigned long size) { L759-767 // return DICT_ERR if shrink was not performed
+redis/src/dict.c#70 fn static void rehashEntriesInBucketAtIndex(dict *d, uint64_t idx) { L769-812 // Helper function for `dictRehash` and `_dictBucketRehash` which rehashes all the keys in the bucket chain at index `idx` from the old to the new hash HT.
+redis/src/dict.c#71 fn static int dictCheckRehashingCompleted(dict *d) { L814-830 // This checks if we already rehashed the whole table and if more rehashing is required
+redis/src/dict.c#72 fn int dictRehash(dict *d, int n) { L832-879 // Performs N steps of incremental rehashing.
+redis/src/dict.c#73 fn long long timeInMilliseconds(void) { L881-886
+redis/src/dict.c#74 fn int dictRehashMicroseconds(dict *d, uint64_t us) { L888-903 // Rehash in us+"delta" microseconds.
+redis/src/dict.c#75 fn static void _dictRehashStep(dict *d) { L905-915 // This function performs just a step of rehashing, and only if hashing has not been paused for our hash table.
+redis/src/dict.c#76 fn int _dictBucketRehash(dict *d, uint64_t idx) { L917-941 // Performs rehashing on a single bucket.
+redis/src/dict.c#77 fn int dictAdd(dict *d, void *key __stored_key, void *val) L943-951 // Add an element to the target hash table
+redis/src/dict.c#78 fn int dictCompareKeys(dict *d, const void *key1, const void *key2) { L953-957
+redis/src/dict.c#79 fn dictEntry *dictAddRaw(dict *d, void *key __stored_key, dictEntry **existing) L959-1001 // Low level add or find: This function adds the entry but instead of setting a value returns the dictEntry structure to the user, that will make sure to fill the value field as they wish.
+redis/src/dict.c#80 fn static dictEntry *dictInsertKey(dict *d, uint64_t hash, void *key __stored_key, dictEntryLink *link) { L1003-1031 // Adds a key that is not in the dict yet, at a free position of the bucket chain that its hash maps to, and returns the new entry.
+redis/src/dict.c#81 fn int dictReplace(dict *d, void *key __stored_key, void *val) L1033-1060 // Add or Overwrite: Add an element, discarding the old value if the key already exists.
+redis/src/dict.c#82 fn dictEntry *dictAddOrFind(dict *d, void *key __stored_key) { L1062-1073 // Add or Find: dictAddOrFind() is simply a version of dictAddRaw() that always returns the hash entry of the specified key, even if the key already exists and can't be added (in that case the entry of the already existing key is returned.) See dictAddRaw() for more information.
+redis/src/dict.c#83 fn static dictEntry *dictGenericDelete(dict *d, const void *key, int nofree) { L1075-1106 // Search and remove an element.
+redis/src/dict.c#84 fn int dictDelete(dict *ht, const void *key) { L1108-1112 // Remove an element, returning DICT_OK on success or DICT_ERR if the element was not found.
+redis/src/dict.c#85 fn dictEntry *dictUnlink(dict *d, const void *key) { L1114-1137 // Remove an element from the table, but without actually releasing the key, value and dictionary entry.
+redis/src/dict.c#86 fn void dictFreeUnlinkedEntry(dict *d, dictEntry *he) { L1139-1146 // You need to call this function to really free the entry after a call to dictUnlink().
+redis/src/dict.c#87 fn int _dictClear(dict *d, int htidx, void(callback)(dict*)) { L1148-1184 // Destroy an entire dictionary
+redis/src/dict.c#88 fn void dictRelease(dict *d) L1186-1204 // Clear & Release the hash table
+redis/src/dict.c#89 fn static dictEntryLink dictFindLinkInternal(dict *d, const void *key, uint64_t hash, dictEntryLink *bucket) { L1206-1240 // Finds a given key.
+redis/src/dict.c#90 fn dictEntry *dictFind(dict *d, const void *key) L1242-1246
+redis/src/dict.c#91 fn dictEntry *dictFindByHashAndPtr(dict *d, const void *oldptr, const uint64_t hash) { L1248-1273 // Finds the dictEntry using pointer and pre-calculated hash.
+redis/src/dict.c#92 fn dictEntryLink dictFindLink(dict *d, const void *key, dictEntryLink *bucket) { L1275-1318 // Find a key and return its dictEntryLink reference.
+redis/src/dict.c#93 fn dictEntryLink dictFindLinkWithHash(dict *d, const void *key, uint64_t hash, dictEntryLink *bucket) { L1320-1331 // Same as dictFindLink(), but for a caller that already computed this exact key's hash (via dictGetHash(d, key)) for another purpose and wants to avoid paying for the dict type's hashFunction() a second time.
+redis/src/dict.c#94 fn void dictSetKeyAtLink(dict *d, void *key __stored_key, dictEntryLink *link, int newItem) { L1333-1374 // Set the key with link link: - When `newItem` is set, `link` points to the bucket of the key, or to NULL.
+redis/src/dict.c#95 fn void *dictFetchValue(dict *d, const void *key) { L1376-1381
+redis/src/dict.c#96 fn dictEntryLink dictTwoPhaseUnlinkFind(dict *d, const void *key, int *table_index) { L1383-1431 // Find an element from the table.
+redis/src/dict.c#97 fn void dictTwoPhaseUnlinkFree(dict *d, dictEntryLink plink, int table_index) { L1433-1451
+redis/src/dict.c#98 fn void dictSetKey(dict *d, dictEntry* de, void *key __stored_key) { L1453-1459
+redis/src/dict.c#99 fn void dictSetVal(dict *d, dictEntry *de, void *val) { L1461-1464
+redis/src/dict.c#100 fn void dictSetSignedIntegerVal(dictEntry *de, int64_t val) { L1466-1469
+redis/src/dict.c#101 fn void dictSetUnsignedIntegerVal(dictEntry *de, uint64_t val) { L1471-1474
+redis/src/dict.c#102 fn void dictSetDoubleVal(dictEntry *de, double val) { L1476-1479
+redis/src/dict.c#103 fn int64_t dictIncrSignedIntegerVal(dictEntry *de, int64_t val) { L1481-1484
+redis/src/dict.c#104 fn uint64_t dictIncrUnsignedIntegerVal(dictEntry *de, uint64_t val) { L1486-1489
+redis/src/dict.c#105 fn double dictIncrDoubleVal(dictEntry *de, double val) { L1491-1494
+redis/src/dict.c#106 fn void *dictGetKey(const dictEntry *de) { L1496-1502
+redis/src/dict.c#107 fn void *dictGetVal(const dictEntry *de) { L1504-1507
+redis/src/dict.c#108 fn int64_t dictGetSignedIntegerVal(const dictEntry *de) { L1509-1512
+redis/src/dict.c#109 fn uint64_t dictGetUnsignedIntegerVal(const dictEntry *de) { L1514-1517
+redis/src/dict.c#110 fn double dictGetDoubleVal(const dictEntry *de) { L1519-1522
+redis/src/dict.c#111 fn double *dictGetDoubleValPtr(dictEntry *de) { L1524-1528 // Returns a mutable reference to the value as a double within the entry.
+redis/src/dict.c#112 fn size_t dictMemUsage(const dict *d) { L1530-1538 // Returns the memory usage in bytes of the dict, excluding the size of the keys and values.
+redis/src/dict.c#113 fn size_t dictEntryMemUsage(int noValueDict) { L1540-1542
+redis/src/dict.c#114 fn unsigned long long dictFingerprint(dict *d) { L1544-1580 // A fingerprint is a 64 bit number that represents the state of the dictionary at a given time, it's just a few dict properties xored together.
+redis/src/dict.c#115 fn void dictInitIterator(dictIterator *iter, dict *d) L1582-1591
+redis/src/dict.c#116 fn void dictIteratorEnablePrefetch(dictIterator *iter) { L1593-1599 // Make dictNext() prefetch entries ahead.
+redis/src/dict.c#117 fn void dictInitSafeIterator(dictIterator *iter, dict *d) L1601-1605
+redis/src/dict.c#118 fn void dictResetIterator(dictIterator *iter) L1607-1615
+redis/src/dict.c#119 fn dictIterator *dictGetIterator(dict *d) L1617-1622
+redis/src/dict.c#120 fn dictIterator *dictGetSafeIterator(dict *d) { L1624-1629
+redis/src/dict.c#121 code #define DICT_ITER_PREFETCH_AHEAD 16 L1631-1631
+redis/src/dict.c#122 fn static inline void prefetchBucketEntries(const dictBucket *b) { L1633-1642 // Prefetch the entries and the child bucket of bucket `b`, which must be in cache.
+redis/src/dict.c#123 fn static inline void prefetchBucketValues(dict *d, const dictBucket *b) { L1644-1653 // Prefetch the values of the entries of bucket `b`, whose entries must be in cache.
+redis/src/dict.c#124 fn static void dictIteratorPrefetchAhead(dictIterator *iter) { L1655-1689 // Prefetch each bucket in three steps as the iterator gets closer: the bucket, its entries and their values.
+redis/src/dict.c#125 fn dictEntry *dictNext(dictIterator *iter) L1691-1769
+redis/src/dict.c#126 fn void dictReleaseIterator(dictIterator *iter) L1771-1775
+redis/src/dict.c#127 fn dictEntry *dictGetRandomKey(dict *d) L1777-1818 // Return a random entry from the hash table.
+redis/src/dict.c#128 fn unsigned int dictGetSomeKeys(dict *d, dictEntry **des, unsigned int count) { L1820-1923 // This function samples the dictionary to return a few keys from random locations.
+redis/src/dict.c#129 fn static void dictDefragBucket(dict *d, dictBucket *b, dictDefragFunctions *defragfns) { L1926-1962 // Reallocate the dictEntry, key and value allocations in a bucket using the provided allocation functions in order to defrag them.
+redis/src/dict.c#130 code /* This is like dictGetRandomKey() from the POV of the API, but will do more L1964-1975
+redis/src/dict.c#131 fn dictEntry *dictGetFairRandomKey(dict *d) { L1976-1986
+redis/src/dict.c#132 fn static unsigned long rev(unsigned long v) { L1988-1998 // Function to reverse bits.
+redis/src/dict.c#133 fn unsigned long dictScan(dict *d, L2000-2097 // dictScan() is used to iterate over the elements of a dictionary.
+redis/src/dict.c#134 fn void dictScanDefragBucket(dict *d,dictScanFunction *fn, L2099-2125
+redis/src/dict.c#135 fn unsigned long dictScanDefrag(dict *d, L2127-2196 // Like dictScan, but additionally reallocates the memory used by the dict entries and child buckets using the provided allocation function.
+redis/src/dict.c#136 comment /* ------------------------- private functions ------------------------------ */ L2198-2198
+redis/src/dict.c#137 fn static int dictTypeResizeAllowed(dict *d, size_t size) { L2200-2208 // Because we may need to allocate huge memory chunk at once when dict resizes, we will check this allocation is allowed or not if the dict type has resizeAllowed member function.
+redis/src/dict.c#138 fn int dictExpandIfNeeded(dict *d) { L2210-2240 // Returning DICT_OK indicates a successful expand or the dictionary is undergoing rehashing, and there is nothing else we need to do about this dictionary currently.
+redis/src/dict.c#139 fn static int _dictExpandIfNeeded(dict *d) { L2242-2248 // Expand the hash table if needed (OK=Expanded, ERR=Not expanded)
+redis/src/dict.c#140 fn int dictShrinkIfNeeded(dict *d) { L2250-2276 // Returning DICT_OK indicates a successful shrinking or the dictionary is undergoing rehashing, and there is nothing else we need to do about this dictionary currently.
+redis/src/dict.c#141 fn static void _dictShrinkIfNeeded(dict *d) L2278-2284
+redis/src/dict.c#142 fn static void _dictRehashStepIfNeeded(dict *d, uint64_t visitedIdx) { L2286-2299
+redis/src/dict.c#143 fn static signed char _dictNextExp(unsigned long size) L2301-2314 // Our hash table capability is a power of two number of buckets.
+redis/src/dict.c#144 fn void dictEmpty(dict *d, void(callback)(dict*)) { L2316-2331
+redis/src/dict.c#145 fn void dictSetResizeEnabled(dictResizeEnable enable) { L2333-2335
+redis/src/dict.c#146 fn uint64_t dictGetHash(dict *d, const void *key) { L2337-2340 // Compiler inlines this for internal calls within dict.c (verified with -O3).
+redis/src/dict.c#147 fn void dictRehashingInfo(dict *d, unsigned long long *from_size, unsigned long long *to_size) { L2342-2349 // Provides the old and new ht size for a given dictionary during rehashing.
+redis/src/dict.c#148 code /* ------------------------------- Debugging ---------------------------------*/ L2351-2352
+redis/src/dict.c#149 fn void dictFreeStats(dictStats *stats) { L2353-2356
+redis/src/dict.c#150 fn void dictCombineStats(dictStats *from, dictStats *into) { L2358-2368
+redis/src/dict.c#151 fn dictStats *dictGetStatsHt(dict *d, int htidx, int full) { L2370-2395
+redis/src/dict.c#152 fn size_t dictGetStatsMsg(char *buf, size_t bufsize, dictStats *stats, int full) { L2397-2440 // Generates human readable stats.
+redis/src/dict.c#153 fn void dictGetStats(char *buf, size_t bufsize, dict *d, int full) { L2442-2460
+redis/src/dict.c#154 fn static int dictDefaultCompare(dictCmpCache *cache, const void *key1, const void *key2) { L2462-2465
+redis/src/dict.c#155 comment /* ------------------------- Prefetch state machine ------------------------- */ L2467-2467
+redis/src/dict.c#156 code /* Steps of a lookup driven by dictPrefetchNext(). */ L2469-2476
+redis/src/dict.c#157 fn void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key) { L2478-2500 // Initialize the state of a prefetch lookup of `key` in `d`.
+redis/src/dict.c#158 fn void *dictPrefetchNext(dictPrefetchState *st) { L2502-2586 // Advance the lookup until it gets to an address that is worth prefetching, and return it.
+redis/src/dict.c#159 comment /* ------------------------------- Benchmark ---------------------------------*/ L2588-2588
+redis/src/dict.c#160 code #ifdef REDIS_TEST L2590-2591
+redis/src/dict.c#161 code #define UNUSED(V) ((void) V) L2593-2594
+redis/src/dict.c#162 fn uint64_t hashCallback(const void *key) { L2596-2598
+redis/src/dict.c#163 fn int compareCallback(dictCmpCache *cache, const void *key1, const void *key2) { L2600-2608
+redis/src/dict.c#164 fn void freeCallback(dict *d, void *val) { L2610-2614
+redis/src/dict.c#165 fn char *stringFromLongLong(long long value) { L2616-2626
+redis/src/dict.c#166 fn char *stringFromSubstring(void) { L2628-2652
+redis/src/dict.c#167 code dictType BenchmarkDictType = { L2654-2662
+redis/src/dict.c#168 code /* Same as BenchmarkDictType, but a no_value=1 (set-style) dict -- used to verify L2664-2671
+redis/src/dict.c#169 comment /* ------------------------- verification helpers --------------------------- */ L2673-2673
+redis/src/dict.c#170 code /* Sum of the bucketChanged() deltas of the dict under test. */ L2675-2676
+redis/src/dict.c#171 fn static void testBucketChanged(dict *d, long long delta) { L2678-2681
+redis/src/dict.c#172 fn static uint64_t constHashCallback(const void *key) { L2683-2688 // A hash function that maps every key to the same bucket chain (but still produces a valid tag), to build long bucket chains.
+redis/src/dict.c#173 fn static uint64_t fewBucketsHashCallback(const void *key) { L2690-2694 // Maps every key to one of 4 bucket indexes (but keeps the real tag), so there are several long chains instead of a single one.
+redis/src/dict.c#174 fn static uint64_t sameTagHashCallback(const void *key) { L2696-2700 // Keeps the real bucket index, but gives every key the same tag, so every entry of a bucket is a tag match.
+redis/src/dict.c#175 code static dictType verifyDictType = { L2702-2709
+redis/src/dict.c#176 code static dictType verifyDictTypeVal = { L2711-2716
+redis/src/dict.c#177 code static dictType chainDictType = { L2718-2724
+redis/src/dict.c#178 code static dictType fewBucketsDictType = { L2726-2731
+redis/src/dict.c#179 code static dictType sameTagDictType = { L2733-2739
+redis/src/dict.c#180 fn static void dictVerify(dict *d) { L2741-2787 // Checks the structural invariants of the dict: presence bits, tags, bucket indexes, chains, counters and memory accounting.
+redis/src/dict.c#181 fn static void drainRehash(dict *d) { L2789-2794 // Finish an ongoing rehashing.
+redis/src/dict.c#182 code /* Reference model for randomized tests: keys are "k<id>" strings. */ L2796-2797
+redis/src/dict.c#183 struct typedef struct modelCtx { L2799-2805
+redis/src/dict.c#184 fn static int keyId(const void *key) { L2807-2809
+redis/src/dict.c#185 fn static char *keyForId(int id) { L2811-2818
+redis/src/dict.c#186 fn static int modelAdd(modelCtx *m, dict *d, int id) { L2820-2832
+redis/src/dict.c#187 fn static int modelDel(modelCtx *m, dict *d, int id) { L2834-2846
+redis/src/dict.c#188 fn static void modelCheck(modelCtx *m, dict *d) { L2848-2868 // Verify content equals the model by iterating (safe) and by lookups.
+redis/src/dict.c#189 fn static void modelScanCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2870-2883
+redis/src/dict.c#190 struct typedef struct scanMutationCtx { L2885-2892
+redis/src/dict.c#191 fn static void scanMutationCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2894-2930
+redis/src/dict.c#192 code #define SCAN_DELETE_PREV_KEYS (3 * DICT_BUCKET_SLOTS) L2932-2932
+redis/src/dict.c#193 struct typedef struct scanDeletePrevCtx { L2934-2938
+redis/src/dict.c#194 fn static void scanDeletePrevCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2940-2955 // Deletes the entry emitted before this one, which is not the entry passed to the callback.
+redis/src/dict.c#195 code #define start_benchmark() start = timeInMilliseconds() L2957-2961
+redis/src/dict.c#196 fn static void dictRandomizedTest(dictType *type, int rounds, int ops_per_round) { L2963-3076 // Randomized test against a reference model.
+redis/src/dict.c#197 fn static void testDeleteKey(dict *d, const char *key, int deletion) { L3078-3098 // Exercise every deletion API, including the key-clearing step used by asynchronous database deletion.
+redis/src/dict.c#198 code /* The value hook of the prefetch tests: records the entry it is given, and L3100-3103
+redis/src/dict.c#199 fn static void *prefetchValueHook(const dictEntry *de) { L3105-3109
+redis/src/dict.c#200 fn static int prefetchLookupReads(dict *d, uint64_t hash, const void *addr) { L3111-3126 // Returns 1 if `addr` is a bucket that a dictFind() of a key with `hash` visits, or a tag-matching entry of such a bucket.
+redis/src/dict.c#201 fn static int prefetchCheckLookup(dict *d, const void *key, int present) { L3128-3164 // Runs a prefetch lookup of `key` to its end and checks it against dictFind(): it ends, reads only what dictFind() reads, changes nothing, and finds the same entry.
+redis/src/dict.c#202 fn static int dictPrefetchTest(dictType *type, int n, int chains, int rehashing) { L3166-3202 // Prefetch test of a dict of `type` with `n` keys: looks up each key, and as many keys that are not in the dict.
+redis/src/dict.c#203 fn int dictTest(int argc, char **argv, int flags) { L3204-4054 // ./redis-server test dict [<count> | --accurate]
+  redis/src/dict.c#204 part 1/6 /* ./redis-server test dict [<count> | --accurate] */ L3204-3345
+  redis/src/dict.c#205 part 2/6 assert(!dictIsRehashing(d)); L3346-3487
+  redis/src/dict.c#206 part 3/6 } L3488-3629
+  redis/src/dict.c#207 part 4/6 assert(dictSize(dc) == DICT_BUCKET_SLOTS + (unsigned long)additions); L3630-3771
+  redis/src/dict.c#208 part 5/6 TEST("Safe iterator compacts chains emptied before it reaches them") { L3772-3913
+  redis/src/dict.c#209 part 6/6 assert(de != NULL); L3914-4054
+redis/src/dict.c#210 code #endif L4055-4055
+redis/src/memory_prefetch.h#1 header Copyright (c) 2025-Present, Redis Ltd. L1-13
+redis/src/memory_prefetch.h#2 text #ifndef MEMORY_PREFETCH_H L15-16
+redis/src/memory_prefetch.h#3 code #include <stddef.h> L18-18
+redis/src/memory_prefetch.h#4 code struct client; L20-21
+redis/src/memory_prefetch.h#5 code void prefetchCommandsBatchInit(void); L23-28 // Cross-command batch prefetching
+redis/src/memory_prefetch.h#6 code #define DICT_PREFETCH_MAX_SIZE 64 L30-38 // Intra-command prefetch: prefetch dict lookup data for an array of keys.
+redis/src/memory_prefetch.h#7 text #endif /* MEMORY_PREFETCH_H */ L40-40
+redis/src/listpack.h#1 header Listpack -- A lists of strings serialization format L1-13
+redis/src/listpack.h#2 text #ifndef __LISTPACK_H L15-16
+redis/src/listpack.h#3 code #include <stdlib.h> L18-19
+redis/src/listpack.h#4 code #define LP_INTBUF_SIZE 21 /* 20 digits of -2^63 + 1 null term = 21. */ L21-21
+redis/src/listpack.h#5 text #define LP_BEFORE 0 L23-26 // lpInsert() where argument possible values:
+redis/src/listpack.h#6 code typedef struct { L28-35 // Each entry in the listpack is either a string or an integer.
+  redis/src/listpack.h#7 code unsigned char *sval; L30-34 // When string is used, it is provided with the length (slen).
+redis/src/listpack.h#8 code unsigned char *lpNew(size_t capacity); L37-40
+redis/src/listpack.h#9 text unsigned char *lpInsertString(unsigned char *lp, unsigned char *s, uint32_t slen, L41-42
+  redis/src/listpack.h#10 code unsigned char *p, int where, unsigned char **newp); L42-42
+redis/src/listpack.h#11 text unsigned char *lpInsertInteger(unsigned char *lp, long long lval, L43-44
+  redis/src/listpack.h#12 code unsigned char *p, int where, unsigned char **newp); L44-44
+redis/src/listpack.h#13 code unsigned char *lpPrepend(unsigned char *lp, unsigned char *s, uint32_t slen); L45-54
+redis/src/listpack.h#14 text unsigned char *lpBatchInsert(unsigned char *lp, unsigned char *p, int where, L55-56
+  redis/src/listpack.h#15 code listpackEntry *entries, unsigned int len, unsigned char **newp); L56-56
+redis/src/listpack.h#16 code unsigned char *lpBatchDelete(unsigned char *lp, unsigned char **ps, unsigned long count); L57-78
+redis/src/listpack.h#17 text int lpValidateIntegrity(unsigned char *lp, size_t size, int deep, L79-80
+  redis/src/listpack.h#18 code listpackValidateEntryCB entry_cb, void *cb_userdata); L80-80
+redis/src/listpack.h#19 code unsigned char *lpUpgradeCompactBacklen(unsigned char *lp, size_t *size); L81-84
+redis/src/listpack.h#20 text void lpRandomPair(unsigned char *lp, unsigned long total_count, L85-86
+  redis/src/listpack.h#21 code listpackEntry *key, listpackEntry *val, int tuple_len); L86-86
+redis/src/listpack.h#22 text void lpRandomPairs(unsigned char *lp, unsigned int count, L87-88
+  redis/src/listpack.h#23 code listpackEntry *keys, listpackEntry *vals, int tuple_len); L88-88
+redis/src/listpack.h#24 text unsigned int lpRandomPairsUnique(unsigned char *lp, unsigned int count, L89-90
+  redis/src/listpack.h#25 code listpackEntry *keys, listpackEntry *vals, int tuple_len); L90-90
+redis/src/listpack.h#26 code void lpRandomEntries(unsigned char *lp, unsigned int count, listpackEntry *entries); L91-91
+redis/src/listpack.h#27 text unsigned char *lpNextRandom(unsigned char *lp, unsigned char *p, unsigned int *index, L92-93
+  redis/src/listpack.h#28 code unsigned int remaining, int tuple_len); L93-93
+redis/src/listpack.h#29 code int lpSafeToAdd(unsigned char* lp, size_t add); L94-95
+redis/src/listpack.h#30 code #ifdef REDIS_TEST L97-99
+redis/src/listpack.h#31 text #endif L101-101
+redis/src/defrag.c#1 header /* L1-19
+redis/src/defrag.c#2 imports #include "server.h" L21-25
+redis/src/defrag.c#3 code #ifdef HAVE_DEFRAG L27-27
+redis/src/defrag.c#4 code #define DEFRAG_CYCLE_US 500 /* Standard duration of defrag cycle (in microseconds) */ L29-29
+redis/src/defrag.c#5 code typedef enum { DEFRAG_NOT_DONE = 0, L31-32
+redis/src/defrag.c#6 code /* L34-50
+redis/src/defrag.c#7 code /* Function pointer type for freeing context in defragmentation stages. */ L52-58
+redis/src/defrag.c#8 struct struct DefragContext { L60-75 // Globals needed for the main defrag processing logic.
+redis/src/defrag.c#9 code static struct DefragContext defrag = {0, 0, 0, 0, 1.0f}; L76-76
+redis/src/defrag.c#10 code #define ITER_SLOT_DEFRAG_LUT (-2) L78-79
+redis/src/defrag.c#11 code /* There are a number of stages which process a kvstore. To simplify this, a stage helper function L81-92
+redis/src/defrag.c#12 code /* The kvstore helper uses this function to perform tasks before continuing the iteration. For the L94-106
+redis/src/defrag.c#13 code typedef struct { L108-110
+redis/src/defrag.c#14 code /* When scanning a main kvstore, large elements are queued for later handling rather than L112-122
+redis/src/defrag.c#15 code /* Context for subexpires */ L124-130
+redis/src/defrag.c#16 code /* Context for pubsub kvstores */ L132-138
+redis/src/defrag.c#17 code typedef struct { L140-143
+redis/src/defrag.c#18 code /* this method was added to jemalloc in order to help us understand which L145-147
+redis/src/defrag.c#19 code #if !defined(DEBUG_DEFRAG_FORCE) L149-149
+redis/src/defrag.c#20 fn void* activeDefragAllocWithoutFree(void *ptr) { L150-169 // Defrag helper for generic allocations without freeing old pointer.
+redis/src/defrag.c#21 fn void activeDefragFree(void *ptr) { L171-173
+redis/src/defrag.c#22 fn void* activeDefragAlloc(void *ptr) { L175-185 // Defrag helper for generic allocations.
+redis/src/defrag.c#23 fn void *activeDefragAllocRaw(size_t size) { L187-190 // Raw memory allocation for defrag, avoid using tcache.
+redis/src/defrag.c#24 fn void activeDefragFreeRaw(void *ptr) { L192-196 // Raw memory free for defrag, avoid using tcache.
+redis/src/defrag.c#25 code #else L197-197
+redis/src/defrag.c#26 fn void *activeDefragAllocWithoutFree(void *ptr) { L198-206
+redis/src/defrag.c#27 fn void activeDefragFree(void *ptr) { L208-210
+redis/src/defrag.c#28 fn void *activeDefragAlloc(void *ptr) { L212-217
+redis/src/defrag.c#29 fn void *activeDefragAllocRaw(size_t size) { L219-221
+redis/src/defrag.c#30 fn void activeDefragFreeRaw(void *ptr) { L223-226
+redis/src/defrag.c#31 code #endif L227-227
+redis/src/defrag.c#32 fn sds activeDefragSds(sds sdsptr) { L229-243 // Defrag helper for sds strings returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#33 fn HashEntry *activeDefragEntry(HashEntry *hEntry) { L245-270 // Defrag helper for hfield (entry) strings returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#34 fn void *activeDefragHfieldAndUpdateRef(void *ptr, void *privdata) { L272-290 // Defrag helper for hfield strings and update the reference in the dict.
+redis/src/defrag.c#35 fn static void *activeDefragSetEntry(void *ptr) { L292-300 // Defrag a set member: a plain sds or a SetEntry (an sds with an ExpireMeta in front of it).
+redis/src/defrag.c#36 fn static void *activeDefragSetEntryAndUpdateRef(void *ptr, void *privdata) { L302-312 // Like activeDefragHfieldAndUpdateRef(), for the members that have an expiration, which are reached through the ebuckets of the set.
+redis/src/defrag.c#37 fn static void activeDefragSetDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L314-323 // Scan callback for the dict of a set that can hold member expirations.
+redis/src/defrag.c#38 fn static unsigned long activeDefragSetExpireBuckets(dict *d, unsigned long cursor) { L325-335 // Defrag the members that have an expiration of a set, through its ebuckets.
+redis/src/defrag.c#39 fn static void activeDefragSetExDict(dict *d) { L337-351 // Defrag a dict of a set that can hold member expirations, completely.
+redis/src/defrag.c#40 fn robj *activeDefragStringObEx(robj* ob, int expected_refcount) { L353-391 // Defrag helper for robj and/or string objects with expected refcount.
+redis/src/defrag.c#41 fn robj *activeDefragStringOb(robj* ob) { L393-400 // Defrag helper for robj and/or string objects returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#42 fn luaScript *activeDefragLuaScript(luaScript *script) { L402-420 // Defrag helper for lua scripts returns NULL in case the allocation wasn't moved.
+redis/src/defrag.c#43 fn dict *dictDefragTables(dict *d) { L422-447 // Defrag helper for dict main allocations (dict struct, and hash tables).
+redis/src/defrag.c#44 fn void zslUpdateNode(zskiplist *zsl, zskiplistNode *oldnode, zskiplistNode *newnode, zskiplistNode **update) { L449-464 // Internal function used by activeDefragZsetNode
+redis/src/defrag.c#45 fn void activeDefragZsetNode(zset *zs, dictEntry *de, dictEntryLink plink) { L466-500 // Defrag a single zset node, update dictEntry and skiplist struct
+redis/src/defrag.c#46 code #define DEFRAG_SDS_DICT_NO_VAL 0 L502-506
+redis/src/defrag.c#47 fn void activeDefragSdsDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L508-512
+redis/src/defrag.c#48 fn void activeDefragLuaScriptDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L514-523
+redis/src/defrag.c#49 fn void activeDefragHfieldDictCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L525-538
+redis/src/defrag.c#50 fn void activeDefragSdsDict(dict* d, int val_type) { L540-558 // Defrag a dict with sds key and optional value (either ptr, sds or robj string)
+redis/src/defrag.c#51 fn void activeDefragHfieldDict(dict *d) { L560-585 // Defrag a dict with hfield key (no separate value - value is part of entry).
+redis/src/defrag.c#52 fn void activeDefragQuickListNode(quicklist *ql, quicklistNode **node_ref) { L587-604 // Defrag a list of ptr, sds or robj string values
+redis/src/defrag.c#53 fn void activeDefragQuickListNodes(quicklist *ql) { L606-612
+redis/src/defrag.c#54 fn void defragLater(defragKeysCtx *ctx, kvobj *kv) { L614-625 // when the value has lots of elements, we want to handle it later and not as part of the main dictionary scan.
+redis/src/defrag.c#55 fn long scanLaterList(robj *ob, unsigned long *cursor, monotime endtime) { L627-668 // returns 0 if no more work needs to be been done, and 1 if time is up and more work is needed.
+redis/src/defrag.c#56 code typedef struct { L670-672
+redis/src/defrag.c#57 fn void scanZsetCallback(void *privdata, const dictEntry *_de, dictEntryLink plink) { L674-679
+redis/src/defrag.c#58 fn void scanLaterZset(robj *ob, unsigned long *cursor) { L681-688
+redis/src/defrag.c#59 fn void scanCallbackCountScanned(void *privdata, const dictEntry *de, dictEntryLink plink) { L690-696 // Used as scan callback when all the work is done in the dictDefragFunctions.
+redis/src/defrag.c#60 fn void scanLaterSet(robj *ob, unsigned long *cursor) { L698-731
+redis/src/defrag.c#61 fn void scanLaterHash(robj *ob, unsigned long *cursor) { L733-776
+redis/src/defrag.c#62 fn void defragQuicklist(defragKeysCtx *ctx, kvobj *kv) { L778-787
+redis/src/defrag.c#63 fn void defragZsetSkiplist(defragKeysCtx *ctx, kvobj *ob) { L789-818
+redis/src/defrag.c#64 fn void defragZsetBtree(defragKeysCtx *ctx, kvobj *ob) { L820-838 // Defragment a B+ tree now, or schedule its pages for incremental work.
+redis/src/defrag.c#65 fn void defragHash(defragKeysCtx *ctx, kvobj *ob) { L840-851
+redis/src/defrag.c#66 fn void defragSet(defragKeysCtx *ctx, kvobj *ob) { L853-866
+redis/src/defrag.c#67 fn void defragArray(defragKeysCtx *ctx, kvobj *ob) { L868-892 // Arrays can be expensive to defrag in one shot because they may contain many independently allocated slices.
+redis/src/defrag.c#68 fn void defragBitmapObject(defragKeysCtx *ctx, kvobj *ob) { L894-903
+redis/src/defrag.c#69 fn void defragTmplArray(defragKeysCtx *ctx, kvobj *ob) { L905-919 // Defrag a TMPL_ARRAY hash: small in one shot, large incrementally (like the hashtable/set/array paths) so a wide template hash can't stall defrag.
+redis/src/defrag.c#70 fn long scanLaterTmplArray(robj *ob, unsigned long *cursor, monotime endtime) { L921-940 // Incremental defrag of a TMPL_ARRAY's values; cursor = next index.
+redis/src/defrag.c#71 fn int defragRaxNode(raxNode **noderef, void *privdata) { L942-952 // Defrag callback for radix tree iterator, called for each node, used in order to defrag the nodes allocations.
+redis/src/defrag.c#72 fn int scanLaterStreamListpacks(robj *ob, unsigned long *cursor, monotime endtime) { L954-1011 // returns 0 if no more work needs to be been done, and 1 if time is up and more work is needed.
+redis/src/defrag.c#73 code /* optional callback used defrag each rax element (not including the element pointer itself) */ L1013-1014
+redis/src/defrag.c#74 fn void defragRadixTree(rax **raxref, int defrag_data, raxDefragFunction *element_cb, void *element_cb_data) { L1016-1041 // defrag radix tree including: 1) rax struct 2) rax nodes 3) rax entry data (only if defrag_data is specified) 4) call a callback per element, and allow the callback to return a new pointer for the element
+redis/src/defrag.c#75 fn void* defragStreamConsumerPendingEntry(raxIterator *ri, void *privdata) { L1043-1052
+redis/src/defrag.c#76 fn void* defragStreamCGPendingEntry(raxIterator *ri, void *privdata) { L1054-1085
+redis/src/defrag.c#77 fn void* defragStreamConsumer(raxIterator *ri, void *privdata) { L1087-1103
+redis/src/defrag.c#78 fn void* defragStreamConsumerGroup(raxIterator *ri, void *privdata) { L1105-1121
+redis/src/defrag.c#79 fn static void defragIdmpProducer(idmpProducer *producer) { L1123-1152 // Defrag a single idmpProducer's dict and linked list entries.
+redis/src/defrag.c#80 fn static void* defragIdmpProducerCallback(raxIterator *ri, void *privdata) { L1154-1163
+redis/src/defrag.c#81 fn void defragStream(defragKeysCtx *ctx, kvobj *ob) { L1165-1199
+redis/src/defrag.c#82 fn void defragModule(defragKeysCtx *ctx, redisDb *db, kvobj *kv) { L1201-1210 // Defrag a module key.
+redis/src/defrag.c#83 fn robj *activeDefragKvobj(kvobj* kv, int without_free) { L1212-1257 // Defrag a kvobj structure, taking into account optional preceding metadata.
+redis/src/defrag.c#84 fn void defragKey(defragKeysCtx *ctx, dictEntry *de, dictEntryLink link) { L1259-1386 // for each key we scan in the main dict, this function will attempt to defrag all the various pointers it has.
+redis/src/defrag.c#85 fn static void dbKeysScanCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L1388-1397 // Defrag scan callback for the main db dictionary.
+redis/src/defrag.c#86 code #if !defined(DEBUG_DEFRAG_FORCE) L1399-1399
+redis/src/defrag.c#87 fn float getAllocatorFragmentation(size_t *out_frag_bytes) { L1400-1432 // Utility function to get the fragmentation ratio from jemalloc.
+redis/src/defrag.c#88 code #else L1433-1433
+redis/src/defrag.c#89 fn float getAllocatorFragmentation(size_t *out_frag_bytes) { L1434-1438
+redis/src/defrag.c#90 code #endif L1439-1439
+redis/src/defrag.c#91 fn void defragPubsubScanCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L1441-1477 // Defrag scan callback for the pubsub dictionary.
+redis/src/defrag.c#92 fn int defragLaterItem(defragKeysCtx *ctx, kvobj *ob, monotime endtime) { L1479-1531 // returns 0 more work may or may not be needed (see non-zero cursor), and 1 if time is up and more work is needed.
+redis/src/defrag.c#93 fn static int defragIsRunning(void) { L1533-1535
+redis/src/defrag.c#94 fn static doneStatus defragLaterStep(void *ctx, monotime endtime) { L1537-1583 // A kvstoreHelperPreContinueFn
+redis/src/defrag.c#95 code #define INTERPOLATE(x, x1, x2, y1, y2) ( (y1) + ((x)-(x1)) * ((y2)-(y1)) / ((x2)-(x1)) ) L1585-1586
+redis/src/defrag.c#96 fn void defragFragCachePut(size_t frag_bytes, size_t allocated) { L1588-1596 // Publish (Lua-subtracted) frag values with the current cronloops stamp.
+redis/src/defrag.c#97 fn int defragFragCacheTake(float *out_frag_pct, size_t *out_frag_bytes) { L1598-1605
+redis/src/defrag.c#98 fn void computeDefragCycles(void) { L1607-1664 // decide if defrag is needed, and at what CPU effort to invest in it
+redis/src/defrag.c#99 fn static doneStatus defragStageKvstoreHelper(monotime endtime, L1666-1718 // This helper function handles most of the work for iterating over a kvstore.
+redis/src/defrag.c#100 fn static doneStatus defragStageDbKeys(void *ctx, monotime endtime) { L1720-1738
+redis/src/defrag.c#101 fn static doneStatus defragStageExpiresKvstore(void *ctx, monotime endtime) { L1740-1755
+redis/src/defrag.c#102 fn static doneStatus defragStageBlessedKvstore(void *ctx, monotime endtime) { L1757-1774
+redis/src/defrag.c#103 fn void *activeDefragSubexpiresOB(void *ptr, void *privdata) { L1776-1805 // Defrag (hash) object with subexpiry and update its reference in the DB keys.
+redis/src/defrag.c#104 fn static doneStatus defragStageSubexpires(void *ctx, monotime endtime) { L1807-1854
+redis/src/defrag.c#105 fn static doneStatus defragStagePubsubKvstore(void *ctx, monotime endtime) { L1856-1865
+redis/src/defrag.c#106 fn static doneStatus defragLuaScripts(void *ctx, monotime endtime) { L1867-1872
+redis/src/defrag.c#107 fn static void defragTmplRegistryCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L1874-1878
+redis/src/defrag.c#108 fn static doneStatus defragRegistryDict(dict **dref, unsigned long *cursor, L1880-1907 // Defrag a registry lookup dict, invoking 'scan_fn' per entry, the way defragStageKvstoreHelper() does.
+redis/src/defrag.c#109 fn static doneStatus defragStageHashTemplatesByFields(void *ctx, monotime endtime) { L1909-1912
+redis/src/defrag.c#110 fn static doneStatus defragStageHashTemplatesByFieldsLp(void *ctx, monotime endtime) { L1914-1917
+redis/src/defrag.c#111 fn static doneStatus defragStageHashTemplatesById(void *ctx, monotime endtime) { L1919-1930
+redis/src/defrag.c#112 fn static doneStatus defragModuleGlobals(void *ctx, monotime endtime) { L1932-1958 // Handles defragmentation of module global data.
+redis/src/defrag.c#113 fn static void freeDefragKeysContext(void *ctx) { L1960-1966
+redis/src/defrag.c#114 fn static void freeDefragModelContext(void *ctx) { L1968-1972
+redis/src/defrag.c#115 fn static void freeDefragContext(void *ptr) { L1974-1979
+redis/src/defrag.c#116 fn static void addDefragStage(defragStageFn stage_fn, defragStageContextFreeFn ctx_free_fn, void *ctx) { L1981-1987
+redis/src/defrag.c#117 fn static void updateDefragDecayRate(float frag_pct) { L1989-2008 // Updates the defrag decay rate based on the observed effectiveness of the defrag process.
+redis/src/defrag.c#118 fn static void endDefragCycle(int normal_termination) { L2010-2045 // Called at the end of a complete defrag cycle, or when defrag is terminated
+redis/src/defrag.c#119 fn static int computeDefragCycleUs(void) { L2047-2103 // Must be called at the start of the timeProc as it measures the delay from the end of the previous timeProc invocation when performing the computation.
+redis/src/defrag.c#120 fn static int computeDelayMs(monotime intendedEndtime) { L2105-2129 // Must be called at the end of the timeProc as it records the timeproc_end_time for use in the next computeDefragCycleUs computation.
+redis/src/defrag.c#121 fn static int activeDefragTimeProc(struct aeEventLoop *eventLoop, long long id, void *clientData) { L2131-2191 // An independent time proc for defrag.
+redis/src/defrag.c#122 fn void defragWhileBlocked(void) { L2193-2215 // During long running scripts, or while loading, there is a periodic function for handling other actions.
+redis/src/defrag.c#123 fn static void beginDefragCycle(void) { L2217-2300
+redis/src/defrag.c#124 fn void activeDefragCycle(void) { L2302-2312
+redis/src/defrag.c#125 code #else /* HAVE_DEFRAG */ L2314-2314
+redis/src/defrag.c#126 fn void activeDefragCycle(void) { L2316-2318
+redis/src/defrag.c#127 fn void *activeDefragAlloc(void *ptr) { L2320-2323
+redis/src/defrag.c#128 fn void *activeDefragAllocRaw(size_t size) { L2325-2328
+redis/src/defrag.c#129 fn void activeDefragFreeRaw(void *ptr) { L2330-2333
+redis/src/defrag.c#130 fn robj *activeDefragStringOb(robj *ob) { L2335-2338
+redis/src/defrag.c#131 fn sds activeDefragSds(sds sdsptr) { L2340-2343
+redis/src/defrag.c#132 fn void defragWhileBlocked(void) { L2345-2346
+redis/src/defrag.c#133 fn void defragFragCachePut(size_t frag_bytes, size_t allocated) { L2348-2350
+redis/src/defrag.c#134 fn int defragFragCacheTake(float *out_frag_pct, size_t *out_frag_bytes) { L2352-2355
+redis/src/defrag.c#135 code #endif L2357-2357
+redis/tests/modules/zset.c#1 imports #include "redismodule.h" L1-5
+redis/tests/modules/zset.c#2 fn int zset_rem(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L7-22 // ZSET.REM key element Removes an occurrence of an element from a sorted set.
+redis/tests/modules/zset.c#3 fn int zset_add(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L24-47 // ZSET.ADD key score member Adds a specified member with the specified score to the sorted set stored at key.
+redis/tests/modules/zset.c#4 fn int zset_incrby(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L49-72 // ZSET.INCRBY key member increment Increments the score stored at member in the sorted set stored at key by increment.
+redis/tests/modules/zset.c#5 fn static int zset_range_bound(RedisModuleString *arg, double *value) { L74-88 // Range APIs take doubles directly, so expose NaN bounds even though RedisModule_StringToDouble() rejects them.
+redis/tests/modules/zset.c#6 fn int zset_range(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L90-152 // ZSET.RANGE key score first|last min max minex maxex ZSET.RANGE key lex first|last min max Exposes the module range iterator to the test suite.
+redis/tests/modules/zset.c#7 fn int zset_range_mutate(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L154-178 // Invalidate the rank saved by a B+ tree range iterator.
+redis/tests/modules/zset.c#8 code /* Structure to hold data for the delall scan callback */ L180-186
+redis/tests/modules/zset.c#9 fn void zset_delall_callback(RedisModuleCtx *ctx, RedisModuleString *keyname, RedisModuleKey *key, void *privdata) { L188-218 // Callback function for scanning keys and collecting zset keys to delete
+redis/tests/modules/zset.c#10 fn int zset_delall(RedisModuleCtx *ctx, REDISMODULE_ATTR_UNUSED RedisModuleString **argv, int argc) { L220-263 // ZSET.DELALL Iterates through the keyspace and deletes all keys of type "zset".
+redis/tests/modules/zset.c#11 code /* A ZPOPMIN/ZPOPMAX notification fires after the last member is popped but L265-268
+redis/tests/modules/zset.c#12 fn static void zset_count_empty_read(RedisModuleCallReply *reply) { L270-274
+redis/tests/modules/zset.c#13 fn static int zset_pop_notification(RedisModuleCtx *ctx, int type, const char *event, L276-291
+redis/tests/modules/zset.c#14 fn int zset_emptyreads(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L293-299
+redis/tests/modules/zset.c#15 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L301-340
+redis/src/testhelp.h#1 header This is a really minimal testing framework for C. L1-17
+redis/src/testhelp.h#2 text #ifndef __TESTHELP_H L19-20
+redis/src/testhelp.h#3 text #define REDIS_TEST_ACCURATE (1<<0) L22-25
+redis/src/testhelp.h#4 code extern int __failed_tests; L28-29
+redis/src/testhelp.h#5 text #define test_cond(descr,_c) do { \ L31-34
+  redis/src/testhelp.h#6 text __test_num++; printf("%d - %s: ", __test_num, descr); \ L32-33
+redis/src/testhelp.h#7 text #define test_report() do { \ L35-45
+  redis/src/testhelp.h#8 code if (__failed_tests) { \ L36-40
+  redis/src/testhelp.h#12 text } else { \ L41-44
+redis/src/testhelp.h#15 text #endif L47-47
+redis/src/lolwut8.c#1 header /* L1-12
+redis/src/lolwut8.c#2 imports #include "server.h" L14-15
+redis/src/lolwut8.c#3 comment /* The LOLWUT 8 command: L17-26
+redis/src/lolwut8.c#4 code // Structure to represent a verse with its metrical characteristics. L28-36
+redis/src/lolwut8.c#5 fn static void shuffle(Verse *array, int size) { L38-46 // Fisher-Yates shuffle algorithm to randomize verse order.
+redis/src/lolwut8.c#6 fn void lolwut8Command(client *c) { L48-179
+redis/src/sha256.c#1 header /********************************************************************* L1-13
+redis/src/sha256.c#2 comment /*************************** HEADER FILES ***************************/ L15-15
+redis/src/sha256.c#3 imports #include <stdlib.h> L16-18
+redis/src/sha256.c#4 code /****************************** MACROS ******************************/ L20-22
+redis/src/sha256.c#5 code #define CH(x,y,z) (((x) & (y)) ^ (~(x) & (z))) L24-29
+redis/src/sha256.c#6 code /**************************** VARIABLES *****************************/ L31-41
+redis/src/sha256.c#7 fn void sha256_transform(SHA256_CTX *ctx, const BYTE data[]) L43-88 // FUNCTION DEFINITIONS
+redis/src/sha256.c#8 fn void sha256_init(SHA256_CTX *ctx) L90-102
+redis/src/sha256.c#9 fn void sha256_update(SHA256_CTX *ctx, const BYTE data[], size_t len) L104-117
+redis/src/sha256.c#10 fn void sha256_final(SHA256_CTX *ctx, BYTE hash[]) L119-163
+redis/tests/modules/cluster_topology.c#1 header /* This module is used to test the RedisModuleEvent_ClusterTopologyChange L1-15
+redis/tests/modules/cluster_topology.c#2 imports #include "redismodule.h" L17-17
+redis/tests/modules/cluster_topology.c#3 code static long long event_count = 0; /* Total notifications received. */ L19-23
+redis/tests/modules/cluster_topology.c#4 fn static void clusterTopologyCallback(RedisModuleCtx *ctx, RedisModuleEvent e, L25-42
+redis/tests/modules/cluster_topology.c#5 fn static int statsCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L44-60 // cluster_topology.stats -> {events, slot, role, state, node}
+redis/tests/modules/cluster_topology.c#6 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L62-78
+redis/tests/modules/scan.c#1 imports #include "redismodule.h" L1-5
+redis/tests/modules/scan.c#2 code typedef struct { L7-9
+redis/tests/modules/scan.c#3 fn void scan_strings_callback(RedisModuleCtx *ctx, RedisModuleString* keyname, RedisModuleKey* key, void *privdata) { L11-29
+redis/tests/modules/scan.c#4 fn int scan_strings(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L31-47
+redis/tests/modules/scan.c#5 code typedef struct { L49-52
+redis/tests/modules/scan.c#6 fn void scan_key_callback(RedisModuleKey *key, RedisModuleString* field, RedisModuleString* value, void *privdata) { L54-76
+redis/tests/modules/scan.c#7 fn int scan_key(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L78-104
+redis/tests/modules/scan.c#8 code typedef struct { L106-110
+redis/tests/modules/scan.c#9 fn void scan_key_delete_callback(RedisModuleKey *key, RedisModuleString *field, L112-129
+redis/tests/modules/scan.c#10 fn int scan_key_delete(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L131-150 // Scan a sorted set while deleting the first member from the second callback.
+redis/tests/modules/scan.c#11 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L152-168

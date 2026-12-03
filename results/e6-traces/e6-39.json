@@ -1,0 +1,58 @@
+{
+ "qid": "e6-39",
+ "split": "test",
+ "type": "where",
+ "query": "Where is rdbTryIntegerEncoding defined?",
+ "gt": "redis/src/rdb.c#23",
+ "tokens": {
+  "outline": 9561.5,
+  "ctags": 2827.8,
+  "first50": 4843.2,
+  "whole": 78594.2
+ },
+ "top": {
+  "outline": [
+   "redis/src/rdb.c#22",
+   "redis/src/rdb.c#23",
+   "redis/src/chk.c#20",
+   "redis/src/rdb.c#12",
+   "redis/src/rdb.c#36"
+  ],
+  "ctags": [
+   "redis/src/rdb.c#23",
+   "redis/src/rdb.c#21",
+   "redis/src/rdb.c#4",
+   "redis/src/rdb.c#10",
+   "redis/src/rdb.c#14"
+  ],
+  "first50": [
+   "redis/src/chk.c#7",
+   "redis/src/rdb.c#3",
+   "redis/src/ziplist.h#4",
+   "redis/src/ziplist.h#5",
+   "redis/src/chk.c#6"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

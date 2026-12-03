@@ -1,0 +1,16 @@
+id = "make"
+language = "Makefile"
+extensions = ["mk", "mak"]
+filenames = ["Makefile", "GNUmakefile"]
+line_comment = "#"
+block_style = "indent"
+
+[[declaration]]
+kind = "var"
+pattern = '^(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*[:?+]?='
+name_group = "name"
+
+[[declaration]]
+kind = "target"
+pattern = '^(?P<name>[^#\s:=][^:=]*?)\s*:'
+name_group = "name"

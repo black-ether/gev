@@ -1,0 +1,122 @@
+# PowerShell profile — EXPERIMENTAL DRAFT 1 (rrg powershell-root-outline experiment).
+# Lever 1: TOML profile (tier 2, braces style) for .ps1/.psm1/.psd1.
+# Goal: collapse pp.ps1's root level the way codecore's brace parser does
+# (param(...) one node, switch{...} one node with case children), instead
+# of the generic tier's blank-line paragraph shattering (441 sections).
+id = "powershell"
+language = "PowerShell"
+extensions = ["ps1", "psm1", "psd1"]
+line_comment = "#"
+block_comment_open = "<#"
+block_comment_close = "#>"
+block_style = "braces"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "`"
+template = true
+multiline = true
+
+[[string]]
+open = "'"
+close = "'"
+multiline = true
+
+[[string]]
+open = "@\""
+close = "\"@"
+multiline = true
+
+[[string]]
+open = "@'"
+close = "'@"
+multiline = true
+
+[[declaration]]
+kind = "param"
+pattern = '^\s*param\s*\('
+
+[[declaration]]
+kind = "switch"
+pattern = '^\s*switch\s+.*\{'
+
+[[declaration]]
+kind = "case"
+pattern = "^\\s*'[^']*'\\s*\\{"
+
+[[declaration]]
+kind = "case"
+pattern = '^\s*default\s*\{'
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*function\s+(?P<name>[A-Za-z_][A-Za-z0-9_-]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "class"
+pattern = '^\s*class\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+# Control-flow openers. These matter for the param(...) end: without a
+# following declaration, brace_end scans past the closing paren to the
+# first '{' it finds (an if-block) and swallows it. The '} elseif' /
+# '} else' / '} catch' forms are their own declarations (siblings),
+# matching codecore, whose brace parser also lists them as separate
+# depth-0 nodes.
+[[declaration]]
+kind = "if"
+pattern = '^\s*if\s*\(.*\{'
+
+[[declaration]]
+kind = "elseif"
+pattern = '^\s*\}\s*elseif\s*\(.*\{'
+
+[[declaration]]
+kind = "elseif"
+pattern = '^\s*elseif\s*\(.*\{'
+
+[[declaration]]
+kind = "else"
+pattern = '^\s*\}\s*else\s*\{'
+
+[[declaration]]
+kind = "else"
+pattern = '^\s*else\s*\{'
+
+[[declaration]]
+kind = "try"
+pattern = '^\s*try\s*\{'
+
+[[declaration]]
+kind = "catch"
+pattern = '^\s*\}\s*catch.*\{'
+
+[[declaration]]
+kind = "catch"
+pattern = '^\s*catch.*\{'
+
+[[declaration]]
+kind = "finally"
+pattern = '^\s*\}\s*finally\s*\{'
+
+[[declaration]]
+kind = "finally"
+pattern = '^\s*finally\s*\{'
+
+[[declaration]]
+kind = "foreach"
+pattern = '^\s*foreach\s*\(.*\{'
+
+[[declaration]]
+kind = "for"
+pattern = '^\s*for\s*\(.*\{'
+
+[[declaration]]
+kind = "while"
+pattern = '^\s*while\s*\(.*\{'
+
+[[declaration]]
+kind = "do"
+pattern = '^\s*do\s*\{'

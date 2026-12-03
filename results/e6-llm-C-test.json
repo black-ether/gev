@@ -1,0 +1,743 @@
+{
+ "variant": "C",
+ "split": "test",
+ "records": [
+  {
+   "qid": "e6-11",
+   "split": "test",
+   "type": "how",
+   "query": "How does Task resolve a variable reference like {{.VAR}} in a task?",
+   "gt": "task/internal/templater/templater.go#6",
+   "file_order": [
+    "task/call.go",
+    "task/internal/templater/templater.go",
+    "task/taskrc/ast/taskrc.go",
+    "task/experiments/experiments.go",
+    "task/taskfile/ast/include.go"
+   ],
+   "outline_tokens_chars4": 1484.8,
+   "prompt_tokens": 1877,
+   "completion_tokens": 45,
+   "wall_s": 25.0,
+   "raw_output": "[\"task/call.go#1\", \"task/call.go#2\", \"task/call.go#3\", \"task/call.go#1\", \"task/taskrc/ast/taskrc.go#1\"]",
+   "parsed": [
+    "task/call.go#1",
+    "task/call.go#2",
+    "task/call.go#3",
+    "task/taskrc/ast/taskrc.go#1"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "task/internal/templater/templater.go#10",
+    "task/taskfile/ast/include.go#17",
+    "task/internal/templater/templater.go#11",
+    "task/internal/templater/templater.go#6",
+    "task/taskfile/ast/include.go#9"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": false,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-12",
+   "split": "test",
+   "type": "how",
+   "query": "How does Flask register a URL route on the app?",
+   "gt": "flask/src/flask/sansio/scaffold.py#26",
+   "file_order": [
+    "flask/examples/javascript/tests/test_js_example.py",
+    "flask/examples/celery/make_celery.py",
+    "flask/src/flask/config.py",
+    "flask/src/flask/sessions.py",
+    "flask/src/flask/sansio/scaffold.py"
+   ],
+   "outline_tokens_chars4": 3119.2,
+   "prompt_tokens": 3960,
+   "completion_tokens": 72,
+   "wall_s": 58.2,
+   "raw_output": "[\"flask/examples/javascript/tests/test_js_example.py#1\", \"flask/examples/javascript/tests/test_js_example.py#2\", \"flask/examples/javascript/tests/test_js_example.py#3\", \"flask/examples/celery/make_celery.py#1\", \"flask/examples/celery/make_celery.py#2\"]",
+   "parsed": [
+    "flask/examples/javascript/tests/test_js_example.py#1",
+    "flask/examples/javascript/tests/test_js_example.py#2",
+    "flask/examples/javascript/tests/test_js_example.py#3",
+    "flask/examples/celery/make_celery.py#1",
+    "flask/examples/celery/make_celery.py#2"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "flask/src/flask/sansio/scaffold.py#24",
+    "flask/src/flask/sessions.py#16",
+    "flask/src/flask/sansio/scaffold.py#14",
+    "flask/src/flask/sansio/scaffold.py#33",
+    "flask/src/flask/sessions.py#24"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": false,
+    "5": false
+   }
+  },
+  {
+   "qid": "e6-14",
+   "split": "test",
+   "type": "how",
+   "query": "How does Flask load configuration values from a Python object?",
+   "gt": "flask/src/flask/config.py#14",
+   "file_order": [
+    "flask/examples/javascript/tests/conftest.py",
+    "flask/tests/test_templating.py",
+    "flask/src/flask/config.py",
+    "flask/src/flask/ctx.py",
+    "flask/src/flask/testing.py"
+   ],
+   "outline_tokens_chars4": 3548.8,
+   "prompt_tokens": 4992,
+   "completion_tokens": 64,
+   "wall_s": 73.6,
+   "raw_output": "[\"flask/examples/javascript/tests/conftest.py#1\", \"flask/examples/javascript/tests/conftest.py#2\", \"flask/examples/javascript/tests/conftest.py#3\", \"flask/tests/test_templating.py#1\", \"flask/tests/test_templating.py#2\"]",
+   "parsed": [
+    "flask/examples/javascript/tests/conftest.py#1",
+    "flask/examples/javascript/tests/conftest.py#2",
+    "flask/examples/javascript/tests/conftest.py#3",
+    "flask/tests/test_templating.py#1",
+    "flask/tests/test_templating.py#2"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "flask/src/flask/config.py#14",
+    "flask/src/flask/config.py#13",
+    "flask/src/flask/config.py#15",
+    "flask/src/flask/config.py#11",
+    "flask/src/flask/config.py#12"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-16",
+   "split": "test",
+   "type": "how",
+   "query": "How does Flask open a session from the session cookie?",
+   "gt": "flask/src/flask/sessions.py#30",
+   "file_order": [
+    "flask/tests/test_session_interface.py",
+    "flask/tests/type_check/typing_route.py",
+    "flask/src/flask/__main__.py",
+    "flask/src/flask/sessions.py",
+    "flask/tests/test_apps/cliapp/inner1/inner2/__init__.py"
+   ],
+   "outline_tokens_chars4": 1770.2,
+   "prompt_tokens": 2252,
+   "completion_tokens": 60,
+   "wall_s": 28.7,
+   "raw_output": "[\"flask/tests/test_session_interface.py#1\", \"flask/tests/test_session_interface.py#2\", \"flask/tests/test_session_interface.py#3\", \"flask/tests/type_check/typing_route.py#1\", \"flask/tests/type_check/typing_route.py#2\"]",
+   "parsed": [
+    "flask/tests/test_session_interface.py#1",
+    "flask/tests/test_session_interface.py#2",
+    "flask/tests/test_session_interface.py#3",
+    "flask/tests/type_check/typing_route.py#1",
+    "flask/tests/type_check/typing_route.py#2"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "flask/src/flask/sessions.py#30",
+    "flask/src/flask/sessions.py#15",
+    "flask/src/flask/sessions.py#16",
+    "flask/src/flask/sessions.py#24",
+    "flask/src/flask/sessions.py#18"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-19",
+   "split": "test",
+   "type": "how",
+   "query": "How does ripgrep print a match as JSON?",
+   "gt": "ripgrep/crates/printer/src/json.rs#24",
+   "file_order": [
+    "ripgrep/crates/cli/src/escape.rs",
+    "ripgrep/crates/printer/src/json.rs",
+    "ripgrep/tests/input.rs",
+    "ripgrep/crates/core/main.rs",
+    "ripgrep/crates/cli/src/pattern.rs"
+   ],
+   "outline_tokens_chars4": 4696.8,
+   "prompt_tokens": 6650,
+   "completion_tokens": 71,
+   "wall_s": 105.6,
+   "raw_output": "[\"ripgrep/crates/cli/src/escape.rs#1\", \"ripgrep/crates/cli/src/escape.rs#2\", \"ripgrep/crates/cli/src/escape.rs#3\", \"ripgrep/crates/cli/src/escape.rs#4\", \"ripgrep/crates/cli/src/escape.rs#5\"]",
+   "parsed": [
+    "ripgrep/crates/cli/src/escape.rs#1",
+    "ripgrep/crates/cli/src/escape.rs#2",
+    "ripgrep/crates/cli/src/escape.rs#3",
+    "ripgrep/crates/cli/src/escape.rs#4",
+    "ripgrep/crates/cli/src/escape.rs#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "ripgrep/crates/printer/src/json.rs#59",
+    "ripgrep/crates/printer/src/json.rs#60",
+    "ripgrep/tests/input.rs#19",
+    "ripgrep/tests/input.rs#21",
+    "ripgrep/crates/printer/src/json.rs#13"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": false,
+    "5": false
+   }
+  },
+  {
+   "qid": "e6-20",
+   "split": "test",
+   "type": "how",
+   "query": "How does Preact implement the useState hook?",
+   "gt": "preact/hooks/src/index.js#23",
+   "file_order": [
+    "preact/compat/compiler-runtime.mjs",
+    "preact/hooks/test/browser/useRef.test.jsx",
+    "preact/demo/redux-toolkit.jsx",
+    "preact/demo/suspense.jsx",
+    "preact/hooks/src/index.js"
+   ],
+   "outline_tokens_chars4": 2117.2,
+   "prompt_tokens": 2707,
+   "completion_tokens": 63,
+   "wall_s": 35.5,
+   "raw_output": "[\"preact/compat/compiler-runtime.mjs#1\", \"preact/compat/compiler-runtime.mjs#2\", \"preact/compat/compiler-runtime.mjs#3\", \"preact/hooks/test/browser/useRef.test.jsx#1\", \"preact/hooks/test/browser/useRef.test.jsx#2\"]",
+   "parsed": [
+    "preact/compat/compiler-runtime.mjs#1",
+    "preact/compat/compiler-runtime.mjs#2",
+    "preact/compat/compiler-runtime.mjs#3",
+    "preact/hooks/test/browser/useRef.test.jsx#1",
+    "preact/hooks/test/browser/useRef.test.jsx#2"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "preact/hooks/src/index.js#22",
+    "preact/hooks/src/index.js#25",
+    "preact/hooks/src/index.js#42",
+    "preact/hooks/src/index.js#43",
+    "preact/hooks/src/index.js#23"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": false,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-24",
+   "split": "test",
+   "type": "where",
+   "query": "Where is Stats defined?",
+   "gt": "ripgrep/crates/printer/src/stats.rs#30",
+   "file_order": [
+    "ripgrep/crates/searcher/examples/search-stdin.rs",
+    "ripgrep/crates/core/flags/config.rs",
+    "ripgrep/crates/printer/src/stats.rs",
+    "ripgrep/crates/globset/src/glob.rs",
+    "ripgrep/crates/core/flags/complete/mod.rs"
+   ],
+   "outline_tokens_chars4": 4411.0,
+   "prompt_tokens": 6319,
+   "completion_tokens": 77,
+   "wall_s": 102.4,
+   "raw_output": "[\"ripgrep/crates/searcher/examples/search-stdin.rs#1\", \"ripgrep/crates/searcher/examples/search-stdin.rs#2\", \"ripgrep/crates/searcher/examples/search-stdin.rs#3\", \"ripgrep/crates/core/flags/config.rs#1\", \"ripgrep/crates/core/flags/config.rs#2\"]",
+   "parsed": [
+    "ripgrep/crates/searcher/examples/search-stdin.rs#1",
+    "ripgrep/crates/searcher/examples/search-stdin.rs#2",
+    "ripgrep/crates/searcher/examples/search-stdin.rs#3",
+    "ripgrep/crates/core/flags/config.rs#1",
+    "ripgrep/crates/core/flags/config.rs#2"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "ripgrep/crates/core/flags/config.rs#2",
+    "ripgrep/crates/printer/src/stats.rs#22",
+    "ripgrep/crates/printer/src/stats.rs#21",
+    "ripgrep/crates/printer/src/stats.rs#23",
+    "ripgrep/crates/printer/src/stats.rs#27"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": false,
+    "5": false
+   }
+  },
+  {
+   "qid": "e6-25",
+   "split": "test",
+   "type": "where",
+   "query": "Where is TestGitignoreNegation defined?",
+   "gt": "task/task_test.go#73",
+   "file_order": [
+    "task/call.go",
+    "task/internal/fingerprint/fingerprinter_test.go",
+    "task/errors/errors_taskrc.go",
+    "task/task_test.go",
+    "task/internal/refs/refs_test.go"
+   ],
+   "outline_tokens_chars4": 5039.5,
+   "prompt_tokens": 6768,
+   "completion_tokens": 41,
+   "wall_s": 104.6,
+   "raw_output": "[\"task/call.go#1\", \"task/call.go#2\", \"task/call.go#3\", \"task/call.go#3\", \"task/call.go#3\"]",
+   "parsed": [
+    "task/call.go#1",
+    "task/call.go#2",
+    "task/call.go#3"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "task/task_test.go#73",
+    "task/task_test.go#75",
+    "task/task_test.go#74",
+    "task/task_test.go#76",
+    "task/task_test.go#77"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-26",
+   "split": "test",
+   "type": "where",
+   "query": "Where is TestTaskReferencesFingerprintVar defined?",
+   "gt": "task/taskfile/ast/fingerprint_test.go#3",
+   "file_order": [
+    "task/taskfile/ast/fingerprint_test.go",
+    "task/taskfile/dotenv.go",
+    "task/task.go",
+    "task/internal/flags/flags.go",
+    "task/taskfile/ast/platforms_test.go"
+   ],
+   "outline_tokens_chars4": 1329.8,
+   "prompt_tokens": 1771,
+   "completion_tokens": 56,
+   "wall_s": 23.0,
+   "raw_output": "[\"task/taskfile/ast/fingerprint_test.go#1\", \"task/taskfile/ast/fingerprint_test.go#2\", \"task/taskfile/dotenv.go#1\", \"task/taskfile/dotenv.go#2\", \"task/task.go#1\"]",
+   "parsed": [
+    "task/taskfile/ast/fingerprint_test.go#1",
+    "task/taskfile/ast/fingerprint_test.go#2",
+    "task/taskfile/dotenv.go#1",
+    "task/taskfile/dotenv.go#2",
+    "task/task.go#1"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "task/taskfile/ast/fingerprint_test.go#3",
+    "task/taskfile/ast/fingerprint_test.go#2",
+    "task/taskfile/ast/fingerprint_test.go#1",
+    "task/internal/flags/flags.go#8",
+    "task/internal/flags/flags.go#10"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-34",
+   "split": "test",
+   "type": "where",
+   "query": "Where is formatVarValue defined?",
+   "gt": "task/internal/summary/summary.go#18",
+   "file_order": [
+    "task/internal/summary/summary.go",
+    "task/internal/env/env.go",
+    "task/experiments/experiment_test.go",
+    "task/internal/goext/meta.go",
+    "task/go.mod"
+   ],
+   "outline_tokens_chars4": 1179.2,
+   "prompt_tokens": 1610,
+   "completion_tokens": 56,
+   "wall_s": 20.9,
+   "raw_output": "[\"task/internal/summary/summary.go#1\", \"task/internal/summary/summary.go#2\", \"task/internal/summary/summary.go#3\", \"task/internal/summary/summary.go#4\", \"task/internal/summary/summary.go#5\"]",
+   "parsed": [
+    "task/internal/summary/summary.go#1",
+    "task/internal/summary/summary.go#2",
+    "task/internal/summary/summary.go#3",
+    "task/internal/summary/summary.go#4",
+    "task/internal/summary/summary.go#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "task/internal/summary/summary.go#18",
+    "task/internal/summary/summary.go#19",
+    "task/internal/summary/summary.go#22",
+    "task/internal/env/env.go#7",
+    "task/internal/goext/meta.go#3"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-36",
+   "split": "test",
+   "type": "where",
+   "query": "Where is loads defined?",
+   "gt": "flask/src/flask/json/provider.py#8",
+   "file_order": [
+    "flask/tests/test_apps/cliapp/inner1/__init__.py",
+    "flask/tests/test_helpers.py",
+    "flask/tests/type_check/typing_error_handler.py",
+    "flask/src/flask/json/provider.py",
+    "flask/src/flask/wrappers.py"
+   ],
+   "outline_tokens_chars4": 2059.8,
+   "prompt_tokens": 2764,
+   "completion_tokens": 67,
+   "wall_s": 37.3,
+   "raw_output": "[\"flask/tests/test_apps/cliapp/inner1/__init__.py#1\", \"flask/tests/test_apps/cliapp/inner1/__init__.py#2\", \"flask/tests/test_helpers.py#1\", \"flask/tests/test_helpers.py#2\", \"flask/tests/test_helpers.py#3\"]",
+   "parsed": [
+    "flask/tests/test_apps/cliapp/inner1/__init__.py#1",
+    "flask/tests/test_apps/cliapp/inner1/__init__.py#2",
+    "flask/tests/test_helpers.py#1",
+    "flask/tests/test_helpers.py#2",
+    "flask/tests/test_helpers.py#3"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "flask/src/flask/wrappers.py#15",
+    "flask/src/flask/json/provider.py#8",
+    "flask/src/flask/json/provider.py#15",
+    "flask/tests/test_apps/cliapp/inner1/__init__.py#1",
+    "flask/tests/test_apps/cliapp/inner1/__init__.py#2"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-37",
+   "split": "test",
+   "type": "where",
+   "query": "Where is luaRedisPcall defined?",
+   "gt": "redis/src/script_lua.c#45",
+   "file_order": [
+    "redis/src/adlist.c",
+    "redis/src/estore.c",
+    "redis/src/script_lua.c",
+    "redis/tests/modules/infotest.c",
+    "redis/src/lolwut.h"
+   ],
+   "outline_tokens_chars4": 4702.0,
+   "prompt_tokens": 6024,
+   "completion_tokens": 46,
+   "wall_s": 89.2,
+   "raw_output": "[\"redis/src/adlist.c#1\", \"redis/src/adlist.c#2\", \"redis/src/adlist.c#3\", \"redis/src/adlist.c#4\", \"redis/src/adlist.c#5\"]",
+   "parsed": [
+    "redis/src/adlist.c#1",
+    "redis/src/adlist.c#2",
+    "redis/src/adlist.c#3",
+    "redis/src/adlist.c#4",
+    "redis/src/adlist.c#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "redis/src/script_lua.c#47",
+    "redis/src/script_lua.c#45",
+    "redis/src/adlist.c#20",
+    "redis/src/script_lua.c#32",
+    "redis/src/script_lua.c#34"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-38",
+   "split": "test",
+   "type": "where",
+   "query": "Where is parseSimpleString defined?",
+   "gt": "redis/src/resp_parser.c#5",
+   "file_order": [
+    "redis/src/intset.h",
+    "redis/src/resp_parser.c",
+    "redis/src/util.c",
+    "redis/src/fmtargs.h",
+    "redis/src/mt19937-64.h"
+   ],
+   "outline_tokens_chars4": 3744.8,
+   "prompt_tokens": 6068,
+   "completion_tokens": 47,
+   "wall_s": 89.8,
+   "raw_output": "[\"redis/src/intset.h#1\", \"redis/src/intset.h#2\", \"redis/src/intset.h#3\", \"redis/src/intset.h#4\", \"redis/src/resp_parser.c#1\"]",
+   "parsed": [
+    "redis/src/intset.h#1",
+    "redis/src/intset.h#2",
+    "redis/src/intset.h#3",
+    "redis/src/intset.h#4",
+    "redis/src/resp_parser.c#1"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "redis/src/resp_parser.c#5",
+    "redis/src/util.c#62",
+    "redis/src/resp_parser.c#9",
+    "redis/src/util.c#41",
+    "redis/src/util.c#23"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-40",
+   "split": "test",
+   "type": "where",
+   "query": "Where is regression_3593_invert_max_count_after_context_chunks defined?",
+   "gt": "ripgrep/crates/searcher/src/searcher/glue.rs#70",
+   "file_order": [
+    "ripgrep/crates/searcher/src/searcher/glue.rs",
+    "ripgrep/crates/printer/src/color.rs",
+    "ripgrep/crates/core/flags/parse.rs",
+    "ripgrep/tests/hay.rs",
+    "ripgrep/crates/matcher/tests/test_matcher.rs"
+   ],
+   "outline_tokens_chars4": 4309.8,
+   "prompt_tokens": 6306,
+   "completion_tokens": 86,
+   "wall_s": 98.8,
+   "raw_output": "[\"ripgrep/crates/searcher/src/searcher/glue.rs#1\", \"ripgrep/crates/searcher/src/searcher/glue.rs#2\", \"ripgrep/crates/searcher/src/searcher/glue.rs#3\", \"ripgrep/crates/searcher/src/searcher/glue.rs#4\", \"ripgrep/crates/searcher/src/searcher/glue.rs#5\"]",
+   "parsed": [
+    "ripgrep/crates/searcher/src/searcher/glue.rs#1",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#2",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#3",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#4",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "ripgrep/crates/searcher/src/searcher/glue.rs#70",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#69",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#75",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#17",
+    "ripgrep/crates/searcher/src/searcher/glue.rs#30"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  }
+ ],
+ "excluded": [
+  {
+   "qid": "e6-13",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 12732,
+   "outline_tokens_chars4": 10250.0
+  },
+  {
+   "qid": "e6-15",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 7833,
+   "outline_tokens_chars4": 5863.5
+  },
+  {
+   "qid": "e6-17",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 18933,
+   "outline_tokens_chars4": 14581.2
+  },
+  {
+   "qid": "e6-18",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 7814,
+   "outline_tokens_chars4": 5845.2
+  },
+  {
+   "qid": "e6-21",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 9277,
+   "outline_tokens_chars4": 7110.5
+  },
+  {
+   "qid": "e6-22",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 9647,
+   "outline_tokens_chars4": 6649.0
+  },
+  {
+   "qid": "e6-23",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 49411,
+   "outline_tokens_chars4": 41566.8
+  },
+  {
+   "qid": "e6-27",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 8678,
+   "outline_tokens_chars4": 6686.8
+  },
+  {
+   "qid": "e6-28",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 19398,
+   "outline_tokens_chars4": 15651.2
+  },
+  {
+   "qid": "e6-29",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 11223,
+   "outline_tokens_chars4": 8404.8
+  },
+  {
+   "qid": "e6-30",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 10288,
+   "outline_tokens_chars4": 8445.2
+  },
+  {
+   "qid": "e6-31",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 8281,
+   "outline_tokens_chars4": 6394.8
+  },
+  {
+   "qid": "e6-32",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 23851,
+   "outline_tokens_chars4": 18373.2
+  },
+  {
+   "qid": "e6-33",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 16737,
+   "outline_tokens_chars4": 12511.2
+  },
+  {
+   "qid": "e6-35",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 28990,
+   "outline_tokens_chars4": 21414.2
+  },
+  {
+   "qid": "e6-39",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 9827,
+   "outline_tokens_chars4": 7093.8
+  },
+  {
+   "qid": "e6-41",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 10827,
+   "outline_tokens_chars4": 7435.0
+  },
+  {
+   "qid": "e6-42",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 26385,
+   "outline_tokens_chars4": 20489.8
+  }
+ ]
+}

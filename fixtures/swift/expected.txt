@@ -1,0 +1,5 @@
+fixtures/swift/sample.swift
+L1-2   | import Foundation
+L3-22  | public class Parser {
+L13-21 |   public func nextToken() -> String? {
+L23-27 | public func double(_ n: Int) -> Int {

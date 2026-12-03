@@ -1,0 +1,58 @@
+{
+ "qid": "e6-11",
+ "split": "test",
+ "type": "how",
+ "query": "How does Task resolve a variable reference like {{.VAR}} in a task?",
+ "gt": "task/internal/templater/templater.go#6",
+ "tokens": {
+  "outline": 3344.0,
+  "ctags": 1907.0,
+  "first50": 2627.2,
+  "whole": 10299.2
+ },
+ "top": {
+  "outline": [
+   "task/internal/templater/templater.go#10",
+   "task/taskfile/ast/include.go#17",
+   "task/internal/templater/templater.go#11",
+   "task/taskfile/ast/include.go#9",
+   "task/internal/templater/templater.go#6"
+  ],
+  "ctags": [
+   "task/internal/templater/templater.go#10",
+   "task/internal/templater/templater.go#6",
+   "task/internal/refs/refs.go#4",
+   "task/internal/refs/refs.go#5",
+   "task/internal/templater/templater.go#11"
+  ],
+  "first50": [
+   "task/internal/refs/refs.go#4",
+   "task/taskfile/ast/include.go#2",
+   "task/internal/complete/complete_test.go#3",
+   "task/experiments/experiments.go#4",
+   "task/experiments/experiments.go#6"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": true
+  },
+  "ctags": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

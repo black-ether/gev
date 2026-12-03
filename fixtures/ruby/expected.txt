@@ -1,0 +1,7 @@
+fixtures/ruby/sample.rb
+L1-2   | require "json"
+L4-18  | class Parser
+L6-9   |   def initialize(src)
+L11-17 |   def next_token
+L19-25 | module Helpers
+L21-24 |   def self.double(n)

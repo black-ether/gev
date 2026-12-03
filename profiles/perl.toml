@@ -1,0 +1,27 @@
+id = "perl"
+language = "Perl"
+extensions = ["pl", "pm"]
+line_comment = "#"
+heredoc = true
+block_style = "braces"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*sub\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "package"
+pattern = '^\s*package\s+(?P<name>[A-Za-z_][A-Za-z0-9_:]*)'
+name_group = "name"
+eof_scope = true

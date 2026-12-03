@@ -1,0 +1,58 @@
+{
+ "qid": "e6-16",
+ "split": "test",
+ "type": "how",
+ "query": "How does Flask open a session from the session cookie?",
+ "gt": "flask/src/flask/sessions.py#30",
+ "tokens": {
+  "outline": 2228.5,
+  "ctags": 1284.2,
+  "first50": 1525.0,
+  "whole": 5644.0
+ },
+ "top": {
+  "outline": [
+   "flask/src/flask/sessions.py#30",
+   "flask/src/flask/sessions.py#15",
+   "flask/src/flask/sessions.py#16",
+   "flask/src/flask/sessions.py#24",
+   "flask/src/flask/sessions.py#18"
+  ],
+  "ctags": [
+   "flask/src/flask/sessions.py#24",
+   "flask/src/flask/sessions.py#30",
+   "flask/tests/test_session_interface.py#3",
+   "flask/tests/test_session_interface.py#2",
+   "flask/src/flask/sessions.py#7"
+  ],
+  "first50": [
+   "flask/tests/test_session_interface.py#2",
+   "flask/tests/test_session_interface.py#1",
+   "flask/src/flask/sessions.py#4",
+   "flask/tests/test_session_interface.py#3",
+   "flask/tests/type_check/typing_route.py#1"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

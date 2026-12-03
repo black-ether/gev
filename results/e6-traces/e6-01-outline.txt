@@ -1,0 +1,91 @@
+Query: How does Preact update the real DOM to match a new virtual DOM tree?
+
+preact/src/diff/index.js#1 imports import { BaseComponent, getDomSibling } from '../component'; L1-24
+preact/src/diff/index.js#2 comment /** L26-32
+preact/src/diff/index.js#3 comment /** L34-37
+preact/src/diff/index.js#4 fn export function diff( L39-449 // Diff two virtual nodes and apply proper changes to the DOM @param {PreactElement} parentDom The parent of the DOM element @param {VNode} newVNode The new virtual node @param {VNode} oldVNode The old virtual node @param {object} globalContext The current context object.
+  preact/src/diff/index.js#5 part 1/3 /** L39-175
+  preact/src/diff/index.js#6 part 2/3 ) { L176-312
+  preact/src/diff/index.js#7 part 3/3 } L313-449
+preact/src/diff/index.js#8 fn function rangeEnd(start, nodes) { L451-468 // Find the closing marker of a streamed range.
+preact/src/diff/index.js#9 fn function markAsForce(vnode) { L470-475
+preact/src/diff/index.js#10 fn export function commitRoot(commitQueue, root, refQueue) { L477-502 // @param {Array<Component>} commitQueue List of components which have callbacks to invoke in commitRoot @param {VNode} root
+preact/src/diff/index.js#11 fn function diffElementNodes( L504-732 // Diff two virtual nodes representing DOM element @param {PreactElement} dom The DOM element representing the virtual nodes being diffed @param {VNode} newVNode The new virtual node @param {VNode} oldVNode The old virtual node @param {object} globalContext The current context object @param {string} namespace Current namespace of the DOM node (HTML, SVG, or MathML) @param {Array<PreactElement>} excessDomChildren @param {Array<Component>} commitQueue List of components which have callbacks to invoke in commitRoot @param {boolean} isHydrating Whether or not we are in hydration @param {any[]} refQueue an array of elements needed to invoke refs @param {PreactElement} parentDom The parent this element will be inserted into; new nodes are created from its ownerDocument (e.g.
+  preact/src/diff/index.js#12 part 1/2 /** L504-618
+  preact/src/diff/index.js#13 part 2/2 // existing DOM (e.g. replaceNode) we should read the existing DOM L619-732
+preact/src/diff/index.js#14 fn export function applyRef(ref, value, vnode, owner) { L734-761 // Invoke or update a ref, depending on whether it is a function or object ref.
+preact/src/diff/index.js#15 fn export function unmount(vnode, parentVNode, skipRemove) { L763-823 // Unmount a virtual node from the tree and apply DOM changes @param {VNode} vnode The virtual node to unmount @param {VNode} parentVNode The parent of the VNode that initiated the unmount @param {boolean} [skipRemove] Flag that indicates that a parent node of the current element is already detached from the DOM.
+preact/src/diff/index.js#16 fn function doRender(props, state, context) { L825-828 // The `.render()` method for a PFC backing instance.
+preact/compat/client.mjs#1 imports import { render, hydrate, unmountComponentAtNode } from 'preact/compat'; L1-1
+preact/compat/client.mjs#2 fn export function createRoot(container) { L3-14
+preact/compat/client.mjs#3 fn export function hydrateRoot(container, children) { L16-19
+preact/compat/client.mjs#4 code export default { L21-24
+preact/src/diff/children.js#1 imports import { diff, unmount, applyRef } from './index'; L1-15
+preact/src/diff/children.js#2 comment /** L17-22
+preact/src/diff/children.js#3 fn export function diffChildren( L24-158 // Diff the children of a virtual node @param {PreactElement} parentDom The DOM element whose children are being diffed @param {ComponentChildren} renderResult @param {VNode} newParentVNode The new virtual node whose children should be diff'ed against oldParentVNode @param {VNode} oldParentVNode The old virtual node whose children should be diff'ed against newParentVNode @param {object} globalContext The current context object - modified by getChildContext @param {string} namespace Current namespace of the DOM node (HTML, SVG, or MathML) @param {Array<PreactElement>} excessDomChildren @param {Array<Component>} commitQueue List of components which have callbacks to invoke in commitRoot @param {PreactElement} oldDom The current attached DOM element any new dom elements should be placed around.
+preact/src/diff/children.js#4 fn function constructNewChildrenArray( L160-377 // @param {VNode} newParentVNode @param {ComponentChildren[]} renderResult @param {VNode[]} oldChildren
+  preact/src/diff/children.js#5 part 1/2 /** L160-268
+  preact/src/diff/children.js#6 part 2/2 // oldChildren newChildren L269-377
+preact/src/diff/children.js#7 fn function insert(parentVNode, oldDom, parentDom, isMounting) { L379-441 // @param {VNode} parentVNode @param {PreactElement} oldDom @param {PreactElement} parentDom @param {boolean} isMounting @returns {PreactElement}
+preact/src/diff/children.js#8 fn export function toChildArray(children, out) { L443-461 // Flatten and loop through the children of a virtual node @param {ComponentChildren} children The unflattened children of a virtual node @returns {VNode[]}
+preact/src/diff/children.js#9 fn function findMatchingIndex( L463-528 // @param {VNode} childVNode @param {VNode[]} oldChildren @param {number} skewedIndex @param {number} remainingOldChildren @returns {number}
+preact/compat/test/browser/select.test.jsx#1 imports import { setupScratch, teardown } from '../../../test/_util/helpers'; L1-2
+preact/compat/test/browser/select.test.jsx#2 code describe('Select', () => { L4-5
+preact/compat/test/browser/select.test.jsx#3 code beforeEach(() => { L7-9
+preact/compat/test/browser/select.test.jsx#4 code afterEach(() => { L11-13
+preact/compat/test/browser/select.test.jsx#5 code it('should work with multiple selected (array of values)', () => { L15-15
+preact/compat/test/browser/select.test.jsx#6 fn function App() { L16-24
+preact/compat/test/browser/select.test.jsx#7 code render(<App />, scratch); L26-33
+preact/jsx-runtime/src/index.js#1 imports import { options, Fragment } from 'preact'; L1-3
+preact/jsx-runtime/src/index.js#2 code let vnodeId = 0; L5-5
+preact/jsx-runtime/src/index.js#3 code const isArray = Array.isArray; L7-7
+preact/jsx-runtime/src/index.js#4 comment /** L9-18
+preact/jsx-runtime/src/index.js#5 fn function createVNode(type, props, key, isStaticChildren, __source, __self) { L20-73 // JSX.Element factory used by Babel's {runtime:"automatic"} JSX transform @param {import('../../src/internal').VNode['type']} type @param {import('preact').VNode['props']} props @param {import('preact').VNode['key']} [key] @param {unknown} [isStaticChildren] @param {unknown} [__source] @param {unknown} [__self]
+preact/jsx-runtime/src/index.js#6 fn function jsxTemplate(templates, ...exprs) { L75-88 // Create a template vnode.
+preact/jsx-runtime/src/index.js#7 code const JS_TO_CSS = {}; L90-91
+preact/jsx-runtime/src/index.js#8 fn function normalizeAttrValue(value) { L93-104 // Unwrap potential signals.
+preact/jsx-runtime/src/index.js#9 fn function jsxAttr(name, value) { L106-150 // Serialize an HTML attribute to a string.
+preact/jsx-runtime/src/index.js#10 fn function jsxEscape(value) { L152-181 // Escape a dynamic child passed to `jsxTemplate`.
+preact/jsx-runtime/src/index.js#11 code export { L183-192
+preact/test/browser/vnode-recognition.test.jsx#1 code import { cloneElement, createElement, isValidElement, render } from 'preact'; L1-3
+preact/test/browser/vnode-recognition.test.jsx#2 code describe('VNode recognition', () => { L5-6
+  preact/test/browser/vnode-recognition.test.jsx#3 code let scratch; L6-6
+preact/test/browser/vnode-recognition.test.jsx#4 code beforeEach(() => { L8-10
+  preact/test/browser/vnode-recognition.test.jsx#5 code scratch = setupScratch(); L9-9
+preact/test/browser/vnode-recognition.test.jsx#6 code afterEach(() => { L12-14
+  preact/test/browser/vnode-recognition.test.jsx#7 code teardown(scratch); L13-13
+preact/test/browser/vnode-recognition.test.jsx#8 code for (const [name, create] of [ L16-21
+  preact/test/browser/vnode-recognition.test.jsx#9 code ['createElement', () => createElement('span', null, 'child')], L17-21
+preact/test/browser/vnode-recognition.test.jsx#10 code ]) { L22-31
+  preact/test/browser/vnode-recognition.test.jsx#11 code it('should recognize ' + name + ' VNodes', () => { L23-30
+preact/test/browser/vnode-recognition.test.jsx#13 code for (const depth of [0, 1]) { L33-45
+  preact/test/browser/vnode-recognition.test.jsx#14 code it('should ignore unmarked children at depth ' + depth, () => { L34-44
+preact/test/browser/vnode-recognition.test.jsx#18 code it('should preserve the marker when reusing VNodes', () => { L47-53
+  preact/test/browser/vnode-recognition.test.jsx#19 code const child = createElement('span', null, 'child'); L48-49
+  preact/test/browser/vnode-recognition.test.jsx#20 code expect(scratch.innerHTML).to.equal( L50-52
+preact/test/browser/vnode-recognition.test.jsx#22 code it('should recognize precompiled JSX VNodes and expressions', () => { L55-64
+  preact/test/browser/vnode-recognition.test.jsx#23 code const child = createElement('span', null, 'child'); L56-59
+  preact/test/browser/vnode-recognition.test.jsx#24 code expect( L60-62
+preact/demo/reorder.jsx#1 code import { createElement, Component } from 'preact'; L1-1
+preact/demo/reorder.jsx#2 fn function createItems(count = 10) { L3-12
+preact/demo/reorder.jsx#3 fn function random() { L14-16
+preact/demo/reorder.jsx#4 class export default class Reorder extends Component { L18-104
+  preact/demo/reorder.jsx#5 method render({}, { items, count, useKeys }) { L71-103
+preact/src/create-element.js#1 imports import { assign, slice } from './util'; L1-3
+preact/src/create-element.js#2 code let vnodeId = 0; L5-5
+preact/src/create-element.js#3 fn export function createElement(type, props, children) { L7-33 // Create an virtual node (used for JSX) @param {import('./internal').VNode["type"]} type The node name or Component constructor for this virtual node @param {object | null | undefined} [props] The properties of the virtual node @param {Array<import('.').ComponentChildren>} [children] The children of the virtual node @returns {import('./internal').VNode}
+preact/src/create-element.js#4 fn export function cloneElement(vnode, props, children) { L35-68 // Clones the given VNode, optionally adding attributes/props and replacing its children.
+preact/src/create-element.js#5 fn export function createVNode(type, props, key, ref, original) { L70-106 // Create a VNode (used internally by Preact) @param {import('./internal').VNode["type"]} type The node name or Component Constructor for this virtual node @param {object | string | number | null} props The properties of this virtual node.
+preact/src/create-element.js#6 fn export function createRef() { L108-110
+preact/src/create-element.js#7 fn export function Fragment(props) { L112-114
+preact/src/create-element.js#8 fn export const isValidElement = vnode => L116-122 // Check if a the argument is a valid Preact VNode.
+preact/src/options.js#1 code import { _catchError } from './diff/catch-error'; L1-1
+preact/src/options.js#2 comment The `option` object can potentially contain callback functions L3-11
+preact/src/options.js#3 code const options = { L12-14
+  preact/src/options.js#4 text _catchError L13-13
+preact/src/options.js#5 code export default options; L16-16
+preact/demo/fragments.jsx#1 imports import { Component } from 'preact'; L1-1
+preact/demo/fragments.jsx#2 class export default class FragmentComp extends Component { L3-26
+  preact/demo/fragments.jsx#3 method componentDidMount() { L6-8
+  preact/demo/fragments.jsx#4 method updateChildren() { L10-12
+  preact/demo/fragments.jsx#5 method render(props, state) { L14-25

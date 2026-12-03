@@ -1,0 +1,626 @@
+Query: Where is connTLSSetReadHandler defined?
+
+redis/src/tls.c#1 header /* L1-11
+redis/src/tls.c#2 code #define REDISMODULE_CORE_MODULE /* A module that's part of the redis core, uses server.h too. */ L13-13
+redis/src/tls.c#3 imports #include "server.h" L15-17
+redis/src/tls.c#4 code #if (USE_OPENSSL == 1 /* BUILD_YES */ ) || ((USE_OPENSSL == 2 /* BUILD_MODULE */) && (BUILD_TLS_MODULE == 2)) L19-19
+redis/src/tls.c#5 code #include <openssl/conf.h> L21-33
+redis/src/tls.c#6 code #define REDIS_TLS_PROTO_TLSv1 (1<<0) L35-38
+redis/src/tls.c#7 code /* Use safe defaults */ L40-45
+redis/src/tls.c#8 code /* CONN_TLS_SUPPORTS_VERIFY_NAME: whether peer certificate identity verification L47-51
+redis/src/tls.c#9 code /* TLS groups rely on SSL_CTX_set1_groups_list(), or on the L53-67
+redis/src/tls.c#10 code SSL_CTX *redis_tls_ctx = NULL; L69-71
+redis/src/tls.c#11 fn static int parseProtocolsConfig(const char *str) { L73-106
+redis/src/tls.c#12 comment /** L108-111
+redis/src/tls.c#13 code #if OPENSSL_VERSION_NUMBER < 0x10100000L L113-115
+redis/src/tls.c#14 code #ifdef USE_CRYPTO_LOCKS L117-117
+redis/src/tls.c#15 code static pthread_mutex_t *openssl_locks; L119-119
+redis/src/tls.c#16 fn static void sslLockingCallback(int mode, int lock_id, const char *f, int line) { L121-132
+redis/src/tls.c#17 fn static void initCryptoLocks(void) { L134-146
+redis/src/tls.c#18 code #endif /* USE_CRYPTO_LOCKS */ L147-147
+redis/src/tls.c#19 fn static void tlsInit(void) { L149-173
+redis/src/tls.c#20 fn static void tlsCleanup(void) { L175-193
+redis/src/tls.c#21 fn static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) { L195-208 // Callback for passing a keyfile password stored as an sds to OpenSSL
+redis/src/tls.c#22 fn static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocols, int client) { L210-300 // Create a *base* SSL_CTX using the SSL configuration provided.
+redis/src/tls.c#23 code static int configureServerSSLContext(SSL_CTX *ctx, L302-305
+redis/src/tls.c#24 fn static int tlsConfigure(void *priv, int reconfigure) { L307-380 // Attempt to configure/reconfigure TLS.
+redis/src/tls.c#25 fn static int configureServerSSLContext(SSL_CTX *ctx, L382-474 // Configure the TLS options shared by server-side listeners.
+redis/src/tls.c#26 code #ifdef TLS_DEBUGGING L476-481
+redis/src/tls.c#27 code static ConnectionType CT_TLS; L483-483
+redis/src/tls.c#28 comment /* Normal socket connections have a simple events/handler correlation. L485-498
+redis/src/tls.c#29 code typedef enum { L500-503
+redis/src/tls.c#30 code #define TLS_CONN_FLAG_READ_WANT_WRITE (1<<0) L505-507
+redis/src/tls.c#31 struct typedef struct tls_connection { L509-515
+redis/src/tls.c#32 fn static connection *createTLSConnection(struct aeEventLoop *el, int client_side, SSL_CTX *accept_ctx) { L517-528
+redis/src/tls.c#33 fn static connection *connCreateTLS(struct aeEventLoop *el) { L530-532
+redis/src/tls.c#34 fn static void updateTLSError(tls_connection *conn) { L534-540 // Fetch the latest OpenSSL error and store it in the connection
+redis/src/tls.c#35 fn static int tlsSetSessionIdContext(SSL *ssl, const char *names) { L542-587 // Bind an accepted connection's resumable sessions to the way it verifies.
+redis/src/tls.c#36 fn static connection *connCreateAcceptedTLS(struct aeEventLoop *el, int fd, void *priv) { L589-636 // Create a new TLS connection that is already associated with an accepted underlying file descriptor.
+redis/src/tls.c#37 code static void tlsEventHandler(struct aeEventLoop *el, int fd, void *clientData, int mask); L638-639
+redis/src/tls.c#38 fn static int handleSSLReturnCode(tls_connection *conn, int ret_value, WantIOType *want) { L641-680 // Process the return code received from OpenSSL> Update the want parameter with expected I/O.
+redis/src/tls.c#39 fn static int updateStateAfterSSLIO(tls_connection *conn, int ret_value, int update_event) { L682-721 // Handle OpenSSL return code following SSL_write() or SSL_read(): Updates conn state and last_errno.
+redis/src/tls.c#40 fn static void registerSSLEvent(tls_connection *conn, WantIOType want) { L723-741
+redis/src/tls.c#41 fn static void updateSSLEvent(tls_connection *conn) { L743-758
+redis/src/tls.c#42 fn static void tlsPendingAdd(tls_connection *conn) { L760-771 // Add a connection to the list of connections with pending data that has already been read from the socket but has not yet been served to the reader.
+redis/src/tls.c#43 fn static void tlsPendingRemove(tls_connection *conn) { L773-780 // Removes a connection from the list of connections with pending data.
+redis/src/tls.c#44 fn static sds getCertFieldByName(X509 *cert, const char *field) { L782-823 // Returns the requested certificate subject field as a newly allocated, binary-safe sds, or NULL on failure.
+redis/src/tls.c#45 fn sds tlsGetPeerUsername(connection *conn_) { L825-850
+redis/src/tls.c#46 fn static void tlsHandleEvent(tls_connection *conn, int mask) { L852-974
+redis/src/tls.c#47 fn static void tlsEventHandler(struct aeEventLoop *el, int fd, void *clientData, int mask) { L976-981
+redis/src/tls.c#48 fn static void tlsAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L983-1008
+redis/src/tls.c#49 fn static int connTLSAddr(connection *conn, char *ip, size_t ip_len, int *port, int remote) { L1010-1012
+redis/src/tls.c#50 fn static int connTLSIsLocal(connection *conn) { L1014-1016
+redis/src/tls.c#51 fn static int connTLSListen(connListener *listener) { L1018-1020
+redis/src/tls.c#52 fn static void connTLSShutdown(connection *conn_) { L1022-1033
+redis/src/tls.c#53 fn static void connTLSClose(connection *conn_) { L1035-1057
+redis/src/tls.c#54 fn static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handler) { L1059-1086
+redis/src/tls.c#55 fn int tlsSetVerifyName(SSL *ssl, const char *names) { L1088-1140 // Configure the SSL object to verify the peer certificate's SAN/CN against the given space-separated list of expected name(s), in addition to CA chain validation.
+redis/src/tls.c#56 fn int tlsSetVerifyIdentity(SSL *ssl, const char *name) { L1142-1163 // Bind the SSL object to a single expected peer identity, the way a TLS client verifies the host it dials: an IP address literal is matched against the certificate's IP SAN entries (no fallback), anything else against its DNS SAN entries (with the CN as a fallback per OpenSSL rules).
+redis/src/tls.c#57 fn static int connTLSSetVerifyName(connection *conn_, const char *name) { L1165-1183 // Set the expected peer name(s) to verify on an already-created SSL connection.
+redis/src/tls.c#58 fn static int tlsApplyExpectedPeerName(tls_connection *conn, const char *addr) { L1185-1201 // Apply the configured tls-expected-peer-name (if any) to an outbound connection's SSL object before the handshake.
+redis/src/tls.c#59 fn static int connTLSConnect(connection *conn_, const char *addr, int port, const char *src_addr, ConnectionCallbackFunc connect_handler) { L1203-1226
+redis/src/tls.c#60 fn static void connTLSUnbindEventLoop(connection *conn_) { L1228-1242
+redis/src/tls.c#61 fn static int connTLSRebindEventLoop(connection *conn_, aeEventLoop *el) { L1244-1253
+redis/src/tls.c#62 fn static int connTLSWrite(connection *conn_, const void *data, size_t data_len) { L1255-1263
+redis/src/tls.c#63 fn static int connTLSWritev(connection *conn_, const struct iovec *iov, int iovcnt) { L1265-1300
+redis/src/tls.c#64 fn static int connTLSRead(connection *conn_, void *buf, size_t buf_len) { L1302-1316
+redis/src/tls.c#65 fn static const char *connTLSGetLastError(connection *conn_) { L1318-1323
+redis/src/tls.c#66 fn static int connTLSSetWriteHandler(connection *conn, ConnectionCallbackFunc func, int barrier) { L1325-1333
+redis/src/tls.c#67 fn static int connTLSSetReadHandler(connection *conn, ConnectionCallbackFunc func) { L1335-1339
+redis/src/tls.c#68 fn static void setBlockingTimeout(tls_connection *conn, long long timeout) { L1341-1345
+redis/src/tls.c#69 fn static void unsetBlockingTimeout(tls_connection *conn) { L1347-1351
+redis/src/tls.c#70 fn static int connTLSBlockingConnect(connection *conn_, const char *addr, int port, long long timeout) { L1353-1381
+redis/src/tls.c#71 fn static ssize_t connTLSSyncWrite(connection *conn_, char *ptr, ssize_t size, long long timeout) { L1383-1395
+redis/src/tls.c#72 fn static ssize_t connTLSSyncRead(connection *conn_, char *ptr, ssize_t size, long long timeout) { L1397-1407
+redis/src/tls.c#73 fn static ssize_t connTLSSyncReadLine(connection *conn_, char *ptr, ssize_t size, long long timeout) { L1409-1440
+redis/src/tls.c#74 fn static const char *connTLSGetType(connection *conn_) { L1442-1446
+redis/src/tls.c#75 fn static int tlsHasPendingData(struct aeEventLoop *el) { L1448-1453
+redis/src/tls.c#76 fn static int tlsProcessPendingData(struct aeEventLoop *el) { L1455-1467
+redis/src/tls.c#77 fn static sds connTLSGetPeerCert(connection *conn_) { L1469-1493 // Fetch the peer certificate used for authentication on the specified connection and return it as a PEM-encoded sds.
+redis/src/tls.c#78 code static ConnectionType CT_TLS = { L1495-1497
+redis/src/tls.c#79 code /* connection type initialize & finalize & configure */ L1499-1502
+redis/src/tls.c#80 code /* ae & accept & listen & error & address handler */ L1504-1509
+redis/src/tls.c#81 code /* create/shutdown/close connection */ L1511-1515
+redis/src/tls.c#82 code /* connect & accept */ L1517-1520
+redis/src/tls.c#83 code /* event loop */ L1522-1524
+redis/src/tls.c#84 code /* IO */ L1526-1535
+redis/src/tls.c#85 code /* pending data */ L1537-1539
+redis/src/tls.c#86 code /* TLS specified methods */ L1541-1545
+redis/src/tls.c#87 fn int RedisRegisterConnectionTypeTLS(void) { L1547-1549
+redis/src/tls.c#88 code #else /* USE_OPENSSL */ L1551-1551
+redis/src/tls.c#89 fn int RedisRegisterConnectionTypeTLS(void) { L1553-1556
+redis/src/tls.c#90 code #endif L1558-1558
+redis/src/tls.c#91 code #if BUILD_TLS_MODULE == 2 /* BUILD_MODULE */ L1560-1560
+redis/src/tls.c#92 code #include "release.h" L1562-1562
+redis/src/tls.c#93 fn int RedisModule_OnLoad(void *ctx, RedisModuleString **argv, int argc) { L1564-1589
+redis/src/tls.c#94 fn int RedisModule_OnUnload(void *arg) { L1591-1595
+redis/src/tls.c#95 code #endif L1596-1596
+redis/src/socket.c#1 header /* L1-8
+redis/src/socket.c#2 imports #include "server.h" L10-11
+redis/src/socket.c#3 comment /* The connections module provides a lean abstraction of network connections L13-30
+redis/src/socket.c#4 code static ConnectionType CT_Socket; L32-32
+redis/src/socket.c#5 comment /* When a connection is created we must know its type already, but the L34-55
+redis/src/socket.c#6 fn static connection *connCreateSocket(struct aeEventLoop *el) { L57-65
+redis/src/socket.c#7 fn static connection *connCreateAcceptedSocket(struct aeEventLoop *el, int fd, void *priv) { L67-83 // Create a new socket-type connection that is already associated with an accepted connection.
+redis/src/socket.c#8 fn static int connSocketConnect(connection *conn, const char *addr, int port, const char *src_addr, L85-102
+redis/src/socket.c#9 comment /* ------ Pure socket connections ------- */ L104-104
+redis/src/socket.c#10 comment /* A very incomplete list of implementation-specific calls. Much of the above shall L106-108
+redis/src/socket.c#11 fn static void connSocketShutdown(connection *conn) { L110-114
+redis/src/socket.c#12 fn static void connSocketClose(connection *conn) { L116-133 // Close the connection and free resources.
+redis/src/socket.c#13 fn static int connSocketWrite(connection *conn, const void *data, size_t data_len) { L135-148
+redis/src/socket.c#14 fn static int connSocketWritev(connection *conn, const struct iovec *iov, int iovcnt) { L150-163
+redis/src/socket.c#15 fn static int connSocketRead(connection *conn, void *buf, size_t buf_len) { L165-180
+redis/src/socket.c#16 fn static int connSocketAccept(connection *conn, ConnectionCallbackFunc accept_handler) { L182-193
+redis/src/socket.c#17 fn static int connSocketRebindEventLoop(connection *conn, aeEventLoop *el) { L195-202 // Rebind the connection to another event loop, read/write handlers must not be installed in the current event loop, otherwise it will cause two event loops to manage the same connection at the same time.
+redis/src/socket.c#18 fn static int connSocketSetWriteHandler(connection *conn, ConnectionCallbackFunc func, int barrier) { L204-226 // Register a write handler, to be called when the connection is writable.
+redis/src/socket.c#19 fn static int connSocketSetReadHandler(connection *conn, ConnectionCallbackFunc func) { L228-241 // Register a read handler, to be called when the connection is readable.
+redis/src/socket.c#20 fn static const char *connSocketGetLastError(connection *conn) { L243-245
+redis/src/socket.c#21 fn static void connSocketEventHandler(struct aeEventLoop *el, int fd, void *clientData, int mask) L247-299
+redis/src/socket.c#22 fn static void connSocketAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L301-321
+redis/src/socket.c#23 fn static int connSocketAddr(connection *conn, char *ip, size_t ip_len, int *port, int remote) { L323-329
+redis/src/socket.c#24 fn static int connSocketIsLocal(connection *conn) { L331-338
+redis/src/socket.c#25 fn static int connSocketListen(connListener *listener) { L340-342
+redis/src/socket.c#26 fn static int connSocketBlockingConnect(connection *conn, const char *addr, int port, long long timeout) { L344-362
+redis/src/socket.c#27 comment /* Connection-based versions of syncio.c functions. L364-366
+redis/src/socket.c#28 fn static ssize_t connSocketSyncWrite(connection *conn, char *ptr, ssize_t size, long long timeout) { L368-370
+redis/src/socket.c#29 fn static ssize_t connSocketSyncRead(connection *conn, char *ptr, ssize_t size, long long timeout) { L372-374
+redis/src/socket.c#30 fn static ssize_t connSocketSyncReadLine(connection *conn, char *ptr, ssize_t size, long long timeout) { L376-378
+redis/src/socket.c#31 fn static const char *connSocketGetType(connection *conn) { L380-384
+redis/src/socket.c#32 code static ConnectionType CT_Socket = { L386-388
+redis/src/socket.c#33 code /* connection type initialize & finalize & configure */ L390-393
+redis/src/socket.c#34 code /* ae & accept & listen & error & address handler */ L395-400
+redis/src/socket.c#35 code /* create/shutdown/close connection */ L402-406
+redis/src/socket.c#36 code /* connect & accept */ L408-411
+redis/src/socket.c#37 code /* event loop */ L413-415
+redis/src/socket.c#38 code /* IO */ L417-426
+redis/src/socket.c#39 code /* pending data */ L428-431
+redis/src/socket.c#40 fn int connBlock(connection *conn) { L433-436
+redis/src/socket.c#41 fn int connNonBlock(connection *conn) { L438-441
+redis/src/socket.c#42 fn int connEnableTcpNoDelay(connection *conn) { L443-446
+redis/src/socket.c#43 fn int connDisableTcpNoDelay(connection *conn) { L448-451
+redis/src/socket.c#44 fn int connKeepAlive(connection *conn, int interval) { L453-456
+redis/src/socket.c#45 fn int connSendTimeout(connection *conn, long long ms) { L458-460
+redis/src/socket.c#46 fn int connRecvTimeout(connection *conn, long long ms) { L462-464
+redis/src/socket.c#47 fn int RedisRegisterConnectionTypeSocket(void) L466-469
+redis/src/pubsub.c#1 header /* L1-13
+redis/src/pubsub.c#2 imports #include "server.h" L15-17
+redis/src/pubsub.c#3 struct typedef struct pubsubtype { L19-29 // Structure to hold the pubsub related metadata.
+redis/src/pubsub.c#4 code /* L31-34
+redis/src/pubsub.c#5 code /* L36-39
+redis/src/pubsub.c#6 code /* L41-44
+redis/src/pubsub.c#7 code /* L46-49
+redis/src/pubsub.c#8 code /* L51-56
+redis/src/pubsub.c#9 code /* Sentinel "user" for subscriptions that originated while the client had no ACL L58-63
+redis/src/pubsub.c#10 fn static int pubsubUserIsNoAuth(user *u) { L65-67
+redis/src/pubsub.c#11 fn static user *pubsubEntryOwner(client *c, dictEntry *de) { L69-81 // Effective ACL owner of a client subscription entry.
+redis/src/pubsub.c#12 fn int pubsubClientHasStampedOwner(client *c, user *u) { L83-107 // Return 1 if the client holds any Pub/Sub subscription whose provenance was stamped with user `u` (i.e.
+redis/src/pubsub.c#13 fn int pubsubDictHasDeniedSubForOwner(client *c, dict *d, user *owner, L109-127 // Return 1 if any subscription in dict `d` whose effective owner is `owner` is denied by the `upcoming` channel list.
+redis/src/pubsub.c#14 fn static int pubsubACLLoadValidateClient(client *c, rax *old_users, rax *user_channels) { L129-187 // ACL LOAD phase 1 (read-only): validate a client's Pub/Sub subscriptions against the freshly-loaded ACL.
+redis/src/pubsub.c#15 fn static void pubsubACLLoadRekeyDict(dict *d, rax *old_users) { L189-210 // ACL LOAD phase 2 (mutate): after the client survived validation, translate every stamped provenance value from its old user object to the freshly-loaded object of the same identity.
+redis/src/pubsub.c#16 fn static void pubsubACLLoadRekeyClient(client *c, rax *old_users) { L212-216
+redis/src/pubsub.c#17 fn int pubsubACLLoadReconcileClient(client *c, rax *old_users, rax *user_channels) { L218-234 // Reconcile one client's Pub/Sub subscriptions against the freshly-loaded ACL during ACL LOAD.
+redis/src/pubsub.c#18 code /* L236-247
+redis/src/pubsub.c#19 code /* L249-260
+redis/src/pubsub.c#20 comment /*----------------------------------------------------------------------------- L262-264
+redis/src/pubsub.c#21 fn void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk) { L266-282 // Send a pubsub message of type "message" to the client.
+redis/src/pubsub.c#22 fn void addReplyPubsubPatMessage(client *c, robj *pat, robj *channel, robj *msg) { L284-299 // Send a pubsub message of type "pmessage" to the client.
+redis/src/pubsub.c#23 fn void addReplyPubsubSubscribed(client *c, robj *channel, pubsubtype type) { L301-313 // Send the pubsub subscription notification to the client.
+redis/src/pubsub.c#24 fn void addReplyPubsubUnsubscribed(client *c, robj *channel, pubsubtype type) { L315-333 // Send the pubsub unsubscription notification to the client.
+redis/src/pubsub.c#25 fn void addReplyPubsubPatSubscribed(client *c, robj *pattern) { L335-347 // Send the pubsub pattern subscription notification to the client.
+redis/src/pubsub.c#26 fn void addReplyPubsubPatUnsubscribed(client *c, robj *pattern) { L349-367 // Send the pubsub pattern unsubscription notification to the client.
+redis/src/pubsub.c#27 comment /*----------------------------------------------------------------------------- L369-371
+redis/src/pubsub.c#28 fn int serverPubsubSubscriptionCount(void) { L373-376 // Return the number of pubsub channels + patterns is handled.
+redis/src/pubsub.c#29 fn int serverPubsubShardSubscriptionCount(void) { L378-381 // Return the number of pubsub shard level channels is handled.
+redis/src/pubsub.c#30 fn int clientSubscriptionsCount(client *c) { L383-386 // Return the number of channels + patterns a client is subscribed to.
+redis/src/pubsub.c#31 fn int clientShardSubscriptionsCount(client *c) { L388-391 // Return the number of shard level channels a client is subscribed to.
+redis/src/pubsub.c#32 fn dict* getClientPubSubChannels(client *c) { L393-395
+redis/src/pubsub.c#33 fn dict* getClientPubSubShardChannels(client *c) { L397-399
+redis/src/pubsub.c#34 fn int clientTotalPubSubSubscriptionCount(client *c) { L401-405 // Return the number of pubsub + pubsub shard level channels a client is subscribed to.
+redis/src/pubsub.c#35 fn void markClientAsPubSub(client *c) { L407-412
+redis/src/pubsub.c#36 fn void unmarkClientAsPubSub(client *c) { L414-432
+redis/src/pubsub.c#37 fn static void pubsubStampDict(dict *d, user *owner) { L434-450 // Freeze provenance before an identity switch: stamp every still-NULL subscription value with the client's *current* owner.
+redis/src/pubsub.c#38 fn void pubsubStampCurrentUser(client *c) { L452-459
+redis/src/pubsub.c#39 fn int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) { L461-509 // Subscribe a client to a channel.
+redis/src/pubsub.c#40 fn int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype type) { L511-554 // Unsubscribe a client from a channel.
+redis/src/pubsub.c#41 fn void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot) { L556-591 // Unsubscribe all shard channels in a slot.
+redis/src/pubsub.c#42 fn int pubsubSubscribePattern(client *c, robj *pattern) { L593-619 // Subscribe a client to a pattern.
+redis/src/pubsub.c#43 fn int pubsubUnsubscribePattern(client *c, robj *pattern, int notify) { L621-652 // Unsubscribe a client from a channel.
+redis/src/pubsub.c#44 fn int pubsubUnsubscribeAllChannelsInternal(client *c, int notify, pubsubtype type) { L654-675 // Unsubscribe from all the channels.
+redis/src/pubsub.c#45 fn int pubsubUnsubscribeAllChannels(client *c, int notify) { L677-683 // Unsubscribe a client from all global channels.
+redis/src/pubsub.c#46 fn int pubsubUnsubscribeShardAllChannels(client *c, int notify) { L685-691 // Unsubscribe a client from all shard subscribed channels.
+redis/src/pubsub.c#47 fn int pubsubUnsubscribeAllPatterns(client *c, int notify) { L693-713 // Unsubscribe from all the patterns.
+redis/src/pubsub.c#48 fn int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) { L715-779 // Publish a message to all the subscribers.
+redis/src/pubsub.c#49 fn int pubsubPublishMessage(robj *channel, robj *message, int sharded) { L781-784 // Publish a message to all the subscribers.
+redis/src/pubsub.c#50 comment /*----------------------------------------------------------------------------- L786-788
+redis/src/pubsub.c#51 fn void subscribeCommand(client *c) { L790-807 // SUBSCRIBE channel [channel ...]
+redis/src/pubsub.c#52 fn void unsubscribeCommand(client *c) { L809-822 // UNSUBSCRIBE [channel ...]
+redis/src/pubsub.c#53 fn void psubscribeCommand(client *c) { L824-842 // PSUBSCRIBE pattern [pattern ...]
+redis/src/pubsub.c#54 fn void punsubscribeCommand(client *c) { L844-857 // PUNSUBSCRIBE [pattern [pattern ...]]
+redis/src/pubsub.c#55 fn int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded) { L859-866 // This function wraps pubsubPublishMessage and also propagates the message to cluster.
+redis/src/pubsub.c#56 fn void publishCommand(client *c) { L868-879 // PUBLISH <channel> <message>
+redis/src/pubsub.c#57 fn void pubsubCommand(client *c) { L881-939 // PUBSUB command for Pub/Sub introspection.
+redis/src/pubsub.c#58 fn void channelList(client *c, sds pat, kvstore *pubsub_channels) { L941-967
+redis/src/pubsub.c#59 fn void spublishCommand(client *c) { L969-975 // SPUBLISH <shardchannel> <message>
+redis/src/pubsub.c#60 fn void ssubscribeCommand(client *c) { L977-990 // SSUBSCRIBE shardchannel [shardchannel ...]
+redis/src/pubsub.c#61 fn void sunsubscribeCommand(client *c) { L992-1004 // SUNSUBSCRIBE [shardchannel [shardchannel ...]]
+redis/src/pubsub.c#62 fn size_t pubsubMemOverhead(client *c) { L1006-1015
+redis/src/pubsub.c#63 fn int pubsubTotalSubscriptions(void) { L1017-1021
+redis/src/debugmacro.h#1 header This file contains debugging macros to be used when investigating issues. L1-11
+redis/src/debugmacro.h#2 text #ifndef _REDIS_DEBUGMACRO_H_ L13-14
+redis/src/debugmacro.h#3 code #include <stdio.h> L16-16
+redis/src/debugmacro.h#4 text #define D(...) \ L17-24
+  redis/src/debugmacro.h#5 text do { \ L18-24
+redis/src/debugmacro.h#7 text #endif /* _REDIS_DEBUGMACRO_H_ */ L26-26
+redis/src/hotkeys.c#1 header /* Hotkey tracking related functionality L1-9
+redis/src/hotkeys.c#2 imports #include "server.h" L11-14
+redis/src/hotkeys.c#3 fn static inline int slotCompare(const void *a, const void *b) { L16-19 // Comparison function for qsort to sort slot indices
+redis/src/hotkeys.c#4 fn hotkeyStats *hotkeyStatsCreate(int count, int duration, int sample_ratio, L21-58 // Initialize the hotkeys structure and start tracking.
+redis/src/hotkeys.c#5 fn void hotkeyStatsRelease(hotkeyStats *hotkeys) { L60-68
+redis/src/hotkeys.c#6 fn static inline int isSlotSelected(hotkeyStats *hotkeys, int slot) { L70-75 // Helper function for hotkey tracking to check if a slot is in the selected slots list.
+redis/src/hotkeys.c#7 fn void hotkeyStatsPreCurrentCmd(hotkeyStats *hotkeys, client *c) { L77-103 // Preparation for updates of the hotkeyStats for the current command, f.e cache the current client and the getKeysResult.
+redis/src/hotkeys.c#8 fn void hotkeyStatsUpdateCurrentCmd(hotkeyStats *hotkeys, hotkeyMetrics metrics) { L105-167 // Update the hotkeyStats with passed metrics.
+redis/src/hotkeys.c#9 fn void hotkeyStatsPostCurrentCmd(hotkeyStats *hotkeys) { L169-179 // Some cleanup work for hotkeyStats after the command has finished execution
+redis/src/hotkeys.c#10 fn size_t hotkeysGetMemoryUsage(hotkeyStats *hotkeys) { L181-197
+redis/src/hotkeys.c#11 fn static int64_t time_diff_ms(struct timeval a, struct timeval b) { L199-209
+redis/src/hotkeys.c#12 fn static void addReplySlotRangeArray(client *c, slotRangeArray *slots) { L211-227 // Helper function to output a slotRangeArray as array of arrays.
+redis/src/hotkeys.c#13 fn static void addReplySelectedSlots(client *c, hotkeyStats *hotkeys) { L229-242 // Helper function to output selected-slots as array of arrays.
+redis/src/hotkeys.c#14 fn void hotkeysCommand(client *c) { L244-693 // HOTKEYS command implementation HOTKEYS START <METRICS count [CPU] [NET]> [COUNT k] [DURATION duration] [SAMPLE ratio] [SLOTS count slot…] HOTKEYS STOP HOTKEYS RESET HOTKEYS GET
+  redis/src/hotkeys.c#15 part 1/3 /* HOTKEYS command implementation L244-393
+  redis/src/hotkeys.c#16 part 2/3 addReplyError(c, "SLOTS parameter cannot be used in non-cluster mode"); L394-543
+  redis/src/hotkeys.c#17 part 3/3 } L544-693
+redis/src/dict.c#1 header /* Hash Tables Implementation. L1-20
+redis/src/dict.c#2 comment /* Representation of a dict as implemented in this file. The numbers are for L22-172
+  redis/src/dict.c#3 part 1/2 /* Representation of a dict as implemented in this file. The numbers are for L22-97
+  redis/src/dict.c#4 part 2/2 * ------ L98-172
+redis/src/dict.c#5 imports #include "fmacros.h" L174-190
+redis/src/dict.c#6 code /* Using dictSetResizeEnabled() we make possible to disable L192-204
+redis/src/dict.c#7 struct struct dictEntry { L206-215 // types -----------------------------------------
+redis/src/dict.c#8 code /* Bucket layout (64 bytes): L217-233
+redis/src/dict.c#9 struct struct dictBucket { L235-240
+redis/src/dict.c#10 code static_assert(sizeof(dictBucket) == DICT_BUCKET_BYTES, "dictBucket must be one cache line"); L242-242
+redis/src/dict.c#11 code typedef BUCKET_BITS_TYPE bucketBits; L244-244
+redis/src/dict.c#12 comment /* -------------------------- private prototypes ---------------------------- */ L246-246
+redis/src/dict.c#13 code static int _dictExpandIfNeeded(dict *d); L248-255
+redis/src/dict.c#14 code /* -------------------------- unused --------------------------- */ L257-262
+redis/src/dict.c#15 comment /* -------------------------- misc inline functions -------------------------------- */ L264-264
+redis/src/dict.c#16 code typedef int (*keyCmpFunc)(dictCmpCache *cache, const void *key1, const void *key2); L266-266
+redis/src/dict.c#17 fn static inline keyCmpFunc dictGetCmpFunc(dict *d) { L267-271
+redis/src/dict.c#18 fn static const void *dictStoredKey2Key(dict *d, const void *key __stored_key) { L273-275
+redis/src/dict.c#19 comment /* -------------------------- hash functions -------------------------------- */ L277-277
+redis/src/dict.c#20 code static uint8_t dict_hash_function_seed[16]; L279-279
+redis/src/dict.c#21 fn void dictSetHashFunctionSeed(uint8_t *seed) { L281-283
+redis/src/dict.c#22 comment /* The default hashing function uses SipHash implementation L285-286
+redis/src/dict.c#23 code uint64_t siphash(const uint8_t *in, const size_t inlen, const uint8_t *k); L288-289
+redis/src/dict.c#24 fn uint64_t dictGenHashFunction(const void *key, size_t len) { L291-293
+redis/src/dict.c#25 fn uint64_t dictGenCaseHashFunction(const unsigned char *buf, size_t len) { L295-297
+redis/src/dict.c#26 fn uint64_t dictIdHash(uint64_t id) { L299-304 // Hash for small sequential integer ids (client ids, template ids).
+redis/src/dict.c#27 comment /* --------------------- dictEntry pointer bit tricks ---------------------- */ L306-306
+redis/src/dict.c#28 comment /* The 3 least significant bits in a pointer to a dictEntry determines what the L308-310
+redis/src/dict.c#29 code #define ENTRY_PTR_MASK 7 /* 111 */ L312-315
+redis/src/dict.c#30 fn static inline int entryIsKey(const dictEntry *de) { L317-321 // Returns 1 if the entry pointer is a pointer to a key, rather than to an allocated entry.
+redis/src/dict.c#31 fn static inline int entryIsNormal(const dictEntry *de) { L323-327 // Returns 1 if the pointer is actually a pointer to a dictEntry struct.
+redis/src/dict.c#32 fn static inline dictEntry *encodeMaskedPtr(const void *ptr, unsigned int bits) { L329-332
+redis/src/dict.c#33 fn static inline void *decodeMaskedPtr(const dictEntry *de) { L334-336
+redis/src/dict.c#34 fn static inline dictEntry *encodeEntryKey(dict *d, void *key) { L338-348 // Encode a key pointer for storage in a no_value dict bucket.
+redis/src/dict.c#35 fn static inline int entryHasValue(const dictEntry *de) { L350-353 // Returns 1 if the entry has a value field and 0 otherwise.
+redis/src/dict.c#36 comment /* ----------------------------- bucket helpers ----------------------------- */ L355-355
+redis/src/dict.c#37 fn static inline uint8_t hashTag(uint64_t hash) { L357-361 // The tag stored per slot is the top byte of the hash; the bucket index uses the low bits, so the two are independent for tables up to 2^56 buckets.
+redis/src/dict.c#38 fn static inline int numBucketPositions(const dictBucket *b) { L363-366 // Returns the number of positions of a bucket that can hold an entry.
+redis/src/dict.c#39 fn static inline int bucketIsFull(const dictBucket *b) { L368-370
+redis/src/dict.c#40 fn static inline int isPositionFilled(const dictBucket *b, int pos) { L372-374
+redis/src/dict.c#41 fn static inline int bucketHasAtMostOneEntry(const dictBucket *b) { L376-380 // Returns 1 if the bucket's own positions hold at most one entry (child buckets are not counted), 0 otherwise.
+redis/src/dict.c#42 fn static inline dictBucket *getChildBucket(const dictBucket *b) { L382-384
+redis/src/dict.c#43 fn static inline void setChildBucket(dictBucket *b, dictBucket *child) { L386-388
+redis/src/dict.c#44 fn static inline int bucketIsEmpty(const dictBucket *b) { L390-393 // A bucket with nothing in it and no child.
+redis/src/dict.c#45 fn static unsigned long chainEntries(const dictBucket *b) { L395-400 // Returns the number of entries in a bucket chain.
+redis/src/dict.c#46 fn static inline int tableIsEmpty(dict *d, int htidx) { L402-407 // Returns 1 if the table holds no entries and no child buckets, 0 otherwise.
+redis/src/dict.c#47 fn static inline bucketBits findHashMatches(const uint8_t *hashes, uint8_t tag) { L409-415 // Returns the mask of the positions whose hash tag is `tag`.
+redis/src/dict.c#48 fn static dictBucket *allocChildBucket(dict *d, int table) { L417-426 // Child buckets are allocated and freed with these functions, which keep child_buckets[] and the bucketChanged callback (which counts top-level and child buckets) in sync.
+redis/src/dict.c#49 fn static void freeChildBucket(dict *d, dictBucket *b, int table) { L428-433
+redis/src/dict.c#50 fn static void moveEntry(dictBucket *to, int pos_to, dictBucket *from, int pos_from) { L435-443 // Move an entry from one bucket position to another.
+redis/src/dict.c#51 fn static void swapEntries(dictBucket *a, int pos_a, dictBucket *b, int pos_b) { L445-454 // Exchange the entries of two filled bucket positions.
+redis/src/dict.c#52 fn static void bucketConvertToChained(dict *d, dictBucket *b, int table) { L456-466 // Converts a full bucket to a chained one, moving its last entry to a new child bucket.
+redis/src/dict.c#53 fn static void pruneLastBucket(dict *d, dictBucket *before_last, dictBucket *last, int table) { L468-482 // Frees the last bucket of a chain, which must be empty or have a single entry.
+redis/src/dict.c#54 fn static void fillBucketHole(dict *d, dictBucket *b, int pos, int table) { L484-510 // After removing an entry from a chained bucket, fill the hole with an entry from the end of the chain and free the last bucket if it becomes (nearly) empty.
+redis/src/dict.c#55 fn static void compactAfterDelete(dict *d, dictBucket *b, dictBucket *parent, int pos, int table) { L512-522 // Compact the chain after removing the entry at `pos` of bucket `b`, unless that is paused.
+redis/src/dict.c#56 fn static void compactBucketChain(dict *d, size_t bucket_index, int table) { L524-551 // Deleting entries while compaction is paused leaves holes.
+redis/src/dict.c#57 fn static dictBucket *findBucketForInsert(dict *d, uint64_t hash, int *pos_out, int *table_out) { L553-570 // Find a free position for an entry with the given hash, in the table that accepts inserts.
+redis/src/dict.c#58 fn static inline int bucketFindKey(dict *d, dictBucket *b, uint8_t tag, const void *key, L572-585 // Search a single bucket (not its child buckets) for the key.
+redis/src/dict.c#59 fn static dictBucket *findBucketForKey(dict *d, uint64_t hash, const void *key, int *pos_out, L587-616 // Find the bucket and position of a key.
+redis/src/dict.c#60 comment /* ----------------------------- API implementation ------------------------- */ L618-618
+redis/src/dict.c#61 fn static void _dictReset(dict *d, int htidx) L620-627 // Reset hash table parameters already initialized with _dictInit()
+redis/src/dict.c#62 fn dict *dictCreate(dictType *type) L629-639 // Create a new hash table
+redis/src/dict.c#63 fn void dictTypeAddMeta(dict **d, dictType *typeWithMeta) { L641-653 // Change dictType of dict to another one with metadata support Rest of dictType's values must stay the same
+redis/src/dict.c#64 fn int _dictInit(dict *d, dictType *type) L655-665 // Initialize the hash table
+redis/src/dict.c#65 fn int _dictResize(dict *d, unsigned long size, int* malloc_failed) L667-736 // Resize or create the hash table, when malloc_failed is non-NULL, it'll avoid panic if malloc fails (in which case it'll be set to 1).
+redis/src/dict.c#66 fn int _dictExpand(dict *d, unsigned long size, int* malloc_failed) { L738-745
+redis/src/dict.c#67 fn int dictExpand(dict *d, unsigned long size) { L747-750 // return DICT_ERR if expand was not performed
+redis/src/dict.c#68 fn int dictTryExpand(dict *d, unsigned long size) { L752-757 // return DICT_ERR if expand failed due to memory allocation failure
+redis/src/dict.c#69 fn int dictShrink(dict *d, unsigned long size) { L759-767 // return DICT_ERR if shrink was not performed
+redis/src/dict.c#70 fn static void rehashEntriesInBucketAtIndex(dict *d, uint64_t idx) { L769-812 // Helper function for `dictRehash` and `_dictBucketRehash` which rehashes all the keys in the bucket chain at index `idx` from the old to the new hash HT.
+redis/src/dict.c#71 fn static int dictCheckRehashingCompleted(dict *d) { L814-830 // This checks if we already rehashed the whole table and if more rehashing is required
+redis/src/dict.c#72 fn int dictRehash(dict *d, int n) { L832-879 // Performs N steps of incremental rehashing.
+redis/src/dict.c#73 fn long long timeInMilliseconds(void) { L881-886
+redis/src/dict.c#74 fn int dictRehashMicroseconds(dict *d, uint64_t us) { L888-903 // Rehash in us+"delta" microseconds.
+redis/src/dict.c#75 fn static void _dictRehashStep(dict *d) { L905-915 // This function performs just a step of rehashing, and only if hashing has not been paused for our hash table.
+redis/src/dict.c#76 fn int _dictBucketRehash(dict *d, uint64_t idx) { L917-941 // Performs rehashing on a single bucket.
+redis/src/dict.c#77 fn int dictAdd(dict *d, void *key __stored_key, void *val) L943-951 // Add an element to the target hash table
+redis/src/dict.c#78 fn int dictCompareKeys(dict *d, const void *key1, const void *key2) { L953-957
+redis/src/dict.c#79 fn dictEntry *dictAddRaw(dict *d, void *key __stored_key, dictEntry **existing) L959-1001 // Low level add or find: This function adds the entry but instead of setting a value returns the dictEntry structure to the user, that will make sure to fill the value field as they wish.
+redis/src/dict.c#80 fn static dictEntry *dictInsertKey(dict *d, uint64_t hash, void *key __stored_key, dictEntryLink *link) { L1003-1031 // Adds a key that is not in the dict yet, at a free position of the bucket chain that its hash maps to, and returns the new entry.
+redis/src/dict.c#81 fn int dictReplace(dict *d, void *key __stored_key, void *val) L1033-1060 // Add or Overwrite: Add an element, discarding the old value if the key already exists.
+redis/src/dict.c#82 fn dictEntry *dictAddOrFind(dict *d, void *key __stored_key) { L1062-1073 // Add or Find: dictAddOrFind() is simply a version of dictAddRaw() that always returns the hash entry of the specified key, even if the key already exists and can't be added (in that case the entry of the already existing key is returned.) See dictAddRaw() for more information.
+redis/src/dict.c#83 fn static dictEntry *dictGenericDelete(dict *d, const void *key, int nofree) { L1075-1106 // Search and remove an element.
+redis/src/dict.c#84 fn int dictDelete(dict *ht, const void *key) { L1108-1112 // Remove an element, returning DICT_OK on success or DICT_ERR if the element was not found.
+redis/src/dict.c#85 fn dictEntry *dictUnlink(dict *d, const void *key) { L1114-1137 // Remove an element from the table, but without actually releasing the key, value and dictionary entry.
+redis/src/dict.c#86 fn void dictFreeUnlinkedEntry(dict *d, dictEntry *he) { L1139-1146 // You need to call this function to really free the entry after a call to dictUnlink().
+redis/src/dict.c#87 fn int _dictClear(dict *d, int htidx, void(callback)(dict*)) { L1148-1184 // Destroy an entire dictionary
+redis/src/dict.c#88 fn void dictRelease(dict *d) L1186-1204 // Clear & Release the hash table
+redis/src/dict.c#89 fn static dictEntryLink dictFindLinkInternal(dict *d, const void *key, uint64_t hash, dictEntryLink *bucket) { L1206-1240 // Finds a given key.
+redis/src/dict.c#90 fn dictEntry *dictFind(dict *d, const void *key) L1242-1246
+redis/src/dict.c#91 fn dictEntry *dictFindByHashAndPtr(dict *d, const void *oldptr, const uint64_t hash) { L1248-1273 // Finds the dictEntry using pointer and pre-calculated hash.
+redis/src/dict.c#92 fn dictEntryLink dictFindLink(dict *d, const void *key, dictEntryLink *bucket) { L1275-1318 // Find a key and return its dictEntryLink reference.
+redis/src/dict.c#93 fn dictEntryLink dictFindLinkWithHash(dict *d, const void *key, uint64_t hash, dictEntryLink *bucket) { L1320-1331 // Same as dictFindLink(), but for a caller that already computed this exact key's hash (via dictGetHash(d, key)) for another purpose and wants to avoid paying for the dict type's hashFunction() a second time.
+redis/src/dict.c#94 fn void dictSetKeyAtLink(dict *d, void *key __stored_key, dictEntryLink *link, int newItem) { L1333-1374 // Set the key with link link: - When `newItem` is set, `link` points to the bucket of the key, or to NULL.
+redis/src/dict.c#95 fn void *dictFetchValue(dict *d, const void *key) { L1376-1381
+redis/src/dict.c#96 fn dictEntryLink dictTwoPhaseUnlinkFind(dict *d, const void *key, int *table_index) { L1383-1431 // Find an element from the table.
+redis/src/dict.c#97 fn void dictTwoPhaseUnlinkFree(dict *d, dictEntryLink plink, int table_index) { L1433-1451
+redis/src/dict.c#98 fn void dictSetKey(dict *d, dictEntry* de, void *key __stored_key) { L1453-1459
+redis/src/dict.c#99 fn void dictSetVal(dict *d, dictEntry *de, void *val) { L1461-1464
+redis/src/dict.c#100 fn void dictSetSignedIntegerVal(dictEntry *de, int64_t val) { L1466-1469
+redis/src/dict.c#101 fn void dictSetUnsignedIntegerVal(dictEntry *de, uint64_t val) { L1471-1474
+redis/src/dict.c#102 fn void dictSetDoubleVal(dictEntry *de, double val) { L1476-1479
+redis/src/dict.c#103 fn int64_t dictIncrSignedIntegerVal(dictEntry *de, int64_t val) { L1481-1484
+redis/src/dict.c#104 fn uint64_t dictIncrUnsignedIntegerVal(dictEntry *de, uint64_t val) { L1486-1489
+redis/src/dict.c#105 fn double dictIncrDoubleVal(dictEntry *de, double val) { L1491-1494
+redis/src/dict.c#106 fn void *dictGetKey(const dictEntry *de) { L1496-1502
+redis/src/dict.c#107 fn void *dictGetVal(const dictEntry *de) { L1504-1507
+redis/src/dict.c#108 fn int64_t dictGetSignedIntegerVal(const dictEntry *de) { L1509-1512
+redis/src/dict.c#109 fn uint64_t dictGetUnsignedIntegerVal(const dictEntry *de) { L1514-1517
+redis/src/dict.c#110 fn double dictGetDoubleVal(const dictEntry *de) { L1519-1522
+redis/src/dict.c#111 fn double *dictGetDoubleValPtr(dictEntry *de) { L1524-1528 // Returns a mutable reference to the value as a double within the entry.
+redis/src/dict.c#112 fn size_t dictMemUsage(const dict *d) { L1530-1538 // Returns the memory usage in bytes of the dict, excluding the size of the keys and values.
+redis/src/dict.c#113 fn size_t dictEntryMemUsage(int noValueDict) { L1540-1542
+redis/src/dict.c#114 fn unsigned long long dictFingerprint(dict *d) { L1544-1580 // A fingerprint is a 64 bit number that represents the state of the dictionary at a given time, it's just a few dict properties xored together.
+redis/src/dict.c#115 fn void dictInitIterator(dictIterator *iter, dict *d) L1582-1591
+redis/src/dict.c#116 fn void dictIteratorEnablePrefetch(dictIterator *iter) { L1593-1599 // Make dictNext() prefetch entries ahead.
+redis/src/dict.c#117 fn void dictInitSafeIterator(dictIterator *iter, dict *d) L1601-1605
+redis/src/dict.c#118 fn void dictResetIterator(dictIterator *iter) L1607-1615
+redis/src/dict.c#119 fn dictIterator *dictGetIterator(dict *d) L1617-1622
+redis/src/dict.c#120 fn dictIterator *dictGetSafeIterator(dict *d) { L1624-1629
+redis/src/dict.c#121 code #define DICT_ITER_PREFETCH_AHEAD 16 L1631-1631
+redis/src/dict.c#122 fn static inline void prefetchBucketEntries(const dictBucket *b) { L1633-1642 // Prefetch the entries and the child bucket of bucket `b`, which must be in cache.
+redis/src/dict.c#123 fn static inline void prefetchBucketValues(dict *d, const dictBucket *b) { L1644-1653 // Prefetch the values of the entries of bucket `b`, whose entries must be in cache.
+redis/src/dict.c#124 fn static void dictIteratorPrefetchAhead(dictIterator *iter) { L1655-1689 // Prefetch each bucket in three steps as the iterator gets closer: the bucket, its entries and their values.
+redis/src/dict.c#125 fn dictEntry *dictNext(dictIterator *iter) L1691-1769
+redis/src/dict.c#126 fn void dictReleaseIterator(dictIterator *iter) L1771-1775
+redis/src/dict.c#127 fn dictEntry *dictGetRandomKey(dict *d) L1777-1818 // Return a random entry from the hash table.
+redis/src/dict.c#128 fn unsigned int dictGetSomeKeys(dict *d, dictEntry **des, unsigned int count) { L1820-1923 // This function samples the dictionary to return a few keys from random locations.
+redis/src/dict.c#129 fn static void dictDefragBucket(dict *d, dictBucket *b, dictDefragFunctions *defragfns) { L1926-1962 // Reallocate the dictEntry, key and value allocations in a bucket using the provided allocation functions in order to defrag them.
+redis/src/dict.c#130 code /* This is like dictGetRandomKey() from the POV of the API, but will do more L1964-1975
+redis/src/dict.c#131 fn dictEntry *dictGetFairRandomKey(dict *d) { L1976-1986
+redis/src/dict.c#132 fn static unsigned long rev(unsigned long v) { L1988-1998 // Function to reverse bits.
+redis/src/dict.c#133 fn unsigned long dictScan(dict *d, L2000-2097 // dictScan() is used to iterate over the elements of a dictionary.
+redis/src/dict.c#134 fn void dictScanDefragBucket(dict *d,dictScanFunction *fn, L2099-2125
+redis/src/dict.c#135 fn unsigned long dictScanDefrag(dict *d, L2127-2196 // Like dictScan, but additionally reallocates the memory used by the dict entries and child buckets using the provided allocation function.
+redis/src/dict.c#136 comment /* ------------------------- private functions ------------------------------ */ L2198-2198
+redis/src/dict.c#137 fn static int dictTypeResizeAllowed(dict *d, size_t size) { L2200-2208 // Because we may need to allocate huge memory chunk at once when dict resizes, we will check this allocation is allowed or not if the dict type has resizeAllowed member function.
+redis/src/dict.c#138 fn int dictExpandIfNeeded(dict *d) { L2210-2240 // Returning DICT_OK indicates a successful expand or the dictionary is undergoing rehashing, and there is nothing else we need to do about this dictionary currently.
+redis/src/dict.c#139 fn static int _dictExpandIfNeeded(dict *d) { L2242-2248 // Expand the hash table if needed (OK=Expanded, ERR=Not expanded)
+redis/src/dict.c#140 fn int dictShrinkIfNeeded(dict *d) { L2250-2276 // Returning DICT_OK indicates a successful shrinking or the dictionary is undergoing rehashing, and there is nothing else we need to do about this dictionary currently.
+redis/src/dict.c#141 fn static void _dictShrinkIfNeeded(dict *d) L2278-2284
+redis/src/dict.c#142 fn static void _dictRehashStepIfNeeded(dict *d, uint64_t visitedIdx) { L2286-2299
+redis/src/dict.c#143 fn static signed char _dictNextExp(unsigned long size) L2301-2314 // Our hash table capability is a power of two number of buckets.
+redis/src/dict.c#144 fn void dictEmpty(dict *d, void(callback)(dict*)) { L2316-2331
+redis/src/dict.c#145 fn void dictSetResizeEnabled(dictResizeEnable enable) { L2333-2335
+redis/src/dict.c#146 fn uint64_t dictGetHash(dict *d, const void *key) { L2337-2340 // Compiler inlines this for internal calls within dict.c (verified with -O3).
+redis/src/dict.c#147 fn void dictRehashingInfo(dict *d, unsigned long long *from_size, unsigned long long *to_size) { L2342-2349 // Provides the old and new ht size for a given dictionary during rehashing.
+redis/src/dict.c#148 code /* ------------------------------- Debugging ---------------------------------*/ L2351-2352
+redis/src/dict.c#149 fn void dictFreeStats(dictStats *stats) { L2353-2356
+redis/src/dict.c#150 fn void dictCombineStats(dictStats *from, dictStats *into) { L2358-2368
+redis/src/dict.c#151 fn dictStats *dictGetStatsHt(dict *d, int htidx, int full) { L2370-2395
+redis/src/dict.c#152 fn size_t dictGetStatsMsg(char *buf, size_t bufsize, dictStats *stats, int full) { L2397-2440 // Generates human readable stats.
+redis/src/dict.c#153 fn void dictGetStats(char *buf, size_t bufsize, dict *d, int full) { L2442-2460
+redis/src/dict.c#154 fn static int dictDefaultCompare(dictCmpCache *cache, const void *key1, const void *key2) { L2462-2465
+redis/src/dict.c#155 comment /* ------------------------- Prefetch state machine ------------------------- */ L2467-2467
+redis/src/dict.c#156 code /* Steps of a lookup driven by dictPrefetchNext(). */ L2469-2476
+redis/src/dict.c#157 fn void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key) { L2478-2500 // Initialize the state of a prefetch lookup of `key` in `d`.
+redis/src/dict.c#158 fn void *dictPrefetchNext(dictPrefetchState *st) { L2502-2586 // Advance the lookup until it gets to an address that is worth prefetching, and return it.
+redis/src/dict.c#159 comment /* ------------------------------- Benchmark ---------------------------------*/ L2588-2588
+redis/src/dict.c#160 code #ifdef REDIS_TEST L2590-2591
+redis/src/dict.c#161 code #define UNUSED(V) ((void) V) L2593-2594
+redis/src/dict.c#162 fn uint64_t hashCallback(const void *key) { L2596-2598
+redis/src/dict.c#163 fn int compareCallback(dictCmpCache *cache, const void *key1, const void *key2) { L2600-2608
+redis/src/dict.c#164 fn void freeCallback(dict *d, void *val) { L2610-2614
+redis/src/dict.c#165 fn char *stringFromLongLong(long long value) { L2616-2626
+redis/src/dict.c#166 fn char *stringFromSubstring(void) { L2628-2652
+redis/src/dict.c#167 code dictType BenchmarkDictType = { L2654-2662
+redis/src/dict.c#168 code /* Same as BenchmarkDictType, but a no_value=1 (set-style) dict -- used to verify L2664-2671
+redis/src/dict.c#169 comment /* ------------------------- verification helpers --------------------------- */ L2673-2673
+redis/src/dict.c#170 code /* Sum of the bucketChanged() deltas of the dict under test. */ L2675-2676
+redis/src/dict.c#171 fn static void testBucketChanged(dict *d, long long delta) { L2678-2681
+redis/src/dict.c#172 fn static uint64_t constHashCallback(const void *key) { L2683-2688 // A hash function that maps every key to the same bucket chain (but still produces a valid tag), to build long bucket chains.
+redis/src/dict.c#173 fn static uint64_t fewBucketsHashCallback(const void *key) { L2690-2694 // Maps every key to one of 4 bucket indexes (but keeps the real tag), so there are several long chains instead of a single one.
+redis/src/dict.c#174 fn static uint64_t sameTagHashCallback(const void *key) { L2696-2700 // Keeps the real bucket index, but gives every key the same tag, so every entry of a bucket is a tag match.
+redis/src/dict.c#175 code static dictType verifyDictType = { L2702-2709
+redis/src/dict.c#176 code static dictType verifyDictTypeVal = { L2711-2716
+redis/src/dict.c#177 code static dictType chainDictType = { L2718-2724
+redis/src/dict.c#178 code static dictType fewBucketsDictType = { L2726-2731
+redis/src/dict.c#179 code static dictType sameTagDictType = { L2733-2739
+redis/src/dict.c#180 fn static void dictVerify(dict *d) { L2741-2787 // Checks the structural invariants of the dict: presence bits, tags, bucket indexes, chains, counters and memory accounting.
+redis/src/dict.c#181 fn static void drainRehash(dict *d) { L2789-2794 // Finish an ongoing rehashing.
+redis/src/dict.c#182 code /* Reference model for randomized tests: keys are "k<id>" strings. */ L2796-2797
+redis/src/dict.c#183 struct typedef struct modelCtx { L2799-2805
+redis/src/dict.c#184 fn static int keyId(const void *key) { L2807-2809
+redis/src/dict.c#185 fn static char *keyForId(int id) { L2811-2818
+redis/src/dict.c#186 fn static int modelAdd(modelCtx *m, dict *d, int id) { L2820-2832
+redis/src/dict.c#187 fn static int modelDel(modelCtx *m, dict *d, int id) { L2834-2846
+redis/src/dict.c#188 fn static void modelCheck(modelCtx *m, dict *d) { L2848-2868 // Verify content equals the model by iterating (safe) and by lookups.
+redis/src/dict.c#189 fn static void modelScanCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2870-2883
+redis/src/dict.c#190 struct typedef struct scanMutationCtx { L2885-2892
+redis/src/dict.c#191 fn static void scanMutationCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2894-2930
+redis/src/dict.c#192 code #define SCAN_DELETE_PREV_KEYS (3 * DICT_BUCKET_SLOTS) L2932-2932
+redis/src/dict.c#193 struct typedef struct scanDeletePrevCtx { L2934-2938
+redis/src/dict.c#194 fn static void scanDeletePrevCb(void *privdata, const dictEntry *de, dictEntryLink plink) { L2940-2955 // Deletes the entry emitted before this one, which is not the entry passed to the callback.
+redis/src/dict.c#195 code #define start_benchmark() start = timeInMilliseconds() L2957-2961
+redis/src/dict.c#196 fn static void dictRandomizedTest(dictType *type, int rounds, int ops_per_round) { L2963-3076 // Randomized test against a reference model.
+redis/src/dict.c#197 fn static void testDeleteKey(dict *d, const char *key, int deletion) { L3078-3098 // Exercise every deletion API, including the key-clearing step used by asynchronous database deletion.
+redis/src/dict.c#198 code /* The value hook of the prefetch tests: records the entry it is given, and L3100-3103
+redis/src/dict.c#199 fn static void *prefetchValueHook(const dictEntry *de) { L3105-3109
+redis/src/dict.c#200 fn static int prefetchLookupReads(dict *d, uint64_t hash, const void *addr) { L3111-3126 // Returns 1 if `addr` is a bucket that a dictFind() of a key with `hash` visits, or a tag-matching entry of such a bucket.
+redis/src/dict.c#201 fn static int prefetchCheckLookup(dict *d, const void *key, int present) { L3128-3164 // Runs a prefetch lookup of `key` to its end and checks it against dictFind(): it ends, reads only what dictFind() reads, changes nothing, and finds the same entry.
+redis/src/dict.c#202 fn static int dictPrefetchTest(dictType *type, int n, int chains, int rehashing) { L3166-3202 // Prefetch test of a dict of `type` with `n` keys: looks up each key, and as many keys that are not in the dict.
+redis/src/dict.c#203 fn int dictTest(int argc, char **argv, int flags) { L3204-4054 // ./redis-server test dict [<count> | --accurate]
+  redis/src/dict.c#204 part 1/6 /* ./redis-server test dict [<count> | --accurate] */ L3204-3345
+  redis/src/dict.c#205 part 2/6 assert(!dictIsRehashing(d)); L3346-3487
+  redis/src/dict.c#206 part 3/6 } L3488-3629
+  redis/src/dict.c#207 part 4/6 assert(dictSize(dc) == DICT_BUCKET_SLOTS + (unsigned long)additions); L3630-3771
+  redis/src/dict.c#208 part 5/6 TEST("Safe iterator compacts chains emptied before it reaches them") { L3772-3913
+  redis/src/dict.c#209 part 6/6 assert(de != NULL); L3914-4054
+redis/src/dict.c#210 code #endif L4055-4055
+redis/src/debug.c#1 header /* L1-13
+redis/src/debug.c#2 imports #include "server.h" L15-35
+redis/src/debug.c#3 code #ifdef HAVE_BACKTRACE L37-44
+redis/src/debug.c#4 code #ifdef __CYGWIN__ L46-50
+redis/src/debug.c#5 code #if defined(__APPLE__) && defined(__arm64__) L52-54
+redis/src/debug.c#6 code /* Globals */ L56-59
+redis/src/debug.c#7 code /* Mutex for a case when two threads crash at the same time. */ L61-64
+redis/src/debug.c#8 code /* Crash watchdog: bounds a bug report so a stuck backtrace() or module info L66-75
+redis/src/debug.c#9 fn static void crashWatchdogHandler(int sig) { L77-105 // The crash handler calls functions that are not async-signal-safe, like backtrace(), and we suspect they can deadlock.
+redis/src/debug.c#10 code #endif L106-106
+redis/src/debug.c#11 fn void crashWatchdogInit(void) { L108-136 // Called at startup and in fork children (POSIX timers are not inherited).
+redis/src/debug.c#12 fn static void crashWatchdogSet(int seconds) { L138-147 // Arm the deadline, or disarm it with 0.
+redis/src/debug.c#13 fn static void crashWatchdogArmIfIdle(void) { L149-157 // Arm the deadline unless it is already counting down.
+redis/src/debug.c#14 code /* Forward declarations */ L159-164
+redis/src/debug.c#15 comment /* ================================= Debugging ============================== */ L166-166
+redis/src/debug.c#16 fn void xorDigest(unsigned char *digest, const void *ptr, size_t len) { L168-185 // Compute the sha1 of string at 's' with 'len' bytes long.
+redis/src/debug.c#17 fn void xorStringObjectDigest(unsigned char *digest, robj *o) { L187-191
+redis/src/debug.c#18 fn void mixDigest(unsigned char *digest, const void *ptr, size_t len) { L193-214 // This function instead of just computing the SHA1 and xoring it against digest, also perform the digest of "digest" itself and replace the old value with the new one.
+redis/src/debug.c#19 fn void mixStringObjectDigest(unsigned char *digest, robj *o) { L216-220
+redis/src/debug.c#20 fn static void mixBitmapObjectRangeDigest(uint64_t start, uint64_t end, void *privdata) { L222-229 // Stream one [start, end) set-bit run into the bitmap SHA1 as two fixed-width little-endian integers.
+redis/src/debug.c#21 fn void mixBitmapObjectDigest(unsigned char *digest, robj *o) { L231-247
+redis/src/debug.c#22 code #ifdef ENABLE_GCRA L249-249
+redis/src/debug.c#23 fn void mixGCRAObjectDigest(unsigned char *digest, robj *o) { L250-256
+redis/src/debug.c#24 code #endif L257-257
+redis/src/debug.c#25 fn void xorObjectDigest(redisDb *db, robj *keyobj, unsigned char *digest, robj *o) { L259-449 // This function computes the digest of a data structure stored in the object 'o'.
+  redis/src/debug.c#26 part 1/2 /* This function computes the digest of a data structure stored in the L259-354
+  redis/src/debug.c#27 part 2/2 zbtreeIterator iter; L355-449
+redis/src/debug.c#28 fn void computeDatasetDigest(unsigned char *final) { L451-495 // Compute the dataset digest.
+redis/src/debug.c#29 code #ifdef USE_JEMALLOC L497-497
+redis/src/debug.c#30 fn void mallctl_int(client *c, robj **argv, int argc) { L498-538
+redis/src/debug.c#31 fn void mallctl_string(client *c, robj **argv, int argc) { L540-565
+redis/src/debug.c#32 code #endif L566-566
+redis/src/debug.c#33 fn void debugCommand(client *c) { L568-1434
+  redis/src/debug.c#34 part 1/6 void debugCommand(client *c) { L568-712
+  redis/src/debug.c#35 part 2/6 "ASM-TRIM-METHOD <default|none|active|bg> <active-trim-delay> ", L713-857
+  redis/src/debug.c#36 part 3/6 return; L858-1002
+  redis/src/debug.c#37 part 4/6 for (j = 0; j < keys; j++) { L1003-1146
+  redis/src/debug.c#38 part 5/6 addReply(c,shared.ok); L1147-1290
+  redis/src/debug.c#39 part 6/6 server.script_disable_deny_script = atoi(c->argv[2]->ptr); L1291-1434
+redis/src/debug.c#40 comment /* =========================== Crash handling ============================== */ L1436-1436
+redis/src/debug.c#41 struct struct cmdToken { L1438-1446 // When hide-user-data-from-log is enabled, to avoid leaking user info, we only print tokens of the current command into the log.
+redis/src/debug.c#42 fn static void cmdTokenCollect(struct cmdToken *tk, redisCommandArg *args, int argc) { L1448-1458 // Collect tokens from command arguments recursively.
+redis/src/debug.c#43 fn static void cmdTokenGetFromCommand(struct cmdToken *tk, struct redisCommand *cmd) { L1460-1464 // Get tokens of the command.
+redis/src/debug.c#44 fn static int cmdTokenCheck(struct cmdToken *tk, robj *o) { L1466-1476 // Check if object is one of command's tokens.
+redis/src/debug.c#45 fn void _serverAssert(const char *estr, const char *file, int line) { L1478-1496
+redis/src/debug.c#46 fn void _serverAssertPrintClientInfo(const client *c) { L1498-1537
+redis/src/debug.c#47 fn void serverLogObjectDebugInfo(const robj *o) { L1539-1583
+redis/src/debug.c#48 fn void _serverAssertPrintObject(const robj *o) { L1585-1589
+redis/src/debug.c#49 fn void _serverAssertWithInfo(const client *c, const robj *o, const char *estr, const char *file, int line) { L1591-1595
+redis/src/debug.c#50 fn void _serverPanic(const char *file, int line, const char *msg, ...) { L1597-1622
+redis/src/debug.c#51 fn int bugReportStart(void) { L1624-1642 // Start a bug report, returning 1 if this is the first time this function was called, 0 otherwise.
+redis/src/debug.c#52 code #ifdef HAVE_BACKTRACE L1644-1644
+redis/src/debug.c#53 fn static void* getAndSetMcontextEip(ucontext_t *uc, void *eip) { L1646-1737 // Returns the current eip and set it to the given new value (if its not NULL)
+redis/src/debug.c#54 code REDIS_NO_SANITIZE_MSAN("memory") L1739-1740
+redis/src/debug.c#55 fn void logStackContent(void **sp) { L1741-1756
+redis/src/debug.c#56 fn void logRegisters(ucontext_t *uc) { L1758-2313 // Log dump of processor registers
+  redis/src/debug.c#57 part 1/4 /* Log dump of processor registers */ L1758-1896
+  redis/src/debug.c#58 part 2/4 (unsigned long) uc->uc_mcontext.gregs[14], L1897-2035
+  redis/src/debug.c#59 part 3/4 "ra:%016llx tp:%016llx\nsp:%016llx a0:%016llx\n" L2036-2174
+  redis/src/debug.c#60 part 4/4 (unsigned long) uc->sc_ebx, L2175-2313
+redis/src/debug.c#61 code #endif /* HAVE_BACKTRACE */ L2315-2315
+redis/src/debug.c#62 fn int openDirectLogFiledes(void) { L2317-2329 // Return a file descriptor to write directly to the Redis log with the write(2) syscall, that can be used in critical sections of the code where the rest of Redis can't be trusted (for example during the memory test) or when an API call requires a raw fd.
+redis/src/debug.c#63 fn void closeDirectLogFiledes(int fd) { L2331-2335 // Used to close what closeDirectLogFiledes() returns.
+redis/src/debug.c#64 code #if defined(HAVE_BACKTRACE) && defined(__linux__) L2337-2338
+redis/src/debug.c#65 fn static void setupStacktracePipe(void) { L2339-2343
+redis/src/debug.c#66 code #else L2344-2348
+redis/src/debug.c#67 code #ifdef __linux__ L2350-2357
+redis/src/debug.c#68 code #define TIDS_MAX_SIZE 50 L2359-2360
+redis/src/debug.c#69 code typedef struct { L2362-2367
+redis/src/debug.c#70 fn __attribute__ ((noinline)) static void collect_stacktrace_data(void) { L2369-2383
+redis/src/debug.c#71 fn static void writeStacktraces(int fd, int uplevel) { L2385-2434
+redis/src/debug.c#72 fn static void writeCurrentThreadsStackTrace(int fd, int uplevel) { L2436-2446 // __linux__
+redis/src/debug.c#73 fn void logStackTrace(void *eip, int uplevel, int current_thread) { L2448-2492 // Logs the stack trace using the backtrace() call.
+redis/src/debug.c#74 code #endif /* HAVE_BACKTRACE */ L2494-2494
+redis/src/debug.c#75 fn sds genClusterDebugString(sds infostring) { L2496-2509
+redis/src/debug.c#76 fn void logServerInfo(void) { L2511-2531 // Log global server info
+redis/src/debug.c#77 fn void logConfigDebugInfo(void) { L2533-2540 // Log certain config values, which can be used for debugging
+redis/src/debug.c#78 fn void logModulesInfo(void) { L2542-2548 // Log modules info.
+redis/src/debug.c#79 fn void logCurrentClient(client *cc, const char *title) { L2550-2603 // Log information about the "current" client, that is, the client that is currently being served by Redis.
+redis/src/debug.c#80 code #if defined(HAVE_PROC_MAPS) L2605-2605
+redis/src/debug.c#81 code #define MEMTEST_MAX_REGIONS 128 L2607-2607
+redis/src/debug.c#82 fn int memtest_test_linux_anonymous_maps(void) { L2609-2679 // A non destructive memory test executed during segfault.
+redis/src/debug.c#83 code #endif /* HAVE_PROC_MAPS */ L2680-2680
+redis/src/debug.c#84 fn static void killMainThread(void) { L2682-2691
+redis/src/debug.c#85 fn void killThreads(void) { L2693-2701 // Kill the running threads (other than current) in an unclean way.
+redis/src/debug.c#86 fn void doFastMemoryTest(void) { L2703-2718
+redis/src/debug.c#87 fn void dumpX86Calls(void *addr, size_t len) { L2720-2746 // Scans the (assumed) x86 code starting at addr, for a max of `len` bytes, searching for E8 (callq) opcodes, and dumping the symbols and the call offset if they appear to be valid.
+redis/src/debug.c#88 fn void dumpCodeAroundEIP(void *eip) { L2748-2776
+redis/src/debug.c#89 code void invalidFunctionWasCalled(void) {} L2778-2778
+redis/src/debug.c#90 code typedef void (*invalidFunctionWasCalledType)(void); L2780-2780
+redis/src/debug.c#91 fn static void sigsegvHandler(int sig, siginfo_t *info, void *secret) { L2782-2847
+redis/src/debug.c#92 fn void setupDebugSigHandlers(void) { L2849-2862
+redis/src/debug.c#93 fn void setupSigSegvHandler(void) { L2864-2897
+redis/src/debug.c#94 fn void removeSigSegvHandlers(void) { L2899-2909
+redis/src/debug.c#95 fn void printCrashReport(void) { L2911-2930
+redis/src/debug.c#96 fn void bugReportEnd(int killViaSignal, int sig) { L2932-2964
+redis/src/debug.c#97 comment /* ==================== Logging functions for debugging ===================== */ L2966-2966
+redis/src/debug.c#98 fn void serverLogHexDump(int level, char *descr, void *value, size_t len) { L2968-2988
+redis/src/debug.c#99 comment /* =========================== Software Watchdog ============================ */ L2990-2990
+redis/src/debug.c#100 imports #include <sys/time.h> L2991-2991
+redis/src/debug.c#101 fn void sigalrmSignalHandler(int sig, siginfo_t *info, void *secret) { L2993-3018
+redis/src/debug.c#102 fn void watchdogScheduleSignal(int period) { L3020-3033 // Schedule a SIGALRM delivery after the specified period in milliseconds.
+redis/src/debug.c#103 fn void applyWatchdogPeriod(void) { L3034-3046
+redis/src/debug.c#104 fn void debugPauseProcess(void) { L3048-3052
+redis/src/debug.c#105 fn void debugDelay(int usec) { L3054-3061 // Positive input is sleep time in microseconds.
+redis/src/debug.c#106 code #ifdef HAVE_BACKTRACE L3063-3064
+redis/src/debug.c#107 comment /* =========================== Stacktrace Utils ============================ */ L3066-3066
+redis/src/debug.c#108 fn static int is_thread_ready_to_signal(const char *proc_pid_task_path, const char *tid, int sig_num) { L3070-3118 // If it doesn't block and doesn't ignore, return 1 (the thread will handle the signal) If thread tid blocks or ignores sig_num returns 0 (thread is not ready to catch the signal).
+redis/src/debug.c#109 struct struct linux_dirent64 { L3120-3132 // We are using syscall(SYS_getdents64) to read directories, which unlike opendir(), is considered async-signal-safe.
+redis/src/debug.c#110 fn static size_t get_ready_to_signal_threads_tids(int sig_num, pid_t tids[TIDS_MAX_SIZE]) { L3134-3214 // Returns the number of the process's threads that can receive signal sig_num.
+redis/src/debug.c#111 code #endif /* __linux__ */ L3215-3216
+redis/tests/modules/moduleconfigs.c#1 imports #include "redismodule.h" L1-4
+redis/tests/modules/moduleconfigs.c#2 code int mutable_bool_val, no_prefix_bool, no_prefix_bool2; L5-12
+redis/tests/modules/moduleconfigs.c#3 fn int getBoolConfigCommand(const char *name, void *privdata) { L14-20 // Series of get and set callbacks for each type of config, these rely on the privdata ptr to point to the config, and they register the configs as such.
+redis/tests/modules/moduleconfigs.c#4 fn int setBoolConfigCommand(const char *name, int new, void *privdata, RedisModuleString **err) { L22-27
+redis/tests/modules/moduleconfigs.c#5 fn long long getNumericConfigCommand(const char *name, void *privdata) { L29-32
+redis/tests/modules/moduleconfigs.c#6 fn int setNumericConfigCommand(const char *name, long long new, void *privdata, RedisModuleString **err) { L34-39
+redis/tests/modules/moduleconfigs.c#7 fn RedisModuleString *getStringConfigCommand(const char *name, void *privdata) { L41-45
+redis/tests/modules/moduleconfigs.c#8 fn int setStringConfigCommand(const char *name, RedisModuleString *new, void *privdata, RedisModuleString **err) { L46-58
+redis/tests/modules/moduleconfigs.c#9 fn int getEnumConfigCommand(const char *name, void *privdata) { L60-64
+redis/tests/modules/moduleconfigs.c#10 fn int setEnumConfigCommand(const char *name, int val, void *privdata, RedisModuleString **err) { L66-72
+redis/tests/modules/moduleconfigs.c#11 fn int getFlagsConfigCommand(const char *name, void *privdata) { L74-78
+redis/tests/modules/moduleconfigs.c#12 fn int setFlagsConfigCommand(const char *name, int val, void *privdata, RedisModuleString **err) { L80-86
+redis/tests/modules/moduleconfigs.c#13 fn int boolApplyFunc(RedisModuleCtx *ctx, void *privdata, RedisModuleString **err) { L88-96
+redis/tests/modules/moduleconfigs.c#14 fn int longlongApplyFunc(RedisModuleCtx *ctx, void *privdata, RedisModuleString **err) { L98-106
+redis/tests/modules/moduleconfigs.c#15 fn RedisModuleString *getStringConfigUnprefix(const char *name, void *privdata) { L108-112
+redis/tests/modules/moduleconfigs.c#16 fn int setStringConfigUnprefix(const char *name, RedisModuleString *new, void *privdata, RedisModuleString **err) { L114-122
+redis/tests/modules/moduleconfigs.c#17 fn int getBoolConfigUnprefix(const char *name, void *privdata) { L124-128
+redis/tests/modules/moduleconfigs.c#18 fn int setBoolConfigUnprefix(const char *name, int new, void *privdata, RedisModuleString **err) { L130-136
+redis/tests/modules/moduleconfigs.c#19 fn long long getNumericConfigUnprefix(const char *name, void *privdata) { L138-141
+redis/tests/modules/moduleconfigs.c#20 fn int setNumericConfigUnprefix(const char *name, long long new, void *privdata, RedisModuleString **err) { L143-148
+redis/tests/modules/moduleconfigs.c#21 fn int getEnumConfigUnprefix(const char *name, void *privdata) { L150-154
+redis/tests/modules/moduleconfigs.c#22 fn int setEnumConfigUnprefix(const char *name, int val, void *privdata, RedisModuleString **err) { L156-162
+redis/tests/modules/moduleconfigs.c#23 fn int registerBlockCheck(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L164-193
+redis/tests/modules/moduleconfigs.c#24 fn void cleanup(RedisModuleCtx *ctx) { L195-204
+redis/tests/modules/moduleconfigs.c#25 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L206-308
+redis/tests/modules/moduleconfigs.c#26 fn int RedisModule_OnUnload(RedisModuleCtx *ctx) { L310-314
+redis/src/quicklist.h#1 header /* quicklist.h - A generic doubly linked quicklist implementation L1-29
+redis/src/quicklist.h#2 imports #include <stdint.h> // for UINTPTR_MAX L31-31
+redis/src/quicklist.h#3 code #ifndef __QUICKLIST_H__ L33-34
+redis/src/quicklist.h#4 comment /* Node, quicklist, and Iterator are the only data structures used currently. */ L36-36
+redis/src/quicklist.h#5 struct typedef struct quicklistNode { L38-59 // quicklistNode is a 32 byte struct describing a listpack for a quicklist.
+redis/src/quicklist.h#6 struct typedef struct quicklistLZF { L61-69 // quicklistLZF is a 8+N byte struct holding 'sz' followed by 'compressed'.
+redis/src/quicklist.h#7 struct typedef struct quicklistBookmark { L71-82 // Bookmarks are padded with realloc at the end of the quicklist struct.
+redis/src/quicklist.h#8 code #if UINTPTR_MAX == 0xffffffff L84-97
+redis/src/quicklist.h#9 struct typedef struct quicklist { L99-117 // quicklist is a 40 byte struct (on 64-bit systems) describing a quicklist.
+redis/src/quicklist.h#10 struct typedef struct quicklistIter { L119-125
+redis/src/quicklist.h#11 struct typedef struct quicklistEntry { L127-135
+redis/src/quicklist.h#12 code #define QUICKLIST_HEAD 0 L137-138
+redis/src/quicklist.h#13 code /* quicklist node encodings */ L140-142
+redis/src/quicklist.h#14 code /* quicklist compression disable */ L144-145
+redis/src/quicklist.h#15 code /* quicklist node container formats */ L147-149
+redis/src/quicklist.h#16 code #define QL_NODE_IS_PLAIN(node) ((node)->container == QUICKLIST_NODE_CONTAINER_PLAIN) L151-151
+redis/src/quicklist.h#17 code #define quicklistNodeIsCompressed(node) \ L153-154
+redis/src/quicklist.h#18 code /* Prototypes */ L156-201
+redis/src/quicklist.h#19 code /* bookmarks */ L203-208
+redis/src/quicklist.h#20 code #ifdef REDIS_TEST L210-212
+redis/src/quicklist.h#21 code /* Directions for iterators */ L214-216
+redis/src/quicklist.h#22 code #endif /* __QUICKLIST_H__ */ L218-218
+redis/src/multi.c#1 header /* L1-8
+redis/src/multi.c#2 imports #include "server.h" L10-11
+redis/src/multi.c#3 comment /* ================================ MULTI/EXEC ============================== */ L13-13
+redis/src/multi.c#4 fn void initClientMultiState(client *c) { L15-24 // Client state initialization for MULTI/EXEC
+redis/src/multi.c#5 fn void freeClientMultiState(client *c) { L26-32 // Release all the resources associated with MULTI/EXEC state
+redis/src/multi.c#6 fn void queueMultiCommand(client *c, uint64_t cmd_flags) { L34-75 // Add a new command into the MULTI commands queue
+redis/src/multi.c#7 fn void discardTransaction(client *c) { L77-82
+redis/src/multi.c#8 fn void flagTransaction(client *c) { L84-89 // Flag the transaction as DIRTY_EXEC so that EXEC will fail.
+redis/src/multi.c#9 fn void multiCommand(client *c) { L91-99
+redis/src/multi.c#10 fn void discardCommand(client *c) { L101-108
+redis/src/multi.c#11 fn void execCommandAbort(client *c, sds error) { L110-125 // Aborts a transaction, with a specific error message.
+redis/src/multi.c#12 fn void execCommand(client *c) { L127-260
+redis/src/multi.c#13 comment /* ===================== WATCH (CAS alike for MULTI/EXEC) =================== L262-269
+redis/src/multi.c#14 struct typedef struct watchedKey { L271-284 // The watchedKey struct is included in two lists: the client->watched_keys list, and db->watched_keys dict (each value in that dict is a list of watchedKey structs).
+redis/src/multi.c#15 fn static inline void watchedKeyLinkToClients(list *clients, watchedKey *wk) { L286-290 // Attach a watchedKey to the list of clients watching that key.
+redis/src/multi.c#16 fn static inline list *watchedKeyGetClients(watchedKey *wk) { L292-295 // Get the list of clients watching that key.
+redis/src/multi.c#17 fn static inline listNode *watchedKeyGetClientNode(watchedKey *wk) { L297-301 // Get the node with wk->client in the list of clients watching that key.
+redis/src/multi.c#18 fn void watchForKey(client *c, robj *key) { L303-340 // Watch for the specified key
+redis/src/multi.c#19 fn void unwatchAllKeys(client *c) { L342-372 // Unwatch all the keys watched by this client.
+redis/src/multi.c#20 fn int isWatchedKeyExpired(client *c) { L374-389 // Iterates over the watched_keys list and looks for an expired key.
+redis/src/multi.c#21 code /* "Touch" a key, so that if this key is being WATCHed by some client the L391-397
+redis/src/multi.c#22 fn void touchWatchedKey(redisDb *db, robj *key) { L398-437
+redis/src/multi.c#23 code /* Set CLIENT_DIRTY_CAS to all clients of DB when DB is dirty. L439-448
+redis/src/multi.c#24 fn void touchAllWatchedKeysInDb(redisDb *emptied, redisDb *replaced_with, struct slotRangeArray *slots) { L449-495
+redis/src/multi.c#25 fn void watchCommand(client *c) { L497-512
+redis/src/multi.c#26 fn void unwatchCommand(client *c) { L514-518
+redis/src/multi.c#27 fn size_t multiStateMemOverhead(client *c) { L520-529

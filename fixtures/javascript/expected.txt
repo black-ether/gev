@@ -1,0 +1,7 @@
+fixtures/javascript/sample.js
+L1-5   | import { readFile } from "node:fs";
+L6-26  | export class Parser {
+L12-15 |   constructor(src) {
+L17-25 |   nextToken() {
+L27-31 | const double = (n) => {
+L32-37 | export function main() {

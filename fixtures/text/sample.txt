@@ -1,0 +1,9 @@
+Field Notes
+
+These are plain-text notes with no markup at all. The first
+paragraph runs over two lines and says very little.
+
+The second paragraph is short.
+
+A third paragraph follows after a blank line, and then a fourth.
+Each paragraph should become its own section in the outline.

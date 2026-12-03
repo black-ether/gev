@@ -1,0 +1,40 @@
+/home/hatch/workspace/rrg/.tmp/fetch/powerpath/pp.ps1  yaml  2566L  tier=profile  @a9bda9
+[1] comment <#                                L1-3
+[2] comment Copyright 2025 Black-Ether (JoJo) L5
+[3] comment Licensed under the Apache License, Version 2.0 (the "License"); L7-9
+[4] comment http://www.apache.org/licenses/LICENSE-2.0 L11
+[5] code Unless required by applicable law or agreed to in writing, software L13-20
+[6] param param(                              L21-77
+[7] code Write-Debug "DEBUG Post-Param: Set=[$($PSCmdlet.ParameterSetName)]" L79-81
+[8] comment #region T1|0.2 Initial Setup      L83
+[9] code #1. Import required modules          L85-91
+[10] code #2. Initialize global and script variables L93-96
+[11] comment #endregion                       L98
+[12] comment #region T1|0.3 Configuration     L100
+[13] code #0.1| Set Configuration Variables   L102-108
+[14] code #0.2 Check for Configuration File |(Validation) L110-112
+[15] elseif } elseif (Test-Path $currentDirConfPath) { L113-114
+[16] else } else {                            L115-118
+[17] code #Prepare Default Configuration Object |(Setup)#Config L119-129
+[18] if if ($configFilePath -and (Test-Path $configFilePath)) { L130-150 (+2)   // 0.3| Set Configuration
+  [19] try try {                              L132-145 (+2)
+  [22] catch } catch {                        L145-149   // 4.2 Fallback to Default Configuration @Fallback
+[23] comment #endregion                       L151
+[24] if if ($PSCmdlet.ParameterSetName -eq 'HelpSwitch') { L153-162   // region T1|1 Parameter Handling
+  [25] if if ($RemainingArgs -and $RemainingArgs[0] -eq 'web') { L155-157
+  [26] else } else {                          L158-161
+[27] if if ($PSCmdlet.ParameterSetName -eq 'Default' -and -not $PSBoundParameters.ContainsKey('Command')) { L163-166
+[28] if if ($PSBoundParameters.ContainsKey('Command') -and $Command -eq 'ls') { L167-169
+[29] if if (-not (Test-Path variable:global:PowerPathSizeCache)) { L170-173
+[30] if if ($Command -eq 'Add' -and $PSCmdlet.ParameterSetName -eq 'AddCommand') { L174-184 (+2)
+  [31] if if (-not (Test-Path $Global:PowerPath_CommandDataDir)) { L175-183 (+2)
+[34] if if (($Command -in 'add', 'remove', 'rename') -and (-not ($env:PP_IS_NESTED_RUN -eq 'true'))) { L185-188
+[35] comment #endregion                       L189
+[36] switch switch ($Command.ToLower()) {     L191-2566 (+413)   // T1|2 Main Command Processing
+  [37] case 'add' {                           L193-495 (+52)
+  [90] case 'list' {                          L496-877 (+61)
+  [152] case 'remove' {                       L878-1228 (+67)
+  [220] case 'rename' {                       L1229-1639 (+36)
+  [257] case 'run' {                          L1640-2451 (+179)
+  [437] case 'set' {                          L2452-2561 (+18)
+  [456] case 'help' {                         L2562-2565

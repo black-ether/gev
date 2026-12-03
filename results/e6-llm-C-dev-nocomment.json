@@ -1,0 +1,341 @@
+{
+ "variant": "C",
+ "split": "dev",
+ "records": [
+  {
+   "qid": "e6-01",
+   "split": "dev",
+   "type": "how",
+   "query": "How does Preact update the real DOM to match a new virtual DOM tree?",
+   "gt": "preact/src/diff/index.js#4",
+   "file_order": [
+    "preact/jsx-runtime/src/index.js",
+    "preact/src/diff/index.js",
+    "preact/compat/test/browser/select.test.jsx",
+    "preact/compat/client.mjs",
+    "preact/src/diff/children.js"
+   ],
+   "outline_tokens_chars4": 910.8,
+   "prompt_tokens": 1381,
+   "completion_tokens": 61,
+   "wall_s": 18.2,
+   "raw_output": "[\"preact/jsx-runtime/src/index.js#1\", \"preact/jsx-runtime/src/index.js#2\", \"preact/jsx-runtime/src/index.js#3\", \"preact/jsx-runtime/src/index.js#4\", \"preact/jsx-runtime/src/index.js#5\"]",
+   "parsed": [
+    "preact/jsx-runtime/src/index.js#1",
+    "preact/jsx-runtime/src/index.js#2",
+    "preact/jsx-runtime/src/index.js#3",
+    "preact/jsx-runtime/src/index.js#4",
+    "preact/jsx-runtime/src/index.js#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "preact/src/diff/index.js#4",
+    "preact/src/diff/index.js#11",
+    "preact/src/diff/children.js#3",
+    "preact/src/diff/index.js#15",
+    "preact/src/diff/children.js#8"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-02",
+   "split": "dev",
+   "type": "how",
+   "query": "How does Flask dispatch a request URL to a view function?",
+   "gt": "flask/src/flask/app.py#31",
+   "file_order": [
+    "flask/examples/tutorial/tests/test_blog.py",
+    "flask/tests/test_apps/cliapp/factory.py",
+    "flask/tests/test_apps/subdomaintestmodule/__init__.py",
+    "flask/tests/test_apps/cliapp/inner1/inner2/__init__.py",
+    "flask/src/flask/app.py"
+   ],
+   "outline_tokens_chars4": 1297.5,
+   "prompt_tokens": 1965,
+   "completion_tokens": 61,
+   "wall_s": 17.9,
+   "raw_output": "[\"flask/examples/tutorial/tests/test_blog.py#1\", \"flask/examples/tutorial/tests/test_blog.py#2\", \"flask/examples/tutorial/tests/test_blog.py#3\", \"flask/examples/tutorial/tests/test_blog.py#4\", \"flask/examples/tutorial/tests/test_blog.py#5\"]",
+   "parsed": [
+    "flask/examples/tutorial/tests/test_blog.py#1",
+    "flask/examples/tutorial/tests/test_blog.py#2",
+    "flask/examples/tutorial/tests/test_blog.py#3",
+    "flask/examples/tutorial/tests/test_blog.py#4",
+    "flask/examples/tutorial/tests/test_blog.py#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "flask/src/flask/app.py#30",
+    "flask/src/flask/app.py#19",
+    "flask/src/flask/app.py#36",
+    "flask/src/flask/app.py#32",
+    "flask/src/flask/app.py#15"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": false,
+    "5": false
+   }
+  },
+  {
+   "qid": "e6-03",
+   "split": "dev",
+   "type": "how",
+   "query": "How does Redis pick a victim key when memory is full?",
+   "gt": "redis/src/evict.c#29",
+   "file_order": [
+    "redis/tests/modules/reply.c",
+    "redis/tests/modules/keyspecs.c",
+    "redis/src/evict.c",
+    "redis/src/rio.c",
+    "redis/src/sha1.h"
+   ],
+   "outline_tokens_chars4": 3087.8,
+   "prompt_tokens": 4489,
+   "completion_tokens": 51,
+   "wall_s": 61.6,
+   "raw_output": "[\"redis/tests/modules/reply.c#1\", \"redis/tests/modules/reply.c#2\", \"redis/tests/modules/reply.c#3\", \"redis/tests/modules/reply.c#4\", \"redis/tests/modules/reply.c#5\"]",
+   "parsed": [
+    "redis/tests/modules/reply.c#1",
+    "redis/tests/modules/reply.c#2",
+    "redis/tests/modules/reply.c#3",
+    "redis/tests/modules/reply.c#4",
+    "redis/tests/modules/reply.c#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "redis/tests/modules/reply.c#6",
+    "redis/src/rio.c#48",
+    "redis/src/evict.c#24",
+    "redis/src/evict.c#30",
+    "redis/src/evict.c#23"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": false,
+    "5": false
+   }
+  },
+  {
+   "qid": "e6-05",
+   "split": "dev",
+   "type": "where",
+   "query": "Where is ReverseMerge defined?",
+   "gt": "task/taskfile/ast/vars.go#13",
+   "file_order": [
+    "task/taskfile/http_headers.go",
+    "task/internal/output/prefixed.go",
+    "task/internal/sysinfo/uid_win.go",
+    "task/internal/sort/sorter_test.go",
+    "task/taskfile/ast/vars.go"
+   ],
+   "outline_tokens_chars4": 967.0,
+   "prompt_tokens": 1390,
+   "completion_tokens": 51,
+   "wall_s": 22.3,
+   "raw_output": "[\"task/taskfile/http_headers.go#1\", \"task/taskfile/http_headers.go#2\", \"task/taskfile/http_headers.go#3\", \"task/taskfile/http_headers.go#4\", \"task/taskfile/http_headers.go#5\"]",
+   "parsed": [
+    "task/taskfile/http_headers.go#1",
+    "task/taskfile/http_headers.go#2",
+    "task/taskfile/http_headers.go#3",
+    "task/taskfile/http_headers.go#4",
+    "task/taskfile/http_headers.go#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "task/taskfile/ast/vars.go#13",
+    "task/taskfile/ast/vars.go#12",
+    "task/internal/sysinfo/uid_win.go#3",
+    "task/taskfile/http_headers.go#1",
+    "task/taskfile/http_headers.go#2"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-07",
+   "split": "dev",
+   "type": "where",
+   "query": "Where is __call__ defined?",
+   "gt": "flask/src/flask/app.py#46",
+   "file_order": [
+    "flask/examples/javascript/js_example/views.py",
+    "flask/examples/javascript/tests/test_js_example.py",
+    "flask/examples/celery/src/task_app/tasks.py",
+    "flask/tests/test_blueprints.py",
+    "flask/src/flask/app.py"
+   ],
+   "outline_tokens_chars4": 4344.5,
+   "prompt_tokens": 6312,
+   "completion_tokens": 63,
+   "wall_s": 93.9,
+   "raw_output": "[\"flask/examples/javascript/js_example/views.py#1\", \"flask/examples/javascript/js_example/views.py#2\", \"flask/examples/javascript/js_example/views.py#3\", \"flask/examples/javascript/tests/test_js_example.py#1\", \"flask/examples/javascript/tests/test_js_example.py#2\"]",
+   "parsed": [
+    "flask/examples/javascript/js_example/views.py#1",
+    "flask/examples/javascript/js_example/views.py#2",
+    "flask/examples/javascript/js_example/views.py#3",
+    "flask/examples/javascript/tests/test_js_example.py#1",
+    "flask/examples/javascript/tests/test_js_example.py#2"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "flask/src/flask/app.py#40",
+    "flask/src/flask/app.py#46",
+    "flask/src/flask/app.py#7",
+    "flask/tests/test_blueprints.py#79",
+    "flask/tests/test_blueprints.py#84"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": false,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-08",
+   "split": "dev",
+   "type": "where",
+   "query": "Where is context_processor defined?",
+   "gt": "flask/src/flask/sansio/scaffold.py#32",
+   "file_order": [
+    "flask/examples/tutorial/tests/conftest.py",
+    "flask/tests/test_apps/helloworld/hello.py",
+    "flask/src/flask/sansio/scaffold.py",
+    "flask/src/flask/ctx.py",
+    "flask/tests/test_apps/blueprintapp/apps/admin/__init__.py"
+   ],
+   "outline_tokens_chars4": 1942.0,
+   "prompt_tokens": 3028,
+   "completion_tokens": 66,
+   "wall_s": 39.6,
+   "raw_output": "[\"flask/examples/tutorial/tests/conftest.py#1\", \"flask/examples/tutorial/tests/conftest.py#2\", \"flask/examples/tutorial/tests/conftest.py#3\", \"flask/examples/tutorial/tests/conftest.py#4\", \"flask/examples/tutorial/tests/conftest.py#5\"]",
+   "parsed": [
+    "flask/examples/tutorial/tests/conftest.py#1",
+    "flask/examples/tutorial/tests/conftest.py#2",
+    "flask/examples/tutorial/tests/conftest.py#3",
+    "flask/examples/tutorial/tests/conftest.py#4",
+    "flask/examples/tutorial/tests/conftest.py#5"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "flask/src/flask/sansio/scaffold.py#32",
+    "flask/src/flask/ctx.py#20",
+    "flask/src/flask/ctx.py#30",
+    "flask/src/flask/ctx.py#19",
+    "flask/src/flask/ctx.py#31"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  },
+  {
+   "qid": "e6-10",
+   "split": "dev",
+   "type": "where",
+   "query": "Where is isObjectRepresentableAsLongLong defined?",
+   "gt": "redis/src/object.c#72",
+   "file_order": [
+    "redis/modules/vector-sets/vset_config.h",
+    "redis/src/pqsort.c",
+    "redis/src/rand.h",
+    "redis/src/childinfo.c",
+    "redis/src/object.c"
+   ],
+   "outline_tokens_chars4": 3204.5,
+   "prompt_tokens": 5001,
+   "completion_tokens": 63,
+   "wall_s": 70.3,
+   "raw_output": "[\"redis/modules/vector-sets/vset_config.h#1\", \"redis/modules/vector-sets/vset_config.h#2\", \"redis/modules/vector-sets/vset_config.h#3\", \"redis/modules/vector-sets/vset_config.h#4\", \"redis/src/pqsort.c#1\"]",
+   "parsed": [
+    "redis/modules/vector-sets/vset_config.h#1",
+    "redis/modules/vector-sets/vset_config.h#2",
+    "redis/modules/vector-sets/vset_config.h#3",
+    "redis/modules/vector-sets/vset_config.h#4",
+    "redis/src/pqsort.c#1"
+   ],
+   "dropped": [],
+   "parse_note": "ok",
+   "mock_top5_5file": [
+    "redis/src/object.c#72",
+    "redis/src/object.c#71",
+    "redis/src/object.c#14",
+    "redis/src/object.c#25",
+    "redis/src/object.c#105"
+   ],
+   "hit_llm": {
+    "1": false,
+    "3": false,
+    "5": false
+   },
+   "hit_mock_5file": {
+    "1": true,
+    "3": true,
+    "5": true
+   }
+  }
+ ],
+ "excluded": [
+  {
+   "qid": "e6-04",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 10080,
+   "outline_tokens_chars4": 6690.8
+  },
+  {
+   "qid": "e6-06",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 26961,
+   "outline_tokens_chars4": 19677.8
+  },
+  {
+   "qid": "e6-09",
+   "reason": "prompt too big (real tokens)",
+   "prompt_tokens": 21335,
+   "outline_tokens_chars4": 13593.2
+  }
+ ]
+}

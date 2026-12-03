@@ -1,0 +1,58 @@
+{
+ "qid": "e6-01",
+ "split": "dev",
+ "type": "how",
+ "query": "How does Preact update the real DOM to match a new virtual DOM tree?",
+ "gt": "preact/src/diff/index.js#4",
+ "tokens": {
+  "outline": 2893.0,
+  "ctags": 626.0,
+  "first50": 2919.0,
+  "whole": 14066.2
+ },
+ "top": {
+  "outline": [
+   "preact/src/diff/index.js#4",
+   "preact/src/diff/index.js#11",
+   "preact/src/diff/children.js#3",
+   "preact/src/diff/index.js#15",
+   "preact/src/diff/children.js#8"
+  ],
+  "ctags": [
+   "preact/demo/fragments.jsx#4",
+   "preact/src/diff/children.js#4",
+   "preact/src/diff/children.js#8",
+   "preact/jsx-runtime/src/index.js#7",
+   "preact/src/diff/index.js#4"
+  ],
+  "first50": [
+   "preact/src/diff/index.js#4",
+   "preact/src/diff/index.js#5",
+   "preact/src/diff/children.js#3",
+   "preact/src/create-element.js#4",
+   "preact/src/create-element.js#3"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": false,
+   "3": false,
+   "5": true
+  },
+  "first50": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

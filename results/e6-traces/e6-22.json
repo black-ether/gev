@@ -1,0 +1,58 @@
+{
+ "qid": "e6-22",
+ "split": "test",
+ "type": "where",
+ "query": "Where is GlobSetBuilder defined?",
+ "gt": "ripgrep/crates/globset/src/lib.rs#75",
+ "tokens": {
+  "outline": 10982.0,
+  "ctags": 7376.8,
+  "first50": 3716.5,
+  "whole": 35316.8
+ },
+ "top": {
+  "outline": [
+   "ripgrep/crates/globset/src/lib.rs#76",
+   "ripgrep/crates/globset/src/lib.rs#58",
+   "ripgrep/crates/globset/src/lib.rs#18",
+   "ripgrep/crates/globset/src/lib.rs#75",
+   "ripgrep/crates/globset/src/lib.rs#74"
+  ],
+  "ctags": [
+   "ripgrep/crates/globset/src/lib.rs#74",
+   "ripgrep/crates/globset/src/lib.rs#75",
+   "ripgrep/crates/globset/src/lib.rs#54",
+   "ripgrep/crates/globset/src/lib.rs#55",
+   "ripgrep/crates/globset/src/lib.rs#57"
+  ],
+  "first50": [
+   "ripgrep/crates/globset/src/serde_impl.rs#1",
+   "ripgrep/crates/globset/src/lib.rs#2",
+   "ripgrep/crates/globset/src/lib.rs#12",
+   "ripgrep/crates/globset/src/serde_impl.rs#11",
+   "ripgrep/crates/globset/src/serde_impl.rs#10"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": true
+  },
+  "ctags": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

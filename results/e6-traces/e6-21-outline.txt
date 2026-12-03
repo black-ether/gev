@@ -1,0 +1,518 @@
+Query: Where is ColorError defined?
+
+ripgrep/crates/printer/src/color.rs#1 imports use termcolor::{Color, ColorSpec, ParseColorError}; L1-1
+ripgrep/crates/printer/src/color.rs#2 fn pub fn default_color_specs() -> Vec<UserColorSpec> { L3-20 // Returns a default set of color specifications.
+ripgrep/crates/printer/src/color.rs#3 code /// An error that can occur when parsing color specifications. L22-23
+ripgrep/crates/printer/src/color.rs#4 enum pub enum ColorError { L24-35
+ripgrep/crates/printer/src/color.rs#5 code impl std::error::Error for ColorError {} L37-37
+ripgrep/crates/printer/src/color.rs#6 impl impl ColorError { L39-46
+  ripgrep/crates/printer/src/color.rs#7 fn fn from_parse_error(err: ParseColorError) -> ColorError { L40-45
+ripgrep/crates/printer/src/color.rs#8 impl impl std::fmt::Display for ColorError { L48-79
+  ripgrep/crates/printer/src/color.rs#9 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L49-78
+ripgrep/crates/printer/src/color.rs#10 code /// A merged set of color specifications. L81-87
+ripgrep/crates/printer/src/color.rs#11 struct pub struct ColorSpecs { L88-94
+ripgrep/crates/printer/src/color.rs#12 code /// A single color specification provided by the user. L96-151
+ripgrep/crates/printer/src/color.rs#13 struct pub struct UserColorSpec { L152-155
+ripgrep/crates/printer/src/color.rs#14 impl impl UserColorSpec { L157-167
+  ripgrep/crates/printer/src/color.rs#15 fn pub fn to_color_spec(&self) -> ColorSpec { L158-166 // Convert this user provided color specification to a specification that can be used with `termcolor`.
+ripgrep/crates/printer/src/color.rs#16 code /// The actual value given by the specification. L169-170
+ripgrep/crates/printer/src/color.rs#17 enum enum SpecValue { L171-176
+ripgrep/crates/printer/src/color.rs#18 code /// The set of configurable portions of ripgrep's output. L178-179
+ripgrep/crates/printer/src/color.rs#19 enum enum OutType { L180-186
+ripgrep/crates/printer/src/color.rs#20 code /// The specification type. L188-189
+ripgrep/crates/printer/src/color.rs#21 enum enum SpecType { L190-195
+ripgrep/crates/printer/src/color.rs#22 code /// The set of available styles for use in the terminal. L197-198
+ripgrep/crates/printer/src/color.rs#23 enum enum Style { L199-208
+ripgrep/crates/printer/src/color.rs#24 impl impl ColorSpecs { L210-261
+  ripgrep/crates/printer/src/color.rs#25 fn pub fn new(specs: &[UserColorSpec]) -> ColorSpecs { L211-225 // Create color specifications from a list of user supplied specifications.
+  ripgrep/crates/printer/src/color.rs#26 fn pub fn default_with_color() -> ColorSpecs { L227-234 // Create a default set of specifications that have color.
+  ripgrep/crates/printer/src/color.rs#27 fn pub fn path(&self) -> &ColorSpec { L236-239 // Return the color specification for coloring file paths.
+  ripgrep/crates/printer/src/color.rs#28 fn pub fn line(&self) -> &ColorSpec { L241-244 // Return the color specification for coloring line numbers.
+  ripgrep/crates/printer/src/color.rs#29 fn pub fn column(&self) -> &ColorSpec { L246-249 // Return the color specification for coloring column numbers.
+  ripgrep/crates/printer/src/color.rs#30 fn pub fn matched(&self) -> &ColorSpec { L251-254 // Return the color specification for coloring matched text.
+  ripgrep/crates/printer/src/color.rs#31 fn pub fn highlight(&self) -> &ColorSpec { L256-260 // Return the color specification for coloring entire line if there is a matched text.
+ripgrep/crates/printer/src/color.rs#32 impl impl UserColorSpec { L263-268
+  ripgrep/crates/printer/src/color.rs#33 fn fn merge_into(&self, cspec: &mut ColorSpec) { L264-267 // Merge this spec into the given color specification.
+ripgrep/crates/printer/src/color.rs#34 impl impl SpecValue { L270-309
+  ripgrep/crates/printer/src/color.rs#35 fn fn merge_into(&self, cspec: &mut ColorSpec) { L271-308 // Merge this spec value into the given color specification.
+ripgrep/crates/printer/src/color.rs#36 impl impl std::str::FromStr for UserColorSpec { L311-349
+  ripgrep/crates/printer/src/color.rs#37 fn fn from_str(s: &str) -> Result<UserColorSpec, ColorError> { L314-348
+ripgrep/crates/printer/src/color.rs#38 impl impl std::str::FromStr for OutType { L351-364
+  ripgrep/crates/printer/src/color.rs#39 fn fn from_str(s: &str) -> Result<OutType, ColorError> { L354-363
+ripgrep/crates/printer/src/color.rs#40 impl impl std::str::FromStr for SpecType { L366-378
+  ripgrep/crates/printer/src/color.rs#41 fn fn from_str(s: &str) -> Result<SpecType, ColorError> { L369-377
+ripgrep/crates/printer/src/color.rs#42 impl impl std::str::FromStr for Style { L380-396
+  ripgrep/crates/printer/src/color.rs#43 fn fn from_str(s: &str) -> Result<Style, ColorError> { L383-395
+ripgrep/crates/searcher/src/lib.rs#1 comment /*! L1-3
+ripgrep/crates/searcher/src/lib.rs#2 comment # Brief overview L5-5
+ripgrep/crates/searcher/src/lib.rs#3 comment The principle type in this crate is a [`Searcher`], which can be configured L7-15
+ripgrep/crates/searcher/src/lib.rs#4 comment A `Matcher` (which is defined in the L17-23
+ripgrep/crates/searcher/src/lib.rs#5 comment Finally, a `Sink` describes how callers receive search results produced by a L25-33
+ripgrep/crates/searcher/src/lib.rs#6 comment # Example L35-35
+ripgrep/crates/searcher/src/lib.rs#7 comment This example shows how to execute the searcher and read the search results L37-38
+ripgrep/crates/searcher/src/lib.rs#8 comment ``` L40-46
+ripgrep/crates/searcher/src/lib.rs#9 comment const SHERLOCK: &'static [u8] = b"\ L48-55
+ripgrep/crates/searcher/src/lib.rs#10 comment let matcher = RegexMatcher::new(r"Doctor \w+")?; L57-64
+ripgrep/crates/searcher/src/lib.rs#11 comment assert_eq!(matches.len(), 2); L66-74
+ripgrep/crates/searcher/src/lib.rs#12 comment # Ok::<(), Box<dyn std::error::Error>>(()) L76-77
+ripgrep/crates/searcher/src/lib.rs#13 comment See also `examples/search-stdin.rs` from the root of this crate's directory L79-82
+ripgrep/crates/searcher/src/lib.rs#14 code #![deny(missing_docs)] L84-84
+ripgrep/crates/searcher/src/lib.rs#15 code pub use crate::{ L86-96
+ripgrep/crates/searcher/src/lib.rs#16 mod mod macros; L98-99
+ripgrep/crates/searcher/src/lib.rs#17 mod mod line_buffer; L101-101
+ripgrep/crates/searcher/src/lib.rs#18 mod mod lines; L102-102
+ripgrep/crates/searcher/src/lib.rs#19 mod mod searcher; L103-103
+ripgrep/crates/searcher/src/lib.rs#20 mod mod sink; L104-104
+ripgrep/crates/searcher/src/lib.rs#21 mod mod testutil; L105-106
+ripgrep/crates/printer/src/summary.rs#1 imports use std::{ L1-21
+ripgrep/crates/printer/src/summary.rs#2 code /// The configuration for the summary printer. L23-28
+ripgrep/crates/printer/src/summary.rs#3 struct struct Config { L29-40
+ripgrep/crates/printer/src/summary.rs#4 impl impl Default for Config { L42-57
+  ripgrep/crates/printer/src/summary.rs#5 fn fn default() -> Config { L43-56
+ripgrep/crates/printer/src/summary.rs#7 code /// The type of summary output (if any) to print. L59-60
+ripgrep/crates/printer/src/summary.rs#8 enum pub enum SummaryKind { L61-97
+ripgrep/crates/printer/src/summary.rs#9 impl impl SummaryKind { L99-138
+  ripgrep/crates/printer/src/summary.rs#10 fn fn requires_path(&self) -> bool { L100-112 // Returns true if and only if this output mode requires a file path.
+  ripgrep/crates/printer/src/summary.rs#11 fn fn requires_stats(&self) -> bool { L114-124 // Returns true if and only if this output mode requires computing statistics, regardless of whether they have been enabled or not.
+  ripgrep/crates/printer/src/summary.rs#12 fn fn quit_early(&self) -> bool { L126-137 // Returns true if and only if a printer using this output mode can quit after seeing the first match.
+ripgrep/crates/printer/src/summary.rs#13 code /// A builder for summary printer. L140-148
+ripgrep/crates/printer/src/summary.rs#14 struct pub struct SummaryBuilder { L149-151
+ripgrep/crates/printer/src/summary.rs#15 impl impl SummaryBuilder { L153-342
+  ripgrep/crates/printer/src/summary.rs#16 fn pub fn new() -> SummaryBuilder { L154-157 // Return a new builder for configuring the summary printer.
+  ripgrep/crates/printer/src/summary.rs#17 fn pub fn build<W: WriteColor>(&self, wtr: W) -> Summary<W> { L159-182 // Build a printer using any implementation of `termcolor::WriteColor`.
+  ripgrep/crates/printer/src/summary.rs#19 fn pub fn build_no_color<W: io::Write>(&self, wtr: W) -> Summary<NoColor<W>> { L184-191 // Build a printer from any implementation of `io::Write` and never emit any colors, regardless of the user color specification settings.
+  ripgrep/crates/printer/src/summary.rs#20 fn pub fn kind(&mut self, kind: SummaryKind) -> &mut SummaryBuilder { L193-201 // Set the output mode for this printer.
+  ripgrep/crates/printer/src/summary.rs#21 fn pub fn color_specs(&mut self, specs: ColorSpecs) -> &mut SummaryBuilder { L203-225 // Set the user color specifications to use for coloring in this printer.
+  ripgrep/crates/printer/src/summary.rs#22 fn pub fn hyperlink( L227-244 // Set the configuration to use for hyperlinks output by this printer.
+  ripgrep/crates/printer/src/summary.rs#23 fn pub fn stats(&mut self, yes: bool) -> &mut SummaryBuilder { L246-269 // Enable the gathering of various aggregate statistics.
+  ripgrep/crates/printer/src/summary.rs#24 fn pub fn path(&mut self, yes: bool) -> &mut SummaryBuilder { L271-283 // When enabled, if a path was given to the printer, then it is shown in the output (either as a heading or as a prefix to each matching line).
+  ripgrep/crates/printer/src/summary.rs#25 fn pub fn exclude_zero(&mut self, yes: bool) -> &mut SummaryBuilder { L285-295 // Exclude count-related summary results with no matches.
+  ripgrep/crates/printer/src/summary.rs#26 fn pub fn separator_field(&mut self, sep: Vec<u8>) -> &mut SummaryBuilder { L297-304 // Set the separator used between fields for the `Count` and `CountMatches` modes.
+  ripgrep/crates/printer/src/summary.rs#27 fn pub fn separator_path(&mut self, sep: Option<u8>) -> &mut SummaryBuilder { L306-320 // Set the path separator used when printing file paths.
+  ripgrep/crates/printer/src/summary.rs#28 fn pub fn escape_path(&mut self, yes: bool) -> &mut SummaryBuilder { L322-326 // Replace control characters in printed file paths with U+FFFD.
+  ripgrep/crates/printer/src/summary.rs#29 fn pub fn path_terminator( L328-341 // Set the path terminator used.
+ripgrep/crates/printer/src/summary.rs#30 code /// The summary printer, which emits aggregate results from a search. L344-356
+ripgrep/crates/printer/src/summary.rs#31 struct pub struct Summary<W> { L357-360
+ripgrep/crates/printer/src/summary.rs#32 impl impl<W: WriteColor> Summary<W> { L362-375
+  ripgrep/crates/printer/src/summary.rs#33 fn pub fn new(wtr: W) -> Summary<W> { L363-374 // Return a summary printer with a default configuration that writes matches to the given writer.
+ripgrep/crates/printer/src/summary.rs#34 impl impl<W: io::Write> Summary<NoColor<W>> { L377-388
+  ripgrep/crates/printer/src/summary.rs#35 fn pub fn new_no_color(wtr: W) -> Summary<NoColor<W>> { L378-387 // Return a summary printer with a default configuration that writes matches to the given writer.
+ripgrep/crates/printer/src/summary.rs#36 impl impl<W: WriteColor> Summary<W> { L390-458
+  ripgrep/crates/printer/src/summary.rs#37 fn pub fn sink<'s, M: Matcher>( L391-419 // Return an implementation of `Sink` for the summary printer.
+  ripgrep/crates/printer/src/summary.rs#39 fn pub fn sink_with_path<'p, 's, M, P>( L421-457 // Return an implementation of `Sink` associated with a file path.
+ripgrep/crates/printer/src/summary.rs#41 impl impl<W> Summary<W> { L460-477
+  ripgrep/crates/printer/src/summary.rs#42 fn pub fn has_written(&self) -> bool { L461-465 // Returns true if and only if this printer has written at least one byte to the underlying writer during any of the previous searches.
+  ripgrep/crates/printer/src/summary.rs#43 fn pub fn get_mut(&mut self) -> &mut W { L467-470 // Return a mutable reference to the underlying writer.
+  ripgrep/crates/printer/src/summary.rs#44 fn pub fn into_inner(self) -> W { L472-476 // Consume this printer and return back ownership of the underlying writer.
+ripgrep/crates/printer/src/summary.rs#45 code /// An implementation of `Sink` associated with a matcher and an optional file L479-492
+ripgrep/crates/printer/src/summary.rs#46 struct pub struct SummarySink<'p, 's, M: Matcher, W> { L493-502
+ripgrep/crates/printer/src/summary.rs#47 impl impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> { L504-637
+  ripgrep/crates/printer/src/summary.rs#48 fn pub fn has_match(&self) -> bool { L505-517 // Returns true if and only if this printer received a match in the previous search.
+  ripgrep/crates/printer/src/summary.rs#49 fn pub fn binary_byte_offset(&self) -> Option<u64> { L519-531 // If binary data was found in the previous search, this returns the offset at which the binary data was first detected.
+  ripgrep/crates/printer/src/summary.rs#50 fn pub fn stats(&self) -> Option<&Stats> { L533-540 // Return a reference to the stats produced by the printer for all searches executed on this sink.
+  ripgrep/crates/printer/src/summary.rs#51 fn fn multi_line(&self, searcher: &Searcher) -> bool { L542-551 // Returns true if and only if the searcher may report matches over multiple lines.
+  ripgrep/crates/printer/src/summary.rs#52 fn fn write_path_line(&mut self, searcher: &Searcher) -> io::Result<()> { L553-567 // If this printer has a file path associated with it, then this will write that path to the underlying writer followed by a line terminator.
+  ripgrep/crates/printer/src/summary.rs#53 fn fn write_path_field(&mut self) -> io::Result<()> { L569-583 // If this printer has a file path associated with it, then this will write that path to the underlying writer followed by the field separator.
+  ripgrep/crates/printer/src/summary.rs#54 fn fn write_path(&mut self) -> io::Result<()> { L585-598 // If this printer has a file path associated with it, then this will write that path to the underlying writer in the appropriate style (color and hyperlink).
+  ripgrep/crates/printer/src/summary.rs#55 fn fn start_hyperlink( L600-611 // Starts a hyperlink span when applicable.
+  ripgrep/crates/printer/src/summary.rs#56 fn fn end_hyperlink( L613-618
+  ripgrep/crates/printer/src/summary.rs#57 fn fn write_line_term(&self, searcher: &Searcher) -> io::Result<()> { L620-623 // Write the line terminator configured on the given searcher.
+  ripgrep/crates/printer/src/summary.rs#58 fn fn write_spec(&self, spec: &ColorSpec, buf: &[u8]) -> io::Result<()> { L625-631 // Write the given bytes using the give style.
+  ripgrep/crates/printer/src/summary.rs#59 fn fn write(&self, buf: &[u8]) -> io::Result<()> { L633-636 // Write all of the given bytes.
+ripgrep/crates/printer/src/summary.rs#60 impl impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> { L639-798
+  ripgrep/crates/printer/src/summary.rs#61 fn fn matched( L642-686
+  ripgrep/crates/printer/src/summary.rs#62 fn fn binary_data( L688-703
+  ripgrep/crates/printer/src/summary.rs#63 fn fn begin(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> { L705-717
+  ripgrep/crates/printer/src/summary.rs#64 fn fn finish( L719-797
+ripgrep/crates/printer/src/summary.rs#65 code #[cfg(test)] L800-800
+ripgrep/crates/printer/src/summary.rs#66 mod mod tests { L801-1159
+  ripgrep/crates/printer/src/summary.rs#67 fn fn printer_contents(printer: &mut Summary<NoColor<Vec<u8>>>) -> String { L817-819
+  ripgrep/crates/printer/src/summary.rs#68 fn fn path_with_match_error() { L822-833
+  ripgrep/crates/printer/src/summary.rs#69 fn fn path_without_match_error() { L836-847
+  ripgrep/crates/printer/src/summary.rs#70 fn fn count_no_path() { L850-862
+  ripgrep/crates/printer/src/summary.rs#71 fn fn count_no_path_even_with_path() { L865-882
+  ripgrep/crates/printer/src/summary.rs#72 fn fn count_path() { L885-901
+  ripgrep/crates/printer/src/summary.rs#73 fn fn count_path_with_zero() { L904-921
+  ripgrep/crates/printer/src/summary.rs#74 fn fn count_path_without_zero() { L924-941
+  ripgrep/crates/printer/src/summary.rs#75 fn fn count_path_field_separator() { L944-961
+  ripgrep/crates/printer/src/summary.rs#76 fn fn count_path_terminator() { L964-981
+  ripgrep/crates/printer/src/summary.rs#77 fn fn count_path_separator() { L984-1001
+  ripgrep/crates/printer/src/summary.rs#78 fn fn count_max_matches() { L1004-1017
+  ripgrep/crates/printer/src/summary.rs#79 fn fn count_matches() { L1020-1036
+  ripgrep/crates/printer/src/summary.rs#80 fn fn path_with_match_found() { L1039-1055
+  ripgrep/crates/printer/src/summary.rs#81 fn fn path_with_match_not_found() { L1058-1074
+  ripgrep/crates/printer/src/summary.rs#82 fn fn path_without_match_found() { L1077-1093
+  ripgrep/crates/printer/src/summary.rs#83 fn fn path_without_match_not_found() { L1096-1112
+  ripgrep/crates/printer/src/summary.rs#84 fn fn quiet() { L1115-1134
+  ripgrep/crates/printer/src/summary.rs#85 fn fn quiet_with_stats() { L1137-1158
+ripgrep/crates/core/flags/hiargs.rs#1 comment /*! L1-3
+ripgrep/crates/core/flags/hiargs.rs#2 imports use std::{ L5-27
+ripgrep/crates/core/flags/hiargs.rs#3 code /// A high level representation of CLI arguments. L29-38
+ripgrep/crates/core/flags/hiargs.rs#4 struct pub(crate) struct HiArgs { L39-110
+ripgrep/crates/core/flags/hiargs.rs#5 impl impl HiArgs { L112-941
+  ripgrep/crates/core/flags/hiargs.rs#6 fn pub(crate) fn from_low_args(mut low: LowArgs) -> anyhow::Result<HiArgs> { L113-340 // Convert low level arguments into high level arguments.
+  ripgrep/crates/core/flags/hiargs.rs#8 fn pub(crate) fn buffer_writer(&self) -> termcolor::BufferWriter { L342-354 // Returns a writer for printing buffers to stdout.
+  ripgrep/crates/core/flags/hiargs.rs#9 fn pub(crate) fn has_implicit_path(&self) -> bool { L356-369 // Returns true when ripgrep had to guess to search the current working directory.
+  ripgrep/crates/core/flags/hiargs.rs#10 fn pub(crate) fn haystack_builder(&self) -> HaystackBuilder { L371-379 // Return a properly configured builder for constructing haystacks.
+  ripgrep/crates/core/flags/hiargs.rs#11 fn pub(crate) fn matcher(&self) -> anyhow::Result<PatternMatcher> { L381-420 // Return the matcher that should be used for searching using the engine choice made by the user.
+  ripgrep/crates/core/flags/hiargs.rs#12 fn fn matcher_pcre2(&self) -> anyhow::Result<PatternMatcher> { L422-473 // Build a matcher using PCRE2.
+  ripgrep/crates/core/flags/hiargs.rs#13 fn fn matcher_rust(&self) -> anyhow::Result<PatternMatcher> { L475-532 // Build a matcher using Rust's regex engine.
+  ripgrep/crates/core/flags/hiargs.rs#14 fn pub(crate) fn matches_possible(&self) -> bool { L534-547 // Returns true if some non-zero number of matches is believed to be possible.
+  ripgrep/crates/core/flags/hiargs.rs#15 fn pub(crate) fn mode(&self) -> Mode { L549-556 // Returns the "mode" that ripgrep should operate in.
+  ripgrep/crates/core/flags/hiargs.rs#16 fn pub(crate) fn path_printer_builder( L558-574 // Returns a builder for constructing a "path printer." This is useful for the `--files` mode in ripgrep, where the printer just needs to emit paths and not need to worry about the functionality of searching.
+  ripgrep/crates/core/flags/hiargs.rs#17 fn pub(crate) fn printer<W: termcolor::WriteColor>( L576-611 // Returns a printer for the given search mode.
+  ripgrep/crates/core/flags/hiargs.rs#18 fn fn printer_json<W: std::io::Write>( L613-623 // Builds a JSON printer.
+  ripgrep/crates/core/flags/hiargs.rs#19 fn fn printer_standard<W: termcolor::WriteColor>( L625-666 // Builds a "standard" grep printer where matches are printed as plain text lines.
+  ripgrep/crates/core/flags/hiargs.rs#20 fn fn printer_summary<W: termcolor::WriteColor>( L668-687 // Builds a "summary" printer where search results are aggregated on a file-by-file basis.
+  ripgrep/crates/core/flags/hiargs.rs#21 fn pub(crate) fn quiet(&self) -> bool { L689-697 // Returns true if ripgrep should operate in "quiet" mode.
+  ripgrep/crates/core/flags/hiargs.rs#22 fn pub(crate) fn quit_after_match(&self) -> bool { L699-709 // Returns true when ripgrep should stop searching after a single match is found.
+  ripgrep/crates/core/flags/hiargs.rs#23 fn pub(crate) fn search_worker<W: termcolor::WriteColor>( L711-729 // Build a worker for executing searches.
+  ripgrep/crates/core/flags/hiargs.rs#24 fn pub(crate) fn searcher(&self) -> anyhow::Result<grep::searcher::Searcher> { L731-770 // Build a searcher from the command line parameters.
+  ripgrep/crates/core/flags/hiargs.rs#25 fn pub(crate) fn sort<'a, I>( L772-837 // Given an iterator of haystacks, sort them if necessary.
+  ripgrep/crates/core/flags/hiargs.rs#27 fn pub(crate) fn stats(&self) -> Option<grep::printer::Stats> { L839-846 // Returns a stats object if the user requested that ripgrep keep track of various metrics during a search.
+  ripgrep/crates/core/flags/hiargs.rs#28 fn pub(crate) fn stdout(&self) -> grep::cli::StandardStream { L848-866 // Returns a color-enabled writer for stdout.
+  ripgrep/crates/core/flags/hiargs.rs#29 fn pub(crate) fn threads(&self) -> usize { L868-877 // Returns the total number of threads ripgrep should use to execute a search.
+  ripgrep/crates/core/flags/hiargs.rs#30 fn pub(crate) fn types(&self) -> &ignore::types::Types { L879-885 // Returns the file type matcher that was built.
+  ripgrep/crates/core/flags/hiargs.rs#31 fn pub(crate) fn walk_builder(&self) -> anyhow::Result<ignore::WalkBuilder> { L887-940 // Create a new builder for recursive directory traversal.
+ripgrep/crates/core/flags/hiargs.rs#32 code /// State that only needs to be computed once during argument parsing. L943-953
+ripgrep/crates/core/flags/hiargs.rs#33 struct struct State { L954-965
+ripgrep/crates/core/flags/hiargs.rs#34 impl impl State { L967-983
+  ripgrep/crates/core/flags/hiargs.rs#35 fn fn new() -> anyhow::Result<State> { L968-982 // Initialize state to some sensible defaults.
+ripgrep/crates/core/flags/hiargs.rs#37 code /// The disjunction of patterns to search for. L985-988
+ripgrep/crates/core/flags/hiargs.rs#38 struct struct Patterns { L989-992
+ripgrep/crates/core/flags/hiargs.rs#39 impl impl Patterns { L994-1079
+  ripgrep/crates/core/flags/hiargs.rs#40 fn fn from_low_args( L995-1078 // Pulls the patterns out of the low arguments.
+ripgrep/crates/core/flags/hiargs.rs#41 code /// The collection of paths we want to search for. L1081-1084
+ripgrep/crates/core/flags/hiargs.rs#42 struct struct Paths { L1085-1097
+ripgrep/crates/core/flags/hiargs.rs#43 impl impl Paths { L1099-1298
+  ripgrep/crates/core/flags/hiargs.rs#44 fn fn from_low_args( L1100-1181 // Drain the search paths out of the given low arguments.
+  ripgrep/crates/core/flags/hiargs.rs#46 fn fn is_only_stdin(&self) -> bool { L1183-1186 // Returns true if ripgrep will only search stdin and nothing else.
+  ripgrep/crates/core/flags/hiargs.rs#47 fn fn add_paths_from_input( L1188-1237 // Interprets `input` and adds its content to `output`.
+  ripgrep/crates/core/flags/hiargs.rs#48 fn fn consume_input( L1239-1297 // Consumes `input` by adding paths from the associated `read` to `output`.
+ripgrep/crates/core/flags/hiargs.rs#49 code /// The "binary detection" configuration that ripgrep should use. L1300-1309
+ripgrep/crates/core/flags/hiargs.rs#50 struct struct BinaryDetection { L1310-1313
+ripgrep/crates/core/flags/hiargs.rs#51 impl impl BinaryDetection { L1315-1341
+  ripgrep/crates/core/flags/hiargs.rs#52 fn fn from_low_args(_: &State, low: &LowArgs) -> BinaryDetection { L1316-1333 // Determines the correct binary detection mode from low-level arguments.
+  ripgrep/crates/core/flags/hiargs.rs#53 fn pub(crate) fn is_none(&self) -> bool { L1335-1340 // Returns true when both implicit and explicit binary detection is disabled.
+ripgrep/crates/core/flags/hiargs.rs#54 fn fn types(low: &LowArgs) -> anyhow::Result<ignore::types::Types> { L1343-1364 // Builds the file type matcher from low level arguments.
+ripgrep/crates/core/flags/hiargs.rs#55 fn fn default_thread_count() -> usize { L1366-1369 // Use "heuristics" to determine the default thread count.
+ripgrep/crates/core/flags/hiargs.rs#56 fn fn threads_from_env() -> anyhow::Result<Option<usize>> { L1371-1384 // Find the thread count from an environment variable.
+ripgrep/crates/core/flags/hiargs.rs#57 fn fn globs( L1386-1409 // Builds the glob "override" matcher from the CLI `-g/--glob` and `--iglob` flags.
+ripgrep/crates/core/flags/hiargs.rs#58 fn fn preprocessor_globs( L1411-1424 // Builds a glob matcher for all of the preprocessor globs (via `--pre-glob`).
+ripgrep/crates/core/flags/hiargs.rs#59 fn fn stats(low: &LowArgs) -> Option<grep::printer::Stats> { L1426-1436 // Determines whether stats should be tracked for this search.
+ripgrep/crates/core/flags/hiargs.rs#60 fn fn take_color_specs(_: &mut State, low: &mut LowArgs) -> ColorSpecs { L1438-1446 // Pulls out any color specs provided by the user and assembles them into one single configuration.
+ripgrep/crates/core/flags/hiargs.rs#61 fn fn take_hyperlink_config( L1448-1468 // Pulls out the necessary info from the low arguments to build a full hyperlink configuration.
+ripgrep/crates/core/flags/hiargs.rs#62 fn fn current_dir() -> anyhow::Result<PathBuf> { L1470-1490 // Attempts to discover the current working directory.
+ripgrep/crates/core/flags/hiargs.rs#63 fn fn hostname(bin: Option<&Path>) -> Option<String> { L1492-1547 // Retrieves the hostname that should be used wherever a hostname is required.
+ripgrep/crates/core/flags/hiargs.rs#64 fn fn platform_hostname() -> Option<String> { L1549-1569 // Attempts to get the hostname by using platform specific routines.
+ripgrep/crates/core/flags/hiargs.rs#65 fn fn wsl_prefix() -> Option<String> { L1571-1593 // Returns the value for the `{wslprefix}` variable in a hyperlink format.
+ripgrep/crates/core/flags/hiargs.rs#66 fn fn suggest_other_engine(msg: String) -> String { L1595-1605 // Possibly suggest another regex engine based on the error message given.
+ripgrep/crates/core/flags/hiargs.rs#67 fn fn suggest_pcre2(msg: &str) -> Option<String> { L1607-1626 // Possibly suggest PCRE2 based on the error message given.
+ripgrep/crates/core/flags/hiargs.rs#68 fn fn suggest_multiline(msg: String) -> String { L1628-1644 // Possibly suggest multiline mode based on the error message given.
+ripgrep/crates/core/flags/hiargs.rs#69 fn fn suggest_text(msg: String) -> String { L1646-1658 // Possibly suggest the `-a/--text` flag.
+ripgrep/crates/core/haystack.rs#1 code /*! L1-2
+ripgrep/crates/core/haystack.rs#2 code A "haystack" represents something we want to search. It encapsulates the logic L4-6
+ripgrep/crates/core/haystack.rs#3 code Effectively, a haystack wraps a directory entry and adds some light application L8-10
+ripgrep/crates/core/haystack.rs#4 imports use std::path::Path; L12-12
+ripgrep/crates/core/haystack.rs#5 code /// A builder for constructing things to search over. L14-15
+ripgrep/crates/core/haystack.rs#6 struct pub(crate) struct HaystackBuilder { L16-18
+ripgrep/crates/core/haystack.rs#7 impl impl HaystackBuilder { L20-92
+  ripgrep/crates/core/haystack.rs#8 fn pub(crate) fn new() -> HaystackBuilder { L21-24 // Return a new haystack builder with a default configuration.
+  ripgrep/crates/core/haystack.rs#9 fn pub(crate) fn build_from_result( L26-42 // Create a new haystack from a possibly missing directory entry.
+  ripgrep/crates/core/haystack.rs#10 fn fn build(&self, dent: ignore::DirEntry) -> Option<Haystack> { L44-79 // Create a new haystack using this builder's configuration.
+  ripgrep/crates/core/haystack.rs#11 fn pub(crate) fn strip_dot_prefix( L81-91 // When enabled, if the haystack's file path starts with `./` then it is stripped.
+ripgrep/crates/core/haystack.rs#12 code /// A haystack is a thing we want to search. L94-97
+ripgrep/crates/core/haystack.rs#13 struct pub(crate) struct Haystack { L98-101
+ripgrep/crates/core/haystack.rs#14 impl impl Haystack { L103-160
+  ripgrep/crates/core/haystack.rs#15 fn pub(crate) fn path(&self) -> &Path { L104-114 // Return the file path corresponding to this haystack.
+  ripgrep/crates/core/haystack.rs#16 fn pub(crate) fn is_stdin(&self) -> bool { L116-119 // Returns true if and only if this entry corresponds to stdin.
+  ripgrep/crates/core/haystack.rs#17 fn pub(crate) fn is_explicit(&self) -> bool { L121-139 // Returns true if and only if this entry corresponds to a haystack to search that was explicitly supplied by an end user.
+  ripgrep/crates/core/haystack.rs#18 fn fn is_dir(&self) -> bool { L141-154 // Returns true if and only if this haystack points to a directory after following symbolic links.
+  ripgrep/crates/core/haystack.rs#19 fn fn is_file(&self) -> bool { L156-159 // Returns true if and only if this haystack points to a file.
+ripgrep/crates/searcher/src/searcher/mmap.rs#1 imports use std::{fs::File, path::Path}; L1-3
+ripgrep/crates/searcher/src/searcher/mmap.rs#2 code /// Controls the strategy used for determining when to use memory maps. L5-13
+ripgrep/crates/searcher/src/searcher/mmap.rs#3 code #[derive(Clone, Debug)] L15-15
+ripgrep/crates/searcher/src/searcher/mmap.rs#4 enum enum MmapChoiceImpl { L16-19
+ripgrep/crates/searcher/src/searcher/mmap.rs#5 impl impl Default for MmapChoice { L21-25
+  ripgrep/crates/searcher/src/searcher/mmap.rs#6 fn fn default() -> MmapChoice { L22-24
+ripgrep/crates/searcher/src/searcher/mmap.rs#7 impl impl MmapChoice { L27-124
+  ripgrep/crates/searcher/src/searcher/mmap.rs#8 fn pub unsafe fn auto() -> MmapChoice { L28-51 // Use memory maps when they are believed to be advantageous.
+  ripgrep/crates/searcher/src/searcher/mmap.rs#9 fn pub fn never() -> MmapChoice { L53-56 // Never use memory maps, no matter what.
+  ripgrep/crates/searcher/src/searcher/mmap.rs#10 fn pub(crate) fn open( L58-115 // Return a memory map if memory maps are enabled and if creating a memory from the given file succeeded and if memory maps are believed to be advantageous for performance.
+  ripgrep/crates/searcher/src/searcher/mmap.rs#11 fn pub(crate) fn is_enabled(&self) -> bool { L117-123 // Whether this strategy may employ memory maps or not.
+ripgrep/crates/ignore/benches/workloads.rs#1 code //! File discovery and incremental matching workloads used by Python tools. L1-2
+ripgrep/crates/ignore/benches/workloads.rs#2 code extern crate test; L4-4
+ripgrep/crates/ignore/benches/workloads.rs#3 imports use std::{ L6-21
+ripgrep/crates/ignore/benches/workloads.rs#4 code const RULES: &str = "\ L23-31
+ripgrep/crates/ignore/benches/workloads.rs#5 struct struct Workspace { L33-39 // A deterministic source tree, created before timing starts.
+ripgrep/crates/ignore/benches/workloads.rs#6 impl impl Workspace { L41-100
+  ripgrep/crates/ignore/benches/workloads.rs#7 fn fn new(packages: usize, depth: usize, files: usize, nested: bool) -> Self { L42-86
+  ripgrep/crates/ignore/benches/workloads.rs#8 fn fn write(&self, relative: &str, contents: &str) { L88-92
+  ripgrep/crates/ignore/benches/workloads.rs#9 fn fn builder(&self) -> WalkBuilder { L94-99
+ripgrep/crates/ignore/benches/workloads.rs#10 impl impl Drop for Workspace { L102-106
+  ripgrep/crates/ignore/benches/workloads.rs#11 fn fn drop(&mut self) { L103-105
+ripgrep/crates/ignore/benches/workloads.rs#12 fn fn is_python(entry: &DirEntry) -> bool { L108-111
+ripgrep/crates/ignore/benches/workloads.rs#13 code /// Accumulate per worker, as Ruff does, instead of contending on every file. L113-114
+ripgrep/crates/ignore/benches/workloads.rs#14 impl impl<'s> ParallelVisitorBuilder<'s> for CountBuilder<'s> { L116-120
+  ripgrep/crates/ignore/benches/workloads.rs#15 fn fn build(&mut self) -> Box<dyn ParallelVisitor + 's> { L117-119
+ripgrep/crates/ignore/benches/workloads.rs#16 struct struct CountVisitor<'a> { L122-125
+ripgrep/crates/ignore/benches/workloads.rs#17 impl impl ParallelVisitor for CountVisitor<'_> { L127-134
+  ripgrep/crates/ignore/benches/workloads.rs#18 fn fn visit(&mut self, entry: Result<DirEntry, Error>) -> WalkState { L128-133
+ripgrep/crates/ignore/benches/workloads.rs#19 impl impl Drop for CountVisitor<'_> { L136-140
+  ripgrep/crates/ignore/benches/workloads.rs#20 fn fn drop(&mut self) { L137-139
+ripgrep/crates/ignore/benches/workloads.rs#21 fn fn walk(builder: &WalkBuilder, threads: usize) -> usize { L142-158
+ripgrep/crates/ignore/benches/workloads.rs#22 code macro_rules! walk_bench { L160-175
+ripgrep/crates/ignore/benches/workloads.rs#23 code walk_bench!(walk_small_serial, 4, 2, 8, false, 0); L177-186
+ripgrep/crates/ignore/benches/workloads.rs#24 code #[bench] L188-188
+ripgrep/crates/ignore/benches/workloads.rs#25 fn fn walk_unfiltered_parallel_12(b: &mut test::Bencher) { L189-196
+ripgrep/crates/ignore/benches/workloads.rs#26 code #[bench] L198-198
+ripgrep/crates/ignore/benches/workloads.rs#27 fn fn walk_explicit_files(b: &mut test::Bencher) { L199-206
+ripgrep/crates/ignore/benches/workloads.rs#28 code #[bench] L208-208
+ripgrep/crates/ignore/benches/workloads.rs#29 fn fn uv_ignored_workspace_member(b: &mut test::Bencher) { L209-219
+ripgrep/crates/ignore/benches/workloads.rs#30 code #[bench] L221-221
+ripgrep/crates/ignore/benches/workloads.rs#31 fn fn uv_nonempty_workspace_member(b: &mut test::Bencher) { L222-230
+ripgrep/crates/ignore/benches/workloads.rs#32 code #[bench] L232-232
+ripgrep/crates/ignore/benches/workloads.rs#33 fn fn uv_scripts_source_archive(b: &mut test::Bencher) { L233-242
+ripgrep/crates/ignore/benches/workloads.rs#34 code #[bench] L244-244
+ripgrep/crates/ignore/benches/workloads.rs#35 fn fn incremental_cold(b: &mut test::Bencher) { L245-254
+ripgrep/crates/ignore/benches/workloads.rs#36 code #[bench] L256-256
+ripgrep/crates/ignore/benches/workloads.rs#37 fn fn incremental_warm(b: &mut test::Bencher) { L257-268
+ripgrep/crates/ignore/benches/workloads.rs#38 code #[bench] L270-270
+ripgrep/crates/ignore/benches/workloads.rs#39 fn fn incremental_warm_noncanonical(b: &mut test::Bencher) { L271-290
+ripgrep/crates/ignore/benches/workloads.rs#40 code #[bench] L292-292
+ripgrep/crates/ignore/benches/workloads.rs#41 fn fn incremental_ignored(b: &mut test::Bencher) { L293-301
+ripgrep/crates/ignore/benches/workloads.rs#42 code #[bench] L303-303
+ripgrep/crates/ignore/benches/workloads.rs#43 fn fn build_empty_gitignore(b: &mut test::Bencher) { L304-307
+ripgrep/crates/ignore/benches/workloads.rs#44 code #[bench] L309-309
+ripgrep/crates/ignore/benches/workloads.rs#45 fn fn build_single_directory_whitelist(b: &mut test::Bencher) { L310-314
+ripgrep/crates/ignore/benches/workloads.rs#46 code #[bench] L316-316
+ripgrep/crates/ignore/benches/workloads.rs#47 fn fn build_python_gitignore(b: &mut test::Bencher) { L317-323
+ripgrep/crates/ignore/benches/workloads.rs#48 code #[bench] L325-325
+ripgrep/crates/ignore/benches/workloads.rs#49 fn fn match_python_gitignore(b: &mut test::Bencher) { L326-349
+ripgrep/crates/ignore/benches/workloads.rs#50 code #[bench] L351-351
+ripgrep/crates/ignore/benches/workloads.rs#51 fn fn incremental_warm_deep(b: &mut test::Bencher) { L352-363
+ripgrep/crates/ignore/benches/workloads.rs#52 code #[bench] L365-365
+ripgrep/crates/ignore/benches/workloads.rs#53 fn fn incremental_ignored_nested(b: &mut test::Bencher) { L366-377
+ripgrep/crates/ignore/benches/workloads.rs#54 code #[bench] L379-379
+ripgrep/crates/ignore/benches/workloads.rs#55 fn fn incremental_ignored_parent(b: &mut test::Bencher) { L380-388
+ripgrep/crates/ignore/benches/workloads.rs#56 fn fn dense_ignore_workspace() -> Workspace { L390-404 // Create a deep tree with ignore rules at every package level.
+ripgrep/crates/ignore/benches/workloads.rs#57 fn fn dense_ignore_walk(b: &mut test::Bencher, threads: usize) { L406-411
+ripgrep/crates/ignore/benches/workloads.rs#58 code #[bench] L413-413
+ripgrep/crates/ignore/benches/workloads.rs#59 fn fn walk_dense_ignore_serial(b: &mut test::Bencher) { L414-416
+ripgrep/crates/ignore/benches/workloads.rs#60 code #[bench] L418-418
+ripgrep/crates/ignore/benches/workloads.rs#61 fn fn walk_dense_ignore_parallel_12(b: &mut test::Bencher) { L419-421
+ripgrep/crates/ignore/benches/workloads.rs#62 code #[bench] L423-423
+ripgrep/crates/ignore/benches/workloads.rs#63 fn fn incremental_dense_ignore_cold(b: &mut test::Bencher) { L424-433
+ripgrep/crates/ignore/benches/workloads.rs#64 code #[bench] L435-435
+ripgrep/crates/ignore/benches/workloads.rs#65 fn fn incremental_dense_ignore_warm(b: &mut test::Bencher) { L436-447
+ripgrep/crates/ignore/benches/workloads.rs#66 fn fn multiple_roots_walk(b: &mut test::Bencher, threads: usize) { L449-458
+ripgrep/crates/ignore/benches/workloads.rs#67 code #[bench] L460-460
+ripgrep/crates/ignore/benches/workloads.rs#68 fn fn walk_multiple_roots_parallel_1(b: &mut test::Bencher) { L461-463
+ripgrep/crates/ignore/benches/workloads.rs#69 code #[bench] L465-465
+ripgrep/crates/ignore/benches/workloads.rs#70 fn fn walk_multiple_roots_parallel_12(b: &mut test::Bencher) { L466-468
+ripgrep/crates/ignore/benches/workloads.rs#71 code #[bench] L470-470
+ripgrep/crates/ignore/benches/workloads.rs#72 fn fn walk_with_overrides_and_types(b: &mut test::Bencher) { L471-484
+ripgrep/crates/ignore/benches/workloads.rs#73 code #[bench] L486-486
+ripgrep/crates/ignore/benches/workloads.rs#74 fn fn match_single_file_glob(b: &mut test::Bencher) { L487-505
+ripgrep/crates/ignore/benches/workloads.rs#75 code #[bench] L507-507
+ripgrep/crates/ignore/benches/workloads.rs#76 fn fn match_single_directory_whitelist(b: &mut test::Bencher) { L508-527
+ripgrep/crates/ignore/benches/workloads.rs#77 code #[bench] L529-529
+ripgrep/crates/ignore/benches/workloads.rs#78 fn fn match_single_path_whitelist(b: &mut test::Bencher) { L530-548
+ripgrep/crates/ignore/benches/workloads.rs#79 code #[bench] L550-550
+ripgrep/crates/ignore/benches/workloads.rs#80 fn fn walk_gitignore_only_parallel_12(b: &mut test::Bencher) { L551-560
+ripgrep/crates/ignore/benches/workloads.rs#81 code #[bench] L562-562
+ripgrep/crates/ignore/benches/workloads.rs#82 fn fn incremental_gitignore_only(b: &mut test::Bencher) { L563-576
+ripgrep/crates/ignore/benches/workloads.rs#83 code #[bench] L578-578
+ripgrep/crates/ignore/benches/workloads.rs#84 fn fn walk_selected_python_files(b: &mut test::Bencher) { L579-587
+ripgrep/crates/searcher/src/searcher/mod.rs#1 imports use std::{ L1-23
+ripgrep/crates/searcher/src/searcher/mod.rs#2 code mod core; L25-27
+ripgrep/crates/searcher/src/searcher/mod.rs#3 code /// We use this type alias since we want the ergonomics of a matcher's `Match` L29-32
+ripgrep/crates/searcher/src/searcher/mod.rs#4 code /// The behavior of binary detection while searching. L34-55
+ripgrep/crates/searcher/src/searcher/mod.rs#5 impl impl BinaryDetection { L57-118
+  ripgrep/crates/searcher/src/searcher/mod.rs#6 fn pub fn none() -> BinaryDetection { L58-64 // No binary detection is performed.
+  ripgrep/crates/searcher/src/searcher/mod.rs#7 fn pub fn quit(binary_byte: u8) -> BinaryDetection { L66-81 // Binary detection is performed by looking for the given byte.
+  ripgrep/crates/searcher/src/searcher/mod.rs#8 fn pub fn convert(binary_byte: u8) -> BinaryDetection { L83-97 // Binary detection is performed by looking for the given byte, and replacing it with the line terminator configured on the searcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#9 fn pub fn quit_byte(&self) -> Option<u8> { L99-107 // If this binary detection uses the "quit" strategy, then this returns the byte that will cause a search to quit.
+  ripgrep/crates/searcher/src/searcher/mod.rs#10 fn pub fn convert_byte(&self) -> Option<u8> { L109-117 // If this binary detection uses the "convert" strategy, then this returns the byte that will be replaced by the line terminator.
+ripgrep/crates/searcher/src/searcher/mod.rs#11 code /// An encoding to use when searching. L120-127
+ripgrep/crates/searcher/src/searcher/mod.rs#12 impl impl Encoding { L129-146
+  ripgrep/crates/searcher/src/searcher/mod.rs#13 fn pub fn new(label: &str) -> Result<Encoding, ConfigError> { L130-145 // Create a new encoding for the specified label.
+ripgrep/crates/searcher/src/searcher/mod.rs#14 code /// The internal configuration of a searcher. This is shared among several L148-150
+ripgrep/crates/searcher/src/searcher/mod.rs#15 struct pub struct Config { L151-187
+ripgrep/crates/searcher/src/searcher/mod.rs#16 impl impl Default for Config { L189-209
+  ripgrep/crates/searcher/src/searcher/mod.rs#17 fn fn default() -> Config { L190-208
+ripgrep/crates/searcher/src/searcher/mod.rs#19 impl impl Config { L211-239
+  ripgrep/crates/searcher/src/searcher/mod.rs#20 fn fn max_context(&self) -> usize { L212-218 // Return the maximal amount of lines needed to fulfill this configuration's context.
+  ripgrep/crates/searcher/src/searcher/mod.rs#21 fn fn line_buffer(&self) -> LineBuffer { L220-238 // Build a line buffer from this configuration.
+ripgrep/crates/searcher/src/searcher/mod.rs#22 code /// An error that can occur when building a searcher. L241-246
+ripgrep/crates/searcher/src/searcher/mod.rs#23 enum pub enum ConfigError { L247-265
+  ripgrep/crates/searcher/src/searcher/mod.rs#24 enum_variant MismatchedLineTerminators { L252-259 // Occurs when a matcher reports a line terminator that is different than the one configured in the searcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#25 enum_variant UnknownEncoding { L260-264 // Occurs when no encoding could be found for a particular label.
+ripgrep/crates/searcher/src/searcher/mod.rs#26 code impl std::error::Error for ConfigError {} L267-267
+ripgrep/crates/searcher/src/searcher/mod.rs#27 impl impl std::fmt::Display for ConfigError { L269-290
+  ripgrep/crates/searcher/src/searcher/mod.rs#28 fn fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { L270-289
+ripgrep/crates/searcher/src/searcher/mod.rs#29 code /// A builder for configuring a searcher. L292-300
+ripgrep/crates/searcher/src/searcher/mod.rs#30 struct pub struct SearcherBuilder { L301-303
+ripgrep/crates/searcher/src/searcher/mod.rs#31 impl impl Default for SearcherBuilder { L305-309
+  ripgrep/crates/searcher/src/searcher/mod.rs#32 fn fn default() -> SearcherBuilder { L306-308
+ripgrep/crates/searcher/src/searcher/mod.rs#33 impl impl SearcherBuilder { L311-602
+  ripgrep/crates/searcher/src/searcher/mod.rs#34 fn pub fn new() -> SearcherBuilder { L312-315 // Create a new searcher builder with a default configuration.
+  ripgrep/crates/searcher/src/searcher/mod.rs#35 fn pub fn build(&self) -> Searcher { L317-340 // Build a searcher with the given matcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#37 fn pub fn line_terminator( L342-355 // Set the line terminator that is used by the searcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#38 fn pub fn invert_match(&mut self, yes: bool) -> &mut SearcherBuilder { L357-364 // Whether to invert matching, whereby lines that don't match are reported instead of reporting lines that do match.
+  ripgrep/crates/searcher/src/searcher/mod.rs#39 fn pub fn line_number(&mut self, yes: bool) -> &mut SearcherBuilder { L366-374 // Whether to count and include line numbers with matching lines.
+  ripgrep/crates/searcher/src/searcher/mod.rs#40 fn pub fn multi_line(&mut self, yes: bool) -> &mut SearcherBuilder { L376-394 // Whether to enable multi line search or not.
+  ripgrep/crates/searcher/src/searcher/mod.rs#41 fn pub fn after_context( L396-408 // Whether to include a fixed number of lines after every match.
+  ripgrep/crates/searcher/src/searcher/mod.rs#42 fn pub fn before_context( L410-422 // Whether to include a fixed number of lines before every match.
+  ripgrep/crates/searcher/src/searcher/mod.rs#43 fn pub fn passthru(&mut self, yes: bool) -> &mut SearcherBuilder { L424-437 // Whether to enable the "passthru" feature or not.
+  ripgrep/crates/searcher/src/searcher/mod.rs#44 fn pub fn heap_limit( L439-466 // Set an approximate limit on the amount of heap space used by a searcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#45 fn pub fn memory_map( L468-504 // Set the strategy to employ use of memory maps.
+  ripgrep/crates/searcher/src/searcher/mod.rs#46 fn pub fn binary_detection( L506-519 // Set the binary detection strategy.
+  ripgrep/crates/searcher/src/searcher/mod.rs#47 fn pub fn encoding( L521-542 // Set the encoding used to read the source data before searching.
+  ripgrep/crates/searcher/src/searcher/mod.rs#48 fn pub fn bom_sniffing(&mut self, yes: bool) -> &mut SearcherBuilder { L544-559 // Enable automatic transcoding based on BOM sniffing.
+  ripgrep/crates/searcher/src/searcher/mod.rs#49 fn pub fn stop_on_nonmatch( L561-572 // Stop searching a file when a non-matching line is found after a matching line.
+  ripgrep/crates/searcher/src/searcher/mod.rs#50 fn pub fn max_matches(&mut self, limit: Option<u64>) -> &mut SearcherBuilder { L586-589
+  ripgrep/crates/searcher/src/searcher/mod.rs#51 fn pub fn max_bytes( L591-601 // Set the maximum number of bytes to examine from any haystack.
+ripgrep/crates/searcher/src/searcher/mod.rs#52 code /// A searcher executes searches over a haystack and writes results to a caller L604-611
+ripgrep/crates/searcher/src/searcher/mod.rs#53 struct pub struct Searcher { L612-640
+ripgrep/crates/searcher/src/searcher/mod.rs#54 impl impl Searcher { L642-882
+  ripgrep/crates/searcher/src/searcher/mod.rs#55 fn pub fn new() -> Searcher { L643-649 // Create a new searcher with a default configuration.
+  ripgrep/crates/searcher/src/searcher/mod.rs#56 fn pub fn search_path<P, M, S>( L651-672 // Execute a search over the file with the given path and write the results to the given sink.
+  ripgrep/crates/searcher/src/searcher/mod.rs#57 fn pub fn search_file<M, S>( L674-691 // Execute a search over a file and write the results to the given sink.
+  ripgrep/crates/searcher/src/searcher/mod.rs#58 fn fn search_file_maybe_path<M, S>( L693-743
+  ripgrep/crates/searcher/src/searcher/mod.rs#59 fn pub fn search_reader<M, R, S>( L745-768 // Execute a search over any implementation of `std::io::Read` and write the results to the given sink.
+  ripgrep/crates/searcher/src/searcher/mod.rs#60 fn fn search_reader_impl<M, S>( L770-819 // The non-generic core of `search_reader`.
+  ripgrep/crates/searcher/src/searcher/mod.rs#61 fn pub fn search_slice<M, S>( L821-849 // Execute a search over the given slice and write the results to the given sink.
+  ripgrep/crates/searcher/src/searcher/mod.rs#62 fn pub fn set_binary_detection(&mut self, detection: BinaryDetection) { L851-855 // Set the binary detection method used on this searcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#63 fn fn check_config<M: Matcher>(&self, matcher: M) -> Result<(), ConfigError> { L857-875 // Check that the searcher's configuration and the matcher are consistent with each other.
+  ripgrep/crates/searcher/src/searcher/mod.rs#65 fn fn slice_needs_transcoding(&self, slice: &[u8]) -> bool { L877-881 // Returns true if and only if the given slice needs to be transcoded.
+ripgrep/crates/searcher/src/searcher/mod.rs#66 impl impl Searcher { L884-1096 // The following methods permit querying the configuration of a searcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#67 fn pub fn line_terminator(&self) -> LineTerminator { L890-892
+  ripgrep/crates/searcher/src/searcher/mod.rs#68 fn pub fn binary_detection(&self) -> &BinaryDetection { L896-898
+  ripgrep/crates/searcher/src/searcher/mod.rs#69 fn pub fn invert_match(&self) -> bool { L904-906
+  ripgrep/crates/searcher/src/searcher/mod.rs#70 fn pub fn line_number(&self) -> bool { L911-913
+  ripgrep/crates/searcher/src/searcher/mod.rs#71 fn pub fn multi_line(&self) -> bool { L918-920
+  ripgrep/crates/searcher/src/searcher/mod.rs#72 fn pub fn stop_on_nonmatch(&self) -> bool { L925-927
+  ripgrep/crates/searcher/src/searcher/mod.rs#73 fn pub fn max_matches(&self) -> Option<u64> { L939-941
+  ripgrep/crates/searcher/src/searcher/mod.rs#74 fn pub fn multi_line_with_matcher<M: Matcher>(&self, matcher: M) -> bool { L943-969 // Returns true if and only if this searcher will choose a multi-line strategy given the provided matcher.
+  ripgrep/crates/searcher/src/searcher/mod.rs#75 fn pub fn after_context(&self) -> usize { L974-976
+  ripgrep/crates/searcher/src/searcher/mod.rs#76 fn pub fn before_context(&self) -> usize { L981-983
+  ripgrep/crates/searcher/src/searcher/mod.rs#77 fn pub fn passthru(&self) -> bool { L987-989
+  ripgrep/crates/searcher/src/searcher/mod.rs#78 fn fn fill_multi_line_buffer_from_file<S: Sink>( L991-1036 // Fill the buffer for use with multi-line searching from the given file.
+  ripgrep/crates/searcher/src/searcher/mod.rs#79 fn fn fill_multi_line_buffer_from_reader<R: io::Read, S: Sink>( L1038-1095 // Fill the buffer for use with multi-line searching from the given reader.
+ripgrep/crates/searcher/src/searcher/mod.rs#80 fn fn slice_has_bom(slice: &[u8]) -> bool { L1098-1111 // Returns true if and only if the given slice begins with a UTF-8 or UTF-16 BOM.
+ripgrep/crates/searcher/src/searcher/mod.rs#81 code #[cfg(test)] L1113-1113
+ripgrep/crates/searcher/src/searcher/mod.rs#82 mod mod tests { L1114-1155
+  ripgrep/crates/searcher/src/searcher/mod.rs#83 fn fn config_error_heap_limit() { L1120-1126
+  ripgrep/crates/searcher/src/searcher/mod.rs#84 fn fn config_error_line_terminator() { L1129-1137
+  ripgrep/crates/searcher/src/searcher/mod.rs#85 fn fn uft8_bom_sniffing() { L1140-1154
+ripgrep/crates/cli/src/lib.rs#1 code /*! L1-6
+ripgrep/crates/cli/src/lib.rs#2 code To the best extent possible, everything in this crate works on Windows, macOS L8-9
+ripgrep/crates/cli/src/lib.rs#3 code # Standard I/O L12-12
+ripgrep/crates/cli/src/lib.rs#4 code [`is_readable_stdin`] determines whether stdin can be usefully read from. It L14-18
+ripgrep/crates/cli/src/lib.rs#5 code # Coloring and buffering L21-21
+ripgrep/crates/cli/src/lib.rs#6 code The [`stdout`], [`stdout_buffered_block`] and [`stdout_buffered_line`] routines L23-33
+ripgrep/crates/cli/src/lib.rs#7 code The `stdout_buffered_block` and `stdout_buffered_line` can be used to L35-37
+ripgrep/crates/cli/src/lib.rs#8 code # Escaping L40-40
+ripgrep/crates/cli/src/lib.rs#9 code The [`escape`](crate::escape()), [`escape_os`], [`unescape`] and L42-47
+ripgrep/crates/cli/src/lib.rs#10 code For example, `a\xFFz` is itself a valid UTF-8 string corresponding to the L49-50
+ripgrep/crates/cli/src/lib.rs#11 code ```ignore L52-54
+ripgrep/crates/cli/src/lib.rs#12 code However, we can L56-58
+ripgrep/crates/cli/src/lib.rs#13 code ```ignore L60-62
+ripgrep/crates/cli/src/lib.rs#14 code instead. For example: L64-64
+ripgrep/crates/cli/src/lib.rs#15 code ``` L66-67
+ripgrep/crates/cli/src/lib.rs#16 code // Note the use of a raw string! L69-71
+ripgrep/crates/cli/src/lib.rs#17 code The `escape`/`escape_os` routines provide the reverse transformation, which L73-74
+ripgrep/crates/cli/src/lib.rs#18 code # Building patterns L77-77
+ripgrep/crates/cli/src/lib.rs#19 code Typically, regular expression patterns must be valid UTF-8. However, command L79-83
+ripgrep/crates/cli/src/lib.rs#20 code Additionally, it can be useful to read patterns from a file while reporting L85-90
+ripgrep/crates/cli/src/lib.rs#21 code # Read process output L93-93
+ripgrep/crates/cli/src/lib.rs#22 code Sometimes a command line application needs to execute other processes and L95-101
+ripgrep/crates/cli/src/lib.rs#23 code As a special case, [`DecompressionReader`] provides a way to decompress L103-109
+ripgrep/crates/cli/src/lib.rs#24 code Each reader has a corresponding builder for additional configuration, such as L111-113
+ripgrep/crates/cli/src/lib.rs#25 code # Miscellaneous parsing L116-116
+ripgrep/crates/cli/src/lib.rs#26 code The [`parse_human_readable_size`] routine parses strings like `2M` and converts L118-122
+ripgrep/crates/cli/src/lib.rs#27 code #![deny(missing_docs)] L124-124
+ripgrep/crates/cli/src/lib.rs#28 code mod decompress; L126-132
+ripgrep/crates/cli/src/lib.rs#29 imports pub use crate::{ L134-150
+ripgrep/crates/cli/src/lib.rs#30 fn pub fn is_readable_stdin() -> bool { L152-250 // Returns true if and only if stdin is believed to be readable.
+  ripgrep/crates/cli/src/lib.rs#31 fn fn imp() -> bool { L174-216
+  ripgrep/crates/cli/src/lib.rs#32 fn fn imp() -> bool { L219-241
+  ripgrep/crates/cli/src/lib.rs#33 fn fn imp() -> bool { L244-247
+ripgrep/crates/cli/src/lib.rs#34 code /// Returns true if and only if stdin is believed to be connected to a tty L252-259
+ripgrep/crates/cli/src/lib.rs#35 fn pub fn is_tty_stdin() -> bool { L260-263
+ripgrep/crates/cli/src/lib.rs#36 code /// Returns true if and only if stdout is believed to be connected to a tty L265-278
+ripgrep/crates/cli/src/lib.rs#37 fn pub fn is_tty_stdout() -> bool { L279-282
+ripgrep/crates/cli/src/lib.rs#38 code /// Returns true if and only if stderr is believed to be connected to a tty L284-291
+ripgrep/crates/cli/src/lib.rs#39 fn pub fn is_tty_stderr() -> bool { L292-295
+ripgrep/crates/ignore/src/gitignore.rs#1 code /*! L1-3
+ripgrep/crates/ignore/src/gitignore.rs#2 code Note that this module implements the specification as described in the L5-8
+ripgrep/crates/ignore/src/gitignore.rs#3 imports use std::{ L10-25
+ripgrep/crates/ignore/src/gitignore.rs#4 code /// Glob represents a single glob in a gitignore file. L27-31
+ripgrep/crates/ignore/src/gitignore.rs#5 struct pub struct Glob { L32-43
+ripgrep/crates/ignore/src/gitignore.rs#6 impl impl Glob { L45-76
+  ripgrep/crates/ignore/src/gitignore.rs#7 fn pub fn from(&self) -> Option<&Path> { L46-49 // Returns the file path that defined this glob.
+  ripgrep/crates/ignore/src/gitignore.rs#8 fn pub fn original(&self) -> &str { L51-54 // The original glob as it was defined in a gitignore file.
+  ripgrep/crates/ignore/src/gitignore.rs#9 fn pub fn actual(&self) -> &str { L56-60 // The actual glob that was compiled to respect gitignore semantics.
+  ripgrep/crates/ignore/src/gitignore.rs#10 fn pub fn is_whitelist(&self) -> bool { L62-65 // Whether this was a whitelisted glob or not.
+  ripgrep/crates/ignore/src/gitignore.rs#11 fn pub fn is_only_dir(&self) -> bool { L67-70 // Whether this glob must match a directory or not.
+  ripgrep/crates/ignore/src/gitignore.rs#12 fn fn has_doublestar_prefix(&self) -> bool { L72-75 // Returns true if and only if this glob has a `**/` prefix.
+ripgrep/crates/ignore/src/gitignore.rs#13 code /// Gitignore is a matcher for the globs in one or more gitignore files L78-80
+ripgrep/crates/ignore/src/gitignore.rs#14 struct pub struct Gitignore { L81-88
+ripgrep/crates/ignore/src/gitignore.rs#15 impl impl Gitignore { L90-334
+  ripgrep/crates/ignore/src/gitignore.rs#16 fn pub fn new<P: AsRef<Path>>( L91-118 // Creates a new gitignore matcher from the gitignore file path given.
+  ripgrep/crates/ignore/src/gitignore.rs#17 fn pub fn global() -> (Gitignore, Option<Error>) { L120-146 // Creates a new gitignore matcher from the global ignore file, if one exists.
+  ripgrep/crates/ignore/src/gitignore.rs#18 fn pub fn empty() -> Gitignore { L148-153 // Creates a new empty gitignore matcher that never matches anything.
+  ripgrep/crates/ignore/src/gitignore.rs#19 fn fn empty_with_root(root: PathBuf) -> Gitignore { L155-166 // Creates a new empty gitignore matcher with the given root that never matches anything.
+  ripgrep/crates/ignore/src/gitignore.rs#21 fn pub fn path(&self) -> &Path { L168-173 // Returns the directory containing this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#22 fn pub fn is_empty(&self) -> bool { L175-179 // Returns true if and only if this gitignore has zero globs, and therefore never matches any file path.
+  ripgrep/crates/ignore/src/gitignore.rs#23 fn pub fn len(&self) -> usize { L181-185 // Returns the total number of globs, which should be equivalent to `num_ignores + num_whitelists`.
+  ripgrep/crates/ignore/src/gitignore.rs#24 fn pub fn num_ignores(&self) -> u64 { L187-190 // Returns the total number of ignore globs.
+  ripgrep/crates/ignore/src/gitignore.rs#25 fn pub fn num_whitelists(&self) -> u64 { L192-195 // Returns the total number of whitelisted globs.
+  ripgrep/crates/ignore/src/gitignore.rs#26 fn pub fn matched<P: AsRef<Path>>( L197-223 // Returns whether the given path (file or directory) matched a pattern in this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#27 fn pub fn matched_path_or_any_parents<P: AsRef<Path>>( L225-274 // Returns whether the given path (file or directory, and expected to be under the root) or any of its parent directories (up to the root) matched a pattern in this gitignore matcher.
+  ripgrep/crates/ignore/src/gitignore.rs#28 fn fn matched_stripped<P: AsRef<Path>>( L276-300 // Like matched, but takes a path that has already been stripped.
+  ripgrep/crates/ignore/src/gitignore.rs#29 fn fn strip<'a, P: 'a + AsRef<Path> + ?Sized>( L302-333 // Strips the given path such that it's suitable for matching with this gitignore matcher.
+ripgrep/crates/ignore/src/gitignore.rs#30 fn fn trim_trailing_unescaped_spaces(line: &str) -> &str { L336-362
+ripgrep/crates/ignore/src/gitignore.rs#31 code /// Builds a matcher for a single set of globs from a .gitignore file. L364-365
+ripgrep/crates/ignore/src/gitignore.rs#32 struct pub struct GitignoreBuilder { L366-372
+ripgrep/crates/ignore/src/gitignore.rs#33 impl impl GitignoreBuilder { L374-634
+  ripgrep/crates/ignore/src/gitignore.rs#34 fn pub fn new<P: AsRef<Path>>(root: P) -> GitignoreBuilder { L375-390 // Create a new builder for a gitignore file.
+  ripgrep/crates/ignore/src/gitignore.rs#36 fn pub fn build(&self) -> Result<Gitignore, Error> { L392-415 // Builds a new matcher from the globs added so far.
+  ripgrep/crates/ignore/src/gitignore.rs#38 fn pub fn build_global(mut self) -> (Gitignore, Option<Error>) { L417-445 // Build a global gitignore matcher using the configuration in this builder.
+  ripgrep/crates/ignore/src/gitignore.rs#39 fn pub fn add<P: AsRef<Path>>(&mut self, path: P) -> Option<Error> { L447-487 // Add each glob from the file path given.
+  ripgrep/crates/ignore/src/gitignore.rs#40 fn fn add_str( L496-505
+  ripgrep/crates/ignore/src/gitignore.rs#41 fn pub fn add_line( L507-597 // Add a line from a gitignore file to this builder.
+  ripgrep/crates/ignore/src/gitignore.rs#44 fn pub fn case_insensitive( L599-613 // Toggle whether the globs should be matched case insensitively or not.
+  ripgrep/crates/ignore/src/gitignore.rs#45 fn pub fn allow_unclosed_class( L615-633 // Toggle whether unclosed character classes are allowed.
+ripgrep/crates/ignore/src/gitignore.rs#46 fn pub fn gitconfig_excludes_path() -> Option<PathBuf> { L636-658 // Return the file path of the current environment's global gitignore file.
+ripgrep/crates/ignore/src/gitignore.rs#47 fn fn gitconfig_global_env_contents() -> Option<Vec<u8>> { L660-670 // Returns the file contents of git's global config file from the path specified by the `GIT_CONFIG_GLOBAL` environment variable.
+ripgrep/crates/ignore/src/gitignore.rs#48 fn fn gitconfig_system_contents() -> Option<Vec<u8>> { L672-683 // Returns the file contents of git's system-level config file.
+ripgrep/crates/ignore/src/gitignore.rs#49 fn fn gitconfig_home_contents() -> Option<Vec<u8>> { L685-692 // Returns the file contents of git's global config file, if one exists, in the user's home directory.
+ripgrep/crates/ignore/src/gitignore.rs#50 fn fn gitconfig_xdg_contents() -> Option<Vec<u8>> { L694-705 // Returns the file contents of git's global config file, if one exists, in the user's XDG_CONFIG_HOME directory.
+ripgrep/crates/ignore/src/gitignore.rs#51 fn fn excludes_file_default() -> Option<PathBuf> { L707-716 // Returns the default file path for a global .gitignore file.
+ripgrep/crates/ignore/src/gitignore.rs#52 fn fn parse_excludes_file(data: &[u8]) -> Option<PathBuf> { L718-743 // Extract git's `core.excludesfile` config setting from the raw file contents given.
+ripgrep/crates/ignore/src/gitignore.rs#53 fn fn expand_tilde(path: &str) -> String { L745-761 // Expands a leading ~ in file paths to the value of $HOME.
+ripgrep/crates/ignore/src/gitignore.rs#54 fn fn home_dir() -> Option<PathBuf> { L763-769 // Returns the location of the user's home directory.
+ripgrep/crates/ignore/src/gitignore.rs#55 code #[cfg(test)] L771-771
+ripgrep/crates/ignore/src/gitignore.rs#56 mod mod tests { L772-1091
+  ripgrep/crates/ignore/src/gitignore.rs#57 fn fn gi_from_str<P: AsRef<Path>>(root: P, s: &str) -> Gitignore { L778-782
+  ripgrep/crates/ignore/src/gitignore.rs#58 fn fn invalid_utf8_preserves_later_patterns() { L785-802
+  ripgrep/crates/ignore/src/gitignore.rs#59 fn fn root_directory() { L834-849
+  ripgrep/crates/ignore/src/gitignore.rs#60 fn fn test_issue_2745() { L932-946
+  ripgrep/crates/ignore/src/gitignore.rs#61 fn fn bytes(s: &str) -> Vec<u8> { L948-950
+  ripgrep/crates/ignore/src/gitignore.rs#62 fn fn path_string<P: AsRef<Path>>(path: P) -> String { L952-954
+  ripgrep/crates/ignore/src/gitignore.rs#63 fn fn trailing_spaces_after_escaped_space() { L957-962
+  ripgrep/crates/ignore/src/gitignore.rs#64 fn fn trailing_unescaped_spaces() { L965-969
+  ripgrep/crates/ignore/src/gitignore.rs#65 fn fn trailing_escaped_space() { L972-976
+  ripgrep/crates/ignore/src/gitignore.rs#66 fn fn parse_excludes_file1() { L979-983
+  ripgrep/crates/ignore/src/gitignore.rs#67 fn fn parse_excludes_file2() { L986-990
+  ripgrep/crates/ignore/src/gitignore.rs#68 fn fn parse_excludes_file3() { L993-996
+  ripgrep/crates/ignore/src/gitignore.rs#69 fn fn parse_excludes_file4() { L999-1006
+  ripgrep/crates/ignore/src/gitignore.rs#70 fn fn parse_excludes_file5() { L1009-1012
+  ripgrep/crates/ignore/src/gitignore.rs#71 fn fn parse_excludes_file6() { L1015-1019
+  ripgrep/crates/ignore/src/gitignore.rs#72 fn fn expand_tilde_leading() { L1022-1034
+  ripgrep/crates/ignore/src/gitignore.rs#73 fn fn expand_tilde_not_leading() { L1037-1048
+  ripgrep/crates/ignore/src/gitignore.rs#74 fn fn regression_106() { L1052-1054
+  ripgrep/crates/ignore/src/gitignore.rs#75 fn fn case_insensitive() { L1057-1069
+  ripgrep/crates/ignore/src/gitignore.rs#76 fn fn empty_builder_preserves_root() { L1082-1090

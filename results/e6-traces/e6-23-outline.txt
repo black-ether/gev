@@ -1,0 +1,1174 @@
+Query: Where is RM_BlockedClientMeasureTimeStart defined?
+
+redis/src/module.c#1 header /* L1-13
+redis/src/module.c#2 comment /* -------------------------------------------------------------------------- L15-37
+redis/src/module.c#3 imports #include "server.h" L39-54
+redis/src/module.c#4 comment /* -------------------------------------------------------------------------- L56-60
+redis/src/module.c#5 struct struct RedisModuleInfoCtx { L62-69
+redis/src/module.c#6 struct struct RedisModuleSharedAPI { L71-78 // This represents a shared API.
+redis/src/module.c#7 code typedef struct RedisModuleSharedAPI RedisModuleSharedAPI; L79-80
+redis/src/module.c#8 code dict *modules; /* Hash table of modules. SDS -> RedisModule ptr.*/ L82-82
+redis/src/module.c#9 struct struct AutoMemEntry { L84-89 // Entries in the context->amqueue array, representing objects to free when the callback returns.
+redis/src/module.c#10 code /* AutoMemEntry type field values. */ L91-99
+redis/src/module.c#11 comment /* The pool allocator block. Redis Modules can allocate memory via this special L101-112
+redis/src/module.c#12 code #define REDISMODULE_POOL_ALLOC_MIN_SIZE (1024*8) L114-115
+redis/src/module.c#13 struct typedef struct RedisModulePoolAllocBlock { L117-122
+redis/src/module.c#14 comment /* This structure represents the context in which Redis modules operate. L124-130
+redis/src/module.c#15 code struct RedisModuleBlockedClient; L132-133
+redis/src/module.c#16 struct struct RedisModuleCtx { L135-161
+redis/src/module.c#17 code typedef struct RedisModuleCtx RedisModuleCtx; L162-162
+redis/src/module.c#18 code #define REDISMODULE_CTX_NONE (0) L164-177
+redis/src/module.c#19 struct struct RedisModuleKey { L180-213 // This represents a Redis key opened with RM_OpenKey().
+redis/src/module.c#20 code /* RedisModuleKey 'ztype' values. */ L215-219
+redis/src/module.c#21 code /* Function pointer type of a function representing a command inside L221-226
+redis/src/module.c#22 struct struct RedisModuleCommand { L228-233 // This struct holds the information about a command registered by a module.
+redis/src/module.c#23 code typedef struct RedisModuleCommand RedisModuleCommand; L234-234
+redis/src/module.c#24 code #define REDISMODULE_REPLYFLAG_NONE 0 L236-239
+redis/src/module.c#25 code /* Reply of RM_Call() function. The function is filled in a lazy L241-244
+redis/src/module.c#26 struct typedef struct RedisModuleAuthCtx { L246-250 // Structure to hold the module auth callback & the Module implementing it.
+redis/src/module.c#27 struct typedef struct RedisModuleBlockedClient { L252-283 // Structure representing a blocked client.
+redis/src/module.c#28 code /* This is a list of Module Auth Contexts. Each time a Module registers a callback, a new ctx is L285-288
+redis/src/module.c#29 code static pthread_mutex_t moduleUnblockedClientsMutex = PTHREAD_MUTEX_INITIALIZER; L290-291
+redis/src/module.c#30 code /* Pool for temporary client objects. Creating and destroying a client object is L293-301
+redis/src/module.c#31 code /* We need a mutex that is unlocked / relocked in beforeSleep() in order to L303-305
+redis/src/module.c#32 code /* Function pointer type for keyspace event notification subscriptions from modules. */ L307-308
+redis/src/module.c#33 code /* Function pointer type for keyspace event notifications with subkeys from modules. */ L310-311
+redis/src/module.c#34 code /* Function pointer type for post jobs */ L313-315
+redis/src/module.c#35 struct typedef struct RedisModuleKeyspaceSubscriber { L317-333 // Keyspace notification subscriber information.
+redis/src/module.c#36 struct typedef struct RedisModulePostExecUnitJob { L335-357 // A queued module post-notification job.
+redis/src/module.c#37 code /* The module keyspace notification subscribers list */ L359-360
+redis/src/module.c#38 code /* Cached event types that have at least one subscriber. L362-365
+redis/src/module.c#39 code /* The module post-notification jobs list. Holds both regular jobs L367-370
+redis/src/module.c#40 code static int keyedPostNotifRMCallWarned = 0; L372-373
+redis/src/module.c#41 struct typedef struct RedisModuleDict { L375-379 // Data structures related to the exported dictionary data structure.
+redis/src/module.c#42 struct typedef struct RedisModuleDictIter { L381-384
+redis/src/module.c#43 struct typedef struct RedisModuleCommandFilterCtx { L386-393
+redis/src/module.c#44 code typedef void (*RedisModuleCommandFilterFunc) (RedisModuleCommandFilterCtx *filter); L395-395
+redis/src/module.c#45 struct typedef struct RedisModuleCommandFilter { L397-404
+redis/src/module.c#46 code /* Registered filters */ L406-407
+redis/src/module.c#47 code typedef void (*RedisModuleForkDoneHandler) (int exitcode, int bysignal, void *user_data); L409-409
+redis/src/module.c#48 struct static struct RedisModuleForkInfo { L411-414
+redis/src/module.c#49 struct typedef struct RedisModuleServerInfoData { L416-418
+redis/src/module.c#50 struct typedef struct RedisModuleConfigIterator { L420-424
+redis/src/module.c#51 code /* Flags for moduleCreateArgvFromUserFormat(). */ L426-438
+redis/src/module.c#52 code /* Determine whether Redis should signal modified key implicitly. L440-445
+redis/src/module.c#53 comment /* Server events hooks data structures and defines: this modules API L447-450
+redis/src/module.c#54 struct typedef struct RedisModuleEventListener { L452-456
+redis/src/module.c#55 code list *RedisModule_EventListeners; /* Global list of all the active events. */ L458-458
+redis/src/module.c#56 comment /* Data structures related to the redis module users */ L460-460
+redis/src/module.c#57 struct typedef struct RedisModuleUser { L462-468 // This is the object returned by RM_CreateModuleUser().
+redis/src/module.c#58 code /* Data structures related to redis module configurations */ L470-482
+redis/src/module.c#59 struct struct ModuleConfig { L484-508 // Struct representing a module config.
+  redis/src/module.c#60 union union get_fn { /* The get callback specified by the module */ L493-499 // Optional data passed into the module config callbacks
+  redis/src/module.c#61 union union set_fn { /* The set callback specified by the module */ L500-505
+redis/src/module.c#62 struct typedef struct RedisModuleAsyncRMCallPromise{ L510-517
+redis/src/module.c#63 comment /* -------------------------------------------------------------------------- L519-521
+redis/src/module.c#64 code void RM_FreeCallReply(RedisModuleCallReply *reply); L523-533
+redis/src/module.c#65 code /* Helpers for RM_SetCommandInfo. */ L535-544
+redis/src/module.c#66 code /* Common helper functions. */ L546-547
+redis/src/module.c#67 comment /* -------------------------------------------------------------------------- L549-554
+redis/src/module.c#68 fn void *RM_Alloc(size_t bytes) { L556-570 // Use like malloc().
+redis/src/module.c#69 fn void *RM_TryAlloc(size_t bytes) { L572-576 // Similar to RM_Alloc, but returns NULL in case of allocation failure, instead of panicking.
+redis/src/module.c#70 fn void *RM_Calloc(size_t nmemb, size_t size) { L578-584 // Use like calloc().
+redis/src/module.c#71 fn void *RM_TryCalloc(size_t nmemb, size_t size) { L586-590 // Similar to RM_Calloc, but returns NULL in case of allocation failure, instead of panicking.
+redis/src/module.c#72 fn void* RM_Realloc(void *ptr, size_t bytes) { L592-595 // Use like realloc() for memory obtained with RedisModule_Alloc().
+redis/src/module.c#73 fn void *RM_TryRealloc(void *ptr, size_t bytes) { L597-601 // Similar to RM_Realloc, but returns NULL in case of allocation failure, instead of panicking.
+redis/src/module.c#74 fn void RM_Free(void *ptr) { L603-608 // Use like free() for memory obtained by RedisModule_Alloc() and RedisModule_Realloc().
+redis/src/module.c#75 fn char *RM_Strdup(const char *str) { L610-613 // Like strdup() but returns memory allocated with RedisModule_Alloc().
+redis/src/module.c#76 comment /* -------------------------------------------------------------------------- L615-617
+redis/src/module.c#77 fn void poolAllocRelease(RedisModuleCtx *ctx) { L619-629 // Release the chain of blocks used for pool allocations.
+redis/src/module.c#78 fn void *RM_PoolAlloc(RedisModuleCtx *ctx, size_t bytes) { L631-671 // Return heap allocated memory that will be freed automatically when the module callback function returns.
+redis/src/module.c#79 comment /* -------------------------------------------------------------------------- L673-675
+redis/src/module.c#80 fn client *moduleAllocTempClient(void) { L677-690
+redis/src/module.c#81 fn static void freeRedisModuleAsyncRMCallPromise(RedisModuleAsyncRMCallPromise *promise) { L692-700
+redis/src/module.c#82 fn void moduleReleaseTempClient(client *c) { L702-724
+redis/src/module.c#83 fn int moduleCreateEmptyKey(RedisModuleKey *key, int type) { L726-766 // Create an empty key of the specified type.
+redis/src/module.c#84 fn static void moduleFreeKeyIterator(RedisModuleKey *key) { L768-783 // Frees key->iter and sets it to NULL.
+redis/src/module.c#85 fn static void moduleFreeListIterator(void *data) { L785-791 // Callback for listTypeTryConversion().
+redis/src/module.c#86 fn int moduleDelKeyIfEmpty(RedisModuleKey *key) { L793-825 // This function is called in low-level API implementation functions in order to check if the value associated with the key remained empty after an operation that removed elements from an aggregate data type.
+redis/src/module.c#87 fn static void moduleUpdateKeyspaceSubscribersTypes(void) { L827-842 // Update the cached subscriber types by walking the subscriber list.
+redis/src/module.c#88 comment /* -------------------------------------------------------------------------- L844-852
+redis/src/module.c#89 fn int RM_GetApi(const char *funcname, void **targetPtrPtr) { L854-865
+redis/src/module.c#90 fn static long moduleTakeUnaccountedBackgroundDuration(RedisModuleCtx *ctx) { L867-880 // Claim background time not yet used as leftover.
+redis/src/module.c#91 fn void modulePostExecutionUnitOperations(void) { L882-894
+redis/src/module.c#92 fn void moduleFreeContext(RedisModuleCtx *ctx) { L896-925 // Free the context after the user function was called.
+redis/src/module.c#93 fn static CallReply *moduleParseReply(client *c, RedisModuleCtx *ctx) { L927-940
+redis/src/module.c#94 fn void moduleCallCommandUnblockedHandler(client *c) { L942-961
+redis/src/module.c#95 fn void moduleCreateContext(RedisModuleCtx *out_ctx, RedisModule *module, int ctx_flags) { L963-1007 // Create a module ctx and keep track of the nesting level.
+redis/src/module.c#96 fn void RedisModuleCommandDispatcher(client *c) { L1009-1035 // This Redis command binds the normal Redis command invocation with commands exported by modules.
+redis/src/module.c#97 fn int moduleGetCommandKeysViaAPI(struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result) { L1037-1061 // This function returns the list of keys, with the same interface as the 'getkeys' function of the native commands, for module commands that exported the "getkeys-api" flag during the registration.
+redis/src/module.c#98 fn int moduleGetCommandChannelsViaAPI(struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result) { L1063-1080 // This function returns the list of channels, with the same interface as moduleGetCommandKeysViaAPI, for modules that declare "getchannels-api" during registration.
+redis/src/module.c#99 comment /* -------------------------------------------------------------------------- L1082-1088
+redis/src/module.c#100 fn int RM_IsKeysPositionRequest(RedisModuleCtx *ctx) { L1090-1095 // Return non-zero if a module command, that was declared with the flag "getkeys-api", is called in a special way to get the keys positions and not to get executed.
+redis/src/module.c#101 fn void RM_KeyAtPosWithFlags(RedisModuleCtx *ctx, int pos, int flags) { L1097-1132 // When a module command is called in order to obtain the position of keys, since it was flagged as "getkeys-api" during the registration, the command implementation checks for this special call using the RedisModule_IsKeysPositionRequest() API and uses this function in order to report keys.
+redis/src/module.c#102 fn void RM_KeyAtPos(RedisModuleCtx *ctx, int pos) { L1134-1141 // This API existed before RM_KeyAtPosWithFlags was added, now deprecated and can be used for compatibility with older versions, before key-specs and flags were introduced.
+redis/src/module.c#103 fn int RM_IsChannelsPositionRequest(RedisModuleCtx *ctx) { L1143-1148 // Return non-zero if a module command, that was declared with the flag "getchannels-api", is called in a special way to get the channel positions and not to get executed.
+redis/src/module.c#104 fn void RM_ChannelAtPosWithFlags(RedisModuleCtx *ctx, int pos, int flags) { L1150-1197 // When a module command is called in order to obtain the position of channels, since it was flagged as "getchannels-api" during the registration, the command implementation checks for this special call using the RedisModule_IsChannelsPositionRequest() API and uses this function in order to report the channels.
+redis/src/module.c#105 fn int isCommandNameValid(const char *name) { L1199-1217 // Returns 1 if name is valid, otherwise returns 0.
+redis/src/module.c#106 fn int64_t commandFlagsFromString(char *s) { L1219-1256 // Helper for RM_CreateCommand().
+redis/src/module.c#107 code RedisModuleCommand *moduleCreateCommandProxy(struct RedisModule *module, sds declared_name, sds fullname, RedisModuleCmdFunc cmdfunc, int64_t flags, int firstkey, int lastkey, int keystep); L1258-1258
+redis/src/module.c#108 fn int RM_CreateCommand(RedisModuleCtx *ctx, const char *name, RedisModuleCmdFunc cmdfunc, const char *strflags, int firstkey, int lastkey, int keystep) { L1260-1392 // Register a new command in the Redis server, that will be handled by calling the function pointer 'cmdfunc' using the RedisModule calling convention.
+redis/src/module.c#109 fn RedisModuleCommand *moduleCreateCommandProxy(struct RedisModule *module, sds declared_name, sds fullname, RedisModuleCmdFunc cmdfunc, int64_t flags, int firstkey, int lastkey, int keystep) { L1394-1441 // A proxy that help create a module command / subcommand.
+redis/src/module.c#110 fn RedisModuleCommand *RM_GetCommand(RedisModuleCtx *ctx, const char *name) { L1443-1463 // Get an opaque structure, representing a module command, by command name.
+redis/src/module.c#111 fn int RM_CreateSubcommand(RedisModuleCommand *parent, const char *name, RedisModuleCmdFunc cmdfunc, const char *strflags, int firstkey, int lastkey, int keystep) { L1465-1530 // Very similar to RedisModule_CreateCommand except that it is used to create a subcommand, associated with another, container, command.
+redis/src/module.c#112 fn moduleCmdHistoryEntryAt(const RedisModuleCommandInfoVersion *version, L1532-1539 // Accessors of array elements of structs where the element size is stored separately in the version struct.
+redis/src/module.c#113 fn moduleCmdKeySpecAt(const RedisModuleCommandInfoVersion *version, L1540-1545
+redis/src/module.c#114 fn moduleCmdArgAt(const RedisModuleCommandInfoVersion *version, L1546-1551
+redis/src/module.c#115 fn int populateArgsStructure(struct redisCommandArg *args) { L1553-1566 // Recursively populate the args structure (setting num_args to the number of subargs) and return the number of args.
+redis/src/module.c#116 fn int RM_AddACLCategory(RedisModuleCtx *ctx, const char *name) { L1568-1605 // RedisModule_AddACLCategory can be used to add new ACL command categories.
+redis/src/module.c#117 fn int matchAclCategoryFlag(char *flag, int64_t *acl_categories_flags) { L1607-1619 // Helper for categoryFlagsFromString().
+redis/src/module.c#118 fn int64_t categoryFlagsFromString(char *aclflags) { L1621-1640 // Helper for RM_SetCommandACLCategories().
+redis/src/module.c#119 fn int RM_SetCommandACLCategories(RedisModuleCommand *command, const char *aclflags) { L1642-1662 // RedisModule_SetCommandACLCategories can be used to set ACL categories to module commands and subcommands.
+redis/src/module.c#120 fn int RM_SetCommandInfo(RedisModuleCommand *command, const RedisModuleCommandInfo *info) { L1664-2102 // Set additional command information.
+  redis/src/module.c#121 part 1/3 /* Set additional command information. L1664-1810
+  redis/src/module.c#122 part 2/3 * depending on the value of the `find_keys_type` field. L1811-1956
+  redis/src/module.c#123 part 3/3 * key in DEL). L1957-2102
+redis/src/module.c#124 fn static inline int isPowerOfTwo(uint64_t v) { L2104-2107 // Returns 1 if v is a power of two, 0 otherwise.
+redis/src/module.c#125 fn static int moduleValidateCommandInfo(const RedisModuleCommandInfo *info) { L2109-2204 // Returns 1 if the command info is valid and 0 otherwise.
+redis/src/module.c#126 fn static int64_t moduleConvertKeySpecsFlags(int64_t flags, int from_api) { L2206-2228 // When from_api is true, converts from REDISMODULE_CMD_KEY_* flags to CMD_KEY_* flags.
+redis/src/module.c#127 fn static int moduleValidateCommandArgs(RedisModuleCommandArg *args, L2230-2299 // Validates an array of RedisModuleCommandArg.
+redis/src/module.c#128 fn static struct redisCommandArg *moduleCopyCommandArgs(RedisModuleCommandArg *args, L2301-2327 // Converts an array of RedisModuleCommandArg into a freshly allocated array of struct redisCommandArg.
+redis/src/module.c#129 fn static redisCommandArgType moduleConvertArgType(RedisModuleCommandArgType type, int *error) { L2329-2345
+redis/src/module.c#130 fn static int moduleConvertArgFlags(int flags) { L2347-2353
+redis/src/module.c#131 fn void *moduleGetHandleByName(char *modulename) { L2355-2358 // Return `struct RedisModule *` as `void *` to avoid exposing it outside of module.c.
+redis/src/module.c#132 fn int moduleIsModuleCommand(void *module_handle, struct redisCommand *cmd) { L2360-2368 // Returns 1 if `cmd` is a command of the module `modulename`.
+redis/src/module.c#133 comment /* -------------------------------------------------------------------------- L2370-2372
+redis/src/module.c#134 fn int moduleListConfigMatch(void *config, void *name) { L2374-2379
+redis/src/module.c#135 fn void moduleListFree(void *config) { L2381-2386
+redis/src/module.c#136 fn void RM_SetModuleAttribs(RedisModuleCtx *ctx, const char *name, int ver, int apiver) { L2388-2422
+redis/src/module.c#137 fn int RM_IsModuleNameBusy(const char *name) { L2424-2431 // Return non-zero if the module name is busy.
+redis/src/module.c#138 fn mstime_t RM_Milliseconds(void) { L2433-2436 // Return the current UNIX time in milliseconds.
+redis/src/module.c#139 fn uint64_t RM_MonotonicMicroseconds(void) { L2438-2441 // Return counter of micro-seconds relative to an arbitrary point in time.
+redis/src/module.c#140 fn ustime_t RM_Microseconds(void) { L2443-2446 // Return the current UNIX time in microseconds
+redis/src/module.c#141 fn ustime_t RM_CachedMicroseconds(void) { L2448-2456 // Return the cached UNIX time in microseconds.
+redis/src/module.c#142 fn int RM_BlockedClientMeasureTimeStart(RedisModuleBlockedClient *bc) { L2458-2470 // Mark a point in time that will be used as the start time to calculate the elapsed execution time when RM_BlockedClientMeasureTimeEnd() is called.
+redis/src/module.c#143 fn int RM_BlockedClientMeasureTimeEnd(RedisModuleBlockedClient *bc) { L2472-2486 // Mark a point in time that will be used as the end time to calculate the elapsed execution time.
+redis/src/module.c#144 fn void RM_Yield(RedisModuleCtx *ctx, int flags, const char *busy_reply) { L2488-2577 // This API allows modules to let Redis process background tasks, and some commands during long blocking execution of a module command.
+redis/src/module.c#145 fn void RM_SetModuleOptions(RedisModuleCtx *ctx, int options) { L2579-2604 // Set flags defining capabilities or behavior bit flags.
+redis/src/module.c#146 fn int RM_SignalModifiedKey(RedisModuleCtx *ctx, RedisModuleString *keyname) { L2606-2617 // Signals that the key is modified from user's perspective (i.e.
+redis/src/module.c#147 comment /* -------------------------------------------------------------------------- L2619-2621
+redis/src/module.c#148 fn void RM_AutoMemory(RedisModuleCtx *ctx) { L2623-2640 // Enable automatic memory management.
+redis/src/module.c#149 fn void autoMemoryAdd(RedisModuleCtx *ctx, int type, void *ptr) { L2642-2653 // Add a new object to release automatically when the callback returns.
+redis/src/module.c#150 fn int autoMemoryFreed(RedisModuleCtx *ctx, int type, void *ptr) { L2655-2688 // Mark an object as freed in the auto release queue, so that users can still free things manually if they want.
+redis/src/module.c#151 fn void autoMemoryCollect(RedisModuleCtx *ctx) { L2690-2715 // Release all the objects in queue.
+redis/src/module.c#152 comment /* -------------------------------------------------------------------------- L2717-2719
+redis/src/module.c#153 fn RedisModuleString *RM_CreateString(RedisModuleCtx *ctx, const char *ptr, size_t len) { L2721-2735 // Create a new module string object.
+redis/src/module.c#154 fn RedisModuleString *RM_CreateStringPrintf(RedisModuleCtx *ctx, const char *fmt, ...) { L2737-2757 // Create a new module string object from a printf format and arguments.
+redis/src/module.c#155 fn RedisModuleString *RM_CreateStringFromLongLong(RedisModuleCtx *ctx, long long ll) { L2760-2772 // Like RedisModule_CreateString(), but creates a string starting from a `long long` integer instead of taking a buffer and its length.
+redis/src/module.c#156 fn RedisModuleString *RM_CreateStringFromULongLong(RedisModuleCtx *ctx, unsigned long long ull) { L2774-2786 // Like RedisModule_CreateString(), but creates a string starting from a `unsigned long long` integer instead of taking a buffer and its length.
+redis/src/module.c#157 fn RedisModuleString *RM_CreateStringFromDouble(RedisModuleCtx *ctx, double d) { L2788-2797 // Like RedisModule_CreateString(), but creates a string starting from a double instead of taking a buffer and its length.
+redis/src/module.c#158 fn RedisModuleString *RM_CreateStringFromLongDouble(RedisModuleCtx *ctx, long double ld, int humanfriendly) { L2799-2812 // Like RedisModule_CreateString(), but creates a string starting from a long double.
+redis/src/module.c#159 fn RedisModuleString *RM_CreateStringFromString(RedisModuleCtx *ctx, const RedisModuleString *str) { L2814-2826 // Like RedisModule_CreateString(), but creates a string starting from another RedisModuleString.
+redis/src/module.c#160 fn RedisModuleString *RM_CreateStringFromStreamID(RedisModuleCtx *ctx, const RedisModuleStreamID *id) { L2828-2838 // Creates a string from a stream ID.
+redis/src/module.c#161 fn void RM_FreeString(RedisModuleCtx *ctx, RedisModuleString *str) { L2840-2858 // Free a module string object obtained with one of the Redis modules API calls that return new string objects.
+redis/src/module.c#162 fn void RM_RetainString(RedisModuleCtx *ctx, RedisModuleString *str) { L2860-2908 // Every call to this function, will make the string 'str' requiring an additional call to RedisModule_FreeString() in order to really free the string.
+redis/src/module.c#163 fn RedisModuleString* RM_HoldString(RedisModuleCtx *ctx, RedisModuleString *str) { L2910-2977 // This function can be used instead of RedisModule_RetainString().
+redis/src/module.c#164 fn const char *RM_StringPtrLen(const RedisModuleString *str, size_t *len) { L2979-2990 // Given a string module object, this function returns the string pointer and length of the string.
+redis/src/module.c#165 comment /* -------------------------------------------------------------------------- L2992-2994
+redis/src/module.c#166 fn int RM_StringToLongLong(const RedisModuleString *str, long long *ll) { L2996-3003 // Convert the string into a `long long` integer, storing it at `*ll`.
+redis/src/module.c#167 fn int RM_StringToULongLong(const RedisModuleString *str, unsigned long long *ull) { L3005-3011 // Convert the string into a `unsigned long long` integer, storing it at `*ull`.
+redis/src/module.c#168 fn int RM_StringToDouble(const RedisModuleString *str, double *d) { L3013-3019 // Convert the string into a double, storing it at `*d`.
+redis/src/module.c#169 fn int RM_StringToLongDouble(const RedisModuleString *str, long double *ld) { L3021-3027 // Convert the string into a long double, storing it at `*ld`.
+redis/src/module.c#170 fn int RM_StringToStreamID(const RedisModuleString *str, RedisModuleStreamID *id) { L3029-3043 // Convert the string into a stream ID, storing it at `*id`.
+redis/src/module.c#171 fn int RM_StringCompare(const RedisModuleString *a, const RedisModuleString *b) { L3045-3050 // Compare two string objects, returning -1, 0 or 1 respectively if a < b, a == b, a > b.
+redis/src/module.c#172 fn RedisModuleString *moduleAssertUnsharedString(RedisModuleString *str) { L3052-3073 // Return the (possibly modified in encoding) input 'str' object if the string is unshared, otherwise NULL is returned.
+redis/src/module.c#173 fn int RM_StringAppendBuffer(RedisModuleCtx *ctx, RedisModuleString *str, const char *buf, size_t len) { L3075-3084 // Append the specified buffer to the string 'str'.
+redis/src/module.c#174 fn void RM_TrimStringAllocation(RedisModuleString *str) { L3086-3112 // Trim possible excess memory allocated for a RedisModuleString.
+redis/src/module.c#175 comment /* -------------------------------------------------------------------------- L3114-3136
+redis/src/module.c#176 fn int RM_WrongArity(RedisModuleCtx *ctx) { L3138-3148 // Send an error about the number of arguments given to the command, citing the command name in the error message.
+redis/src/module.c#177 fn client *moduleGetReplyClient(RedisModuleCtx *ctx) { L3150-3178 // Return the client object the `RM_Reply*` functions should target.
+redis/src/module.c#178 fn int RM_ReplyWithLongLong(RedisModuleCtx *ctx, long long ll) { L3180-3187 // Send an integer reply to the client, with the specified `long long` value.
+redis/src/module.c#179 fn int RM_ReplyWithError(RedisModuleCtx *ctx, const char *err) { L3189-3208 // Reply with the error 'err'.
+redis/src/module.c#180 fn int RM_ReplyWithErrorFormat(RedisModuleCtx *ctx, const char *fmt, ...) { L3210-3240 // Reply with the error create from a printf format and arguments.
+redis/src/module.c#181 fn int RM_ReplyWithSimpleString(RedisModuleCtx *ctx, const char *msg) { L3242-3252 // Reply with a simple string (`+...
+redis/src/module.c#182 code #define COLLECTION_REPLY_ARRAY 1 L3254-3257
+redis/src/module.c#183 fn int moduleReplyWithCollection(RedisModuleCtx *ctx, long len, int type) { L3259-3303
+redis/src/module.c#184 fn int RM_ReplyWithArray(RedisModuleCtx *ctx, long len) { L3305-3316 // Reply with an array type of 'len' elements.
+redis/src/module.c#185 fn int RM_ReplyWithMap(RedisModuleCtx *ctx, long len) { L3318-3333 // Reply with a RESP3 Map type of 'len' pairs.
+redis/src/module.c#186 fn int RM_ReplyWithSet(RedisModuleCtx *ctx, long len) { L3335-3350 // Reply with a RESP3 Set type of 'len' elements.
+redis/src/module.c#187 fn int RM_ReplyWithAttribute(RedisModuleCtx *ctx, long len) { L3353-3368 // Add attributes (metadata) to the reply.
+redis/src/module.c#188 fn int RM_ReplyWithNullArray(RedisModuleCtx *ctx) { L3370-3383 // Reply to the client with a null array, simply null in RESP3, null array in RESP2.
+redis/src/module.c#189 fn int RM_ReplyWithEmptyArray(RedisModuleCtx *ctx) { L3385-3393 // Reply to the client with an empty array.
+redis/src/module.c#190 fn void moduleReplySetCollectionLength(RedisModuleCtx *ctx, long len, int type) { L3395-3427
+redis/src/module.c#191 fn void RM_ReplySetArrayLength(RedisModuleCtx *ctx, long len) { L3429-3457 // When RedisModule_ReplyWithArray() is used with the argument REDISMODULE_POSTPONED_LEN, because we don't know beforehand the number of items we are going to output as elements of the array, this function will take care to set the array length.
+redis/src/module.c#192 fn void RM_ReplySetMapLength(RedisModuleCtx *ctx, long len) { L3459-3465 // Very similar to RedisModule_ReplySetArrayLength except `len` should exactly half of the number of `ReplyWith*` functions called in the context of the map.
+redis/src/module.c#193 fn void RM_ReplySetSetLength(RedisModuleCtx *ctx, long len) { L3467-3471 // Very similar to RedisModule_ReplySetArrayLength Visit https://github.com/antirez/RESP3/blob/master/spec.md for more info about RESP3.
+redis/src/module.c#194 fn void RM_ReplySetAttributeLength(RedisModuleCtx *ctx, long len) { L3473-3480 // Very similar to RedisModule_ReplySetMapLength Visit https://github.com/antirez/RESP3/blob/master/spec.md for more info about RESP3.
+redis/src/module.c#195 fn int RM_ReplyWithStringBuffer(RedisModuleCtx *ctx, const char *buf, size_t len) { L3482-3490 // Reply with a bulk string, taking in input a C buffer pointer and length.
+redis/src/module.c#196 fn int RM_ReplyWithCString(RedisModuleCtx *ctx, const char *buf) { L3492-3501 // Reply with a bulk string, taking in input a C buffer pointer that is assumed to be null-terminated.
+redis/src/module.c#197 fn int RM_ReplyWithString(RedisModuleCtx *ctx, RedisModuleString *str) { L3503-3514 // Reply with a bulk string, taking in input a RedisModuleString object.
+redis/src/module.c#198 fn int RM_ReplyWithEmptyString(RedisModuleCtx *ctx) { L3516-3524 // Reply with an empty string.
+redis/src/module.c#199 fn int RM_ReplyWithVerbatimStringType(RedisModuleCtx *ctx, const char *buf, size_t len, const char *ext) { L3526-3535 // Reply with a binary safe string, which should not be escaped or filtered taking in input a C buffer pointer, length and a 3 character type/extension.
+redis/src/module.c#200 fn int RM_ReplyWithVerbatimString(RedisModuleCtx *ctx, const char *buf, size_t len) { L3537-3543 // Reply with a binary safe string, which should not be escaped or filtered taking in input a C buffer pointer and length.
+redis/src/module.c#201 fn int RM_ReplyWithNull(RedisModuleCtx *ctx) { L3545-3553 // Reply to the client with a NULL.
+redis/src/module.c#202 fn int RM_ReplyWithBool(RedisModuleCtx *ctx, int b) { L3555-3567 // Reply with a RESP3 Boolean type.
+redis/src/module.c#203 fn int RM_ReplyWithCallReply(RedisModuleCtx *ctx, RedisModuleCallReply *reply) { L3569-3603 // Reply exactly what a Redis command returned us with RedisModule_Call().
+redis/src/module.c#204 fn int RM_ResetReplyBuffer(RedisModuleCtx *buffer) { L3605-3630 // Discard all replies accumulated in a context created by RedisModule_CreateReplyBufferContext(), leaving it empty and reusable.
+redis/src/module.c#205 fn int RM_ReplyWithBufferedReply(RedisModuleCtx *ctx, RedisModuleCtx *buffer) { L3632-3680 // Append the replies accumulated in a context created by RedisModule_CreateReplyBufferContext() to the reply target of `ctx`.
+redis/src/module.c#206 fn int RM_ReplyWithDouble(RedisModuleCtx *ctx, double d) { L3682-3699 // Reply with a RESP3 Double type.
+redis/src/module.c#207 fn int RM_ReplyWithBigNumber(RedisModuleCtx *ctx, const char *bignum, size_t len) { L3701-3714 // Reply with a RESP3 BigNumber type.
+redis/src/module.c#208 fn int RM_ReplyWithLongDouble(RedisModuleCtx *ctx, long double ld) { L3716-3729 // Send a string reply obtained converting the long double 'ld' into a bulk string.
+redis/src/module.c#209 comment /* -------------------------------------------------------------------------- L3731-3733
+redis/src/module.c#210 fn int RM_Replicate(RedisModuleCtx *ctx, const char *cmdname, const char *fmt, ...) { L3735-3798 // Replicate the specified command and arguments to slaves and AOF, as effect of execution of the calling command implementation.
+redis/src/module.c#211 fn int RM_ReplicateVerbatim(RedisModuleCtx *ctx) { L3800-3820 // This function will replicate the command exactly as it was invoked by the client.
+redis/src/module.c#212 comment /* -------------------------------------------------------------------------- L3822-3824
+redis/src/module.c#213 fn unsigned long long RM_GetClientId(RedisModuleCtx *ctx) { L3826-3848 // Return the ID of the current client calling the currently active module command.
+redis/src/module.c#214 fn RedisModuleString *RM_GetClientUserNameById(RedisModuleCtx *ctx, uint64_t id) { L3850-3870 // Return the ACL user name used by the client with the specified client ID.
+redis/src/module.c#215 comment /* This is a helper for RM_GetClientInfoById() and other functions: given L3872-3876
+redis/src/module.c#216 fn int modulePopulateClientInfoStructure(void *ci, client *client, int structver) { L3878-3903
+redis/src/module.c#217 fn int modulePopulateReplicationInfoStructure(void *ri, int structver) { L3905-3924 // This is a helper for moduleFireServerEvent() and other functions: It populates the replication info structure with the appropriate fields depending on the version provided.
+redis/src/module.c#218 fn int RM_GetClientInfoById(void *ci, uint64_t id) { L3926-3976 // Return information about the client with the specified ID (that was previously obtained via the RedisModule_GetClientId() API).
+redis/src/module.c#219 fn RedisModuleString *RM_GetClientNameById(RedisModuleCtx *ctx, uint64_t id) { L3978-3989 // Returns the name of the client connection with the given ID.
+redis/src/module.c#220 fn int RM_SetClientNameById(uint64_t id, RedisModuleString *name) { L3991-4010 // Sets the name of the client with the given ID.
+redis/src/module.c#221 fn int RM_PublishMessage(RedisModuleCtx *ctx, RedisModuleString *channel, RedisModuleString *message) { L4012-4016 // Publish a message to subscribers (see PUBLISH command).
+redis/src/module.c#222 fn int RM_PublishMessageShard(RedisModuleCtx *ctx, RedisModuleString *channel, RedisModuleString *message) { L4018-4022 // Publish a message to shard-subscribers (see SPUBLISH command).
+redis/src/module.c#223 fn int RM_GetSelectedDb(RedisModuleCtx *ctx) { L4024-4027 // Return the currently selected DB.
+redis/src/module.c#224 fn int RM_GetContextFlags(RedisModuleCtx *ctx) { L4030-4204 // Return the current context's flags.
+  redis/src/module.c#225 part 1/2 /* Return the current context's flags. The flags provide information on the L4030-4117
+  redis/src/module.c#226 part 2/2 } L4118-4204
+redis/src/module.c#227 fn int RM_AvoidReplicaTraffic(void) { L4206-4228 // Returns true if a client sent the CLIENT PAUSE command to the server or if Redis Cluster does a manual failover, pausing the clients.
+redis/src/module.c#228 fn int RM_SelectDb(RedisModuleCtx *ctx, int newid) { L4230-4243 // Change the currently selected DB.
+redis/src/module.c#229 fn int RM_KeyExists(RedisModuleCtx *ctx, robj *keyname) { L4245-4254 // Check if a key exists, without affecting its last access time.
+redis/src/module.c#230 fn static void moduleInitKey(RedisModuleKey *kp, RedisModuleCtx *ctx, robj *keyname, kvobj *kv, int mode){ L4256-4266 // Initialize a RedisModuleKey struct
+redis/src/module.c#231 fn static void moduleInitKeyTypeSpecific(RedisModuleKey *key) { L4268-4274 // Initialize the type-specific part of the key.
+redis/src/module.c#232 fn RedisModuleKey *RM_OpenKey(RedisModuleCtx *ctx, robj *keyname, int mode) { L4276-4324 // Return a handle representing a Redis key, so that it is possible to call other APIs with the key handle as argument to perform operations on the key.
+redis/src/module.c#233 fn int RM_GetOpenKeyModesAll(void) { L4326-4341 // Returns the full OpenKey modes mask, using the return value the module can check if a certain set of OpenKey modes are supported by the redis server version in use.
+redis/src/module.c#234 fn static void moduleCloseKey(RedisModuleKey *key) { L4343-4363 // Destroy a RedisModuleKey struct (freeing is the responsibility of the caller).
+redis/src/module.c#235 fn void RM_CloseKey(RedisModuleKey *key) { L4365-4371 // Close a key handle.
+redis/src/module.c#236 fn int RM_KeyType(RedisModuleKey *key) { L4373-4394 // Return the type of the key.
+redis/src/module.c#237 fn size_t RM_ValueLength(RedisModuleKey *key) { L4396-4404 // Return the length of the value associated with the key.
+redis/src/module.c#238 fn int RM_DeleteKey(RedisModuleKey *key) { L4406-4417 // If the key is open for writing, remove it, and setup the key to accept new writes as an empty key (that will be created on demand).
+redis/src/module.c#239 fn int RM_UnlinkKey(RedisModuleKey *key) { L4419-4431 // If the key is open for writing, unlink it (that is delete it in a non-blocking way, not reclaiming memory immediately) and setup the key to accept new writes as an empty key (that will be created on demand).
+redis/src/module.c#240 fn mstime_t RM_GetExpire(RedisModuleKey *key) { L4433-4442 // Return the key expire value, as milliseconds of remaining TTL.
+redis/src/module.c#241 fn int RM_SetExpire(RedisModuleKey *key, mstime_t expire) { L4444-4464 // Set a new expire for the key.
+redis/src/module.c#242 fn mstime_t RM_GetAbsExpire(RedisModuleKey *key) { L4466-4474 // Return the key expire value, as absolute Unix timestamp.
+redis/src/module.c#243 fn int RM_SetAbsExpire(RedisModuleKey *key, mstime_t expire) { L4476-4494 // Set a new expire for the key.
+redis/src/module.c#244 fn RedisModuleKeyMetaClassId RM_CreateKeyMetaClass(RedisModuleCtx *ctx, L4496-4735 // Register a new key metadata class exported by the module.
+  redis/src/module.c#245 struct struct KeyMetaConfAllVersions { L4690-4708 // This structure supposed to evolve over time and defines the superset of all module type methods supported across different Redis module API versions
+redis/src/module.c#246 fn int RM_ReleaseKeyMetaClass(RedisModuleKeyMetaClassId id) { L4737-4740 // Release a class by its ID.
+redis/src/module.c#247 fn int RM_SetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t metadata) { L4742-4757 // Set metadata of class id on an opened key.
+redis/src/module.c#248 fn int RM_GetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t *metadata) { L4759-4768 // Get metadata of class id from an opened key.
+redis/src/module.c#249 fn void RM_ResetDataset(int restart_aof, int async) { L4770-4778 // Performs similar operation to FLUSHALL, and optionally start a new AOF file (if enabled) If restart_aof is true, you must make sure the command that triggered this call is not propagated to the AOF file.
+redis/src/module.c#250 fn unsigned long long RM_DbSize(RedisModuleCtx *ctx) { L4780-4783 // Returns the number of keys in the current db.
+redis/src/module.c#251 fn RedisModuleString *RM_RandomKey(RedisModuleCtx *ctx) { L4785-4790 // Returns a name of a random key, or NULL if current db is empty.
+redis/src/module.c#252 fn const RedisModuleString *RM_GetKeyNameFromOptCtx(RedisModuleKeyOptCtx *ctx) { L4792-4795 // Returns the name of the key currently being processed.
+redis/src/module.c#253 fn const RedisModuleString *RM_GetToKeyNameFromOptCtx(RedisModuleKeyOptCtx *ctx) { L4797-4800 // Returns the name of the target key currently being processed.
+redis/src/module.c#254 fn int RM_GetDbIdFromOptCtx(RedisModuleKeyOptCtx *ctx) { L4802-4805 // Returns the dbid currently being processed.
+redis/src/module.c#255 fn int RM_GetToDbIdFromOptCtx(RedisModuleKeyOptCtx *ctx) { L4807-4810 // Returns the target dbid currently being processed.
+redis/src/module.c#256 comment /* -------------------------------------------------------------------------- L4811-4815
+redis/src/module.c#257 fn int RM_StringSet(RedisModuleKey *key, RedisModuleString *str) { L4817-4829 // If the key is open for writing, set the specified string 'str' as the value of the key, deleting the old value if any.
+redis/src/module.c#258 fn char *RM_StringDMA(RedisModuleKey *key, size_t *len, int mode) { L4831-4880 // Prepare the key associated string value for DMA access, and returns a pointer and size (by reference), that the user can use to read or modify the string in-place accessing it directly via pointer.
+redis/src/module.c#259 fn int RM_StringTruncate(RedisModuleKey *key, size_t newlen) { L4882-4929 // If the key is open for writing and is of string type, resize it, padding with zero bytes if the new length is greater than the old one.
+redis/src/module.c#260 comment /* -------------------------------------------------------------------------- L4931-4957
+redis/src/module.c#261 fn int moduleListIteratorSeek(RedisModuleKey *key, long index, int mode) { L4959-5005 // Seeks the key's internal list iterator to the given index.
+redis/src/module.c#262 fn int RM_ListPush(RedisModuleKey *key, int where, RedisModuleString *ele) { L5007-5050 // Push an element into a list, on head or tail depending on 'where' argument (REDISMODULE_LIST_HEAD or REDISMODULE_LIST_TAIL).
+redis/src/module.c#263 fn RedisModuleString *RM_ListPop(RedisModuleKey *key, int where) { L5052-5096 // Pop an element from the list, and returns it as a module string object that the user should be free with RM_FreeString() or by enabling automatic memory.
+redis/src/module.c#264 fn RedisModuleString *RM_ListGet(RedisModuleKey *key, long index) { L5098-5125 // Returns the element at index `index` in the list stored at `key`, like the LINDEX command.
+redis/src/module.c#265 fn int RM_ListSet(RedisModuleKey *key, long index, RedisModuleString *value) { L5127-5168 // Replaces the element at index `index` in the list stored at `key`.
+redis/src/module.c#266 fn int RM_ListInsert(RedisModuleKey *key, long index, RedisModuleString *value) { L5170-5225 // Inserts an element at the given index.
+redis/src/module.c#267 fn int RM_ListDelete(RedisModuleKey *key, long index) { L5227-5276 // Removes an element at the given index.
+redis/src/module.c#268 comment /* -------------------------------------------------------------------------- L5278-5282
+redis/src/module.c#269 fn int moduleZsetAddFlagsToCoreFlags(int flags) { L5284-5293 // Conversion from/to public flags of the Modules API and our private flags, so that we have everything decoupled.
+redis/src/module.c#270 fn int moduleZsetAddFlagsFromCoreFlags(int flags) { L5295-5302 // See previous function comment.
+redis/src/module.c#271 fn int RM_ZsetAdd(RedisModuleKey *key, double score, RedisModuleString *ele, int *flagsptr) { L5304-5358 // Add a new element into a sorted set, with the specified 'score'.
+redis/src/module.c#272 fn int RM_ZsetIncrby(RedisModuleKey *key, double score, RedisModuleString *ele, int *flagsptr, double *newscore) { L5360-5398 // This function works exactly like RM_ZsetAdd(), but instead of setting a new score, the score of the existing element is incremented, or if the element does not already exist, it is added assuming the old score was zero.
+redis/src/module.c#273 fn int RM_ZsetRem(RedisModuleKey *key, RedisModuleString *ele, int *deleted) { L5400-5441 // Remove the specified element from the sorted set.
+redis/src/module.c#274 fn int RM_ZsetScore(RedisModuleKey *key, RedisModuleString *ele, double *score) { L5443-5456 // On success retrieve the double score associated at the sorted set element 'ele' and returns REDISMODULE_OK.
+redis/src/module.c#275 comment /* -------------------------------------------------------------------------- L5458-5460
+redis/src/module.c#276 fn void zsetKeyReset(RedisModuleKey *key) { L5462-5466
+redis/src/module.c#277 fn static int moduleZsetBtreeElementAtRank(RedisModuleKey *key, L5468-5478 // Read one B+ tree member by rank.
+redis/src/module.c#278 fn void RM_ZsetRangeStop(RedisModuleKey *key) { L5480-5490 // Stop a sorted set iteration.
+redis/src/module.c#279 fn int RM_ZsetRangeEndReached(RedisModuleKey *key) { L5492-5496 // Return the "End of range" flag value to signal the end of the iteration.
+redis/src/module.c#280 fn int zsetInitScoreRange(RedisModuleKey *key, double min, double max, int minex, int maxex, int first) { L5498-5545 // Helper function for RM_ZsetFirstInScoreRange() and RM_ZsetLastInScoreRange().
+redis/src/module.c#281 fn int RM_ZsetFirstInScoreRange(RedisModuleKey *key, double min, double max, int minex, int maxex) { L5547-5564 // Setup a sorted set iterator seeking the first element in the specified range.
+redis/src/module.c#282 fn int RM_ZsetLastInScoreRange(RedisModuleKey *key, double min, double max, int minex, int maxex) { L5566-5570 // Exactly like RedisModule_ZsetFirstInScoreRange() but the last element of the range is selected for the start of the iteration instead.
+redis/src/module.c#283 fn int zsetInitLexRange(RedisModuleKey *key, RedisModuleString *min, RedisModuleString *max, int first) { L5572-5625 // Helper function for RM_ZsetFirstInLexRange() and RM_ZsetLastInLexRange().
+redis/src/module.c#284 fn int RM_ZsetFirstInLexRange(RedisModuleKey *key, RedisModuleString *min, RedisModuleString *max) { L5627-5641 // Setup a sorted set iterator seeking the first element in the specified lexicographical range.
+redis/src/module.c#285 fn int RM_ZsetLastInLexRange(RedisModuleKey *key, RedisModuleString *min, RedisModuleString *max) { L5643-5647 // Exactly like RedisModule_ZsetFirstInLexRange() but the last element of the range is selected for the start of the iteration instead.
+redis/src/module.c#286 fn RedisModuleString *RM_ZsetRangeCurrentElement(RedisModuleKey *key, double *score) { L5649-5687 // Return the current sorted set element of an active sorted set iterator or NULL if the range specified in the iterator does not include any element.
+redis/src/module.c#287 fn int RM_ZsetRangeNext(RedisModuleKey *key) { L5689-5770 // Go to the next element of the sorted set iterator.
+redis/src/module.c#288 fn int RM_ZsetRangePrev(RedisModuleKey *key) { L5772-5854 // Go to the previous element of the sorted set iterator.
+redis/src/module.c#289 comment /* -------------------------------------------------------------------------- L5856-5860
+redis/src/module.c#290 fn int RM_HashSet(RedisModuleKey *key, int flags, ...) { L5862-6030 // Set the field of the specified hash field to the specified value.
+  redis/src/module.c#291 part 1/2 /* Set the field of the specified hash field to the specified value. L5862-5946
+  redis/src/module.c#292 part 2/2 int64_t oldlen = (int64_t) getObjectLength(key->kv); L5947-6030
+redis/src/module.c#293 fn int RM_HashGet(RedisModuleKey *key, int flags, ...) { L6032-6151 // Get fields from a hash value.
+redis/src/module.c#294 fn mstime_t RM_HashFieldMinExpire(RedisModuleKey *key) { L6153-6168 // Retrieves the minimum expiration time of fields in a hash.
+redis/src/module.c#295 comment /* -------------------------------------------------------------------------- L6170-6185
+redis/src/module.c#296 fn int RM_StreamAdd(RedisModuleKey *key, int flags, RedisModuleStreamID *id, RedisModuleString **argv, long numfields) { L6187-6275 // Adds an entry to a stream.
+redis/src/module.c#297 fn int RM_StreamDelete(RedisModuleKey *key, RedisModuleStreamID *id) { L6277-6320 // Deletes an entry from a stream.
+redis/src/module.c#298 fn int RM_StreamIteratorStart(RedisModuleKey *key, int flags, RedisModuleStreamID *start, RedisModuleStreamID *end) { L6322-6408 // Sets up a stream iterator.
+redis/src/module.c#299 fn int RM_StreamIteratorStop(RedisModuleKey *key) { L6410-6437 // Stops a stream iterator created using RedisModule_StreamIteratorStart() and reclaims its memory.
+redis/src/module.c#300 fn int RM_StreamIteratorNextID(RedisModuleKey *key, RedisModuleStreamID *id, long *numfields) { L6439-6493 // Finds the next stream entry and returns its stream ID and the number of fields.
+redis/src/module.c#301 fn int RM_StreamIteratorNextField(RedisModuleKey *key, RedisModuleString **field_ptr, RedisModuleString **value_ptr) { L6495-6548 // Retrieves the next field of the current stream ID and its corresponding value in a stream iteration.
+redis/src/module.c#302 fn int RM_StreamIteratorDelete(RedisModuleKey *key) { L6550-6590 // Deletes the current stream entry while iterating.
+redis/src/module.c#303 fn long long RM_StreamTrimByLength(RedisModuleKey *key, int flags, long long length) { L6592-6627 // Trim a stream by length, similar to XTRIM with MAXLEN.
+redis/src/module.c#304 fn long long RM_StreamTrimByID(RedisModuleKey *key, int flags, RedisModuleStreamID *id) { L6629-6665 // Trim a stream by ID, similar to XTRIM with MINID.
+redis/src/module.c#305 comment /* -------------------------------------------------------------------------- L6667-6671
+redis/src/module.c#306 code void moduleParseCallReply_Int(RedisModuleCallReply *reply); L6674-6677
+redis/src/module.c#307 fn void RM_FreeCallReply(RedisModuleCallReply *reply) { L6682-6702 // Free a Call reply and all the nested replies it contains if it's an array.
+redis/src/module.c#308 fn int RM_CallReplyType(RedisModuleCallReply *reply) { L6704-6722 // Return the reply type as one of the following: REDISMODULE_REPLY_UNKNOWN REDISMODULE_REPLY_STRING REDISMODULE_REPLY_ERROR REDISMODULE_REPLY_INTEGER REDISMODULE_REPLY_ARRAY REDISMODULE_REPLY_NULL REDISMODULE_REPLY_MAP REDISMODULE_REPLY_SET REDISMODULE_REPLY_BOOL REDISMODULE_REPLY_DOUBLE REDISMODULE_REPLY_BIG_NUMBER REDISMODULE_REPLY_VERBATIM_STRING REDISMODULE_REPLY_ATTRIBUTE REDISMODULE_REPLY_PROMISE
+redis/src/module.c#309 fn size_t RM_CallReplyLength(RedisModuleCallReply *reply) { L6724-6727 // Return the reply type length, where applicable.
+redis/src/module.c#310 fn RedisModuleCallReply *RM_CallReplyArrayElement(RedisModuleCallReply *reply, size_t idx) { L6729-6733 // Return the 'idx'-th nested call reply element of an array reply, or NULL if the reply type is wrong or the index is out of range.
+redis/src/module.c#311 fn long long RM_CallReplyInteger(RedisModuleCallReply *reply) { L6735-6738 // Return the `long long` of an integer reply.
+redis/src/module.c#312 fn double RM_CallReplyDouble(RedisModuleCallReply *reply) { L6740-6743 // Return the double value of a double reply.
+redis/src/module.c#313 fn const char *RM_CallReplyBigNumber(RedisModuleCallReply *reply, size_t *len) { L6745-6748 // Return the big number value of a big number reply.
+redis/src/module.c#314 fn const char *RM_CallReplyVerbatim(RedisModuleCallReply *reply, size_t *len, const char **format) { L6750-6754 // Return the value of a verbatim string reply, An optional output argument can be given to get verbatim reply format.
+redis/src/module.c#315 fn int RM_CallReplyBool(RedisModuleCallReply *reply) { L6756-6759 // Return the Boolean value of a Boolean reply.
+redis/src/module.c#316 fn RedisModuleCallReply *RM_CallReplySetElement(RedisModuleCallReply *reply, size_t idx) { L6761-6765 // Return the 'idx'-th nested call reply element of a set reply, or NULL if the reply type is wrong or the index is out of range.
+redis/src/module.c#317 fn int RM_CallReplyMapElement(RedisModuleCallReply *reply, size_t idx, RedisModuleCallReply **key, RedisModuleCallReply **val) { L6767-6780 // Retrieve the 'idx'-th key and value of a map reply.
+redis/src/module.c#318 fn RedisModuleCallReply *RM_CallReplyAttribute(RedisModuleCallReply *reply) { L6782-6785 // Return the attribute of the given reply, or NULL if no attribute exists.
+redis/src/module.c#319 fn int RM_CallReplyAttributeElement(RedisModuleCallReply *reply, size_t idx, RedisModuleCallReply **key, RedisModuleCallReply **val) { L6787-6800 // Retrieve the 'idx'-th key and value of an attribute reply.
+redis/src/module.c#320 fn void RM_CallReplyPromiseSetUnblockHandler(RedisModuleCallReply *reply, RedisModuleOnUnblocked on_unblock, void *private_data) { L6802-6808 // Set unblock handler (callback and private data) on the given promise RedisModuleCallReply.
+redis/src/module.c#321 fn int RM_CallReplyPromiseAbort(RedisModuleCallReply *reply, void **private_data) { L6810-6833 // Abort the execution of a given promise RedisModuleCallReply.
+redis/src/module.c#322 fn const char *RM_CallReplyStringPtr(RedisModuleCallReply *reply, size_t *len) { L6835-6840 // Return the pointer and length of a string or error reply.
+redis/src/module.c#323 fn RedisModuleString *RM_CreateStringFromCallReply(RedisModuleCallReply *reply) { L6842-6861 // Return a new string object from a call reply of type string, error or integer.
+redis/src/module.c#324 fn void RM_SetContextUser(RedisModuleCtx *ctx, const RedisModuleUser *user) { L6863-6866 // Modifies the user that RM_Call will use (e.g.
+redis/src/module.c#325 fn const RedisModuleUser *RM_GetContextUser(RedisModuleCtx *ctx) { L6868-6873 // Returns the user associated with the context via RM_SetContextUser.
+redis/src/module.c#326 fn robj **moduleCreateArgvFromUserFormat(const char *cmdname, const char *fmt, int *argcp, int *flags, va_list ap) { L6875-6979 // Returns an array of robj pointers, by parsing the format specifier "fmt" as described for the RM_Call(), RM_Replicate() and other module APIs.
+redis/src/module.c#327 fn RedisModuleCallReply *RM_Call(RedisModuleCtx *ctx, const char *cmdname, const char *fmt, ...) { L6981-7432 // Exported API to call any Redis command from modules.
+  redis/src/module.c#328 part 1/4 /* Exported API to call any Redis command from modules. L6981-7093
+  redis/src/module.c#329 part 2/4 RedisModuleCallReply *reply = NULL; L7094-7206
+  redis/src/module.c#330 part 3/4 if (error_as_call_replies) L7207-7319
+  redis/src/module.c#331 part 4/4 * and master commands. */ L7320-7432
+redis/src/module.c#332 fn const char *RM_CallReplyProto(RedisModuleCallReply *reply, size_t *len) { L7434-7438 // Return a pointer, and a length, to the protocol returned by the command that returned the reply object.
+redis/src/module.c#333 comment /* -------------------------------------------------------------------------- L7440-7448
+redis/src/module.c#334 comment /* Turn a 9 chars name in the specified charset and a 10 bit encver into L7450-7471
+redis/src/module.c#335 code const char *ModuleTypeNameCharSet = L7473-7476
+redis/src/module.c#336 fn uint64_t moduleTypeEncodeId(const char *name, int encver) { L7478-7494
+redis/src/module.c#337 fn moduleType *moduleTypeLookupModuleByNameInternal(const char *name, int ignore_case) { L7496-7522 // Search, in the list of exported data types of all the modules registered, a type with the same name as the one given.
+redis/src/module.c#338 fn moduleType *moduleTypeLookupModuleByName(const char *name) { L7523-7526 // Search all registered modules by name, and name is case sensitive
+redis/src/module.c#339 fn moduleType *moduleTypeLookupModuleByNameIgnoreCase(const char *name) { L7528-7531 // Search all registered modules by name, but case insensitive
+redis/src/module.c#340 code /* Lookup a module by ID, with caching. This function is used during RDB L7533-7536
+redis/src/module.c#341 fn moduleType *moduleTypeLookupModuleByID(uint64_t id) { L7538-7579
+redis/src/module.c#342 fn void moduleTypeNameByID(char *name, uint64_t moduleid) { L7581-7595 // Turn an (unresolved) module ID into a type name, to show the user an error when RDB files contain module data we can't load.
+redis/src/module.c#343 fn const char *moduleTypeModuleName(moduleType *mt) { L7597-7601 // Return the name of the module that owns the specified moduleType.
+redis/src/module.c#344 fn const char *moduleNameFromCommand(struct redisCommand *cmd) { L7603-7609 // Return the module name from a module command
+redis/src/module.c#345 fn robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj *value) { L7611-7634 // Create a copy of a module type value using the copy callback.
+redis/src/module.c#346 fn moduleType *RM_CreateDataType(RedisModuleCtx *ctx, const char *name, int encver, void *typemethods_ptr) { L7636-7829 // Register a new data type exported by the module.
+  redis/src/module.c#347 struct struct typemethods { L7767-7795
+redis/src/module.c#348 fn int RM_ModuleTypeSetValue(RedisModuleKey *key, moduleType *mt, void *value) { L7831-7845 // If the key is open for writing, set the specified module type object as the value of the key, deleting the old value if any.
+redis/src/module.c#349 fn moduleType *RM_ModuleTypeGetType(RedisModuleKey *key) { L7847-7858 // Assuming RedisModule_KeyType() returned REDISMODULE_KEYTYPE_MODULE on the key, returns the module type pointer of the value stored at key.
+redis/src/module.c#350 fn void *RM_ModuleTypeGetValue(RedisModuleKey *key) { L7860-7872 // Assuming RedisModule_KeyType() returned REDISMODULE_KEYTYPE_MODULE on the key, returns the module type low-level value stored at key, as it was set by the user via RedisModule_ModuleTypeSetValue().
+redis/src/module.c#351 comment /* -------------------------------------------------------------------------- L7874-7876
+redis/src/module.c#352 fn void moduleRDBLoadError(RedisModuleIO *io) { L7878-7895 // Called when there is a load error in the context of a module.
+redis/src/module.c#353 fn int moduleAllDatatypesHandleErrors(void) { L7897-7916 // Returns 0 if there's at least one registered data type that did not declare REDISMODULE_OPTIONS_HANDLE_IO_ERRORS, in which case diskless loading should be avoided since it could cause data loss.
+redis/src/module.c#354 fn int moduleAllModulesHandleReplAsyncLoad(void) { L7918-7935 // Returns 0 if module did not declare REDISMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD, in which case diskless async loading should be avoided because module doesn't know there can be traffic during database full resynchronization.
+redis/src/module.c#355 fn int RM_IsIOError(RedisModuleIO *io) { L7937-7942 // Returns true if any previous IO API failed.
+redis/src/module.c#356 fn static int flushRedisModuleIOBuffer(RedisModuleIO *io) { L7944-7955
+redis/src/module.c#357 fn void RM_SaveUnsigned(RedisModuleIO *io, uint64_t value) { L7957-7975 // Save an unsigned 64 bit value into the RDB file.
+redis/src/module.c#358 fn uint64_t RM_LoadUnsigned(RedisModuleIO *io) { L7977-7992 // Load an unsigned 64 bit value from the RDB file.
+redis/src/module.c#359 fn void RM_SaveSigned(RedisModuleIO *io, int64_t value) { L7994-7999 // Like RedisModule_SaveUnsigned() but for signed 64 bit values.
+redis/src/module.c#360 fn int64_t RM_LoadSigned(RedisModuleIO *io) { L8001-8006 // Like RedisModule_LoadUnsigned() but for signed 64 bit values.
+redis/src/module.c#361 fn void RM_SaveString(RedisModuleIO *io, RedisModuleString *s) { L8008-8029 // In the context of the rdb_save method of a module type, saves a string into the RDB file taking as input a RedisModuleString.
+redis/src/module.c#362 fn void RM_SaveStringBuffer(RedisModuleIO *io, const char *str, size_t len) { L8031-8048 // Like RedisModule_SaveString() but takes a raw C pointer and length as input.
+redis/src/module.c#363 fn void *moduleLoadString(RedisModuleIO *io, int plain, size_t *lenptr) { L8050-8063 // Implements RM_LoadString() and RM_LoadStringBuffer()
+redis/src/module.c#364 fn RedisModuleString *RM_LoadString(RedisModuleIO *io) { L8065-8076 // In the context of the rdb_load method of a module data type, loads a string from the RDB file, that was previously saved with RedisModule_SaveString() functions family.
+redis/src/module.c#365 fn char *RM_LoadStringBuffer(RedisModuleIO *io, size_t *lenptr) { L8078-8087 // Like RedisModule_LoadString() but returns a heap allocated string that was allocated with RedisModule_Alloc(), and can be resized or freed with RedisModule_Realloc() or RedisModule_Free().
+redis/src/module.c#366 fn void RM_SaveDouble(RedisModuleIO *io, double value) { L8089-8107 // In the context of the rdb_save method of a module data type, saves a double value to the RDB file.
+redis/src/module.c#367 fn double RM_LoadDouble(RedisModuleIO *io) { L8109-8123 // In the context of the rdb_save method of a module data type, loads back the double value saved by RedisModule_SaveDouble().
+redis/src/module.c#368 fn void RM_SaveFloat(RedisModuleIO *io, float value) { L8125-8143 // In the context of the rdb_save method of a module data type, saves a float value to the RDB file.
+redis/src/module.c#369 fn float RM_LoadFloat(RedisModuleIO *io) { L8145-8159 // In the context of the rdb_save method of a module data type, loads back the float value saved by RedisModule_SaveFloat().
+redis/src/module.c#370 fn void RM_SaveLongDouble(RedisModuleIO *io, long double value) { L8161-8171 // In the context of the rdb_save method of a module data type, saves a long double value to the RDB file.
+redis/src/module.c#371 fn long double RM_LoadLongDouble(RedisModuleIO *io) { L8173-8184 // In the context of the rdb_save method of a module data type, loads back the long double value saved by RedisModule_SaveLongDouble().
+redis/src/module.c#372 fn ssize_t rdbSaveModulesAux(rio *rdb, int when) { L8186-8215 // Iterate over modules, and trigger rdb aux saving for the ones modules types who asked for it.
+redis/src/module.c#373 comment /* -------------------------------------------------------------------------- L8217-8219
+redis/src/module.c#374 fn void RM_DigestAddStringBuffer(RedisModuleDigest *md, const char *ele, size_t len) { L8221-8261 // Add a new element to the digest.
+redis/src/module.c#375 fn void RM_DigestAddLongLong(RedisModuleDigest *md, long long ll) { L8263-8269 // Like `RedisModule_DigestAddStringBuffer()` but takes a `long long` as input that gets converted into a string before adding it to the digest.
+redis/src/module.c#376 fn void RM_DigestEndSequence(RedisModuleDigest *md) { L8271-8275 // See the documentation for `RedisModule_DigestAddElement()`.
+redis/src/module.c#377 fn void *RM_LoadDataTypeFromStringEncver(const RedisModuleString *str, const moduleType *mt, int encver) { L8277-8309 // Decode a serialized representation of a module data type 'mt', in a specific encoding version 'encver' from string 'str' and return a newly allocated value, or NULL if decoding failed.
+redis/src/module.c#378 fn void *RM_LoadDataTypeFromString(const RedisModuleString *str, const moduleType *mt) { L8311-8316 // Similar to RM_LoadDataTypeFromStringEncver, original version of the API, kept for backward compatibility.
+redis/src/module.c#379 fn RedisModuleString *RM_SaveDataTypeToString(RedisModuleCtx *ctx, void *data, const moduleType *mt) { L8318-8345 // Encode a module data type 'mt' value 'data' into serialized form, and return it as a newly allocated RedisModuleString.
+redis/src/module.c#380 fn const RedisModuleString *RM_GetKeyNameFromDigest(RedisModuleDigest *dig) { L8347-8350 // Returns the name of the key currently being processed.
+redis/src/module.c#381 fn int RM_GetDbIdFromDigest(RedisModuleDigest *dig) { L8352-8355 // Returns the database id of the key currently being processed.
+redis/src/module.c#382 comment /* -------------------------------------------------------------------------- L8356-8358
+redis/src/module.c#383 fn void RM_EmitAOF(RedisModuleIO *io, const char *cmdname, const char *fmt, ...) { L8360-8409 // Emits a command into the AOF during the AOF rewriting process.
+redis/src/module.c#384 comment /* -------------------------------------------------------------------------- L8411-8413
+redis/src/module.c#385 fn RedisModuleCtx *RM_GetContextFromIO(RedisModuleIO *io) { L8415-8420
+redis/src/module.c#386 fn const RedisModuleString *RM_GetKeyNameFromIO(RedisModuleIO *io) { L8422-8427 // Returns the name of the key currently being processed.
+redis/src/module.c#387 fn const RedisModuleString *RM_GetKeyNameFromModuleKey(RedisModuleKey *key) { L8429-8432 // Returns a RedisModuleString with the name of the key from RedisModuleKey.
+redis/src/module.c#388 fn int RM_GetDbIdFromModuleKey(RedisModuleKey *key) { L8434-8437 // Returns a database id of the key from RedisModuleKey.
+redis/src/module.c#389 fn int RM_GetDbIdFromIO(RedisModuleIO *io) { L8439-8444 // Returns the database id of the key currently being processed.
+redis/src/module.c#390 comment /* -------------------------------------------------------------------------- L8446-8448
+redis/src/module.c#391 fn void moduleLogRaw(RedisModule *module, const char *levelstr, const char *fmt, va_list ap) { L8450-8472 // This is the low level function implementing both: RM_Log() RM_LogIOError()
+redis/src/module.c#392 fn void RM_Log(RedisModuleCtx *ctx, const char *levelstr, const char *fmt, ...) { L8474-8497 // Produces a log message to the standard Redis log, the format accepts printf-alike specifiers, while level is a string describing the log level to use when emitting the log, and must be one of the following: "debug" (`REDISMODULE_LOGLEVEL_DEBUG`) "verbose" (`REDISMODULE_LOGLEVEL_VERBOSE`) "notice" (`REDISMODULE_LOGLEVEL_NOTICE`) "warning" (`REDISMODULE_LOGLEVEL_WARNING`) If the specified log level is invalid, verbose is used by default.
+redis/src/module.c#393 fn void RM_LogIOError(RedisModuleIO *io, const char *levelstr, const char *fmt, ...) { L8499-8509 // Log errors from RDB / AOF serialization callbacks.
+redis/src/module.c#394 fn void RM__Assert(const char *estr, const char *file, int line) { L8511-8521 // Redis-like assert function.
+redis/src/module.c#395 fn void RM_LatencyAddSample(const char *event, mstime_t latency) { L8523-8529 // Allows adding event to the latency monitor to be observed by the LATENCY command.
+redis/src/module.c#396 comment /* -------------------------------------------------------------------------- L8531-8536
+redis/src/module.c#397 fn int isModuleClientUnblocked(client *c) { L8538-8543 // Returns 1 if the client already in the moduleUnblocked list, 0 otherwise.
+redis/src/module.c#398 fn void unblockClientFromModule(client *c) { L8545-8592 // This is called from blocked.c in order to unblock a client: may be called for multiple reasons while the client is in the middle of being blocked because the client is terminated, but is also called for cleanup when a client is unblocked in a clean way after replaying.
+redis/src/module.c#399 fn RedisModuleBlockedClient *moduleBlockClient(RedisModuleCtx *ctx, RedisModuleCmdFunc reply_callback, L8594-8681 // Block a client in the context of a module: this function implements both RM_BlockClient() and RM_BlockClientOnKeys() depending on the fact the keys are passed or not.
+redis/src/module.c#400 fn void RM_RegisterAuthCallback(RedisModuleCtx *ctx, RedisModuleAuthCallback cb) { L8683-8741 // This API registers a callback to execute in addition to normal password based authentication.
+redis/src/module.c#401 fn static void moduleFreeBlockedClient(RedisModuleBlockedClient *bc) { L8743-8746
+redis/src/module.c#402 fn void moduleInvokeFreePrivDataCallback(client *c, RedisModuleBlockedClient *bc) { L8748-8759 // Helper function to invoke the free private data callback of a Module blocked client.
+redis/src/module.c#403 fn void moduleFreeAuthBlockedClient(client *c) { L8761-8772 // Auth handles survive unblock processing until AUTH is retried.
+redis/src/module.c#404 fn void moduleUnregisterAuthCBs(RedisModule *module) { L8774-8786 // Unregisters all the module auth callbacks that have been registered by this Module.
+redis/src/module.c#405 fn int attemptNextAuthCb(client *c, robj *username, robj *password, robj **err) { L8788-8817 // Search for & attempt next module auth callback after skipping the ones already attempted.
+redis/src/module.c#406 fn int attemptBlockedAuthReplyCallback(client *c, robj *username, robj *password, robj **err) { L8819-8844 // Helper function to handle a reprocessed unblocked auth client.
+redis/src/module.c#407 fn int checkModuleAuthentication(client *c, robj *username, robj *password, robj **err) { L8846-8877 // Helper function to attempt Module based authentication through module auth callbacks.
+redis/src/module.c#408 fn int moduleTryServeClientBlockedOnKey(client *c, robj *key) { L8879-8905 // This function is called from module.c in order to check if a module blocked for BLOCKED_MODULE and subtype 'on keys' (bc->blocked_on_keys true) can really be unblocked, since the module was able to serve the client.
+redis/src/module.c#409 fn RedisModuleBlockedClient *RM_BlockClient(RedisModuleCtx *ctx, RedisModuleCmdFunc reply_callback, L8907-8950 // Block a client in the context of a blocking command, returning a handle which will be used, later, in order to unblock the client with a call to RedisModule_UnblockClient().
+redis/src/module.c#410 fn RedisModuleBlockedClient *RM_BlockClientOnAuth(RedisModuleCtx *ctx, RedisModuleAuthCallback reply_callback, L8952-8967 // Block the current client for module authentication in the background.
+redis/src/module.c#411 fn void *RM_BlockClientGetPrivateData(RedisModuleBlockedClient *blocked_client) { L8969-8972 // Get the private data that was previusely set on a blocked client
+redis/src/module.c#412 fn void RM_BlockClientSetPrivateData(RedisModuleBlockedClient *blocked_client, void *private_data) { L8974-8977 // Set private data on a blocked client
+redis/src/module.c#413 fn RedisModuleBlockedClient *RM_BlockClientOnKeys(RedisModuleCtx *ctx, RedisModuleCmdFunc reply_callback, L8979-9041 // This call is similar to RedisModule_BlockClient(), however in this case we don't just block the client, but also ask Redis to unblock it automatically once certain keys become "ready", that is, contain more data.
+redis/src/module.c#414 fn RedisModuleBlockedClient *RM_BlockClientOnKeysWithFlags(RedisModuleCtx *ctx, RedisModuleCmdFunc reply_callback, L9043-9057 // Same as RedisModule_BlockClientOnKeys, but can take REDISMODULE_BLOCK_* flags Can be either REDISMODULE_BLOCK_UNBLOCK_DEFAULT, which means default behavior (same as calling RedisModule_BlockClientOnKeys) The flags is a bit mask of these: `REDISMODULE_BLOCK_UNBLOCK_DELETED`: The clients should to be awakened in case any of `keys` are deleted.
+redis/src/module.c#415 fn void RM_SignalKeyAsReady(RedisModuleCtx *ctx, RedisModuleString *key) { L9059-9064 // This function is used in order to potentially unblock a client blocked on keys with RedisModule_BlockClientOnKeys().
+redis/src/module.c#416 fn int moduleUnblockClientByHandle(RedisModuleBlockedClient *bc, void *privdata) { L9066-9079 // Implements RM_UnblockClient() and moduleUnblockClient().
+redis/src/module.c#417 fn void moduleUnblockClient(client *c) { L9081-9086 // This API is used by the Redis core to unblock a client that was blocked by a module.
+redis/src/module.c#418 fn int moduleClientIsBlockedOnKeys(client *c) { L9088-9093 // Return true if the client 'c' was blocked by a module using RM_BlockClientOnKeys().
+redis/src/module.c#419 fn int RM_UnblockClient(RedisModuleBlockedClient *bc, void *privdata) { L9095-9125 // Unblock a client blocked by `RedisModule_BlockedClient`.
+redis/src/module.c#420 fn int RM_AbortBlock(RedisModuleBlockedClient *bc) { L9127-9134 // Abort a blocked client blocking operation: the client will be unblocked without firing any callback.
+redis/src/module.c#421 fn void RM_SetDisconnectCallback(RedisModuleBlockedClient *bc, RedisModuleDisconnectFunc callback) { L9136-9154 // Set a callback that will be called if a blocked client disconnects before the module has a chance to call RedisModule_UnblockClient() Usually what you want to do there, is to cleanup your module state so that you can call RedisModule_UnblockClient() safely, otherwise the client will remain blocked forever if the timeout is large.
+redis/src/module.c#422 fn void moduleHandleBlockedClients(void) { L9156-9264 // This function will check the moduleUnblockedClients queue in order to call the reply callback and really unblock the client.
+redis/src/module.c#423 fn int moduleBlockedClientMayTimeout(client *c) { L9266-9275 // Check if the specified client can be safely timed out using moduleBlockedClientTimedOut().
+redis/src/module.c#424 fn void moduleBlockedClientTimedOut(client *c) { L9277-9310 // Called when our client timed out.
+redis/src/module.c#425 fn int RM_IsBlockedReplyRequest(RedisModuleCtx *ctx) { L9312-9316 // Return non-zero if a module command was called in order to fill the reply for a blocked client.
+redis/src/module.c#426 fn int RM_IsBlockedTimeoutRequest(RedisModuleCtx *ctx) { L9318-9322 // Return non-zero if a module command was called in order to fill the reply for a blocked client that timed out.
+redis/src/module.c#427 fn void *RM_GetBlockedClientPrivateData(RedisModuleCtx *ctx) { L9324-9327 // Get the private data set by RedisModule_UnblockClient()
+redis/src/module.c#428 fn RedisModuleString *RM_GetBlockedClientReadyKey(RedisModuleCtx *ctx) { L9329-9333 // Get the key that is ready when the reply callback is called in the context of a client blocked by RedisModule_BlockClientOnKeys().
+redis/src/module.c#429 fn RedisModuleBlockedClient *RM_GetBlockedClientHandle(RedisModuleCtx *ctx) { L9335-9341 // Get the blocked client associated with a given context.
+redis/src/module.c#430 fn int RM_BlockedClientDisconnected(RedisModuleCtx *ctx) { L9343-9348 // Return true if when the free callback of a blocked client is called, the reason for the client to be unblocked is that it disconnected while it was blocked.
+redis/src/module.c#431 comment /* -------------------------------------------------------------------------- L9350-9352
+redis/src/module.c#432 fn RedisModuleCtx *RM_GetThreadSafeContext(RedisModuleBlockedClient *bc) { L9354-9405 // Return a context which can be used inside threads to make Redis context calls with certain modules APIs.
+redis/src/module.c#433 fn RedisModuleCtx *RM_CreateReplyBufferContext(RedisModuleCtx *ctx) { L9407-9437 // Create an empty, module-owned reply buffer using the reply protocol of `ctx`.
+redis/src/module.c#434 fn RedisModuleCtx *RM_GetDetachedThreadSafeContext(RedisModuleCtx *ctx) { L9439-9451 // Return a detached thread safe context that is not associated with any specific blocked client, but is associated with the module's context.
+redis/src/module.c#435 fn void RM_FreeThreadSafeContext(RedisModuleCtx *ctx) { L9453-9466 // Release a thread safe context or an owned reply buffer.
+redis/src/module.c#436 fn void moduleGILAfterLock(void) { L9468-9475
+redis/src/module.c#437 fn void RM_ThreadSafeContextLock(RedisModuleCtx *ctx) { L9477-9484 // Acquire the server lock before executing a thread safe API call.
+redis/src/module.c#438 fn int RM_ThreadSafeContextTryLock(RedisModuleCtx *ctx) { L9486-9502 // Similar to RM_ThreadSafeContextLock but this function would not block if the server lock is already acquired.
+redis/src/module.c#439 fn void moduleGILBeforeUnlock(RedisModuleCtx *ctx) { L9504-9514
+redis/src/module.c#440 fn void RM_ThreadSafeContextUnlock(RedisModuleCtx *ctx) { L9516-9521 // Release the server lock after a thread safe API call was executed.
+redis/src/module.c#441 code /* Set on a thread while it holds the module GIL. */ L9523-9524
+redis/src/module.c#442 fn int moduleThreadHoldsGIL(void) { L9526-9529 // True if the calling thread currently holds the module GIL.
+redis/src/module.c#443 fn void moduleAcquireGIL(void) { L9531-9534
+redis/src/module.c#444 fn int moduleTryAcquireGIL(void) { L9536-9540
+redis/src/module.c#445 fn void moduleReleaseGIL(void) { L9542-9545
+redis/src/module.c#446 comment /* -------------------------------------------------------------------------- L9548-9550
+redis/src/module.c#447 fn int RM_SubscribeToKeyspaceEvents(RedisModuleCtx *ctx, int types, RedisModuleNotificationFunc callback) { L9552-9649 // Subscribe to keyspace notifications.
+redis/src/module.c#448 fn int RM_UnsubscribeFromKeyspaceEvents(RedisModuleCtx *ctx, int types, RedisModuleNotificationFunc callback) { L9651-9682 // RM_UnsubscribeFromKeyspaceEvents - Unregister a module's callback from keyspace notifications for specific event types.
+redis/src/module.c#449 fn int RM_SubscribeToKeyspaceEventsWithSubkeys(RedisModuleCtx *ctx, int types, int flags, RedisModuleNotificationWithSubkeysFunc callback) { L9684-9729 // Subscribe to keyspace notifications with subkey information.
+redis/src/module.c#450 fn int RM_UnsubscribeFromKeyspaceEventsWithSubkeys(RedisModuleCtx *ctx, int types, int flags, RedisModuleNotificationWithSubkeysFunc callback) { L9731-9765 // Unregister a module's callback from keyspace notifications with subkeys for specific event types.
+redis/src/module.c#451 fn int moduleHasSubscribersForKeyspaceEvent(int type) { L9767-9770 // Check any subscriber for event.
+redis/src/module.c#452 fn int moduleHasSubscribersForKeyspaceEventWithSubkeys(int type) { L9772-9775 // Check any subscriber for event with subkeys.
+redis/src/module.c#453 fn static void executePostExecUnitJob(RedisModulePostExecUnitJob *job) { L9777-9798 // Run a single queued post-notification job and free it (including the job's owned key reference for per-key jobs).
+redis/src/module.c#454 fn void firePostExecutionUnitJobs(void) { L9800-9816
+redis/src/module.c#455 fn void firePerKeyJobsBetweenSubcommands(void) { L9818-9846 // Fire the per-key jobs (those with a bound key), draining them from the shared queue and leaving regular jobs for the end-of-execution-unit drain in firePostExecutionUnitJobs.
+redis/src/module.c#456 fn int RM_AddPostNotificationJob(RedisModuleCtx *ctx, RedisModulePostNotifyJobFunc callback, void *privdata, void (*free_privdata)(void*)) { L9848-9879 // When running inside a key space notification callback, it is dangerous and highly discouraged to perform any write operation (See `RM_SubscribeToKeyspaceEvents`).
+redis/src/module.c#457 fn int RM_AddPostNotificationJobForKey(RedisModuleCtx *ctx, RedisModulePostNotifyJobPerKeyFunc callback, RedisModuleString *key, void *privdata, void (*free_privdata)(void*)) { L9881-9962 // Sibling of `RM_AddPostNotificationJob` that fires per-key.
+redis/src/module.c#458 fn int RM_GetNotifyKeyspaceEvents(void) { L9964-9968 // Get the configured bitmap of notify-keyspace-events (Could be used for additional filtering in RedisModuleNotificationFunc)
+redis/src/module.c#459 fn static int keyedPostNotifBlocksNotification(RedisModuleCtx *ctx) { L9970-9984 // Enforce the per-key post-notification contract on the notification path: a per-key callback (registered via RM_AddPostNotificationJobForKey) MUST NOT fire keyspace notifications
+redis/src/module.c#460 fn int RM_NotifyKeyspaceEvent(RedisModuleCtx *ctx, int type, const char *event, RedisModuleString *key) { L9986-9994 // Expose notifyKeyspaceEvent to modules
+redis/src/module.c#461 fn int RM_NotifyKeyspaceEventWithSubkeys(RedisModuleCtx *ctx, int type, const char *event, L9996-10012 // Like RM_NotifyKeyspaceEvent, but also triggers subkey-level notifications when subkeys are provided.
+redis/src/module.c#462 fn void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid, L10014-10095 // Dispatcher for keyspace notifications to module subscriber functions.
+redis/src/module.c#463 fn void moduleUnsubscribeNotifications(RedisModule *module) { L10097-10110 // Unsubscribe any notification subscribers this module has upon unloading
+redis/src/module.c#464 fn void moduleUnregisterPostNotificationJobs(RedisModule *module) { L10112-10126 // Drop any post-notification jobs still queued for this module upon unloading.
+redis/src/module.c#465 comment /* -------------------------------------------------------------------------- L10128-10130
+redis/src/module.c#466 code /* The Cluster message callback function pointer type. */ L10132-10133
+redis/src/module.c#467 struct typedef struct moduleClusterReceiver { L10135-10143 // This structure identifies a registered caller: it must match a given module ID, for a given message type.
+redis/src/module.c#468 struct typedef struct moduleClusterNodeInfo { L10145-10150
+redis/src/module.c#469 code /* We have an array of message types: each bucket is a linked list of L10152-10154
+redis/src/module.c#470 fn void moduleCallClusterReceivers(const char *sender_id, uint64_t module_id, uint8_t type, const unsigned char *payload, uint32_t len) { L10156-10169 // Dispatch the message to the right module receiver.
+redis/src/module.c#471 fn void RM_RegisterClusterMessageReceiver(RedisModuleCtx *ctx, uint8_t type, RedisModuleClusterMessageReceiver callback) { L10171-10211 // Register a callback receiver for cluster messages of type 'type'.
+redis/src/module.c#472 fn int RM_SendClusterMessage(RedisModuleCtx *ctx, const char *target_id, uint8_t type, const char *msg, uint32_t len) { L10213-10227 // Send a message to all the nodes in the cluster if `target` is NULL, otherwise at the specified target, which is a REDISMODULE_NODE_ID_LEN bytes node ID, as returned by the receiver callback or by the nodes iteration functions.
+redis/src/module.c#473 fn char **RM_GetClusterNodesList(RedisModuleCtx *ctx, size_t *numnodes) { L10229-10256 // Return an array of string pointers, each string pointer points to a cluster node ID of exactly REDISMODULE_NODE_ID_LEN bytes (without any null term).
+redis/src/module.c#474 fn void RM_FreeClusterNodesList(char **ids) { L10258-10263 // Free the node list obtained with RedisModule_GetClusterNodesList.
+redis/src/module.c#475 fn const char *RM_GetMyClusterID(void) { L10265-10270 // Return this node ID (REDISMODULE_CLUSTER_ID_LEN bytes) or NULL if the cluster is disabled.
+redis/src/module.c#476 fn size_t RM_GetClusterSize(void) { L10272-10279 // Return the number of nodes in the cluster, regardless of their state (handshake, noaddress, ...) so that the number of active nodes may actually be smaller, but not greater than this number.
+redis/src/module.c#477 fn int RM_GetClusterNodeInfo(RedisModuleCtx *ctx, const char *id, char *ip, char *master_id, int *port, int *flags) { L10281-10337 // Populate the specified info for the node having as ID the specified 'id', then returns REDISMODULE_OK.
+redis/src/module.c#478 fn RedisModuleSlotRangeArray *RM_GetClusterNodeSlotRanges(RedisModuleCtx *ctx, const char *nodeid) { L10339-10359 // Returns the slot ranges owned by the cluster node identified by `nodeid`.
+redis/src/module.c#479 fn void RM_SetClusterFlags(RedisModuleCtx *ctx, uint64_t flags) { L10361-10386 // Set Redis Cluster flags in order to change the normal behavior of Redis Cluster, especially with the goal of disabling certain functions.
+redis/src/module.c#480 fn int RM_ClusterDisableTrim(RedisModuleCtx *ctx) { L10388-10407 // RM_ClusterDisableTrim allows a module to temporarily prevent slot trimming after a slot migration.
+redis/src/module.c#481 fn int RM_ClusterEnableTrim(RedisModuleCtx *ctx) { L10409-10417 // Enable automatic slot trimming.
+redis/src/module.c#482 fn unsigned int RM_ClusterKeySlot(RedisModuleString *key) { L10419-10423 // Returns the cluster slot of a key, similar to the `CLUSTER KEYSLOT` command.
+redis/src/module.c#483 fn unsigned int RM_ClusterKeySlotC(const char *keystr, size_t keylen) { L10425-10430 // Like `RM_ClusterKeySlot`, but gets a char pointer and a length.
+redis/src/module.c#484 fn const char *RM_ClusterCanonicalKeyNameInSlot(unsigned int slot) { L10432-10437 // Returns a short string that can be used as a key or as a hash tag in a key, such that the key maps to the given cluster slot.
+redis/src/module.c#485 fn int RM_ClusterCanAccessKeysInSlot(int slot) { L10439-10453 // Returns 1 if keys in the specified slot can be accessed by this node, 0 otherwise.
+redis/src/module.c#486 fn int RM_ClusterPropagateForSlotMigration(RedisModuleCtx *ctx, const char *cmdname, const char *fmt, ...) { L10455-10517 // Propagate commands along with slot migration.
+redis/src/module.c#487 fn RedisModuleSlotRangeArray *RM_ClusterGetLocalSlotRanges(RedisModuleCtx *ctx) { L10519-10531 // Returns the locally owned slot ranges for the node.
+redis/src/module.c#488 fn void RM_ClusterFreeSlotRanges(RedisModuleCtx *ctx, RedisModuleSlotRangeArray *slots) { L10533-10538 // Frees a slot range array returned by RM_ClusterGetLocalSlotRanges().
+redis/src/module.c#489 comment /* -------------------------------------------------------------------------- L10540-10557
+redis/src/module.c#490 code /* The radix tree of all timers, sorted by their monotonic expiration time in L10559-10562
+redis/src/module.c#491 code typedef void (*RedisModuleTimerProc)(RedisModuleCtx *ctx, void *data); L10564-10564
+redis/src/module.c#492 struct typedef struct RedisModuleTimer { L10566-10572 // The timer descriptor, stored as value in the radix tree.
+redis/src/module.c#493 fn int moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *clientData) { L10574-10620 // This is the timer handler that is called by the main event loop.
+redis/src/module.c#494 fn RedisModuleTimerID RM_CreateTimer(RedisModuleCtx *ctx, mstime_t period, RedisModuleTimerProc callback, void *data) { L10622-10678 // Create a new timer that will fire after `period` milliseconds, and will call the specified function using `data` as argument.
+redis/src/module.c#495 fn int RM_StopTimer(RedisModuleCtx *ctx, RedisModuleTimerID id, void **data) { L10680-10695 // Stop a timer, returns REDISMODULE_OK if the timer was found, belonged to the calling module, and was stopped, otherwise REDISMODULE_ERR is returned.
+redis/src/module.c#496 fn int RM_GetTimerInfo(RedisModuleCtx *ctx, RedisModuleTimerID id, uint64_t *remaining, void **data) { L10697-10717 // Obtain information about a timer: its remaining time before firing (in milliseconds), and the private data pointer associated with the timer.
+redis/src/module.c#497 fn int moduleHoldsTimer(struct RedisModule *module) { L10719-10735 // Query timers to see if any timer belongs to the module.
+redis/src/module.c#498 comment /* -------------------------------------------------------------------------- L10737-10739
+redis/src/module.c#499 struct typedef struct EventLoopData { L10741-10745
+redis/src/module.c#500 struct typedef struct EventLoopOneShot { L10747-10750
+redis/src/module.c#501 code list *moduleEventLoopOneShots; L10752-10753
+redis/src/module.c#502 fn static int eventLoopToAeMask(int mask) { L10755-10762
+redis/src/module.c#503 fn static int eventLoopFromAeMask(int ae_mask) { L10764-10771
+redis/src/module.c#504 fn static void eventLoopCbReadable(struct aeEventLoop *ae, int fd, void *user_data, int ae_mask) { L10773-10777
+redis/src/module.c#505 fn static void eventLoopCbWritable(struct aeEventLoop *ae, int fd, void *user_data, int ae_mask) { L10779-10783
+redis/src/module.c#506 fn int RM_EventLoopAdd(int fd, int mask, RedisModuleEventLoopFunc func, void *user_data) { L10785-10858 // Add a pipe / socket event to the event loop.
+redis/src/module.c#507 fn int RM_EventLoopDel(int fd, int mask) { L10860-10895 // Delete a pipe / socket event from the event loop.
+redis/src/module.c#508 fn int RM_EventLoopAddOneShot(RedisModuleEventLoopOneShotFunc func, void *user_data) { L10897-10922 // This function can be called from other threads to trigger callback on Redis main thread.
+redis/src/module.c#509 fn static void eventLoopHandleOneShotEvents(void) { L10924-10943 // This function will check the moduleEventLoopOneShots queue in order to call the callback for the registered oneshot events.
+redis/src/module.c#510 comment /* -------------------------------------------------------------------------- L10945-10949
+redis/src/module.c#511 fn void moduleNotifyUserChanged(client *c) { L10951-10968 // This function is called when a client's user has changed and invokes the client's user changed callback if it was set.
+redis/src/module.c#512 fn void revokeClientAuthentication(client *c) { L10970-10979
+redis/src/module.c#513 fn static void moduleFreeAuthenticatedClients(RedisModule *module) { L10981-10997 // Cleanup all clients that have been authenticated with this module.
+redis/src/module.c#514 fn RedisModuleUser *RM_CreateModuleUser(const char *name) { L10999-11028 // Creates a Redis ACL user that the module can use to authenticate a client.
+redis/src/module.c#515 fn int RM_FreeModuleUser(RedisModuleUser *user) { L11030-11037 // Frees a given user and disconnects all of the clients that have been authenticated with it.
+redis/src/module.c#516 fn RedisModuleString *RM_GetUserUsername(RedisModuleCtx *ctx, const RedisModuleUser *user) { L11039-11048 // Return the username of the given RedisModuleUser as a RedisModuleString.
+redis/src/module.c#517 fn int RM_SetModuleUserACL(RedisModuleUser *user, const char* acl) { L11050-11059 // Sets the permissions of a user created through the redis module interface.
+redis/src/module.c#518 fn int RM_SetModuleUserACLString(RedisModuleCtx *ctx, RedisModuleUser *user, const char *acl, RedisModuleString **error) { L11061-11090 // Sets the permission of a user with a complete ACL string, such as one would use on the redis ACL SETUSER command line API.
+redis/src/module.c#519 fn RedisModuleString *RM_GetModuleUserACLString(RedisModuleUser *user) { L11092-11099 // Get the ACL string for a given user Returns a RedisModuleString
+redis/src/module.c#520 fn RedisModuleString *RM_GetCurrentUserName(RedisModuleCtx *ctx) { L11101-11115 // Retrieve the user name of the client connection behind the current context.
+redis/src/module.c#521 fn RedisModuleUser *RM_GetModuleUserFromUserName(RedisModuleString *name) { L11117-11139 // A RedisModuleUser can be used to check if command, key or channel can be executed or accessed according to the ACLs rules associated with that user.
+redis/src/module.c#522 fn int RM_ACLCheckCommandPermissions(RedisModuleUser *user, RedisModuleString **argv, int argc) { L11141-11171 // Checks if the command can be executed by the user, according to the ACLs associated with it.
+redis/src/module.c#523 fn int RM_ACLCheckKeyPermissions(RedisModuleUser *user, RedisModuleString *key, int flags) { L11173-11206 // Check if the key can be accessed by the user according to the ACLs attached to the user and the flags representing the key access.
+redis/src/module.c#524 fn int RM_ACLCheckKeyPrefixPermissions(RedisModuleUser *user, RedisModuleString *prefix, int flags) { L11208-11245 // Check if the user can access keys matching the given key prefix according to the ACLs attached to the user and the flags representing key access.
+redis/src/module.c#525 fn int RM_ACLCheckChannelPermissions(RedisModuleUser *user, RedisModuleString *ch, int flags) { L11247-11278 // Check if the pubsub channel can be accessed by the user based off of the given access flags.
+redis/src/module.c#526 fn int moduleGetACLLogEntryReason(RedisModuleACLLogEntryReason reason) { L11280-11291 // Helper function to map a RedisModuleACLLogEntryReason to ACL Log entry reason.
+redis/src/module.c#527 fn int RM_ACLAddLogEntry(RedisModuleCtx *ctx, RedisModuleUser *user, RedisModuleString *object, RedisModuleACLLogEntryReason reason) { L11293-11302 // Adds a new entry in the ACL log.
+redis/src/module.c#528 fn int RM_ACLAddLogEntryByUserName(RedisModuleCtx *ctx, RedisModuleString *username, RedisModuleString *object, RedisModuleACLLogEntryReason reason) { L11304-11313 // Adds a new entry in the ACL log with the `username` RedisModuleString provided.
+redis/src/module.c#529 fn static int authenticateClientWithUser(RedisModuleCtx *ctx, user *user, RedisModuleUserChangedFunc callback, void *privdata, uint64_t *client_id) { L11315-11365 // Authenticate the client associated with the context with the provided user.
+redis/src/module.c#530 fn int RM_AuthenticateClientWithUser(RedisModuleCtx *ctx, RedisModuleUser *module_user, RedisModuleUserChangedFunc callback, void *privdata, uint64_t *client_id) { L11368-11375 // Authenticate the current context's user with the provided redis acl user.
+redis/src/module.c#531 fn int RM_AuthenticateClientWithACLUser(RedisModuleCtx *ctx, const char *name, size_t len, RedisModuleUserChangedFunc callback, void *privdata, uint64_t *client_id) { L11377-11389 // Authenticate the current context's user with the provided redis acl user.
+redis/src/module.c#532 fn int RM_DeauthenticateAndCloseClient(RedisModuleCtx *ctx, uint64_t client_id) { L11391-11411 // Deauthenticate and close the client.
+redis/src/module.c#533 fn int RM_RedactClientCommandArgument(RedisModuleCtx *ctx, int pos) { L11413-11429 // Redact the client command argument specified at the given position.
+redis/src/module.c#534 fn RedisModuleString *RM_GetClientCertificate(RedisModuleCtx *ctx, uint64_t client_id) { L11431-11454 // Return the X.509 client-side certificate used by the client to authenticate this connection.
+redis/src/module.c#535 comment /* -------------------------------------------------------------------------- L11456-11462
+redis/src/module.c#536 fn RedisModuleDict *RM_CreateDict(RedisModuleCtx *ctx) { L11464-11484 // Create a new dictionary.
+redis/src/module.c#537 fn void RM_FreeDict(RedisModuleCtx *ctx, RedisModuleDict *d) { L11486-11493 // Free a dictionary created with RM_CreateDict().
+redis/src/module.c#538 fn uint64_t RM_DictSize(RedisModuleDict *d) { L11495-11498 // Return the size of the dictionary (number of keys).
+redis/src/module.c#539 fn int RM_DictSetC(RedisModuleDict *d, void *key, size_t keylen, void *ptr) { L11500-11507 // Store the specified key into the dictionary, setting its value to the pointer 'ptr'.
+redis/src/module.c#540 fn int RM_DictReplaceC(RedisModuleDict *d, void *key, size_t keylen, void *ptr) { L11509-11514 // Like RedisModule_DictSetC() but will replace the key with the new value if the key already exists.
+redis/src/module.c#541 fn int RM_DictSet(RedisModuleDict *d, RedisModuleString *key, void *ptr) { L11516-11519 // Like RedisModule_DictSetC() but takes the key as a RedisModuleString.
+redis/src/module.c#542 fn int RM_DictReplace(RedisModuleDict *d, RedisModuleString *key, void *ptr) { L11521-11524 // Like RedisModule_DictReplaceC() but takes the key as a RedisModuleString.
+redis/src/module.c#543 fn void *RM_DictGetC(RedisModuleDict *d, void *key, size_t keylen, int *nokey) { L11526-11536 // Return the value stored at the specified key.
+redis/src/module.c#544 fn void *RM_DictGet(RedisModuleDict *d, RedisModuleString *key, int *nokey) { L11538-11541 // Like RedisModule_DictGetC() but takes the key as a RedisModuleString.
+redis/src/module.c#545 fn int RM_DictDelC(RedisModuleDict *d, void *key, size_t keylen, void *oldval) { L11543-11553 // Remove the specified key from the dictionary, returning REDISMODULE_OK if the key was found and deleted, or REDISMODULE_ERR if instead there was no such key in the dictionary.
+redis/src/module.c#546 fn int RM_DictDel(RedisModuleDict *d, RedisModuleString *key, void *oldval) { L11555-11558 // Like RedisModule_DictDelC() but gets the key as a RedisModuleString.
+redis/src/module.c#547 fn RedisModuleDictIter *RM_DictIteratorStartC(RedisModuleDict *d, const char *op, void *key, size_t keylen) { L11560-11586 // Return an iterator, setup in order to start iterating from the specified key by applying the operator 'op', which is just a string specifying the comparison operator to use in order to seek the first element.
+redis/src/module.c#548 fn RedisModuleDictIter *RM_DictIteratorStart(RedisModuleDict *d, const char *op, RedisModuleString *key) { L11588-11592 // Exactly like RedisModule_DictIteratorStartC, but the key is passed as a RedisModuleString.
+redis/src/module.c#549 fn void RM_DictIteratorStop(RedisModuleDictIter *di) { L11594-11599 // Release the iterator created with RedisModule_DictIteratorStart().
+redis/src/module.c#550 fn int RM_DictIteratorReseekC(RedisModuleDictIter *di, const char *op, void *key, size_t keylen) { L11601-11611 // After its creation with RedisModule_DictIteratorStart(), it is possible to change the currently selected element of the iterator by using this API call.
+redis/src/module.c#551 fn int RM_DictIteratorReseek(RedisModuleDictIter *di, const char *op, RedisModuleString *key) { L11613-11617 // Like RedisModule_DictIteratorReseekC() but takes the key as a RedisModuleString.
+redis/src/module.c#552 fn void *RM_DictNextC(RedisModuleDictIter *di, size_t *keylen, void **dataptr) { L11619-11649 // Return the current item of the dictionary iterator `di` and steps to the next element.
+redis/src/module.c#553 fn void *RM_DictPrevC(RedisModuleDictIter *di, size_t *keylen, void **dataptr) { L11651-11659 // This function is exactly like RedisModule_DictNext() but after returning the currently selected element in the iterator, it selects the previous element (lexicographically smaller) instead of the next one.
+redis/src/module.c#554 fn RedisModuleString *RM_DictNext(RedisModuleCtx *ctx, RedisModuleDictIter *di, void **dataptr) { L11661-11673 // Like RedisModuleNextC(), but instead of returning an internally allocated buffer and key length, it returns directly a module string object allocated in the specified context 'ctx' (that may be NULL exactly like for the main API RedisModule_CreateString).
+redis/src/module.c#555 fn RedisModuleString *RM_DictPrev(RedisModuleCtx *ctx, RedisModuleDictIter *di, void **dataptr) { L11675-11683 // Like RedisModule_DictNext() but after returning the currently selected element in the iterator, it selects the previous element (lexicographically smaller) instead of the next one.
+redis/src/module.c#556 fn int RM_DictCompareC(RedisModuleDictIter *di, const char *op, void *key, size_t keylen) { L11685-11701 // Compare the element currently pointed by the iterator to the specified element given by key/keylen, according to the operator 'op' (the set of valid operators are the same valid for RedisModule_DictIteratorStart).
+redis/src/module.c#557 fn int RM_DictCompare(RedisModuleDictIter *di, const char *op, RedisModuleString *key) { L11703-11709 // Like RedisModule_DictCompareC but gets the key to compare with the current iterator key as a RedisModuleString.
+redis/src/module.c#558 comment /* -------------------------------------------------------------------------- L11714-11716
+redis/src/module.c#559 code int RM_InfoEndDictField(RedisModuleInfoCtx *ctx); L11718-11718
+redis/src/module.c#560 fn int RM_InfoAddSection(RedisModuleInfoCtx *ctx, const char *name) { L11720-11751 // Used to start a new section, before adding any fields.
+redis/src/module.c#561 fn int RM_InfoBeginDictField(RedisModuleInfoCtx *ctx, const char *name) { L11753-11771 // Starts a dict field, similar to the ones in INFO KEYSPACE.
+redis/src/module.c#562 fn int RM_InfoEndDictField(RedisModuleInfoCtx *ctx) { L11773-11783 // Ends a dict field, see RedisModule_InfoBeginDictField
+redis/src/module.c#563 fn int RM_InfoAddFieldString(RedisModuleInfoCtx *ctx, const char *field, RedisModuleString *value) { L11785-11804 // Used by RedisModuleInfoFunc to add info fields.
+redis/src/module.c#564 fn int RM_InfoAddFieldCString(RedisModuleInfoCtx *ctx, const char *field, const char *value) { L11806-11823 // See RedisModule_InfoAddFieldString().
+redis/src/module.c#565 fn int RM_InfoAddFieldDouble(RedisModuleInfoCtx *ctx, const char *field, double value) { L11825-11842 // See RedisModule_InfoAddFieldString().
+redis/src/module.c#566 fn int RM_InfoAddFieldLongLong(RedisModuleInfoCtx *ctx, const char *field, long long value) { L11844-11861 // See RedisModule_InfoAddFieldString().
+redis/src/module.c#567 fn int RM_InfoAddFieldULongLong(RedisModuleInfoCtx *ctx, const char *field, unsigned long long value) { L11863-11880 // See RedisModule_InfoAddFieldString().
+redis/src/module.c#568 fn int RM_RegisterInfoFunc(RedisModuleCtx *ctx, RedisModuleInfoFunc cb) { L11882-11887 // Registers callback for the INFO command.
+redis/src/module.c#569 fn sds modulesCollectInfo(sds info, dict *sections_dict, int for_crash_report, int sections) { L11889-11908
+redis/src/module.c#570 fn RedisModuleServerInfoData *RM_GetServerInfo(RedisModuleCtx *ctx, const char *section) { L11910-11943 // Get information about the server similar to the one that returns from the INFO command.
+redis/src/module.c#571 fn void RM_FreeServerInfo(RedisModuleCtx *ctx, RedisModuleServerInfoData *data) { L11945-11952 // Free data created with RM_GetServerInfo().
+redis/src/module.c#572 fn RedisModuleString *RM_ServerInfoGetField(RedisModuleCtx *ctx, RedisModuleServerInfoData *data, const char* field) { L11954-11966 // Get the value of a field from data collected with RM_GetServerInfo().
+redis/src/module.c#573 fn const char *RM_ServerInfoGetFieldC(RedisModuleServerInfoData *data, const char* field) { L11968-11973 // Similar to RM_ServerInfoGetField, but returns a char* which should not be freed but the caller.
+redis/src/module.c#574 fn long long RM_ServerInfoGetFieldSigned(RedisModuleServerInfoData *data, const char* field, int *out_err) { L11975-11992 // Get the value of a field from data collected with RM_GetServerInfo().
+redis/src/module.c#575 fn unsigned long long RM_ServerInfoGetFieldUnsigned(RedisModuleServerInfoData *data, const char* field, int *out_err) { L11994-12011 // Get the value of a field from data collected with RM_GetServerInfo().
+redis/src/module.c#576 fn double RM_ServerInfoGetFieldDouble(RedisModuleServerInfoData *data, const char* field, int *out_err) { L12013-12030 // Get the value of a field from data collected with RM_GetServerInfo().
+redis/src/module.c#577 comment /* -------------------------------------------------------------------------- L12032-12034
+redis/src/module.c#578 fn void RM_GetRandomBytes(unsigned char *dst, size_t len) { L12036-12042 // Return random bytes using SHA1 in counter mode with a /dev/urandom initialized seed.
+redis/src/module.c#579 fn void RM_GetRandomHexChars(char *dst, size_t len) { L12044-12049 // Like RedisModule_GetRandomBytes() but instead of setting the string to random bytes the string is set to random characters in the in the hex charset [0-9a-f].
+redis/src/module.c#580 comment /* -------------------------------------------------------------------------- L12051-12053
+redis/src/module.c#581 fn int RM_ExportSharedAPI(RedisModuleCtx *ctx, const char *apiname, void *func) { L12055-12076 // This function is called by a module in order to export some API with a given name.
+redis/src/module.c#582 fn void *RM_GetSharedAPI(RedisModuleCtx *ctx, const char *apiname) { L12078-12120 // Request an exported API pointer.
+redis/src/module.c#583 fn int moduleUnregisterSharedAPI(RedisModule *module) { L12122-12144 // Remove all the APIs registered by the specified module.
+redis/src/module.c#584 fn int moduleUnregisterUsedAPI(RedisModule *module) { L12146-12165 // Remove the specified module as an user of APIs of ever other module.
+redis/src/module.c#585 fn int moduleUnregisterFilters(RedisModule *module) { L12167-12187 // Unregister all filters registered by a module.
+redis/src/module.c#586 comment /* -------------------------------------------------------------------------- L12189-12191
+redis/src/module.c#587 fn RedisModuleCommandFilter *RM_RegisterCommandFilter(RedisModuleCtx *ctx, RedisModuleCommandFilterFunc callback, int flags) { L12193-12253 // Register a new command filter function.
+redis/src/module.c#588 fn int RM_UnregisterCommandFilter(RedisModuleCtx *ctx, RedisModuleCommandFilter *filter) { L12255-12274 // Unregister a command filter.
+redis/src/module.c#589 fn void moduleCallCommandFilters(client *c) { L12276-12328
+redis/src/module.c#590 fn int RM_CommandFilterArgsCount(RedisModuleCommandFilterCtx *fctx) L12330-12336 // Return the number of arguments a filtered command has.
+redis/src/module.c#591 fn RedisModuleString *RM_CommandFilterArgGet(RedisModuleCommandFilterCtx *fctx, int pos) L12338-12345 // Return the specified command argument.
+redis/src/module.c#592 fn int RM_CommandFilterArgInsert(RedisModuleCommandFilterCtx *fctx, int pos, RedisModuleString *arg) L12347-12370 // Modify the filtered command by inserting a new argument at the specified position.
+redis/src/module.c#593 fn int RM_CommandFilterArgReplace(RedisModuleCommandFilterCtx *fctx, int pos, RedisModuleString *arg) L12372-12386 // Modify the filtered command by replacing an existing argument with a new one.
+redis/src/module.c#594 fn int RM_CommandFilterArgDelete(RedisModuleCommandFilterCtx *fctx, int pos) L12388-12404 // Modify the filtered command by deleting an argument at the specified position.
+redis/src/module.c#595 fn unsigned long long RM_CommandFilterGetClientId(RedisModuleCommandFilterCtx *fctx) { L12406-12409 // Get Client ID for client that issued the command we are filtering
+redis/src/module.c#596 fn size_t RM_MallocSize(void* ptr) { L12411-12419 // For a given pointer allocated via RedisModule_Alloc() or RedisModule_Realloc(), return the amount of memory allocated for it.
+redis/src/module.c#597 fn size_t RM_MallocUsableSize(void *ptr) { L12421-12428 // Similar to RM_MallocSize, the difference is that RM_MallocUsableSize returns the usable size of memory by the module.
+redis/src/module.c#598 fn size_t RM_MallocSizeString(RedisModuleString* str) { L12430-12435 // Same as RM_MallocSize, except it works on RedisModuleString pointers.
+redis/src/module.c#599 fn size_t RM_MallocSizeDict(RedisModuleDict* dict) { L12437-12443 // Same as RM_MallocSize, except it works on RedisModuleDict pointers.
+redis/src/module.c#600 fn float RM_GetUsedMemoryRatio(void){ L12445-12457 // Return the a number between 0 to 1 indicating the amount of memory currently used, relative to the Redis "maxmemory" configuration.
+redis/src/module.c#601 code /* Copy of server.maxmemory that other threads can read, since server.maxmemory L12459-12461
+redis/src/module.c#602 fn void moduleUpdateMaxmemorySnapshot(void) { L12463-12467 // Publish server.maxmemory for RM_GetUsedMemoryRatioEstimate().
+redis/src/module.c#603 fn float RM_GetUsedMemoryRatioEstimate(void) { L12469-12493 // Return a number between 0 and 1 indicating the amount of memory currently used, relative to the Redis "maxmemory" configuration, like RedisModule_GetUsedMemoryRatio(), with two differences: The used memory is the raw allocator total (INFO `used_memory`).
+redis/src/module.c#604 comment /* -------------------------------------------------------------------------- L12495-12497
+redis/src/module.c#605 code typedef void (*RedisModuleScanCB)(RedisModuleCtx *ctx, RedisModuleString *keyname, RedisModuleKey *key, void *privdata); L12499-12504
+redis/src/module.c#606 struct typedef struct RedisModuleScanCursor{ L12506-12509
+redis/src/module.c#607 fn static void moduleScanCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L12511-12526
+redis/src/module.c#608 fn RedisModuleScanCursor *RM_ScanCursorCreate(void) { L12528-12534 // Create a new cursor to be used with RedisModule_Scan
+redis/src/module.c#609 fn void RM_ScanCursorRestart(RedisModuleScanCursor *cursor) { L12536-12540 // Restart an existing cursor.
+redis/src/module.c#610 fn void RM_ScanCursorDestroy(RedisModuleScanCursor *cursor) { L12542-12545 // Destroy the cursor struct.
+redis/src/module.c#611 fn int RM_Scan(RedisModuleCtx *ctx, RedisModuleScanCursor *cursor, RedisModuleScanCB fn, void *privdata) { L12547-12617 // Scan API that allows a module to scan all the keys and value in the selected db.
+redis/src/module.c#612 code typedef void (*RedisModuleScanKeyCB)(RedisModuleKey *key, RedisModuleString *field, RedisModuleString *value, void *privdata); L12619-12624
+redis/src/module.c#613 code typedef struct { L12626-12629
+redis/src/module.c#614 code typedef struct { L12631-12635
+redis/src/module.c#615 fn static void moduleBtreeScanCollect(void *privdata, const unsigned char *ele, L12637-12652 // B+ tree leaves may move if module code changes the sorted set.
+redis/src/module.c#616 fn static void moduleScanKeyCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L12654-12693
+redis/src/module.c#617 fn int RM_ScanKey(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleScanKeyCB fn, void *privdata) { L12695-12885 // Scan api that allows a module to scan the elements in a hash, set or sorted set key Callback for scan implementation.
+  redis/src/module.c#618 part 1/2 /* Scan api that allows a module to scan the elements in a hash, set or sorted set key L12695-12790
+  redis/src/module.c#619 part 2/2 sds field_sds = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_KEY); L12791-12885
+redis/src/module.c#620 comment /* -------------------------------------------------------------------------- L12887-12889
+redis/src/module.c#621 fn int RM_Fork(RedisModuleForkDoneHandler cb, void *user_data) { L12891-12917 // Create a background child process with the current frozen snapshot of the main process where you can do some processing in the background without affecting / freezing the traffic and no need for threads and GIL locking.
+redis/src/module.c#622 fn void RM_SendChildHeartbeat(double progress) { L12919-12925 // The module is advised to call this function from the fork child once in a while, so that it can report progress and COW memory to the parent which will be reported in INFO.
+redis/src/module.c#623 fn int RM_ExitFromChild(int retcode) { L12927-12934 // Call from the child process when you want to terminate it.
+redis/src/module.c#624 fn int TerminateModuleForkChild(int child_pid, int wait) { L12936-12956 // Kill the active module forked child, if there is one active and the pid matches, and returns C_OK.
+redis/src/module.c#625 fn int RM_KillForkChild(int child_pid) { L12958-12966 // Can be used to kill the forked child process from the parent process.
+redis/src/module.c#626 fn void ModuleForkDoneHandler(int exitcode, int bysignal) { L12968-12979
+redis/src/module.c#627 comment /* -------------------------------------------------------------------------- L12981-12983
+redis/src/module.c#628 code /* This must be synced with REDISMODULE_EVENT_* L12985-13011
+redis/src/module.c#629 fn int RM_SubscribeToServerEvent(RedisModuleCtx *ctx, RedisModuleEvent event, RedisModuleEventCallback callback) { L13013-13434 // Register to be notified, via a callback, when the specified server event happens.
+  redis/src/module.c#630 part 1/3 /* Register to be notified, via a callback, when the specified server event L13013-13153
+  redis/src/module.c#631 part 2/3 * connected and their state. L13154-13294
+  redis/src/module.c#632 part 3/3 * L13295-13434
+redis/src/module.c#633 fn int RM_IsSubEventSupported(RedisModuleEvent event, int64_t subevent) { L13436-13486 // For a given server event and subevent, return zero if the subevent is not supported and non-zero otherwise.
+redis/src/module.c#634 struct typedef struct KeyInfo { L13488-13493
+redis/src/module.c#635 fn void moduleFireServerEvent(uint64_t eid, int subid, void *data) { L13495-13588 // This is called by the Redis internals every time we want to fire an event that can be intercepted by some module.
+redis/src/module.c#636 fn void moduleUnsubscribeAllServerEvents(RedisModule *module) { L13590-13605 // Remove all the listeners for this module: this is used before unloading a module.
+redis/src/module.c#637 fn void processModuleLoadingProgressEvent(int is_aof) { L13607-13626
+redis/src/module.c#638 fn void moduleNotifyKeyUnlink(robj *key, kvobj *kv, int dbid, int flags) { L13628-13657 // When a key is deleted (in dbAsyncDelete/dbSyncDelete/setKey), it will be called to tell the module which key is about to be released.
+redis/src/module.c#639 fn size_t moduleGetFreeEffort(robj *key, robj *val, int dbid) { L13659-13675 // Return the free_effort of the module, it will automatically choose to call `free_effort` or `free_effort2`, and the default return value is 1.
+redis/src/module.c#640 fn size_t moduleGetMemUsage(robj *key, robj *val, size_t sample_size, int dbid) { L13677-13692 // Return the memory usage of the module, it will automatically choose to call `mem_usage` or `mem_usage2`, and the default return value is 0.
+redis/src/module.c#641 comment /* -------------------------------------------------------------------------- L13694-13696
+redis/src/module.c#642 comment /* server.moduleapi dictionary type. Only uses plain C strings since L13698-13699
+redis/src/module.c#643 fn uint64_t dictCStringKeyHash(const void *key) { L13701-13703
+redis/src/module.c#644 fn int dictCStringKeyCompare(dictCmpCache *cache, const void *key1, const void *key2) { L13705-13708
+redis/src/module.c#645 code dictType moduleAPIDictType = { L13710-13718
+redis/src/module.c#646 fn int moduleRegisterApi(const char *funcname, void *funcptr) { L13720-13722
+redis/src/module.c#647 code #define REGISTER_API(name) \ L13724-13725
+redis/src/module.c#648 code /* Global initialization at Redis startup. */ L13727-13728
+redis/src/module.c#649 fn void moduleInitModulesSystemLast(void) { L13730-13735 // Currently, this function is just a placeholder for the module system initialization steps that need to be run after server initialization.
+redis/src/module.c#650 fn static void moduleConfigEntryDestructor(dict *d, void *val) { L13738-13743
+redis/src/module.c#651 code static dictType moduleConfigQueueDictType = { L13745-13753
+redis/src/module.c#652 fn void queueModuleConfig(sds name, sds value, configSource source) { L13755-13763 // Takes ownership of name and value.
+redis/src/module.c#653 fn void moduleInitModulesSystem(void) { L13765-13806
+redis/src/module.c#654 fn void modulesCron(void) { L13808-13833
+redis/src/module.c#655 fn void moduleLoadQueueEntryFree(struct moduleLoadQueueEntry *loadmod) { L13835-13843
+redis/src/module.c#656 fn void moduleRemoveConfigs(RedisModule *module) { L13845-13856 // Remove Module Configs from standardConfig array in config.c
+redis/src/module.c#657 fn void moduleRemoveCateogires(RedisModule *module) { L13858-13863 // Remove ACL categories added by the module when it fails to load.
+redis/src/module.c#658 code int VectorSets_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc); L13865-13865
+redis/src/module.c#659 fn void moduleLoadInternalModules(void) { L13866-13872 // Load internal data types that bundled as modules
+redis/src/module.c#660 fn void moduleLoadFromQueue(void) { L13874-13914 // Load all the modules in the server.loadmodule_queue list, which is populated by `loadmodule` directives in the configuration file.
+redis/src/module.c#661 fn void moduleFreeModuleStructure(struct RedisModule *module) { L13916-13925
+redis/src/module.c#662 fn void moduleFreeArgs(struct redisCommandArg *args, int num_args) { L13927-13941
+redis/src/module.c#663 fn int moduleFreeCommand(struct RedisModule *module, struct redisCommand *cmd) { L13943-14002 // Free the command registered with the specified module.
+redis/src/module.c#664 fn void moduleUnregisterCommands(struct RedisModule *module) { L14004-14022
+redis/src/module.c#665 fn int parseLoadexArguments(RedisModuleString ***module_argv, int *module_argc) { L14024-14063 // Parse argv into queued module configuration values with RUNTIME source.
+redis/src/module.c#666 fn void moduleUnregisterCleanup(RedisModule *module) { L14065-14077 // Unregister module-related things, called when moduleLoad fails or moduleUnload.
+redis/src/module.c#667 fn int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loadex, configSource source) { L14079-14109 // Load a module by path and initialize it.
+redis/src/module.c#668 fn int moduleOnLoad(int (*onload)(void *, void **, int), const char *path, void *handle, void **module_argv, int module_argc, int is_loadex, configSource source) { L14111-14175 // Load a module by its 'onload' callback and initialize it.
+redis/src/module.c#669 fn int moduleUnload(sds name, const char **errmsg, int forced_unload) { L14177-14257 // Unload the module registered with the specified name.
+redis/src/module.c#670 fn void modulePipeReadable(aeEventLoop *el, int fd, void *privdata, int mask) { L14259-14270
+redis/src/module.c#671 fn void addReplyLoadedModules(client *c) { L14272-14303 // Helper function for the MODULE and HELLO command: send the list of the loaded modules to the client.
+redis/src/module.c#672 fn sds genModulesInfoStringRenderModulesList(list *l) { L14305-14320 // Helper for genModulesInfoString(): given a list of modules, return an SDS string in the form "[modulename|modulename2|...]"
+redis/src/module.c#673 fn sds genModulesInfoStringRenderModuleOptions(struct RedisModule *module) { L14322-14334 // Helper for genModulesInfoString(): render module options as an SDS string.
+redis/src/module.c#674 fn sds genModulesInfoString(sds info) { L14337-14365 // Helper function for the INFO command: adds loaded modules as to info's output.
+redis/src/module.c#675 comment /* -------------------------------------------------------------------------- L14367-14369
+redis/src/module.c#676 fn int isModuleConfigNameRegistered(RedisModule *module, const char *name) { L14371-14375 // Check if the configuration name is already registered
+redis/src/module.c#677 fn int moduleVerifyConfigFlags(unsigned int flags, configType type) { L14377-14400 // Assert that the flags passed into the RM_RegisterConfig Suite are valid
+redis/src/module.c#678 fn int moduleVerifyResourceName(const char *name) { L14402-14422 // Verify a module resource or name has only alphanumeric characters, underscores or dashes.
+redis/src/module.c#679 fn int moduleVerifyUnprefixedName(const char *nameAlias, const char **delim) { L14424-14470 // Verify unprefixed name config might be a single "<name>" or in the form "<name>|<alias>".
+redis/src/module.c#680 code /* This is a series of set functions for each type that act as dispatchers for L14472-14475
+redis/src/module.c#681 fn static void propagateErrorString(RedisModuleString *err_in, const char **err) { L14476-14482
+redis/src/module.c#682 fn static char *getRegisteredConfigName(ModuleConfig *config) { L14484-14495 // If configuration was originally registered with indication to prefix the name, return the name without the prefix by skipping prefix "<MODULE-NAME>.".
+redis/src/module.c#683 fn int setModuleBoolConfig(ModuleConfig *config, int val, const char **err) { L14497-14504
+redis/src/module.c#684 fn int setModuleStringConfig(ModuleConfig *config, sds strval, const char **err) { L14506-14515
+redis/src/module.c#685 fn int setModuleEnumConfig(ModuleConfig *config, int val, const char **err) { L14517-14523
+redis/src/module.c#686 fn int setModuleNumericConfig(ModuleConfig *config, long long val, const char **err) { L14525-14531
+redis/src/module.c#687 fn int getModuleBoolConfig(ModuleConfig *module_config) { L14533-14538 // This is a series of get functions for each type that act as dispatchers for config.c to call module set callbacks.
+redis/src/module.c#688 fn sds getModuleStringConfig(ModuleConfig *module_config) { L14540-14544
+redis/src/module.c#689 fn int getModuleEnumConfig(ModuleConfig *module_config) { L14546-14549
+redis/src/module.c#690 fn long long getModuleNumericConfig(ModuleConfig *module_config) { L14551-14554
+redis/src/module.c#691 fn int loadModuleDefaultConfigs(RedisModule *module) { L14556-14570
+redis/src/module.c#692 fn int loadModuleConfigs(RedisModule *module) { L14572-14606 // This function takes a module and its queued configuration values and sources.
+redis/src/module.c#693 fn void addModuleConfigApply(list *module_configs, ModuleConfig *module_config) { L14608-14622 // Add module_config to the list if the apply and privdata do not match one already in it.
+redis/src/module.c#694 fn int moduleConfigApplyInternal(ModuleConfig *module_config, const char **err) { L14624-14637 // Call apply on a module config.
+redis/src/module.c#695 fn int moduleConfigApply(ModuleConfig *module_config, const char **err) { L14639-14643 // Call apply on a single module config.
+redis/src/module.c#696 fn int moduleConfigNeedsApply(ModuleConfig *config) { L14645-14647
+redis/src/module.c#697 fn int moduleConfigApplyConfig(list *module_configs, const char **err, const char **err_arg_name) { L14649-14666 // Call apply on all module configs specified in set, if an apply function was specified at registration time.
+redis/src/module.c#698 comment /* -------------------------------------------------------------------------- L14668-14670
+redis/src/module.c#699 fn ModuleConfig *createModuleConfig(const char *name, RedisModuleConfigApplyFunc apply_fn, L14672-14706 // Resolve config name and create a module config object
+redis/src/module.c#700 fn int moduleConfigValidityCheck(RedisModule *module, const char *name, unsigned int flags, configType type) { L14708-14764 // Verify the configuration name and check for duplicates.
+redis/src/module.c#701 fn unsigned int maskModuleConfigFlags(unsigned int flags) { L14766-14774
+redis/src/module.c#702 fn unsigned int maskModuleNumericConfigFlags(unsigned int flags) { L14776-14780
+redis/src/module.c#703 fn unsigned int maskModuleEnumConfigFlags(unsigned int flags) { L14782-14786
+redis/src/module.c#704 fn int RM_RegisterStringConfig(RedisModuleCtx *ctx, const char *name, const char *default_val, unsigned int flags, RedisModuleConfigGetStringFunc getfn, RedisModuleConfigSetStringFunc setfn, RedisModuleConfigApplyFunc applyfn, void *privdata) { L14788-14877 // Create a string config that Redis users can interact with via the Redis config file, `CONFIG SET`, `CONFIG GET`, and `CONFIG REWRITE` commands.
+redis/src/module.c#705 fn int RM_RegisterBoolConfig(RedisModuleCtx *ctx, const char *name, int default_val, unsigned int flags, RedisModuleConfigGetBoolFunc getfn, RedisModuleConfigSetBoolFunc setfn, RedisModuleConfigApplyFunc applyfn, void *privdata) { L14879-14895 // Create a bool config that server clients can interact with via the `CONFIG SET`, `CONFIG GET`, and `CONFIG REWRITE` commands.
+redis/src/module.c#706 fn int RM_RegisterEnumConfig(RedisModuleCtx *ctx, const char *name, int default_val, unsigned int flags, const char **enum_values, const int *int_values, int num_enum_vals, RedisModuleConfigGetEnumFunc getfn, RedisModuleConfigSetEnumFunc setfn, RedisModuleConfigApplyFunc applyfn, void *privdata) { L14897-14947 // Create an enum config that server clients can interact with via the `CONFIG SET`, `CONFIG GET`, and `CONFIG REWRITE` commands.
+redis/src/module.c#707 fn int RM_RegisterNumericConfig(RedisModuleCtx *ctx, const char *name, long long default_val, unsigned int flags, long long min, long long max, RedisModuleConfigGetNumericFunc getfn, RedisModuleConfigSetNumericFunc setfn, RedisModuleConfigApplyFunc applyfn, void *privdata) { L14949-14968 // Create an integer config that server clients can interact with via the `CONFIG SET`, `CONFIG GET`, and `CONFIG REWRITE` commands.
+redis/src/module.c#708 fn int RM_LoadDefaultConfigs(RedisModuleCtx *ctx) { L14970-14986 // Applies all default configurations for the parameters the module registered.
+redis/src/module.c#709 fn int RM_LoadConfigs(RedisModuleCtx *ctx) { L14988-15000 // Applies all pending configurations on the module load.
+redis/src/module.c#710 comment /* -------------------------------------------------------------------------- L15002-15004
+redis/src/module.c#711 code #define REDISMODULE_RDB_STREAM_FILE 1 L15006-15006
+redis/src/module.c#712 struct typedef struct RedisModuleRdbStream { L15008-15014
+redis/src/module.c#713 fn RedisModuleRdbStream *RM_RdbStreamCreateFromFile(const char *filename) { L15016-15026 // Create a stream object to save/load RDB to/from a file.
+redis/src/module.c#714 fn void RM_RdbStreamFree(RedisModuleRdbStream *stream) { L15028-15039 // Release an RDB stream object.
+redis/src/module.c#715 fn int RM_RdbLoad(RedisModuleCtx *ctx, RedisModuleRdbStream *stream, int flags) { L15041-15100 // Load RDB file from the `stream`.
+redis/src/module.c#716 fn int RM_RdbSave(RedisModuleCtx *ctx, RedisModuleRdbStream *stream, int flags) { L15102-15131 // Save dataset to the RDB stream.
+redis/src/module.c#717 fn const char* RM_GetInternalSecret(RedisModuleCtx *ctx, size_t *len) { L15133-15142 // Returns the internal secret of the cluster.
+redis/src/module.c#718 comment /* -------------------------------------------------------------------------- L15145-15147
+redis/src/module.c#719 fn RedisModuleConfigIterator *RM_ConfigIteratorCreate(RedisModuleCtx *ctx, const char *pattern) { L15149-15216 // Get an iterator to all configs.
+redis/src/module.c#720 fn void RM_ConfigIteratorRelease(RedisModuleCtx *ctx, RedisModuleConfigIterator *iter) { L15218-15226 // Release the iterator returned by RedisModule_ConfigIteratorCreate().
+redis/src/module.c#721 fn static RedisModuleConfigType convertToRedisModuleConfigType(configType type) { L15228-15244
+redis/src/module.c#722 fn int RM_ConfigGetType(const char *name, RedisModuleConfigType *res) { L15246-15276 // Get the type of a config as RedisModuleConfigType.
+redis/src/module.c#723 fn const char *RM_ConfigIteratorNext(RedisModuleConfigIterator *iter) { L15278-15288 // Go to the next element of the config iterator.
+redis/src/module.c#724 fn int RM_ConfigGet(RedisModuleCtx *ctx, const char *name, RedisModuleString **res) { L15290-15307 // Get the value of a config as a string.
+redis/src/module.c#725 fn int RM_ConfigGetBool(RedisModuleCtx *ctx, const char *name, int *res) { L15309-15320 // Get the value of a bool config.
+redis/src/module.c#726 fn int RM_ConfigGetEnum(RedisModuleCtx *ctx, const char *name, RedisModuleString **res) { L15322-15337 // Get the value of an enum config.
+redis/src/module.c#727 fn int RM_ConfigGetNumeric(RedisModuleCtx *ctx, const char *name, long long *res) { L15339-15350 // Get the value of a numeric config.
+redis/src/module.c#728 fn int RM_ConfigSet(RedisModuleCtx *ctx, const char *name, RedisModuleString *value, RedisModuleString **err) { L15352-15369 // Set the value of a config.
+redis/src/module.c#729 fn int RM_ConfigSetBool(RedisModuleCtx *ctx, const char *name, int value, RedisModuleString **err) { L15371-15382 // Set the value of a bool config.
+redis/src/module.c#730 fn int RM_ConfigSetEnum(RedisModuleCtx *ctx, const char *name, RedisModuleString *value, RedisModuleString **err) { L15384-15409 // Set the value of an enum config.
+redis/src/module.c#731 fn int RM_ConfigSetNumeric(RedisModuleCtx *ctx, const char *name, long long value, RedisModuleString **err) { L15411-15426 // Set the value of a numeric config.
+redis/src/module.c#732 fn void moduleCommand(client *c) { L15428-15499 // Redis MODULE command.
+redis/src/module.c#733 fn size_t moduleCount(void) { L15501-15504 // Return the number of registered modules.
+redis/src/module.c#734 comment /* -------------------------------------------------------------------------- L15506-15508
+redis/src/module.c#735 fn int RM_SetLRU(RedisModuleKey *key, mstime_t lru_idle) { L15510-15519 // Set the key last access time for LRU based eviction.
+redis/src/module.c#736 fn int RM_GetLRU(RedisModuleKey *key, mstime_t *lru_idle) { L15521-15533 // Gets the key last access time.
+redis/src/module.c#737 fn int RM_SetLFU(RedisModuleKey *key, long long lfu_freq) { L15535-15546 // Set the key access frequency.
+redis/src/module.c#738 fn int RM_GetLFU(RedisModuleKey *key, long long *lfu_freq) { L15548-15558 // Gets the key access frequency or -1 if the server's eviction policy is not LFU based.
+redis/src/module.c#739 comment /* -------------------------------------------------------------------------- L15560-15562
+redis/src/module.c#740 fn int RM_GetModuleOptionsAll(void) { L15564-15579 // Returns the full module options flags mask, using the return value the module can check if a certain set of module options are supported by the redis server version in use.
+redis/src/module.c#741 fn int RM_GetContextFlagsAll(void) { L15581-15596 // Returns the full ContextFlags mask, using the return value the module can check if a certain set of flags are supported by the redis server version in use.
+redis/src/module.c#742 fn int RM_GetKeyspaceNotificationFlagsAll(void) { L15598-15613 // Returns the full KeyspaceNotification mask, using the return value the module can check if a certain set of flags are supported by the redis server version in use.
+redis/src/module.c#743 fn int RM_GetServerVersion(void) { L15615-15621 // Return the redis version in format of 0x00MMmmpp.
+redis/src/module.c#744 fn int RM_GetTypeMethodVersion(void) { L15623-15630 // Return the current redis-server runtime value of REDISMODULE_TYPE_METHOD_VERSION.
+redis/src/module.c#745 fn int RM_ModuleTypeReplaceValue(RedisModuleKey *key, moduleType *mt, void *new_value, void **old_value) { L15632-15664 // Replace the value assigned to a module type.
+redis/src/module.c#746 fn int *RM_GetCommandKeysWithFlags(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, int *num_keys, int **out_flags) { L15666-15731 // For a specified command, parse its arguments and return an array that contains the indexes of all key name arguments.
+redis/src/module.c#747 fn int *RM_GetCommandKeys(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, int *num_keys) { L15733-15736 // Identical to RM_GetCommandKeysWithFlags when flags are not needed.
+redis/src/module.c#748 fn const char *RM_GetCurrentCommandName(RedisModuleCtx *ctx) { L15738-15744 // Return the name of the command currently running
+redis/src/module.c#749 comment /* -------------------------------------------------------------------------- L15746-15748
+redis/src/module.c#750 fn int RM_RegisterDefragFunc(RedisModuleCtx *ctx, RedisModuleDefragFunc cb) { L15750-15756 // Register a defrag callback for global data, i.e.
+redis/src/module.c#751 fn int RM_RegisterDefragFunc2(RedisModuleCtx *ctx, RedisModuleDefragFunc2 cb) { L15758-15767 // Register a defrag callback for global data, i.e.
+redis/src/module.c#752 fn int RM_RegisterDefragCallbacks(RedisModuleCtx *ctx, RedisModuleDefragFunc start, RedisModuleDefragFunc end) { L15769-15777 // Register a defrag callbacks that will be called when defrag operation starts and ends.
+redis/src/module.c#753 fn int RM_DefragShouldStop(RedisModuleDefragCtx *ctx) { L15779-15810 // When the data type defrag callback iterates complex structures, this function should be called periodically.
+redis/src/module.c#754 fn int RM_DefragCursorSet(RedisModuleDefragCtx *ctx, unsigned long cursor) { L15812-15840 // Store an arbitrary cursor value for future re-use.
+redis/src/module.c#755 fn int RM_DefragCursorGet(RedisModuleDefragCtx *ctx, unsigned long *cursor) { L15842-15854 // Fetch a cursor value that has been previously stored using RM_DefragCursorSet().
+redis/src/module.c#756 fn void *RM_DefragAlloc(RedisModuleDefragCtx *ctx, void *ptr) { L15856-15870 // Defrag a memory allocation previously allocated by RM_Alloc, RM_Calloc, etc.
+redis/src/module.c#757 fn void *RM_DefragAllocRaw(RedisModuleDefragCtx *ctx, size_t size) { L15872-15886 // Allocate memory for defrag purposes On the common cases user simply want to reallocate a pointer with a single owner.
+redis/src/module.c#758 fn void RM_DefragFreeRaw(RedisModuleDefragCtx *ctx, void *ptr) { L15888-15894 // Free memory for defrag purposes See RM_DefragAllocRaw for more information.
+redis/src/module.c#759 fn RedisModuleString *RM_DefragRedisModuleString(RedisModuleDefragCtx *ctx, RedisModuleString *str) { L15896-15909 // Defrag a RedisModuleString previously allocated by RM_Alloc, RM_Calloc, etc.
+redis/src/module.c#760 fn int moduleDefragRaxNode(raxNode **noderef, void *privdata) { L15911-15921 // Defrag callback for radix tree iterator, called for each node, used in order to defrag the nodes allocations.
+redis/src/module.c#761 fn RedisModuleDict *RM_DefragRedisModuleDict(RedisModuleDefragCtx *ctx, RedisModuleDict *dict, RedisModuleDefragDictValueCallback valueCB, RedisModuleString **seekTo) { L15923-15995 // Defragment a Redis Module Dictionary by scanning its contents and calling a value callback for each value.
+redis/src/module.c#762 fn int moduleLateDefrag(robj *key, robj *value, unsigned long *cursor, monotime endtime, int dbid) { L15997-16024 // Perform a late defrag of a module datatype key.
+redis/src/module.c#763 fn int moduleDefragValue(robj *key, robj *value, int dbid) { L16026-16061 // Attempt to defrag a module data type value.
+redis/src/module.c#764 fn void moduleDefragStart(void) { L16063-16076 // Call registered module API defrag start functions
+redis/src/module.c#765 fn void moduleDefragEnd(void) { L16078-16091 // Call registered module API defrag end functions
+redis/src/module.c#766 fn const RedisModuleString *RM_GetKeyNameFromDefragCtx(RedisModuleDefragCtx *ctx) { L16093-16098 // Returns the name of the key currently being processed.
+redis/src/module.c#767 fn int RM_GetDbIdFromDefragCtx(RedisModuleDefragCtx *ctx) { L16100-16105 // Returns the database id of the key currently being processed.
+redis/src/module.c#768 fn void moduleRegisterCoreAPI(void) { L16107-16513 // Register all the APIs we export.
+  redis/src/module.c#769 part 1/3 /* Register all the APIs we export. Keep this function at the end of the L16107-16242
+  redis/src/module.c#770 part 2/3 REGISTER_API(StreamIteratorStop); L16243-16378
+  redis/src/module.c#771 part 3/3 REGISTER_API(DictIteratorStart); L16379-16513
+redis/src/tls.c#1 header /* L1-11
+redis/src/tls.c#2 code #define REDISMODULE_CORE_MODULE /* A module that's part of the redis core, uses server.h too. */ L13-13
+redis/src/tls.c#3 imports #include "server.h" L15-17
+redis/src/tls.c#4 code #if (USE_OPENSSL == 1 /* BUILD_YES */ ) || ((USE_OPENSSL == 2 /* BUILD_MODULE */) && (BUILD_TLS_MODULE == 2)) L19-19
+redis/src/tls.c#5 code #include <openssl/conf.h> L21-33
+redis/src/tls.c#6 code #define REDIS_TLS_PROTO_TLSv1 (1<<0) L35-38
+redis/src/tls.c#7 code /* Use safe defaults */ L40-45
+redis/src/tls.c#8 code /* CONN_TLS_SUPPORTS_VERIFY_NAME: whether peer certificate identity verification L47-51
+redis/src/tls.c#9 code /* TLS groups rely on SSL_CTX_set1_groups_list(), or on the L53-67
+redis/src/tls.c#10 code SSL_CTX *redis_tls_ctx = NULL; L69-71
+redis/src/tls.c#11 fn static int parseProtocolsConfig(const char *str) { L73-106
+redis/src/tls.c#12 comment /** L108-111
+redis/src/tls.c#13 code #if OPENSSL_VERSION_NUMBER < 0x10100000L L113-115
+redis/src/tls.c#14 code #ifdef USE_CRYPTO_LOCKS L117-117
+redis/src/tls.c#15 code static pthread_mutex_t *openssl_locks; L119-119
+redis/src/tls.c#16 fn static void sslLockingCallback(int mode, int lock_id, const char *f, int line) { L121-132
+redis/src/tls.c#17 fn static void initCryptoLocks(void) { L134-146
+redis/src/tls.c#18 code #endif /* USE_CRYPTO_LOCKS */ L147-147
+redis/src/tls.c#19 fn static void tlsInit(void) { L149-173
+redis/src/tls.c#20 fn static void tlsCleanup(void) { L175-193
+redis/src/tls.c#21 fn static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) { L195-208 // Callback for passing a keyfile password stored as an sds to OpenSSL
+redis/src/tls.c#22 fn static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocols, int client) { L210-300 // Create a *base* SSL_CTX using the SSL configuration provided.
+redis/src/tls.c#23 code static int configureServerSSLContext(SSL_CTX *ctx, L302-305
+redis/src/tls.c#24 fn static int tlsConfigure(void *priv, int reconfigure) { L307-380 // Attempt to configure/reconfigure TLS.
+redis/src/tls.c#25 fn static int configureServerSSLContext(SSL_CTX *ctx, L382-474 // Configure the TLS options shared by server-side listeners.
+redis/src/tls.c#26 code #ifdef TLS_DEBUGGING L476-481
+redis/src/tls.c#27 code static ConnectionType CT_TLS; L483-483
+redis/src/tls.c#28 comment /* Normal socket connections have a simple events/handler correlation. L485-498
+redis/src/tls.c#29 code typedef enum { L500-503
+redis/src/tls.c#30 code #define TLS_CONN_FLAG_READ_WANT_WRITE (1<<0) L505-507
+redis/src/tls.c#31 struct typedef struct tls_connection { L509-515
+redis/src/tls.c#32 fn static connection *createTLSConnection(struct aeEventLoop *el, int client_side, SSL_CTX *accept_ctx) { L517-528
+redis/src/tls.c#33 fn static connection *connCreateTLS(struct aeEventLoop *el) { L530-532
+redis/src/tls.c#34 fn static void updateTLSError(tls_connection *conn) { L534-540 // Fetch the latest OpenSSL error and store it in the connection
+redis/src/tls.c#35 fn static int tlsSetSessionIdContext(SSL *ssl, const char *names) { L542-587 // Bind an accepted connection's resumable sessions to the way it verifies.
+redis/src/tls.c#36 fn static connection *connCreateAcceptedTLS(struct aeEventLoop *el, int fd, void *priv) { L589-636 // Create a new TLS connection that is already associated with an accepted underlying file descriptor.
+redis/src/tls.c#37 code static void tlsEventHandler(struct aeEventLoop *el, int fd, void *clientData, int mask); L638-639
+redis/src/tls.c#38 fn static int handleSSLReturnCode(tls_connection *conn, int ret_value, WantIOType *want) { L641-680 // Process the return code received from OpenSSL> Update the want parameter with expected I/O.
+redis/src/tls.c#39 fn static int updateStateAfterSSLIO(tls_connection *conn, int ret_value, int update_event) { L682-721 // Handle OpenSSL return code following SSL_write() or SSL_read(): Updates conn state and last_errno.
+redis/src/tls.c#40 fn static void registerSSLEvent(tls_connection *conn, WantIOType want) { L723-741
+redis/src/tls.c#41 fn static void updateSSLEvent(tls_connection *conn) { L743-758
+redis/src/tls.c#42 fn static void tlsPendingAdd(tls_connection *conn) { L760-771 // Add a connection to the list of connections with pending data that has already been read from the socket but has not yet been served to the reader.
+redis/src/tls.c#43 fn static void tlsPendingRemove(tls_connection *conn) { L773-780 // Removes a connection from the list of connections with pending data.
+redis/src/tls.c#44 fn static sds getCertFieldByName(X509 *cert, const char *field) { L782-823 // Returns the requested certificate subject field as a newly allocated, binary-safe sds, or NULL on failure.
+redis/src/tls.c#45 fn sds tlsGetPeerUsername(connection *conn_) { L825-850
+redis/src/tls.c#46 fn static void tlsHandleEvent(tls_connection *conn, int mask) { L852-974
+redis/src/tls.c#47 fn static void tlsEventHandler(struct aeEventLoop *el, int fd, void *clientData, int mask) { L976-981
+redis/src/tls.c#48 fn static void tlsAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) { L983-1008
+redis/src/tls.c#49 fn static int connTLSAddr(connection *conn, char *ip, size_t ip_len, int *port, int remote) { L1010-1012
+redis/src/tls.c#50 fn static int connTLSIsLocal(connection *conn) { L1014-1016
+redis/src/tls.c#51 fn static int connTLSListen(connListener *listener) { L1018-1020
+redis/src/tls.c#52 fn static void connTLSShutdown(connection *conn_) { L1022-1033
+redis/src/tls.c#53 fn static void connTLSClose(connection *conn_) { L1035-1057
+redis/src/tls.c#54 fn static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handler) { L1059-1086
+redis/src/tls.c#55 fn int tlsSetVerifyName(SSL *ssl, const char *names) { L1088-1140 // Configure the SSL object to verify the peer certificate's SAN/CN against the given space-separated list of expected name(s), in addition to CA chain validation.
+redis/src/tls.c#56 fn int tlsSetVerifyIdentity(SSL *ssl, const char *name) { L1142-1163 // Bind the SSL object to a single expected peer identity, the way a TLS client verifies the host it dials: an IP address literal is matched against the certificate's IP SAN entries (no fallback), anything else against its DNS SAN entries (with the CN as a fallback per OpenSSL rules).
+redis/src/tls.c#57 fn static int connTLSSetVerifyName(connection *conn_, const char *name) { L1165-1183 // Set the expected peer name(s) to verify on an already-created SSL connection.
+redis/src/tls.c#58 fn static int tlsApplyExpectedPeerName(tls_connection *conn, const char *addr) { L1185-1201 // Apply the configured tls-expected-peer-name (if any) to an outbound connection's SSL object before the handshake.
+redis/src/tls.c#59 fn static int connTLSConnect(connection *conn_, const char *addr, int port, const char *src_addr, ConnectionCallbackFunc connect_handler) { L1203-1226
+redis/src/tls.c#60 fn static void connTLSUnbindEventLoop(connection *conn_) { L1228-1242
+redis/src/tls.c#61 fn static int connTLSRebindEventLoop(connection *conn_, aeEventLoop *el) { L1244-1253
+redis/src/tls.c#62 fn static int connTLSWrite(connection *conn_, const void *data, size_t data_len) { L1255-1263
+redis/src/tls.c#63 fn static int connTLSWritev(connection *conn_, const struct iovec *iov, int iovcnt) { L1265-1300
+redis/src/tls.c#64 fn static int connTLSRead(connection *conn_, void *buf, size_t buf_len) { L1302-1316
+redis/src/tls.c#65 fn static const char *connTLSGetLastError(connection *conn_) { L1318-1323
+redis/src/tls.c#66 fn static int connTLSSetWriteHandler(connection *conn, ConnectionCallbackFunc func, int barrier) { L1325-1333
+redis/src/tls.c#67 fn static int connTLSSetReadHandler(connection *conn, ConnectionCallbackFunc func) { L1335-1339
+redis/src/tls.c#68 fn static void setBlockingTimeout(tls_connection *conn, long long timeout) { L1341-1345
+redis/src/tls.c#69 fn static void unsetBlockingTimeout(tls_connection *conn) { L1347-1351
+redis/src/tls.c#70 fn static int connTLSBlockingConnect(connection *conn_, const char *addr, int port, long long timeout) { L1353-1381
+redis/src/tls.c#71 fn static ssize_t connTLSSyncWrite(connection *conn_, char *ptr, ssize_t size, long long timeout) { L1383-1395
+redis/src/tls.c#72 fn static ssize_t connTLSSyncRead(connection *conn_, char *ptr, ssize_t size, long long timeout) { L1397-1407
+redis/src/tls.c#73 fn static ssize_t connTLSSyncReadLine(connection *conn_, char *ptr, ssize_t size, long long timeout) { L1409-1440
+redis/src/tls.c#74 fn static const char *connTLSGetType(connection *conn_) { L1442-1446
+redis/src/tls.c#75 fn static int tlsHasPendingData(struct aeEventLoop *el) { L1448-1453
+redis/src/tls.c#76 fn static int tlsProcessPendingData(struct aeEventLoop *el) { L1455-1467
+redis/src/tls.c#77 fn static sds connTLSGetPeerCert(connection *conn_) { L1469-1493 // Fetch the peer certificate used for authentication on the specified connection and return it as a PEM-encoded sds.
+redis/src/tls.c#78 code static ConnectionType CT_TLS = { L1495-1497
+redis/src/tls.c#79 code /* connection type initialize & finalize & configure */ L1499-1502
+redis/src/tls.c#80 code /* ae & accept & listen & error & address handler */ L1504-1509
+redis/src/tls.c#81 code /* create/shutdown/close connection */ L1511-1515
+redis/src/tls.c#82 code /* connect & accept */ L1517-1520
+redis/src/tls.c#83 code /* event loop */ L1522-1524
+redis/src/tls.c#84 code /* IO */ L1526-1535
+redis/src/tls.c#85 code /* pending data */ L1537-1539
+redis/src/tls.c#86 code /* TLS specified methods */ L1541-1545
+redis/src/tls.c#87 fn int RedisRegisterConnectionTypeTLS(void) { L1547-1549
+redis/src/tls.c#88 code #else /* USE_OPENSSL */ L1551-1551
+redis/src/tls.c#89 fn int RedisRegisterConnectionTypeTLS(void) { L1553-1556
+redis/src/tls.c#90 code #endif L1558-1558
+redis/src/tls.c#91 code #if BUILD_TLS_MODULE == 2 /* BUILD_MODULE */ L1560-1560
+redis/src/tls.c#92 code #include "release.h" L1562-1562
+redis/src/tls.c#93 fn int RedisModule_OnLoad(void *ctx, RedisModuleString **argv, int argc) { L1564-1589
+redis/src/tls.c#94 fn int RedisModule_OnUnload(void *arg) { L1591-1595
+redis/src/tls.c#95 code #endif L1596-1596
+redis/tests/modules/mallocsize.c#1 imports #include "redismodule.h" L1-4
+redis/tests/modules/mallocsize.c#2 code #define UNUSED(V) ((void) V) L6-6
+redis/tests/modules/mallocsize.c#3 code /* Registered type */ L8-9
+redis/tests/modules/mallocsize.c#4 code typedef enum { L11-15
+redis/tests/modules/mallocsize.c#5 code typedef struct { L17-20
+redis/tests/modules/mallocsize.c#6 code typedef struct { L22-29
+redis/tests/modules/mallocsize.c#7 fn void udt_free(void *value) { L31-55
+redis/tests/modules/mallocsize.c#8 fn void udt_rdb_save(RedisModuleIO *rdb, void *value) { L57-82
+redis/tests/modules/mallocsize.c#9 fn void *udt_rdb_load(RedisModuleIO *rdb, int encver) { L84-111
+redis/tests/modules/mallocsize.c#10 fn size_t udt_mem_usage(RedisModuleKeyOptCtx *ctx, const void *value, size_t sample_size) { L113-144
+redis/tests/modules/mallocsize.c#11 fn int cmd_setraw(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L146-165 // MALLOCSIZE.SETRAW key len
+redis/tests/modules/mallocsize.c#12 fn int cmd_setstr(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L167-184 // MALLOCSIZE.SETSTR key string
+redis/tests/modules/mallocsize.c#13 fn int cmd_setdict(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L186-207 // MALLOCSIZE.SETDICT key field value [field value ...]
+redis/tests/modules/mallocsize.c#14 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L209-237
+redis/tests/modules/moduleauthtwo.c#1 imports #include "redismodule.h" L1-3
+redis/tests/modules/moduleauthtwo.c#2 comment /* This is a second sample module to validate that module authentication callbacks can be registered L5-6
+redis/tests/modules/moduleauthtwo.c#3 fn int auth_cb(RedisModuleCtx *ctx, RedisModuleString *username, RedisModuleString *password, RedisModuleString **err) { L8-25 // Non Blocking Module Auth callback / implementation.
+redis/tests/modules/moduleauthtwo.c#4 fn int test_rm_register_auth_cb(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L27-33
+redis/tests/modules/moduleauthtwo.c#5 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L35-43
+redis/src/acl.c#1 header /* L1-11
+redis/src/acl.c#2 imports #include "server.h" L13-17
+redis/src/acl.c#3 comment /* ============================================================================= L19-21
+redis/src/acl.c#4 code rax *Users; /* Table mapping usernames to user structures. */ L23-23
+redis/src/acl.c#5 code user *DefaultUser; /* Global reference to the default user. L25-28
+redis/src/acl.c#6 struct typedef struct aclUserConfigEntry { L30-35
+redis/src/acl.c#7 code list *UsersToLoad; /* Pending startup users, applied after modules are loaded. L37-38
+redis/src/acl.c#8 code list *ACLLog; /* Our security log, the user is able to inspect that L40-41
+redis/src/acl.c#9 code (4 items) long long ACLLogEntryCount = 0; /* Number of ACL log entries created */ L43-49
+redis/src/acl.c#10 struct struct ACLCategoryItem { L51-81
+redis/src/acl.c#11 code static struct ACLCategoryItem *ACLCommandCategories = NULL; L83-84
+redis/src/acl.c#12 fn int ACLAddCommandCategory(const char *name, uint64_t flag) { L86-105 // Implements the ability to add to the list of ACL categories at runtime.
+redis/src/acl.c#13 fn void ACLInitCommandCategories(void) { L107-115 // Initializes ACLCommandCategories with default ACL categories and allocates space for new ACL categories.
+redis/src/acl.c#14 fn void ACLCleanupCategoriesOnFailure(size_t num_acl_categories_added) { L117-129 // This function removes the specified number of categories from the trailing end of the `ACLCommandCategories` array.
+redis/src/acl.c#15 struct struct ACLUserFlag { L131-142
+redis/src/acl.c#16 struct struct ACLSelectorFlags { L144-153
+redis/src/acl.c#17 code /* ACL selectors are private and not exposed outside of acl.c. */ L155-183
+redis/src/acl.c#18 code void ACLResetFirstArgsForCommand(aclSelector *selector, unsigned long id); L185-189
+redis/src/acl.c#19 code /* The length of the string representation of a hashed password. */ L191-192
+redis/src/acl.c#20 comment /* ============================================================================= L194-196
+redis/src/acl.c#21 fn int time_independent_strcmp(char *a, char *b, int len) { L198-209 // Return zero if strings are the same, non-zero if they are not.
+redis/src/acl.c#22 fn sds ACLHashPassword(unsigned char *cleartext, size_t len) { L211-228 // Given an SDS string, returns the SHA256 hex representation as a new SDS string.
+redis/src/acl.c#23 fn int ACLCheckPasswordHash(unsigned char *hash, int hashlen) { L230-247 // Given a hash and the hash length, returns C_OK if it is a valid password hash, or C_ERR otherwise.
+redis/src/acl.c#24 comment /* ============================================================================= L249-251
+redis/src/acl.c#25 fn int ACLStringHasSpaces(const char *s, size_t len) { L253-263 // Return 1 if the specified string contains spaces or null characters.
+redis/src/acl.c#26 fn uint64_t ACLGetCommandCategoryFlagByName(const char *name) { L265-274 // Given the category name the command returns the corresponding flag, or zero if there is no match.
+redis/src/acl.c#27 fn int ACLListMatchLoadedUser(void *definition, void *user) { L276-280 // Match a queued user definition by the username in its first rule.
+redis/src/acl.c#28 fn int ACLListMatchSds(void *a, void *b) { L282-286 // Method for passwords/pattern comparison used for the user->passwords list so that we can search for items with listSearchKey().
+redis/src/acl.c#29 fn void ACLListFreeSds(void *item) { L288-291 // Method to free list elements from ACL users password/patterns lists.
+redis/src/acl.c#30 fn void *ACLListDupSds(void *item) { L293-296 // Method to duplicate list elements from ACL users password/patterns lists.
+redis/src/acl.c#31 code /* Structure used for handling key patterns with different key L298-303
+redis/src/acl.c#32 fn keyPattern *ACLKeyPatternCreate(sds pattern, int flags) { L305-311 // Create a new key pattern.
+redis/src/acl.c#33 fn void ACLKeyPatternFree(keyPattern *pattern) { L313-317 // Free a key pattern and internal structures.
+redis/src/acl.c#34 fn int ACLListMatchKeyPattern(void *a, void *b) { L319-323 // Method for passwords/pattern comparison used for the user->passwords list so that we can search for items with listSearchKey().
+redis/src/acl.c#35 fn void ACLListFreeKeyPattern(void *item) { L325-328 // Method to free list elements from ACL users password/patterns lists.
+redis/src/acl.c#36 fn void *ACLListDupKeyPattern(void *item) { L330-334 // Method to duplicate list elements from ACL users password/patterns lists.
+redis/src/acl.c#37 fn sds sdsCatPatternString(sds base, keyPattern *pat) { L336-349 // Append the string representation of a key pattern onto the provided base string.
+redis/src/acl.c#38 fn aclSelector *ACLCreateSelector(int flags) { L351-370 // Create an empty selector with the provided set of initial flags.
+redis/src/acl.c#39 fn void ACLFreeSelector(aclSelector *selector) { L372-379 // Cleanup the provided selector, including all interior structures.
+redis/src/acl.c#40 fn aclSelector *ACLCopySelector(aclSelector *src) { L381-401 // Create an exact copy of the provided selector.
+redis/src/acl.c#41 fn void ACLListFreeSelector(void *a) { L403-406 // List method for freeing a selector
+redis/src/acl.c#42 fn void *ACLListDuplicateSelector(void *src) { L408-411 // List method for duplicating a selector
+redis/src/acl.c#43 fn aclSelector *ACLUserGetRootSelector(user *u) { L413-421 // All users have an implicit root selector which provides backwards compatibility to the old ACLs- permissions.
+redis/src/acl.c#44 fn user *ACLCreateUser(const char *name, size_t namelen) { L423-450 // Create a new user with the specified name, store it in the list of users (the Users global radix tree), and returns a reference to the structure representing the user.
+redis/src/acl.c#45 fn user *ACLCreateUnlinkedUser(void) { L452-467 // This function should be called when we need an unlinked "fake" user we can use in order to validate ACL rules or for other similar reasons.
+redis/src/acl.c#46 fn void ACLFreeUser(user *u) { L469-480 // Release the memory used by the user structure.
+redis/src/acl.c#47 fn void ACLFreeUserGeneric(void *u) { L482-485 // Generic version of ACLFreeUser.
+redis/src/acl.c#48 fn void ACLFreeUserAndKillClients(user *u) { L487-510 // When a user is deleted we need to cycle the active connections in order to kill all the pending ones that are authenticated with such user.
+redis/src/acl.c#49 fn void ACLCopyUser(user *dst, user *src) { L512-529 // Copy the user ACL rules from the source user 'src' to the destination user 'dst' so that at the end of the process they'll have exactly the same rules (but the names will continue to be the original ones).
+redis/src/acl.c#50 fn void clientSetUser(client *c, user *new_user, int auth_changed) { L531-551 // Set the user that client 'c' is authenticated as, performing any necessary bookkeeping for the switch.
+redis/src/acl.c#51 fn int ACLGetCommandBitCoordinates(uint64_t id, uint64_t *word, uint64_t *bit) { L553-564 // Given a command ID, this function set by reference 'word' and 'bit' so that user->allowed_commands[word] will address the right word where the corresponding bit for the provided ID is stored, and so that user->allowed_commands[word]&bit will identify that specific bit.
+redis/src/acl.c#52 fn int ACLGetSelectorCommandBit(const aclSelector *selector, unsigned long id) { L566-577 // Check if the specified command bit is set for the specified user.
+redis/src/acl.c#53 fn int ACLSelectorCanExecuteFutureCommands(aclSelector *selector) { L579-584 // When +@all or allcommands is given, we set a reserved bit as well that we can later test, to see if the user has the right to execute "future commands", that is, commands loaded later via modules.
+redis/src/acl.c#54 fn void ACLSetSelectorCommandBit(aclSelector *selector, unsigned long id, int value) { L586-600 // Set the specified command bit for the specified user to 'value' (0 or 1).
+redis/src/acl.c#55 fn void ACLSelectorRemoveCommandRule(aclSelector *selector, sds new_rule) { L602-647 // Remove a rule from the retained command rules.
+redis/src/acl.c#56 fn void ACLUpdateCommandRules(aclSelector *selector, const char *rule, int allow) { L649-659 // This function is responsible for updating the command_rules struct so that relative ordering of commands and categories is maintained and can be reproduced without loss.
+redis/src/acl.c#57 fn void ACLChangeSelectorPerm(aclSelector *selector, struct redisCommand *cmd, int allow) { L661-677 // This function is used to allow/block a specific command.
+redis/src/acl.c#58 fn void ACLSetSelectorCommandBitsForCategory(dict *commands, aclSelector *selector, uint64_t cflag, int value) { L679-699 // This is like ACLSetSelectorCommandBit(), but instead of setting the specified ID, it will check all the commands in the category specified as argument, and will set all the bits corresponding to such commands to the specified value.
+redis/src/acl.c#59 fn void ACLRecomputeCommandBitsFromCommandRulesAllUsers(void) { L701-737 // This function is responsible for recomputing the command bits for all selectors of the existing users.
+redis/src/acl.c#60 fn int ACLSetSelectorCategory(aclSelector *selector, const char *category, int allow) { L739-748
+redis/src/acl.c#61 fn void ACLCountCategoryBitsForCommands(dict *commands, aclSelector *selector, unsigned long *on, unsigned long *off, uint64_t cflag) { L750-767
+redis/src/acl.c#62 fn int ACLCountCategoryBitsForSelector(aclSelector *selector, unsigned long *on, unsigned long *off, L769-782 // Return the number of commands allowed (on) and denied (off) for the user 'u' in the subset of commands flagged with the specified category name.
+redis/src/acl.c#63 fn sds ACLDescribeSelectorCommandRules(aclSelector *selector) { L784-844 // This function returns an SDS string representing the specified selector ACL rules related to command execution, in the same format you could set them back using ACL SETUSER.
+redis/src/acl.c#64 fn sds ACLDescribeSelector(aclSelector *selector) { L846-881
+redis/src/acl.c#65 fn robj *ACLDescribeUser(user *u) { L883-934 // This is similar to ACLDescribeSelectorCommandRules(), however instead of describing just the user command rules, everything is described: user flags, keys, passwords and finally the command rules obtained via the ACLDescribeSelectorCommandRules() function.
+redis/src/acl.c#66 fn struct redisCommand *ACLLookupCommand(const char *name) { L936-945 // Get a command from the original command table, that is not affected by the command renaming operations: we base all the ACL work from that table, so that ACLs are valid regardless of command renaming.
+redis/src/acl.c#67 fn void ACLResetFirstArgsForCommand(aclSelector *selector, unsigned long id) { L947-956 // Flush the array of allowed first-args for the specified user and command ID.
+redis/src/acl.c#68 fn void ACLResetFirstArgs(aclSelector *selector) { L958-972 // Flush the entire table of first-args.
+redis/src/acl.c#69 fn void ACLAddAllowedFirstArg(aclSelector *selector, unsigned long id, const char *sub) { L974-1002 // Add a first-arg to the list of subcommands for the user 'u' and the command id specified.
+redis/src/acl.c#70 fn aclSelector *aclCreateSelectorFromOpSet(const char *opset, size_t opsetlen) { L1004-1029 // Create an ACL selector from the given ACL operations, which should be a list of space separate ACL operations that starts and ends with parentheses.
+redis/src/acl.c#71 fn int ACLSetSelector(aclSelector *selector, const char* op, size_t oplen) { L1031-1243 // Set a selector's properties with the provided 'op'.
+  redis/src/acl.c#72 part 1/2 /* Set a selector's properties with the provided 'op'. L1031-1137
+  redis/src/acl.c#73 part 2/2 } else { L1138-1243
+redis/src/acl.c#74 fn int ACLSetUser(user *u, const char *op, ssize_t oplen) { L1245-1411 // Set user properties according to the string "op".
+  redis/src/acl.c#75 part 1/2 /* Set user properties according to the string "op". The following L1245-1328
+  redis/src/acl.c#76 part 2/2 atomicSet(u->flags, (u->flags | USER_FLAG_SANITIZE_PAYLOAD_SKIP) & ~USER_FLAG_SANITIZE_PAYLOAD); L1329-1411
+redis/src/acl.c#77 fn const char *ACLSetUserStringError(void) { L1413-1443 // Return a description of the error that occurred in ACLSetUser() according to the errno value set by the function on error.
+redis/src/acl.c#78 fn user *ACLCreateDefaultUser(void) { L1445-1454 // Create the default user, this has special permissions.
+redis/src/acl.c#79 fn void ACLInit(void) { L1456-1464 // Initialization of the ACL subsystem.
+redis/src/acl.c#80 fn int ACLCheckUserCredentials(robj *username, robj *password) { L1466-1506 // Check the username and password pair and return C_OK if they are valid, otherwise C_ERR is returned and errno is set to: EINVAL: if the username-password do not match.
+redis/src/acl.c#81 fn void addAuthErrReply(client *c, robj *err) { L1508-1517 // If `err` is provided, this is added as an error reply to the client.
+redis/src/acl.c#82 fn int checkPasswordBasedAuth(client *c, robj *username, robj *password) { L1519-1534 // This is like ACLCheckUserCredentials(), however if the user/pass are correct, the connection is put in authenticated state and the connection user reference is populated.
+redis/src/acl.c#83 fn int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err) { L1536-1550 // Attempt authenticating the user - first through module based authentication, and then, if needed, with normal password based authentication.
+redis/src/acl.c#84 fn unsigned long ACLGetCommandID(sds cmdname) { L1552-1586 // For ACL purposes, every user has a bitmap with the commands that such user is allowed to execute.
+redis/src/acl.c#85 fn void ACLClearCommandID(void) { L1588-1593 // Clear command id table and reset nextid to 0.
+redis/src/acl.c#86 fn user *ACLGetUserByName(const char *name, size_t namelen) { L1595-1600 // Return an username by its name, or NULL if the user does not exist.
+redis/src/acl.c#87 comment /* ============================================================================= L1602-1604
+redis/src/acl.c#88 fn static int ACLSelectorCheckKey(aclSelector *selector, const char *key, int keylen, int keyspec_flags) { L1606-1642 // Check if the key can be accessed by the selector.
+redis/src/acl.c#89 fn static int ACLSelectorHasUnrestrictedKeyAccess(aclSelector *selector, int flags) { L1644-1673 // Checks if the provided selector selector has access specified in flags to all keys in the keyspace.
+redis/src/acl.c#90 fn int ACLCheckChannelAgainstList(list *reference, const char *channel, int channellen, int is_pattern) { L1675-1700 // Checks a channel against a provided list of channels.
+redis/src/acl.c#91 code /* To prevent duplicate calls to getKeysResult, a cache is maintained L1702-1707
+redis/src/acl.c#92 fn void initACLKeyResultCache(aclKeyResultCache *cache) { L1709-1711
+redis/src/acl.c#93 fn void cleanupACLKeyResultCache(aclKeyResultCache *cache) { L1713-1715
+redis/src/acl.c#94 fn static int ACLSelectorCheckCmd(aclSelector *selector, struct redisCommand *cmd, robj **argv, int argc, int *keyidxptr, aclKeyResultCache *cache) { L1717-1793 // Check if the command is ready to be executed according to the ACLs associated with the specified selector.
+redis/src/acl.c#95 fn int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags) { L1795-1817 // Check if the key can be accessed by the client according to the ACLs associated with the specified user according to the keyspec access flags.
+redis/src/acl.c#96 fn int ACLUserHasUnrestrictedKeyAccess(user *u, int flags) { L1819-1839 // Return 1 if user 'u' has unrestricted access (per the keyspec 'flags', e.g.
+redis/src/acl.c#97 fn int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct redisCommand *cmd, robj **argv, int argc, int flags) { L1841-1872 // Checks if the user can execute the given command with the added restriction it must also have the access specified in flags to any key in the key space.
+redis/src/acl.c#98 fn int ACLUserCheckChannelPerm(user *u, sds channel, int is_pattern) { L1874-1899 // Check if the channel can be accessed by the client according to the ACLs associated with the specified user.
+redis/src/acl.c#99 fn int ACLCheckAllUserCommandPerm(user *u, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *key_result, int *idxptr) { L1901-1957 // Lower level API that checks if a specified user is able to execute a given command.
+redis/src/acl.c#100 fn int ACLCheckAllPerm(client *c, pendingCommand *pcmd, int *idxptr) { L1959-1971 // High level API for checking if a client can execute the queued up command.
+redis/src/acl.c#101 fn list *getUpcomingChannelList(user *new, user *original) { L1973-2028 // If 'new' can access all channels 'original' could then return NULL; Otherwise return a list of channels that the new user can access
+redis/src/acl.c#102 fn static int ACLShouldKillPubsubClient(client *c, user *owner, list *upcoming) { L2030-2036 // Return 1 if the client holds a subscription created under `owner` that is no longer in `owner`'s upcoming channel list (i.e.
+redis/src/acl.c#103 fn static void ACLKillPubsubClientsIfNeeded(user *new, user *original) { L2038-2069 // Check if the user's existing pub/sub clients violate the ACL pub/sub permissions specified via the upcoming argument, and kill them if so.
+redis/src/acl.c#104 comment /* ============================================================================= L2071-2073
+redis/src/acl.c#105 fn sds *ACLMergeSelectorArguments(sds *argv, int argc, int *merged_argc, int *invalid_idx) { L2076-2127 // Selector definitions should be sent as a single argument, however we will be lenient and try to find selector definitions spread across multiple arguments since it makes for a simpler user experience for ACL SETUSER as well as when loading from conf files.
+redis/src/acl.c#106 fn sds ACLStringSetUser(user *u, sds username, sds *argv, int argc) { L2129-2195 // takes an acl string already split on spaces and adds it to the given user if the user object is NULL, will create a user with the given username Returns an error as an sds string if the ACL string is not parsable
+redis/src/acl.c#107 fn int ACLAppendUserForLoading(sds *argv, int argc, int *argc_err, configSource source) { L2197-2264 // Given an argument vector describing a user in the form: user <username> ...
+redis/src/acl.c#108 fn int ACLLoadConfiguredUsers(void) { L2266-2313 // This function will load the configured users appended to the server configuration via ACLAppendUserForLoading().
+redis/src/acl.c#109 fn aclLoadOwnerStatus pubsubACLLoadResolveOwner(user *owner, rax *old_users, L2315-2347 // Resolve `owner` (a stamped provenance user*, or a client's current user) to its pre-load (*old_out) and post-load (*new_out) objects.
+redis/src/acl.c#110 fn sds ACLLoadFromFile(const char *filename) { L2349-2613 // This function loads the ACL from the specified filename: every line is validated and should be either empty, a comment, or in the format used to specify users in the redis.conf configuration or in the ACL file, that is: user <username> ...
+  redis/src/acl.c#111 part 1/2 /* This function loads the ACL from the specified filename: every line L2349-2481
+  redis/src/acl.c#112 part 2/2 errors = sdscatprintf(errors, L2482-2613
+redis/src/acl.c#113 fn int ACLSaveToFile(const char *filename) { L2615-2693 // Generate a copy of the ACLs currently in memory in the specified filename.
+redis/src/acl.c#114 fn void ACLLoadUsersAtStartup(void) { L2695-2726 // This function is called once the server is already running, modules are loaded, and we are ready to start, in order to load the ACLs either from the pending list of users defined in redis.conf, or from the ACL file.
+redis/src/acl.c#115 comment /* ============================================================================= L2728-2730
+redis/src/acl.c#116 code #define ACL_LOG_GROUPING_MAX_TIME_DELTA 60000 L2732-2732
+redis/src/acl.c#117 struct typedef struct ACLLogEntry { L2734-2746 // This structure defines an entry inside the ACL log.
+redis/src/acl.c#118 fn int ACLLogMatchEntry(ACLLogEntry *a, ACLLogEntry *b) { L2748-2760 // This function will check if ACL entries 'a' and 'b' are similar enough that we should actually update the existing entry in our ACL log instead of creating a new one.
+redis/src/acl.c#119 fn void ACLFreeLogEntry(void *leptr) { L2762-2769 // Release an ACL log entry.
+redis/src/acl.c#120 fn void ACLUpdateInfoMetrics(int reason){ L2771-2786 // Update the relevant counter by the reason
+redis/src/acl.c#121 fn static void trimACLLogEntriesToMaxLen(void) { L2788-2795
+redis/src/acl.c#122 fn void addACLLogEntry(client *c, int reason, int context, int argpos, sds username, sds object) { L2797-2885 // Adds a new entry in the ACL log, making sure to delete the old entry if we reach the maximum length allowed for the log.
+redis/src/acl.c#123 fn sds getAclErrorMessage(int acl_res, user *user, struct redisCommand *cmd, sds errored_val, int verbose) { L2887-2908
+redis/src/acl.c#124 comment /* ============================================================================= L2910-2912
+redis/src/acl.c#125 fn void aclCatWithFlags(client *c, dict *commands, uint64_t cflag, int *arraylen) { L2914-2931 // ACL CAT category
+redis/src/acl.c#126 fn int aclAddReplySelectorDescription(client *c, aclSelector *s) { L2933-2978 // Add the formatted response from a single selector to the ACL GETUSER response.
+redis/src/acl.c#127 fn void aclCommand(client *c) { L2980-3322 // ACL -- show and modify the configuration of ACL users.
+  redis/src/acl.c#128 part 1/3 /* ACL -- show and modify the configuration of ACL users. L2980-3094
+  redis/src/acl.c#129 part 2/3 setDeferredMapLen(c, slen, sfields); L3095-3208
+  redis/src/acl.c#130 part 3/3 addReplyArrayLen(c,count); L3209-3322
+redis/src/acl.c#131 fn void addReplyCommandCategories(client *c, struct redisCommand *cmd) { L3324-3334
+redis/src/acl.c#132 fn static void internalAuth(client *c) { L3336-3366 // When successful, initiates an internal connection, that is able to execute internal commands (see CMD_INTERNAL).
+redis/src/acl.c#133 fn void authCommand(client *c) { L3368-3419 // AUTH <password> AUTH <username> <password> (Redis >= 6.0 form) When the user is omitted it means that we are trying to authenticate against the default user.
+redis/src/acl.c#134 fn void ACLUpdateDefaultUserPassword(sds password) { L3421-3432 // Set the password for the "default" ACL user.
+redis/src/ae_kqueue.c#1 header /* Kqueue(2)-based ae.c module L1-29
+redis/src/ae_kqueue.c#2 imports #include <sys/types.h> L32-34
+redis/src/ae_kqueue.c#3 struct typedef struct aeApiState { L36-44
+redis/src/ae_kqueue.c#4 code #define EVENT_MASK_MALLOC_SIZE(sz) (((sz) + 3) / 4) L46-48
+redis/src/ae_kqueue.c#5 fn static inline int getEventMask(const char *eventsMask, int fd) { L50-52
+redis/src/ae_kqueue.c#6 fn static inline void addEventMask(char *eventsMask, int fd, int mask) { L54-56
+redis/src/ae_kqueue.c#7 fn static inline void resetEventMask(char *eventsMask, int fd) { L58-60
+redis/src/ae_kqueue.c#8 fn static int aeApiCreate(aeEventLoop *eventLoop) { L62-82
+redis/src/ae_kqueue.c#9 fn static int aeApiResize(aeEventLoop *eventLoop, int setsize) { L84-91
+redis/src/ae_kqueue.c#10 fn static void aeApiFree(aeEventLoop *eventLoop) { L93-100
+redis/src/ae_kqueue.c#11 fn static int aeApiAddEvent(aeEventLoop *eventLoop, int fd, int mask) { L102-111
+redis/src/ae_kqueue.c#12 fn static void aeApiDelEvent(aeEventLoop *eventLoop, int fd, int mask) { L113-122
+redis/src/ae_kqueue.c#13 fn static int aeApiPoll(aeEventLoop *eventLoop, struct timeval *tvp) { L124-179
+redis/src/ae_kqueue.c#14 fn static char *aeApiName(void) { L181-183
+redis/tests/modules/commandfilter.c#1 imports #include "redismodule.h" L1-4
+redis/tests/modules/commandfilter.c#2 code static RedisModuleString *log_key_name; L6-6
+redis/tests/modules/commandfilter.c#3 code static const char log_command_name[] = "commandfilter.log"; L8-13
+redis/tests/modules/commandfilter.c#4 code unsigned long long unfiltered_clientid = 0; L15-15
+redis/tests/modules/commandfilter.c#5 code static RedisModuleCommandFilter *filter, *filter1; L17-18
+redis/tests/modules/commandfilter.c#6 fn int CommandFilter_UnregisterCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L20-29
+redis/tests/modules/commandfilter.c#7 fn int CommandFilter_PingCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L31-45
+redis/tests/modules/commandfilter.c#8 fn int CommandFilter_Retained(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L47-59
+redis/tests/modules/commandfilter.c#9 fn int CommandFilter_LogCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L61-94
+redis/tests/modules/commandfilter.c#10 fn int CommandFilter_UnfilteredClientId(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L96-114
+redis/tests/modules/commandfilter.c#11 fn void CommandFilter_BlmoveSwap(RedisModuleCommandFilterCtx *filter) L116-140 // Filter to protect against Bug #11894 reappearing ensures that the filter is only run the first time through, and not on reprocessing
+redis/tests/modules/commandfilter.c#12 fn void CommandFilter_CommandFilter(RedisModuleCommandFilterCtx *filter) L142-190
+redis/tests/modules/commandfilter.c#13 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L192-244
+redis/tests/modules/commandfilter.c#14 fn int RedisModule_OnUnload(RedisModuleCtx *ctx) { L246-251
+redis/src/zmalloc.c#1 header /* zmalloc - total amount of allocated memory aware version of malloc() L1-12
+redis/src/zmalloc.c#2 imports #include "fmacros.h" L14-21
+redis/src/zmalloc.c#3 code #ifdef __linux__ L23-25
+redis/src/zmalloc.c#4 fn void zlibc_free(void *ptr) { L27-33 // This function provide us access to the original libc free().
+redis/src/zmalloc.c#5 imports #include <string.h> L35-38
+redis/src/zmalloc.c#6 code #define UNUSED(x) ((void)(x)) L40-40
+redis/src/zmalloc.c#7 code #ifdef HAVE_MALLOC_SIZE L42-51
+redis/src/zmalloc.c#8 code /* When using the libc allocator, use a minimum allocation size to match the L53-56
+redis/src/zmalloc.c#9 code /* Explicitly override malloc/free etc when using tcmalloc. */ L58-82
+redis/src/zmalloc.c#10 code /* Compile-time jemalloc tuning: raise per-bin tcache limits for small size L84-93
+redis/src/zmalloc.c#11 code /* Per-thread memory accounting slots. The first DEDICATED_ENTRIES threads L95-104
+redis/src/zmalloc.c#12 struct typedef struct used_memory_entry { L106-110
+redis/src/zmalloc.c#13 code static __attribute__((aligned(CACHE_LINE_SIZE))) used_memory_entry used_memory[MAX_ENTRIES]; L112-116
+redis/src/zmalloc.c#14 fn static inline void init_my_thread_index(void) { L118-129
+redis/src/zmalloc.c#15 fn void zmalloc_reserve_thread_slots(int n) { L131-146 // Pre-advance the thread index counter so reserved threads that call zmalloc_register_reserved_thread() can claim dedicated used_memory accounting slots.
+redis/src/zmalloc.c#16 fn void zmalloc_register_reserved_slot(void) { L148-166 // A reserved thread, e.g.
+redis/src/zmalloc.c#17 fn static inline long long update_used_memory_entry(used_memory_entry *entry, long long bytes_delta) { L168-179
+redis/src/zmalloc.c#18 fn static inline void update_zmalloc_stat_alloc(long long bytes_delta) { L181-221
+redis/src/zmalloc.c#19 fn static inline void update_zmalloc_stat_free(long long num) { L223-226
+redis/src/zmalloc.c#20 fn static void zmalloc_default_oom(size_t size) { L228-233
+redis/src/zmalloc.c#21 code static void (*zmalloc_oom_handler)(size_t) = zmalloc_default_oom; L235-235
+redis/src/zmalloc.c#22 code #ifdef HAVE_MALLOC_SIZE L237-237
+redis/src/zmalloc.c#23 fn void *extend_to_usable(void *ptr, size_t size) { L238-241
+redis/src/zmalloc.c#24 code #endif L242-242
+redis/src/zmalloc.c#25 fn static inline void *ztrymalloc_usable_internal(size_t size, size_t *usable) { L244-271 // Try allocating memory, and return NULL if failed.
+redis/src/zmalloc.c#26 fn void *ztrymalloc_usable(size_t size, size_t *usable) { L273-281
+redis/src/zmalloc.c#27 fn void *zmalloc(size_t size) { L283-288 // Allocate memory or panic
+redis/src/zmalloc.c#28 fn void *ztrymalloc(size_t size) { L290-294 // Try allocating memory, and return NULL if failed.
+redis/src/zmalloc.c#29 fn void *zmalloc_usable(size_t size, size_t *usable) { L296-307 // Allocate memory or panic.
+redis/src/zmalloc.c#30 code #if defined(USE_JEMALLOC) L309-309
+redis/src/zmalloc.c#31 fn void *zmalloc_with_flags(size_t size, int flags) { L310-316
+redis/src/zmalloc.c#32 fn void *zrealloc_with_flags(void *ptr, size_t size, int flags) { L318-347
+redis/src/zmalloc.c#33 fn void zfree_with_flags(void *ptr, int flags) { L349-353
+redis/src/zmalloc.c#34 code #endif L354-354
+redis/src/zmalloc.c#35 code /* Allocation and free functions that bypass the thread cache L356-359
+redis/src/zmalloc.c#36 fn void *zmalloc_no_tcache(size_t size) { L360-366
+redis/src/zmalloc.c#37 fn void zfree_no_tcache(void *ptr) { L368-372
+redis/src/zmalloc.c#38 code #endif L373-373
+redis/src/zmalloc.c#39 fn static inline void *ztrycalloc_usable_internal(size_t size, size_t *usable) { L375-403 // Try allocating memory and zero it, and return NULL if failed.
+redis/src/zmalloc.c#40 fn void *ztrycalloc_usable(size_t size, size_t *usable) { L405-413
+redis/src/zmalloc.c#41 fn void *zcalloc_num(size_t num, size_t size) { L415-427 // Allocate memory and zero it or panic.
+redis/src/zmalloc.c#42 fn void *zcalloc(size_t size) { L429-434 // Allocate memory and zero it or panic
+redis/src/zmalloc.c#43 fn void *ztrycalloc(size_t size) { L436-440 // Try allocating memory, and return NULL if failed.
+redis/src/zmalloc.c#44 fn void *zcalloc_usable(size_t size, size_t *usable) { L442-453 // Allocate memory or panic.
+redis/src/zmalloc.c#45 fn static inline void *ztryrealloc_usable_internal(void *ptr, size_t size, size_t *usable, size_t *old_usable) { L455-532 // Try reallocating memory, and return NULL if failed.
+redis/src/zmalloc.c#46 fn void *ztryrealloc_usable(void *ptr, size_t size, size_t *usable, size_t *old_usable) { L534-542
+redis/src/zmalloc.c#47 fn void *zrealloc(void *ptr, size_t size) { L544-549 // Reallocate memory and zero it or panic
+redis/src/zmalloc.c#48 fn void *ztryrealloc(void *ptr, size_t size) { L551-555 // Try Reallocating memory, and return NULL if failed.
+redis/src/zmalloc.c#49 fn void *zrealloc_usable(void *ptr, size_t size, size_t *usable, size_t *old_usable) { L557-569 // Reallocate memory or panic.
+redis/src/zmalloc.c#50 code /* Provide zmalloc_size() for systems where this function is not provided by L571-574
+redis/src/zmalloc.c#51 fn size_t zmalloc_size(void *ptr) { L575-579
+redis/src/zmalloc.c#52 fn size_t zmalloc_usable_size(void *ptr) { L580-582
+redis/src/zmalloc.c#53 code #endif L583-583
+redis/src/zmalloc.c#54 fn void zfree(void *ptr) { L585-602
+redis/src/zmalloc.c#55 fn void zfree_usable(void *ptr, size_t *usable) { L604-629 // Similar to zfree, '*usable' is set to the usable size being freed.
+redis/src/zmalloc.c#56 fn void zfree_with_size(void *ptr, size_t size) { L631-644 // Free with a size hint to skip the emap lookup in jemalloc's free path.
+redis/src/zmalloc.c#57 fn char *zstrdup_usable(const char *s, size_t *usable) { L646-652
+redis/src/zmalloc.c#58 fn char *zstrdup(const char *s) { L654-656
+redis/src/zmalloc.c#59 fn size_t zmalloc_used_memory(void) { L658-671
+redis/src/zmalloc.c#60 fn size_t zmalloc_get_peak_memory(void) { L673-677
+redis/src/zmalloc.c#61 fn time_t zmalloc_get_peak_memory_time(void) { L679-683
+redis/src/zmalloc.c#62 fn void zmalloc_set_oom_handler(void (*oom_handler)(size_t)) { L685-687
+redis/src/zmalloc.c#63 fn void zmadvise_dontneed(void *ptr) { L689-712 // Use 'MADV_DONTNEED' to release memory to operating system quickly.
+redis/src/zmalloc.c#64 comment /* Get the RSS information in an OS-specific way. L714-722
+redis/src/zmalloc.c#65 code #if defined(HAVE_PROC_STAT) L724-728
+redis/src/zmalloc.c#66 fn int get_proc_stat_ll(int i, long long *res) { L730-771 // Get the i'th field from "/proc/self/stat" note i is 1 based as appears in the 'proc' man page
+redis/src/zmalloc.c#67 code #if defined(HAVE_PROC_STAT) L773-773
+redis/src/zmalloc.c#68 fn size_t zmalloc_get_rss(void) { L774-782
+redis/src/zmalloc.c#69 code #elif defined(HAVE_TASKINFO) L783-787
+redis/src/zmalloc.c#70 fn size_t zmalloc_get_rss(void) { L789-799
+redis/src/zmalloc.c#71 code #elif defined(__FreeBSD__) || defined(__DragonFly__) L800-803
+redis/src/zmalloc.c#72 fn size_t zmalloc_get_rss(void) { L805-822
+redis/src/zmalloc.c#73 code #elif defined(__NetBSD__) || defined(__OpenBSD__) L823-825
+redis/src/zmalloc.c#74 code #if defined(__OpenBSD__) L827-831
+redis/src/zmalloc.c#75 fn size_t zmalloc_get_rss(void) { L833-847
+redis/src/zmalloc.c#76 code #elif defined(__HAIKU__) L848-849
+redis/src/zmalloc.c#77 fn size_t zmalloc_get_rss(void) { L851-864
+redis/src/zmalloc.c#78 code #elif defined(HAVE_PSINFO) L865-868
+redis/src/zmalloc.c#79 fn size_t zmalloc_get_rss(void) { L870-885
+redis/src/zmalloc.c#80 code #else L886-886
+redis/src/zmalloc.c#81 fn size_t zmalloc_get_rss(void) { L887-894
+redis/src/zmalloc.c#82 code #endif L895-895
+redis/src/zmalloc.c#83 code #if defined(USE_JEMALLOC) L897-897
+redis/src/zmalloc.c#84 fn size_t zmalloc_get_frag_smallbins_by_arena(unsigned int arena) { L899-953 // Compute the total memory wasted in fragmentation of inside small arena bins.
+redis/src/zmalloc.c#85 fn size_t zmalloc_get_frag_smallbins(void) { L955-959 // Compute the total memory wasted in fragmentation of inside small arena bins.
+redis/src/zmalloc.c#86 fn int zmalloc_get_allocator_info(int refresh_stats, size_t *allocated, size_t *active, size_t *resident, L961-1012 // Get memory allocation information from allocator.
+redis/src/zmalloc.c#87 fn int zmalloc_get_allocator_info_by_arena(unsigned int arena, int refresh_stats, size_t *allocated, L1014-1058 // Get the specified arena memory allocation information from allocator.
+redis/src/zmalloc.c#88 fn void set_jemalloc_bg_thread(int enable) { L1061-1066
+redis/src/zmalloc.c#89 fn int jemalloc_purge(void) { L1068-1079
+redis/src/zmalloc.c#90 code #else L1081-1081
+redis/src/zmalloc.c#91 fn int zmalloc_get_allocator_info(int refresh_stats, size_t *allocated, size_t *active, size_t *resident, L1083-1091
+redis/src/zmalloc.c#92 fn int zmalloc_get_allocator_info_by_arena(unsigned int arena, int refresh_stats, size_t *allocated, L1093-1100
+redis/src/zmalloc.c#93 fn void set_jemalloc_bg_thread(int enable) { L1103-1105
+redis/src/zmalloc.c#94 fn int jemalloc_purge(void) { L1107-1109
+redis/src/zmalloc.c#95 code #endif L1111-1111
+redis/src/zmalloc.c#96 code #if defined(__APPLE__) L1113-1119
+redis/src/zmalloc.c#97 code /* Get the sum of the specified field (converted form kb to bytes) in L1121-1131
+redis/src/zmalloc.c#98 fn size_t zmalloc_get_smap_bytes_by_field(char *field, long pid) { L1132-1158
+redis/src/zmalloc.c#99 code #else L1159-1159
+redis/src/zmalloc.c#100 fn size_t zmalloc_get_smap_bytes_by_field(char *field, long pid) { L1160-1188 // Get sum of the specified field from libproc api call.
+redis/src/zmalloc.c#101 code #endif L1189-1189
+redis/src/zmalloc.c#102 fn size_t zmalloc_get_private_dirty(long pid) { L1191-1198 // Return the total number bytes in pages marked as Private Dirty.
+redis/src/zmalloc.c#103 comment /* Returns the size of physical memory (RAM) in bytes. L1200-1212
+redis/src/zmalloc.c#104 fn size_t zmalloc_get_memory_size(void) { L1213-1254
+redis/src/zmalloc.c#105 code #ifdef REDIS_TEST L1256-1258
+redis/src/zmalloc.c#106 code #define TEST(name) printf("test — %s\n", name); L1260-1260
+redis/src/zmalloc.c#107 fn int zmalloc_test(int argc, char **argv, int flags) { L1262-1307
+redis/src/zmalloc.c#108 code #endif L1308-1308
+redis/tests/modules/infotest.c#1 imports #include "redismodule.h" L1-3
+redis/tests/modules/infotest.c#2 fn void InfoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) { L5-38
+redis/tests/modules/infotest.c#3 fn int info_get(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, char field_type) L40-79
+redis/tests/modules/infotest.c#4 fn int info_gets(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L81-83
+redis/tests/modules/infotest.c#5 fn int info_getc(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L85-87
+redis/tests/modules/infotest.c#6 fn int info_geti(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L89-91
+redis/tests/modules/infotest.c#7 fn int info_getu(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L93-95
+redis/tests/modules/infotest.c#8 fn int info_getd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L97-99
+redis/tests/modules/infotest.c#9 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L101-121
+redis/src/script_lua.h#1 header /* L1-8
+redis/src/script_lua.h#2 code #ifndef __SCRIPT_LUA_H_ L10-11
+redis/src/script_lua.h#3 comment /* L13-29
+redis/src/script_lua.h#4 code #include "server.h" L31-35
+redis/src/script_lua.h#5 code #define REGISTRY_RUN_CTX_NAME "__RUN_CTX__" L37-39
+redis/src/script_lua.h#6 struct typedef struct errorInfo { L41-46
+redis/src/script_lua.h#7 code void luaRegisterRedisAPI(lua_State* lua); L48-66
+redis/src/script_lua.h#8 code #endif /* __SCRIPT_LUA_H_ */ L68-68

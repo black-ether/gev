@@ -1,0 +1,327 @@
+Query: How does Flask load configuration values from a Python object?
+
+flask/src/flask/config.py#1 imports from __future__ import annotations L1-9
+flask/src/flask/config.py#2 code if t.TYPE_CHECKING: L11-12
+flask/src/flask/config.py#3 code from .sansio.app import App L14-14
+flask/src/flask/config.py#4 code T = t.TypeVar("T") L17-17
+flask/src/flask/config.py#5 class class ConfigAttribute(t.Generic[T]): L20-47 // Makes an attribute forward to the config
+  flask/src/flask/config.py#6 fn def __init__( L23-27
+  flask/src/flask/config.py#7 fn def __get__(self, obj: App | None, owner: type[App] | None = None) -> T | te.Self: L35-44
+  flask/src/flask/config.py#8 fn def __set__(self, obj: App, value: t.Any) -> None: L46-47
+flask/src/flask/config.py#9 class class Config(dict): # type: ignore[type-arg] L50-367 // Works exactly like a dict but provides ways to fill it from files or special dictionaries.
+  flask/src/flask/config.py#10 fn def __init__( L94-100
+  flask/src/flask/config.py#11 fn def from_envvar(self, variable_name: str, silent: bool = False) -> bool: L102-124 // Loads a configuration from an environment variable pointing to a configuration file.
+  flask/src/flask/config.py#12 fn def from_prefixed_env( L126-185 // Load any environment variables that start with ``FLASK_``, dropping the prefix from the env key for the config key.
+  flask/src/flask/config.py#13 fn def from_pyfile( L187-216 // Updates the values in the config from a Python file.
+  flask/src/flask/config.py#14 fn def from_object(self, obj: object | str) -> None: L218-254 // Updates the values from the given object.
+  flask/src/flask/config.py#15 fn def from_file( L256-302 // Update the values in the config from a file that is loaded using the ``load`` parameter.
+  flask/src/flask/config.py#16 fn def from_mapping( L304-321 // Updates the config like :meth:`update` ignoring items with non-upper keys.
+  flask/src/flask/config.py#17 fn def get_namespace( L323-364 // Returns a dictionary containing a subset of configuration options that match the specified namespace/prefix.
+  flask/src/flask/config.py#18 fn def __repr__(self) -> str: L366-367
+flask/examples/javascript/tests/conftest.py#1 imports import pytest L1-3
+flask/examples/javascript/tests/conftest.py#2 fn def fixture_app(): L6-10
+flask/examples/javascript/tests/conftest.py#3 fn def client(app): L13-15
+flask/tests/test_templating.py#1 imports import logging L1-8
+flask/tests/test_templating.py#2 fn def test_context_processing(app, client): L11-21
+  flask/tests/test_templating.py#3 fn def context_processor(): L12-14
+  flask/tests/test_templating.py#4 fn def index(): L16-18
+flask/tests/test_templating.py#5 fn def test_original_win(app, client): L24-30
+  flask/tests/test_templating.py#6 fn def index(): L25-27
+flask/tests/test_templating.py#7 fn def test_simple_stream(app, client): L33-39
+  flask/tests/test_templating.py#8 fn def index(): L34-36
+flask/tests/test_templating.py#9 fn def test_request_less_rendering(app, app_ctx): L42-50
+  flask/tests/test_templating.py#10 fn def context_processor(): L45-47
+flask/tests/test_templating.py#11 fn def test_standard_context(app, client): L53-68
+  flask/tests/test_templating.py#12 fn def index(): L54-65
+flask/tests/test_templating.py#13 fn def test_escaping(app, client): L71-88
+  flask/tests/test_templating.py#14 fn def index(): L74-78
+flask/tests/test_templating.py#15 fn def test_no_escaping(app, client): L91-110
+  flask/tests/test_templating.py#16 fn def index(): L94-98
+flask/tests/test_templating.py#17 fn def test_escaping_without_template_filename(app, client, req_ctx): L113-115
+flask/tests/test_templating.py#18 fn def test_macros(app, req_ctx): L118-120
+flask/tests/test_templating.py#19 fn def test_template_filter(app): L123-154
+  flask/tests/test_templating.py#20 fn def my_reverse(s): L124-126
+  flask/tests/test_templating.py#21 fn def my_reverse_2(s): L132-134
+  flask/tests/test_templating.py#22 fn def my_reverse_3(s): L140-142
+  flask/tests/test_templating.py#23 fn def my_reverse_4(s): L148-150
+flask/tests/test_templating.py#24 fn def test_add_template_filter(app): L157-164
+  flask/tests/test_templating.py#25 fn def my_reverse(s): L158-159
+flask/tests/test_templating.py#26 fn def test_template_filter_with_name(app): L167-174
+  flask/tests/test_templating.py#27 fn def my_reverse(s): L168-170
+flask/tests/test_templating.py#28 fn def test_add_template_filter_with_name(app): L177-184
+  flask/tests/test_templating.py#29 fn def my_reverse(s): L178-179
+flask/tests/test_templating.py#30 fn def test_template_filter_with_template(app, client): L187-197
+  flask/tests/test_templating.py#31 fn def super_reverse(s): L188-190
+  flask/tests/test_templating.py#32 fn def index(): L192-194
+flask/tests/test_templating.py#33 fn def test_add_template_filter_with_template(app, client): L200-211
+  flask/tests/test_templating.py#34 fn def super_reverse(s): L201-202
+  flask/tests/test_templating.py#35 fn def index(): L206-208
+flask/tests/test_templating.py#36 fn def test_template_filter_with_name_and_template(app, client): L214-224
+  flask/tests/test_templating.py#37 fn def my_reverse(s): L215-217
+  flask/tests/test_templating.py#38 fn def index(): L219-221
+flask/tests/test_templating.py#39 fn def test_add_template_filter_with_name_and_template(app, client): L227-238
+  flask/tests/test_templating.py#40 fn def my_reverse(s): L228-229
+  flask/tests/test_templating.py#41 fn def index(): L233-235
+flask/tests/test_templating.py#42 fn def test_template_test(app): L241-272
+  flask/tests/test_templating.py#43 fn def boolean(value): L242-244
+  flask/tests/test_templating.py#44 fn def boolean_2(value): L250-252
+  flask/tests/test_templating.py#45 fn def boolean_3(value): L258-260
+  flask/tests/test_templating.py#46 fn def boolean_4(value): L266-268
+flask/tests/test_templating.py#47 fn def test_add_template_test(app): L275-282
+  flask/tests/test_templating.py#48 fn def boolean(value): L276-277
+flask/tests/test_templating.py#49 fn def test_template_test_with_name(app): L285-292
+  flask/tests/test_templating.py#50 fn def is_boolean(value): L286-288
+flask/tests/test_templating.py#51 fn def test_add_template_test_with_name(app): L295-302
+  flask/tests/test_templating.py#52 fn def is_boolean(value): L296-297
+flask/tests/test_templating.py#53 fn def test_template_test_with_template(app, client): L305-315
+  flask/tests/test_templating.py#54 fn def boolean(value): L306-308
+  flask/tests/test_templating.py#55 fn def index(): L310-312
+flask/tests/test_templating.py#56 fn def test_add_template_test_with_template(app, client): L318-329
+  flask/tests/test_templating.py#57 fn def boolean(value): L319-320
+  flask/tests/test_templating.py#58 fn def index(): L324-326
+flask/tests/test_templating.py#59 fn def test_template_test_with_name_and_template(app, client): L332-342
+  flask/tests/test_templating.py#60 fn def is_boolean(value): L333-335
+  flask/tests/test_templating.py#61 fn def index(): L337-339
+flask/tests/test_templating.py#62 fn def test_add_template_test_with_name_and_template(app, client): L345-356
+  flask/tests/test_templating.py#63 fn def is_boolean(value): L346-347
+  flask/tests/test_templating.py#64 fn def index(): L351-353
+flask/tests/test_templating.py#65 fn def test_add_template_global(app, app_ctx): L359-402
+  flask/tests/test_templating.py#66 fn def get_stuff(): L360-362
+  flask/tests/test_templating.py#67 fn def get_stuff_1(): L371-373
+  flask/tests/test_templating.py#68 fn def get_stuff_2(): L382-384
+  flask/tests/test_templating.py#69 fn def get_stuff_3(): L393-395
+flask/tests/test_templating.py#70 fn def test_custom_template_loader(client): L405-420
+  flask/tests/test_templating.py#71 class class MyFlask(flask.Flask): L406-410
+  flask/tests/test_templating.py#73 fn def index(): L414-416
+flask/tests/test_templating.py#74 fn def test_iterable_loader(app, client): L423-440
+  flask/tests/test_templating.py#75 fn def context_processor(): L424-426
+  flask/tests/test_templating.py#76 fn def index(): L428-437
+flask/tests/test_templating.py#77 fn def test_templates_auto_reload(app): L443-472
+flask/tests/test_templating.py#78 fn def test_templates_auto_reload_debug_run(app, monkeypatch): L475-485
+  flask/tests/test_templating.py#79 fn def run_simple_mock(*args, **kwargs): L476-477
+flask/tests/test_templating.py#80 fn def test_template_loader_debugging(test_apps, monkeypatch): L488-521
+  flask/tests/test_templating.py#81 class class _TestHandler(logging.Handler): L493-508
+flask/tests/test_templating.py#83 fn def test_custom_jinja_env(): L524-532
+  flask/tests/test_templating.py#84 class class CustomEnvironment(flask.templating.Environment): L525-526
+  flask/tests/test_templating.py#85 class class CustomFlask(flask.Flask): L528-529
+flask/src/flask/testing.py#1 imports from __future__ import annotations L1-18
+flask/src/flask/testing.py#2 code if t.TYPE_CHECKING: # pragma: no cover L20-22
+flask/src/flask/testing.py#3 code from .app import Flask L24-24
+flask/src/flask/testing.py#4 class class EnvironBuilder(werkzeug.test.EnvironBuilder): L27-94 // An :class:`~werkzeug.test.EnvironBuilder`, that takes defaults from the application.
+  flask/src/flask/testing.py#5 fn def __init__( L49-86
+  flask/src/flask/testing.py#6 fn def json_dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L88-94 // Serialize ``obj`` to a JSON-formatted string.
+flask/src/flask/testing.py#7 code _werkzeug_version = "" L97-97
+flask/src/flask/testing.py#8 fn def _get_werkzeug_version() -> str: L100-106
+flask/src/flask/testing.py#9 class class FlaskClient(Client): L109-262 // Works like a regular Werkzeug test client, with additional behavior for Flask.
+  flask/src/flask/testing.py#10 fn def __init__(self, *args: t.Any, **kwargs: t.Any) -> None: L125-133
+  flask/src/flask/testing.py#11 fn def session_transaction( L135-183 // When used in combination with a ``with`` statement this opens a session transaction.
+  flask/src/flask/testing.py#12 fn def _copy_environ(self, other: WSGIEnvironment) -> WSGIEnvironment: L185-191
+  flask/src/flask/testing.py#13 fn def _request_from_builder_args( L193-202
+  flask/src/flask/testing.py#14 fn def open( L204-247
+  flask/src/flask/testing.py#15 fn def __enter__(self) -> FlaskClient: L249-253
+  flask/src/flask/testing.py#16 fn def __exit__( L255-262
+flask/src/flask/testing.py#17 class class FlaskCliRunner(CliRunner): L265-298 // A :class:`~click.testing.CliRunner` for testing a Flask app's CLI commands.
+  flask/src/flask/testing.py#18 fn def __init__(self, app: Flask, **kwargs: t.Any) -> None: L271-273
+  flask/src/flask/testing.py#19 fn def invoke( # type: ignore L275-298 // Invokes a CLI command in an isolated environment.
+flask/src/flask/ctx.py#1 imports from __future__ import annotations L1-15
+flask/src/flask/ctx.py#2 code if t.TYPE_CHECKING: L17-19
+flask/src/flask/ctx.py#3 code from .app import Flask L21-23
+flask/src/flask/ctx.py#4 code # a singleton sentinel value for parameter defaults L26-27
+flask/src/flask/ctx.py#5 class class _AppCtxGlobals: L30-115 // A plain object.
+  flask/src/flask/ctx.py#6 fn def __getattr__(self, name: str) -> t.Any: L53-57
+  flask/src/flask/ctx.py#7 fn def __setattr__(self, name: str, value: t.Any) -> None: L59-60
+  flask/src/flask/ctx.py#8 fn def __delattr__(self, name: str) -> None: L62-66
+  flask/src/flask/ctx.py#9 fn def get(self, name: str, default: t.Any | None = None) -> t.Any: L68-77 // Get an attribute by name, or a default value.
+  flask/src/flask/ctx.py#10 fn def pop(self, name: str, default: t.Any = _sentinel) -> t.Any: L79-91 // Get and remove an attribute by name.
+  flask/src/flask/ctx.py#11 fn def setdefault(self, name: str, default: t.Any = None) -> t.Any: L93-103 // Get the value of an attribute if it is present, otherwise set and return a default value.
+  flask/src/flask/ctx.py#12 fn def __contains__(self, item: str) -> bool: L105-106
+  flask/src/flask/ctx.py#13 fn def __iter__(self) -> t.Iterator[str]: L108-109
+  flask/src/flask/ctx.py#14 fn def __repr__(self) -> str: L111-115
+flask/src/flask/ctx.py#15 fn def after_this_request( L118-148 // Decorate a function to run after the current request.
+flask/src/flask/ctx.py#16 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L151-151
+flask/src/flask/ctx.py#17 fn def copy_current_request_context(f: F) -> F: L154-206 // Decorate a function to run inside the current request context.
+  flask/src/flask/ctx.py#18 fn def wrapper(*args: t.Any, **kwargs: t.Any) -> t.Any: L201-204
+flask/src/flask/ctx.py#19 fn def has_request_context() -> bool: L209-232 // Test if an app context is active and if it has request information.
+flask/src/flask/ctx.py#20 fn def has_app_context() -> bool: L235-257 // Test if an app context is active.
+flask/src/flask/ctx.py#21 class class AppContext: L260-525 // An app context contains information about an app, and about the request when handling a request.
+  flask/src/flask/ctx.py#22 fn def __init__( L300-337
+  flask/src/flask/ctx.py#23 fn def from_environ(cls, app: Flask, environ: WSGIEnvironment, /) -> te.Self: L339-348 // Create an app context with request data from the given WSGI environ.
+  flask/src/flask/ctx.py#24 fn def has_request(self) -> bool: L350-353 // True if this context was created with request data.
+  flask/src/flask/ctx.py#25 fn def copy(self) -> te.Self: L355-368 // Create a new context with the same data objects as this context.
+  flask/src/flask/ctx.py#26 fn def request(self) -> Request: L370-379 // The request object associated with this context.
+  flask/src/flask/ctx.py#27 fn def _get_session(self) -> SessionMixin: L381-393 // Open the session if it is not already open for this request context.
+  flask/src/flask/ctx.py#28 fn def session(self) -> SessionMixin: L395-403 // The session object associated with this context.
+  flask/src/flask/ctx.py#29 fn def match_request(self) -> None: L405-414 // Apply routing to the current request, storing either the matched endpoint and args, or a routing exception.
+  flask/src/flask/ctx.py#30 fn def push(self) -> None: L416-444 // Push this context so that it is the active context.
+  flask/src/flask/ctx.py#31 fn def pop(self, exc: BaseException | None = None) -> None: L446-504 // Pop this context so that it is no longer the active context.
+  flask/src/flask/ctx.py#32 fn def __enter__(self) -> te.Self: L506-508
+  flask/src/flask/ctx.py#33 fn def __exit__( L510-516
+  flask/src/flask/ctx.py#34 fn def __repr__(self) -> str: L518-525
+flask/src/flask/ctx.py#35 fn def __getattr__(name: str) -> t.Any: L528-540
+flask/src/flask/sansio/scaffold.py#1 imports from __future__ import annotations L1-19
+flask/src/flask/sansio/scaffold.py#2 code if t.TYPE_CHECKING: # pragma: no cover L21-22
+flask/src/flask/sansio/scaffold.py#3 code # a singleton sentinel value for parameter defaults L24-25
+flask/src/flask/sansio/scaffold.py#4 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L27-39
+flask/src/flask/sansio/scaffold.py#5 fn def setupmethod(f: F) -> F: L42-49
+  flask/src/flask/sansio/scaffold.py#6 fn def wrapper_func(self: Scaffold, *args: t.Any, **kwargs: t.Any) -> t.Any: L45-47
+flask/src/flask/sansio/scaffold.py#7 class class Scaffold: L52-706 // Common behavior shared between :class:`~flask.Flask` and :class:`~flask.blueprints.Blueprint`.
+  flask/src/flask/sansio/scaffold.py#8 fn def __init__( L75-215
+  flask/src/flask/sansio/scaffold.py#9 fn def __repr__(self) -> str: L217-218
+  flask/src/flask/sansio/scaffold.py#10 fn def _check_setup_finished(self, f_name: str) -> None: L220-221
+  flask/src/flask/sansio/scaffold.py#11 fn def static_folder(self) -> str | None: L223-231 // The absolute path to the configured static folder.
+  flask/src/flask/sansio/scaffold.py#12 fn def static_folder(self, value: str | os.PathLike[str] | None) -> None: L233-238
+  flask/src/flask/sansio/scaffold.py#13 fn def has_static_folder(self) -> bool: L240-246 // ``True`` if :attr:`static_folder` is set.
+  flask/src/flask/sansio/scaffold.py#14 fn def static_url_path(self) -> str | None: L248-262 // The URL prefix that the static route will be accessible from.
+  flask/src/flask/sansio/scaffold.py#15 fn def static_url_path(self, value: str | None) -> None: L264-269
+  flask/src/flask/sansio/scaffold.py#16 fn def jinja_loader(self) -> BaseLoader | None: L271-282 // The Jinja loader for this object's templates.
+  flask/src/flask/sansio/scaffold.py#17 fn def _method_route( L284-293
+  flask/src/flask/sansio/scaffold.py#18 fn def get(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L295-301 // Shortcut for :meth:`route` with ``methods=["GET"]``.
+  flask/src/flask/sansio/scaffold.py#19 fn def query(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L303-309 // Shortcut for :meth:`route` with ``methods=["QUERY"]``.
+  flask/src/flask/sansio/scaffold.py#20 fn def post(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L311-317 // Shortcut for :meth:`route` with ``methods=["POST"]``.
+  flask/src/flask/sansio/scaffold.py#21 fn def put(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L319-325 // Shortcut for :meth:`route` with ``methods=["PUT"]``.
+  flask/src/flask/sansio/scaffold.py#22 fn def delete(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L327-333 // Shortcut for :meth:`route` with ``methods=["DELETE"]``.
+  flask/src/flask/sansio/scaffold.py#23 fn def patch(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L335-341 // Shortcut for :meth:`route` with ``methods=["PATCH"]``.
+  flask/src/flask/sansio/scaffold.py#24 fn def route(self, rule: str, **options: t.Any) -> t.Callable[[T_route], T_route]: L343-373 // Decorate a view function to register it with the given URL rule and options.
+  flask/src/flask/sansio/scaffold.py#26 fn def add_url_rule( L375-441 // Register a rule for routing incoming requests and building URLs.
+  flask/src/flask/sansio/scaffold.py#27 fn def endpoint(self, endpoint: str) -> t.Callable[[F], F]: L443-465 // Decorate a view function to register it for the given endpoint.
+  flask/src/flask/sansio/scaffold.py#29 fn def before_request(self, f: T_before_request) -> T_before_request: L467-492 // Register a function to run before each request.
+  flask/src/flask/sansio/scaffold.py#30 fn def after_request(self, f: T_after_request) -> T_after_request: L494-513 // Register a function to run after each request to this object.
+  flask/src/flask/sansio/scaffold.py#31 fn def teardown_request(self, f: T_teardown) -> T_teardown: L515-547 // Register a function to be called when the request context is popped.
+  flask/src/flask/sansio/scaffold.py#32 fn def context_processor( L549-564 // Registers a template context processor function.
+  flask/src/flask/sansio/scaffold.py#33 fn def url_value_preprocessor( L566-589 // Register a URL value preprocessor function for all view functions in the application.
+  flask/src/flask/sansio/scaffold.py#34 fn def url_defaults(self, f: T_url_defaults) -> T_url_defaults: L591-603 // Callback function for URL defaults for all view functions of the application.
+  flask/src/flask/sansio/scaffold.py#35 fn def errorhandler( L605-647 // Register a function to handle errors by code or exception class.
+  flask/src/flask/sansio/scaffold.py#37 fn def register_error_handler( L649-662 // Alternative error attach function to the :meth:`errorhandler` decorator that is more straightforward to use for non decorator usage.
+  flask/src/flask/sansio/scaffold.py#38 fn def _get_exc_class_and_code( L664-706 // Get the exception class being handled.
+flask/src/flask/sansio/scaffold.py#39 fn def _endpoint_from_view_func(view_func: ft.RouteCallable) -> str: L709-714 // Internal helper that returns the default endpoint for a given function.
+flask/src/flask/sansio/scaffold.py#40 fn def _find_package_path(import_name: str) -> str: L717-759 // Find the path that contains the package or module.
+flask/src/flask/sansio/scaffold.py#41 fn def find_package(import_name: str) -> tuple[str | None, str]: L762-800 // Find the prefix that a package is installed under, and the path that it would be imported from.
+flask/tests/test_appctx.py#1 imports import pytest L1-5
+flask/tests/test_appctx.py#2 fn def test_basic_url_generation(app): L8-18
+  flask/tests/test_appctx.py#3 fn def index(): L12-14
+flask/tests/test_appctx.py#4 fn def test_url_generation_requires_server_name(app): L21-24
+flask/tests/test_appctx.py#5 fn def test_url_generation_without_context_fails(): L27-29
+flask/tests/test_appctx.py#6 fn def test_request_context_means_app_context(app): L32-35
+flask/tests/test_appctx.py#7 fn def test_app_context_provides_current_app(app): L38-41
+flask/tests/test_appctx.py#8 fn def test_app_tearing_down(app): L44-54
+  flask/tests/test_appctx.py#9 fn def cleanup(exception): L47-49
+flask/tests/test_appctx.py#10 fn def test_app_tearing_down_with_previous_exception(app): L57-72
+  flask/tests/test_appctx.py#11 fn def cleanup(exception): L60-62
+flask/tests/test_appctx.py#12 fn def test_app_tearing_down_with_handled_exception_by_except_block(app): L75-88
+  flask/tests/test_appctx.py#13 fn def cleanup(exception): L78-80
+flask/tests/test_appctx.py#14 fn def test_app_tearing_down_with_handled_exception_by_app_handler(app, client): L91-111
+  flask/tests/test_appctx.py#15 fn def cleanup(exception): L95-97
+  flask/tests/test_appctx.py#16 fn def index(): L99-101
+  flask/tests/test_appctx.py#17 fn def handler(f): L103-105
+flask/tests/test_appctx.py#18 fn def test_app_tearing_down_with_unhandled_exception(app, client): L114-134
+  flask/tests/test_appctx.py#19 fn def cleanup(exception): L118-120
+  flask/tests/test_appctx.py#20 fn def index(): L122-124
+flask/tests/test_appctx.py#21 fn def test_app_ctx_globals_methods(app, app_ctx): L137-157
+flask/tests/test_appctx.py#22 fn def test_custom_app_ctx_globals_class(app): L160-167
+  flask/tests/test_appctx.py#23 class class CustomRequestGlobals: L161-163
+flask/tests/test_appctx.py#25 fn def test_context_refcounts(app, client): L170-192
+  flask/tests/test_appctx.py#26 fn def teardown_req(error=None): L173-175
+  flask/tests/test_appctx.py#27 fn def teardown_app(error=None): L177-179
+  flask/tests/test_appctx.py#28 fn def index(): L181-187
+flask/tests/test_appctx.py#29 fn def test_clean_pop(app): L195-211
+  flask/tests/test_appctx.py#30 fn def teardown_req(error=None): L199-201
+  flask/tests/test_appctx.py#31 fn def teardown_app(error=None): L203-205
+flask/tests/test_appctx.py#32 fn def test_robust_teardown(app: flask.Flask, client: FlaskClient) -> None: L214-259
+  flask/tests/test_appctx.py#33 fn def request_teardown(e: Exception | None) -> None: L217-221
+  flask/tests/test_appctx.py#34 fn def app_teardown(e: Exception | None) -> None: L223-227
+  flask/tests/test_appctx.py#35 fn def index() -> str: L229-231
+  flask/tests/test_appctx.py#36 fn def request_signal(sender: flask.Flask, exc: Exception | None) -> None: L233-236
+  flask/tests/test_appctx.py#37 fn def app_signal(sender: flask.Flask, exc: Exception | None) -> None: L238-241
+flask/tests/test_user_error_handler.py#1 imports import pytest L1-7
+flask/tests/test_user_error_handler.py#2 fn def test_error_handler_no_match(app, client): L10-58
+  flask/tests/test_user_error_handler.py#3 class class CustomException(Exception): L11-12
+  flask/tests/test_user_error_handler.py#4 fn def custom_exception_handler(e): L14-17
+  flask/tests/test_user_error_handler.py#5 fn def handle_500(e): L29-36
+  flask/tests/test_user_error_handler.py#6 fn def custom_test(): L43-45
+  flask/tests/test_user_error_handler.py#7 fn def key_error(): L47-49
+  flask/tests/test_user_error_handler.py#8 fn def do_abort(): L51-53
+flask/tests/test_user_error_handler.py#9 fn def test_error_handler_subclass(app): L61-97
+  flask/tests/test_user_error_handler.py#10 class class ParentException(Exception): L62-63
+  flask/tests/test_user_error_handler.py#11 class class ChildExceptionUnregistered(ParentException): L65-66
+  flask/tests/test_user_error_handler.py#12 class class ChildExceptionRegistered(ParentException): L68-69
+  flask/tests/test_user_error_handler.py#13 fn def parent_exception_handler(e): L71-74
+  flask/tests/test_user_error_handler.py#14 fn def child_exception_handler(e): L76-79
+  flask/tests/test_user_error_handler.py#15 fn def parent_test(): L81-83
+  flask/tests/test_user_error_handler.py#16 fn def unregistered_test(): L85-87
+  flask/tests/test_user_error_handler.py#17 fn def registered_test(): L89-91
+flask/tests/test_user_error_handler.py#18 fn def test_error_handler_http_subclass(app): L100-133
+  flask/tests/test_user_error_handler.py#19 class class ForbiddenSubclassRegistered(Forbidden): L101-102
+  flask/tests/test_user_error_handler.py#20 class class ForbiddenSubclassUnregistered(Forbidden): L104-105
+  flask/tests/test_user_error_handler.py#21 fn def code_exception_handler(e): L107-110
+  flask/tests/test_user_error_handler.py#22 fn def subclass_exception_handler(e): L112-115
+  flask/tests/test_user_error_handler.py#23 fn def forbidden_test(): L117-119
+  flask/tests/test_user_error_handler.py#24 fn def registered_test(): L121-123
+  flask/tests/test_user_error_handler.py#25 fn def unregistered_test(): L125-127
+flask/tests/test_user_error_handler.py#26 fn def test_error_handler_blueprint(app): L136-160
+  flask/tests/test_user_error_handler.py#27 fn def bp_exception_handler(e): L139-141
+  flask/tests/test_user_error_handler.py#28 fn def bp_test(): L143-145
+  flask/tests/test_user_error_handler.py#29 fn def app_exception_handler(e): L147-149
+  flask/tests/test_user_error_handler.py#30 fn def app_test(): L151-153
+flask/tests/test_user_error_handler.py#31 fn def test_default_error_handler(): L163-214
+  flask/tests/test_user_error_handler.py#32 fn def bp_exception_handler(e): L166-170
+  flask/tests/test_user_error_handler.py#33 fn def bp_forbidden_handler(e): L172-175
+  flask/tests/test_user_error_handler.py#34 fn def bp_registered_test(): L177-179
+  flask/tests/test_user_error_handler.py#35 fn def bp_forbidden_test(): L181-183
+  flask/tests/test_user_error_handler.py#36 fn def catchall_exception_handler(e): L187-191
+  flask/tests/test_user_error_handler.py#37 fn def catchall_forbidden_handler(e): L193-196
+  flask/tests/test_user_error_handler.py#38 fn def forbidden(): L198-200
+  flask/tests/test_user_error_handler.py#39 fn def slash(): L202-204
+flask/tests/test_user_error_handler.py#40 class class TestGenericHandlers: L217-295 // Test how very generic handlers are dispatched to.
+  flask/tests/test_user_error_handler.py#41 class class Custom(Exception): L220-221
+  flask/tests/test_user_error_handler.py#42 fn def app(self, app): L223-242
+  flask/tests/test_user_error_handler.py#47 fn def report_error(self, e): L244-250
+  flask/tests/test_user_error_handler.py#48 fn def test_handle_class_or_code(self, app, client, to_handle): L252-267 // ``InternalServerError`` and ``500`` are aliases, they should have the same behavior.
+  flask/tests/test_user_error_handler.py#50 fn def test_handle_generic_http(self, app, client): L269-281 // ``HTTPException`` should only receive ``HTTPException`` subclasses.
+  flask/tests/test_user_error_handler.py#52 fn def test_handle_generic(self, app, client): L283-295 // Generic ``Exception`` will handle all exceptions directly, including ``HTTPExceptions``.
+flask/tests/test_helpers.py#1 imports import io L1-8
+flask/tests/test_helpers.py#2 class class FakePath: L11-22 // Fake object to represent a ``PathLike object``.
+  flask/tests/test_helpers.py#3 fn def __init__(self, path): L18-19
+  flask/tests/test_helpers.py#4 fn def __fspath__(self): L21-22
+flask/tests/test_helpers.py#5 class class PyBytesIO: L25-30
+  flask/tests/test_helpers.py#6 fn def __init__(self, *args, **kwargs): L26-27
+  flask/tests/test_helpers.py#7 fn def __getattr__(self, name): L29-30
+flask/tests/test_helpers.py#8 class class TestSendfile: L33-91
+  flask/tests/test_helpers.py#9 fn def test_send_file(self, app, req_ctx): L34-42
+  flask/tests/test_helpers.py#10 fn def test_static_file(self, app, req_ctx): L44-82
+  flask/tests/test_helpers.py#13 fn def test_send_from_directory(self, app, req_ctx): L84-91
+flask/tests/test_helpers.py#14 class class TestUrlFor: L94-161
+  flask/tests/test_helpers.py#15 fn def test_url_for_with_anchor(self, app, req_ctx): L95-100
+  flask/tests/test_helpers.py#17 fn def test_url_for_with_scheme(self, app, req_ctx): L102-110
+  flask/tests/test_helpers.py#19 fn def test_url_for_with_scheme_not_external(self, app, req_ctx): L112-121
+  flask/tests/test_helpers.py#20 fn def test_url_for_with_alternating_schemes(self, app, req_ctx): L123-133
+  flask/tests/test_helpers.py#22 fn def test_url_with_method(self, app, req_ctx): L135-154
+  flask/tests/test_helpers.py#26 fn def test_url_for_with_self(self, app, req_ctx): L156-161
+flask/tests/test_helpers.py#28 fn def test_redirect_no_app(): L164-167
+flask/tests/test_helpers.py#29 fn def test_redirect_with_app(app): L170-177
+  flask/tests/test_helpers.py#30 fn def redirect(location, code=302): L171-172
+flask/tests/test_helpers.py#31 fn def test_abort_no_app(): L180-185
+flask/tests/test_helpers.py#32 fn def test_app_aborter_class(): L188-196
+  flask/tests/test_helpers.py#33 class class MyAborter(werkzeug.exceptions.Aborter): L189-190
+  flask/tests/test_helpers.py#34 class class MyFlask(flask.Flask): L192-193
+flask/tests/test_helpers.py#35 fn def test_abort_with_app(app): L199-206
+  flask/tests/test_helpers.py#36 class class My900Error(werkzeug.exceptions.HTTPException): L200-201
+flask/tests/test_helpers.py#37 class class TestNoImports: L209-225 // Test Flasks are created without import.
+  flask/tests/test_helpers.py#38 fn def test_name_with_import_error(self, modules_tmp_path): L220-225
+flask/tests/test_helpers.py#39 class class TestStreaming: L228-324
+  flask/tests/test_helpers.py#40 fn def test_streaming_with_context(self, app, client): L229-240
+  flask/tests/test_helpers.py#43 fn def test_streaming_with_context_as_decorator(self, app, client): L242-254
+  flask/tests/test_helpers.py#46 fn def test_streaming_with_context_and_custom_close(self, app, client): L256-285
+  flask/tests/test_helpers.py#54 fn def test_stream_keeps_session(self, app, client): L287-299
+  flask/tests/test_helpers.py#57 fn def test_async_view(self, app, client): L301-324
+flask/tests/test_helpers.py#60 class class TestHelpers: L327-352
+  flask/tests/test_helpers.py#61 fn def test_get_debug_flag(self, monkeypatch, debug, expect): L328-340
+  flask/tests/test_helpers.py#62 fn def test_make_response(self): L342-352
+flask/tests/test_helpers.py#63 fn def test_open_resource(mode): L355-360
+flask/tests/test_helpers.py#64 fn def test_open_resource_exceptions(mode): L363-368
+flask/tests/test_helpers.py#65 fn def test_open_resource_with_encoding(tmp_path, encoding): L371-377
+flask/tests/type_check/typing_error_handler.py#1 imports from __future__ import annotations L1-8
+flask/tests/type_check/typing_error_handler.py#2 code app = Flask(__name__) L10-10
+flask/tests/type_check/typing_error_handler.py#3 fn def handle_400(e: BadRequest) -> str: L13-17
+flask/tests/type_check/typing_error_handler.py#4 fn def handle_custom(e: ValueError) -> str: L20-22
+flask/tests/type_check/typing_error_handler.py#5 fn def handle_accept_base(e: Exception) -> str: L25-27
+flask/tests/type_check/typing_error_handler.py#6 fn def handle_multiple(e: BadRequest | NotFound) -> str: L30-33

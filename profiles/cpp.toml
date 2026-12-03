@@ -1,0 +1,40 @@
+id = "cpp"
+language = "C++"
+extensions = ["cc", "cpp", "cxx", "hh", "hpp", "hxx"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+decorator_prefixes = ["template"]
+block_style = "braces"
+reserved_words = ["if", "for", "while", "switch", "return", "sizeof", "else", "do", "catch", "new"]
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+delim_raw = true
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[declaration]]
+kind = "namespace"
+pattern = '^\s*namespace\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "class"
+pattern = '^\s*(?:class|struct)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "enum"
+pattern = '^\s*(?:enum\s+class|enum)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:[A-Za-z_][A-Za-z0-9_:<>,\s\*&]*?\s+)?(?P<name>~?[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*\([^;]*\)\s*(?:const\s+)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?\{?\s*$'
+name_group = "name"

@@ -1,0 +1,8 @@
+sample.rs
+├── use std::collections::HashMap;  L1-5
+├── pub struct Parser { … }         L8
+├── impl Parser { … }               L15
+├── fn main() { … }                 L33
+├── pub trait Parsable { … }        L43
+├── impl Parsable for Parser { … }  L48
+└── mod helpers { … }               L54

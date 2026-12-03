@@ -1,0 +1,414 @@
+Query: Where is isObjectRepresentableAsLongLong defined?
+
+redis/src/object.c#1 header /* Redis Object implementation. L1-12
+redis/src/object.c#2 imports #include "server.h" L14-21
+redis/src/object.c#3 code #ifdef __CYGWIN__ L23-25
+redis/src/object.c#4 code static_assert(sizeof(kvBits) == 1, "kvBits must be a single byte"); L27-27
+redis/src/object.c#5 fn uint64_t *kvobjMetaRef(kvobj *kv, int metaId) { L29-44 // Map a metadata ID (bit index) to its compacted slot number among set bits, then return a pointer to that slot.
+redis/src/object.c#6 code /* For objects with large embedded keys, we reserve space for an expire field, L46-48
+redis/src/object.c#7 comment /* ===================== Creation and parsing of objects ==================== */ L50-50
+redis/src/object.c#8 fn kvobj *kvobjCreate(int type, const sds key, void *ptr, uint32_t keyMetaBits) { L52-110 // Creates kvobj (with embedded key and optional metadata) keyMetaBits - bitmask of active metadata classes to allocate space for (bit 0 is reserved for expiration).
+redis/src/object.c#9 fn robj *createObject(int type, void *ptr) { L112-122
+redis/src/object.c#10 fn void initObjectLRUOrLFU(robj *o) { L124-135
+redis/src/object.c#11 fn robj *makeObjectShared(robj *o) { L137-152 // Set a special refcount in the object to make it "shared": incrRefCount and decrRefCount() will test for this special refcount and will not touch the object.
+redis/src/object.c#12 fn robj *createRawStringObject(const char *ptr, size_t len) { L154-158 // Create a string object with encoding OBJ_ENCODING_RAW, that is a plain string object where o->ptr points to a proper sds string.
+redis/src/object.c#13 fn static kvobj *kvobjCreateEmbedString(const char *val_ptr, size_t val_len, L160-217 // Creates a new embedded string object and copies the content of key, val and expire to the new object.
+redis/src/object.c#14 fn static inline robj *createEmbeddedStringObject(const char *val_ptr, size_t val_len) { L219-250 // Create a string object with encoding OBJ_ENCODING_EMBSTR, that is an object where the sds string is actually an unmodifiable string allocated in the same chunk as the object itself.
+redis/src/object.c#15 fn sds kvobjGetKey(const kvobj *kv) { L252-261 // SDS header size of the embedded key, indexed by kvBits->key_sds_type.
+redis/src/object.c#16 fn long long kvobjGetExpire(const kvobj *kv) { L263-269
+redis/src/object.c#17 fn kvobj *kvobjSetExpire(kvobj *kv, long long expire) { L271-287 // This functions may reallocate the value.
+redis/src/object.c#18 fn kvobj *kvobjSet(sds key, robj *val, uint32_t keyMetaBits) { L289-340 // This functions may reallocate the value.
+redis/src/object.c#19 code /* Create a string object with EMBSTR encoding if it is smaller than L342-348
+redis/src/object.c#20 fn robj *createStringObject(const char *ptr, size_t len) { L349-354
+redis/src/object.c#21 fn robj *tryCreateRawStringObject(const char *ptr, size_t len) { L356-361 // Same as CreateRawStringObject, can return NULL if allocation fails
+redis/src/object.c#22 fn robj *tryCreateStringObject(const char *ptr, size_t len) { L363-369 // Same as createStringObject, can return NULL if allocation fails
+redis/src/object.c#23 fn robj *createStringObjectFromLongLongWithOptions(long long value, int flag) { L371-392 // Create a string object from a long long value according to the specified flag.
+redis/src/object.c#24 fn robj *createStringObjectFromLongLong(long long value) { L394-398 // Wrapper for createStringObjectFromLongLongWithOptions() always demanding to create a shared object if possible.
+redis/src/object.c#25 fn robj *createStringObjectFromLongLongForValue(long long value) { L400-412 // The function avoids returning a shared integer when LFU/LRU info are needed, that is, when the object is used as a value in the key space(for instance when the INCR command is used), and Redis is configured to evict based on LFU/LRU, so we want LFU/LRU values specific for each key.
+redis/src/object.c#26 fn robj *createStringObjectFromLongLongWithSds(long long value) { L414-418 // Create a string object that contains an sds inside it.
+redis/src/object.c#27 fn robj *createStringObjectFromLongDouble(long double value, int humanfriendly) { L420-430 // Create a string object from a long double.
+redis/src/object.c#28 fn robj *dupStringObject(const robj *o) { L432-459 // Duplicate a string object, with the guarantee that the returned object has the same encoding as the original one.
+redis/src/object.c#29 fn robj *createQuicklistObject(int fill, int compress) { L461-466
+redis/src/object.c#30 fn robj *createListListpackObject(void) { L468-473
+redis/src/object.c#31 fn robj *createSetObject(void) { L475-480
+redis/src/object.c#32 fn robj *createIntsetObject(void) { L482-487
+redis/src/object.c#33 fn robj *createSetListpackObject(void) { L489-494
+redis/src/object.c#34 fn robj *createHashObject(void) { L496-501
+redis/src/object.c#35 fn robj *createZsetObject(void) { L503-512
+redis/src/object.c#36 fn robj *createZsetBtreeObject(void) { L514-519 // Create an empty sorted set using the packed B+ tree encoding.
+redis/src/object.c#37 fn robj *createZsetListpackObject(void) { L521-526
+redis/src/object.c#38 fn robj *createStreamObject(void) { L528-533
+redis/src/object.c#39 code #ifdef ENABLE_GCRA L535-535
+redis/src/object.c#40 fn robj *createGCRAObject(long long value) { L536-551
+redis/src/object.c#41 code #endif L552-552
+redis/src/object.c#42 fn robj *createArrayObject(void) { L554-559
+redis/src/object.c#43 fn robj *createModuleObject(moduleType *mt, void *value) { L561-566
+redis/src/object.c#44 fn void freeStringObject(robj *o) { L568-572
+redis/src/object.c#45 fn void freeListObject(robj *o) { L574-582
+redis/src/object.c#46 fn void freeSetObject(robj *o) { L584-586
+redis/src/object.c#47 fn void freeZsetObject(robj *o) { L588-606
+redis/src/object.c#48 fn void freeHashObject(robj *o) { L608-610
+redis/src/object.c#49 fn void freeModuleObject(robj *o) { L612-616
+redis/src/object.c#50 fn void freeStreamObject(robj *o) { L618-620
+redis/src/object.c#51 code #ifdef ENABLE_GCRA L622-622
+redis/src/object.c#52 fn void freeGCRAObject(robj *o) { L623-629
+redis/src/object.c#53 code #endif L630-630
+redis/src/object.c#54 fn void freeArrayObject(robj *o) { L632-634
+redis/src/object.c#55 fn void incrRefCount(robj *o) { L636-648
+redis/src/object.c#56 fn void decrRefCount(robj *o) { L650-697
+redis/src/object.c#57 fn void dismissSds(sds s) { L699-702 // See dismissObject()
+redis/src/object.c#58 fn void dismissStringObject(robj *o) { L704-709 // See dismissObject()
+redis/src/object.c#59 fn void dismissListObject(robj *o, size_t size_hint) { L711-734 // See dismissObject()
+redis/src/object.c#60 fn void dismissSetObject(robj *o, size_t size_hint) { L736-768 // See dismissObject()
+redis/src/object.c#61 fn void dismissZsetObject(robj *o, size_t size_hint) { L770-796 // See dismissObject()
+redis/src/object.c#62 fn void dismissHashObject(robj *o, size_t size_hint) { L798-838 // See dismissObject()
+redis/src/object.c#63 fn void dismissStreamObject(robj *o, size_t size_hint) { L840-858 // See dismissObject()
+redis/src/object.c#64 fn void dismissArrayObject(robj *o, size_t size_hint) { L860-863 // See dismissObject()
+redis/src/object.c#65 code #ifdef ENABLE_GCRA L865-865
+redis/src/object.c#66 fn void dismissGCRAObject(robj *o, size_t size_hint) { L866-871
+redis/src/object.c#67 code #endif L872-872
+redis/src/object.c#68 fn void dismissObject(robj *o, size_t size_hint) { L874-912 // When creating a snapshot in a fork child process, the main process and child process share the same physical memory pages, and if / when the parent modifies any keys due to write traffic, it'll cause CoW which consume physical memory.
+redis/src/object.c#69 fn int checkType(client *c, robj *o, int type) { L914-921
+redis/src/object.c#70 fn int checkStringOrBitmapType(client *c, robj *o) { L923-929
+redis/src/object.c#71 fn int isSdsRepresentableAsLongLong(sds s, long long *llval) { L931-933
+redis/src/object.c#72 fn int isObjectRepresentableAsLongLong(robj *o, long long *llval) { L935-943
+redis/src/object.c#73 fn void trimStringObjectIfNeeded(robj *o, int trim_small_values) { L945-961 // Optimize the SDS string inside the string object to require little space, in case there is more than 10% of free space at the end of the SDS.
+redis/src/object.c#74 fn robj *tryObjectEncodingEx(robj *o, int try_trim) { L963-1022 // Try to encode a string object in order to save space
+redis/src/object.c#75 fn robj *tryObjectEncoding(robj *o) { L1024-1026
+redis/src/object.c#76 fn size_t getObjectLength(robj *o) { L1028-1043
+redis/src/object.c#77 fn robj *getDecodedObject(robj *o) { L1045-1063 // Get a decoded version of an encoded object (returned as a new object).
+redis/src/object.c#78 comment /* Compare two string objects via strcmp() or strcoll() depending on flags. L1065-1071
+redis/src/object.c#79 code #define REDIS_COMPARE_BINARY (1<<0) L1073-1074
+redis/src/object.c#80 fn int compareStringObjectsWithFlags(const robj *a, const robj *b, int flags) { L1076-1106
+redis/src/object.c#81 fn int compareStringObjects(const robj *a, const robj *b) { L1108-1111 // Wrapper for compareStringObjectsWithFlags() using binary comparison.
+redis/src/object.c#82 fn int collateStringObjects(const robj *a, const robj *b) { L1113-1116 // Wrapper for compareStringObjectsWithFlags() using collation.
+redis/src/object.c#83 fn int equalStringObjects(robj *a, robj *b) { L1118-1136 // Equal string objects return 1 if the two objects are the same from the point of view of a string comparison, otherwise 0 is returned.
+redis/src/object.c#84 fn size_t stringObjectLen(robj *o) { L1138-1145
+redis/src/object.c#85 fn size_t stringObjectAllocSize(const robj *o) { L1147-1160
+redis/src/object.c#86 fn int getDoubleFromObject(const robj *o, double *target) { L1162-1180
+redis/src/object.c#87 fn int getDoubleFromObjectOrReply(client *c, robj *o, double *target, const char *msg) { L1182-1194
+redis/src/object.c#88 fn int getLongDoubleFromObject(robj *o, long double *target) { L1196-1214
+redis/src/object.c#89 fn int getLongDoubleFromObjectOrReply(client *c, robj *o, long double *target, const char *msg) { L1216-1228
+redis/src/object.c#90 fn int getLongLongFromObject(robj *o, long long *target) { L1230-1247
+redis/src/object.c#91 code #ifdef ENABLE_GCRA L1249-1249
+redis/src/object.c#92 fn int getLongLongFromGCRAObject(robj *o, long long *target) { L1250-1264
+redis/src/object.c#93 code #endif L1265-1265
+redis/src/object.c#94 fn int getLongLongFromObjectOrReply(client *c, robj *o, long long *target, const char *msg) { L1267-1279
+redis/src/object.c#95 fn int getLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg) { L1281-1295
+redis/src/object.c#96 fn int getRangeLongFromObjectOrReply(client *c, robj *o, long min, long max, long *target, const char *msg) { L1297-1308
+redis/src/object.c#97 fn int getPositiveLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg) { L1310-1316
+redis/src/object.c#98 fn int getIntFromObjectOrReply(client *c, robj *o, int *target, const char *msg) { L1318-1326
+redis/src/object.c#99 fn char *strEncoding(int encoding) { L1328-1347
+redis/src/object.c#100 comment /* =========================== Memory introspection ========================= */ L1349-1349
+redis/src/object.c#101 fn size_t kvobjComputeSize(robj *key, kvobj *o, size_t sample_size, int dbid) { L1351-1374 // Returns the size in bytes consumed by the object header, key and value in RAM.
+redis/src/object.c#102 fn size_t kvobjAllocSize(kvobj *o) { L1376-1419 // Returns the size in bytes consumed by the object header, key and value in RAM.
+redis/src/object.c#103 code #ifdef ENABLE_GCRA L1421-1421
+redis/src/object.c#104 fn size_t gcraTypeAllocSize(robj *o) { L1422-1431
+redis/src/object.c#105 fn size_t gcraObjectLength(robj *o) { L1433-1437 // The gcra object is a single long long value
+redis/src/object.c#106 code #endif L1438-1438
+redis/src/object.c#107 fn void freeMemoryOverheadData(struct redisMemOverhead *mh) { L1440-1444 // Release data obtained with getMemoryOverheadData().
+redis/src/object.c#108 fn struct redisMemOverhead *getMemoryOverheadData(void) { L1446-1620 // Return a struct redisMemOverhead filled with memory overhead information used for the MEMORY OVERHEAD and INFO command.
+  redis/src/object.c#109 part 1/2 /* Return a struct redisMemOverhead filled with memory overhead L1446-1533
+  redis/src/object.c#110 part 2/2 mem_total += mh->clients_normal; L1534-1620
+redis/src/object.c#111 fn void inputCatSds(void *result, const char *str) { L1622-1628 // Helper for "MEMORY allocator-stats", used as a callback for the jemalloc stats output.
+redis/src/object.c#112 fn sds getMemoryDoctorReport(void) { L1630-1742 // This implements MEMORY DOCTOR.
+redis/src/object.c#113 fn int objectSetLRUOrLFU(robj *val, long long lfu_freq, long long lru_idle, L1744-1775 // Set the object LRU/LFU depending on server.maxmemory_policy.
+redis/src/object.c#114 comment /* ======================= The OBJECT and MEMORY commands =================== */ L1777-1777
+redis/src/object.c#115 fn kvobj *kvobjCommandLookup(client *c, robj *key) { L1779-1783 // This is a helper function for the OBJECT command.
+redis/src/object.c#116 fn kvobj *kvobjCommandLookupOrReply(client *c, robj *key, robj *reply) { L1785-1789
+redis/src/object.c#117 fn void objectCommand(client *c) { L1791-1844 // Object command allows to inspect the internals of a Redis Object.
+redis/src/object.c#118 fn void memoryCommand(client *c) { L1846-2052 // The memory command will eventually be a complete interface for the memory introspection capabilities of Redis.
+  redis/src/object.c#119 part 1/2 /* The memory command will eventually be a complete interface for the L1846-1949
+  redis/src/object.c#120 part 2/2 for (size_t j = 0; j < mh->num_dbs; j++) { L1950-2052
+redis/src/childinfo.c#1 header /* L1-8
+redis/src/childinfo.c#2 imports #include "server.h" L10-12
+redis/src/childinfo.c#3 code typedef struct { L14-20
+redis/src/childinfo.c#4 fn void openChildInfoPipe(void) { L22-33 // Open a child-parent channel used in order to move information about the RDB / AOF saving process from the child to the parent (for instance the amount of copy on write memory used)
+redis/src/childinfo.c#5 fn void closeChildInfoPipe(void) { L35-46 // Close the pipes opened with openChildInfoPipe().
+redis/src/childinfo.c#6 fn void sendChildInfoGeneric(childInfoType info_type, size_t keys, double progress, char *pname) { L48-99 // Send save data to parent.
+redis/src/childinfo.c#7 fn void updateChildInfo(childInfoType information_type, size_t cow, monotime cow_updated, size_t keys, double progress) { L101-117 // Update Child info.
+redis/src/childinfo.c#8 fn int readChildInfo(childInfoType *information_type, size_t *cow, monotime *cow_updated, size_t *keys, double* progress) { L119-147 // Read child info data from the pipe.
+redis/src/childinfo.c#9 fn void receiveChildInfo(void) { L149-163 // Receive info data from child.
+redis/modules/vector-sets/vset_config.h#1 header vector set module configuration. L1-9
+redis/modules/vector-sets/vset_config.h#2 text #ifndef VSET_CONFIG_H L11-12
+redis/modules/vector-sets/vset_config.h#3 code #include "../../src/redismodule.h" L14-14
+redis/modules/vector-sets/vset_config.h#4 code typedef struct { L16-18
+  redis/modules/vector-sets/vset_config.h#5 code int forceSingleThreadExec; L17-17
+redis/modules/vector-sets/vset_config.h#6 code extern VSConfig VSGlobalConfig; L20-20
+redis/modules/vector-sets/vset_config.h#7 code int RegisterModuleConfig(RedisModuleCtx *ctx); L22-22
+redis/modules/vector-sets/vset_config.h#8 text #endif L24-24
+redis/src/rand.h#1 header Copyright (c) 2009-Present, Redis Ltd. L1-8
+redis/src/rand.h#2 text #ifndef REDIS_RANDOM_H L10-11
+redis/src/rand.h#3 code int32_t redisLrand48(void); L13-14
+redis/src/rand.h#4 text #define REDIS_LRAND48_MAX INT32_MAX L16-16
+redis/src/rand.h#5 text #endif L18-18
+redis/src/pqsort.c#1 header /* The following is the NetBSD libc qsort implementation modified in order to L1-6
+redis/src/pqsort.c#2 comment /* $NetBSD: qsort.c,v 1.19 2009/01/30 23:38:44 lukem Exp $ */ L9-9
+redis/src/pqsort.c#3 comment /*- L11-38
+redis/src/pqsort.c#4 imports #include <sys/types.h> L40-43
+redis/src/pqsort.c#5 code static inline char *med3 (char *, char *, char *, L45-47
+redis/src/pqsort.c#6 code #define min(a, b) (a) < (b) ? a : b L49-49
+redis/src/pqsort.c#7 code /* L51-63
+redis/src/pqsort.c#8 code #define SWAPINIT(a, es) swaptype = (uintptr_t)a % sizeof(long) || \ L65-66
+redis/src/pqsort.c#9 fn swapfunc(char *a, char *b, size_t n, int swaptype) L68-76
+redis/src/pqsort.c#10 code #define swap(a, b) \ L78-84
+redis/src/pqsort.c#11 code #define vecswap(a, b, n) if ((n) > 0) swapfunc((a), (b), (size_t)(n), swaptype) L86-86
+redis/src/pqsort.c#12 fn med3(char *a, char *b, char *c, L88-96
+redis/src/pqsort.c#13 fn _pqsort(void *a, size_t n, size_t es, L98-177
+redis/src/pqsort.c#14 fn pqsort(void *a, size_t n, size_t es, L179-185
+redis/src/cluster_slot_stats.h#1 header Copyright (c) 2009-Present, Redis Ltd. L1-13
+redis/src/cluster_slot_stats.h#2 code #include "server.h" L15-16
+redis/src/cluster_slot_stats.h#3 code void clusterSlotStatReset(int slot); L18-20 // General use-cases.
+redis/src/cluster_slot_stats.h#4 code void clusterSlotStatsAddCpuDuration(client *c, ustime_t duration); L22-24 // cpu-usec metric.
+redis/src/cluster_slot_stats.h#5 code void clusterSlotStatsAddNetworkBytesInForUserClient(client *c); L26-27 // network-bytes-in metric.
+redis/src/cluster_slot_stats.h#6 code void clusterSlotStatsAddNetworkBytesOutForUserClient(client *c); L29-33 // network-bytes-out metric.
+redis/src/crc64.h#1 text #ifndef CRC64_H L1-2
+redis/src/crc64.h#2 code #include <stdint.h> L4-4
+redis/src/crc64.h#3 code void crc64_init(void); L6-9
+redis/src/crc64.h#4 code #ifdef REDIS_TEST L11-13
+redis/src/crc64.h#5 text #endif L15-15
+redis/tests/modules/rdbloadsave.c#1 imports #include "redismodule.h" L1-7
+redis/tests/modules/rdbloadsave.c#2 fn int sanity(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L9-51 // Sanity tests to verify inputs and return values.
+redis/tests/modules/rdbloadsave.c#3 fn int cmd_rdbsave(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L53-78
+redis/tests/modules/rdbloadsave.c#4 fn int cmd_rdbsave_fork(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L80-114 // Fork before calling RM_RdbSave().
+redis/tests/modules/rdbloadsave.c#5 fn int cmd_rdbload(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L116-140
+redis/tests/modules/rdbloadsave.c#6 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L142-162
+redis/src/t_set.c#1 header /* L1-13
+redis/src/t_set.c#2 imports #include "server.h" L14-17
+redis/src/t_set.c#3 comment /*============================================================================= L19-31
+redis/src/t_set.c#4 comment /*============================================================================= L33-35
+redis/src/t_set.c#5 code /* Per-encoding operations for the set type. Each function operates on a robj L37-59
+redis/src/t_set.c#6 struct struct _setTypeOps { L61-119
+redis/src/t_set.c#7 code /* Returns the ops of the given set encoding (OBJ_ENCODING_*). */ L121-122
+redis/src/t_set.c#8 code /* One instance per encoding, defined in the section of the encoding below. */ L124-128
+redis/src/t_set.c#9 comment /*============================================================================= L130-134
+redis/src/t_set.c#10 fn static inline const setTypeOps *setTypeGetOps(int encoding) { L136-148 // Returns the setTypeOps table for the given OBJ_ENCODING_* value.
+redis/src/t_set.c#11 code /* Compute the UNION or DIFF (per 'op') of the 'setnum' sets named in 'setkeys'. L150-161
+redis/src/t_set.c#12 fn robj *setTypeCreate(sds value, size_t size_hint) { L163-180 // Factory method to return a set that *can* hold "value".
+redis/src/t_set.c#13 fn void setTypeMaybeConvert(robj *set, size_t size_hint) { L182-191 // Check if the existing set should be converted to another encoding based off the the size hint.
+redis/src/t_set.c#14 fn static size_t intsetMaxEntries(void) { L193-199 // Return the maximum number of entries to store in an intset.
+redis/src/t_set.c#15 fn static void maybeConvertIntset(robj *subject) { L201-206 // Converts intset to HT if it contains too many entries.
+redis/src/t_set.c#16 fn static void maybeConvertToIntset(robj *set) { L208-234 // When you know all set elements are integers, call this to convert the set to an intset.
+redis/src/t_set.c#17 fn int setTypeAddAuxInline(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L236-275 // Add member.
+redis/src/t_set.c#18 fn int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L277-279
+redis/src/t_set.c#19 fn int setTypeAddInline(robj *subject, sds value) { L281-288 // Add the specified sds value into a set.
+redis/src/t_set.c#20 fn int setTypeAdd(robj *subject, sds value) { L290-292
+redis/src/t_set.c#21 fn int setTypeAddExAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, uint64_t expire) { L294-326 // Like setTypeAddAux(), and the member gets the given expiration, or none if it is EB_EXPIRE_TIME_INVALID.
+redis/src/t_set.c#22 fn int setTypeGetExpireAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, uint64_t *expire) { L328-345 // Like setTypeIsMemberAux(), but reports the expiration of the member.
+redis/src/t_set.c#23 fn static int setTypeAddMergeExpireSlow(robj *dst, char *str, size_t len, int64_t llval, L347-357 // The part of setTypeAddMergeExpire() for a source member with an expiration.
+redis/src/t_set.c#24 fn __attribute__((always_inline)) static inline int setTypeAddMergeExpire(robj *dst, char *str, size_t len, int64_t llval, L359-376 // Adds a member to the destination set of a STORE command, merging the expiration with member's expiration if it is there already.
+redis/src/t_set.c#25 fn int setTypeRemove(robj *setobj, sds value) { L378-382 // Deletes a value provided as an sds string from the set.
+redis/src/t_set.c#26 fn int setTypeRemoveAux(robj *setobj, char *str, size_t len, int64_t llval, int str_is_sds) { L384-399 // Remove a member.
+redis/src/t_set.c#27 fn int setTypeIsMember(robj *subject, sds value) { L401-405 // Check if an sds string is a member of the set.
+redis/src/t_set.c#28 fn int setTypeIsMemberAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L407-430 // Membership checking optimized for the different encodings.
+redis/src/t_set.c#29 fn void setTypeInitIterator(setTypeIterator *si, robj *subject, int mode) { L432-440
+redis/src/t_set.c#30 fn void setTypeResetIterator(setTypeIterator *si) { L442-445
+redis/src/t_set.c#31 fn int setTypeNextWithExpire(setTypeIterator *si, char **str, size_t *len, int64_t *llele) { L447-460 // The slow path of setTypeNext(), for a member with an expiration.
+redis/src/t_set.c#32 fn inline int setTypeNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) { L462-493 // Move to the next entry in the set.
+redis/src/t_set.c#33 fn sds setTypeNextObject(setTypeIterator *si) { L495-510 // The not copy on write friendly version but easy to use version of setTypeNext() is setTypeNextObject(), returning new SDS strings.
+redis/src/t_set.c#34 fn int setTypeRandomElement(robj *setobj, char **str, size_t *len, int64_t *llele) { L512-528 // Return random element from a non empty set.
+redis/src/t_set.c#35 fn robj *setTypePopRandom(robj *set) { L530-557 // Pops a random element and returns it as an object.
+redis/src/t_set.c#36 fn unsigned long setTypeSize(const robj *subject) { L559-561
+redis/src/t_set.c#37 fn size_t setTypeAllocSize(const robj *o) { L563-566
+redis/src/t_set.c#38 fn void setTypeConvert(robj *setobj, int enc) { L568-573 // Convert the set to specified encoding.
+redis/src/t_set.c#39 fn int setTypeConvertAndExpand(robj *setobj, int enc, unsigned long cap, int panic) { L575-617 // Converts a set to the specified encoding, pre-sizing it for 'cap' elements.
+redis/src/t_set.c#40 fn robj *setTypeDup(robj *o) { L619-627 // This is a helper function for the COPY command.
+redis/src/t_set.c#41 fn void setTypeFree(robj *o) { L629-634 // Frees the internals of a set object (but not the robj itself).
+redis/src/t_set.c#42 comment /*============================================================================= L636-641
+redis/src/t_set.c#43 fn ExpireMeta *setGetExpireMeta(const eItem set) { L643-652 // Retrieve the ExpireMeta associated with the set, used by db->subexpires.
+redis/src/t_set.c#44 fn uint64_t setTypeGetMinExpire(robj *o, int accurate) { L654-661 // Returns the earliest member expiration time of the set, or EB_EXPIRE_TIME_INVALID if no member has one.
+redis/src/t_set.c#45 fn int setHasSubexpiry(const kvobj *o) { L663-669 // Returns 1 if the set currently has an ExpireMeta attached and can be registered in db->subexpires.
+redis/src/t_set.c#46 fn int setIsRegisteredInSubexpires(const kvobj *set) { L671-676 // Returns 1 if the set is registered in db->subexpires, which then holds a pointer to the key object (the active defrag must update it when it moves).
+redis/src/t_set.c#47 fn int setTypeExpireTimeElapsed(uint64_t expire) { L678-695 // Returns 1 if an expiration time (absolute, in milliseconds) has passed and the member it belongs to must be treated as if it did not exist.
+redis/src/t_set.c#48 fn int setTypeGetExpire(robj *set, sds member, uint64_t *expire) { L697-706 // Looks up a member.
+redis/src/t_set.c#49 fn void setTypeConvertToExpireEncoding(robj *set) { L708-728 // Prepares a set to hold member expirations: a set that cannot hold them as it is (an intset or a listpack) is converted to the listpack with expirations encoding if its members fit in a listpack, or to a hashtable otherwise, and a hashtable gets the metadata of the expirations.
+redis/src/t_set.c#50 comment /*----------------------------------------------------------------------------- L730-732
+redis/src/t_set.c#51 code /* Conditions of the SEXPIRE family (evaluated per member). */ L734-738
+redis/src/t_set.c#52 code /* Flags of SADDEX. */ L740-747
+redis/src/t_set.c#53 code /* Reply codes per member, the same as the hash field expiration commands. */ L749-755
+redis/src/t_set.c#54 comment /*----------------------------------------------------------------------------- L757-759
+redis/src/t_set.c#55 code #define SME_STACK_SIZE 64 L761-761
+redis/src/t_set.c#56 code /* A vec with an embedded stack buffer, used to collect the member robj pointers L763-765
+redis/src/t_set.c#57 fn static inline vec *memvecInit(memvec *mv, size_t cap) { L767-771
+redis/src/t_set.c#58 fn static void propagateSetMemberDeletion(redisDb *db, sds key, char *member, size_t len) { L773-793 // Propagates the removal of a member as an explicit SREM, whatever the reason for the removal is (an expiration time in the past, lazy or active expiry).
+redis/src/t_set.c#59 fn static inline int setMemberIsGone(int exists, uint64_t expire) { L795-799 // The reply for a member that is logically expired but was not removed yet: treated as if the member did not exist.
+redis/src/t_set.c#60 comment /*----------------------------------------------------------------------------- L801-807
+redis/src/t_set.c#61 fn static int setLazyDeletable(void) { L809-817 // Returns 1 if this node may remove a logically expired member itself right now.
+redis/src/t_set.c#62 fn static int setLazyDeleteExpiredMember(redisDb *db, kvobj *set, sds member, int flags) { L819-856 // Removes a member that was found logically expired: removes it, propagates the SREM, and does the bookkeeping, as per the flags.
+redis/src/t_set.c#63 fn int setTypeIsMemberLazy(redisDb *db, kvobj *set, sds member, int flags, int *setDeleted) { L858-892 // Checks whether a member is in the set, removing it if it is logically expired and this node is allowed to.
+redis/src/t_set.c#64 struct typedef struct SetExpireCtx { L894-901 // Callback of the expire() op: propagates the removal of a member and collects it for the keyspace event.
+redis/src/t_set.c#65 fn static void setExpireMemberCb(void *c, char *str, size_t len, int64_t llval) { L903-915
+redis/src/t_set.c#66 fn uint64_t setTypeExpire(redisDb *db, kvobj *set, uint32_t *quota, int updateSubexpires, int activeEx) { L917-980 // Deletes the expired members of the set, up to the quota, and deletes the set if it is left empty.
+redis/src/t_set.c#67 fn int setTypeExpireIfNeededSlow(redisDb *db, kvobj *set) { L982-1011 // Deletes all the expired members of the set (and the set itself if it is left empty) unless this node must not delete expired data right now.
+redis/src/t_set.c#68 fn void setTypeUpdateSubexpiry(redisDb *db, kvobj *set) { L1013-1037 // Registers the set in db->subexpires with its earliest member expiration, or updates or removes the registration, to match the set as it is now.
+redis/src/t_set.c#69 comment /*============================================================================= L1039-1042
+redis/src/t_set.c#70 fn static int isResolveEncodingForAdd(robj *set, size_t len) { L1044-1064 // Decides whether the set is still small enough to become a listpack, or must go straight to a hash table.
+redis/src/t_set.c#71 fn static int isRawAdd(robj *set, char *str, size_t len, int64_t *llvalp, int str_is_sds, int after_convert, int *target_enc) { L1066-1086 // A NULL str means the caller already has the value as an integer (llval) and there's nothing to parse.
+redis/src/t_set.c#72 fn static int isRawRemove(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1088-1099
+redis/src/t_set.c#73 fn static int isIsMember(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1101-1110
+redis/src/t_set.c#74 fn static void isIterInit(setTypeIterator *si) { L1112-1114
+redis/src/t_set.c#75 fn static void isIterReset(setTypeIterator *si) { L1116-1119
+redis/src/t_set.c#76 fn static int isIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) { L1121-1126
+redis/src/t_set.c#77 fn static void isRandomElement(robj *set, char **str, size_t *len, int64_t *llele) { L1128-1132
+redis/src/t_set.c#78 fn static unsigned long isSize(const robj *set) { L1134-1136
+redis/src/t_set.c#79 fn static size_t isAllocSize(const robj *set) { L1138-1140
+redis/src/t_set.c#80 fn static robj *isSetDup(robj *o) { L1142-1150
+redis/src/t_set.c#81 fn static void isFree(robj *set) { L1152-1154
+redis/src/t_set.c#82 code const setTypeOps setTypeOpsIntset = { L1156-1170
+redis/src/t_set.c#83 comment /*============================================================================= L1172-1175
+redis/src/t_set.c#84 fn void setTypeListpackShrinkToFit(robj *set) { L1177-1179
+redis/src/t_set.c#85 fn static int lpRawAdd(robj *set, char *str, size_t len, int64_t *llvalp, int str_is_sds, int after_convert, int *target_enc) { L1181-1220
+redis/src/t_set.c#86 fn static int lpRawRemove(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1222-1232
+redis/src/t_set.c#87 fn static int lpIsMember(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1234-1240
+redis/src/t_set.c#88 fn static void lpIterInit(setTypeIterator *si) { L1242-1244
+redis/src/t_set.c#89 fn static void lpIterReset(setTypeIterator *si) { L1246-1249
+redis/src/t_set.c#90 fn static int lpIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) { L1251-1265
+redis/src/t_set.c#91 fn static void lpRandomElement(robj *set, char **str, size_t *len, int64_t *llele) { L1267-1274
+redis/src/t_set.c#92 fn static unsigned long lpSize(const robj *set) { L1276-1278
+redis/src/t_set.c#93 fn static size_t lpAllocSize(const robj *set) { L1280-1282
+redis/src/t_set.c#94 fn static robj *lpSetDup(robj *o) { L1284-1292
+redis/src/t_set.c#95 fn static void lpSetFree(robj *set) { L1294-1296
+redis/src/t_set.c#96 fn static void *lpConvertFrom(robj *set, unsigned long cap, int panic) { L1298-1324
+redis/src/t_set.c#97 code const setTypeOps setTypeOpsListpack = { L1326-1339
+redis/src/t_set.c#98 comment /*============================================================================= L1341-1343
+redis/src/t_set.c#99 comment /* Backend of the listpackex encoding (OBJ_ENCODING_LISTPACK_EX). L1345-1354
+redis/src/t_set.c#100 code #define LPEX_NO_TTL 0 L1356-1356
+redis/src/t_set.c#101 fn static inline listpackEx *lpexOf(const robj *set) { L1358-1360
+redis/src/t_set.c#102 fn static void lpexFreeWrapper(listpackEx *lpt) { L1362-1366 // Frees a listpackEx wrapper and its listpack.
+redis/src/t_set.c#103 fn static listpackEx *lpexCreateWrapper(unsigned char *lp) { L1368-1374 // Creates an empty wrapper that is not registered in any ebuckets.
+redis/src/t_set.c#104 fn static inline uint64_t lpexTtlAfter(unsigned char *lp, unsigned char *p) { L1376-1383 // Reads the ttl element that follows the member element 'p'.
+redis/src/t_set.c#105 fn static inline uint64_t lpexTtlToExpire(uint64_t ttl) { L1385-1387
+redis/src/t_set.c#106 fn static unsigned char *lpexFind(unsigned char *lp, char *str, size_t len) { L1389-1395 // Finds the member.
+redis/src/t_set.c#107 struct struct lpexFindArgs { L1397-1403 // Arguments of the callback below.
+redis/src/t_set.c#108 fn static int lpexCbFindPos(const unsigned char *lp, unsigned char *p, void *user, L1405-1423 // Callback for lpFindCb(): finds the position where a pair with the given ttl has to be inserted, that is, the first pair that has no ttl or a larger one.
+redis/src/t_set.c#109 fn static unsigned char *lpexInsertPair(unsigned char *lp, char *str, size_t len, L1425-1450 // Inserts a (member, ttl) pair keeping the listpack ordered by ttl.
+redis/src/t_set.c#110 fn static int lpexRawAddCommon(robj *set, char *str, size_t len, int64_t *llvalp, int after_convert, L1452-1486
+redis/src/t_set.c#111 fn static int lpexRawAdd(robj *set, char *str, size_t len, int64_t *llvalp, int str_is_sds, L1488-1493
+redis/src/t_set.c#112 fn static int lpexRawAddEx(robj *set, char *str, size_t len, int64_t *llvalp, int str_is_sds, L1495-1500
+redis/src/t_set.c#113 fn static int lpexRawRemove(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1502-1510
+redis/src/t_set.c#114 fn static int lpexIsMember(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1512-1516
+redis/src/t_set.c#115 fn static int lpexGetExpire(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, L1518-1528
+redis/src/t_set.c#116 fn static int lpexSetExpire(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, L1530-1555
+redis/src/t_set.c#117 fn static uint64_t lpexMinExpire(robj *set, int accurate) { L1557-1566
+redis/src/t_set.c#118 fn static unsigned long lpexExpire(robj *set, uint64_t now, unsigned long max, setTypeExpireCb cb, void *ctx) { L1568-1593
+redis/src/t_set.c#119 fn static void lpexIterInit(setTypeIterator *si) { L1595-1597
+redis/src/t_set.c#120 fn static void lpexIterReset(setTypeIterator *si) { L1599-1601
+redis/src/t_set.c#121 fn static int lpexIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) { L1603-1619
+redis/src/t_set.c#122 fn static void lpexRandomElement(robj *set, char **str, size_t *len, int64_t *llele) { L1621-1632
+redis/src/t_set.c#123 fn static unsigned long lpexSize(const robj *set) { L1634-1636
+redis/src/t_set.c#124 fn static size_t lpexAllocSize(const robj *set) { L1638-1640
+redis/src/t_set.c#125 fn static robj *lpexSetDup(robj *o) { L1642-1650
+redis/src/t_set.c#126 fn static void lpexSetFree(robj *set) { L1652-1654
+redis/src/t_set.c#127 fn static void *lpexConvertFrom(robj *set, unsigned long cap, int panic) { L1656-1680 // Builds a listpack with expiration from a set without member expirations (a plain listpack or an intset), keeping the order of its members.
+redis/src/t_set.c#128 fn robj *createSetListpackExObject(void) { L1682-1687 // Creates an empty set object encoded as a listpack with expirations.
+redis/src/t_set.c#129 fn unsigned char *setListpackExGetLp(const robj *set) { L1689-1692 // Returns the listpack of a listpack-with-expiration set, as saved in the RDB.
+redis/src/t_set.c#130 fn void setListpackExAttach(robj *set, unsigned char *lp) { L1694-1700 // Makes 'set' (a new object, without a value) a listpack with expirations that owns 'lp'.
+redis/src/t_set.c#131 fn int setListpackExValidate(unsigned char *lp, size_t size, int deep) { L1702-1727 // Validates a listpack loaded from an RDB file or a DUMP payload.
+redis/src/t_set.c#132 fn ExpireMeta *setListpackExGetExpireMeta(const robj *set) { L1729-1734 // Returns the wrapper of a listpack-with-expiration set, for the code that registers the set in db->subexpires.
+redis/src/t_set.c#133 code const setTypeOps setTypeOpsListpackEx = { L1736-1754
+redis/src/t_set.c#134 comment /*============================================================================= L1756-1760
+redis/src/t_set.c#135 comment /*----------------------------------------------------------------------------- L1762-1775
+redis/src/t_set.c#136 code static void setDictEntryDestructor(dict *d, void *entry); L1777-1781
+redis/src/t_set.c#137 code /* ebuckets type of the private tree of a set: the members that have an expiration. */ L1783-1788
+redis/src/t_set.c#138 code /* Set dictionary type. Keys are members, values are not used. */ L1790-1802
+redis/src/t_set.c#139 code /* The same, for sets that have members with an expiration. */ L1804-1817
+redis/src/t_set.c#140 fn static inline int htHasExpire(const dict *d) { L1819-1821
+redis/src/t_set.c#141 fn static ExpireMeta *setMemberGetExpireMeta(const eItem item) { L1823-1825
+redis/src/t_set.c#142 fn static void setDictEntryDestructor(dict *d, void *entry) { L1827-1849
+redis/src/t_set.c#143 fn static size_t setDictMetadataBytes(dict *d) { L1851-1854
+redis/src/t_set.c#144 fn static size_t setDictWithExpireMetadataBytes(dict *d) { L1856-1860
+redis/src/t_set.c#145 fn static void setDictWithExpireOnRelease(dict *d) { L1862-1866
+redis/src/t_set.c#146 fn int setHashtableHasExpire(const robj *set) { L1868-1871 // Returns 1 if the hashtable set has the metadata of the expirations.
+redis/src/t_set.c#147 fn void setHashtableAddExpireSupport(robj *set) { L1873-1883 // Replaces the dict of a hashtable set by one with the metadata of the expirations, if it does not have it yet.
+redis/src/t_set.c#148 fn ExpireMeta *setHashtableGetExpireMeta(const robj *set) { L1885-1889
+redis/src/t_set.c#149 comment /*----------------------------------------------------------------------------- L1891-1893
+redis/src/t_set.c#150 fn static inline int htRawAddCommon(robj *set, char *str, size_t len, int str_is_sds, uint64_t expire) { L1895-1935
+redis/src/t_set.c#151 fn static int htRawAdd(robj *set, char *str, size_t len, int64_t *llvalp, int str_is_sds, int after_convert, int *target_enc) { L1937-1942
+redis/src/t_set.c#152 fn static int htRawAddEx(robj *set, char *str, size_t len, int64_t *llvalp, int str_is_sds, int after_convert, int *target_enc, uint64_t expire) { L1944-1949
+redis/src/t_set.c#153 fn static int htRawRemove(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1951-1957
+redis/src/t_set.c#154 fn static int htIsMember(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) { L1959-1972
+redis/src/t_set.c#155 fn static int htGetExpire(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, uint64_t *expire) { L1974-1982
+redis/src/t_set.c#156 fn static int htSetExpire(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, uint64_t expire) { L1984-2024
+redis/src/t_set.c#157 fn static uint64_t htMinExpire(robj *set, int accurate) { L2026-2031
+redis/src/t_set.c#158 struct typedef struct htExpireCtx { L2033-2037
+redis/src/t_set.c#159 fn static ExpireAction htOnMemberExpire(eItem item, void *c) { L2039-2048 // Called by ebExpire() for each member that expired.
+redis/src/t_set.c#160 fn static unsigned long htExpire(robj *set, uint64_t now, unsigned long max, setTypeExpireCb cb, void *ctx) { L2050-2063
+redis/src/t_set.c#161 code static int htexIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele); L2065-2065
+redis/src/t_set.c#162 fn static void htIterInit(setTypeIterator *si) { L2067-2072
+redis/src/t_set.c#163 fn static void htIterReset(setTypeIterator *si) { L2074-2076
+redis/src/t_set.c#164 fn static int htIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) { L2078-2085
+redis/src/t_set.c#165 fn static int htexIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) { L2087-2093 // htIterNext() for a set that has expiration metadata: also reports the expiration of the member.
+redis/src/t_set.c#166 fn static void htRandomElement(robj *set, char **str, size_t *len, int64_t *llele) { L2095-2100
+redis/src/t_set.c#167 fn static unsigned long htSize(const robj *set) { L2102-2104
+redis/src/t_set.c#168 fn static size_t htAllocSize(const robj *set) { L2106-2109
+redis/src/t_set.c#169 fn static robj *htDup(robj *o) { L2111-2127
+redis/src/t_set.c#170 fn static void htFree(robj *set) { L2129-2135
+redis/src/t_set.c#171 fn static void *htConvertFrom(robj *set, unsigned long cap, int panic) { L2137-2176
+redis/src/t_set.c#172 code const setTypeOps setTypeOpsHT = { L2178-2196
+redis/src/t_set.c#173 comment /*============================================================================= L2198-2200
+redis/src/t_set.c#174 code /* When estimating cardinality with HLL and a LIMIT is set, this is the minimum L2202-2204
+redis/src/t_set.c#175 fn void saddCommand(client *c) { L2206-2254
+redis/src/t_set.c#176 fn void sremCommand(client *c) { L2256-2302
+redis/src/t_set.c#177 fn void smoveCommand(client *c) { L2304-2429
+redis/src/t_set.c#178 fn void sismemberCommand(client *c) { L2431-2443
+redis/src/t_set.c#179 fn void smismemberCommand(client *c) { L2445-2462
+redis/src/t_set.c#180 fn void scardCommand(client *c) { L2464-2471
+redis/src/t_set.c#181 comment /* Handle the "SPOP key <count>" variant. The normal version of the L2473-2474
+redis/src/t_set.c#182 code /* How many times bigger should be the set compared to the remaining size L2476-2479
+redis/src/t_set.c#183 fn void spopWithCountCommand(client *c) { L2481-2731
+  redis/src/t_set.c#184 part 1/2 void spopWithCountCommand(client *c) { L2481-2606
+  redis/src/t_set.c#185 part 2/2 set->ptr = lp; L2607-2731
+redis/src/t_set.c#186 fn void spopCommand(client *c) { L2733-2790
+redis/src/t_set.c#187 comment /* handle the "SRANDMEMBER key <count>" variant. The normal version of the L2792-2793
+redis/src/t_set.c#188 code /* How many times bigger should be the set compared to the requested size L2795-2798
+redis/src/t_set.c#189 code /* If client is trying to ask for a very large number of random elements, L2800-2803
+redis/src/t_set.c#190 fn void srandmemberWithCountCommand(client *c) { L2805-3028
+  redis/src/t_set.c#191 part 1/2 void srandmemberWithCountCommand(client *c) { L2805-2916
+  redis/src/t_set.c#192 part 2/2 unsigned int i = 0; L2917-3028
+redis/src/t_set.c#193 fn void srandmemberCommand(client *c) { L3030-3066 // SRANDMEMBER <key> [<count>]
+redis/src/t_set.c#194 struct typedef struct setopsrc { L3068-3071
+redis/src/t_set.c#195 fn int qsortCompareSetsByCardinality(const void *s1, const void *s2) { L3073-3078
+redis/src/t_set.c#196 fn int qsortCompareSetsByRevCardinality(const void *s1, const void *s2) { L3080-3090 // This is used by SDIFF and in this case we can receive NULL that should be handled as empty sets.
+redis/src/t_set.c#197 fn void sinterGenericCommand(client *c, robj **setkeys, L3092-3304 // SINTER / SINTERSTORE / SINTERCARD 'cardinality_only' work for SINTERCARD, only return the cardinality with minimum processing and memory overheads.
+  redis/src/t_set.c#198 part 1/2 /* SINTER / SINTERSTORE / SINTERCARD L3092-3198
+  redis/src/t_set.c#199 part 2/2 * expirations there is nothing to look up, for any member. */ L3199-3304
+redis/src/t_set.c#200 fn void sinterCommand(client *c) { L3306-3309 // SINTER key [key ...]
+redis/src/t_set.c#201 fn void smembersCommand(client *c) { L3311-3353 // SMEMBERS key
+redis/src/t_set.c#202 fn void sinterCardCommand(client *c) { L3355-3385 // SINTERCARD numkeys key [key ...] [LIMIT limit]
+redis/src/t_set.c#203 fn void sinterstoreCommand(client *c) { L3387-3390 // SINTERSTORE destination key [key ...]
+redis/src/t_set.c#204 fn void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, L3392-3697
+  redis/src/t_set.c#205 part 1/3 void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, L3392-3493
+  redis/src/t_set.c#206 part 2/3 /* We need a temp set object to store our union/diff. If the dstkey L3494-3595
+  redis/src/t_set.c#207 part 3/3 * soon as LIMIT is reached. */ L3596-3697
+redis/src/t_set.c#208 fn void sunionCommand(client *c) { L3699-3702 // SUNION key [key ...]
+redis/src/t_set.c#209 fn void sunioncardCommand(client *c) { L3704-3740 // SUNIONCARD numkeys key [key ...] [APPROX] [LIMIT limit]
+redis/src/t_set.c#210 fn void sunionstoreCommand(client *c) { L3742-3745 // SUNIONSTORE destination key [key ...]
+redis/src/t_set.c#211 fn void sdiffCommand(client *c) { L3747-3750 // SDIFF key [key ...]
+redis/src/t_set.c#212 fn void sdiffstoreCommand(client *c) { L3752-3755 // SDIFFSTORE destination key [key ...]
+redis/src/t_set.c#213 fn void sdiffcardCommand(client *c) { L3757-3787 // SDIFFCARD numkeys key [key ...] [LIMIT limit]
+redis/src/t_set.c#214 fn void sscanCommand(client *c) { L3789-3802
+redis/src/t_set.c#215 comment /*============================================================================= L3804-3808
+redis/src/t_set.c#216 comment /*----------------------------------------------------------------------------- L3810-3816
+redis/src/t_set.c#217 code typedef struct { L3818-3826
+redis/src/t_set.c#218 fn static int parseSetExpireArgs(client *c, SetExpireArgs *args, long long basetime, int unit) { L3828-3901 // Parser for the SEXPIRE family with flexible keyword ordering.
+redis/src/t_set.c#219 fn static void sexpireGenericCommand(client *c, long long basetime, int unit) { L3903-4047
+redis/src/t_set.c#220 fn void sexpireCommand(client *c) { L4049-4052 // SEXPIRE key seconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...]
+redis/src/t_set.c#221 fn void spexpireCommand(client *c) { L4054-4057 // SPEXPIRE key milliseconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...]
+redis/src/t_set.c#222 fn void sexpireatCommand(client *c) { L4059-4062 // SEXPIREAT key unix-time-seconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...]
+redis/src/t_set.c#223 fn void spexpireatCommand(client *c) { L4064-4067 // SPEXPIREAT key unix-time-milliseconds [NX | XX | GT | LT] MEMBERS nummembers member [member ...]
+redis/src/t_set.c#224 comment /*----------------------------------------------------------------------------- L4069-4075
+redis/src/t_set.c#225 fn static int parseSetMembersBlock(client *c, long *numMembers) { L4077-4097 // Parses and validates the MEMBERS block at its fixed position.
+redis/src/t_set.c#226 fn static void sttlGenericCommand(client *c, long long basetime, int unit) { L4099-4129
+redis/src/t_set.c#227 fn void sttlCommand(client *c) { L4131-4134 // STTL key MEMBERS nummembers member [member ...]
+redis/src/t_set.c#228 fn void spttlCommand(client *c) { L4136-4139 // SPTTL key MEMBERS nummembers member [member ...]
+redis/src/t_set.c#229 fn void sexpiretimeCommand(client *c) { L4141-4144 // SEXPIRETIME key MEMBERS nummembers member [member ...]
+redis/src/t_set.c#230 fn void spexpiretimeCommand(client *c) { L4146-4149 // SPEXPIRETIME key MEMBERS nummembers member [member ...]
+redis/src/t_set.c#231 fn void spersistCommand(client *c) { L4151-4236 // SPERSIST key MEMBERS nummembers member [member ...]
+redis/src/t_set.c#232 comment /*----------------------------------------------------------------------------- L4238-4247
+redis/src/t_set.c#233 fn static int parseSaddexArgs(client *c, int *flags, long long *expireTime, int *expireTimePos, L4249-4345 // Parses the SADDEX arguments, in any order of the keywords.
+redis/src/t_set.c#234 fn void saddexCommand(client *c) { L4347-4508
+  redis/src/t_set.c#235 part 1/2 void saddexCommand(client *c) { L4347-4427
+  redis/src/t_set.c#236 part 2/2 if (setsExpire) L4428-4508
+redis/src/listpack_malloc.h#1 header Listpack -- A lists of strings serialization format L1-10
+redis/src/listpack_malloc.h#2 comment Allocator selection. L12-17
+redis/src/listpack_malloc.h#3 code #ifndef LISTPACK_ALLOC_H L19-29

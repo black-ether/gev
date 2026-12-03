@@ -1,0 +1,318 @@
+Query: Where is rdbTryIntegerEncoding defined?
+
+redis/src/rdb.c#1 header /* L1-13
+redis/src/rdb.c#2 imports #include "server.h" L15-37
+redis/src/rdb.c#3 code /* This macro is called when the internal RDB structure is corrupt */ L39-42
+redis/src/rdb.c#4 code /* This macro tells if we are in the context of a RESTORE command, and not loading an RDB or AOF. */ L44-46
+redis/src/rdb.c#5 code char* rdbFileBeingLoaded = NULL; /* used for rdb checking on read error */ L48-48
+redis/src/rdb.c#6 code extern int rdbCheckMode; L50-52
+redis/src/rdb.c#7 code #ifdef __GNUC__ L54-56
+redis/src/rdb.c#8 fn void rdbReportError(int corruption_error, int linenum, char *reason, ...) { L57-99
+redis/src/rdb.c#9 fn ssize_t rdbWriteRaw(rio *rdb, void *p, size_t len) { L101-105
+redis/src/rdb.c#10 fn static inline int rdbIsDumpPayload(const rio *rdb) { L107-111
+redis/src/rdb.c#11 fn int rdbSaveType(rio *rdb, unsigned char type) { L113-115
+redis/src/rdb.c#12 fn int rdbLoadType(rio *rdb) { L117-124 // Load a "type" in RDB format, that is a one byte unsigned integer.
+redis/src/rdb.c#13 fn time_t rdbLoadTime(rio *rdb) { L126-135 // This is only used to load old databases stored with the RDB_OPCODE_EXPIRETIME opcode.
+redis/src/rdb.c#14 fn ssize_t rdbSaveSignedInteger(rio *rdb, int64_t val) { L137-141 // Save a signed 64-bit integer in little-endian format.
+redis/src/rdb.c#15 fn int64_t rdbLoadSignedInteger(rio *rdb, int rdbver) { L143-164 // This function loads a signed 64-bit integer from the RDB file.
+redis/src/rdb.c#16 fn ssize_t rdbSaveMillisecondTime(rio *rdb, long long t) { L166-169 // Wrappers for millisecond time - these just call the signed integer functions
+redis/src/rdb.c#17 fn long long rdbLoadMillisecondTime(rio *rdb, int rdbver) { L171-173
+redis/src/rdb.c#18 fn int rdbSaveLen(rio *rdb, uint64_t len) { L175-209 // Saves an encoded length.
+redis/src/rdb.c#19 fn int rdbLoadLenByRef(rio *rdb, int *isencoded, uint64_t *lenptr) { L212-255 // Load an encoded length.
+redis/src/rdb.c#20 fn uint64_t rdbLoadLen(rio *rdb, int *isencoded) { L257-266 // This is like rdbLoadLenByRef() but directly returns the value read from the RDB stream, signaling an error by returning RDB_LENERR (since it is a too large count to be applicable in any Redis data structure).
+redis/src/rdb.c#21 fn int rdbEncodeInteger(long long value, unsigned char *enc) { L268-292 // Encodes the "value" argument as integer when it fits in the supported ranges for encoded types.
+redis/src/rdb.c#22 fn void *rdbLoadIntegerObject(rio *rdb, int enctype, int flags, size_t *lenptr, size_t *usable) { L294-344 // Loads an integer-encoded object with the specified encoding type "enctype".
+redis/src/rdb.c#23 fn int rdbTryIntegerEncoding(char *s, size_t len, unsigned char *enc) { L346-356 // String objects in the form "2391" "-100" without any space and with a range of values that can fit in an 8, 16 or 32 bit signed value can be encoded as integers to save space
+redis/src/rdb.c#24 fn ssize_t rdbSaveLzfBlob(rio *rdb, void *data, size_t compress_len, L358-381
+redis/src/rdb.c#25 fn ssize_t rdbSaveLzfStringObject(rio *rdb, unsigned char *s, size_t len) { L383-399
+redis/src/rdb.c#26 fn void *rdbLoadLzfStringObject(rio *rdb, int flags, size_t *lenptr, size_t *usable) { L401-455 // Load an LZF compressed string in RDB format.
+redis/src/rdb.c#27 fn ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len) { L457-489 // Save a string object as [len][data] on disk.
+redis/src/rdb.c#28 fn ssize_t rdbSaveLongLongAsStringObject(rio *rdb, long long value) { L491-508 // Save a long long value as either an encoded string or a string.
+redis/src/rdb.c#29 fn ssize_t rdbSaveStringObject(rio *rdb, robj *obj) { L510-520 // Like rdbSaveRawString() gets a Redis object instead.
+redis/src/rdb.c#30 fn void *rdbGenericLoadStringObjectUsable(rio *rdb, int flags, size_t *lenptr, size_t *usable) { L522-599 // Load a string object from an RDB file according to flags: RDB_LOAD_NONE (no flags): load an RDB object, unencoded.
+redis/src/rdb.c#31 fn void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr) { L601-603
+redis/src/rdb.c#32 fn robj *rdbLoadStringObject(rio *rdb) { L605-607
+redis/src/rdb.c#33 fn robj *rdbLoadEncodedStringObject(rio *rdb) { L609-611
+redis/src/rdb.c#34 fn ssize_t rdbSaveDoubleValue(rio *rdb, double val) { L613-644 // Save a double value.
+redis/src/rdb.c#35 fn int rdbLoadDoubleValue(rio *rdb, double *val) { L646-662 // For information about double serialization check rdbSaveDoubleValue()
+redis/src/rdb.c#36 fn int rdbSaveBinaryDoubleValue(rio *rdb, double val) { L664-672 // Saves a double for RDB 8 or greater, where IE754 binary64 format is assumed.
+redis/src/rdb.c#37 fn int rdbLoadBinaryDoubleValue(rio *rdb, double *val) { L674-680 // Loads a double from RDB 8 or greater.
+redis/src/rdb.c#38 fn int rdbSaveBinaryFloatValue(rio *rdb, float val) { L682-686 // Like rdbSaveBinaryDoubleValue() but single precision.
+redis/src/rdb.c#39 fn int rdbLoadBinaryFloatValue(rio *rdb, float *val) { L688-693 // Like rdbLoadBinaryDoubleValue() but single precision.
+redis/src/rdb.c#40 fn int rdbSaveObjectType(rio *rdb, robj *o) { L695-770 // Save the object type of object "o".
+redis/src/rdb.c#41 fn int rdbLoadObjectType(rio *rdb) { L772-779 // Use rdbLoadType() to load a TYPE in RDB format, but returns -1 if the type is not specifically a valid Object Type.
+redis/src/rdb.c#42 fn ssize_t rdbSaveStreamPEL(rio *rdb, rax *pel, int nacks) { L781-827 // This helper function serializes a consumer group Pending Entries List (PEL) into the RDB file.
+redis/src/rdb.c#43 fn ssize_t rdbSaveStreamIdmpEntries(rio *rdb, stream *s) { L829-904 // Serialize the IDMP entries for a stream into the RDB file.
+redis/src/rdb.c#44 fn int rdbLoadStreamIdmpEntries(rio *rdb, stream *s) { L906-1032 // Load IDMP entries for a stream from the RDB file.
+redis/src/rdb.c#45 fn size_t rdbSaveStreamConsumers(rio *rdb, streamCG *cg) { L1034-1084 // Serialize the consumers of a stream consumer group into the RDB.
+redis/src/rdb.c#46 fn static ssize_t rdbSaveArrayElement(rio *rdb, uint64_t idx, void *v) { L1086-1121 // Save a Redis object.
+redis/src/rdb.c#47 fn static ssize_t rdbSaveArraySlice(rio *rdb, arSlice *s, uint64_t slice_id, L1123-1148
+redis/src/rdb.c#48 fn static ssize_t rdbSaveBitmapObject(rio *rdb, const robj *o) { L1150-1175 // OBJ_BITMAP persistence (RDB_TYPE_BITMAP): the bitmap's logical byte length, then an RDB string holding CRoaring's 64-bit portable serialization (RoaringFormatSpec, canonical little-endian fields on every architecture).
+redis/src/rdb.c#49 fn static robj *rdbLoadBitmapObject(rio *rdb) { L1177-1211 // Load a RDB_TYPE_BITMAP value.
+redis/src/rdb.c#50 fn ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) { L1213-1799
+  redis/src/rdb.c#51 part 1/4 ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) { L1213-1359
+  redis/src/rdb.c#52 part 2/4 size_t len; L1360-1506
+  redis/src/rdb.c#53 part 3/4 /* save all hash fields */ L1507-1653
+  redis/src/rdb.c#54 part 4/4 /* Save the consumers of this group. */ L1654-1799
+redis/src/rdb.c#55 fn size_t rdbSavedObjectLen(robj *o, robj *key, int dbid) { L1801-1809 // Return the length the object will have on disk if saved with the rdbSaveObject() function.
+redis/src/rdb.c#56 fn int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid) { L1811-1863 // Save a key-value pair, with expire time, type, key, value.
+redis/src/rdb.c#57 fn ssize_t rdbSaveAuxField(rio *rdb, void *key, size_t keylen, void *val, size_t vallen) { L1865-1875 // Save an AUX field.
+redis/src/rdb.c#58 fn ssize_t rdbSaveAuxFieldStrStr(rio *rdb, char *key, char *val) { L1877-1881 // Wrapper for rdbSaveAuxField() used when key/val length can be obtained with strlen().
+redis/src/rdb.c#59 fn ssize_t rdbSaveAuxFieldStrInt(rio *rdb, char *key, long long val) { L1883-1888 // Wrapper for strlen(key) + integer type (up to long long range).
+redis/src/rdb.c#60 fn int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) { L1890-1922 // Save a few default AUX fields with information about the RDB generated.
+redis/src/rdb.c#61 fn ssize_t rdbSaveSingleModuleAux(rio *rdb, int when, moduleType *mt) { L1924-1985
+redis/src/rdb.c#62 fn ssize_t rdbSaveFunctions(rio *rdb) { L1987-2008
+redis/src/rdb.c#63 fn ssize_t rdbSaveHashTemplates(rio *rdb) { L2010-2048 // RDB save path (not DUMP): Save the hash template registry (id -> field names) so REF-encoded hashes, which store only [id][values...], can resolve their fields at load time.
+redis/src/rdb.c#64 fn ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter, unsigned long long *skipped) { L2050-2146
+redis/src/rdb.c#65 fn int rdbSaveRio(int req, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) { L2148-2206 // Produces a dump of the database in RDB format sending it to the specified Redis I/O channel.
+redis/src/rdb.c#66 fn int rdbSaveRioWithEOFMark(int req, rio *rdb, int *error, rdbSaveInfo *rsi) { L2208-2236 // This helper function is only used for diskless replication.
+redis/src/rdb.c#67 fn static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int rdbflags) { L2238-2290
+redis/src/rdb.c#68 fn int rdbSaveToFile(const char *filename) { L2292-2306 // Save DB to the file.
+redis/src/rdb.c#69 fn int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) { L2308-2350 // Save the DB on disk.
+redis/src/rdb.c#70 fn int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) { L2352-2386
+redis/src/rdb.c#71 fn void rdbRemoveTempFile(pid_t childpid, int from_signal) { L2388-2411 // Note that we may call this function in signal handle 'sigShutdownHandler', so we need guarantee all functions we call are async-signal-safe.
+redis/src/rdb.c#72 fn robj *rdbLoadCheckModuleValue(rio *rdb, char *modulename, int null_on_error) { L2413-2467 // This function is called by rdbLoadObject() when the code is in RDB-check mode and we find a module value of type 2 that can be parsed without the need of the actual module.
+redis/src/rdb.c#73 fn int rdbResolveKeyType(rio *rdb, int *type, int dbid, kvSpec *spec) { L2469-2498 // Load object type and optional key metadata (into `spec`) from RDB stream.
+redis/src/rdb.c#74 fn static int _ziplistPairsEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) { L2500-2540 // callback for hashZiplistConvertAndValidateIntegrity.
+redis/src/rdb.c#75 fn int ziplistPairsConvertAndValidateIntegrity(unsigned char *zl, size_t size, unsigned char **lp) { L2542-2562 // Validate the integrity of the data structure while converting it to listpack and storing it at 'lp'.
+redis/src/rdb.c#76 fn static int _ziplistEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) { L2564-2581 // callback for ziplistValidateIntegrity.
+redis/src/rdb.c#77 fn static int _listZiplistEntryConvertAndValidate(unsigned char *p, unsigned int head_count, void *userdata) { L2583-2601 // callback for ziplistValidateIntegrity.
+redis/src/rdb.c#78 code typedef struct { L2603-2610
+redis/src/rdb.c#79 fn static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *userdata) { L2612-2663 // Validate tuple fields after lpValidateIntegrity checked the entry.
+redis/src/rdb.c#80 fn static int lpValidateIntegrityAndDupsEx(unsigned char *lp, size_t size, L2665-2689 // Validate the integrity of the listpack structure.
+redis/src/rdb.c#81 fn int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int deep, int tuple_len) { L2691-2693
+redis/src/rdb.c#82 comment /* ---- shared SDS-array helpers ---- */ L2695-2695
+redis/src/rdb.c#83 fn static void rdbFreeSdsArray(sds *v, uint64_t count) { L2697-2702 // Free 'count' SDS strings and the array holding them.
+redis/src/rdb.c#84 fn static sds *rdbLoadSdsArray(rio *rdb, uint64_t count, const char *ctx) { L2704-2731 // Load 'count' SDS strings into a fresh array; NULL on failure ('ctx' names it).
+redis/src/rdb.c#85 comment /* ---- RDB file template section (REF-encoded hashes) ---- */ L2733-2733
+redis/src/rdb.c#86 code /* Used during loading, mapping a saved template ID to the loaded template's L2735-2737
+redis/src/rdb.c#87 fn static uint64_t rdbTmplIdHash(const void *key) { L2739-2741
+redis/src/rdb.c#88 fn static int rdbTmplIdCompare(dictCmpCache *cache, const void *k1, const void *k2) { L2743-2746
+redis/src/rdb.c#89 code /* Dict for saved template ID to the loaded template's registry id. */ L2748-2757
+redis/src/rdb.c#90 fn int rdbLoadHashTemplate(rio *rdb) { L2759-2815 // RDB-file load path (not RESTORE): load one hash template record from the RDB template section (one RDB_OPCODE_HASH_TEMPLATE opcode), where templates are stored once by id and REF-encoded hashes reference them.
+redis/src/rdb.c#91 fn static hashTemplate *rdbGetHashTemplateById(uint64_t id) { L2817-2822 // Get template by saved ID (for loading keys).
+redis/src/rdb.c#92 fn void rdbClearHashTemplates(void) { L2824-2834 // Clear RDB template map after load.
+redis/src/rdb.c#93 code /* RDB versions that may hold the compact boundary backlen written by L2836-2839
+redis/src/rdb.c#94 fn static inline unsigned char *rdbUpgradeListpack(unsigned char *lp, size_t *len, int rdbver) { L2841-2848 // Rewrite a listpack just loaded from an RDB of version 'rdbver' in the backlen width the rest of the code reads.
+redis/src/rdb.c#95 comment /* ---- DUMP/RESTORE self-contained payloads ---- */ L2850-2850
+redis/src/rdb.c#96 code /* Converts plain hashes into template-encoded hashes while loading a legacy RDB. L2852-2854
+redis/src/rdb.c#97 fn static unsigned char *rdbLoadTmplLpBlob(rio *rdb, int deep, int rdbver, long long *id_out) { L2856-2891 // Load and validate a TMPL_LP listpack blob whose first entry is a template ID.
+redis/src/rdb.c#98 fn static int rdbCheckTmplLpCount(unsigned char *lp, unsigned long long field_count) { L2893-2901 // A TMPL_LP values listpack must hold one entry per field plus the leading template-id entry.
+redis/src/rdb.c#99 fn static robj *rdbFinalizeTmplLp(unsigned char *lp, hashTemplate *tmpl) { L2903-2915 // Rewrite the leading template-ID entry of 'lp' to tmpl's local id, bump the key ref and wrap the listpack in a TMPL_LP hash object.
+redis/src/rdb.c#100 code /* Field names parsed from a template hash in a RESTORE payload. Either the L2917-2926
+redis/src/rdb.c#101 fn static int rdbLoadTemplateFields(rio *rdb, int deep, int rdbver, rdbTmplFields *out) { L2928-3023 // Read the fields_fmt byte and the field-names section of a template RESTORE payload, filling 'out'.
+redis/src/rdb.c#102 fn static hashTemplate *rdbCreateTemplateFromFields(rdbTmplFields *out) { L3025-3040 // Build the template from parsed fields, called after the values load cleanly.
+redis/src/rdb.c#103 fn static void rdbDiscardTemplateFields(rdbTmplFields *out) { L3042-3048 // Free rdbTmplFields.
+redis/src/rdb.c#104 fn robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *error) L3050-4785 // Load a Redis object of the specified type from the specified file.
+  redis/src/rdb.c#105 part 1/12 /* Load a Redis object of the specified type from the specified file. L3050-3194
+  redis/src/rdb.c#106 part 2/12 rdbReportCorruptRDB("Duplicate set members detected"); L3195-3339
+  redis/src/rdb.c#107 part 3/12 * later when the ziplist is converted to a dict. L3340-3484
+  redis/src/rdb.c#108 part 4/12 } L3485-3629
+  redis/src/rdb.c#109 part 5/12 if (fieldSds == NULL) { L3630-3774
+  redis/src/rdb.c#110 part 6/12 } L3775-3919
+  redis/src/rdb.c#111 part 7/12 o->ptr = NULL; L3920-4064
+  redis/src/rdb.c#112 part 8/12 o->ptr = lp; L4065-4209
+  redis/src/rdb.c#113 part 9/12 /* Insert the key in the radix tree. */ L4210-4353
+  redis/src/rdb.c#114 part 10/12 streamNACK *nack = streamCreateNACK(s, NULL, &nack_id); L4354-4497
+  redis/src/rdb.c#115 part 11/12 } L4498-4641
+  redis/src/rdb.c#116 part 12/12 if (ptr) { L4642-4785
+redis/src/rdb.c#117 fn void startLoading(size_t size, int rdbflags, int async) { L4787-4792 // Mark that we are loading in the global state and setup the fields needed to provide loading stats.
+redis/src/rdb.c#118 fn void loadingSetFlags(char *filename, size_t size, int async) { L4794-4806 // Initialize stats, set loading flags and filename if provided.
+redis/src/rdb.c#119 fn void loadingFireEvent(int rdbflags) { L4808-4818
+redis/src/rdb.c#120 fn void startLoadingFile(size_t size, char* filename, int rdbflags) { L4820-4826 // Mark that we are loading in the global state and setup the fields needed to provide loading stats.
+redis/src/rdb.c#121 fn void loadingAbsProgress(off_t pos) { L4828-4832 // Refresh the absolute loading progress info
+redis/src/rdb.c#122 fn void loadingIncrProgress(off_t size) { L4834-4838 // Refresh the incremental loading progress info
+redis/src/rdb.c#123 fn void updateLoadingFileName(char* filename) { L4840-4843 // Update the file name currently being loaded
+redis/src/rdb.c#124 fn void stopLoading(int success) { L4845-4859 // Loading finished
+redis/src/rdb.c#125 fn void startSaving(int rdbflags) { L4861-4873
+redis/src/rdb.c#126 fn void stopSaving(int success) { L4875-4882
+redis/src/rdb.c#127 fn void rdbLoadProgressCallback(rio *r, const void *buf, size_t len) { L4884-4904 // Track loading progress in order to serve client's from time to time and if needed calculate rdb checksum
+redis/src/rdb.c#128 fn int rdbFunctionLoad(rio *rdb, int ver, functionsLibCtx* lib_ctx, int rdbflags, sds *err) { L4906-4947 // Save the given functions_ctx to the rdb.
+redis/src/rdb.c#129 fn int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi) { L4949-4956 // Load an RDB file from the rio stream 'rdb'.
+redis/src/rdb.c#130 fn static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadingCtx *rdb_loading_ctx) { L4958-5387 // Load an RDB file from the rio stream 'rdb'.
+  redis/src/rdb.c#131 part 1/3 /* Load an RDB file from the rio stream 'rdb'. On success C_OK is returned, L4958-5101
+  redis/src/rdb.c#132 part 2/3 } else if (!strcasecmp(auxkey->ptr,"repl-stream-db")) { L5102-5244
+  redis/src/rdb.c#133 part 3/3 /* Check if the key already expired. This function is used when loading L5245-5387
+redis/src/rdb.c#134 fn int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadingCtx *rdb_loading_ctx) { L5389-5411 // Public entry point for all load paths, so the load-time template registry (rdb_tmpls) is always released here regardless of success or failure.
+redis/src/rdb.c#135 fn int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) { L5413-5415
+redis/src/rdb.c#136 code int slotSnapshotSaveRio(int req, rio *rdb, int *error); L5417-5417
+redis/src/rdb.c#137 fn int rdbLoadWithEmptyFunc(char *filename, rdbSaveInfo *rsi, int rdbflags, void (*emptyDbFunc)(void)) { L5419-5482 // Like rdbLoadRio() but takes a filename instead of a rio stream.
+redis/src/rdb.c#138 fn static void backgroundSaveDoneHandlerDisk(int exitcode, int bysignal, time_t save_end) { L5484-5514 // A background saving child (BGSAVE) terminated its work.
+redis/src/rdb.c#139 fn static void backgroundSaveDoneHandlerSocket(int exitcode, int bysignal) { L5516-5544 // A background saving child (BGSAVE) terminated its work.
+redis/src/rdb.c#140 fn void backgroundSaveDoneHandler(int exitcode, int bysignal) { L5546-5571 // When a background RDB saving/transfer terminates, call the right handler.
+redis/src/rdb.c#141 fn void killRDBChild(void) { L5573-5590 // Kill the RDB saving child using SIGUSR1 (so that the parent will know the child did not exit for an error, but because we wanted), and performs the cleanup needed.
+redis/src/rdb.c#142 fn int rdbSaveToSlavesSockets(int req, rdbSaveInfo *rsi) { L5592-5761 // Spawn an RDB child that writes the RDB to the sockets of the slaves that are currently in SLAVE_STATE_WAIT_BGSAVE_START state.
+  redis/src/rdb.c#143 part 1/2 /* Spawn an RDB child that writes the RDB to the sockets of the slaves L5592-5676
+  redis/src/rdb.c#144 part 2/2 /* Disable RDB compression and checksum in the fork child if requested. L5677-5761
+redis/src/rdb.c#145 fn void saveCommand(client *c) { L5763-5778
+redis/src/rdb.c#146 fn void bgsaveCommand(client *c) { L5780-5815 // BGSAVE [SCHEDULE]
+redis/src/rdb.c#147 fn rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) { L5817-5864 // Populate the rdbSaveInfo structure used to persist the replication information inside the RDB file.
+redis/src/hash_entry.h#1 header /* L1-7
+redis/src/hash_entry.h#2 code /* ----------------------------------------------------------------------------- L9-69
+redis/src/hash_entry.h#3 code #include "sds.h" L71-73
+redis/src/hash_entry.h#4 code /* The maximum allocation size we want to use for entries with embedded values. */ L75-76
+redis/src/hash_entry.h#5 code /* Flags for hEntryCreate() and hEntryUpdate() */ L78-80
+redis/src/hash_entry.h#6 code /* Returns the value string (sds) from the entry. */ L82-83
+redis/src/hash_entry.h#7 code /* A pointer to the value pointer. If embedded or doesn't have a value, returns NULL. */ L85-86
+redis/src/hash_entry.h#8 code /* Gets the expiration timestamp (UNIX time in milliseconds). */ L88-89
+redis/src/hash_entry.h#9 code int hEntryIsExpired(const HashEntry *hEntry); L91-91
+redis/src/hash_entry.h#10 code /* Returns true if the entry has an expiration timestamp set. */ L93-94
+redis/src/hash_entry.h#11 code /* Frees the memory used by the entry (including field/value). */ L96-97
+redis/src/hash_entry.h#12 code /* Creates a new entry with the given field, value, and optional expiry. L99-103
+redis/src/hash_entry.h#13 code /* Updates the value and/or expiry of an existing entry. L105-110
+redis/src/hash_entry.h#14 code /* Calculate entry allocation size based on SDS alloc fields. L112-114
+redis/src/hash_entry.h#15 code /* Returns the address of the entry allocation. */ L116-117
+redis/src/hash_entry.h#16 code /* Defragments the entry and returns the new pointer (if moved). */ L119-120
+redis/src/hash_entry.h#17 code /* Advises allocator to dismiss memory used by entry. */ L122-123
+redis/src/hash_entry.h#18 fn static inline ExpireMeta *hEntryRefExpiryMeta(HashEntry *hEntry) { L125-128 // Get a reference to the expiry metadata if present, NULL otherwise.
+redis/src/hash_entry.h#19 fn static inline sds hEntryGetField(const HashEntry *hEntry) { L130-135 // The entry pointer is the field sds, but that's an implementation detail.
+redis/src/hash_entry.h#20 fn static inline size_t hEntryFieldLen(const HashEntry *hEntry) { L137-139
+redis/src/hash_entry.h#21 code #endif L141-141
+redis/tests/modules/moduleauthtwo.c#1 imports #include "redismodule.h" L1-3
+redis/tests/modules/moduleauthtwo.c#2 comment /* This is a second sample module to validate that module authentication callbacks can be registered L5-6
+redis/tests/modules/moduleauthtwo.c#3 fn int auth_cb(RedisModuleCtx *ctx, RedisModuleString *username, RedisModuleString *password, RedisModuleString **err) { L8-25 // Non Blocking Module Auth callback / implementation.
+redis/tests/modules/moduleauthtwo.c#4 fn int test_rm_register_auth_cb(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L27-33
+redis/tests/modules/moduleauthtwo.c#5 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L35-43
+redis/src/chk.c#1 header /* Implementation of a topK structure using CuckooHeavyKeeper algorithm L1-16
+redis/src/chk.c#2 imports #include "chk.h" L18-25
+redis/src/chk.c#3 code /* Lobby to heavy item promotion threshold */ L27-28
+redis/src/chk.c#4 code #ifndef static_assert L30-32
+redis/src/chk.c#5 code static_assert(LOBBY_PROMOTION_THRESHOLD < CHK_LUT_SIZE, L34-36
+redis/src/chk.c#6 code /* After a heavy item is demoted is starts recursively kicking out other heavy L38-42
+redis/src/chk.c#7 code /* An item is defined as heavy hitter if its count is more or equal to x * N L44-47
+redis/src/chk.c#8 code /* A unique seed for the items when storing them in the heap so it's not related L49-52
+redis/src/chk.c#9 code typedef struct { L54-57
+redis/src/chk.c#10 code #define min(a, b) ((a) < (b) ? (a) : (b)) L59-59
+redis/src/chk.c#11 fn static chkHeapBucket *chkCheckExistInHeap(chkTopK *topk, const char *item, int itemlen, uint64_t fp) { L61-73 // Heap operations
+redis/src/chk.c#12 fn void chkHeapifyDown(chkHeapBucket *array, size_t len, size_t start) { L75-105
+redis/src/chk.c#13 comment /*----------------------------------------------------------------------------- L107-109
+redis/src/chk.c#14 fn chkTopK *chkTopKCreate(int k, int numbuckets, double decay) { L111-147 // Create the chkTopK structure.
+redis/src/chk.c#15 fn void chkTopKRelease(chkTopK *topk) { L149-167 // Release chkTopK resources
+redis/src/chk.c#16 fn static inline int generateAltIdx(fingerprint_t fp, int idx, int numbuckets) { L169-171
+redis/src/chk.c#17 fn fpAndIdx generateItemFpAndIdxs(chkTopK *topk, char *item, int itemlen) { L173-186
+redis/src/chk.c#18 code typedef struct { L188-191
+redis/src/chk.c#19 fn checkEntryRes checkHeavyEntries(chkTopK *topk, fpAndIdx item, counter_t weight) { L193-234 // Check if `item` is a heavy entry.
+redis/src/chk.c#20 fn int isHeavyHitter(chkTopK *topk, counter_t cnt) { L236-241 // A heavy hitter is defined by the paper as an item with counter more or equal to phi * N, where phi is a constant and N is the total count the structure has recorded up to that point
+redis/src/chk.c#21 fn void kickout(chkTopK *topk, chkHeavyEntry entry, int idx, int table_idx) { L243-281 // After a lobby item is promoted it may be placed on a heavy item's spot.
+redis/src/chk.c#22 fn int tryPromoteAndKickout(chkTopK *topk, fpAndIdx item, counter_t new_count, L283-328 // When a lobby entry's counter passes the promotion threshold we try to promote it with some probability.
+redis/src/chk.c#23 fn checkEntryRes checkLobbyEntries(chkTopK *topk, fpAndIdx item, counter_t weight) { L330-365 // Check if an item is a lobby entry
+redis/src/chk.c#24 fn static inline double getDecayProb(chkTopK *topk, counter_t cnt) { L367-377 // Probability to decay cnt with 1.
+redis/src/chk.c#25 fn static inline double getExpDecayCount(chkTopK *topk, lobby_counter_t cnt) { L379-383 // Expected decay steps to decay cnt to 0.
+redis/src/chk.c#26 fn static inline double getMinDecayCount(chkTopK *topk, counter_t cnt) { L385-395 // Expected minimum decay steps to decay cnt with 1.
+redis/src/chk.c#27 fn lobby_counter_t chkDecayCounter(chkTopK *topk, lobby_counter_t cnt, counter_t weight) { L397-452 // When there is a hash-collision between lobby entries we decay the existing lobby entry with the weight of the new one.
+redis/src/chk.c#28 fn sds chkTopKUpdate(chkTopK *topk, char *item, int itemlen, counter_t weight) L454-576 // Update weighted item.
+redis/src/chk.c#29 fn int cmpchkHeapBucket(const void *tmp1, const void *tmp2) { L578-582
+redis/src/chk.c#30 fn chkHeapBucket *chkTopKList(chkTopK *topk) { L584-595 // Get an ordered by count list of topk->k elements inside the topk object.
+redis/src/chk.c#31 fn size_t chkTopKGetMemoryUsage(chkTopK *topk) { L597-601
+redis/src/chk.c#32 code #ifdef REDIS_TEST L603-603
+redis/src/chk.c#33 code #include <stdio.h> L605-606
+redis/src/chk.c#34 code #define UNUSED(x) (void)(x) L608-608
+redis/src/chk.c#35 fn static int findItemInList(chkHeapBucket *list, int k, const char *item, int itemlen) { L610-619
+redis/src/chk.c#36 fn static int verifyListSorted(chkHeapBucket *list, int k) { L621-630
+redis/src/chk.c#37 fn static void chkTopKUpdateAndFreeExpelled(chkTopK *topk, const char *item, int itemlen, counter_t weight) { L632-635
+redis/src/chk.c#38 fn static void testBasicTopK(void) { L637-674
+redis/src/chk.c#39 fn static void testHeavierElementsReplaceLighter(void) { L676-748
+redis/src/chk.c#40 fn static void testManySmallWeightUpdates(void) { L750-808
+redis/src/chk.c#41 fn int chkTopKTest(int argc, char *argv[], int flags) { L810-820
+redis/src/chk.c#42 code #endif /* REDIS_TEST */ L822-822
+redis/src/modules/hellotimer.c#1 header /* Timer API example -- Register and handle timer events L1-11
+redis/src/modules/hellotimer.c#2 imports #include "../redismodule.h" L13-17
+redis/src/modules/hellotimer.c#3 fn void timerHandler(RedisModuleCtx *ctx, void *data) { L19-24 // Timer callback.
+redis/src/modules/hellotimer.c#4 fn int TimerCommand_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L26-39 // HELLOTIMER.TIMER
+redis/src/modules/hellotimer.c#5 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L41-55 // This function must be present on each Redis module.
+redis/src/lzf_c.c#1 header /* L1-35
+redis/src/lzf_c.c#2 imports #include "lzfP.h" L37-38
+redis/src/lzf_c.c#3 code #define HSIZE (1 << (HLOG)) L40-40
+redis/src/lzf_c.c#4 code /* L42-66
+redis/src/lzf_c.c#5 code #if 0 L68-73
+redis/src/lzf_c.c#6 code #define MAX_LIT (1 << 5) L75-77
+redis/src/lzf_c.c#7 code #if __GNUC__ >= 3 L79-85
+redis/src/lzf_c.c#8 code #define expect_false(expr) expect ((expr) != 0, 0) L87-88
+redis/src/lzf_c.c#9 code #if defined(__has_attribute) L90-94
+redis/src/lzf_c.c#10 code #if !defined(NO_SANITIZE) L96-98
+redis/src/lzf_c.c#11 code #if defined(__clang__) L100-104
+redis/src/lzf_c.c#12 code /* L106-119
+redis/src/lzf_c.c#13 fn lzf_compress (const void *const in_data, size_t in_len, L120-315
+  redis/src/lzf_c.c#14 part 1/2 __attribute__((aligned(CACHE_LINE_SIZE))) L120-217
+  redis/src/lzf_c.c#15 part 2/2 len++; if (ref [len] != ip [len]) break; L218-315
+redis/src/zmalloc.h#1 header zmalloc - total amount of allocated memory aware version of malloc() L1-12
+redis/src/zmalloc.h#2 text #ifndef __ZMALLOC_H L14-15
+redis/src/zmalloc.h#3 text #define __xstr(s) __str(s) L17-19 // Double expansion needed for stringification of macro values.
+redis/src/zmalloc.h#4 code #if defined(USE_TCMALLOC) L21-29
+redis/src/zmalloc.h#5 code #elif defined(USE_JEMALLOC) L31-39
+redis/src/zmalloc.h#6 code #elif defined(__APPLE__) L41-45
+redis/src/zmalloc.h#7 code #ifndef ZMALLOC_LIB L47-56 // On native libc implementations, we should still do our best to provide a HAVE_MALLOC_SIZE capability.
+redis/src/zmalloc.h#8 text #if !defined(NO_MALLOC_USABLE_SIZE) && \ L58-61
+  redis/src/zmalloc.h#9 text (defined(__GLIBC__) || defined(__FreeBSD__) || \ L59-61
+redis/src/zmalloc.h#11 code #ifdef __FreeBSD__ L63-71 // Includes for malloc_usable_size()
+redis/src/zmalloc.h#12 text #define HAVE_MALLOC_SIZE 1 L73-74
+redis/src/zmalloc.h#13 text #endif L76-77
+redis/src/zmalloc.h#14 text #if (defined(USE_JEMALLOC) && defined(JEMALLOC_FRAG_HINT)) || defined(DEBUG_DEFRAG_FORCE) L79-84 // We can enable the Redis defrag capabilities only if we are using Jemalloc and the version used is our special version modified for Redis having the ability to return per-allocation fragmentation hints.
+redis/src/zmalloc.h#15 text #if defined(USE_JEMALLOC) && defined(JEMALLOC_ALLOC_WITH_USIZE) L86-91 // We can enable allocation with usable size capabilities only if we are using Jemalloc and the version used is our special version modified for Redis having the ability to return usable size during allocation or deallocation.
+redis/src/zmalloc.h#16 code #include <time.h> L93-93
+redis/src/zmalloc.h#17 code __attribute__((malloc,alloc_size(1),noinline)) void *zmalloc(size_t size); L95-122 // 'noinline' attribute is intended to prevent the `-Wstringop-overread` warning when using gcc-12 later with LTO enabled.
+redis/src/zmalloc.h#18 text int zmalloc_get_allocator_info(int refresh_stats, size_t *allocated, size_t *active, size_t *resident, L123-124
+  redis/src/zmalloc.h#19 code size_t *retained, size_t *muzzy, size_t *frag_smallbins_bytes); L124-124
+redis/src/zmalloc.h#20 text int zmalloc_get_allocator_info_by_arena(unsigned int arena, int refresh_stats, size_t *allocated, L125-126
+  redis/src/zmalloc.h#21 code size_t *active, size_t *resident, size_t *frag_smallbins_bytes); L126-126
+redis/src/zmalloc.h#22 code void set_jemalloc_bg_thread(int enable); L127-133
+redis/src/zmalloc.h#23 code #if defined(USE_JEMALLOC) L135-139
+redis/src/zmalloc.h#24 code #if (defined(USE_JEMALLOC) && defined(HAVE_DEFRAG)) L141-144
+redis/src/zmalloc.h#25 code #ifndef HAVE_MALLOC_SIZE L146-154
+redis/src/zmalloc.h#26 code __attribute__((alloc_size(2),noinline)) void *extend_to_usable(void *ptr, size_t size); L156-166 // derived from https://github.com/systemd/systemd/pull/25688 We use zmalloc_usable_size() everywhere to use memory blocks, but that is an abuse since the malloc_usable_size() isn't meant for this kind of use, it is for diagnostics only.
+redis/src/zmalloc.h#27 code int get_proc_stat_ll(int i, long long *res); L168-168
+redis/src/zmalloc.h#28 code #ifdef REDIS_TEST L170-172
+redis/src/zmalloc.h#29 text #endif /* __ZMALLOC_H */ L174-174
+redis/src/ziplist.h#1 header Copyright (c) 2009-2012, Pieter Noordhuis <pcnoordhuis at gmail dot com> L1-29
+redis/src/ziplist.h#2 text #ifndef _ZIPLIST_H L31-32
+redis/src/ziplist.h#3 text #define ZIPLIST_HEAD 0 L34-35
+redis/src/ziplist.h#4 code typedef struct { L37-44 // Each entry in the ziplist is either a string or an integer.
+  redis/src/ziplist.h#5 code unsigned char *sval; L39-43 // When string is used, it is provided with the length (slen).
+redis/src/ziplist.h#6 code unsigned char *ziplistNew(void); L46-62
+redis/src/ziplist.h#7 text int ziplistValidateIntegrity(unsigned char *zl, size_t size, int deep, L63-64
+  redis/src/ziplist.h#8 code ziplistValidateEntryCB entry_cb, void *cb_userdata); L64-64
+redis/src/ziplist.h#9 code void ziplistRandomPair(unsigned char *zl, unsigned long total_count, ziplistEntry *key, ziplistEntry *val); L65-68
+redis/src/ziplist.h#10 code #ifdef REDIS_TEST L70-72
+redis/src/ziplist.h#11 text #endif /* _ZIPLIST_H */ L74-74
+redis/src/fwtree.c#1 header /* L1-10
+redis/src/fwtree.c#2 imports #include "server.h" L12-16
+redis/src/fwtree.c#3 struct struct _fenwickTree { L18-23
+redis/src/fwtree.c#4 fn fenwickTree *fwTreeCreate(int sizeBits) { L25-34 // Create a new Fenwick tree with 2^sizeBits elements (all initialized to 0)
+redis/src/fwtree.c#5 fn void fwTreeDestroy(fenwickTree *ft) { L36-40
+redis/src/fwtree.c#6 fn unsigned long long fwTreePrefixSum(fenwickTree *ft, int idx) { L42-56 // Query cumulative sum from index 0 to idx (inclusive, 0-based)
+redis/src/fwtree.c#7 fn void fwTreeUpdate(fenwickTree *ft, int idx, long long delta) { L58-74 // Update the tree by adding delta to the element at idx (0-based)
+redis/src/fwtree.c#8 fn int fwTreeFindIndex(fenwickTree *ft, unsigned long long target) { L76-103 // Find the 0-based index where the cumulative sum first reaches or exceeds target.
+redis/src/fwtree.c#9 fn int fwTreeFindFirstNonEmpty(fenwickTree *ft) { L105-109 // Find the first non-empty index (equivalent to fwTreeFindIndex(ft, 1))
+redis/src/fwtree.c#10 fn int fwTreeFindNextNonEmpty(fenwickTree *ft, int idx) { L111-122 // Find the next non-empty index after idx (0-based).
+redis/src/fwtree.c#11 fn void fwTreeClear(fenwickTree *ft) { L124-129 // Clear all values in the tree
+redis/src/fwtree.c#12 code #ifdef REDIS_TEST L131-132
+redis/src/fwtree.c#13 code #define TEST(name) printf("%s\n", name); L134-134
+redis/src/fwtree.c#14 fn int fwtreeTest(int argc, char *argv[], int flags) { L136-235
+redis/src/fwtree.c#15 code #endif L237-237
+redis/src/bless.c#1 header /* L1-23
+redis/src/bless.c#2 imports #include "server.h" L25-27
+redis/src/bless.c#3 code /* Per-DB index of NO-EVICT key names. */ L29-38
+redis/src/bless.c#4 code /* kvstore-level metadata: running byte total of the sdsdup() key copies the index L40-47
+redis/src/bless.c#5 fn static size_t *blessedBytesRef(kvstore *kvs) { L49-52 // Pointer to the running sds-bytes counter in a blessed kvstore's metadata.
+redis/src/bless.c#6 fn static size_t blessedKvsMetaBytes(kvstore *kvs) { L54-57
+redis/src/bless.c#7 fn static void blessedKvsOnEmpty(kvstore *kvs) { L59-61
+redis/src/bless.c#8 code static kvstoreType blessedKvstoreType = { L63-69
+redis/src/bless.c#9 fn kvstore *blessedKvstoreCreate(int slot_count_bits, int flags) { L71-75 // Create a per-DB blessed-keys index.
+redis/src/bless.c#10 comment /* ---- per-DB index helpers (main thread only) ---- */ L77-77
+redis/src/bless.c#11 fn static void blessTrack(redisDb *db, sds keyname) { L79-88
+redis/src/bless.c#12 fn static void blessUntrack(redisDb *db, sds keyname) { L90-97
+redis/src/bless.c#13 fn int blessIsNoEvict(kvobj *kv) { L99-102
+redis/src/bless.c#14 fn void blessSetNoEvict(redisDb *db, kvobj *kv, int enabled) { L104-110 // Update the bit and its derived index without reallocating the key.
+redis/src/bless.c#15 fn unsigned long long blessedKeysCount(void) { L112-118 // Instance-wide blessed-key count (sum of the per-DB indexes), for INFO.
+redis/src/bless.c#16 fn size_t blessedIndexMemUsage(redisDb *db) { L120-124 // Memory overhead of a DB's blessed index: the kvstore structure plus the sds key copies it owns (tracked O(1) in the kvstore metadata).
+redis/src/bless.c#17 fn void blessedIndexReconcileMoved(redisDb *db, kvstore *moved) { L126-137 // A slot migration (ASM) moved entries out of db->blessed_keys into `moved` via kvstoreMoveDict, which bypasses blessUntrack; reconcile the byte counter by subtracting the moved keys' sizes.
+redis/src/bless.c#18 fn int blessRewrite(rio *r, robj *key, kvobj *kv) { L139-149 // Re-emit the flag after the value in command-format AOF and ASM.
+redis/src/bless.c#19 comment /* ---- commands ---- */ L151-151
+redis/src/bless.c#20 fn static void blessGenericCommand(client *c, int add) { L153-177 // Shared body of BLESS SET and BLESS CLEAR.
+redis/src/bless.c#21 fn static void blessGetCommand(client *c) { L179-192 // BLESS GET <key> -> array of the key's active flag names ([] if none).
+redis/src/bless.c#22 comment /* ---- BLESS SCAN ---- */ L194-194
+redis/src/bless.c#23 code typedef struct { L196-200
+redis/src/bless.c#24 fn static void blessScanCallback(void *privdata, const dictEntry *de, dictEntryLink plink) { L202-208
+redis/src/bless.c#25 fn static int blessScanShouldSkipDict(dict *d, int didx) { L210-215 // Same slot-skip rule as SCAN/KEYS/RANDOMKEY (db.c's accessKeysShouldSkipDictIndex): don't enumerate keys in a slot this node can't currently serve, e.g.
+redis/src/bless.c#26 fn static void blessScanCommand(client *c) { L217-260 // BLESS SCAN <cursor> <NO-EVICT> [COUNT <count>] - cursored scan of the current DB's blessed index, filtered by flag.
+redis/src/bless.c#27 fn void blessCommand(client *c) { L262-279 // BLESS is a container.

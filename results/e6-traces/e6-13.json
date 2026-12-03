@@ -1,0 +1,58 @@
+{
+ "qid": "e6-13",
+ "split": "test",
+ "type": "how",
+ "query": "How does a Redis cluster node process a gossip packet from a peer?",
+ "gt": "redis/src/cluster_legacy.c#124",
+ "tokens": {
+  "outline": 12326.5,
+  "ctags": 4813.5,
+  "first50": 4714.5,
+  "whole": 90692.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/cluster_legacy.c#124",
+   "redis/src/cluster_legacy.c#102",
+   "redis/src/cluster_legacy.c#125",
+   "redis/src/cluster_legacy.c#98",
+   "redis/src/cluster_legacy.c#138"
+  ],
+  "ctags": [
+   "redis/src/cluster_legacy.c#124",
+   "redis/src/cluster_legacy.c#102",
+   "redis/src/cluster_legacy.c#98",
+   "redis/src/cluster_legacy.c#196",
+   "redis/src/cluster_legacy.c#100"
+  ],
+  "first50": [
+   "redis/src/cluster_legacy.c#5",
+   "redis/src/cluster_legacy.c#4",
+   "redis/src/cluster_legacy.c#2",
+   "redis/src/cluster_legacy.c#3",
+   "redis/src/lolwut.c#5"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

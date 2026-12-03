@@ -1,0 +1,27 @@
+metric,value,unit,detail,target,verdict
+cold_start_p95_ms,13.63,ms,"n=30, mean=12.95 median=12.76 min=12.46 max=16.91 (clean re-run; see bench-p5.md)",p95 < 20 ms,PASS
+cold_start_mean_ms,12.95,ms,same run,,
+dir_treesitter_t1_mean_s,0.885,s,n=10 median=0.861s p95=1.011s 3.63 MB/s,,
+dir_treesitter_t1_loc_per_s,116135,LOC/s,,,
+dir_treesitter_t2_mean_s,0.593,s,n=10 median=0.575s p95=0.757s 5.42 MB/s,,
+dir_treesitter_t2_loc_per_s,173266,LOC/s,,,
+dir_treesitter_t4_mean_s,0.606,s,n=10 median=0.600s p95=0.773s 5.30 MB/s,,
+dir_treesitter_t4_loc_per_s,169453,LOC/s,,,
+dir_profile_t1_mean_s,0.224,s,n=10 median=0.216s p95=0.266s 14.34 MB/s,,
+dir_profile_t1_loc_per_s,458422,LOC/s,,,
+dir_profile_t2_mean_s,0.159,s,n=10 median=0.163s p95=0.175s 20.23 MB/s,,
+dir_profile_t2_loc_per_s,646627,LOC/s,,,
+dir_profile_t4_mean_s,0.17,s,n=10 median=0.185s p95=0.194s 18.91 MB/s,,
+dir_profile_t4_loc_per_s,604390,LOC/s,,,
+dir_generic_t1_mean_s,0.205,s,n=10 median=0.196s p95=0.266s 15.69 MB/s,,
+dir_generic_t1_loc_per_s,501498,LOC/s,,,
+dir_generic_t2_mean_s,0.13,s,n=10 median=0.129s p95=0.142s 24.71 MB/s,,
+dir_generic_t2_loc_per_s,789869,LOC/s,,,
+dir_generic_t4_mean_s,0.14,s,n=10 median=0.125s p95=0.185s 22.98 MB/s,,
+dir_generic_t4_loc_per_s,734536,LOC/s,,,
+rss_treesitter_peak_mib,33.9,MiB,wall=0.609s,< 100 MiB,PASS
+rss_profile_peak_mib,20.9,MiB,wall=0.174s,< 100 MiB,PASS
+rss_generic_peak_mib,29.3,MiB,wall=0.193s,< 100 MiB,PASS
+get_p95_ms,12.36,ms,n=30 mean=11.87 median=11.82,,
+binary_unstripped_bytes,42686784,bytes,,,
+binary_stripped_bytes,41187056,bytes,,,

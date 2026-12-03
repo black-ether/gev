@@ -1,0 +1,9 @@
+fixtures/cpp/sample.cpp
+L1-3   | #include <string>
+L4-31  | namespace sample {
+L7-24  |   class Parser {
+L10-11 |     explicit Parser(std::string src)
+L13-19 |     std::string next_token() {
+L22    |     std::string src_;
+L23    |     std::size_t pos_ = 0;
+L26-29 |   T doubled(T value) {

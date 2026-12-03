@@ -1,0 +1,215 @@
+# rrg tier-1 override table (P2).
+#
+# The generic selection policy (see tier1.rs) is: a named node is a
+# section when it has a `name` field and a `body`-like field (or
+# contains a block) and spans more than one line. This file holds the
+# small per-language exceptions to that policy — data, not code.
+# Fields:
+#   name_fields  ordered fields tried for the section's name node
+#                (default: ["name"]); a field node that is not itself
+#                an identifier is searched for its identifier (C/C++
+#                `declarator`, Dart `signature`).
+#   body_fields  fields that count as a body (default: ["body"]);
+#                Haskell spells its bodies `match`/`declarations`/
+#                `constructors`.
+#   handler      "generic" means tier 1 has no grammar for this
+#                language and the generic tier (tier 3) handles it;
+#                the entry documents the behaviour tier 3 provides.
+#   extra_section  node kinds that are sections even though the
+#                generic policy misses them:
+#     when_value      the `value` field's kind must be one of these
+#                     (JS/TS `const f = () => {}`)
+#     when_rhs_kind   the `rhs` field's kind must be one of these
+#                     (R `f <- function() {}`)
+#     when_child_kind a direct named child must have one of these
+#                     kinds (Zig `const Foo = struct { ... }`); the
+#                     section label comes from that child's kind
+#     when_target_text the `target` field's text must be one of these
+#                     (Elixir `def`/`defmodule` calls)
+#     name_field      field holding the name node (default "name")
+#     name_child_kind first direct child of this kind is the name node
+#     name_arg        index into the `arguments` child (Elixir: the
+#                     defined name is the call's first argument)
+#     label           fixed kind label for the section
+#     label_by_target label chosen by the target text (Elixir)
+#     allow_single_line the rule may match single-line nodes
+#                     (member declarations: fields, interface
+#                     methods, enum variants); for these the rule
+#                     match alone qualifies, since the member has
+#                     no body by nature (see tier1.rs qualifies)
+
+[[language]]
+id = "go"
+[[language.extra_section]]
+kind = "field_declaration"
+allow_single_line = true
+# Struct fields are member declarations: named, no body by nature.
+[[language.extra_section]]
+kind = "method_elem"
+allow_single_line = true
+# Interface methods: named, no body by nature. (Embedded interface
+# types are also method_elem but have no `name` field, so they do
+# not match; embedded struct fields likewise.)
+
+[[language]]
+id = "rust"
+name_fields = ["name", "type"]
+# impl blocks have no `name` field; their `type` field is the name.
+# trait/mod/enum/struct/fn all have `name` + `body`.
+[[language.extra_section]]
+kind = "field_declaration"
+allow_single_line = true
+# Struct fields are member declarations: named, no body by nature.
+[[language.extra_section]]
+kind = "enum_variant"
+allow_single_line = true
+# Enum variants: named; a variant with a body already qualifies
+# generically when multi-line, this covers the single-line ones.
+[[language.extra_section]]
+kind = "function_signature_item"
+allow_single_line = true
+# Trait method declarations: named, no body by nature.
+
+[[language]]
+id = "c"
+name_fields = ["name", "declarator"]
+# C functions carry their name inside `declarator`, not a `name` field.
+[[language.extra_section]]
+kind = "field_declaration"
+name_field = "declarator"
+allow_single_line = true
+# Struct/union fields: the name lives in `declarator`.
+
+[[language]]
+id = "cpp"
+name_fields = ["name", "declarator"]
+# As C, plus template_declaration wrappers (handled generically in
+# tier1.rs) and namespaces (name + body, generic).
+[[language.extra_section]]
+kind = "field_declaration"
+name_field = "declarator"
+allow_single_line = true
+# Struct/class fields: the name lives in `declarator`.
+
+[[language]]
+id = "java"
+[[language.extra_section]]
+kind = "field_declaration"
+name_field = "declarator"
+allow_single_line = true
+# Class fields: the name lives in `declarator`.
+
+[[language]]
+id = "csharp"
+[[language.extra_section]]
+kind = "field_declaration"
+name_child_kind = "variable_declaration"
+allow_single_line = true
+# Class/struct fields: the name lives in the `variable_declaration`
+# child (which holds the `variable_declarator`s).
+
+[[language]]
+id = "dart"
+name_fields = ["name", "signature"]
+# Top-level functions and methods carry their name inside `signature`.
+
+[[language]]
+id = "haskell"
+body_fields = ["body", "match", "declarations", "constructors"]
+# Haskell functions spell their body `match`; classes `declarations`;
+# data/newtype declarations `constructors`.
+
+[[language]]
+id = "javascript"
+[[language.extra_section]]
+kind = "variable_declarator"
+when_value = ["arrow_function", "function_expression"]
+label = "fn"
+# `const f = () => { ... }` / `const f = function() { ... }`:
+# the declarator has a name but no body field; the function value
+# is the body. The enclosing lexical/variable declaration extends
+# the range generically (wrapper rule in tier1.rs).
+[[language.extra_section]]
+kind = "field_definition"
+name_field = "property"
+allow_single_line = true
+# Class fields: named, no body by nature.
+
+[[language]]
+id = "typescript"
+[[language.extra_section]]
+kind = "variable_declarator"
+when_value = ["arrow_function", "function_expression"]
+label = "fn"
+# As JavaScript. Interfaces, type aliases and enums are generic:
+# interface/enum declarations have name + body; a type alias whose
+# value is an object type counts via the body-like child rule.
+[[language.extra_section]]
+kind = "property_signature"
+allow_single_line = true
+# Interface/type-literal properties: named, no body by nature.
+[[language.extra_section]]
+kind = "method_signature"
+allow_single_line = true
+# Interface methods: named, no body by nature.
+[[language.extra_section]]
+kind = "public_field_definition"
+allow_single_line = true
+# Class fields: named, no body by nature.
+
+[[language]]
+id = "elixir"
+[[language.extra_section]]
+kind = "call"
+when_target_text = ["def", "defp", "defmacro", "defmodule", "defprotocol", "defimpl"]
+label_by_target = { def = "fn", defp = "fn", defmacro = "fn", defmodule = "module", defprotocol = "protocol", defimpl = "impl" }
+name_arg = 0
+# Elixir definitions are `call` nodes: `def foo(x) do ... end`.
+# The defined name is the call's first argument; the `do_block`
+# child is the body.
+
+[[language]]
+id = "zig"
+[[language.extra_section]]
+kind = "variable_declaration"
+when_child_kind = ["struct_declaration", "enum_declaration", "union_declaration"]
+name_child_kind = "identifier"
+# `const Foo = struct { ... }`: the container declaration is the
+# body; the label comes from its kind (struct/enum/union).
+
+[[language.extra_section]]
+kind = "test_declaration"
+name_child_kind = "string"
+label = "test"
+# `test "name" { ... }`: the string literal is the name.
+
+[[language]]
+id = "r"
+[[language.extra_section]]
+kind = "binary_operator"
+when_rhs_kind = ["function_definition"]
+name_field = "lhs"
+label = "fn"
+# `f <- function(x) { ... }`: the assigned function is the body;
+# the left-hand side is the name.
+
+[[language]]
+id = "markdown"
+handler = "generic"
+# Markdown headings form a hierarchy (ATX/setext); handled by the
+# generic tier (tier 3), which already nests them. No grammar in P2.
+
+[[language]]
+id = "json"
+handler = "generic"
+# Top-level keys are sections in the generic tier (tier 3).
+
+[[language]]
+id = "yaml"
+handler = "generic"
+# Top-level keys are sections in the generic tier (tier 3).
+
+[[language]]
+id = "toml"
+handler = "generic"
+# `[section]` brackets are headings in the generic tier (tier 3).

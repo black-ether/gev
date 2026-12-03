@@ -1,0 +1,343 @@
+Query: Where is aofInfoCreate defined?
+
+redis/src/aof.c#1 header /* L1-8
+redis/src/aof.c#2 imports #include "server.h" L10-25
+redis/src/aof.c#3 code void freeClientArgv(client *c); L27-35
+redis/src/aof.c#4 code /* When we call 'startAppendOnly', we will create a temp INCR AOF, and rename L37-45
+redis/src/aof.c#5 comment /* ---------------------------------------------------------------------------- L47-76
+redis/src/aof.c#6 code /* Naming rules. */ L78-84
+redis/src/aof.c#7 code /* AOF manifest key. */ L86-91
+redis/src/aof.c#8 fn aofInfo *aofInfoCreate(void) { L93-99 // Create an empty aofInfo.
+redis/src/aof.c#9 fn void aofInfoFree(aofInfo *ai) { L101-106 // Free the aofInfo structure (pointed to by ai) and its embedded file_name.
+redis/src/aof.c#10 fn aofInfo *aofInfoDup(aofInfo *orig) { L108-118 // Deep copy an aofInfo.
+redis/src/aof.c#11 fn sds aofInfoFormat(sds buf, aofInfo *ai) { L120-145 // Format aofInfo as a string and it will be a line in the manifest.
+redis/src/aof.c#12 fn void aofListFree(void *item) { L147-151 // Method to free AOF list elements.
+redis/src/aof.c#13 fn void *aofListDup(void *item) { L153-156 // Method to duplicate AOF list elements.
+redis/src/aof.c#14 fn aofManifest *aofManifestCreate(void) { L158-168 // Create an empty aofManifest, which will be called in `aofLoadManifestFromDisk`.
+redis/src/aof.c#15 fn void aofManifestFree(aofManifest *am) { L170-176 // Free the aofManifest structure (pointed to by am) and its embedded members.
+redis/src/aof.c#16 fn sds getAofManifestFileName(void) { L178-181
+redis/src/aof.c#17 fn sds getTempAofManifestFileName(void) { L183-186
+redis/src/aof.c#18 fn sds appendAofInfoFromList(sds buf, list *aofList) { L188-199
+redis/src/aof.c#19 fn sds getAofManifestAsString(aofManifest *am) { L201-234 // Returns the string representation of aofManifest pointed to by am.
+redis/src/aof.c#20 fn void aofLoadManifestFromDisk(void) { L236-266 // Load the manifest information from the disk to `server.aof_manifest` when the Redis server start.
+redis/src/aof.c#21 code /* Generic manifest loading function, used in `aofLoadManifestFromDisk` and redis-check-aof tool. */ L268-269
+redis/src/aof.c#22 fn aofManifest *aofLoadManifestFromFile(sds am_filepath) { L270-400
+redis/src/aof.c#23 fn aofManifest *aofManifestDup(aofManifest *orig) { L402-426 // Deep copy an aofManifest from orig.
+redis/src/aof.c#24 fn void aofManifestFreeAndUpdate(aofManifest *am) { L428-434 // Change the `server.aof_manifest` pointer to 'am' and free the previous one if we have.
+redis/src/aof.c#25 fn sds getNewBaseFileNameAndMarkPreAsHistory(aofManifest *am) { L436-464 // Called in `backgroundRewriteDoneHandler` to get a new BASE file name, and mark the previous (if we have) BASE file as HISTORY type.
+redis/src/aof.c#26 fn sds getNewIncrAofName(aofManifest *am, long long start_reploff) { L466-483 // Get a new INCR type AOF name.
+redis/src/aof.c#27 fn sds getTempIncrAofName(void) { L485-489 // Get temp INCR type AOF name.
+redis/src/aof.c#28 fn sds getLastIncrAofName(aofManifest *am) { L491-503 // Get the last INCR AOF name or create a new one.
+redis/src/aof.c#29 fn void markRewrittenIncrAofAsHistory(aofManifest *am) { L505-540 // Called in `backgroundRewriteDoneHandler`.
+redis/src/aof.c#30 fn static int writeAofManifestFileToDir(char *dirname, sds buf) { L542-615 // Write the formatted manifest string to 'dirname'.
+redis/src/aof.c#31 fn int writeAofManifestFile(sds buf) { L617-620 // Write the formatted manifest string to the AOF directory.
+redis/src/aof.c#32 fn int persistAofManifest(aofManifest *am) { L622-633 // Persist the aofManifest information pointed to by am to disk.
+redis/src/aof.c#33 fn void aofUpgradePrepare(aofManifest *am) { L635-685 // Called in `loadAppendOnlyFiles` when we upgrade from a old version redis.
+redis/src/aof.c#34 fn int aofDelHistoryFiles(void) { L687-717 // When AOFRW success, the previous BASE and INCR AOFs will become HISTORY type and be moved into 'history_aof_list'.
+redis/src/aof.c#35 fn void aofDelTempIncrAofFile(void) { L719-728 // Used to clean up temp INCR AOF when AOFRW fails.
+redis/src/aof.c#36 fn void aofOpenIfNeededOnServerStart(void) { L730-793 // Called after `loadDataFromDisk` when redis start.
+redis/src/aof.c#37 fn static int preloadFileIsCurrentAofManifest(void) { L795-820 // Return true when preload-file is the absolute path of the manifest currently used by the configured append-only directory.
+redis/src/aof.c#38 fn static aofManifest *aofManifestFromPreloadFile(char *preload_path) { L822-839 // Describe every preload format as a manifest.
+redis/src/aof.c#39 fn static int aofInstallPreloadFile(char *absolute_preload_dir, char *file_name) { L841-888 // Install one preload manifest entry under its existing filename.
+redis/src/aof.c#40 fn static int aofManifestReferencesFile(aofManifest *am, char *name) { L890-904 // Return whether name is referenced by the manifest's BASE or INCR entries.
+redis/src/aof.c#41 fn static void aofManifestAddNewIncr(aofManifest *am) { L906-932 // Add a fresh INCR entry so later writes are never appended to a preload source file.
+redis/src/aof.c#42 fn static void aofRemoveFilesOutsideManifest(aofManifest *am) { L934-968 // Treat the new manifest as the ownership set for appendonlydir.
+redis/src/aof.c#43 fn void aofSetupAfterPreloadFile(void) { L970-1036 // Make the local AOF describe exactly the data loaded through preload-file.
+redis/src/aof.c#44 fn int aofFileExist(char *filename) { L1038-1043
+redis/src/aof.c#45 fn int openNewIncrAofForAppend(void) { L1045-1122 // Called in `rewriteAppendOnlyFileBackground`.
+redis/src/aof.c#46 fn void updateCurIncrAofEndOffset(void) { L1124-1137 // When we close gracefully the AOF file, we have the chance to persist the end replication offset of current INCR AOF.
+redis/src/aof.c#47 fn void updateReplOffsetAndResetEndOffset(void) { L1139-1166 // After loading AOF data, we need to update the `server.master_repl_offset` based on the information of the last INCR AOF, to avoid the rollback of the start offset of new INCR AOF.
+redis/src/aof.c#48 code /* Whether to limit the execution of Background AOF rewrite. L1168-1188
+redis/src/aof.c#49 fn int aofRewriteLimited(void) { L1189-1220 // 1 hour
+redis/src/aof.c#50 comment /* ---------------------------------------------------------------------------- L1222-1224
+redis/src/aof.c#51 fn int aofFsyncInProgress(void) { L1226-1233 // Return true if an AOf fsync is currently already in progress in a BIO thread.
+redis/src/aof.c#52 fn void aof_background_fsync(int fd) { L1235-1239 // Starts a background task that performs fsync() against the specified file descriptor (the one of the AOF file) in another thread.
+redis/src/aof.c#53 fn void aof_background_fsync_and_close(int fd) { L1241-1244 // Close the fd on the basis of aof_background_fsync.
+redis/src/aof.c#54 fn void killAppendOnlyChild(void) { L1246-1260 // Kills an AOFRW child process if exists
+redis/src/aof.c#55 fn void stopAppendOnly(void) { L1262-1294 // Called when the user switches from "appendonly yes" to "appendonly no" at runtime using the CONFIG command.
+redis/src/aof.c#56 fn int startAppendOnly(void) { L1296-1339 // Called when the user switches from "appendonly no" to "appendonly yes" at runtime using the CONFIG command.
+redis/src/aof.c#57 fn void startAppendOnlyWithRetry(void) { L1341-1353
+redis/src/aof.c#58 fn void applyAppendOnlyConfig(void) { L1355-1362 // Called after "appendonly" config is changed.
+redis/src/aof.c#59 fn ssize_t aofWrite(int fd, const char *buf, size_t len) { L1364-1388 // This is a wrapper to the write syscall in order to retry on short writes or if the syscall gets interrupted.
+redis/src/aof.c#60 fn static int aofFlushFaultInjection(int force) { L1390-1419 // Test-only fault injection for flushAppendOnlyFile(), gating on the DEBUG AOF-FLUSH-FORCE-* flags below.
+redis/src/aof.c#61 fn void flushAppendOnlyFile(int force) { L1421-1651 // Write the append only file buffer on disk.
+  redis/src/aof.c#62 part 1/2 /* Write the append only file buffer on disk. L1421-1536
+  redis/src/aof.c#63 part 2/2 /* Limit logging rate to 1 line per AOF_WRITE_LOG_ERROR_RATE seconds. */ L1537-1651
+redis/src/aof.c#64 fn sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv) { L1653-1676
+redis/src/aof.c#65 fn sds genAofTimestampAnnotationIfNeeded(int force) { L1678-1695 // Generate a piece of timestamp annotation for AOF if current record timestamp in AOF is not equal server unix time.
+redis/src/aof.c#66 fn void feedAppendOnlyFile(int dictid, robj **argv, int argc, long long duration) { L1697-1745 // Write the given command to the aof file.
+redis/src/aof.c#67 comment /* ---------------------------------------------------------------------------- L1747-1749
+redis/src/aof.c#68 fn struct client *createAOFClient(void) { L1751-1773 // In Redis commands are always executed in the context of a client, so in order to load the append only file we need to create a fake client.
+redis/src/aof.c#69 fn int loadPreLoadAOFFile(char *file) { L1775-1795
+redis/src/aof.c#70 fn int loadPreLoadManifestFile(char *file) { L1797-1824
+redis/src/aof.c#71 fn static int truncateAppendOnlyFile(char *filename, off_t valid_up_to) { L1826-1847
+redis/src/aof.c#72 fn int loadSingleAppendOnlyFile(char *filename) { L1849-2142 // Replay an append log file.
+  redis/src/aof.c#73 part 1/2 /* Replay an append log file. On success AOF_OK or AOF_TRUNCATED is returned, L1849-1995
+  redis/src/aof.c#74 part 2/2 fakeClient->argc = j; /* Free up to j-1. */ L1996-2142
+redis/src/aof.c#75 fn void upgradeAofIfNeeded(aofManifest *am) { L2144-2163
+redis/src/aof.c#76 fn int loadAppendOnlyFiles(aofManifest *am) { L2165-2274 // Load the AOF files according the aofManifest pointed by am.
+redis/src/aof.c#77 comment /* ---------------------------------------------------------------------------- L2276-2278
+redis/src/aof.c#78 fn int rioWriteBulkObject(rio *r, robj *obj) { L2280-2292 // Delegate writing an object to writing a bulk string or bulk long long.
+redis/src/aof.c#79 fn int rewriteListObject(rio *r, robj *key, robj *o) { L2294-2335 // Emit the commands needed to rebuild a list object.
+redis/src/aof.c#80 fn int rewriteSetObject(rio *r, robj *key, robj *o) { L2337-2400 // Emit the commands needed to rebuild a set object.
+redis/src/aof.c#81 fn int rewriteSortedSetObject(rio *r, robj *key, robj *o) { L2402-2503 // Emit the commands needed to rebuild a sorted set object.
+redis/src/aof.c#82 fn static int rioWriteHashIteratorCursor(rio *r, hashTypeIterator *hi, int what) { L2505-2521 // Write either the key or the value of the currently selected item of a hash.
+redis/src/aof.c#83 fn int rewriteHashObject(rio *r, robj *key, robj *o, int dbid) { L2523-2595 // Emit the commands needed to rebuild a hash object.
+redis/src/aof.c#84 fn int rioWriteBulkStreamID(rio *r,streamID *id) { L2597-2606 // Helper for rewriteStreamObject() that generates a bulk string into the AOF representing the ID 'id'.
+redis/src/aof.c#85 fn int rioWriteStreamPendingEntry(rio *r, robj *key, const char *groupname, size_t groupname_len, streamConsumer *consumer, unsigned char *rawid, streamNACK *nack) { L2608-2631 // Helper for rewriteStreamObject(): emit the XCLAIM needed in order to add the message described by 'nack' having the id 'rawid', into the pending list of the specified consumer.
+redis/src/aof.c#86 fn int rioWriteStreamNackedEntries(rio *r, robj *key, const char *groupname, L2633-2660 // Helper for rewriteStreamObject(): emit a single XNACK FORCE command that reconstructs one or more NACKed (unowned) PEL entries sharing the same delivery_count.
+redis/src/aof.c#87 fn int rioWriteStreamEmptyConsumer(rio *r, robj *key, const char *groupname, size_t groupname_len, streamConsumer *consumer) { L2662-2674 // Helper for rewriteStreamObject(): emit the XGROUP CREATECONSUMER is needed in order to create consumers that do not have any pending entries.
+redis/src/aof.c#88 fn int rioWriteStreamIdmpEntry(rio *r, robj *key, const char *pid, size_t pid_len, idmpEntry *entry) { L2676-2688 // Helper for rewriteStreamObject(): emit the XIDMPRECORD needed to restore an IDMP entry for the given producer in the context of the specified key.
+redis/src/aof.c#89 fn int rewriteStreamObject(rio *r, robj *key, robj *o) { L2690-2901 // Emit the commands needed to rebuild a stream object.
+  redis/src/aof.c#90 part 1/2 /* Emit the commands needed to rebuild a stream object. L2690-2795
+  redis/src/aof.c#91 part 2/2 } L2796-2901
+redis/src/aof.c#92 code #ifdef ENABLE_GCRA L2903-2903
+redis/src/aof.c#93 fn int rewriteGCRAObject(rio *r, robj *key, robj *o) { L2904-2914
+redis/src/aof.c#94 code #endif L2915-2915
+redis/src/aof.c#95 fn int rewriteModuleObject(rio *r, robj *key, robj *o, int dbid) { L2917-2942 // Call the module type callback in order to rewrite a data type that is exported by a module and is not handled by Redis itself.
+redis/src/aof.c#96 fn int rewriteBitmapObject(rio *r, robj *key, robj *o, int dbid) { L2944-2958
+redis/src/aof.c#97 fn static int rewriteFunctions(rio *aof) { L2960-2978
+redis/src/aof.c#98 fn static int rioWriteBulkUnsignedLongLong(rio *r, uint64_t value) { L2980-2987 // Write unsigned 64-bit integer as bulk string.
+redis/src/aof.c#99 fn static int aofEmitArrayElement(rio *r, robj *key, uint64_t idx, void *v, L2989-3016 // Helper to emit a single array element for AOF rewrite.
+redis/src/aof.c#100 fn static int aofEmitSliceElements(rio *r, robj *key, arSlice *s, uint64_t slice_id, L3018-3038 // Helper to emit all elements from a slice for AOF rewrite.
+redis/src/aof.c#101 fn int rewriteArrayObject(rio *r, robj *key, robj *o) { L3040-3088 // Emit the commands needed to rebuild an array object.
+redis/src/aof.c#102 fn int rewriteObject(rio *r, robj *key, robj *o, int dbid, long long expiretime) { L3090-3138
+redis/src/aof.c#103 fn int rewriteAppendOnlyFileRio(rio *aof) { L3140-3236
+redis/src/aof.c#104 fn int rewriteAppendOnlyFile(char *filename) { L3238-3306 // Write a sequence of commands able to fully rebuild the dataset into "filename".
+redis/src/aof.c#105 comment /* ---------------------------------------------------------------------------- L3307-3309
+redis/src/aof.c#106 fn int rewriteAppendOnlyFileBackground(void) { L3311-3421 // This is how rewriting of the append only file in background works: 1) The user calls BGREWRITEAOF 2) Redis calls this function, that forks(): 2a) the child rewrite the append only file in a temp file.
+redis/src/aof.c#107 fn void bgrewriteaofCommand(client *c) { L3423-3442
+redis/src/aof.c#108 fn void aofRemoveTempFile(pid_t childpid) { L3444-3452
+redis/src/aof.c#109 fn off_t getAppendOnlyFileSize(sds filename, int *status) { L3454-3477 // Get size of an AOF file.
+redis/src/aof.c#110 fn off_t getBaseAndIncrAppendOnlyFilesSize(aofManifest *am, int *status) { L3479-3503 // Get size of all AOF files referred by the manifest (excluding history).
+redis/src/aof.c#111 fn int getBaseAndIncrAppendOnlyFilesNum(aofManifest *am) { L3505-3510
+redis/src/aof.c#112 comment /* ---------------------------------------------------------------------------- L3512-3526
+redis/src/aof.c#113 fn static void removeFilesInDir(char *dirname) { L3528-3545 // Background-unlink all files in a Redis-owned flat directory.
+redis/src/aof.c#114 fn static int backupLinkFile(char *filename) { L3547-3562 // Hard-link 'filename' from the live AOF directory into the backup directory.
+redis/src/aof.c#115 fn static void backupRemoveArtifacts(void) { L3564-3567 // Remove all artifact files from the backup directory.
+redis/src/aof.c#116 fn static void backupClearError(void) { L3569-3574
+redis/src/aof.c#117 fn static void backupClearArtifactFilenames(void) { L3576-3587 // Free the in-memory filenames for the current backup.
+redis/src/aof.c#118 fn static void backupResetState(void) { L3589-3597 // Free the current/last backup metadata and return to IDLE.
+redis/src/aof.c#119 fn static void backupStopTempAofIfNeeded(void) { L3599-3619 // Stop the AOF stream created only for an appendonly-no backup.
+redis/src/aof.c#120 fn int backupIsInProgress(void) { L3621-3629
+redis/src/aof.c#121 fn void backupSetFailed(const char *err) { L3631-3657 // Stop temporary AOF state, remove recorded artifacts and mark the current backup as FAILED while keeping timing/error metadata visible to BACKUP STATUS.
+redis/src/aof.c#122 fn static int backupWriteManifest(aofManifest *am) { L3659-3680 // Write a standalone backup manifest with only {BASE, INCR} to describe the backup.
+redis/src/aof.c#123 fn static void backupHandleSnapshotDone(void) { L3682-3698 // Called from backgroundRewriteDoneHandler on a successful rewrite.
+redis/src/aof.c#124 fn static void backupHandleSnapshotFailed(const char *err) { L3700-3707 // Called from backgroundRewriteDoneHandler when the snapshot rewrite failed.
+redis/src/aof.c#125 fn static const char *backupStateToString(int s) { L3709-3718
+redis/src/aof.c#126 fn static int backupStartPendingSnapshot(void) { L3720-3766
+redis/src/aof.c#127 fn void backupCron(void) { L3768-3784
+redis/src/aof.c#128 fn static void backupStartCommand(client *c) { L3786-3818 // BACKUP START: begin a new backup window.
+redis/src/aof.c#129 fn static void backupSealCommand(client *c) { L3820-3894 // BACKUP SEAL: freeze the INCR, assemble the manifest and finish the backup.
+redis/src/aof.c#130 fn static void backupAbortCommand(client *c) { L3896-3905 // BACKUP ABORT: cancel a not-yet-sealed backup.
+redis/src/aof.c#131 fn static void backupCleanupCommand(client *c) { L3907-3916 // BACKUP CLEANUP: reset SEALED/FAILED/IDLE backup state.
+redis/src/aof.c#132 fn static void backupStatusCommand(client *c) { L3918-3929 // BACKUP STATUS: report the current backup state.
+redis/src/aof.c#133 fn static sds backupMakeAbsolutePath(char *filename) { L3931-3936
+redis/src/aof.c#134 fn static void backupListCommand(client *c) { L3938-3960 // BACKUP LIST: list the immutable files pinned so far for the current backup.
+redis/src/aof.c#135 fn void backupCommand(client *c) { L3962-3994
+redis/src/aof.c#136 fn void backgroundRewriteDoneHandler(int exitcode, int bysignal) { L3996-4186 // A background append only file rewriting (BGREWRITEAOF) terminated its work.
+  redis/src/aof.c#137 part 1/2 /* A background append only file rewriting (BGREWRITEAOF) terminated its work. L3996-4091
+  redis/src/aof.c#138 part 2/2 server.aof_lastbgrewrite_status = C_ERR; L4092-4186
+redis/src/eval.c#1 header /* L1-8
+redis/src/eval.c#2 imports #include "server.h" L10-20
+redis/src/eval.c#3 code #if defined(USE_JEMALLOC) L21-23
+redis/src/eval.c#4 imports #include <ctype.h> L24-25
+redis/src/eval.c#5 code static int gc_count = 0; /* Counter for the number of GC requests, reset after each GC execution */ L27-27
+redis/src/eval.c#6 code void ldbInit(void); L29-34
+redis/src/eval.c#7 fn static void dictLuaScriptDestructor(dict *d, void *val) { L36-41
+redis/src/eval.c#8 fn static uint64_t dictStrCaseHash(const void *key) { L43-45
+redis/src/eval.c#9 code /* lctx.lua_scripts sha (as sds string) -> scripts (as luaScript) cache. */ L47-56
+redis/src/eval.c#10 struct struct luaCtx { L58-65 // Lua context
+redis/src/eval.c#11 struct struct ldbState { L67-87 // Debugger shared state is stored inside this global structure.
+redis/src/eval.c#12 comment /* --------------------------------------------------------------------------- L89-91
+redis/src/eval.c#13 fn void sha1hex(char *digest, char *script, size_t len) { L93-114 // Perform the SHA1 of the input string.
+redis/src/eval.c#14 fn int luaRedisBreakpointCommand(lua_State *lua) { L116-129 // redis.breakpoint() Allows to stop execution during a debugging session from within the Lua code implementation, like if a breakpoint was set in the code immediately after the function.
+redis/src/eval.c#15 fn int luaRedisDebugCommand(lua_State *lua) { L131-146 // redis.debug() Log a string message into the output console.
+redis/src/eval.c#16 fn int luaRedisReplicateCommandsCommand(lua_State *lua) { L148-158 // redis.replicate_commands() DEPRECATED: Now do nothing and always return true.
+redis/src/eval.c#17 fn void scriptingInit(int setup) { L160-259 // Initialize the scripting environment.
+redis/src/eval.c#18 fn void freeLuaScriptsSync(dict *lua_scripts, list *lua_scripts_lru_list, lua_State *lua) { L261-278 // Free lua_scripts dict and close lua interpreter.
+redis/src/eval.c#19 fn void scriptingRelease(int async) { L280-287 // Release resources related to Lua scripting.
+redis/src/eval.c#20 fn void scriptingReset(int async) { L289-292
+redis/src/eval.c#21 comment /* --------------------------------------------------------------------------- L294-296
+redis/src/eval.c#22 fn static void evalCalcFunctionName(int evalsha, sds script, char *out_funcname) { L298-319
+redis/src/eval.c#23 fn int evalExtractShebangFlags(sds body, uint64_t *out_flags, ssize_t *out_shebang_len, sds *err) { L321-400 // Helper function to try and extract shebang flags from the script body.
+redis/src/eval.c#24 fn uint64_t evalGetCommandFlags(client *c, uint64_t cmd_flags) { L402-425 // Try to extract command flags if we can, returns the modified flags.
+redis/src/eval.c#25 fn sds luaCreateFunction(client *c, robj *body, int evalsha) { L427-504 // Define a Lua function with the specified body.
+redis/src/eval.c#26 fn void luaDeleteFunction(client *c, sds sha) { L506-529 // Delete a Lua function with the specified sha.
+redis/src/eval.c#27 code /* Users who abuse EVAL will generate a new lua script on each call, which can L531-545
+redis/src/eval.c#28 fn listNode *luaScriptsLRUAdd(client *c, sds sha, int evalsha) { L546-561
+redis/src/eval.c#29 fn void evalGenericCommand(client *c, int evalsha) { L563-642
+redis/src/eval.c#30 fn void evalCommand(client *c) { L644-652
+redis/src/eval.c#31 fn void evalRoCommand(client *c) { L654-656
+redis/src/eval.c#32 fn void evalShaCommand(client *c) { L658-676
+redis/src/eval.c#33 fn void evalShaRoCommand(client *c) { L678-680
+redis/src/eval.c#34 fn void scriptCommand(client *c) { L682-754
+redis/src/eval.c#35 fn unsigned long evalScriptsMemoryVM(void) { L756-758
+redis/src/eval.c#36 fn dict* evalScriptsDict(void) { L760-762
+redis/src/eval.c#37 fn unsigned long evalScriptsMemoryEngine(void) { L764-769
+redis/src/eval.c#38 comment /* --------------------------------------------------------------------------- L771-773
+redis/src/eval.c#39 fn void ldbInit(void) { L775-785 // Initialize Lua debugger data structures.
+redis/src/eval.c#40 fn void ldbFlushLog(list *log) { L787-793 // Remove all the pending messages in the specified list.
+redis/src/eval.c#41 fn int ldbIsEnabled(void){ L795-797
+redis/src/eval.c#42 fn void ldbEnable(client *c) { L799-811 // Enable debug mode of Lua scripts for this client.
+redis/src/eval.c#43 fn void ldbDisable(client *c) { L813-818 // Exit debugging mode from the POV of client.
+redis/src/eval.c#44 fn void ldbLog(sds entry) { L820-823 // Append a log entry to the specified LDB log.
+redis/src/eval.c#45 fn void ldbLogWithMaxLen(sds entry) { L825-842 // A version of ldbLog() which prevents producing logs greater than ldb.maxlen.
+redis/src/eval.c#46 fn void ldbSendLogs(void) { L844-864 // Send ldb.logs to the debugging client as a multi-bulk reply consisting of simple strings.
+redis/src/eval.c#47 fn int ldbStartSession(client *c) { L866-927 // Start a debugging session before calling EVAL implementation.
+redis/src/eval.c#48 fn void ldbEndSession(client *c) { L929-958 // End a debugging session after the EVAL call with debugging enabled returned.
+redis/src/eval.c#49 fn int ldbRemoveChild(pid_t pid) { L960-970 // If the specified pid is among the list of children spawned for forked debugging sessions, it is removed from the children list.
+redis/src/eval.c#50 fn int ldbPendingChildren(void) { L972-976 // Return the number of children we still did not receive termination acknowledge via wait() in the parent process.
+redis/src/eval.c#51 fn void ldbKillForkedSessions(void) { L978-991 // Kill all the forked sessions.
+redis/src/eval.c#52 fn void evalGenericCommandWithDebugging(client *c, int evalsha) { L993-1002 // Wrapper for EVAL / EVALSHA that enables debugging, and makes sure that when EVAL returns, whatever happened, the session is ended.
+redis/src/eval.c#53 fn char *ldbGetSourceLine(int line) { L1004-1010 // Return a pointer to ldb.src source code line, considering line to be one-based, and returning a special string for out of range lines.
+redis/src/eval.c#54 fn int ldbIsBreakpoint(int line) { L1012-1019 // Return true if there is a breakpoint in the specified line.
+redis/src/eval.c#55 fn int ldbAddBreakpoint(int line) { L1021-1031 // Add the specified breakpoint.
+redis/src/eval.c#56 fn int ldbDelBreakpoint(int line) { L1033-1046 // Remove the specified breakpoint, returning 1 if the operation was performed or 0 if there was no such breakpoint.
+redis/src/eval.c#57 fn sds *ldbReplParseCommand(int *argcp, char** err) { L1048-1102 // Expect a valid multi-bulk command in the debugging client query buffer.
+redis/src/eval.c#58 fn void ldbLogSourceLine(int lnum) { L1104-1121 // Log the specified line in the Lua debugger output.
+redis/src/eval.c#59 fn void ldbList(int around, int context) { L1123-1135 // Implement the "list" command of the Lua debugger.
+redis/src/eval.c#60 code /* Append a human readable representation of the Lua value at position 'idx' L1137-1144
+redis/src/eval.c#61 fn sds ldbCatStackValueRec(sds s, lua_State *lua, int idx, int level) { L1145-1226
+redis/src/eval.c#62 fn sds ldbCatStackValue(sds s, lua_State *lua, int idx) { L1228-1232 // Higher level wrapper for ldbCatStackValueRec() that just uses an initial recursion level of '0'.
+redis/src/eval.c#63 fn void ldbLogStackValue(lua_State *lua, char *prefix) { L1234-1241 // Produce a debugger log entry representing the value of the Lua object currently on the top of the stack.
+redis/src/eval.c#64 code char *ldbRedisProtocolToHuman_Int(sds *o, char *reply); L1243-1251
+redis/src/eval.c#65 fn char *ldbRedisProtocolToHuman(sds *o, char *reply) { L1253-1273 // Get Redis protocol from 'reply' and appends it in human readable form to the passed SDS string 'o'.
+redis/src/eval.c#66 comment /* The following functions are helpers for ldbRedisProtocolToHuman(), each L1275-1276
+redis/src/eval.c#67 fn char *ldbRedisProtocolToHuman_Int(sds *o, char *reply) { L1278-1282
+redis/src/eval.c#68 fn char *ldbRedisProtocolToHuman_Bulk(sds *o, char *reply) { L1284-1296
+redis/src/eval.c#69 fn char *ldbRedisProtocolToHuman_Status(sds *o, char *reply) { L1298-1303
+redis/src/eval.c#70 fn char *ldbRedisProtocolToHuman_MultiBulk(sds *o, char *reply) { L1305-1323
+redis/src/eval.c#71 fn char *ldbRedisProtocolToHuman_Set(sds *o, char *reply) { L1325-1339
+redis/src/eval.c#72 fn char *ldbRedisProtocolToHuman_Map(sds *o, char *reply) { L1341-1357
+redis/src/eval.c#73 fn char *ldbRedisProtocolToHuman_Null(sds *o, char *reply) { L1359-1363
+redis/src/eval.c#74 fn char *ldbRedisProtocolToHuman_Bool(sds *o, char *reply) { L1365-1372
+redis/src/eval.c#75 fn char *ldbRedisProtocolToHuman_Double(sds *o, char *reply) { L1374-1379
+redis/src/eval.c#76 fn void ldbLogRedisReply(char *reply) { L1381-1388 // Log a Redis reply as debugger output, in a human readable format.
+redis/src/eval.c#77 fn void ldbPrint(lua_State *lua, char *varname) { L1390-1421 // Implements the "print <var>" command of the Lua debugger.
+redis/src/eval.c#78 fn void ldbPrintAll(lua_State *lua) { L1423-1447 // Implements the "print" command (without arguments) of the Lua debugger.
+redis/src/eval.c#79 fn void ldbBreak(sds *argv, int argc) { L1449-1489 // Implements the break command to list, add and remove breakpoints.
+redis/src/eval.c#80 fn void ldbEval(lua_State *lua, sds *argv, int argc) { L1491-1524 // Implements the Lua debugger "eval" command.
+redis/src/eval.c#81 fn void ldbRedis(lua_State *lua, sds *argv, int argc) { L1526-1553 // Implement the debugger "redis" command.
+redis/src/eval.c#82 fn void ldbTrace(lua_State *lua) { L1555-1574 // Implements "trace" command of the Lua debugger.
+redis/src/eval.c#83 fn void ldbMaxlen(sds *argv, int argc) { L1576-1590 // Implements the debugger "maxlen" command.
+redis/src/eval.c#84 fn int ldbRepl(lua_State *lua) { L1592-1722 // Read debugging commands from client.
+redis/src/eval.c#85 fn void luaLdbLineHook(lua_State *lua, lua_Debug *ar) { L1724-1773 // This is the core of our Lua debugger, called each time Lua is about to start executing a new line.
+redis/src/sha1.c#1 comment /* from valgrind tests */ L2-2
+redis/src/sha1.c#2 code /* ================ sha1.c ================ */ L4-8
+redis/src/sha1.c#3 code Test Vectors (from FIPS PUB 180-1) L10-17
+redis/src/sha1.c#4 comment /* #define LITTLE_ENDIAN * This should be #define'd already, if true. */ L19-20
+redis/src/sha1.c#5 code #define SHA1HANDSOFF L22-22
+redis/src/sha1.c#6 imports #include <stdio.h> L24-29
+redis/src/sha1.c#7 code #define rol(value, bits) (((value) << (bits)) | ((value) >> (32 - (bits)))) L31-31
+redis/src/sha1.c#8 code /* blk0() and blk() perform the initial expand. */ L33-44
+redis/src/sha1.c#9 code /* (R0+R1), R2, R3, R4 are the different operations used in SHA1 */ L46-51
+redis/src/sha1.c#10 comment /* Hash a single 512-bit block. This is the core of the algorithm. */ L54-54
+redis/src/sha1.c#11 fn void SHA1Transform(uint32_t state[5], const unsigned char buffer[64]) L56-112
+redis/src/sha1.c#12 comment /* SHA1Init - Initialize new context */ L115-115
+redis/src/sha1.c#13 fn void SHA1Init(SHA1_CTX* context) L117-126
+redis/src/sha1.c#14 code /* This source code is referenced from L128-135
+redis/src/sha1.c#15 comment /* Run your data through this. */ L137-137
+redis/src/sha1.c#16 fn void SHA1Update(SHA1_CTX* context, const unsigned char* data, uint32_t len) L139-158
+redis/src/sha1.c#17 code #if defined(__GNUC__) && __GNUC__ >= 12 L160-162
+redis/src/sha1.c#18 comment /* Add padding and return the message digest. */ L164-164
+redis/src/sha1.c#19 fn void SHA1Final(unsigned char digest[20], SHA1_CTX* context) L166-208
+redis/src/sha1.c#20 comment /* ================ end of sha1.c ================ */ L209-209
+redis/src/sha1.c#21 code #ifdef REDIS_TEST L211-212
+redis/src/sha1.c#22 code #define UNUSED(x) (void)(x) L214-214
+redis/src/sha1.c#23 fn int sha1Test(int argc, char **argv, int flags) L215-238
+redis/src/sha1.c#24 code #endif L239-239
+redis/tests/modules/mallocsize.c#1 imports #include "redismodule.h" L1-4
+redis/tests/modules/mallocsize.c#2 code #define UNUSED(V) ((void) V) L6-6
+redis/tests/modules/mallocsize.c#3 code /* Registered type */ L8-9
+redis/tests/modules/mallocsize.c#4 code typedef enum { L11-15
+redis/tests/modules/mallocsize.c#5 code typedef struct { L17-20
+redis/tests/modules/mallocsize.c#6 code typedef struct { L22-29
+redis/tests/modules/mallocsize.c#7 fn void udt_free(void *value) { L31-55
+redis/tests/modules/mallocsize.c#8 fn void udt_rdb_save(RedisModuleIO *rdb, void *value) { L57-82
+redis/tests/modules/mallocsize.c#9 fn void *udt_rdb_load(RedisModuleIO *rdb, int encver) { L84-111
+redis/tests/modules/mallocsize.c#10 fn size_t udt_mem_usage(RedisModuleKeyOptCtx *ctx, const void *value, size_t sample_size) { L113-144
+redis/tests/modules/mallocsize.c#11 fn int cmd_setraw(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L146-165 // MALLOCSIZE.SETRAW key len
+redis/tests/modules/mallocsize.c#12 fn int cmd_setstr(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L167-184 // MALLOCSIZE.SETSTR key string
+redis/tests/modules/mallocsize.c#13 fn int cmd_setdict(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L186-207 // MALLOCSIZE.SETDICT key field value [field value ...]
+redis/tests/modules/mallocsize.c#14 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L209-237
+redis/src/rdb.h#1 header Copyright (c) 2009-Present, Redis Ltd. L1-8
+redis/src/rdb.h#2 text #ifndef __RDB_H L10-11
+redis/src/rdb.h#3 code #include <stdio.h> L13-14
+redis/src/rdb.h#4 code #include "server.h" L16-17 // TBD: include only necessary headers.
+redis/src/rdb.h#5 text #define RDB_VERSION 17 L19-21 // The current RDB version.
+redis/src/rdb.h#6 code #define RDB_6BITLEN 0 L23-42 // Defines related to the dump file format.
+redis/src/rdb.h#7 text #define RDB_ENC_INT8 0 /* 8 bit signed integer */ L44-50 // When a length of a string object stored on disk has the first two bits set, the remaining six bits specify a special encoding for the object accordingly to the following defines:
+redis/src/rdb.h#8 text #define RDB_TYPE_STRING 0 L52-61 // Map object types to RDB object types.
+redis/src/rdb.h#9 text #define RDB_TYPE_MODULE_2 7 /* Module value with annotations for parsing without L62-63
+  redis/src/rdb.h#10 text the generating module being loaded. */ L63-63
+redis/src/rdb.h#11 text #define RDB_TYPE_HASH_ZIPMAP 9 L64-94
+redis/src/rdb.h#12 text #ifdef ENABLE_GCRA L96-101 // Test if a type is an object type.
+redis/src/rdb.h#13 text #define RDB_OPCODE_KEY_NOEVICT 241 /* Per-key attribute: bless NO-EVICT. No payload; presence flags the key. */ L103-118 // Special RDB opcodes (saved/loaded with rdbSaveType/rdbLoadType).
+redis/src/rdb.h#14 text #define RDB_MODULE_OPCODE_EOF 0 /* End of module value. */ L120-126 // Module serialized values sub opcodes
+redis/src/rdb.h#15 text #define RDB_LOAD_NONE 0 L128-132 // rdbLoad...() functions flags.
+redis/src/rdb.h#16 text #define RDBFLAGS_NONE 0 /* No special RDB loading or saving. */ L134-140 // flags on the purpose of rdb save or load
+redis/src/rdb.h#17 text #define RDB_LOAD_ERR_EMPTY_KEY 1 /* Error of empty key */ L142-145 // When rdbLoadObject() returns NULL, the err flag is set to hold the type of error that occurred
+redis/src/rdb.h#18 code ssize_t rdbWriteRaw(rio *rdb, void *p, size_t len); L147-192
+redis/src/rdb.h#19 text #endif L194-194
+redis/src/redis-check-rdb.c#1 header /* L1-8
+redis/src/redis-check-rdb.c#2 imports #include "mt19937-64.h" L10-17
+redis/src/redis-check-rdb.c#3 code void createSharedObjects(void); L19-21
+redis/src/redis-check-rdb.c#4 code struct { L23-34
+redis/src/redis-check-rdb.c#5 code /* At every loading step try to remember what we were about to do, so that L36-47
+redis/src/redis-check-rdb.c#6 code char *rdb_check_doing_string[] = { L49-60
+redis/src/redis-check-rdb.c#7 code char *rdb_type_string[] = { L62-104
+redis/src/redis-check-rdb.c#8 fn void rdbShowGenericInfo(void) { L106-112 // Show a few stats collected into 'rdbstate'
+redis/src/redis-check-rdb.c#9 fn void rdbCheckError(const char *fmt, ...) { L114-140 // Called on RDB errors.
+redis/src/redis-check-rdb.c#10 fn void rdbCheckInfo(const char *fmt, ...) { L142-154 // Print information during RDB checking.
+redis/src/redis-check-rdb.c#11 fn void rdbCheckSetError(const char *fmt, ...) { L156-165 // Used inside rdb.c in order to log specific errors happening inside the RDB loading internals.
+redis/src/redis-check-rdb.c#12 fn void rdbCheckHandleCrash(int sig, siginfo_t *info, void *secret) { L167-177 // During RDB check we setup a special signal handler for memory violations and similar conditions, so that we can log the offending part of the RDB if the crash is due to broken content.
+redis/src/redis-check-rdb.c#13 fn void rdbCheckSetupSignals(void) { L179-190
+redis/src/redis-check-rdb.c#14 fn int redis_check_rdb(char *rdbfilename, FILE *fp) { L192-432 // Check the specified RDB file.
+  redis/src/redis-check-rdb.c#15 part 1/2 /* Check the specified RDB file. Return 0 if the RDB looks sane, otherwise L192-312
+  redis/src/redis-check-rdb.c#16 part 2/2 * L313-432
+redis/src/redis-check-rdb.c#17 fn int redis_check_rdb_main(int argc, char **argv, FILE *fp) { L434-482 // RDB check main: called form server.c when Redis is executed with the redis-check-rdb alias, on during RDB loading errors.
+redis/src/slowlog.c#1 header /* Slowlog implements a system that is able to remember the latest N L1-19
+redis/src/slowlog.c#2 imports #include "server.h" L22-24
+redis/src/slowlog.c#3 fn slowlogEntry *slowlogCreateEntry(client *c, robj **argv, int argc, long long duration, L26-78 // Create a new slowlog entry.
+redis/src/slowlog.c#4 fn void slowlogFreeEntry(void *septr) { L80-94 // Free a slow log entry.
+redis/src/slowlog.c#5 fn void slowlogInit(void) { L96-102 // Initialize the slow log.
+redis/src/slowlog.c#6 fn int slowlogWouldLog(long long duration) { L104-108 // Returns 1 if a command that took 'duration' microseconds would be logged.
+redis/src/slowlog.c#7 fn int slowlogPushEntryIfNeeded(client *c, robj **argv, int argc, long long duration, L110-126 // Push a new entry into the slow log.
+redis/src/slowlog.c#8 comment /* ----------------------------- Off-CPU accounting -------------------------- */ L128-128
+redis/src/slowlog.c#9 code /* The thread running call(): the main thread, or a module thread via RM_Call. */ L130-135
+redis/src/slowlog.c#10 code /* Commands and cycles shorter than this aren't measured, and off-CPU time L137-140
+redis/src/slowlog.c#11 fn static const char *offCpuLabel(long nvcsw, long nivcsw) { L142-148 // The switch counts don't tell how long each switch lasted, so a label is given only when one kind is absent.
+redis/src/slowlog.c#12 fn void cpuSampleTake(cpuSample *s) { L150-159 // Sample the current thread: wall clock, CPU time, context switches.
+redis/src/slowlog.c#13 fn static void offCpuLog(const char *fmt, ...) { L161-184 // Log an off-CPU warning, at most one line per second.
+redis/src/slowlog.c#14 fn void slowlogMeasureCpu(client *c, const cpuSample *start, slowlogCpu *m) { L186-226 // CPU accounting for a command that is about to be logged.
+redis/src/slowlog.c#15 fn void slowlogReportOffCpu(const slowlogCpu *m) { L228-237 // Count and log a logged command with a long guaranteed off-CPU time.
+redis/src/slowlog.c#16 fn void offCpuCheckEventLoopCycle(ustime_t excluded_us) { L239-271 // Called at the end of beforeSleep(): report the event-loop cycle if the main thread was off-CPU for long (starvation between fast commands never reaches the slowlog).
+redis/src/slowlog.c#17 fn void slowlogReset(void) { L273-277 // Remove all the entries from the current slow log.
+redis/src/slowlog.c#18 fn void slowlogCommand(client *c) { L279-350 // The SLOWLOG command.
+redis/src/sha256.h#1 header Filename:   sha256.h L1-7
+redis/src/sha256.h#2 text #ifndef SHA256_H L9-10
+redis/src/sha256.h#3 code #include <stddef.h> L12-14 // HEADER FILES
+redis/src/sha256.h#4 text #define SHA256_BLOCK_SIZE 32 // SHA256 outputs a 32 byte digest L16-17 // MACROS
+redis/src/sha256.h#5 text typedef uint8_t BYTE; // 8-bit byte L19-21 // DATA TYPES
+redis/src/sha256.h#6 code typedef struct { L23-28
+  redis/src/sha256.h#7 code BYTE data[64]; L24-27
+redis/src/sha256.h#8 code void sha256_init(SHA256_CTX *ctx); L30-33 // FUNCTION DECLARATIONS
+redis/src/sha256.h#9 text #endif // SHA256_H L35-35
+redis/tests/modules/scan.c#1 imports #include "redismodule.h" L1-5
+redis/tests/modules/scan.c#2 code typedef struct { L7-9
+redis/tests/modules/scan.c#3 fn void scan_strings_callback(RedisModuleCtx *ctx, RedisModuleString* keyname, RedisModuleKey* key, void *privdata) { L11-29
+redis/tests/modules/scan.c#4 fn int scan_strings(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L31-47
+redis/tests/modules/scan.c#5 code typedef struct { L49-52
+redis/tests/modules/scan.c#6 fn void scan_key_callback(RedisModuleKey *key, RedisModuleString* field, RedisModuleString* value, void *privdata) { L54-76
+redis/tests/modules/scan.c#7 fn int scan_key(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L78-104
+redis/tests/modules/scan.c#8 code typedef struct { L106-110
+redis/tests/modules/scan.c#9 fn void scan_key_delete_callback(RedisModuleKey *key, RedisModuleString *field, L112-129
+redis/tests/modules/scan.c#10 fn int scan_key_delete(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L131-150 // Scan a sorted set while deleting the first member from the second callback.
+redis/tests/modules/scan.c#11 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L152-168
+redis/tests/modules/timer.c#1 imports #include "redismodule.h" L2-2
+redis/tests/modules/timer.c#2 fn static void timer_callback(RedisModuleCtx *ctx, void *data) L4-13
+redis/tests/modules/timer.c#3 fn int test_createtimer(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L15-35
+redis/tests/modules/timer.c#4 fn int test_gettimer(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L37-61
+redis/tests/modules/timer.c#5 fn int test_stoptimer(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) L63-85
+redis/tests/modules/timer.c#6 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L88-102

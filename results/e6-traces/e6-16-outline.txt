@@ -1,0 +1,84 @@
+Query: How does Flask open a session from the session cookie?
+
+flask/src/flask/sessions.py#1 imports from __future__ import annotations L1-14
+flask/src/flask/sessions.py#2 code if t.TYPE_CHECKING: # pragma: no cover L16-17
+flask/src/flask/sessions.py#3 code from .app import Flask L19-21
+flask/src/flask/sessions.py#4 class class SessionMixin(MutableMapping[str, t.Any]): L24-54 // Expands a basic dictionary with session attributes.
+  flask/src/flask/sessions.py#5 fn def permanent(self) -> bool: L27-30 // This reflects the ``'_permanent'`` key in the dict.
+  flask/src/flask/sessions.py#6 fn def permanent(self, value: bool) -> None: L32-34
+flask/src/flask/sessions.py#7 class class SecureCookieSession(CallbackDict[str, t.Any], SessionMixin): L57-80 // Base class for sessions based on signed cookies.
+  flask/src/flask/sessions.py#8 fn def __init__( L73-80
+flask/src/flask/sessions.py#10 class class NullSession(SecureCookieSession): L83-97 // Class used to generate nicer error messages if sessions are not available.
+  flask/src/flask/sessions.py#11 fn def _fail(self, *args: t.Any, **kwargs: t.Any) -> t.NoReturn: L89-94
+flask/src/flask/sessions.py#12 class class SessionInterface: L100-270 // The basic interface you have to implement in order to replace the default session interface which uses werkzeug's securecookie implementation.
+  flask/src/flask/sessions.py#13 fn def make_null_session(self, app: Flask) -> NullSession: L150-160 // Creates a null session which acts as a replacement object if the real session support could not be loaded due to a configuration error.
+  flask/src/flask/sessions.py#14 fn def is_null_session(self, obj: object) -> bool: L162-169 // Checks if a given object is a null session.
+  flask/src/flask/sessions.py#15 fn def get_cookie_name(self, app: Flask) -> str: L171-173 // The name of the session cookie.
+  flask/src/flask/sessions.py#16 fn def get_cookie_domain(self, app: Flask) -> str | None: L175-185 // The value of the ``Domain`` parameter on the session cookie.
+  flask/src/flask/sessions.py#17 fn def get_cookie_path(self, app: Flask) -> str: L187-193 // Returns the path for which the cookie should be valid.
+  flask/src/flask/sessions.py#18 fn def get_cookie_httponly(self, app: Flask) -> bool: L195-200 // Returns True if the session cookie should be httponly.
+  flask/src/flask/sessions.py#19 fn def get_cookie_secure(self, app: Flask) -> bool: L202-206 // Returns True if the cookie should be secure.
+  flask/src/flask/sessions.py#20 fn def get_cookie_samesite(self, app: Flask) -> str | None: L208-213 // Return ``'Strict'`` or ``'Lax'`` if the cookie should use the ``SameSite`` attribute.
+  flask/src/flask/sessions.py#21 fn def get_cookie_partitioned(self, app: Flask) -> bool: L215-221 // Returns True if the cookie should be partitioned.
+  flask/src/flask/sessions.py#22 fn def get_expiration_time(self, app: Flask, session: SessionMixin) -> datetime | None: L223-231 // A helper method that returns an expiration date for the session or ``None`` if the session is linked to the browser session.
+  flask/src/flask/sessions.py#23 fn def should_set_cookie(self, app: Flask, session: SessionMixin) -> bool: L233-247 // Used by session backends to determine if a ``Set-Cookie`` header should be set for this session cookie for this response.
+  flask/src/flask/sessions.py#24 fn def open_session(self, app: Flask, request: Request) -> SessionMixin | None: L249-261 // This is called at the beginning of each request, after pushing the request context, before matching the URL.
+  flask/src/flask/sessions.py#25 fn def save_session( L263-270 // This is called at the end of each request, after generating a response, before removing the request context.
+flask/src/flask/sessions.py#26 code session_json_serializer = TaggedJSONSerializer() L273-273
+flask/src/flask/sessions.py#27 fn def _lazy_sha1(string: bytes = b"") -> t.Any: L276-281 // Don't access ``hashlib.sha1`` until runtime.
+flask/src/flask/sessions.py#28 class class SecureCookieSessionInterface(SessionInterface): L284-385 // The default session interface that stores sessions in signed cookies through the :mod:`itsdangerous` module.
+  flask/src/flask/sessions.py#29 fn def get_signing_serializer(self, app: Flask) -> URLSafeTimedSerializer | None: L303-321
+  flask/src/flask/sessions.py#30 fn def open_session(self, app: Flask, request: Request) -> SecureCookieSession | None: L323-335
+  flask/src/flask/sessions.py#31 fn def save_session( L337-385
+flask/src/flask/__main__.py#1 code from .cli import main L1-1
+flask/src/flask/__main__.py#2 text main() L3-3
+flask/tests/test_session_interface.py#1 imports import flask L1-3
+flask/tests/test_session_interface.py#2 fn def test_open_session_with_endpoint(): L6-28 // If request.endpoint (or other URL matching behavior) is needed while loading the session, RequestContext.match_request() can be called manually.
+  flask/tests/test_session_interface.py#3 class class MySessionInterface(SessionInterface): L12-18
+  flask/tests/test_session_interface.py#6 fn def index(): L23-25
+flask/tests/type_check/typing_route.py#1 imports from __future__ import annotations L1-11
+flask/tests/type_check/typing_route.py#2 code app = Flask(__name__) L13-13
+flask/tests/type_check/typing_route.py#3 fn def hello_str() -> str: L16-18
+flask/tests/type_check/typing_route.py#4 fn def hello_bytes() -> bytes: L21-23
+flask/tests/type_check/typing_route.py#5 fn def hello_json() -> Response: L26-28
+flask/tests/type_check/typing_route.py#6 fn def hello_json_dict() -> dict[str, t.Any]: L31-33
+flask/tests/type_check/typing_route.py#7 fn def hello_json_list() -> list[t.Any]: L36-38
+flask/tests/type_check/typing_route.py#8 class class StatusJSON(t.TypedDict): L41-42
+flask/tests/type_check/typing_route.py#9 fn def typed_dict() -> StatusJSON: L45-47
+flask/tests/type_check/typing_route.py#10 fn def hello_generator() -> t.Generator[str, None, None]: L50-56
+  flask/tests/type_check/typing_route.py#11 fn def show() -> t.Generator[str, None, None]: L52-54
+flask/tests/type_check/typing_route.py#12 fn def hello_generator_expression() -> t.Iterator[bytes]: L59-61
+flask/tests/type_check/typing_route.py#13 fn def hello_iterator() -> t.Iterator[str]: L64-66
+flask/tests/type_check/typing_route.py#14 fn def tuple_status(code: int = 200) -> tuple[str, int]: L69-72
+flask/tests/type_check/typing_route.py#15 fn def tuple_status_enum() -> tuple[str, int]: L75-77
+flask/tests/type_check/typing_route.py#16 fn def tuple_headers() -> tuple[str, dict[str, str]]: L80-82
+flask/tests/type_check/typing_route.py#17 fn def return_template(name: str | None = None) -> str: L85-88
+flask/tests/type_check/typing_route.py#18 fn def return_template_stream() -> t.Iterator[str]: L91-93
+flask/tests/type_check/typing_route.py#19 fn async def async_route() -> str: L96-98
+flask/tests/type_check/typing_route.py#20 class class RenderTemplateView(View): L101-106
+  flask/tests/type_check/typing_route.py#21 fn def __init__(self: RenderTemplateView, template_name: str) -> None: L102-103
+  flask/tests/type_check/typing_route.py#22 fn def dispatch_request(self: RenderTemplateView) -> str: L105-106
+flask/tests/type_check/typing_route.py#23 code app.add_url_rule( L109-112
+flask/docs/conf.py#1 imports import packaging.version L1-3
+flask/docs/conf.py#2 comment # Project -------------------------------------------------------------- L5-5
+flask/docs/conf.py#3 code project = "Flask" L7-10
+flask/docs/conf.py#4 comment # General -------------------------------------------------------------- L12-12
+flask/docs/conf.py#5 code default_role = "code" L14-40
+flask/docs/conf.py#6 comment # HTML ----------------------------------------------------------------- L42-42
+flask/docs/conf.py#7 code html_theme = "flask" L44-64
+flask/docs/conf.py#8 code gettext_uuid = True L66-67
+flask/docs/conf.py#9 comment # Local Extensions ----------------------------------------------------- L69-69
+flask/docs/conf.py#10 fn def github_link(name, rawtext, text, lineno, inliner, options=None, content=None): L72-97
+flask/docs/conf.py#11 fn def setup(app): L100-101
+flask/tests/test_apps/cliapp/factory.py#1 imports from flask import Flask L1-1
+flask/tests/test_apps/cliapp/factory.py#2 fn def create_app(): L4-5
+flask/tests/test_apps/cliapp/factory.py#3 fn def create_app2(foo, bar): L8-9
+flask/tests/test_apps/cliapp/factory.py#4 fn def no_app(): L12-13
+flask/examples/tutorial/tests/test_db.py#1 imports import sqlite3 L1-5
+flask/examples/tutorial/tests/test_db.py#2 fn def test_get_close_db(app): L8-16
+flask/examples/tutorial/tests/test_db.py#3 fn def test_init_db_command(runner, monkeypatch): L19-29
+  flask/examples/tutorial/tests/test_db.py#4 class class Recorder: L20-21
+  flask/examples/tutorial/tests/test_db.py#5 fn def fake_init_db(): L23-24
+flask/tests/test_apps/helloworld/hello.py#1 imports from flask import Flask L1-1
+flask/tests/test_apps/helloworld/hello.py#2 code app = Flask(__name__) L3-3
+flask/tests/test_apps/helloworld/hello.py#3 fn def hello(): L6-8

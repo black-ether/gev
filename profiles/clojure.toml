@@ -1,0 +1,38 @@
+id = "clojure"
+language = "Clojure"
+extensions = ["clj", "cljs", "edn"]
+line_comment = ";"
+block_style = "braces"
+block_open = "("
+block_close = ")"
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[declaration]]
+kind = "namespace"
+pattern = '^\s*\(ns\s+(?P<name>[^\s\)]+)'
+name_group = "name"
+eof_scope = true
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*\(defn-?\s+(?P<name>[^\s\)\]]+)'
+name_group = "name"
+
+[[declaration]]
+kind = "macro"
+pattern = '^\s*\(defmacro\s+(?P<name>[^\s\)\]]+)'
+name_group = "name"
+
+[[declaration]]
+kind = "def"
+pattern = '^\s*\(def\s+(?P<name>[^\s\)\]]+)'
+name_group = "name"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*\(deftest\s+(?P<name>[^\s\)\]]+)'
+name_group = "name"

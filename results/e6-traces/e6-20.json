@@ -1,0 +1,58 @@
+{
+ "qid": "e6-20",
+ "split": "test",
+ "type": "how",
+ "query": "How does Preact implement the useState hook?",
+ "gt": "preact/hooks/src/index.js#23",
+ "tokens": {
+  "outline": 2979.5,
+  "ctags": 924.0,
+  "first50": 2103.8,
+  "whole": 5990.2
+ },
+ "top": {
+  "outline": [
+   "preact/hooks/src/index.js#22",
+   "preact/hooks/src/index.js#25",
+   "preact/hooks/src/index.js#42",
+   "preact/hooks/src/index.js#43",
+   "preact/hooks/src/index.js#23"
+  ],
+  "ctags": [
+   "preact/hooks/src/index.js#22",
+   "preact/hooks/src/index.js#23",
+   "preact/hooks/src/index.js#5",
+   "preact/hooks/src/index.js#25",
+   "preact/demo/redux-toolkit.jsx#2"
+  ],
+  "first50": [
+   "preact/hooks/src/index.js#7",
+   "preact/demo/redux-toolkit.jsx#3",
+   "preact/compat/compiler-runtime.mjs#1",
+   "preact/hooks/src/index.js#5",
+   "preact/demo/redux-toolkit.jsx#2"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": false,
+   "5": true
+  },
+  "ctags": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

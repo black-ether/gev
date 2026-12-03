@@ -1,0 +1,58 @@
+{
+ "qid": "e6-14",
+ "split": "test",
+ "type": "how",
+ "query": "How does Flask load configuration values from a Python object?",
+ "gt": "flask/src/flask/config.py#14",
+ "tokens": {
+  "outline": 7794.0,
+  "ctags": 4775.5,
+  "first50": 2869.8,
+  "whole": 28697.2
+ },
+ "top": {
+  "outline": [
+   "flask/src/flask/config.py#13",
+   "flask/src/flask/config.py#14",
+   "flask/src/flask/config.py#15",
+   "flask/src/flask/config.py#11",
+   "flask/src/flask/config.py#12"
+  ],
+  "ctags": [
+   "flask/src/flask/config.py#14",
+   "flask/src/flask/testing.py#9",
+   "flask/tests/test_templating.py#71",
+   "flask/tests/test_templating.py#85",
+   "flask/src/flask/testing.py#17"
+  ],
+  "first50": [
+   "flask/tests/test_helpers.py#2",
+   "flask/tests/test_appctx.py#1",
+   "flask/tests/type_check/typing_error_handler.py#1",
+   "flask/tests/test_appctx.py#7",
+   "flask/tests/test_appctx.py#6"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": false,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

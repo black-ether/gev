@@ -1,0 +1,11 @@
+sample.py
+├── """Sample Python fixture for rrg tier-3 tests.                L1-2
+├── Covers imports, module constants, a class with methods, and a free  L4-6
+├── import os                                                     L8-10
+├── VERSION = "1.0.0"                                             L12-13
+├── class Parser:                                                 L16
+├── def main( … )                                                 L33
+├── if __name__ == "__main__":                                    L43-44
+├── def logged( … )                                               L47
+├── def greet( … )                                                L52
+└── class Greeter:                                                L58

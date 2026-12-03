@@ -1,0 +1,8 @@
+sample.ps1
+├── [CmdletBinding()]            L1-8
+├── param( … )                   L9
+├── function Get-Greeting { … }  L17
+├── $text = @"                   L28-30
+├── switch ($Name) { … }         L32
+├── try { … }                    L44
+└── catch { … }                  L46

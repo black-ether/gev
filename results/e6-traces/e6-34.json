@@ -1,0 +1,58 @@
+{
+ "qid": "e6-34",
+ "split": "test",
+ "type": "where",
+ "query": "Where is formatVarValue defined?",
+ "gt": "task/internal/summary/summary.go#18",
+ "tokens": {
+  "outline": 2360.8,
+  "ctags": 1057.0,
+  "first50": 2499.5,
+  "whole": 10665.5
+ },
+ "top": {
+  "outline": [
+   "task/internal/summary/summary.go#18",
+   "task/internal/summary/summary.go#19",
+   "task/internal/summary/summary.go#22",
+   "task/internal/env/env.go#9",
+   "task/internal/env/env.go#10"
+  ],
+  "ctags": [
+   "task/internal/summary/summary.go#18",
+   "task/internal/summary/summary.go#22",
+   "task/internal/summary/summary.go#19",
+   "task/internal/env/env.go#3",
+   "task/internal/env/env.go#7"
+  ],
+  "first50": [
+   "task/internal/execext/coreutils_test.go#3",
+   "task/internal/env/env.go#4",
+   "task/internal/env/env.go#3",
+   "task/internal/gitignore/matcher.go#1",
+   "task/internal/gitignore/matcher.go#3"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

@@ -1,0 +1,750 @@
+{
+  "total_files": 3018,
+  "total_loc": 717858,
+  "repos": {
+    "_extras": {
+      "files": 2,
+      "loc": 147,
+      "languages": {
+        "JavaScript": {
+          "files": 1,
+          "loc": 140
+        },
+        "Markdown": {
+          "files": 1,
+          "loc": 7
+        }
+      },
+      "largest_files": [
+        {
+          "lines": 140,
+          "path": "minified/lodash.min.js",
+          "bytes": 73015
+        },
+        {
+          "lines": 7,
+          "path": "minified/README.md",
+          "bytes": 391
+        }
+      ]
+    },
+    "flask": {
+      "files": 236,
+      "loc": 38237,
+      "languages": {
+        "Python": {
+          "files": 83,
+          "loc": 18392
+        },
+        "reStructuredText": {
+          "files": 79,
+          "loc": 14648
+        },
+        "other:.png": {
+          "files": 5,
+          "loc": 1899
+        },
+        "other:.lock": {
+          "files": 1,
+          "loc": 1644
+        },
+        "TOML": {
+          "files": 5,
+          "loc": 379
+        },
+        "HTML": {
+          "files": 20,
+          "loc": 362
+        },
+        "YAML": {
+          "files": 8,
+          "loc": 248
+        },
+        "Text": {
+          "files": 10,
+          "loc": 155
+        },
+        "Markdown": {
+          "files": 6,
+          "loc": 153
+        },
+        "CSS": {
+          "files": 2,
+          "loc": 135
+        },
+        "other:noext": {
+          "files": 7,
+          "loc": 76
+        },
+        "other:.svg": {
+          "files": 3,
+          "loc": 55
+        },
+        "other:.bat": {
+          "files": 1,
+          "loc": 35
+        },
+        "other:.sql": {
+          "files": 2,
+          "loc": 28
+        },
+        "JSON": {
+          "files": 2,
+          "loc": 21
+        },
+        "Shell": {
+          "files": 1,
+          "loc": 7
+        },
+        "other:.typed": {
+          "files": 1,
+          "loc": 0
+        }
+      },
+      "largest_files": [
+        {
+          "lines": 1974,
+          "path": "tests/test_basic.py",
+          "bytes": 54281
+        },
+        {
+          "lines": 1686,
+          "path": "src/flask/app.py",
+          "bytes": 67780
+        },
+        {
+          "lines": 1667,
+          "path": "CHANGES.rst",
+          "bytes": 73668
+        },
+        {
+          "lines": 1644,
+          "path": "uv.lock",
+          "bytes": 279196
+        },
+        {
+          "lines": 1126,
+          "path": "src/flask/cli.py",
+          "bytes": 36756
+        },
+        {
+          "lines": 1115,
+          "path": "tests/test_blueprints.py",
+          "bytes": 31287
+        },
+        {
+          "lines": 1014,
+          "path": "src/flask/sansio/app.py",
+          "bytes": 39534
+        },
+        {
+          "lines": 858,
+          "path": "docs/quickstart.rst",
+          "bytes": 30055
+        },
+        {
+          "lines": 853,
+          "path": "docs/_static/pycharm-run-config.png",
+          "bytes": 99654
+        },
+        {
+          "lines": 839,
+          "path": "docs/config.rst",
+          "bytes": 29006
+        }
+      ]
+    },
+    "preact": {
+      "files": 309,
+      "loc": 67709,
+      "languages": {
+        "JSX": {
+          "files": 132,
+          "loc": 45389
+        },
+        "JavaScript": {
+          "files": 75,
+          "loc": 7691
+        },
+        "TypeScript": {
+          "files": 22,
+          "loc": 5225
+        },
+        "YAML": {
+          "files": 10,
+          "loc": 5169
+        },
+        "TSX": {
+          "files": 21,
+          "loc": 2040
+        },
+        "JSON": {
+          "files": 22,
+          "loc": 736
+        },
+        "CSS": {
+          "files": 8,
+          "loc": 650
+        },
+        "Markdown": {
+          "files": 5,
+          "loc": 512
+        },
+        "other:noext": {
+          "files": 12,
+          "loc": 181
+        },
+        "other:.bak": {
+          "files": 1,
+          "loc": 103
+        },
+        "HTML": {
+          "files": 1,
+          "loc": 13
+        }
+      },
+      "largest_files": [
+        {
+          "lines": 4434,
+          "path": "pnpm-lock.yaml",
+          "bytes": 157394
+        },
+        {
+          "lines": 3809,
+          "path": "compat/test/browser/suspense.test.jsx",
+          "bytes": 92862
+        },
+        {
+          "lines": 3318,
+          "path": "test/browser/fragments.test.jsx",
+          "bytes": 73363
+        },
+        {
+          "lines": 3300,
+          "path": "src/dom.d.ts",
+          "bytes": 117452
+        },
+        {
+          "lines": 2724,
+          "path": "test/browser/render.test.jsx",
+          "bytes": 69107
+        },
+        {
+          "lines": 2451,
+          "path": "compat/test/browser/suspense-hydration.test.jsx",
+          "bytes": 64392
+        },
+        {
+          "lines": 2307,
+          "path": "test/browser/components.test.jsx",
+          "bytes": 57472
+        },
+        {
+          "lines": 1586,
+          "path": "test/browser/keys.test.jsx",
+          "bytes": 38530
+        },
+        {
+          "lines": 1290,
+          "path": "test/browser/lifecycles/componentDidCatch.test.jsx",
+          "bytes": 28537
+        },
+        {
+          "lines": 1175,
+          "path": "hooks/test/browser/useEffect.test.jsx",
+          "bytes": 25377
+        }
+      ]
+    },
+    "redis": {
+      "files": 1192,
+      "loc": 450917,
+      "languages": {
+        "C": {
+          "files": 197,
+          "loc": 240131
+        },
+        "Tcl": {
+          "files": 247,
+          "loc": 125328
+        },
+        "JSON": {
+          "files": 481,
+          "loc": 31402
+        },
+        "C header": {
+          "files": 91,
+          "loc": 18029
+        },
+        "other:.def": {
+          "files": 1,
+          "loc": 13834
+        },
+        "Python": {
+          "files": 49,
+          "loc": 6306
+        },
+        "other:.conf": {
+          "files": 5,
+          "loc": 3346
+        },
+        "Markdown": {
+          "files": 18,
+          "loc": 2943
+        },
+        "Shell": {
+          "files": 22,
+          "loc": 2545
+        },
+        "YAML": {
+          "files": 13,
+          "loc": 2264
+        },
+        "other:noext": {
+          "files": 31,
+          "loc": 1814
+        },
+        "Text": {
+          "files": 4,
+          "loc": 1543
+        },
+        "Ruby": {
+          "files": 9,
+          "loc": 817
+        },
+        "other:.mk": {
+          "files": 2,
+          "loc": 203
+        },
+        "other:.service": {
+          "files": 2,
+          "loc": 80
+        },
+        "TOML": {
+          "files": 1,
+          "loc": 73
+        },
+        "other:.sup": {
+          "files": 2,
+          "loc": 63
+        },
+        "other:.noble": {
+          "files": 1,
+          "loc": 57
+        },
+        "other:.tpl": {
+          "files": 1,
+          "loc": 44
+        },
+        "other:.rdb": {
+          "files": 10,
+          "loc": 43
+        },
+        "JavaScript": {
+          "files": 1,
+          "loc": 31
+        },
+        "other:.aof": {
+          "files": 1,
+          "loc": 13
+        },
+        "other:.acl": {
+          "files": 3,
+          "loc": 8
+        }
+      },
+      "largest_files": [
+        {
+          "lines": 16513,
+          "path": "src/module.c",
+          "bytes": 693283
+        },
+        {
+          "lines": 13834,
+          "path": "src/commands.def",
+          "bytes": 558601
+        },
+        {
+          "lines": 11700,
+          "path": "src/redis-cli.c",
+          "bytes": 451174
+        },
+        {
+          "lines": 8829,
+          "path": "src/server.c",
+          "bytes": 371227
+        },
+        {
+          "lines": 7000,
+          "path": "src/t_stream.c",
+          "bytes": 292463
+        },
+        {
+          "lines": 6946,
+          "path": "src/t_hash.c",
+          "bytes": 275170
+        },
+        {
+          "lines": 6816,
+          "path": "src/cluster_legacy.c",
+          "bytes": 281476
+        },
+        {
+          "lines": 6450,
+          "path": "src/zset_btree.c",
+          "bytes": 273435
+        },
+        {
+          "lines": 6324,
+          "path": "src/t_zset.c",
+          "bytes": 236422
+        },
+        {
+          "lines": 6240,
+          "path": "src/networking.c",
+          "bytes": 255372
+        }
+      ]
+    },
+    "ripgrep": {
+      "files": 230,
+      "loc": 79615,
+      "languages": {
+        "Rust": {
+          "files": 105,
+          "loc": 58530
+        },
+        "Markdown": {
+          "files": 23,
+          "loc": 5392
+        },
+        "other:.csv": {
+          "files": 12,
+          "loc": 5371
+        },
+        "other:noext": {
+          "files": 45,
+          "loc": 4124
+        },
+        "Text": {
+          "files": 1,
+          "loc": 2133
+        },
+        "YAML": {
+          "files": 6,
+          "loc": 813
+        },
+        "other:.lock": {
+          "files": 2,
+          "loc": 777
+        },
+        "other:.zsh": {
+          "files": 1,
+          "loc": 713
+        },
+        "TOML": {
+          "files": 14,
+          "loc": 566
+        },
+        "other:.1": {
+          "files": 1,
+          "loc": 438
+        },
+        "other:.gitignore": {
+          "files": 2,
+          "loc": 218
+        },
+        "other:.setup": {
+          "files": 2,
+          "loc": 186
+        },
+        "Shell": {
+          "files": 2,
+          "loc": 136
+        },
+        "other:.help": {
+          "files": 2,
+          "loc": 99
+        },
+        "other:.fish": {
+          "files": 1,
+          "loc": 31
+        },
+        "XML": {
+          "files": 1,
+          "loc": 28
+        },
+        "Ruby": {
+          "files": 1,
+          "loc": 23
+        },
+        "Lua": {
+          "files": 1,
+          "loc": 12
+        },
+        "other:.lz4": {
+          "files": 1,
+          "loc": 7
+        },
+        "other:.zst": {
+          "files": 1,
+          "loc": 5
+        },
+        "other:.lzma": {
+          "files": 1,
+          "loc": 3
+        },
+        "other:.xz": {
+          "files": 1,
+          "loc": 3
+        },
+        "other:.br": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.bz2": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.gz": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.z": {
+          "files": 1,
+          "loc": 1
+        }
+      },
+      "largest_files": [
+        {
+          "lines": 8153,
+          "path": "crates/core/flags/defs.rs",
+          "bytes": 246963
+        },
+        {
+          "lines": 4016,
+          "path": "crates/printer/src/standard.rs",
+          "bytes": 137660
+        },
+        {
+          "lines": 3051,
+          "path": "crates/ignore/src/walk.rs",
+          "bytes": 105619
+        },
+        {
+          "lines": 2133,
+          "path": "tests/data/sherlock-nul.txt",
+          "bytes": 90314
+        },
+        {
+          "lines": 1971,
+          "path": "CHANGELOG.md",
+          "bytes": 95879
+        },
+        {
+          "lines": 1936,
+          "path": "crates/globset/src/glob.rs",
+          "bytes": 71703
+        },
+        {
+          "lines": 1910,
+          "path": "tests/regression.rs",
+          "bytes": 60081
+        },
+        {
+          "lines": 1726,
+          "path": "crates/ignore/src/dir.rs",
+          "bytes": 63146
+        },
+        {
+          "lines": 1658,
+          "path": "crates/core/flags/hiargs.rs",
+          "bytes": 64814
+        },
+        {
+          "lines": 1641,
+          "path": "crates/searcher/src/searcher/glue.rs",
+          "bytes": 53769
+        }
+      ]
+    },
+    "task": {
+      "files": 1049,
+      "loc": 81233,
+      "languages": {
+        "Go": {
+          "files": 163,
+          "loc": 26839
+        },
+        "Markdown": {
+          "files": 124,
+          "loc": 26699
+        },
+        "YAML": {
+          "files": 275,
+          "loc": 15985
+        },
+        "other:.vue": {
+          "files": 11,
+          "loc": 2555
+        },
+        "JSON": {
+          "files": 10,
+          "loc": 2253
+        },
+        "TypeScript": {
+          "files": 17,
+          "loc": 1728
+        },
+        "Shell": {
+          "files": 3,
+          "loc": 885
+        },
+        "JavaScript": {
+          "files": 6,
+          "loc": 579
+        },
+        "other:.golden": {
+          "files": 240,
+          "loc": 472
+        },
+        "other:noext": {
+          "files": 57,
+          "loc": 464
+        },
+        "other:.png": {
+          "files": 7,
+          "loc": 446
+        },
+        "other:.lock": {
+          "files": 2,
+          "loc": 402
+        },
+        "other:.sum": {
+          "files": 1,
+          "loc": 311
+        },
+        "CSS": {
+          "files": 1,
+          "loc": 292
+        },
+        "other:.ps1": {
+          "files": 2,
+          "loc": 186
+        },
+        "other:.nu": {
+          "files": 2,
+          "loc": 180
+        },
+        "other:.bash": {
+          "files": 2,
+          "loc": 175
+        },
+        "other:.fish": {
+          "files": 2,
+          "loc": 162
+        },
+        "other:.mod": {
+          "files": 1,
+          "loc": 134
+        },
+        "other:.svg": {
+          "files": 28,
+          "loc": 128
+        },
+        "other:.zsh": {
+          "files": 1,
+          "loc": 105
+        },
+        "Text": {
+          "files": 58,
+          "loc": 91
+        },
+        "other:.env": {
+          "files": 26,
+          "loc": 52
+        },
+        "other:.patch": {
+          "files": 1,
+          "loc": 39
+        },
+        "TOML": {
+          "files": 2,
+          "loc": 32
+        },
+        "XML": {
+          "files": 1,
+          "loc": 17
+        },
+        "other:.ext": {
+          "files": 1,
+          "loc": 16
+        },
+        "other:.testing": {
+          "files": 3,
+          "loc": 3
+        },
+        "other:.ico": {
+          "files": 1,
+          "loc": 2
+        },
+        "other:.local": {
+          "files": 1,
+          "loc": 1
+        }
+      },
+      "largest_files": [
+        {
+          "lines": 10333,
+          "path": "website/pnpm-lock.yaml",
+          "bytes": 335655
+        },
+        {
+          "lines": 3610,
+          "path": "task_test.go",
+          "bytes": 99711
+        },
+        {
+          "lines": 1723,
+          "path": "CHANGELOG.md",
+          "bytes": 81495
+        },
+        {
+          "lines": 1698,
+          "path": "website/src/next/docs/changelog.md",
+          "bytes": 79411
+        },
+        {
+          "lines": 1698,
+          "path": "website/src/latest/docs/changelog.md",
+          "bytes": 79411
+        },
+        {
+          "lines": 1387,
+          "path": "executor_test.go",
+          "bytes": 32028
+        },
+        {
+          "lines": 1070,
+          "path": "website/src/next/docs/reference/schema.md",
+          "bytes": 19495
+        },
+        {
+          "lines": 1070,
+          "path": "website/src/latest/docs/reference/schema.md",
+          "bytes": 19495
+        },
+        {
+          "lines": 920,
+          "path": "website/src/public/schema.json",
+          "bytes": 31264
+        },
+        {
+          "lines": 920,
+          "path": "website/src/public/next-schema.json",
+          "bytes": 31264
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,58 @@
+{
+ "qid": "e6-29",
+ "split": "test",
+ "type": "where",
+ "query": "Where is aofInfoCreate defined?",
+ "gt": "redis/src/aof.c#8",
+ "tokens": {
+  "outline": 10118.2,
+  "ctags": 4707.5,
+  "first50": 3980.0,
+  "whole": 73789.2
+ },
+ "top": {
+  "outline": [
+   "redis/src/aof.c#8",
+   "redis/src/aof.c#10",
+   "redis/src/aof.c#9",
+   "redis/src/aof.c#11",
+   "redis/src/eval.c#3"
+  ],
+  "ctags": [
+   "redis/src/aof.c#8",
+   "redis/src/aof.c#68",
+   "redis/src/aof.c#14",
+   "redis/src/aof.c#9",
+   "redis/src/aof.c#10"
+  ],
+  "first50": [
+   "redis/src/aof.c#4",
+   "redis/src/aof.c#3",
+   "redis/src/eval.c#3",
+   "redis/src/aof.c#5",
+   "redis/src/slowlog.c#3"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

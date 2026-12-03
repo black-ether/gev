@@ -1,0 +1,294 @@
+Query: How does Redis pick a victim key when memory is full?
+
+redis/src/evict.c#1 header /* Maxmemory directive handling (LRU eviction and other policies). L1-11
+redis/src/evict.c#2 imports #include "server.h" L13-19
+redis/src/evict.c#3 comment /* ---------------------------------------------------------------------------- L21-23
+redis/src/evict.c#4 code /* To improve the quality of the LRU approximation we take a set of keys L25-42
+redis/src/evict.c#5 struct struct evictionPoolEntry { L43-49
+redis/src/evict.c#6 code static struct evictionPoolEntry *EvictionPoolLRU; L51-51
+redis/src/evict.c#7 comment /* ---------------------------------------------------------------------------- L53-55
+redis/src/evict.c#8 fn unsigned int getLRUClock(void) { L57-62 // Return the LRU clock, based on the clock resolution.
+redis/src/evict.c#9 fn unsigned int LRU_CLOCK(void) { L64-76 // This function is used to obtain the current LRU clock.
+redis/src/evict.c#10 fn unsigned long long estimateObjectIdleTime(robj *o) { L78-88 // Given an object returns the min number of milliseconds the object was never requested, using an approximated LRU algorithm.
+redis/src/evict.c#11 fn static int randomEvictionShouldSkipDictIndex(int didx) { L90-94 // During atomic slot migration, keys that are being imported are in an intermediate state.
+redis/src/evict.c#12 comment /* LRU approximation algorithm L96-114
+redis/src/evict.c#13 fn void evictionPoolAlloc(void) { L116-129 // Create a new eviction pool.
+redis/src/evict.c#14 fn int evictionPoolPopulate(redisDb *db, kvstore *samplekvs, struct evictionPoolEntry *pool, int *candidates) { L131-236 // This is a helper function for performEvictions(), it is used in order to populate the evictionPool with a few entries every time we want to expire a key.
+redis/src/evict.c#15 code /* ---------------------------------------------------------------------------- L238-239
+redis/src/evict.c#16 code * We have 24 total bits of space in each object in order to implement L241-271
+redis/src/evict.c#17 fn unsigned long LFUGetTimeInMinutes(void) { L273-278 // Return the current time in minutes, just taking the least significant 16 bits.
+redis/src/evict.c#18 fn unsigned long LFUTimeElapsed(unsigned long ldt) { L280-288 // Given an object ldt (last access time), compute the minimum number of minutes that elapsed since the last access.
+redis/src/evict.c#19 fn uint8_t LFULogIncr(uint8_t counter) { L290-300 // Logarithmically increment a counter.
+redis/src/evict.c#20 fn unsigned long LFUDecrAndReturn(robj *o) { L302-319 // If the object's ldt (last access time) is reached, decrement the LFU counter but do not update LFU fields of the object, we update the access time and counter in an explicit way when the object is really accessed.
+redis/src/evict.c#21 fn size_t freeMemoryGetNotCountedMemory(void) { L321-369 // We don't want to count AOF buffers and slaves output buffers as used memory: the eviction should use mostly data size, because it can cause feedback-loop when we push DELs into them, putting more and more DELs will make them bigger, if we count them, we need to evict more keys, and then generate more DELs, maybe cause massive eviction loop, even all keys are evicted.
+redis/src/evict.c#22 fn int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *level) { L371-431 // Get the memory status from the point of view of the maxmemory directive: if the memory used is under the maxmemory setting then C_OK is returned.
+redis/src/evict.c#23 fn int overMaxmemoryAfterAlloc(size_t moremem) { L433-446 // Return 1 if used memory is more than maxmemory after allocating more memory, return 0 if not.
+redis/src/evict.c#24 code /* The evictionTimeProc is started when "maxmemory" has been breached and L448-452
+redis/src/evict.c#25 fn static int evictionTimeProc( L453-465
+redis/src/evict.c#26 fn void startEvictionTimeProc(void) { L467-473
+redis/src/evict.c#27 fn static int isSafeToPerformEvictions(void) { L475-499 // Check if it's safe to perform evictions.
+redis/src/evict.c#28 fn static unsigned long evictionTimeLimitUs(void) { L501-517 // Algorithm for converting tenacity (0-100) to a time limit.
+redis/src/evict.c#29 fn int performEvictions(void) { L519-834 // Check that memory usage is within the current "maxmemory" limit.
+  redis/src/evict.c#30 part 1/3 /* Check that memory usage is within the current "maxmemory" limit. If over L519-624
+  redis/src/evict.c#31 part 2/3 if (sampled_keys >= (unsigned long) server.maxmemory_samples) L625-729
+  redis/src/evict.c#32 part 3/3 if (++blessed_only_rounds >= EVICTION_MAX_BLESSED_ONLY_ROUNDS) { L730-834
+redis/src/rio.c#1 header /* L1-13
+redis/src/rio.c#2 comment /* rio.c is a simple stream-oriented I/O abstraction that provides an interface L15-31
+redis/src/rio.c#3 imports #include "fmacros.h" L34-43
+redis/src/rio.c#4 comment /* ------------------------- Buffer I/O implementation ----------------------- */ L45-45
+redis/src/rio.c#5 fn static size_t rioBufferWrite(rio *r, const void *buf, size_t len) { L47-52 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#6 fn static size_t rioBufferRead(rio *r, void *buf, size_t len) { L54-61 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#7 fn static off_t rioBufferTell(rio *r) { L63-66 // Returns read/write position in buffer.
+redis/src/rio.c#8 fn static int rioBufferFlush(rio *r) { L68-73 // Flushes any buffer to target device if applicable.
+redis/src/rio.c#9 code static const rio rioBufferIO = { L75-86
+redis/src/rio.c#10 fn void rioInitWithBuffer(rio *r, sds s) { L88-92
+redis/src/rio.c#11 comment /* --------------------- Stdio file pointer implementation ------------------- */ L94-94
+redis/src/rio.c#12 fn static size_t rioFileWrite(rio *r, const void *buf, size_t len) { L96-154 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#13 fn static size_t rioFileRead(rio *r, void *buf, size_t len) { L156-159 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#14 fn static off_t rioFileTell(rio *r) { L161-164 // Returns read/write position in file.
+redis/src/rio.c#15 fn static int rioFileFlush(rio *r) { L166-170 // Flushes any buffer to target device if applicable.
+redis/src/rio.c#16 code static const rio rioFileIO = { L172-183
+redis/src/rio.c#17 fn void rioInitWithFile(rio *r, FILE *fp) { L185-191
+redis/src/rio.c#18 code /* Buffered read used by rioInitWithFileLoad(): reads directly from the L193-204
+redis/src/rio.c#19 fn static void rioFileLoadChecksumChunk(rio *r, const void *buf, ssize_t n) { L206-218 // Fold up to 'n' freshly read bytes at 'buf' into the running checksum, clipped to the content/footer boundary, and advance read_offset.
+redis/src/rio.c#20 fn static size_t rioFileLoadRead(rio *r, void *dst, size_t len) { L220-257
+redis/src/rio.c#21 fn void rioInitWithFileLoad(rio *r, FILE *fp, off_t filesize, int compute_checksum) { L259-274 // Create an RIO for sequentially loading an existing file of known size (an RDB, possibly an AOF's RDB preamble).
+redis/src/rio.c#22 fn void rioFreeFileLoad(rio *r) { L276-279
+redis/src/rio.c#23 comment /* ------------------- Connection implementation ------------------- L281-285
+redis/src/rio.c#24 fn static size_t rioConnWrite(rio *r, const void *buf, size_t len) { L287-292
+redis/src/rio.c#25 fn static size_t rioConnRead(rio *r, void *buf, size_t len) { L294-347 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#26 fn static off_t rioConnTell(rio *r) { L349-352 // Returns read/write position in file.
+redis/src/rio.c#27 fn static int rioConnFlush(rio *r) { L354-360 // Flushes any buffer to target device if applicable.
+redis/src/rio.c#28 code static const rio rioConnIO = { L362-373
+redis/src/rio.c#29 fn void rioInitWithConn(rio *r, connection *conn, size_t read_limit) { L375-385 // Create an RIO that implements a buffered read from an fd read_limit argument stops buffering when the reaching the limit.
+redis/src/rio.c#30 fn void rioFreeConn(rio *r, sds *remaining) { L387-398 // Release the RIO stream.
+redis/src/rio.c#31 comment /* ------------------- File descriptor implementation ------------------ L400-404
+redis/src/rio.c#32 fn static size_t rioFdWrite(rio *r, const void *buf, size_t len) { L406-458 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#33 fn static size_t rioFdRead(rio *r, void *buf, size_t len) { L460-466 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#34 fn static off_t rioFdTell(rio *r) { L468-471 // Returns read/write position in file.
+redis/src/rio.c#35 fn static int rioFdFlush(rio *r) { L473-479 // Flushes any buffer to target device if applicable.
+redis/src/rio.c#36 code static const rio rioFdIO = { L481-492
+redis/src/rio.c#37 fn void rioInitWithFd(rio *r, int fd) { L494-499
+redis/src/rio.c#38 fn void rioFreeFd(rio *r) { L501-504 // release the rio stream.
+redis/src/rio.c#39 comment /* ------------------- Connection set implementation ------------------ L506-508
+redis/src/rio.c#40 fn static size_t rioConnsetWrite(rio *r, const void *buf, size_t len) { L510-587 // Returns 1 for success, 0 for failure.
+redis/src/rio.c#41 fn static size_t rioConnsetRead(rio *r, void *buf, size_t len) { L589-595 // Returns 1 or 0 for success/failure.
+redis/src/rio.c#42 fn static off_t rioConnsetTell(rio *r) { L597-600 // Returns the number of sent bytes.
+redis/src/rio.c#43 fn static int rioConnsetFlush(rio *r) { L602-608 // Flushes any buffer to target device if applicable.
+redis/src/rio.c#44 code static const rio rioConnsetIO = { L610-621
+redis/src/rio.c#45 fn void rioInitWithConnset(rio *r, connection **conns, size_t n_conns) { L623-632
+redis/src/rio.c#46 fn void rioFreeConnset(rio *r) { L634-638 // release the rio stream.
+redis/src/rio.c#47 comment /* ---------------------------- Generic functions ---------------------------- */ L640-640
+redis/src/rio.c#48 fn void rioGenericUpdateChecksum(rio *r, const void *buf, size_t len) { L642-646 // This function can be installed both in memory and file streams when checksum computation is needed.
+redis/src/rio.c#49 fn void rioSetAutoSync(rio *r, off_t bytes) { L648-659 // Set the file-based rio object to auto-fsync every 'bytes' file written.
+redis/src/rio.c#50 fn void rioSetReclaimCache(rio *r, int enabled) { L661-668 // Set the file-based rio object to reclaim cache after every auto-sync.
+redis/src/rio.c#51 fn uint8_t rioCheckType(rio *r) { L670-682 // Check the type of rio.
+redis/src/rio.c#52 comment /* --------------------------- Higher level interface -------------------------- L684-687
+redis/src/rio.c#53 fn size_t rioWriteBulkCount(rio *r, char prefix, long count) { L689-700 // Write multi bulk count in the format: "*<count>\r\n".
+redis/src/rio.c#54 fn size_t rioWriteBulkString(rio *r, const char *buf, size_t len) { L702-710 // Write binary-safe string in the format: "$<count>\r\n<payload>\r\n".
+redis/src/rio.c#55 fn size_t rioWriteBulkLongLong(rio *r, long long l) { L712-719 // Write a long long value in format: "$<count>\r\n<payload>\r\n".
+redis/src/rio.c#56 fn size_t rioWriteBulkDouble(rio *r, double d) { L721-728 // Write a double value in the format: "$<count>\r\n<payload>\r\n"
+redis/tests/modules/keyspecs.c#1 imports #include "redismodule.h" L1-1
+redis/tests/modules/keyspecs.c#2 code #define UNUSED(V) ((void) V) L3-3
+redis/tests/modules/keyspecs.c#3 fn int kspec_impl(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L5-21 // This function implements all commands in this module.
+redis/tests/modules/keyspecs.c#4 fn int createKspecNone(RedisModuleCtx *ctx) { L23-28
+redis/tests/modules/keyspecs.c#5 fn int createKspecNoneWithGetkeys(RedisModuleCtx *ctx) { L30-35
+redis/tests/modules/keyspecs.c#6 fn int createKspecTwoRanges(RedisModuleCtx *ctx) { L37-68
+redis/tests/modules/keyspecs.c#7 fn int createKspecTwoRangesWithGap(RedisModuleCtx *ctx) { L70-101
+redis/tests/modules/keyspecs.c#8 fn int createKspecKeyword(RedisModuleCtx *ctx) { L103-127
+redis/tests/modules/keyspecs.c#9 fn int createKspecComplex1(RedisModuleCtx *ctx) { L129-164
+redis/tests/modules/keyspecs.c#10 fn int createKspecComplex2(RedisModuleCtx *ctx) { L166-219
+redis/tests/modules/keyspecs.c#11 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L221-236
+redis/tests/modules/reply.c#1 comment /* L1-3
+redis/tests/modules/reply.c#2 imports #include "redismodule.h" L5-9
+redis/tests/modules/reply.c#3 fn int rw_string(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L11-15
+redis/tests/modules/reply.c#4 fn int rw_cstring(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L17-22
+redis/tests/modules/reply.c#5 fn int rw_int(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L24-32
+redis/tests/modules/reply.c#6 fn int rw_double(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L34-52 // When one argument is given, it is returned as a double, when two arguments are given, it returns a/b.
+redis/tests/modules/reply.c#7 fn int rw_longdouble(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L54-62
+redis/tests/modules/reply.c#8 fn int rw_bignumber(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L64-71
+redis/tests/modules/reply.c#9 fn int rw_array(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L73-86
+redis/tests/modules/reply.c#10 fn int rw_simplestring_array(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L88-99
+redis/tests/modules/reply.c#11 fn int rw_map(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L101-115
+redis/tests/modules/reply.c#12 fn int rw_set(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L117-130
+redis/tests/modules/reply.c#13 fn int rw_attribute(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L132-150
+redis/tests/modules/reply.c#14 fn int rw_bool(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L152-159
+redis/tests/modules/reply.c#15 fn int rw_null(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L161-166
+redis/tests/modules/reply.c#16 fn int rw_error(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L168-173
+redis/tests/modules/reply.c#17 fn int rw_error_format(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L175-181
+redis/tests/modules/reply.c#18 fn int rw_verbatim(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L183-190
+redis/tests/modules/reply.c#19 fn static int rw_buffer(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L192-280 // Foreground construction does not need a blocked client.
+redis/tests/modules/reply.c#20 struct typedef struct BufferJob { L282-294
+redis/tests/modules/reply.c#21 code /* Only one outstanding job is needed. The condition variable keeps the worker L296-303
+redis/tests/modules/reply.c#22 fn static void *rw_buffer_worker(void *arg) { L305-346
+redis/tests/modules/reply.c#23 fn static int rw_buffer_callback(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L348-361
+redis/tests/modules/reply.c#24 fn static void rw_buffer_free(RedisModuleCtx *ctx, void *data) { L363-377
+redis/tests/modules/reply.c#25 fn static int rw_buffer_start(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L379-397
+redis/tests/modules/reply.c#26 fn static int rw_buffer_take(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L399-417 // Transfer to a different real client, including a client using a different protocol or one with CLIENT REPLY OFF.
+redis/tests/modules/reply.c#27 fn static int rw_buffer_finish(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L419-428
+redis/tests/modules/reply.c#28 fn static int rw_buffer_status(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L430-440
+redis/tests/modules/reply.c#29 fn static int rw_buffer_saved(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L442-471 // Saved buffers exercise ownership beyond both command and blocked-client lifetimes, including the module-unload guard.
+redis/tests/modules/reply.c#30 fn static int rw_buffer_onunload(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L473-478
+redis/tests/modules/reply.c#31 fn int RedisModule_OnUnload(RedisModuleCtx *ctx) { L480-492
+redis/tests/modules/reply.c#32 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L494-552
+redis/src/sha1.h#1 text #ifndef SHA1_H L1-8
+redis/src/sha1.h#2 code typedef struct { L10-14
+  redis/src/sha1.h#3 code uint32_t state[5]; L11-13
+redis/src/sha1.h#4 code void SHA1Transform(uint32_t state[5], const unsigned char buffer[64]); L16-22
+redis/src/sha1.h#5 code #ifdef REDIS_TEST L24-27
+redis/src/monotonic.c#1 imports #include "monotonic.h" L1-9
+redis/src/monotonic.c#2 code /* The function pointer for clock retrieval. */ L11-12
+redis/src/monotonic.c#3 code static char monotonic_info_string[32]; L14-14
+redis/src/monotonic.c#4 code /* Optional log callback, set via monotonicInit(). */ L16-20
+redis/src/monotonic.c#5 comment /* Using the processor clock (aka TSC on x86) can provide improved performance L22-71
+redis/src/monotonic.c#6 code #if defined(__x86_64__) && defined(__linux__) L74-76
+redis/src/monotonic.c#7 code static long mono_ticksPerMicrosecond = 0; L78-78
+redis/src/monotonic.c#8 fn static monotime getMonotonicUs_x86(void) { L80-82
+redis/src/monotonic.c#9 fn static long monotonicCalibrateOnce_x86linux(void) { L84-120 // One calibration measurement: RDTSC ticks across a ~10ms nanosleep, bounded by CLOCK_MONOTONIC readings.
+redis/src/monotonic.c#10 fn static int longcmp(const void *a, const void *b) { L122-125
+redis/src/monotonic.c#11 fn static void monotonicInit_x86linux(void) { L127-258
+redis/src/monotonic.c#12 code #endif L259-259
+redis/src/monotonic.c#13 code #if defined(__aarch64__) L261-262
+redis/src/monotonic.c#14 fn static inline uint64_t __cntvct(void) { L264-271 // Read the clock value.
+redis/src/monotonic.c#15 fn static inline uint32_t cntfrq_hz(void) { L273-281 // Read the Count-timer Frequency.
+redis/src/monotonic.c#16 fn static monotime getMonotonicUs_aarch64(void) { L283-285
+redis/src/monotonic.c#17 fn static void monotonicInit_aarch64(void) { L287-297
+redis/src/monotonic.c#18 code #endif L298-298
+redis/src/monotonic.c#19 code #if defined(USE_PROCESSOR_CLOCK) && defined(__riscv) && defined(__linux__) L301-302
+redis/src/monotonic.c#20 fn static inline uint64_t read_mtime(void) { L304-308
+redis/src/monotonic.c#21 fn static uint64_t get_timebase_frequency(void) { L310-338 // Read RISC-V timebase-frequency, which may be stored as either a 64-bit or 32-bit big-endian integer in the device tree.
+redis/src/monotonic.c#22 fn static monotime getMonotonicUs_riscv(void) { L340-342
+redis/src/monotonic.c#23 fn static void monotonicInit_riscv(void) { L344-353
+redis/src/monotonic.c#24 code #endif L354-354
+redis/src/monotonic.c#25 code #if defined(USE_PROCESSOR_CLOCK) && defined(__loongarch_lp64) && defined(__linux__) L356-360
+redis/src/monotonic.c#26 code static long mono_ticksPerMicrosecond = 0; L362-362
+redis/src/monotonic.c#27 fn static inline uint64_t rdtime_d(void) { L364-368
+redis/src/monotonic.c#28 fn static inline uint32_t read_cpucfg(uint32_t reg) { L370-374
+redis/src/monotonic.c#29 fn static inline uint32_t calc_const_freq(void) { L376-394
+redis/src/monotonic.c#30 fn static monotime getMonotonicUs_loongarch64(void) { L396-398
+redis/src/monotonic.c#31 fn static void monotonicInit_loongarch64(void) { L400-410
+redis/src/monotonic.c#32 code #endif L411-411
+redis/src/monotonic.c#33 fn static monotime getMonotonicUs_posix(void) { L413-421
+redis/src/monotonic.c#34 fn static void monotonicInit_posix(void) { L423-434
+redis/src/monotonic.c#35 fn const char * monotonicInit(void (*logger)(const char *fmt, ...)) { L438-460
+redis/src/monotonic.c#36 fn const char *monotonicInfoString(void) { L462-464
+redis/src/monotonic.c#37 fn monotonic_clock_type monotonicGetType(void) { L466-470
+redis/src/geo.c#1 header /* L1-29
+redis/src/geo.c#2 imports #include "geo.h" L31-35
+redis/src/geo.c#3 code /* Things exported from t_zset.c only for geo.c, since it is the only other L37-40
+redis/src/geo.c#4 comment /* ==================================================================== L42-48
+redis/src/geo.c#5 comment /* ==================================================================== L50-52
+redis/src/geo.c#6 fn geoArray *geoArrayCreate(void) { L54-62 // Create a new array of geoPoints.
+redis/src/geo.c#7 fn geoPoint *geoArrayAppend(geoArray *ga, double *xy, double dist, L64-80 // Add and populate with data a new entry to the geoArray.
+redis/src/geo.c#8 fn void geoArrayFree(geoArray *ga) { L82-88 // Destroy a geoArray created with geoArrayCreate().
+redis/src/geo.c#9 fn int decodeGeohash(double bits, double *xy) { L90-100 // ==================================================================== Helpers ====================================================================
+redis/src/geo.c#10 fn int extractLongLatOrReply(client *c, robj **argv, double *xy) { L102-120 // Input Argument Helper Take a pointer to the latitude arg then use the next arg for longitude.
+redis/src/geo.c#11 fn int longLatFromMember(robj *zobj, robj *member, double *xy) { L122-131 // Input Argument Helper Decode lat/long from a zset member's score.
+redis/src/geo.c#12 fn double extractUnitOrReply(client *c, robj *unit) { L133-155 // Check that the unit argument matches one of the known units, and returns the conversion factor to meters (you need to divide meters by the conversion factor to convert to the right unit).
+redis/src/geo.c#13 fn int extractDistanceOrReply(client *c, robj **argv, L157-182 // Input Argument Helper.
+redis/src/geo.c#14 fn int extractBoxOrReply(client *c, robj **argv, double *conversion, L184-210 // Input Argument Helper.
+redis/src/geo.c#15 fn void addReplyDoubleDistance(client *c, double d) { L212-221 // The default addReplyDouble has too much accuracy.
+redis/src/geo.c#16 fn int geoWithinShape(GeoShape *shape, double score, double *xy, double *distance) { L223-252 // Helper function for geoGetPointsInRange(): given a sorted set score representing a point, and a GeoShape, checks if the point is within the search area.
+redis/src/geo.c#17 fn int geoGetPointsInRange(robj *zobj, double min, double max, GeoShape *shape, geoArray *ga, unsigned long limit) { L254-344 // Query a Redis sorted set to extract all the elements between 'min' and 'max', appending them into the array of geoPoint structures 'geoArray'.
+redis/src/geo.c#18 fn void scoresOfGeoHashBox(GeoHashBits hash, GeoHashFix52Bits *min, GeoHashFix52Bits *max) { L346-373 // Compute the sorted set scores min (inclusive), max (exclusive) we should query in order to retrieve all the elements inside the specified area 'hash'.
+redis/src/geo.c#19 fn int membersOfGeoHashBox(robj *zobj, GeoHashBits hash, geoArray *ga, GeoShape *shape, unsigned long limit) { L375-383 // Obtain all members between the min/max of this geohash bounding box.
+redis/src/geo.c#20 fn int membersOfAllNeighbors(robj *zobj, const GeoHashRadius *n, GeoShape *shape, geoArray *ga, unsigned long limit) { L385-442 // Search all eight neighbors + self geohash box
+redis/src/geo.c#21 fn static int sort_gp_asc(const void *a, const void *b) { L444-455 // Sort comparators for qsort()
+redis/src/geo.c#22 fn static int sort_gp_desc(const void *a, const void *b) { L457-459
+redis/src/geo.c#23 comment /* ==================================================================== L461-463
+redis/src/geo.c#24 fn void geoaddCommand(client *c) { L465-524 // GEOADD key [CH] [NX|XX] long lat name [long2 lat2 name2 ...
+redis/src/geo.c#25 code #define SORT_NONE 0 L526-528
+redis/src/geo.c#26 code #define RADIUS_COORDS (1<<0) /* Search around coordinates. */ L530-534
+redis/src/geo.c#27 fn void georadiusGeneric(client *c, int srcKeyIndex, int flags) { L536-856 // GEORADIUS key x y radius unit [WITHDIST] [WITHHASH] [WITHCOORD] [ASC|DESC] [COUNT count [ANY]] [STORE key|STOREDIST key] GEORADIUSBYMEMBER key member radius unit ...
+  redis/src/geo.c#28 part 1/3 /* GEORADIUS key x y radius unit [WITHDIST] [WITHHASH] [WITHCOORD] [ASC|DESC] L536-642
+  redis/src/geo.c#29 part 2/3 /* No source key, proceed with argument parsing and return an error when done. */ L643-749
+  redis/src/geo.c#30 part 3/3 addReply(c,shared.emptyarray); L750-856
+redis/src/geo.c#31 fn void georadiusCommand(client *c) { L858-861 // GEORADIUS wrapper function.
+redis/src/geo.c#32 fn void georadiusbymemberCommand(client *c) { L863-866 // GEORADIUSBYMEMBER wrapper function.
+redis/src/geo.c#33 fn void georadiusroCommand(client *c) { L868-871 // GEORADIUS_RO wrapper function.
+redis/src/geo.c#34 fn void georadiusbymemberroCommand(client *c) { L873-876 // GEORADIUSBYMEMBER_RO wrapper function.
+redis/src/geo.c#35 fn void geosearchCommand(client *c) { L878-880
+redis/src/geo.c#36 fn void geosearchstoreCommand(client *c) { L882-884
+redis/src/geo.c#37 fn void geohashCommand(client *c) { L886-946 // GEOHASH key ele1 ele2 ...
+redis/src/geo.c#38 fn void geoposCommand(client *c) { L948-978 // GEOPOS key ele1 ele2 ...
+redis/src/geo.c#39 fn void geodistCommand(client *c) { L980-1017 // GEODIST key ele1 ele2 [unit] Return the distance, in meters by default, otherwise according to "unit", between points ele1 and ele2.
+redis/src/asciilogo.h#1 header Copyright (c) 2009-Present, Redis Ltd. L1-8
+redis/src/asciilogo.h#2 code const char *ascii_logo = L10-27
+redis/src/config.h#1 header Copyright (c) 2009-Present, Redis Ltd. L1-8
+redis/src/config.h#2 text #ifndef __CONFIG_H L10-11
+redis/src/config.h#3 code #include <sys/param.h> L13-13
+redis/src/config.h#4 code #ifdef __APPLE__ L15-18
+redis/src/config.h#5 code #ifdef __linux__ L20-23
+redis/src/config.h#6 text #if defined(__APPLE__) && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 1060 L25-27
+redis/src/config.h#7 text #if defined(__APPLE__) && !defined(MAC_OS_10_6_DETECTED) L29-36 // Define redis_fstat to fstat or fstat64()
+redis/src/config.h#8 text #ifndef CACHE_LINE_SIZE L38-44
+redis/src/config.h#9 text #ifdef __linux__ L46-54 // Test for proc filesystem
+redis/src/config.h#10 text #if defined(__APPLE__) L56-59 // Test for task_info()
+redis/src/config.h#11 text #if defined(__APPLE__) || defined(__FreeBSD__) L61-66 // Test for somaxconn check
+redis/src/config.h#12 text #if defined(__APPLE__) || (defined(__linux__) && defined(__GLIBC__)) || \ L68-71 // Test for backtrace()
+  redis/src/config.h#13 text defined(__FreeBSD__) || ((defined(__OpenBSD__) || defined(__NetBSD__) || defined(__sun)) && defined(USE_BACKTRACE))\ L70-70
+  redis/src/config.h#14 text || defined(__DragonFly__) || (defined(__UCLIBC__) && defined(__UCLIBC_HAS_BACKTRACE__)) L71-71
+redis/src/config.h#15 text #define HAVE_BACKTRACE 1 L72-73
+redis/src/config.h#16 text #ifdef __linux__ L75-78 // Linux only: timer_create, and the stack collector this bounds, are both Linux-only.
+redis/src/config.h#17 text #ifdef __linux__ L80-87 // MSG_NOSIGNAL.
+redis/src/config.h#18 text #ifdef __linux__ L89-92 // Test for polling API
+redis/src/config.h#19 text #if defined(__linux__) || (defined(OpenBSD) && OpenBSD >= 201505) || \ L94-98 // Test for accept4()
+  redis/src/config.h#20 text defined(__FreeBSD__) || \ L96-98
+redis/src/config.h#21 text #define HAVE_ACCEPT4 1 L99-100
+redis/src/config.h#22 text #if defined(__linux__) || \ L102-107 // Detect for pipe2()
+  redis/src/config.h#23 text defined(__FreeBSD__) || \ L104-107
+redis/src/config.h#24 text #define HAVE_PIPE2 1 L108-109
+redis/src/config.h#25 text #if (defined(__APPLE__) && defined(MAC_OS_10_6_DETECTED)) || defined(__FreeBSD__) || \ L111-113 // Detect for kqueue
+  redis/src/config.h#26 text defined(__OpenBSD__) || defined (__NetBSD__) || defined(__DragonFly__) L113-113
+redis/src/config.h#27 text #define HAVE_KQUEUE 1 L114-115
+redis/src/config.h#28 code #ifdef __sun L117-123
+redis/src/config.h#29 text #if defined(__clang__) && (__clang_major__ > 2 || (__clang_major__ == 2 && __clang_minor__ >= 9)) L125-134 // Test for __builtin_prefetch() Supported in LLVM since 2.9: https://releases.llvm.org/2.9/docs/ReleaseNotes.html Supported in GCC since 3.1 but we use 4.8 given it's too old: https://gcc.gnu.org/gcc-3.1/changes.html.
+redis/src/config.h#30 text #if HAS_BUILTIN_PREFETCH L136-142
+redis/src/config.h#31 text #if defined(__linux__) L144-151 // Define redis_fsync to fdatasync() in Linux and fsync() for all the rest
+redis/src/config.h#32 text #if defined(__FreeBSD__) L153-158
+redis/src/config.h#33 text #if defined(__OpenBSD__) L160-165
+redis/src/config.h#34 text #if __GNUC__ >= 5 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 5) L167-171
+redis/src/config.h#35 text #if __GNUC__ >= 3 L173-179
+redis/src/config.h#36 text #if defined(__has_attribute) L181-188
+redis/src/config.h#37 text #if defined(__clang__) L190-194
+redis/src/config.h#38 text #if (defined(__linux__) && defined(SYNC_FILE_RANGE_WAIT_BEFORE)) L196-205 // Define rdb_fsync_range to sync_file_range() on Linux, otherwise we use the plain fsync() call.
+redis/src/config.h#39 text #if (defined __NetBSD__ || defined __FreeBSD__ || defined __OpenBSD__) L207-212 // Check if we can use setproctitle().
+redis/src/config.h#40 text #if defined(__HAIKU__) L214-216
+redis/src/config.h#41 code #if (defined __linux || defined __APPLE__) L218-223
+redis/src/config.h#42 code #include <sys/types.h> /* This will likely define BYTE_ORDER */ L225-226 // Byte ordering detection
+redis/src/config.h#43 text #ifndef BYTE_ORDER L228-237
+redis/src/config.h#44 text #if defined(__i386__) || defined(__x86_64__) || defined(__amd64__) || \ L239-242
+  redis/src/config.h#45 text defined(vax) || defined(ns32000) || defined(sun386) || \ L240-242
+redis/src/config.h#46 text #define BYTE_ORDER LITTLE_ENDIAN L243-244
+redis/src/config.h#47 text #if defined(sel) || defined(pyr) || defined(mc68000) || defined(sparc) || \ L246-252
+  redis/src/config.h#48 text defined(is68k) || defined(tahoe) || defined(ibm032) || defined(ibm370) || \ L247-252
+redis/src/config.h#49 text #define BYTE_ORDER BIG_ENDIAN L253-257
+redis/src/config.h#50 text #ifndef BYTE_ORDER L259-279 // Sometimes after including an OS-specific header that defines the endianness we end with __BYTE_ORDER but not with BYTE_ORDER that is what the Redis code uses.
+redis/src/config.h#51 text #if !defined(BYTE_ORDER) || \ L281-287
+  redis/src/config.h#52 text (BYTE_ORDER != BIG_ENDIAN && BYTE_ORDER != LITTLE_ENDIAN) L282-287
+redis/src/config.h#53 text #error "Undefined or invalid BYTE_ORDER" L288-289
+redis/src/config.h#54 text #if (__i386 || __amd64 || __powerpc__) && __GNUC__ L291-301
+redis/src/config.h#55 text #if defined(__arm) && !defined(__arm__) L303-310 // Make sure we can test for ARM just checking for __arm__, since sometimes __arm is defined but __arm__ is not.
+redis/src/config.h#56 text #if defined(__sparc) && !defined(__sparc__) L312-315 // Make sure we can test for SPARC just checking for __sparc__.
+redis/src/config.h#57 text #if defined(__sparc__) || defined(__arm__) L317-319
+redis/src/config.h#58 code #ifdef __linux__ L321-343 // Define for redis_set_thread_title
+redis/src/config.h#59 code #if (defined __linux || defined __NetBSD__ || defined __FreeBSD__ || defined __DragonFly__) L345-349 // Check if we can use setcpuaffinity().
+redis/src/config.h#60 text #if defined(__linux__) || defined(__FreeBSD__) L351-354 // Test for posix_fadvise()
+redis/src/config.h#61 text #if defined(__x86_64__) && ((defined(__GNUC__) && __GNUC__ > 5) || (defined(__clang__))) L356-362
+  redis/src/config.h#62 text #if defined(__has_attribute) && __has_attribute(target) L357-359
+  redis/src/config.h#64 text #else L360-361
+  redis/src/config.h#66 text #endif L362-362
+redis/src/config.h#67 text #else L363-364
+  redis/src/config.h#68 text #define ATTRIBUTE_TARGET_POPCNT L364-364
+redis/src/config.h#69 text #endif L365-365
+redis/src/config.h#70 text #if defined (__x86_64__) && ((defined(__GNUC__) && __GNUC__ >= 5) || (defined(__clang__) && __clang_major__ >= 4)) L367-374 // Check if we can compile AVX2 code
+redis/src/config.h#71 text #if defined (__x86_64__) && ((defined(__GNUC__) && __GNUC__ >= 5) || (defined(__clang__) && __clang_major__ >= 4)) L376-383 // Check if we can compile AVX512 code
+redis/src/config.h#72 text #if defined (__x86_64__) && ((defined(__GNUC__) && __GNUC__ >= 5) || (defined(__clang__) && __clang_major__ >= 4)) L385-391 // Check if we can compile PCLMULQDQ (carry-less multiply) code
+redis/src/config.h#73 text #if defined(__aarch64__) && ((defined(__GNUC__) && __GNUC__ >= 5) || defined(__clang__)) L393-398 // Check for AArch64 (ARM v8) specific optimizations
+redis/src/config.h#74 text #endif L400-400
+redis/tests/modules/subcommands.c#1 imports #include "redismodule.h" L1-1
+redis/tests/modules/subcommands.c#2 code #define UNUSED(V) ((void) V) L3-3
+redis/tests/modules/subcommands.c#3 fn int cmd_set(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L5-10
+redis/tests/modules/subcommands.c#4 fn int cmd_get(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L12-20
+redis/tests/modules/subcommands.c#5 fn int cmd_get_fullname(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L22-29
+redis/tests/modules/subcommands.c#6 fn int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) { L31-119

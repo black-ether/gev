@@ -1,0 +1,58 @@
+{
+ "qid": "e6-23",
+ "split": "test",
+ "type": "where",
+ "query": "Where is RM_BlockedClientMeasureTimeStart defined?",
+ "gt": "redis/src/module.c#142",
+ "tokens": {
+  "outline": 45264.0,
+  "ctags": 15908.5,
+  "first50": 4265.2,
+  "whole": 241042.8
+ },
+ "top": {
+  "outline": [
+   "redis/src/module.c#142",
+   "redis/src/module.c#143",
+   "redis/src/module.c#418",
+   "redis/src/module.c#430",
+   "redis/src/module.c#419"
+  ],
+  "ctags": [
+   "redis/src/module.c#142",
+   "redis/src/module.c#143",
+   "redis/src/module.c#418",
+   "redis/src/module.c#425",
+   "redis/src/module.c#426"
+  ],
+  "first50": [
+   "redis/src/module.c#2",
+   "redis/src/ae_kqueue.c#2",
+   "redis/src/script_lua.h#3",
+   "redis/tests/modules/moduleauthtwo.c#5",
+   "redis/src/tls.c#8"
+  ]
+ },
+ "hit": {
+  "outline": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "ctags": {
+   "1": true,
+   "3": true,
+   "5": true
+  },
+  "first50": {
+   "1": false,
+   "3": false,
+   "5": false
+  },
+  "whole": {
+   "1": true,
+   "3": true,
+   "5": true
+  }
+ }
+}

@@ -1,0 +1,471 @@
+Query: Where is test_run_from_config defined?
+
+flask/tests/test_basic.py#1 imports import gc L1-26
+flask/tests/test_basic.py#2 code require_cpython_gc = pytest.mark.skipif( L28-31
+flask/tests/test_basic.py#3 fn def test_options_work(app, client): L34-41
+  flask/tests/test_basic.py#4 fn def index(): L35-37
+flask/tests/test_basic.py#5 fn def test_options_on_multiple_rules(app, client): L44-54
+  flask/tests/test_basic.py#6 fn def index(): L45-47
+  flask/tests/test_basic.py#7 fn def index_put(): L49-51
+flask/tests/test_basic.py#8 fn def test_method_route(app, client, method): L57-68
+  flask/tests/test_basic.py#9 fn def hello(): L64-66
+flask/tests/test_basic.py#10 fn def test_method_route_no_methods(app): L71-73
+flask/tests/test_basic.py#11 fn def test_provide_automatic_options_attr_disable( L76-87 // Automatic options can be disabled by the view func attribute.
+  flask/tests/test_basic.py#12 fn def index(): L81-82
+flask/tests/test_basic.py#13 fn def test_provide_automatic_options_attr_enable( L90-104 // When default automatic options is disabled in config, it can still be enabled by the view function attribute.
+  flask/tests/test_basic.py#14 fn def index(): L98-99
+flask/tests/test_basic.py#15 fn def test_provide_automatic_options_arg_disable( L107-117 // Automatic options can be disabled by the route argument.
+  flask/tests/test_basic.py#16 fn def index(): L112-114
+flask/tests/test_basic.py#17 fn def test_provide_automatic_options_method_disable( L120-130 // Automatic options is ignored if the route handles options.
+  flask/tests/test_basic.py#18 fn def index(): L125-127
+flask/tests/test_basic.py#19 fn def test_request_dispatching(app, client): L133-153
+  flask/tests/test_basic.py#20 fn def index(): L134-136
+  flask/tests/test_basic.py#21 fn def more(): L138-140
+flask/tests/test_basic.py#22 fn def test_disallow_string_for_allowed_methods(app): L156-158
+flask/tests/test_basic.py#23 fn def test_url_mapping(app, client): L161-194
+  flask/tests/test_basic.py#24 fn def index(): L164-165
+  flask/tests/test_basic.py#25 fn def more(): L167-168
+  flask/tests/test_basic.py#26 fn def options(): L170-171
+flask/tests/test_basic.py#27 fn def test_werkzeug_routing(app, client): L197-215
+  flask/tests/test_basic.py#28 fn def bar(): L205-206
+  flask/tests/test_basic.py#29 fn def index(): L208-209
+flask/tests/test_basic.py#30 fn def test_endpoint_decorator(app, client): L218-235
+  flask/tests/test_basic.py#31 fn def bar(): L226-228
+  flask/tests/test_basic.py#32 fn def index(): L230-232
+flask/tests/test_basic.py#33 fn def test_session_accessed(app: flask.Flask, client: FlaskClient) -> None: L238-277
+  flask/tests/test_basic.py#34 fn def do_set(): L239-242
+  flask/tests/test_basic.py#35 fn def do_get(): L244-246
+  flask/tests/test_basic.py#36 fn def do_nothing() -> str: L248-250
+flask/tests/test_basic.py#37 fn def test_session_path(app, client): L280-289
+  flask/tests/test_basic.py#38 fn def index(): L283-286
+flask/tests/test_basic.py#39 fn def test_session_using_application_root(app, client): L292-311
+  flask/tests/test_basic.py#40 class class PrefixPathMiddleware: L293-300
+  flask/tests/test_basic.py#43 fn def index(): L305-308
+flask/tests/test_basic.py#44 fn def test_session_using_session_settings(app, client): L314-354
+  flask/tests/test_basic.py#45 fn def index(): L326-329
+  flask/tests/test_basic.py#46 fn def clear(): L331-334
+flask/tests/test_basic.py#47 fn def test_session_using_samesite_attribute(app, client): L357-381
+  flask/tests/test_basic.py#48 fn def index(): L358-361
+flask/tests/test_basic.py#49 fn def test_missing_session(app): L384-394
+  flask/tests/test_basic.py#50 fn def expect_exception(f, *args, **kwargs): L387-389
+flask/tests/test_basic.py#51 fn def test_session_secret_key_fallbacks(app, client) -> None: L397-422
+  flask/tests/test_basic.py#52 fn def set_session() -> str: L398-401
+  flask/tests/test_basic.py#53 fn def get_session() -> dict[str, t.Any]: L403-405
+flask/tests/test_basic.py#54 fn def test_session_expiration(app, client): L425-454
+  flask/tests/test_basic.py#55 fn def index(): L428-432
+  flask/tests/test_basic.py#56 fn def test(): L434-436
+flask/tests/test_basic.py#57 fn def test_session_stored_last(app, client): L457-468
+  flask/tests/test_basic.py#58 fn def modify_session(response): L458-461
+  flask/tests/test_basic.py#59 fn def dump_session_contents(): L463-465
+flask/tests/test_basic.py#60 fn def test_session_special_types(app, client): L471-499
+  flask/tests/test_basic.py#61 fn def dump_session_contents(): L475-485
+flask/tests/test_basic.py#62 fn def test_session_cookie_setting(app): L502-540
+  flask/tests/test_basic.py#63 fn def bump(): L505-509
+  flask/tests/test_basic.py#64 fn def read(): L511-513
+  flask/tests/test_basic.py#65 fn def run_test(expect_header): L515-524
+flask/tests/test_basic.py#66 fn def test_session_vary_cookie(app, client): L543-601
+  flask/tests/test_basic.py#67 fn def set_session(): L544-547
+  flask/tests/test_basic.py#68 fn def get(): L549-551
+  flask/tests/test_basic.py#69 fn def getitem(): L553-555
+  flask/tests/test_basic.py#70 fn def setdefault(): L557-559
+  flask/tests/test_basic.py#71 fn def clear(): L561-564
+  flask/tests/test_basic.py#72 fn def vary_cookie_header_set(): L566-571
+  flask/tests/test_basic.py#73 fn def vary_header_set(): L573-578
+  flask/tests/test_basic.py#74 fn def no_vary_header(): L580-582
+  flask/tests/test_basic.py#75 fn def expect(path, header_value="Cookie"): L584-592
+flask/tests/test_basic.py#76 fn def test_session_refresh_vary(app, client): L604-618
+  flask/tests/test_basic.py#77 fn def login(): L605-609
+  flask/tests/test_basic.py#78 fn def ignored(): L611-613
+flask/tests/test_basic.py#79 fn def test_flashes(app, req_ctx): L621-627
+flask/tests/test_basic.py#80 fn def test_extended_flashing(app): L630-708
+  flask/tests/test_basic.py#81 fn def index(): L637-642
+  flask/tests/test_basic.py#82 fn def test(): L644-652
+  flask/tests/test_basic.py#83 fn def test_with_categories(): L654-663
+  flask/tests/test_basic.py#84 fn def test_filter(): L665-671
+  flask/tests/test_basic.py#85 fn def test_filters(): L673-682
+  flask/tests/test_basic.py#86 fn def test_filters2(): L684-690
+flask/tests/test_basic.py#87 fn def test_request_processing(app, client): L711-733
+  flask/tests/test_basic.py#88 fn def before_request(): L714-716
+  flask/tests/test_basic.py#89 fn def after_request(response): L718-722
+  flask/tests/test_basic.py#90 fn def index(): L724-728
+flask/tests/test_basic.py#91 fn def test_request_preprocessing_early_return(app, client): L736-760
+  flask/tests/test_basic.py#92 fn def before_request1(): L739-741
+  flask/tests/test_basic.py#93 fn def before_request2(): L743-746
+  flask/tests/test_basic.py#94 fn def before_request3(): L748-751
+  flask/tests/test_basic.py#95 fn def index(): L753-756
+flask/tests/test_basic.py#96 fn def test_after_request_processing(app, client): L763-775
+  flask/tests/test_basic.py#97 fn def index(): L764-771
+flask/tests/test_basic.py#99 fn def test_teardown_request_handler(app, client): L778-793
+  flask/tests/test_basic.py#100 fn def teardown_request(exc): L781-784
+  flask/tests/test_basic.py#101 fn def root(): L786-788
+flask/tests/test_basic.py#102 fn def test_teardown_request_handler_debug_mode(app, client): L796-811
+  flask/tests/test_basic.py#103 fn def teardown_request(exc): L799-802
+  flask/tests/test_basic.py#104 fn def root(): L804-806
+flask/tests/test_basic.py#105 fn def test_teardown_request_handler_error(app, client): L814-849
+  flask/tests/test_basic.py#106 fn def teardown_request1(exc): L818-828
+  flask/tests/test_basic.py#107 fn def teardown_request2(exc): L830-840
+  flask/tests/test_basic.py#108 fn def fails(): L842-844
+flask/tests/test_basic.py#109 fn def test_before_after_request_order(app, client): L852-887
+  flask/tests/test_basic.py#110 fn def before1(): L855-857
+  flask/tests/test_basic.py#111 fn def before2(): L859-861
+  flask/tests/test_basic.py#112 fn def after1(response): L863-866
+  flask/tests/test_basic.py#113 fn def after2(response): L868-871
+  flask/tests/test_basic.py#114 fn def finish1(exc): L873-875
+  flask/tests/test_basic.py#115 fn def finish2(exc): L877-879
+  flask/tests/test_basic.py#116 fn def index(): L881-883
+flask/tests/test_basic.py#117 fn def test_error_handling(app, client): L890-925
+  flask/tests/test_basic.py#118 fn def not_found(e): L893-895
+  flask/tests/test_basic.py#119 fn def internal_server_error(e): L897-899
+  flask/tests/test_basic.py#120 fn def forbidden(e): L901-903
+  flask/tests/test_basic.py#121 fn def index(): L905-907
+  flask/tests/test_basic.py#122 fn def error(): L909-911
+  flask/tests/test_basic.py#123 fn def error2(): L913-915
+flask/tests/test_basic.py#124 fn def test_error_handling_processing(app, client): L928-946
+  flask/tests/test_basic.py#125 fn def internal_server_error(e): L931-933
+  flask/tests/test_basic.py#126 fn def broken_func(): L935-937
+  flask/tests/test_basic.py#127 fn def after_request(resp): L939-942
+flask/tests/test_basic.py#128 fn def test_baseexception_error_handling(app, client): L949-957
+  flask/tests/test_basic.py#129 fn def broken_func(): L952-954
+flask/tests/test_basic.py#130 fn def test_before_request_and_routing_errors(app, client): L960-971
+  flask/tests/test_basic.py#131 fn def attach_something(): L961-963
+  flask/tests/test_basic.py#132 fn def return_something(error): L965-967
+flask/tests/test_basic.py#133 fn def test_user_error_handling(app, client): L974-987
+  flask/tests/test_basic.py#134 class class MyException(Exception): L975-976
+  flask/tests/test_basic.py#135 fn def handle_my_exception(e): L978-981
+  flask/tests/test_basic.py#136 fn def index(): L983-985
+flask/tests/test_basic.py#137 fn def test_http_error_subclass_handling(app, client): L990-1019
+  flask/tests/test_basic.py#138 class class ForbiddenSubclass(Forbidden): L991-992
+  flask/tests/test_basic.py#139 fn def handle_forbidden_subclass(e): L994-997
+  flask/tests/test_basic.py#140 fn def handle_403(e): L999-1003
+  flask/tests/test_basic.py#141 fn def index1(): L1005-1007
+  flask/tests/test_basic.py#142 fn def index2(): L1009-1011
+  flask/tests/test_basic.py#143 fn def index3(): L1013-1015
+flask/tests/test_basic.py#144 fn def test_errorhandler_precedence(app, client): L1022-1052
+  flask/tests/test_basic.py#145 class class E1(Exception): L1023-1024
+  flask/tests/test_basic.py#146 class class E2(Exception): L1026-1027
+  flask/tests/test_basic.py#147 class class E3(E1, E2): L1029-1030
+  flask/tests/test_basic.py#148 fn def handle_e2(e): L1032-1034
+  flask/tests/test_basic.py#149 fn def handle_exception(e): L1036-1038
+  flask/tests/test_basic.py#150 fn def raise_e1(): L1040-1042
+  flask/tests/test_basic.py#151 fn def raise_e3(): L1044-1046
+flask/tests/test_basic.py#152 fn def test_trap_bad_request_key_error(app, client, debug, trap, expect_key, expect_abort): L1055-1086
+  flask/tests/test_basic.py#153 fn def fail(): L1063-1065
+  flask/tests/test_basic.py#154 fn def allow_abort(): L1067-1069
+flask/tests/test_basic.py#155 fn def test_trapping_of_all_http_exceptions(app, client): L1089-1097
+  flask/tests/test_basic.py#156 fn def fail(): L1092-1094
+flask/tests/test_basic.py#157 fn def test_error_handler_after_processor_error(app, client): L1100-1126
+  flask/tests/test_basic.py#158 fn def before_request(): L1103-1106
+  flask/tests/test_basic.py#159 fn def after_request(response): L1108-1113
+  flask/tests/test_basic.py#160 fn def index(): L1115-1117
+  flask/tests/test_basic.py#161 fn def internal_server_error(e): L1119-1121
+flask/tests/test_basic.py#162 fn def test_enctype_debug_helper(app, client): L1129-1141
+  flask/tests/test_basic.py#163 fn def index(): L1134-1136
+flask/tests/test_basic.py#164 fn def test_response_types(app, client): L1144-1235
+  flask/tests/test_basic.py#165 fn def from_text(): L1145-1147
+  flask/tests/test_basic.py#166 fn def from_bytes(): L1149-1151
+  flask/tests/test_basic.py#167 fn def from_full_tuple(): L1153-1159
+  flask/tests/test_basic.py#168 fn def from_text_headers(): L1161-1163
+  flask/tests/test_basic.py#169 fn def from_text_status(): L1165-1167
+  flask/tests/test_basic.py#170 fn def from_response_headers(): L1169-1176
+  flask/tests/test_basic.py#171 fn def from_response_status(): L1178-1180
+  flask/tests/test_basic.py#172 fn def from_wsgi(): L1182-1184
+  flask/tests/test_basic.py#173 fn def from_dict(): L1186-1188
+  flask/tests/test_basic.py#174 fn def from_list(): L1190-1192
+flask/tests/test_basic.py#175 fn def test_response_type_errors(): L1238-1284
+  flask/tests/test_basic.py#176 fn def from_none(): L1242-1244
+  flask/tests/test_basic.py#177 fn def from_small_tuple(): L1246-1248
+  flask/tests/test_basic.py#178 fn def from_large_tuple(): L1250-1252
+  flask/tests/test_basic.py#179 fn def from_bad_type(): L1254-1256
+  flask/tests/test_basic.py#180 fn def from_bad_wsgi(): L1258-1260
+flask/tests/test_basic.py#181 fn def test_make_response(app, req_ctx): L1287-1306
+flask/tests/test_basic.py#182 fn def test_make_response_with_response_instance(app, req_ctx): L1309-1327
+flask/tests/test_basic.py#183 fn def test_jsonify_no_prettyprint(app, compact): L1330-1336
+flask/tests/test_basic.py#184 fn def test_jsonify_mimetype(app, req_ctx): L1339-1343
+flask/tests/test_basic.py#185 fn def test_json_dump_dataclass(app, req_ctx): L1346-1352
+flask/tests/test_basic.py#186 fn def test_jsonify_args_and_kwargs_check(app, req_ctx): L1355-1358
+flask/tests/test_basic.py#187 fn def test_url_generation(app, req_ctx): L1361-1370
+  flask/tests/test_basic.py#188 fn def hello(): L1362-1364
+flask/tests/test_basic.py#189 fn def test_build_error_handler(app): L1373-1396
+  flask/tests/test_basic.py#190 fn def handler(error, endpoint, values): L1389-1392 // Test a custom handler.
+flask/tests/test_basic.py#191 fn def test_build_error_handler_reraise(app): L1399-1407
+  flask/tests/test_basic.py#192 fn def handler_raises_build_error(error, endpoint, values): L1400-1402 // Test a custom handler which reraises the BuildError
+flask/tests/test_basic.py#193 fn def test_url_for_passes_special_values_to_build_error_handler(app): L1410-1422
+  flask/tests/test_basic.py#194 fn def handler(error, endpoint, values): L1411-1419
+flask/tests/test_basic.py#195 fn def test_static_files(app, client): L1425-1432
+flask/tests/test_basic.py#196 fn def test_static_url_path(): L1435-1443
+flask/tests/test_basic.py#197 fn def test_static_url_path_with_ending_slash(): L1446-1454
+flask/tests/test_basic.py#198 fn def test_static_url_empty_path(app): L1457-1461
+flask/tests/test_basic.py#199 fn def test_static_url_empty_path_default(app): L1464-1468
+flask/tests/test_basic.py#200 fn def test_static_folder_with_pathlib_path(app): L1471-1477
+flask/tests/test_basic.py#201 fn def test_static_folder_with_ending_slash(): L1480-1488
+  flask/tests/test_basic.py#202 fn def catch_all(path): L1483-1485
+flask/tests/test_basic.py#203 fn def test_static_route_with_host_matching(): L1491-1510
+flask/tests/test_basic.py#204 fn def test_request_locals(): L1513-1515
+flask/tests/test_basic.py#205 code werkzeug_3_2 = importlib.metadata.version("werkzeug") >= "3.2." L1518-1518
+flask/tests/test_basic.py#206 fn def test_server_name_matching( L1521-1562
+  flask/tests/test_basic.py#207 fn def index(name: str) -> str: L1543-1546
+flask/tests/test_basic.py#208 fn def test_server_name_subdomain(): L1565-1607
+  flask/tests/test_basic.py#209 fn def index(): L1569-1571
+  flask/tests/test_basic.py#210 fn def subdomain(): L1573-1575
+flask/tests/test_basic.py#211 fn def test_exception_propagation(app, client, key): L1610-1624
+  flask/tests/test_basic.py#212 fn def index(): L1614-1616
+flask/tests/test_basic.py#213 fn def test_werkzeug_passthrough_errors( L1627-1642
+  flask/tests/test_basic.py#214 fn def run_simple_mock(*args, **kwargs): L1636-1638 // Mocks werkzeug.serving.run_simple method
+flask/tests/test_basic.py#215 fn def test_url_processors(app, client): L1645-1671
+  flask/tests/test_basic.py#216 fn def add_language_code(endpoint, values): L1646-1651
+  flask/tests/test_basic.py#217 fn def pull_lang_code(endpoint, values): L1653-1655
+  flask/tests/test_basic.py#218 fn def index(): L1657-1659
+  flask/tests/test_basic.py#219 fn def about(): L1661-1663
+  flask/tests/test_basic.py#220 fn def something_else(): L1665-1667
+flask/tests/test_basic.py#221 fn def test_inject_blueprint_url_defaults(app): L1674-1695
+  flask/tests/test_basic.py#222 fn def bp_defaults(endpoint, values): L1677-1679
+  flask/tests/test_basic.py#223 fn def view(page): L1681-1683
+flask/tests/test_basic.py#224 fn def test_nonascii_pathinfo(app, client): L1698-1704
+  flask/tests/test_basic.py#225 fn def index(): L1699-1701
+flask/tests/test_basic.py#226 fn def test_no_setup_after_first_request(app, client): L1707-1719
+  flask/tests/test_basic.py#227 fn def index(): L1710-1712
+flask/tests/test_basic.py#228 fn def test_routing_redirect_debugging(monkeypatch, app, client): L1722-1739
+  flask/tests/test_basic.py#229 fn def user(): L1725-1727
+flask/tests/test_basic.py#230 fn def test_route_decorator_custom_endpoint(app, client): L1742-1764
+  flask/tests/test_basic.py#231 fn def foo(): L1745-1747
+  flask/tests/test_basic.py#232 fn def for_bar(): L1749-1751
+  flask/tests/test_basic.py#233 fn def for_bar_foo(): L1753-1755
+flask/tests/test_basic.py#234 fn def test_get_method_on_g(app_ctx): L1767-1772
+flask/tests/test_basic.py#235 fn def test_g_iteration_protocol(app_ctx): L1775-1780
+flask/tests/test_basic.py#236 fn def test_subdomain_basic_support(): L1783-1800
+  flask/tests/test_basic.py#237 fn def normal_index(): L1788-1790
+  flask/tests/test_basic.py#238 fn def test_index(): L1792-1794
+flask/tests/test_basic.py#239 fn def test_subdomain_matching(): L1803-1813
+  flask/tests/test_basic.py#240 fn def index(user): L1808-1810
+flask/tests/test_basic.py#241 fn def test_subdomain_matching_with_ports(): L1816-1826
+  flask/tests/test_basic.py#242 fn def index(user): L1821-1823
+flask/tests/test_basic.py#243 fn def test_subdomain_matching_other_name(matching): L1829-1850
+  flask/tests/test_basic.py#244 fn def index(): L1835-1837
+flask/tests/test_basic.py#245 fn def test_multi_route_rules(app, client): L1853-1862
+  flask/tests/test_basic.py#246 fn def index(test="a"): L1854-1857
+flask/tests/test_basic.py#247 fn def test_multi_route_class_views(app, client): L1865-1878
+  flask/tests/test_basic.py#248 class class View: L1866-1872
+flask/tests/test_basic.py#251 fn def test_run_defaults(monkeypatch, app): L1881-1890
+  flask/tests/test_basic.py#252 fn def run_simple_mock(*args, **kwargs): L1884-1886 // Mocks werkzeug.serving.run_simple method
+flask/tests/test_basic.py#253 fn def test_run_server_port(monkeypatch, app): L1893-1903
+  flask/tests/test_basic.py#254 fn def run_simple_mock(hostname, port, application, *args, **kwargs): L1896-1898 // Mocks werkzeug.serving.run_simple method
+flask/tests/test_basic.py#255 fn def test_run_from_config( L1906-1928
+  flask/tests/test_basic.py#256 fn def run_simple_mock(hostname, port, *args, **kwargs): L1922-1924
+flask/tests/test_basic.py#257 fn def test_max_cookie_size(app, client, recwarn): L1931-1958
+  flask/tests/test_basic.py#258 fn def index(): L1944-1948
+flask/tests/test_basic.py#259 fn def test_app_freed_on_zero_refcount(): L1961-1974
+flask/src/flask/signals.py#1 code from __future__ import annotations L1-1
+flask/src/flask/signals.py#2 code from blinker import Namespace L3-3
+flask/src/flask/signals.py#3 code _signals = Namespace() L5-6 // This namespace is only for signals provided by Flask itself.
+flask/src/flask/signals.py#4 code template_rendered = _signals.signal("template-rendered") L8-17
+flask/tests/test_reqctx.py#1 imports from __future__ import annotations L1-12
+flask/tests/test_reqctx.py#2 fn def test_teardown_on_pop(app): L15-26
+  flask/tests/test_reqctx.py#3 fn def end_of_request(exception): L18-20
+flask/tests/test_reqctx.py#4 fn def test_teardown_with_previous_exception(app): L29-43
+  flask/tests/test_reqctx.py#5 fn def end_of_request(exception): L32-34
+flask/tests/test_reqctx.py#6 fn def test_teardown_with_handled_exception(app): L46-59
+  flask/tests/test_reqctx.py#7 fn def end_of_request(exception): L49-51
+flask/tests/test_reqctx.py#8 fn def test_proper_test_request_context(app): L62-103
+  flask/tests/test_reqctx.py#9 fn def index(): L65-67
+  flask/tests/test_reqctx.py#10 fn def sub(): L69-71
+flask/tests/test_reqctx.py#11 fn def test_context_binding(app): L106-119
+  flask/tests/test_reqctx.py#12 fn def index(): L107-109
+  flask/tests/test_reqctx.py#13 fn def meh(): L111-113
+flask/tests/test_reqctx.py#14 fn def test_context_test(app): L122-131
+flask/tests/test_reqctx.py#15 fn def test_manual_context_binding(app): L134-144
+  flask/tests/test_reqctx.py#16 fn def index(): L135-137
+flask/tests/test_reqctx.py#17 fn def test_copy_context_thread( L147-174
+  flask/tests/test_reqctx.py#18 fn def index(): L154-168
+flask/tests/test_reqctx.py#20 fn def test_session_error_pops_context(): L177-198
+  flask/tests/test_reqctx.py#21 class class SessionError(Exception): L178-179
+  flask/tests/test_reqctx.py#22 class class FailingSessionInterface(SessionInterface): L181-183
+  flask/tests/test_reqctx.py#24 class class CustomFlask(flask.Flask): L185-186
+  flask/tests/test_reqctx.py#25 fn def index(): L190-193
+flask/tests/test_reqctx.py#26 fn def test_session_dynamic_cookie_name(): L201-249
+  flask/tests/test_reqctx.py#27 class class PathAwareSessionInterface(SecureCookieSessionInterface): L202-209 // This session interface will use a cookie with a different name if the requested url ends with the string "dynamic_cookie"
+  flask/tests/test_reqctx.py#29 class class CustomFlask(flask.Flask): L211-212
+  flask/tests/test_reqctx.py#30 fn def set(): L217-220
+  flask/tests/test_reqctx.py#31 fn def get(): L222-225
+  flask/tests/test_reqctx.py#32 fn def set_dynamic_cookie(): L227-230
+  flask/tests/test_reqctx.py#33 fn def get_dynamic_cookie(): L232-235
+flask/src/flask/json/provider.py#1 imports from __future__ import annotations L1-11
+flask/src/flask/json/provider.py#2 code if t.TYPE_CHECKING: # pragma: no cover L13-14
+flask/src/flask/json/provider.py#3 code from ..sansio.app import App L16-16
+flask/src/flask/json/provider.py#4 class class JSONProvider: L19-105 // A standard set of JSON operations for an application.
+  flask/src/flask/json/provider.py#5 fn def __init__(self, app: App) -> None: L38-39
+  flask/src/flask/json/provider.py#6 fn def dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L41-47 // Serialize data as JSON.
+  flask/src/flask/json/provider.py#7 fn def dump(self, obj: t.Any, fp: t.IO[str], **kwargs: t.Any) -> None: L49-57 // Serialize data as JSON and write to a file.
+  flask/src/flask/json/provider.py#8 fn def loads(self, s: str | bytes, **kwargs: t.Any) -> t.Any: L59-65 // Deserialize data as JSON.
+  flask/src/flask/json/provider.py#9 fn def load(self, fp: t.IO[t.AnyStr], **kwargs: t.Any) -> t.Any: L67-73 // Deserialize data as JSON read from a file.
+  flask/src/flask/json/provider.py#10 fn def _prepare_response_obj( L75-87
+  flask/src/flask/json/provider.py#11 fn def response(self, *args: t.Any, **kwargs: t.Any) -> Response: L89-105 // Serialize the given arguments as JSON, and return a :class:`~flask.Response` object with the ``application/json`` mimetype.
+flask/src/flask/json/provider.py#12 fn def _default(o: t.Any) -> t.Any: L108-121
+flask/src/flask/json/provider.py#13 class class DefaultJSONProvider(JSONProvider): L124-215 // Provide JSON operations using Python's built-in :mod:`json` library.
+  flask/src/flask/json/provider.py#14 fn def dumps(self, obj: t.Any, **kwargs: t.Any) -> str: L166-179 // Serialize data as JSON to a string.
+  flask/src/flask/json/provider.py#15 fn def loads(self, s: str | bytes, **kwargs: t.Any) -> t.Any: L181-187 // Deserialize data as JSON from a string or bytes.
+  flask/src/flask/json/provider.py#16 fn def response(self, *args: t.Any, **kwargs: t.Any) -> Response: L189-215 // Serialize the given arguments as JSON, and return a :class:`~flask.Response` object with it.
+flask/tests/test_templating.py#1 imports import logging L1-8
+flask/tests/test_templating.py#2 fn def test_context_processing(app, client): L11-21
+  flask/tests/test_templating.py#3 fn def context_processor(): L12-14
+  flask/tests/test_templating.py#4 fn def index(): L16-18
+flask/tests/test_templating.py#5 fn def test_original_win(app, client): L24-30
+  flask/tests/test_templating.py#6 fn def index(): L25-27
+flask/tests/test_templating.py#7 fn def test_simple_stream(app, client): L33-39
+  flask/tests/test_templating.py#8 fn def index(): L34-36
+flask/tests/test_templating.py#9 fn def test_request_less_rendering(app, app_ctx): L42-50
+  flask/tests/test_templating.py#10 fn def context_processor(): L45-47
+flask/tests/test_templating.py#11 fn def test_standard_context(app, client): L53-68
+  flask/tests/test_templating.py#12 fn def index(): L54-65
+flask/tests/test_templating.py#13 fn def test_escaping(app, client): L71-88
+  flask/tests/test_templating.py#14 fn def index(): L74-78
+flask/tests/test_templating.py#15 fn def test_no_escaping(app, client): L91-110
+  flask/tests/test_templating.py#16 fn def index(): L94-98
+flask/tests/test_templating.py#17 fn def test_escaping_without_template_filename(app, client, req_ctx): L113-115
+flask/tests/test_templating.py#18 fn def test_macros(app, req_ctx): L118-120
+flask/tests/test_templating.py#19 fn def test_template_filter(app): L123-154
+  flask/tests/test_templating.py#20 fn def my_reverse(s): L124-126
+  flask/tests/test_templating.py#21 fn def my_reverse_2(s): L132-134
+  flask/tests/test_templating.py#22 fn def my_reverse_3(s): L140-142
+  flask/tests/test_templating.py#23 fn def my_reverse_4(s): L148-150
+flask/tests/test_templating.py#24 fn def test_add_template_filter(app): L157-164
+  flask/tests/test_templating.py#25 fn def my_reverse(s): L158-159
+flask/tests/test_templating.py#26 fn def test_template_filter_with_name(app): L167-174
+  flask/tests/test_templating.py#27 fn def my_reverse(s): L168-170
+flask/tests/test_templating.py#28 fn def test_add_template_filter_with_name(app): L177-184
+  flask/tests/test_templating.py#29 fn def my_reverse(s): L178-179
+flask/tests/test_templating.py#30 fn def test_template_filter_with_template(app, client): L187-197
+  flask/tests/test_templating.py#31 fn def super_reverse(s): L188-190
+  flask/tests/test_templating.py#32 fn def index(): L192-194
+flask/tests/test_templating.py#33 fn def test_add_template_filter_with_template(app, client): L200-211
+  flask/tests/test_templating.py#34 fn def super_reverse(s): L201-202
+  flask/tests/test_templating.py#35 fn def index(): L206-208
+flask/tests/test_templating.py#36 fn def test_template_filter_with_name_and_template(app, client): L214-224
+  flask/tests/test_templating.py#37 fn def my_reverse(s): L215-217
+  flask/tests/test_templating.py#38 fn def index(): L219-221
+flask/tests/test_templating.py#39 fn def test_add_template_filter_with_name_and_template(app, client): L227-238
+  flask/tests/test_templating.py#40 fn def my_reverse(s): L228-229
+  flask/tests/test_templating.py#41 fn def index(): L233-235
+flask/tests/test_templating.py#42 fn def test_template_test(app): L241-272
+  flask/tests/test_templating.py#43 fn def boolean(value): L242-244
+  flask/tests/test_templating.py#44 fn def boolean_2(value): L250-252
+  flask/tests/test_templating.py#45 fn def boolean_3(value): L258-260
+  flask/tests/test_templating.py#46 fn def boolean_4(value): L266-268
+flask/tests/test_templating.py#47 fn def test_add_template_test(app): L275-282
+  flask/tests/test_templating.py#48 fn def boolean(value): L276-277
+flask/tests/test_templating.py#49 fn def test_template_test_with_name(app): L285-292
+  flask/tests/test_templating.py#50 fn def is_boolean(value): L286-288
+flask/tests/test_templating.py#51 fn def test_add_template_test_with_name(app): L295-302
+  flask/tests/test_templating.py#52 fn def is_boolean(value): L296-297
+flask/tests/test_templating.py#53 fn def test_template_test_with_template(app, client): L305-315
+  flask/tests/test_templating.py#54 fn def boolean(value): L306-308
+  flask/tests/test_templating.py#55 fn def index(): L310-312
+flask/tests/test_templating.py#56 fn def test_add_template_test_with_template(app, client): L318-329
+  flask/tests/test_templating.py#57 fn def boolean(value): L319-320
+  flask/tests/test_templating.py#58 fn def index(): L324-326
+flask/tests/test_templating.py#59 fn def test_template_test_with_name_and_template(app, client): L332-342
+  flask/tests/test_templating.py#60 fn def is_boolean(value): L333-335
+  flask/tests/test_templating.py#61 fn def index(): L337-339
+flask/tests/test_templating.py#62 fn def test_add_template_test_with_name_and_template(app, client): L345-356
+  flask/tests/test_templating.py#63 fn def is_boolean(value): L346-347
+  flask/tests/test_templating.py#64 fn def index(): L351-353
+flask/tests/test_templating.py#65 fn def test_add_template_global(app, app_ctx): L359-402
+  flask/tests/test_templating.py#66 fn def get_stuff(): L360-362
+  flask/tests/test_templating.py#67 fn def get_stuff_1(): L371-373
+  flask/tests/test_templating.py#68 fn def get_stuff_2(): L382-384
+  flask/tests/test_templating.py#69 fn def get_stuff_3(): L393-395
+flask/tests/test_templating.py#70 fn def test_custom_template_loader(client): L405-420
+  flask/tests/test_templating.py#71 class class MyFlask(flask.Flask): L406-410
+  flask/tests/test_templating.py#73 fn def index(): L414-416
+flask/tests/test_templating.py#74 fn def test_iterable_loader(app, client): L423-440
+  flask/tests/test_templating.py#75 fn def context_processor(): L424-426
+  flask/tests/test_templating.py#76 fn def index(): L428-437
+flask/tests/test_templating.py#77 fn def test_templates_auto_reload(app): L443-472
+flask/tests/test_templating.py#78 fn def test_templates_auto_reload_debug_run(app, monkeypatch): L475-485
+  flask/tests/test_templating.py#79 fn def run_simple_mock(*args, **kwargs): L476-477
+flask/tests/test_templating.py#80 fn def test_template_loader_debugging(test_apps, monkeypatch): L488-521
+  flask/tests/test_templating.py#81 class class _TestHandler(logging.Handler): L493-508
+flask/tests/test_templating.py#83 fn def test_custom_jinja_env(): L524-532
+  flask/tests/test_templating.py#84 class class CustomEnvironment(flask.templating.Environment): L525-526
+  flask/tests/test_templating.py#85 class class CustomFlask(flask.Flask): L528-529
+flask/tests/test_request.py#1 imports from __future__ import annotations L1-6
+flask/tests/test_request.py#2 fn def test_max_content_length(app: Flask, client: FlaskClient) -> None: L9-22
+  flask/tests/test_request.py#3 fn def index(): L12-15
+  flask/tests/test_request.py#4 fn def catcher(error): L17-19
+flask/tests/test_request.py#5 fn def test_limit_config(app: Flask): L25-54
+flask/tests/test_request.py#6 fn def test_trusted_hosts_config(app: Flask) -> None: L57-70
+  flask/tests/test_request.py#7 fn def index() -> str: L60-62
+flask/tests/test_converters.py#1 imports from werkzeug.routing import BaseConverter L1-5
+flask/tests/test_converters.py#2 fn def test_custom_converters(app, client): L8-26
+  flask/tests/test_converters.py#3 class class ListConverter(BaseConverter): L9-15
+  flask/tests/test_converters.py#6 fn def index(args): L19-21
+flask/tests/test_converters.py#7 fn def test_context_available(app, client): L29-42
+  flask/tests/test_converters.py#8 class class ContextConverter(BaseConverter): L30-34
+  flask/tests/test_converters.py#10 fn def index(name): L38-40
+flask/tests/test_testing.py#1 imports import importlib.metadata L1-12
+flask/tests/test_testing.py#2 fn def test_environ_defaults_from_config(app, client): L15-27
+  flask/tests/test_testing.py#3 fn def index(): L19-21
+flask/tests/test_testing.py#4 fn def test_environ_defaults(app, client, app_ctx, req_ctx): L30-39
+  flask/tests/test_testing.py#5 fn def index(): L31-33
+flask/tests/test_testing.py#6 fn def test_environ_base_default(app, client): L42-54
+  flask/tests/test_testing.py#7 fn def index(): L43-47
+flask/tests/test_testing.py#8 fn def test_environ_base_modified(app, client): L57-70
+  flask/tests/test_testing.py#9 fn def index(): L58-62
+flask/tests/test_testing.py#10 fn def test_client_open_environ(app, client, request): L73-86
+  flask/tests/test_testing.py#11 fn def index(): L74-76
+flask/tests/test_testing.py#12 fn def test_specify_url_scheme(app, client): L89-98
+  flask/tests/test_testing.py#13 fn def index(): L90-92
+flask/tests/test_testing.py#14 fn def test_path_is_url(app): L101-106
+flask/tests/test_testing.py#15 fn def test_environbuilder_json_dumps(app): L109-113 // EnvironBuilder.json_dumps() takes settings from the app.
+flask/tests/test_testing.py#16 fn def test_blueprint_with_subdomain(): L116-137
+  flask/tests/test_testing.py#17 fn def index(): L124-126
+flask/tests/test_testing.py#18 fn def test_redirect_session(app, client, app_ctx): L140-154
+  flask/tests/test_testing.py#19 fn def index(): L141-144
+  flask/tests/test_testing.py#20 fn def get_session(): L146-149
+flask/tests/test_testing.py#21 fn def test_session_transactions(app, client): L157-171
+  flask/tests/test_testing.py#22 fn def index(): L158-160
+flask/tests/test_testing.py#23 fn def test_session_transaction_ipv6(app): L174-185
+  flask/tests/test_testing.py#24 fn def index(): L178-180
+flask/tests/test_testing.py#25 fn def test_session_transactions_no_null_sessions(): L188-195
+flask/tests/test_testing.py#26 fn def test_session_transactions_keep_context(app, client, req_ctx): L198-203
+flask/tests/test_testing.py#27 fn def test_session_transaction_needs_cookies(app): L206-211
+flask/tests/test_testing.py#28 fn def test_test_client_context_binding(app, client): L214-240
+  flask/tests/test_testing.py#29 fn def index(): L217-220
+  flask/tests/test_testing.py#30 fn def other(): L222-224
+flask/tests/test_testing.py#31 fn def test_reuse_client(client): L243-250
+flask/tests/test_testing.py#32 fn def test_full_url_request(app, client): L253-262
+  flask/tests/test_testing.py#33 fn def action(): L254-256
+flask/tests/test_testing.py#34 fn def test_json_request_and_response(app, client): L265-281
+  flask/tests/test_testing.py#35 fn def echo(): L266-268
+flask/tests/test_testing.py#36 fn def test_client_json_no_app_context(app, client): L284-301
+  flask/tests/test_testing.py#37 fn def hello(): L285-287
+  flask/tests/test_testing.py#38 class class Namespace: L289-293
+flask/tests/test_testing.py#40 fn def test_subdomain(): L304-320
+  flask/tests/test_testing.py#41 fn def view(company_id): L309-311
+flask/tests/test_testing.py#42 fn def test_nosubdomain(app, client): L323-337
+  flask/tests/test_testing.py#43 fn def view(company_id): L326-328
+flask/tests/test_testing.py#44 fn def test_cli_runner_class(app): L340-349
+  flask/tests/test_testing.py#45 class class SubRunner(FlaskCliRunner): L344-345
+flask/tests/test_testing.py#46 fn def test_cli_invoke(app): L352-363
+  flask/tests/test_testing.py#47 fn def hello_command(): L353-355
+flask/tests/test_testing.py#48 fn def test_cli_custom_obj(app): L366-381
+  flask/tests/test_testing.py#49 class class NS: L367-368
+  flask/tests/test_testing.py#50 fn def create_app(): L370-372
+  flask/tests/test_testing.py#51 fn def hello_command(): L374-376
+flask/tests/test_testing.py#52 fn def test_client_pop_all_preserved(app, req_ctx, client): L384-398
+  flask/tests/test_testing.py#53 fn def index(): L385-388
+flask/examples/tutorial/flaskr/blog.py#1 imports from flask import Blueprint L1-11
+flask/examples/tutorial/flaskr/blog.py#2 code bp = Blueprint("blog", __name__) L13-13
+flask/examples/tutorial/flaskr/blog.py#3 fn def index(): L16-25 // Show all the posts, most recent first.
+flask/examples/tutorial/flaskr/blog.py#4 fn def get_post(id, check_author=True): L28-57 // Get a post and its author by id.
+flask/examples/tutorial/flaskr/blog.py#5 fn def create(): L60-83 // Create a new post for the current user.
+flask/examples/tutorial/flaskr/blog.py#6 fn def update(id): L86-110 // Update a post if the current user is the author.
+flask/examples/tutorial/flaskr/blog.py#7 fn def delete(id): L113-125 // Delete a post.
+flask/src/flask/views.py#1 imports from __future__ import annotations L1-7
+flask/src/flask/views.py#2 code F = t.TypeVar("F", bound=t.Callable[..., t.Any]) L9-9
+flask/src/flask/views.py#3 code http_method_funcs = frozenset( L11-13
+flask/src/flask/views.py#4 class class View: L16-135 // Subclass this class and override :meth:`dispatch_request` to create a generic class-based view.
+  flask/src/flask/views.py#5 fn def dispatch_request(self) -> ft.ResponseReturnValue: L78-83 // The actual view function behavior.
+  flask/src/flask/views.py#6 fn def as_view( L85-135 // Convert the class into a view function that can be registered for a route.
+flask/src/flask/views.py#9 class class MethodView(View): L138-191 // Dispatches request methods to the corresponding instance methods.
+  flask/src/flask/views.py#10 fn def __init_subclass__(cls, **kwargs: t.Any) -> None: L165-180
+  flask/src/flask/views.py#11 fn def dispatch_request(self, **kwargs: t.Any) -> ft.ResponseReturnValue: L182-191

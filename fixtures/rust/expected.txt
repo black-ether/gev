@@ -1,0 +1,15 @@
+fixtures/rust/sample.rs
+L1-5   | use std::collections::HashMap;
+L6-12  | pub struct Parser {
+L9-10  |   src: String,
+L11    |   pos: usize,
+L13-31 | impl Parser {
+L16-19 |   pub fn new(src: String) -> Self {
+L21-30 |   pub fn next_token(&mut self) -> Option<String> {
+L32-40 | fn main() {
+L41-46 | pub trait Parsable {
+L44-45 |   fn parse(&mut self) -> Option<String>;
+L47-52 | impl Parsable for Parser {
+L49-51 |   fn parse(&mut self) -> Option<String> {
+L53-59 | mod helpers {
+L55-58 |   pub fn double(n: i32) -> i32 {

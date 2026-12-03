@@ -1,0 +1,48 @@
+id = "kotlin"
+language = "Kotlin"
+extensions = ["kt", "kts"]
+line_comment = "//"
+block_comment_open = "/*"
+block_comment_close = "*/"
+nested_block_comments = true
+block_style = "braces"
+
+[[string]]
+open = "\"\"\""
+close = "\"\"\""
+multiline = true
+
+[[string]]
+open = "\""
+close = "\""
+escape = "\\"
+
+[[string]]
+open = "'"
+close = "'"
+escape = "\\"
+
+[[declaration]]
+kind = "fn"
+pattern = '^\s*(?:(?:public|private|protected|internal|open|override|suspend|inline|tailrec|operator|infix)\s+)*fun\s+(?:<[^>]*>\s*)?(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\('
+name_group = "name"
+
+[[declaration]]
+kind = "class"
+pattern = '^\s*(?:(?:public|private|protected|internal|open|abstract|final|data|sealed|inner)\s+)*class\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "interface"
+pattern = '^\s*(?:(?:public|private|protected|internal)\s+)*interface\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "object"
+pattern = '^\s*(?:(?:public|private|protected|internal)\s+)*object\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
+
+[[declaration]]
+kind = "enum"
+pattern = '^\s*(?:(?:public|private|protected|internal)\s+)*enum\s+class\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
+name_group = "name"
