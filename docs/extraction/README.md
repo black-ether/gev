@@ -144,3 +144,45 @@ binary is not installed in this environment, so `comment_pct.py`
 itself returns `None` here; the convention, not a run, is what
 Module C matches.)
 
+## Module D — CLI structure
+
+Interface:
+
+```rust
+let cli = rrg::extract::extract_cli(source);
+```
+
+`flag_scan.py` and `command_scan.py` are combined into one module
+with their combined language/framework scope: PowerShell (`param`
+blocks, `switch` dispatch), Python (argparse, click), Go (`flag` /
+`pflag` calls, cobra, hand-rolled switch dispatch), JS/TS
+(commander/yargs), Rust (clap builder and derive), and shell (`case`
+dispatch).
+
+`CliExtraction` contains commands, flags, program-level parameters,
+and the prototypes' sections as `CliGroup`s (runs of declaration
+lines with gaps of at most 8 lines, or one structural block such as
+a `param` block, derive struct, or dispatch block). Each flag records
+its long name, short alias, value placeholder, declared type and
+default where the framework writes them on the declaration line, and
+its owning command when a relationship is directly determinable
+(click options inside a command's decorator span; argparse options
+on a subparser variable). Each command records its kind (command /
+subcommand / group / dispatch label), positional parameters from
+`Use:`-style strings, and aliases directly observed (shell
+`name|alias` alternatives).
+
+Every record carries `evidence`: **observed** for declarative
+registrations read directly from the source, **heuristic** for
+records inferred from a dispatch shape (shell `case`, PowerShell
+`switch`, Go hand-rolled labels, Go flags reached through a
+collected FlagSet variable). Names carry `name_source`: explicit, or
+derived by rule (clap kebab-casing, click function names).
+
+Coverage is never claimed complete: `coverage_notes` always records
+that dynamic registration cannot be detected or ruled out, plus the
+per-language limits inherited from the prototypes (multi-line calls
+contribute only their opening line; FlagSet variables are tracked
+per file; clap builder `.long(...)` chains are not followed;
+`.alias(...)` declarations are not extracted).
+
