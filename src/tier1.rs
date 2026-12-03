@@ -1621,6 +1621,13 @@ fn build_tree(
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
         let mut section = Section::new(&c.kind, &desc, c.start_line, c.end_line);
+        // Precise byte span (Check 2): the node's span is the
+        // authoritative source span. It survives the shared-line
+        // adjustment in `fix_shared_closing_lines`, which only
+        // moves line coordinates — so a consumer can recover the
+        // closing delimiter that the line range excludes.
+        section.start_byte = Some(c.node.start_byte());
+        section.end_byte = Some(c.node.end_byte());
         // Single-line declarations nested under this section
         // (Check 1): they are not child sections, but their
         // identity is recoverable as members with their declaration
@@ -3516,6 +3523,32 @@ mod tests {
         assert_eq!(leaf.members[0].kind, "code");
         assert_eq!(leaf.members[2].line, 3);
         assert_eq!(leaf.members[2].text, "print(3)");
+    }
+
+    #[test]
+    fn shared_line_sections_have_complete_byte_spans() {
+        // Check 2: `}impl S {` — the two siblings share line 3.
+        // The line ranges cannot both be complete without
+        // overlapping (the struct's line range ends at L2, the
+        // impl's starts at L3), but the byte spans are the
+        // authoritative source spans: the struct's span covers its
+        // closing `}`, the impl's starts at `impl`, and they do
+        // not overlap.
+        let src = "struct S {\n f: i32,\n}impl S {\n fn new() -> Self {\n Self { f: 0}\n}\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        assert_eq!(o.sections.len(), 2);
+        let st = &o.sections[0];
+        let im = &o.sections[1];
+        assert_eq!(st.kind, "struct");
+        assert_eq!((st.start_line, st.end_line), (1, 2));
+        assert_eq!((st.start_byte, st.end_byte), (Some(0), Some(21)));
+        assert_eq!(&src[st.start_byte.unwrap()..st.end_byte.unwrap()], "struct S {\n f: i32,\n}");
+        assert_eq!(im.kind, "impl");
+        assert_eq!((im.start_line, im.end_line), (3, 7));
+        assert_eq!((im.start_byte, im.end_byte), (Some(21), Some(67)));
+        assert!(src[im.start_byte.unwrap()..].starts_with("impl S {"));
+        assert!(st.end_byte.unwrap() <= im.start_byte.unwrap());
     }
 
     #[test]

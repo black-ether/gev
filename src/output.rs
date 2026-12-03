@@ -502,6 +502,15 @@ fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
         "hidden_descendants": s.hidden_descendants,
         "children": children,
     });
+    // Precise byte span (Check 2), when the producing tier knows
+    // it — the authoritative source span, unlike the display line
+    // range. Omitted when unknown.
+    if let Some(b) = s.start_byte {
+        obj["start_byte"] = json!(b);
+    }
+    if let Some(b) = s.end_byte {
+        obj["end_byte"] = json!(b);
+    }
     if !s.members.is_empty() {
         obj["members"] = json!(s.members);
     }
@@ -557,6 +566,21 @@ pub fn render_outline_json(
             .collect::<Vec<_>>(),
         "stats": outline.stats,
     });
+    // Degraded-parsing visibility (Check 3): the producing tier
+    // is in `tier`; a fallback reason, an unknown language, and
+    // the `degraded` flag say whether the structure may be
+    // incomplete. `degraded` is true when a fallback occurred or
+    // the parse left error regions. Omitted when the outline is
+    // not degraded, so ordinary output is unchanged.
+    if let Some(reason) = &outline.fallback_reason {
+        obj["fallback_reason"] = Value::String(reason.clone());
+    }
+    if outline.lang_unknown {
+        obj["lang_unknown"] = Value::Bool(true);
+    }
+    if outline.fallback_reason.is_some() || outline.stats.error_region_lines > 0 {
+        obj["degraded"] = Value::Bool(true);
+    }
     if let Some(note) = depth_note {
         obj["depth_note"] = Value::String(note);
     }
@@ -611,6 +635,8 @@ mod tests {
             hash: "9f3a1c".to_string(),
             sections,
             stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
         }
     }
 
@@ -705,6 +731,8 @@ mod tests {
             hash: "aaaaaa".to_string(),
             sections: vec![group],
             stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
         };
         let s = render_outline_json(&o, 1, 1, None);
         let v: Value = serde_json::from_str(&s).expect("valid JSON");
@@ -729,6 +757,8 @@ mod tests {
             hash: "aaaaaa".to_string(),
             sections: vec![s],
             stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
         };
         let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None, show_comments: true });
         assert!(r.text.contains("你好世…"));
@@ -765,6 +795,8 @@ mod tests {
             hash: "test".to_string(),
             sections: o.sections,
             stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
         };
         (outline, lines)
     }
@@ -784,6 +816,8 @@ mod tests {
             hash: "test".to_string(),
             sections: o.sections,
             stats: Stats::default(),
+        fallback_reason: None,
+        lang_unknown: false,
         };
         (outline, lines)
     }

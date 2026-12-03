@@ -185,6 +185,8 @@ proptest! {
             hash: "aaaaaa".to_string(),
             sections: out.sections,
             stats: rrg::model::Stats::default(),
+            fallback_reason: None,
+            lang_unknown: false,
         };
         let render_opts = rrg::output::RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: None, show_comments: true };
         let text = rrg::output::render_outline_text(&outline, &render_opts);

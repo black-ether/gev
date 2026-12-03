@@ -237,6 +237,37 @@ fn json_output_is_valid_and_carries_tier() {
 }
 
 #[test]
+fn json_carries_fallback_and_unknown_language() {
+    // Check 3: degraded parsing is visible programmatically.
+    // A normal file carries no fallback/lang_unknown/degraded keys.
+    let d = TempDir::new("degraded");
+    let f = d.write("a.py", PY);
+    let o = run(&["--json", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert!(v.get("fallback_reason").is_none());
+    assert!(v.get("lang_unknown").is_none());
+    assert!(v.get("degraded").is_none());
+    // An explicitly requested unknown language is flagged, and
+    // noted on stderr — but still outlines (exit 0).
+    let o = run(&["--json", "--lang", "klingon", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert_eq!(v["lang_unknown"], true);
+    assert_eq!(v["lang"], "klingon");
+    assert!(stderr(&o).contains("language 'klingon' is not recognized"));
+    // An explicit --tier request that cannot be satisfied is a
+    // fallback with a machine-readable reason and degraded=true.
+    let y = d.write("b.yml", "name: x\njobs:\n  build:\n    steps:\n      - run: echo hi\n");
+    let o = run(&["--json", "--tier", "treesitter", y.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert_eq!(v["tier"], "generic");
+    assert_eq!(v["fallback_reason"], "no-grammar");
+    assert_eq!(v["degraded"], true);
+}
+
+#[test]
 fn hash_is_deterministic_across_runs() {
     let d = TempDir::new("hashdet");
     let f = d.write("a.py", PY);

@@ -72,6 +72,21 @@ pub struct Section {
     /// 1-based inclusive line range.
     pub start_line: usize,
     pub end_line: usize,
+    /// Precise source span in byte offsets into the file
+    /// (`start_byte` inclusive, `end_byte` exclusive), when the
+    /// producing tier knows it (tree-sitter tier only, from the
+    /// node's span). Line ranges are display coordinates: two
+    /// sections can legitimately share a boundary line (e.g. a
+    /// closing brace and the next item on one line, `}impl S {`),
+    /// and their line ranges then cannot both be complete without
+    /// overlapping — the byte span is the authoritative span, and
+    /// it never overlaps between siblings. `None` when unknown
+    /// (profile/generic tiers, gap leaves, imports). Omitted
+    /// from JSON when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_byte: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_byte: Option<usize>,
     /// Attached comment: first sentence, rendered with a `//` marker
     /// regardless of language. `None` when no comment attaches.
     pub comment: Option<String>,
@@ -115,6 +130,8 @@ impl Section {
             description: description.to_string(),
             start_line,
             end_line,
+            start_byte: None,
+            end_byte: None,
             comment: None,
             children: Vec::new(),
             members: Vec::new(),
@@ -405,6 +422,23 @@ pub struct FileOutline {
     pub sections: Vec<Section>,
     /// Coverage statistics for this file.
     pub stats: Stats,
+    /// Why the outline fell back to a lower tier (`None` when the
+    /// tier in `tier` is the intended one for the language).
+    /// Values: tier-1 health-check reasons (`"error-share"`,
+    /// `"no-sections"`, `"parse-timeout-or-no-grammar"`),
+    /// `"no-grammar"` / `"no-profile"` (an explicit `--tier`
+    /// request could not be satisfied), `"tier-panic"`. A
+    /// downstream consumer (PREX) must treat a present reason as
+    /// a degraded outline, not a complete structural
+    /// representation. Omitted from JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// True when the requested/detected language is not a
+    /// recognized language (no grammar, no profile, no known
+    /// generic handling): the outline is generic line structure
+    /// for an unsupported language. Omitted from JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lang_unknown: bool,
 }
 
 /// Split/merge thresholds from the spec (P1 makes them configurable via

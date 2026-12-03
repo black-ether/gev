@@ -28,7 +28,7 @@ use clap::{Args, Parser, Subcommand};
 use ignore::{DirEntry, WalkBuilder};
 use rayon::prelude::*;
 
-use crate::detect::{detect_with_content, from_name, Detected};
+use crate::detect::{detect_with_content, from_name, Detected, LangKind};
 use crate::model::{FileOutline, Section, Stats, Tier};
 use crate::output::{
     render_outline_json, render_outline_text, render_stats_line, render_stats_total, RenderOpts,
@@ -356,18 +356,20 @@ fn outline_loaded(
     let use_treesitter = matches!(opts.tier, TierOpt::Auto | TierOpt::Treesitter) && has_grammar;
     let started = Instant::now();
 
-    // Generic tier, panic-isolated.
-    let generic = |note: Option<String>| -> (Vec<Section>, usize, usize, Tier, usize, Option<String>) {
+    // Generic tier, panic-isolated. The `reason` is the machine-
+    // readable fallback reason for JSON (Check 3); `None` when
+    // generic is the intended tier, not a fallback.
+    let generic = |note: Option<String>, reason: Option<&'static str>| -> (Vec<Section>, usize, usize, Tier, usize, Option<String>, Option<String>) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| outline_generic(text, &t3opts))) {
-            Ok(o) => (o.sections, o.splits, o.merges, Tier::Generic, 0, note),
-            Err(_) => (Vec::new(), 0, 0, Tier::Generic, 0, note),
+            Ok(o) => (o.sections, o.splits, o.merges, Tier::Generic, 0, note, reason.map(|r| r.to_string())),
+            Err(_) => (Vec::new(), 0, 0, Tier::Generic, 0, note, reason.map(|r| r.to_string())),
         }
     };
     // Profile tier, panic-isolated. `None` when there is no profile
     // or the tier panicked (the caller then falls back to generic).
     // Resolving the profile here is what loads the profile set
     // (see `LazyProfiles`): a tier-1 success never reaches this.
-    let try_profile = |note: Option<String>| -> Option<(Vec<Section>, usize, usize, Tier, usize, Option<String>)> {
+    let try_profile = |note: Option<String>, reason: Option<&'static str>| -> Option<(Vec<Section>, usize, usize, Tier, usize, Option<String>, Option<String>)> {
         let p = profiles
             .get()
             .for_lang(&detected.lang)
@@ -375,28 +377,30 @@ fn outline_loaded(
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::tier2::outline_profile(text, &p, &t2opts)
         })) {
-            Ok(t2) => Some((t2.sections, t2.splits, t2.merges, t2.tier, 0, note)),
+            Ok(t2) => Some((t2.sections, t2.splits, t2.merges, t2.tier, 0, note, reason.map(|r| r.to_string()))),
             Err(_) => None,
         }
     };
 
-    let (sections, splits, merges, tier, error_lines, note) = crate::timing::span("tier", || if use_treesitter {
+    let (sections, splits, merges, tier, error_lines, note, fallback_reason) = crate::timing::span("tier", || if use_treesitter {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::tier1::outline_treesitter(text, &t1opts)
         })) {
-            Ok(o) if !o.fallback => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, None),
+            Ok(o) if !o.fallback => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, None, None),
             Ok(o) => {
                 // Tier-1 health-check fallback: prefer tier 2 when
-                // a profile exists for this language.
-                match try_profile(None) {
-                    Some(t2) if t2.3 == Tier::Profile => t2,
-                    _ => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, None),
+                // a profile exists for this language. The fallback
+                // reason is tier 1's, whichever tier wins.
+                let reason = o.fallback_reason.map(|r| r.to_string());
+                match try_profile(None, None) {
+                    Some(t2) if t2.3 == Tier::Profile => (t2.0, t2.1, t2.2, t2.3, t2.4, t2.5, reason),
+                    _ => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, None, reason),
                 }
             }
-            Err(_) => generic(None),
+            Err(_) => generic(None, Some("tier-panic")),
         }
     } else if opts.tier == TierOpt::Generic {
-        generic(None)
+        generic(None, None)
     } else if let Some(t2) = try_profile(if opts.tier == TierOpt::Treesitter {
         Some(format!(
             "rrg: note: tier 'treesitter' has no grammar for '{}'; falling back to profile",
@@ -404,7 +408,7 @@ fn outline_loaded(
         ))
     } else {
         None
-    }) {
+    }, if opts.tier == TierOpt::Treesitter { Some("no-grammar") } else { None }) {
         t2
     } else {
         let note = match opts.tier {
@@ -418,12 +422,30 @@ fn outline_loaded(
             )),
             _ => None,
         };
-        generic(note)
+        let reason = match opts.tier {
+            TierOpt::Profile => Some("no-profile"),
+            TierOpt::Treesitter => Some("no-grammar"),
+            _ => None,
+        };
+        generic(note, reason)
     });
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     let stats = crate::timing::span("stats", || {
         Stats::compute(&sections, &lines, splits, merges, tier, error_lines, parse_ms)
     });
+    // Unknown language (Check 3): the detection already knows
+    // (`LangKind::Unknown`), but nothing surfaced it. Record it
+    // on the outline for JSON consumers, and note it on stderr
+    // when the user explicitly asked for the language.
+    let lang_unknown = detected.kind == LangKind::Unknown;
+    let lang_note = if lang_unknown && opts.lang.is_some() {
+        Some(format!(
+            "rrg: note: language '{}' is not recognized",
+            detected.lang
+        ))
+    } else {
+        None
+    };
     (
         FileOutline {
             path: display.to_string(),
@@ -433,8 +455,10 @@ fn outline_loaded(
             hash: fnv1a_hex(bytes),
             sections,
             stats,
+            fallback_reason,
+            lang_unknown,
         },
-        note,
+        note.or(lang_note),
         lines,
     )
 }
