@@ -4,5 +4,4 @@ sample.ps1
 ├── function Get-Greeting { … }  L17
 ├── $text = @"                   L28-30
 ├── switch ($Name) { … }         L32
-├── try { … }                    L44
-└── catch { … }                  L46
+└── try { … }                    L44
