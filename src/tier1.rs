@@ -68,11 +68,11 @@ pub struct Tier1Options {
     /// Show comments as their own sections instead of attaching
     /// them to the following declaration (`--standalone-comments`).
     pub standalone_comments: bool,
-    /// Drop comments from the outline entirely (`--no-comments`):
-    /// no trailing `// ...` annotation on items, and no `comment`
-    /// sections for unattached comment blocks. Comment lines are
-    /// treated as blank for gap purposes.
-    pub no_comments: bool,
+    /// Show comments in the outline (`--show-comments`). Off by
+    /// default: no trailing `// ...` annotation on items, and no
+    /// `comment` sections for unattached comment blocks. Comment
+    /// lines are treated as blank for gap purposes.
+    pub show_comments: bool,
 }
 
 /// Share of error lines above which the whole file falls back.
@@ -90,7 +90,7 @@ impl Default for Tier1Options {
             error_share_fallback: DEFAULT_ERROR_SHARE_FALLBACK,
             parse_timeout_micros: DEFAULT_PARSE_TIMEOUT_MICROS,
             standalone_comments: false,
-            no_comments: false,
+            show_comments: false,
         }
     }
 }
@@ -937,7 +937,7 @@ fn attach_comment(
     source: &str,
     lines: &[String],
     standalone: bool,
-    no_comments: bool,
+    show_comments: bool,
 ) -> (Option<String>, Option<usize>) {
     // 0. Attribute lines between a comment block and the section
     // (Rust `#[derive(...)]` / `#[cfg(...)]`: tree-sitter keeps the
@@ -968,7 +968,7 @@ fn attach_comment(
     // attribute extension above (so `#[derive(...)]` still joins
     // its item) but skip every attachment step, so the comment
     // block stays uncovered and gap filling turns it into its own
-    // `comment` section. Dropped comments (`--no-comments`) are
+    // `comment` section. Dropped comments (`--show-comments`) are
     // handled per step below instead: no text is stored, but the
     // section's range still extends to cover the comment block as
     // header lines, so the lines stay covered without a `comment`
@@ -998,7 +998,7 @@ fn attach_comment(
     if !block.is_empty() {
         block.reverse();
         let joined = block.iter().map(|c| clean_comment_text(&c.text)).collect::<Vec<_>>().join(" ");
-        if no_comments {
+        if !show_comments {
             // No text, but cover the block as header lines — even a
             // license block, which otherwise becomes a `header`
             // section of its own.
@@ -1011,7 +1011,7 @@ fn attach_comment(
     }
     // 2. Docstring: first statement of the body is a string literal.
     if let Some(doc) = docstring_of(candidate.node, source) {
-        if no_comments {
+        if !show_comments {
             // No text; the docstring lines are already inside the
             // section's range, so they stay covered.
             return (None, attr_first);
@@ -1034,7 +1034,7 @@ fn attach_comment(
     }
     if !inner.is_empty() {
         let joined = inner.join(" ");
-        if no_comments {
+        if !show_comments {
             // No text; the inner-doc lines are already inside the
             // section's range, so they stay covered.
             return (None, attr_first);
@@ -1091,7 +1091,7 @@ fn build_tree(
     source: &str,
     lines: &[String],
     standalone_comments: bool,
-    no_comments: bool,
+    show_comments: bool,
 ) -> Vec<Section> {
     struct Arena {
         section: Section,
@@ -1105,7 +1105,7 @@ fn build_tree(
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
         let mut section = Section::new(&c.kind, &desc, c.start_line, c.end_line);
-        let (comment, range_start) = attach_comment(c, comments, source, lines, standalone_comments, no_comments);
+        let (comment, range_start) = attach_comment(c, comments, source, lines, standalone_comments, show_comments);
         section.comment = comment;
         if let Some(first) = range_start {
             section.start_line = first;
@@ -1210,7 +1210,7 @@ fn fill_top_level(
     lines: &[String],
     lang: &str,
     standalone_comments: bool,
-    no_comments: bool,
+    show_comments: bool,
     comments: &[CommentNode],
 ) -> Vec<Section> {
     let total = lines.len();
@@ -1246,7 +1246,7 @@ fn fill_top_level(
     let mut cursor = 1usize;
     for mut s in sections {
         if s.start_line > cursor {
-            if no_comments && !gap_has_code(lines, cursor, s.start_line - 1, lang, comments) {
+            if !show_comments && !gap_has_code(lines, cursor, s.start_line - 1, lang, comments) {
                 // Comment-only gap: fold it into this section as
                 // header lines instead of a `comment` section, so
                 // the lines stay covered (partition rule) without
@@ -1256,14 +1256,14 @@ fn fill_top_level(
                     .unwrap_or(cursor);
                 s.start_line = first;
             } else {
-                out.extend(gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, no_comments, comments));
+                out.extend(gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, show_comments, comments));
             }
         }
         cursor = s.end_line + 1;
         out.push(s);
     }
     if cursor <= total {
-        if no_comments && !gap_has_code(lines, cursor, total, lang, comments) {
+        if !show_comments && !gap_has_code(lines, cursor, total, lang, comments) {
             // Trailing comment-only gap: fold it into the last
             // section as trailer lines. (If the file has no sections
             // at all — only comments — there is nothing to fold into
@@ -1274,7 +1274,7 @@ fn fill_top_level(
                 }
             }
         } else {
-            out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, no_comments, comments));
+            out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, show_comments, comments));
         }
     }
     out
@@ -1287,7 +1287,7 @@ fn fill_top_level(
 /// boundaries so comment-only lines form their own `comment`
 /// leaves instead of being swallowed into a neighbouring `code`
 /// leaf (e.g. a doc comment directly above a declaration, with
-/// uncovered code directly above the comment). With no-comments on,
+/// uncovered code directly above the comment). With comments dropped,
 /// a run is split the same way but each comment sub-run is folded
 /// into the adjacent code leaf (its range extends over the comment
 /// lines), so no comment text appears and every line stays
@@ -1300,7 +1300,7 @@ fn gap_leaves(
     end: usize,
     lang: &str,
     standalone: bool,
-    no_comments: bool,
+    show_comments: bool,
     comments: &[CommentNode],
 ) -> Vec<Section> {
     let mut out = Vec::new();
@@ -1329,10 +1329,10 @@ fn gap_leaves(
                 while m < j && gap_comment_line(m, lines, lang, comments) == is_c {
                     m += 1;
                 }
-                out.push(gap_leaf(lines, k, m - 1, lang, comments, false));
+                out.push(gap_leaf(lines, k, m - 1, lang, comments, true));
                 k = m;
             }
-        } else if no_comments {
+        } else if !show_comments {
             // Split into comment/code sub-runs; fold each comment
             // sub-run into the adjacent code leaf.
             let mut k = i;
@@ -1359,12 +1359,12 @@ fn gap_leaves(
                 } else {
                     let leaf_start = pending.map(|(ps, _)| ps).unwrap_or(k);
                     pending = None;
-                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, comments, true));
+                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, comments, false));
                 }
                 k = m;
             }
         } else {
-            out.push(gap_leaf(lines, i, j - 1, lang, comments, false));
+            out.push(gap_leaf(lines, i, j - 1, lang, comments, true));
         }
         i = j;
     }
@@ -1381,7 +1381,7 @@ fn gap_leaves(
 
 /// True when the line span holds at least one code line (a
 /// non-blank line that is not entirely a comment). Used by
-/// `fill_top_level` in no-comments mode to decide whether a gap
+/// `fill_top_level` in comments-dropped mode to decide whether a gap
 /// can be folded into a neighbouring section instead of getting
 /// gap leaves.
 fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode]) -> bool {
@@ -1390,16 +1390,17 @@ fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, comments
 
 /// One gap leaf for a line span: a maximal non-blank run, or one
 /// comment/code sub-run of it in standalone mode.
-fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode], no_comments: bool) -> Section {
+fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode], show_comments: bool) -> Section {
     let top_of_file = start == 1;
     let (kind, synthetic, gap) = gap_kind(lines, start, end, lang, top_of_file);
     // A shebang line never describes a section (P1 rule); use
     // the next line of the run for the description instead. In
-    // no-comments mode the description must also come from a code
+    // comments-dropped mode: the description must also come from a code
     // line, never a folded-in comment line.
     let desc_line = (start..=end).find(|&n| {
-        !lines[n - 1].trim_start().starts_with("#!")
-            && (!no_comments || !gap_comment_line(n, lines, lang, comments))
+        !is_blank(&lines[n - 1])
+            && !lines[n - 1].trim_start().starts_with("#!")
+            && (show_comments || !gap_comment_line(n, lines, lang, comments))
     }).unwrap_or(start);
     let desc = normalize_ws(&lines[desc_line - 1]);
     let mut section = Section::new(&kind, &desc, start, end);
@@ -1456,6 +1457,7 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
                 lang: opts.lang.clone(),
                 max_section_lines: opts.max_section_lines,
                 merge_run_min: opts.merge_run_min,
+                show_comments: opts.show_comments,
             },
         );
         Tier1Outcome {
@@ -1494,8 +1496,8 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
         return fallback("no-sections", err_lines);
     }
     let mut sections = crate::timing::span("t1-build", || {
-        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, opts.standalone_comments, opts.no_comments);
-        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.no_comments, &walk.comments);
+        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, opts.standalone_comments, opts.show_comments);
+        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.comments);
         sections
     });
     let counts = crate::timing::span("t1-postprocess", || {
@@ -1527,7 +1529,11 @@ mod tests {
     use crate::rules::verify_tree;
 
     fn opts(lang: &str) -> Tier1Options {
-        Tier1Options { lang: lang.to_string(), ..Tier1Options::default() }
+        // Tests here exercise the comment machinery (attachment,
+        // standalone sections, doc comments), so they opt into
+        // comments; the drop-by-default is covered by
+        // comments_dropped_by_default_and_restored_by_show_comments.
+        Tier1Options { lang: lang.to_string(), show_comments: true, ..Tier1Options::default() }
     }
 
     fn fixture(lang: &str, file: &str) -> String {
@@ -1871,9 +1877,9 @@ mod tests {
     }
 
     #[test]
-    fn no_comments_drops_annotations_and_comment_sections() {
+    fn show_comments_drops_annotations_and_comment_sections() {
         // Same fixture shape as the standalone test, with
-        // no-comments on: the doc comment leaves no trace at all —
+        // comments dropped: the doc comment leaves no trace at all —
         // no `comment` section, no annotation on the struct — while
         // the `#[derive]` line still joins the struct's range and
         // the doc comment lines are covered as the struct's header
@@ -1881,7 +1887,7 @@ mod tests {
         let src = "/// A simple regex matcher.\n///\n/// More detail here.\n#[derive(Clone, Debug)]\npub struct RegexMatcher {\n    x: i32,\n}\n";
         let o = outline_treesitter(
             src,
-            &Tier1Options { no_comments: true, ..opts("rust") },
+            &Tier1Options { show_comments: false, ..opts("rust") },
         );
         check_ok(&o, src);
         let mut flat = Vec::new();
@@ -1895,7 +1901,7 @@ mod tests {
         let src = "x = 1\n# Comment about foo.\ndef foo():\n    pass\n";
         let o = outline_treesitter(
             src,
-            &Tier1Options { no_comments: true, ..opts("python") },
+            &Tier1Options { show_comments: false, ..opts("python") },
         );
         check_ok(&o, src);
         let mut flat = Vec::new();
@@ -1911,7 +1917,7 @@ mod tests {
         let src = "fn a() {\n    x();\n}\n\n// ----- separator -----\n\nfn b() {\n    y();\n}\n";
         let o = outline_treesitter(
             src,
-            &Tier1Options { no_comments: true, ..opts("rust") },
+            &Tier1Options { show_comments: false, ..opts("rust") },
         );
         check_ok(&o, src);
         let mut flat = Vec::new();

@@ -1,8 +1,7 @@
-fixtures/go/sample.go  go  34L
-L1     | comment // Sample Go fixture for rrg tier-1 tests.
-L3     | code package sample
-L5-8   | imports import (
-L10-14 | type Parser struct {   // Parser holds parse state.
-L16-19 | fn NewParser(src string) *Parser {   // NewParser creates a Parser over src.
-L21-29 | method func (p *Parser) NextToken() string {   // NextToken returns the next token, or "" at end of input.
-L31-34 | fn main() {
+fixtures/go/sample.go
+L1-3   | package sample
+L5-8   | import (
+L9-14  | type Parser struct {
+L15-19 | func NewParser(src string) *Parser {
+L20-29 | func (p *Parser) NextToken() string {
+L30-34 | func main() {

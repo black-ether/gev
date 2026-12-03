@@ -42,6 +42,11 @@ pub struct Tier3Options {
     pub max_section_lines: usize,
     /// Merge runs of at least this many one-line same-kind sections.
     pub merge_run_min: usize,
+    /// Show comments in the outline (`--show-comments`). Off by
+    /// default: the leading-comment annotation is dropped. (A leaf
+    /// made only of comments still shows — its description *is* the
+    /// comment text, so there is no annotation to drop.)
+    pub show_comments: bool,
 }
 
 impl Default for Tier3Options {
@@ -50,6 +55,7 @@ impl Default for Tier3Options {
             lang: "unknown".to_string(),
             max_section_lines: crate::model::defaults::MAX_LEAF_LINES,
             merge_run_min: crate::model::defaults::MERGE_RUN_MIN,
+            show_comments: false,
         }
     }
 }
@@ -75,7 +81,7 @@ pub fn outline_generic(source: &str, opts: &Tier3Options) -> Tier3Outcome {
     let mut sections = crate::timing::span("t3-build", || {
         build_top_level(&lines, &indents, &headings, &opts.lang)
     });
-    crate::timing::span("t3-finalize", || finalize_tree(&mut sections, &lines, &opts.lang));
+    crate::timing::span("t3-finalize", || finalize_tree(&mut sections, &lines, &opts.lang, opts.show_comments));
     let PostCounts { splits, merges } = crate::timing::span("t3-postprocess", || {
         // `false`: the generic tier does not implement standalone
         // comments (its leading-comment annotation is intra-section;
@@ -567,11 +573,11 @@ fn build_indent(lines: &[String], indents: &[usize], s: usize, e: usize, lang: &
 /// (non-child) lines. Heading and minified nodes keep what the
 /// builder set; other nodes get kind `code`/`text`/`comment` and a
 /// description from their first non-comment line.
-fn finalize_tree(sections: &mut [Section], lines: &[String], lang: &str) {
-    finalize_list(sections, lines, lang, true);
+fn finalize_tree(sections: &mut [Section], lines: &[String], lang: &str, show_comments: bool) {
+    finalize_list(sections, lines, lang, true, show_comments);
 }
 
-fn finalize_list(sections: &mut [Section], lines: &[String], lang: &str, top_level: bool) {
+fn finalize_list(sections: &mut [Section], lines: &[String], lang: &str, top_level: bool, show_comments: bool) {
     // Iterative (explicit stack of levels): the old version recursed
     // once per nesting level, so a very deeply indented file falling
     // back to tier 3 could overflow the stack. A level is fully
@@ -584,7 +590,7 @@ fn finalize_list(sections: &mut [Section], lines: &[String], lang: &str, top_lev
     while let Some((level, is_top)) = stack.pop() {
         let mut first = is_top;
         for s in level.iter_mut() {
-            finalize_one(s, lines, lang, first);
+            finalize_one(s, lines, lang, first, show_comments);
             first = false;
         }
         for s in level.iter_mut() {
@@ -593,7 +599,7 @@ fn finalize_list(sections: &mut [Section], lines: &[String], lang: &str, top_lev
     }
 }
 
-fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: bool) {
+fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: bool, show_comments: bool) {
     if s.kind == "heading" || s.kind == "minified" {
         return;
     }
@@ -697,7 +703,7 @@ fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: boo
         );
     }
     s.description = desc.unwrap_or_default();
-    s.comment = comment_block_sentence(&comment_texts);
+    s.comment = if show_comments { comment_block_sentence(&comment_texts) } else { None };
     if all_comment {
         // A leaf made only of comments. The description already shows
         // the comment text, so no separate `// comment` is rendered
@@ -735,7 +741,9 @@ mod tests {
     use crate::rules::verify_tree;
 
     fn opts(lang: &str) -> Tier3Options {
-        Tier3Options { lang: lang.to_string(), ..Tier3Options::default() }
+        // Tests here exercise comment attachment, so they opt into
+        // comments; the drop-by-default is covered by the CLI tests.
+        Tier3Options { lang: lang.to_string(), show_comments: true, ..Tier3Options::default() }
     }
 
     fn check_ok(outcome: &Tier3Outcome, source: &str) {
@@ -955,7 +963,7 @@ mod tests {
         let lines: Vec<String> = (0..n).map(|i| format!("level{i}")).collect();
         let indents: Vec<usize> = (0..n).collect();
         let mut sections = build_indent(&lines, &indents, 0, n - 1, "text");
-        finalize_tree(&mut sections, &lines, "text");
+        finalize_tree(&mut sections, &lines, "text", true);
         assert_eq!(count_all(&sections), n);
         assert_eq!(sections.len(), 1);
         // The deepest section is the last in pre-order.

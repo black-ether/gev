@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::model::{FileOutline, Section, Stats};
-use crate::rules::{compute_hidden_counts, estimate_tokens, truncate};
+use crate::rules::{compute_hidden_counts, estimate_tokens, normalize_ws, truncate};
 
 /// Rendering options shared by text and JSON output.
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +35,10 @@ pub struct RenderOpts {
     pub comment_len: usize,
     /// Auto-reduce depth so the outline fits within N tokens.
     pub max_tokens: Option<usize>,
+    /// Show comments in the outline (`--show-comments`). Off by
+    /// default: the tree's file title drops its comment-derived
+    /// description and the `Header:` node is omitted.
+    pub show_comments: bool,
 }
 
 /// Result of rendering one file's outline as text.
@@ -69,21 +73,28 @@ fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> St
 }
 
 /// One source line to inject inline after a section in `rrg line`.
+/// Shared with the tree renderer, which injects the same lines as
+/// detail leaves when `--tree` is set.
 #[derive(Debug, Clone)]
-struct InlineLine {
+pub(crate) struct InlineLine {
     /// 1-based line number.
-    line_no: usize,
+    pub(crate) line_no: usize,
     /// True for a requested (target) line, false for a context line.
-    is_target: bool,
+    pub(crate) is_target: bool,
     /// The source line text, verbatim.
-    text: String,
+    pub(crate) text: String,
 }
 
 /// Code lines to inject after a section's outline line in `rrg line`,
-/// keyed by section address, plus the line-number width for alignment.
+/// keyed by section address. The line number is right-aligned in the
+/// range column (see render_sections), so no width is stored here.
+/// Inline context for the numbered renderer: which source lines
+/// to show under each section, and each displayed section's own
+/// declaration line (used to order a section's own code lines
+/// against its children — see `assign_inline_lines`).
 struct InlineCtx<'a> {
     by_section: &'a HashMap<*const Section, Vec<InlineLine>>,
-    num_width: usize,
+    own_start: &'a HashMap<*const Section, usize>,
 }
 
 /// Render one file's outline as text, injecting the given source
@@ -92,7 +103,7 @@ struct InlineCtx<'a> {
 /// is the base view, and the requested lines appear as code
 /// directly under their section, marked `>`, so a line is
 /// highlighted without leaving the outline. The source text is
-/// shown verbatim — comments included — whatever `--no-comments`
+/// shown verbatim — comments included — whatever `--show-comments`
 /// does to the outline. Always ends with a trailing newline.
 pub fn render_outline_text_with_lines(
     outline: &FileOutline,
@@ -106,46 +117,71 @@ pub fn render_outline_text_with_lines(
     if opts.depth == 0 {
         return out;
     }
-    let (by_section, num_width) =
+    let (by_section, own_start) =
         assign_inline_lines(&outline.sections, opts.depth, source_lines, show);
-    let inline = InlineCtx { by_section: &by_section, num_width };
+    let inline = InlineCtx { by_section: &by_section, own_start: &own_start };
     render_sections(&outline.sections, 1, opts.depth, opts, Some(&inline), &mut out);
     out
 }
 
 /// Assign each (line_no, is_target) to the deepest displayed
-/// section containing it, and collect the source text. Lines that
+/// section containing it, and collect the source text. A section
+/// contains a line from its own declaration line (the line its
+/// description comes from) to its end — not from its range start,
+/// which can sit above it on a folded-in header comment. Lines that
 /// fall in a gap (no displayed section contains them — a blank
 /// line between sections, or a comment dropped by
-/// `--no-comments`) attach to the nearest preceding displayed
+/// `--show-comments`) attach to the nearest preceding displayed
 /// section, or the first section when there is none, so the code
 /// block stays together and in order. Returns the map keyed by
-/// section address and the line-number width (digits of the largest
-/// shown line).
-fn assign_inline_lines(
+/// section address, plus each displayed section's own declaration
+/// line (the numbered renderer orders a section's own code lines
+/// against its children by it, so a parent's declaration line
+/// prints before a child that folds the same header comment).
+pub(crate) fn assign_inline_lines(
     sections: &[Section],
     depth_limit: usize,
     source_lines: &[String],
     show: &[(usize, bool)],
-) -> (HashMap<*const Section, Vec<InlineLine>>, usize) {
-    // Displayed sections in pre-order: (address, start, end, depth).
+) -> (
+    HashMap<*const Section, Vec<InlineLine>>,
+    HashMap<*const Section, usize>,
+) {
+    // Displayed sections in pre-order: (address, own_start, end,
+    // depth). `own_start` is the line the section's description
+    // comes from — the first line in its range whose
+    // whitespace-normalized text equals its description. A section's
+    // range can start above that line (a folded-in header comment),
+    // and a parent and its first child can share that start; using
+    // the range start for containment would let a parent's own
+    // declaration line attach to the child. Sections whose
+    // description matches no line (synthetic groups) fall back to
+    // the range start.
     let mut displayed: Vec<(*const Section, usize, usize, usize)> = Vec::new();
     let mut stack: Vec<(&Section, usize)> = sections.iter().rev().map(|s| (s, 1)).collect();
     while let Some((s, d)) = stack.pop() {
         if d > depth_limit {
             continue;
         }
-        displayed.push((s as *const Section, s.start_line, s.end_line, d));
+        let own_start = if s.description.is_empty() {
+            s.start_line
+        } else {
+            (s.start_line..=s.end_line)
+                .find(|&n| {
+                    source_lines
+                        .get(n - 1)
+                        .is_some_and(|l| normalize_ws(l) == s.description)
+                })
+                .unwrap_or(s.start_line)
+        };
+        displayed.push((s as *const Section, own_start, s.end_line, d));
         stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
     }
-    let num_width = show
-        .iter()
-        .map(|(n, _)| n.to_string().len())
-        .max()
-        .unwrap_or(1);
     let mut by_section: HashMap<*const Section, Vec<InlineLine>> = HashMap::new();
+    let own_start_map: HashMap<*const Section, usize> =
+        displayed.iter().map(|&(ptr, start, _, _)| (ptr, start)).collect();
     if displayed.is_empty() {
-        return (by_section, num_width);
+        return (by_section, own_start_map);
     }
     for &(line_no, is_target) in show {
         // Deepest displayed section containing this line.
@@ -181,7 +217,7 @@ fn assign_inline_lines(
             .or_default()
             .push(InlineLine { line_no, is_target, text });
     }
-    (by_section, num_width)
+    (by_section, own_start_map)
 }
 
 /// Range string for a section: `L{start}` for a single line,
@@ -243,7 +279,6 @@ fn render_sections(
     out: &mut String,
 ) {
     let width = max_range_width(sections, depth_limit);
-    let num_width = inline.map(|c| c.num_width).unwrap_or(1);
     let mut stack: Vec<RenderItem<'_>> = sections
         .iter()
         .rev()
@@ -280,7 +315,15 @@ fn render_sections(
                     }
                 }
                 for c in &s.children {
-                    items.push((c.start_line, RenderItem::Section(c, d + 1)));
+                    // Order a child by its own declaration line,
+                    // not its range start: a child that folds the
+                    // same header comment as its parent starts
+                    // above its declaration, and a parent's own code
+                    // line before that declaration must print first.
+                    let key = inline
+                        .and_then(|ctx| ctx.own_start.get(&(c as *const Section)).copied())
+                        .unwrap_or(c.start_line);
+                    items.push((key, RenderItem::Section(c, d + 1)));
                 }
                 items.sort_by_key(|(k, _)| *k);
                 for (_, it) in items.into_iter().rev() {
@@ -289,14 +332,17 @@ fn render_sections(
             }
             RenderItem::CodeLine(l, indent_depth) => {
                 // Same `N > code` / `N | code` style as
-                // `find`, indented one level under the
-                // section the line belongs to.
+                // `find`: the number is right-aligned in the
+                // range column so the marker lines up under
+                // the outline's `|`, and the depth indent goes
+                // after the marker so the code sits one level
+                // under its section.
                 let mark = if l.is_target { '>' } else { '|' };
                 let indent = "  ".repeat(indent_depth);
                 out.push_str(&format!(
-                    "{}{:>num_width$} {} {}\n",
-                    indent, l.line_no, mark, l.text,
-                    num_width = num_width
+                    "{:>width$} {} {}{}\n",
+                    l.line_no, mark, indent, l.text,
+                    width = width
                 ));
             }
         }
@@ -470,7 +516,7 @@ mod tests {
     }
 
     fn opts(depth: usize) -> RenderOpts {
-        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None }
+        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_comments: true }
     }
 
     #[test]
@@ -512,7 +558,7 @@ mod tests {
         let full_tokens = full.text.chars().count() / 4;
         let r = render_outline_text(
             &o,
-            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1) },
+            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1), show_comments: true },
         );
         assert!(r.reduced.is_some());
         assert!(r.depth_used < 3);
@@ -549,7 +595,7 @@ mod tests {
             sections: vec![s],
             stats: Stats::default(),
         };
-        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None });
+        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None, show_comments: true });
         assert!(r.text.contains("你好世…"));
         assert!(r.text.contains("// 😀😀…"));
     }

@@ -1,5 +1,5 @@
-fixtures/lua/sample.lua  lua  23L
-L1-2   | code -- Sample Lua fixture for rrg tier-1 tests.
-L4-8   | fn Parser.new(src)   // Create a parser over a string.
-L10-18 | fn Parser:next_token()   // Return the next token, or nil at end of input.
-L20-23 | fn local function double(n)   // Double a number.
+fixtures/lua/sample.lua
+L1-2   | local Parser = {}
+L4-8   | function Parser.new(src)
+L9-18  | function Parser:next_token()
+L19-23 | local function double(n)

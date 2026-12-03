@@ -15,6 +15,7 @@
 //! `--tier treesitter|profile` print a not-yet-implemented notice
 //! and fall back to generic; the tree-sitter mapping lands in P2.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
@@ -45,8 +46,8 @@ pub enum TierOpt {
 }
 
 /// Options shared by the outline command. The outline-shaping
-/// flags are `global`, so they also work after a subcommand
-/// (`rrg line 3 file --no-comments`); `--json`, `--tree`,
+/// flags and `--tree` are `global`, so they also work after a
+/// subcommand (`rrg line 3 file --show-comments`); `--json`,
 /// `--stats`, and `--max-tokens` stay top-level-only because the
 /// subcommands ignore them.
 #[derive(Debug, Args)]
@@ -72,33 +73,36 @@ pub struct OutlineOpts {
     pub json: bool,
 
     /// Render the outline as an ID-free tree instead of the numbered
-    /// format. Tree mode is the reading view; the default numbered
-    /// format keeps ids so `rrg get` can address sections. Ignored
-    /// when --json is set (JSON wins).
-    #[arg(long)]
+    /// format. Tree mode is the reading view. Ignored when --json is
+    /// set (JSON wins). With `line`, the requested lines are inlined
+    /// as detail lines under their section.
+    #[arg(long, global = true)]
     pub tree: bool,
 
     /// Show comments as their own sections instead of attaching
     /// them to the following declaration. With the flag on, a
     /// comment is either a section or an annotation, never both:
     /// doc comments become `comment` sections and items lose their
-    /// trailing `// ...` notes. The default attaches comments to
-    /// the item below them. Applies to the tree-sitter and profile
-    /// tiers; the generic fallback keeps its leading-comment
-    /// annotation (see ASSUMPTIONS.md).
+    /// trailing `// ...` notes. Only has an effect together with
+    /// `--show-comments` — with comments dropped (the default)
+    /// there is nothing to make standalone. Applies to the
+    /// tree-sitter and profile tiers; the generic fallback keeps
+    /// its leading-comment annotation (see ASSUMPTIONS.md).
     #[arg(long, global = true)]
     pub standalone_comments: bool,
 
-    /// Drop comments from the outline entirely: no trailing
-    /// `// ...` annotation on items, and no `comment` sections for
-    /// unattached comment blocks. The outline shows code structure
-    /// only, like codecore's, so the two can be compared
-    /// head-to-head on structure alone. Comment lines are treated
-    /// as blank for gap purposes (they do not become gap leaves).
-    /// Applies to the tree-sitter and profile tiers; the generic
-    /// fallback keeps its leading-comment annotation.
+    /// Show comments in the outline. By default comments are
+    /// dropped entirely: no trailing `// ...` annotation on items,
+    /// and no `comment` sections for unattached comment blocks, so
+    /// the outline shows code structure only, like codecore's, and
+    /// the two can be compared head-to-head on structure alone.
+    /// Comment lines are treated as blank for gap purposes (they do
+    /// not become gap leaves). Applies to the tree-sitter, profile
+    /// and generic tiers (the generic tier's leading-comment
+    /// annotation is dropped too; a leaf made only of comments
+    /// still shows, since its description *is* the comment text).
     #[arg(long, global = true)]
-    pub no_comments: bool,
+    pub show_comments: bool,
 
     /// Which extraction tier to use.
     #[arg(long, value_enum, default_value_t = TierOpt::Auto, global = true)]
@@ -148,6 +152,10 @@ pub enum Command {
         /// Match the pattern literally instead of as a regex.
         #[arg(long, short = 'F')]
         fixed_strings: bool,
+        /// Lines of context to show around each matching line, marked
+        /// `|` (matches are `>`). Default 0: only the matching lines.
+        #[arg(long, short = 'c', default_value_t = 0)]
+        context: usize,
         /// Regex pattern to search for.
         pattern: String,
         /// File or directory to search.
@@ -218,9 +226,9 @@ fn print_stdout(text: &str) {
 /// Dispatch: outline (default), `line`, or `find`.
 pub fn run(args: Cli) -> ExitCode {
     match args.command {
-        Some(Command::Line { spec, path }) => run_line(&args.opts, spec, path),
-        Some(Command::Find { fixed_strings, pattern, path }) => {
-            run_find(&args.opts, fixed_strings, pattern, path)
+        Some(Command::Line { spec, path }) => run_line(&args.opts, args.opts.tree, spec, path),
+        Some(Command::Find { fixed_strings, context, pattern, path }) => {
+            run_find(&args.opts, args.opts.tree, fixed_strings, context, pattern, path)
         }
         None => run_outline(args),
     }
@@ -323,13 +331,14 @@ fn outline_loaded(
         lang: detected.lang.clone(),
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
+        show_comments: opts.show_comments,
     };
     let t1opts = crate::tier1::Tier1Options {
         lang: detected.lang.clone(),
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
         standalone_comments: opts.standalone_comments,
-        no_comments: opts.no_comments,
+        show_comments: opts.show_comments,
         ..crate::tier1::Tier1Options::default()
     };
     let t2opts = crate::tier2::Tier2Options {
@@ -337,7 +346,7 @@ fn outline_loaded(
         max_section_lines: opts.max_section_lines,
         merge_run_min: opts.merge_min,
         standalone_comments: opts.standalone_comments,
-        no_comments: opts.no_comments,
+        show_comments: opts.show_comments,
     };
     // The profile for this file is resolved lazily (P4): looking
     // it up loads the whole profile set (~10 ms), so it happens
@@ -560,6 +569,7 @@ fn run_outline(args: Cli) -> ExitCode {
         sig_len: opts.sig_len,
         comment_len: opts.comment_len,
         max_tokens: opts.max_tokens,
+        show_comments: opts.show_comments,
     };
     // Outline in parallel; `collect` preserves input order, so the
     // output stays deterministic.
@@ -593,7 +603,7 @@ fn run_outline(args: Cli) -> ExitCode {
                 } else if opts.tree {
                     // Tree mode is the ID-free reading view; --json
                     // wins over it (see the --tree help text).
-                    let rendered = crate::tree::render_outline_tree(o, lines, &render_opts);
+                    let rendered = crate::tree::render_outline_tree(o, lines, &render_opts, None);
                     stdout_text.push_str(&rendered.text);
                 } else {
                     let rendered = render_outline_text(o, &render_opts);
@@ -664,7 +674,7 @@ fn total_stats(outlined: &[&FileOutline]) -> Stats {
 /// `(path, Some(id))` only when the suffix after the last `#` is a
 /// non-empty run of digits; otherwise the whole argument is a path
 /// (paths containing `#` still work).
-fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
+fn run_line(top_opts: &OutlineOpts, tree: bool, spec: String, path: String) -> ExitCode {
     let targets = match crate::lines::parse_line_spec(&spec) {
         Ok(t) => t,
         Err(e) => {
@@ -736,8 +746,15 @@ fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
         sig_len: top_opts.sig_len,
         comment_len: top_opts.comment_len,
         max_tokens: None,
+        show_comments: top_opts.show_comments,
     };
-    let out = crate::output::render_outline_text_with_lines(&outline, &render_opts, &lines, &show);
+    let out = if tree {
+        let (by_section, _) =
+            crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);
+        crate::tree::render_outline_tree(&outline, &lines, &render_opts, Some(&by_section)).text
+    } else {
+        crate::output::render_outline_text_with_lines(&outline, &render_opts, &lines, &show)
+    };
     if !out.is_empty() {
         print_stdout(&out);
     }
@@ -750,7 +767,9 @@ fn run_line(top_opts: &OutlineOpts, spec: String, path: String) -> ExitCode {
 
 fn run_find(
     top_opts: &OutlineOpts,
+    tree: bool,
     fixed_strings: bool,
+    context: usize,
     pattern: String,
     path: String,
 ) -> ExitCode {
@@ -783,8 +802,22 @@ fn run_find(
     let mut any_match = false;
     let mut searched_any = false;
     let mut out = String::new();
+    // The outline is the base view (depth from `-d`, default 1),
+    // with the matching lines injected inline under their section,
+    // marked `>` — the same presentation as `line`, so a search
+    // shows each hit in its structural context instead of as a
+    // bare grep block. (rg already does the grep form.)
+    let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
+    let depth = top_opts.depth.unwrap_or(1).max(1);
+    let render_opts = RenderOpts {
+        depth,
+        sig_len: top_opts.sig_len,
+        comment_len: top_opts.comment_len,
+        max_tokens: None,
+        show_comments: top_opts.show_comments,
+    };
     for file in &files {
-        let (_bytes, text) = match load_text_file(file, top_opts.max_file_bytes) {
+        let (bytes, text) = match load_text_file(file, top_opts.max_file_bytes) {
             Ok(pair) => pair,
             Err(LoadError::Skipped(notice)) => {
                 stderr_lines.push(notice);
@@ -798,7 +831,6 @@ fn run_find(
         };
         searched_any = true;
         let lines = crate::rules::normalize_lines(&text);
-        let total = lines.len();
         let matches: Vec<usize> = lines
             .iter()
             .enumerate()
@@ -809,12 +841,40 @@ fn run_find(
             continue;
         }
         any_match = true;
-        let match_set: HashSet<usize> = matches.iter().copied().collect();
-        for (lo, hi) in crate::lines::merge_runs(&matches, total) {
-            let in_window: Vec<usize> =
-                matches.iter().copied().filter(|n| *n >= lo && *n <= hi).collect();
-            let label = crate::lines::label_for(&in_window);
-            out.push_str(&crate::lines::render_block(file, &label, &lines, lo, hi, &match_set));
+        let (outline, note, _lines) = outline_loaded(file, &bytes, &text, top_opts, &profiles);
+        if let Some(n) = note {
+            stderr_lines.push(n);
+        }
+        // The lines to show inline: each match, marked `>`, plus
+        // `--context` lines either side, marked `|`. Windows
+        // overlap freely — a line that is both a match and a
+        // context line of a neighbour is a target.
+        let total = lines.len();
+        let mut shown: HashMap<usize, bool> = HashMap::new();
+        for &m in &matches {
+            let lo = m.saturating_sub(context).max(1);
+            let hi = (m + context).min(total);
+            for n in lo..=hi {
+                shown.entry(n).or_insert(false);
+            }
+            shown.insert(m, true);
+        }
+        let mut show: Vec<(usize, bool)> = shown.into_iter().collect();
+        show.sort_unstable();
+        if tree {
+            let (by_section, _) =
+                crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);
+            out.push_str(
+                &crate::tree::render_outline_tree(&outline, &lines, &render_opts, Some(&by_section))
+                    .text,
+            );
+        } else {
+            out.push_str(&crate::output::render_outline_text_with_lines(
+                &outline,
+                &render_opts,
+                &lines,
+                &show,
+            ));
         }
     }
     if !out.is_empty() {
@@ -897,7 +957,7 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
-            no_comments: false,
+            show_comments: false,
         };
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let (o1, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
@@ -939,7 +999,7 @@ mod tests {
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
-            no_comments: false,
+            show_comments: false,
         }
     }
 

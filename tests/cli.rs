@@ -623,12 +623,12 @@ fn line_with<'a>(out: &'a str, needle: &str) -> &'a str {
 fn standalone_comments_flag_on_rust() {
     let d = TempDir::new("scon-rs");
     let f = d.write("a.rs", RS_DOC);
-    let on = run(&["--standalone-comments", f.to_str().unwrap()]);
+    let on = run(&["--show-comments", "--standalone-comments", f.to_str().unwrap()]);
     assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
     let out = stdout(&on);
     assert!(out.contains("| /// Does the thing."), "{out}");
     assert!(!line_with(&out, "struct Widget").contains("//"), "{out}");
-    let off = run(&[f.to_str().unwrap()]);
+    let off = run(&["--show-comments", f.to_str().unwrap()]);
     let out = stdout(&off);
     assert!(!out.contains("| /// Does the thing."), "{out}");
     assert!(line_with(&out, "struct Widget").contains("// Does the thing."), "{out}");
@@ -638,20 +638,20 @@ fn standalone_comments_flag_on_rust() {
 fn standalone_comments_flag_on_python_and_powershell() {
     let d = TempDir::new("scon-pyps");
     let py = d.write("a.py", PY_DOC);
-    let on = run(&["--standalone-comments", py.to_str().unwrap()]);
+    let on = run(&["--show-comments", "--standalone-comments", py.to_str().unwrap()]);
     let out = stdout(&on);
     assert!(out.contains("| # Comment about foo."), "{out}");
     assert!(!line_with(&out, "def foo").contains("//"), "{out}");
-    let off = run(&[py.to_str().unwrap()]);
+    let off = run(&["--show-comments", py.to_str().unwrap()]);
     let out = stdout(&off);
     assert!(line_with(&out, "def foo").contains("// Comment about foo."), "{out}");
 
     let ps = d.write("a.ps1", PS_DOC);
-    let on = run(&["--standalone-comments", ps.to_str().unwrap()]);
+    let on = run(&["--show-comments", "--standalone-comments", ps.to_str().unwrap()]);
     let out = stdout(&on);
     assert!(out.contains("| #0.3| Set Configuration"), "{out}");
     assert!(!line_with(&out, "if ($configFilePath)").contains("//"), "{out}");
-    let off = run(&[ps.to_str().unwrap()]);
+    let off = run(&["--show-comments", ps.to_str().unwrap()]);
     let out = stdout(&off);
     assert!(line_with(&out, "if ($configFilePath)").contains("// 0.3| Set Configuration"), "{out}");
 }
@@ -660,7 +660,7 @@ fn standalone_comments_flag_on_python_and_powershell() {
 fn standalone_comments_flag_applies_in_tree_mode() {
     let d = TempDir::new("scon-tree");
     let f = d.write("a.rs", RS_DOC);
-    let o = run(&["--tree", "--standalone-comments", f.to_str().unwrap()]);
+    let o = run(&["--tree", "--show-comments", "--standalone-comments", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(!out.contains("[1]") && !out.contains("[2]"), "{out}");
@@ -682,8 +682,8 @@ fn line_single_shows_only_the_target_line() {
     // the target shows.
     assert!(out.lines().next().unwrap().ends_with("a.rs"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
-    assert!(out.contains("L7-9 | fn beta()"), "{out}");
-    assert!(out.contains("3 >     let a = 1;"), "{out}");
+    assert!(out.contains("L6-9 | fn beta()"), "{out}");
+    assert!(out.contains("3 >       let a = 1;"), "{out}");
     assert!(!out.contains("  1 |"), "{out}");
     assert!(!out.contains("  2 |"), "{out}");
     assert!(!out.contains("  4 |"), "{out}");
@@ -703,8 +703,8 @@ fn line_list_highlights_each_target() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     // One outline, both targets marked `>`, each under its own section.
-    assert!(out.contains("3 >     let a = 1;"), "{out}");
-    assert!(out.contains("8 >     let c = 3;"), "{out}");
+    assert!(out.contains("3 >       let a = 1;"), "{out}");
+    assert!(out.contains("8 >       let c = 3;"), "{out}");
     let alpha = out.find("fn alpha()").unwrap();
     let first = out.find("3 >").unwrap();
     let beta = out.find("fn beta()").unwrap();
@@ -714,8 +714,8 @@ fn line_list_highlights_each_target() {
     let o = run(&["line", "3-4", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("3 >     let a = 1;"), "{out}");
-    assert!(out.contains("4 >     let b = 2;"), "{out}");
+    assert!(out.contains("3 >       let a = 1;"), "{out}");
+    assert!(out.contains("4 >       let b = 2;"), "{out}");
 }
 
 #[test]
@@ -742,17 +742,38 @@ fn find_regex_literal_folder_and_no_match() {
     let d = TempDir::new("find-all");
     let a = d.write("sub/a.py", "def foo():\n    return 1\n\ndef bar():\n    return 2\n");
     let b = d.write("sub/b.py", "x = 1\n# def not-a-def\n");
-    // Regex across a directory: matches grouped by file. Each
-    // match is its own block (no context lines).
+    // Regex across a directory: each file with a match prints its
+    // outline (like `line`), with the matching lines inlined under
+    // their section, marked `>`.
     let o = run(&["find", "def \\w+", d.path.join("sub").to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("a.py L1"), "{out}");
-    assert!(out.contains("a.py L4"), "{out}");
-    assert!(out.contains("1 > def foo():"), "{out}");
-    assert!(out.contains("4 > def bar():"), "{out}");
-    assert!(out.contains("b.py L2"), "{out}");
-    assert!(out.contains("2 > # def not-a-def"), "{out}");
+    assert!(out.contains("sub/a.py"), "{out}");
+    assert!(out.contains("L1-2 | def foo():"), "{out}");
+    assert!(out.contains("1 >   def foo():"), "{out}");
+    assert!(out.contains("L3-5 | def bar():"), "{out}");
+    assert!(out.contains("4 >   def bar():"), "{out}");
+    assert!(out.contains("sub/b.py"), "{out}");
+    assert!(out.contains("L1-2 | x = 1"), "{out}");
+    assert!(out.contains("2 >   # def not-a-def"), "{out}");
+    // `--tree` renders the matches as detail lines under their section.
+    let o = run(&["find", "--tree", "def \\w+", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("├──"), "{out}");
+    assert!(out.contains("L1  > def foo():"), "{out}");
+    assert!(out.contains("L4  > def bar():"), "{out}");
+    // `-c/--context` (find-only) shows context lines around each
+    // match, marked `|`; matches stay `>`. The context line here is
+    // the `return 1` under `def foo()`.
+    let o = run(&["find", "-c", "1", "def foo", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("1 >   def foo():"), "{out}");
+    assert!(out.contains("2 |       return 1"), "{out}");
+    // `line` does not take `-c` — the flag is find-only.
+    let o = run(&["line", "1", a.to_str().unwrap(), "-c", "1"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
     // Literal mode: a regex metacharacter is matched exactly.
     let o = run(&["find", "-F", "def (foo", a.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
@@ -769,20 +790,26 @@ fn find_regex_literal_folder_and_no_match() {
 }
 
 #[test]
-fn line_no_comments_still_shows_comment_lines() {
+fn line_default_drops_comments_but_inline_still_shows_them() {
     let d = TempDir::new("line-nocomments");
     let f = d.write("a.rs", LINE_RS);
-    // `--no-comments` hides comments from the outline, but the
+    // By default comments are dropped from the outline, but the
     // inlined code is verbatim source: a comment target still
     // shows, marked `>`.
-    let o = run(&["--no-comments", "line", "1", f.to_str().unwrap()]);
+    let o = run(&["line", "1", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("1 > // Header comment."), "{out}");
+    assert!(out.contains("1 >   // Header comment."), "{out}");
     // The outline's `alpha` line carries no comment annotation.
     let alpha = line_with(&out, "fn alpha()");
     assert!(alpha.starts_with('L'), "{alpha}");
     assert!(!alpha.contains("//"), "{alpha}");
+    // `--show-comments` restores the annotation on the outline.
+    let o = run(&["--show-comments", "line", "1", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let alpha = line_with(&out, "fn alpha()");
+    assert!(alpha.contains("// Header comment."), "{alpha}");
 }
 
 #[test]
@@ -790,20 +817,72 @@ fn line_outline_flags_work_after_subcommand() {
     let d = TempDir::new("line-globalflags");
     let f = d.write("a.rs", LINE_RS);
     // Outline-shaping flags are global, so they work after the
-    // subcommand too (`rrg line 1 file --no-comments`), not just
-    // before it.
-    let o = run(&["line", "1", f.to_str().unwrap(), "--no-comments"]);
+    // subcommand too (`rrg line 1 file --show-comments`), not just
+    // before it: the annotation comes back.
+    let o = run(&["line", "1", f.to_str().unwrap(), "--show-comments"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("1 > // Header comment."), "{out}");
+    assert!(out.contains("1 >   // Header comment."), "{out}");
     let alpha = line_with(&out, "fn alpha()");
     assert!(alpha.starts_with('L'), "{alpha}");
-    assert!(!alpha.contains("//"), "{alpha}");
+    assert!(alpha.contains("// Header comment."), "{alpha}");
     // `-d` after the subcommand also works (depth 2 shows the
     // `beta` child folded at depth 1 as its own line).
     let o = run(&["line", "1", f.to_str().unwrap(), "-d", "2"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("L7-9 | fn beta()"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("L6-9 | fn beta()"), "{}", stdout(&o));
+}
+
+#[test]
+fn line_tree_shows_inline_lines_as_details() {
+    let d = TempDir::new("line-tree");
+    let f = d.write("a.rs", LINE_RS);
+    // `--tree line` renders the tree, with the requested line as a
+    // detail under its section (`>` marker, range-first, in the
+    // tree's own detail layout — not the numbered format).
+    let o = run(&["--tree", "line", "3", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("├──"), "{out}");
+    assert!(!out.contains("L1-5 |"), "{out}");
+    assert!(out.contains("L3  >     let a = 1;"), "{out}");
+    // `--tree` also works after the subcommand (it is global now).
+    let o = run(&["line", "3", f.to_str().unwrap(), "--tree"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("L3  >     let a = 1;"), "{}", stdout(&o));
+}
+
+#[test]
+fn inline_declaration_line_attaches_to_its_section() {
+    // A class and its first child fold the same header comment, so
+    // both ranges start on the comment line. The class's own
+    // declaration line must inline under the class, before the
+    // constructor — not under the constructor (the deepest section
+    // containing the line by range start).
+    let d = TempDir::new("inline-decl");
+    let f = d.write(
+        "a.js",
+        "/** A line item. */\nclass Item {\n  constructor() {\n  }\n  reserve() {\n  }\n}\n",
+    );
+    let o = run(&["line", "2", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let decl = out.find("2 >   class Item {").expect("inline decl line");
+    let ctor = out.find("constructor()").expect("constructor line");
+    assert!(decl < ctor, "{out}");
+    // Same for `find`, in both views.
+    let o = run(&["find", "class Item", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let decl = out.find("2 >   class Item {").expect("inline decl line");
+    let ctor = out.find("constructor()").expect("constructor line");
+    assert!(decl < ctor, "{out}");
+    let o = run(&["find", "--tree", "class Item", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let decl = out.find("L2  > class Item {").expect("inline decl line");
+    let ctor = out.find("constructor()").expect("constructor line");
+    assert!(decl < ctor, "{out}");
 }
 
 #[test]
@@ -819,9 +898,9 @@ fn line_depth_two_interleaves_code_with_children() {
     let o = run(&["-d", "2", "line", "3-7", f.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("3 >         self.src = src"), "{out}");
-    assert!(out.contains("5 >     marker = 1"), "{out}");
-    assert!(out.contains("7 >     def next_token(self):"), "{out}");
+    assert!(out.contains("3 >             self.src = src"), "{out}");
+    assert!(out.contains("5 >       marker = 1"), "{out}");
+    assert!(out.contains("7 >         def next_token(self):"), "{out}");
     let init = out.find("def __init__").unwrap();
     let marker = out.find("5 >").unwrap();
     let next = out.find("def next_token").unwrap();

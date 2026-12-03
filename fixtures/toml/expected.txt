@@ -1,8 +1,8 @@
-fixtures/toml/sample.toml  toml  13L
-L1     | comment Sample TOML fixture for rrg tier-3 tests.
-L2-5   | heading package
-L3-5   |   code name = "rrg-demo"
-L7-9   | heading dependencies
-L8-9   |   code serde = "1.0"
-L11-13 | heading profile.release
-L12-13 |   code opt-level = 2
+fixtures/toml/sample.toml
+L1     | Sample TOML fixture for rrg tier-3 tests.
+L2-5   | package
+L3-5   |   name = "rrg-demo"
+L7-9   | dependencies
+L8-9   |   serde = "1.0"
+L11-13 | profile.release
+L12-13 |   opt-level = 2

@@ -72,7 +72,7 @@ rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex
 ./target/release/rrg src/                            # directory, recursive, gitignore-aware
 ./target/release/rrg a.py b.rs --json                # one JSON object per file
 ./target/release/rrg --tree fixtures/powershell/sample.ps1   # tree view
-./target/release/rrg --standalone-comments fixtures/rust/sample.rs  # comments as sections, not annotations
+./target/release/rrg --show-comments --standalone-comments fixtures/rust/sample.rs  # comments as sections, not annotations
 ./target/release/rrg --stats a.py b.py               # coverage stats on stderr
 ./target/release/rrg --max-tokens 800 a.py           # auto-reduce depth to fit
 ./target/release/rrg --tier generic --lang rust a.txt
@@ -81,13 +81,13 @@ rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex
 ```
 
 Output (one header line per file, then one line per section, 2-space
-indent per level; `(+N)` = hidden descendants when folded):
+indent per level):
 
 ```text
-fixtures/rust/sample.rs  rust  59L
-[1] comment // Sample Rust fixture for the P0 tree-sitter smoke test. L1-3
-[2] imports use std::collections::HashMap;    L5
-[3] struct pub struct Parser {                L7-12   // A tiny parser state holder.
+fixtures/rust/sample.rs
+L1-5   | use std::collections::HashMap;
+L6-12  | pub struct Parser {
+L13-31 | impl Parser {
 ```
 
 Depth: `-d/--depth N` (default 1; 0 = file header only). The last
@@ -103,9 +103,16 @@ per statement (`$x → <rhs>`, commands with flags, condition
 paraphrases); see `results/powershell-root-outline-experiment.md`
 ("Tree output mode") for the derivation rules and the pp.ps1 diff.
 
+`--show-comments` restores comments in the outline: items carry
+their trailing `// …` annotation again and unattached comment blocks
+become `comment` sections. By default comments are dropped entirely,
+so the outline shows code structure only.
+
 `--standalone-comments` shows comments as their own `comment`
 sections instead of attaching them to the following declaration as a
-trailing `// …` annotation. A comment is either a section or an
+trailing `// …` annotation. It only has an effect together with
+`--show-comments` — with comments dropped (the default) there is
+nothing to make standalone. A comment is either a section or an
 annotation, never both: with the flag on, the items below lose their
 annotations and the comment lines become sections of their own
 (`[3] comment /// Tier selection for section extraction. L36`,
@@ -149,21 +156,25 @@ comma-separated items (`3,10-12`) — and one file. It prints the
 file's outline (depth from `-d`, default 1) with the requested
 lines inlined as code directly under their section, so a line or
 range is highlighted without leaving the outline view. The
-requested lines are marked `>` and the context lines `|`, the
-same `N > code` style as `find`, indented one level
-under their section; the rest of the outline is unchanged. Code
-lines are interleaved with child sections in source order, so a
-range spanning a section boundary still reads top to bottom.
+requested lines are marked `>` and the context lines `|`,
+indented one level under their section; the rest of the outline
+is unchanged. Code lines are interleaved with child sections in
+source order, so a range spanning a section boundary still reads
+top to bottom.
 The inlined code is the verbatim source — comments included —
-whatever `--no-comments` does to the outline. Exactly the
+whatever `--show-comments` does to the outline. Exactly the
 requested lines print — no context lines — and consecutive
 requested lines merge into one block:
 
 ```text
-fixtures/python/sample.py  python  63L
-L16-30 | class Parser: (+2)   // A tiny parser state holder.
-  19 >     def __init__(self, src):
-L33-40 | fn main():   // Entry point: parse stdin and print tokens.
+order_service.py
+L1     | """Order processing module.
+L3-4   | File-level doc comment: the outline should surface this at depth 0.
+L6     | from dataclasses import dataclass
+L8     | MAX_RETRIES = 3 # top-level constant
+L11-22 | class Item: # [L1] class
+    15 >       id: int
+L23-31 | class Order: # [L1] class
 ...
 ```
 
@@ -175,17 +186,29 @@ range, and non-numeric input are spec errors (exit 1).
 
 `find` takes a regex and a file or a directory (recursive,
 respecting `.gitignore`, sorted — the same walk as the outline
-command) and prints one block per match, grouped by file
-with a file header per block. Only the matching lines print
-(`  42 | code`), each marked `>`:
+command). It prints each file that has a match as its outline
+(depth from `-d`, default 1), with the matching lines inlined as
+code directly under their section, marked `>` — the same
+presentation as `line`, so each hit shows in its structural
+context (rg already does the bare grep form). The inlined code
+is the verbatim source — comments included — whatever
+`--show-comments` does to the outline. `--tree` renders the
+matches as detail lines under their section:
 
 ```text
---- fixtures/python/sample.py L19 ---
-19 >     def __init__(self, src):
+order_service.go
+L1-4   | package main
+L6     | import "fmt"
+L8-9   | const MaxRetries = 3
+     8 >   // MaxRetries is a top-level constant.
+     9 >   const MaxRetries = 3
+L11-17 | type Item struct { // [L1] type
+...
 ```
 
-`-F/--fixed-strings` matches the pattern literally. An invalid
-regex is a usage error (exit 2). No matches prints
+`-F/--fixed-strings` matches the pattern literally. `-c/--context N`
+(find-only) shows N lines around each match, marked `|` (matches are
+`>`). An invalid regex is a usage error (exit 2). No matches prints
 `rrg: no matches for '<pattern>' in <path>` on stdout and exits 1
 (grep convention). Binary files are skipped with a notice, as
 elsewhere. Both commands reuse the outline command's
