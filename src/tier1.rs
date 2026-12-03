@@ -2292,6 +2292,55 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // Round B: split hygiene (ASSUMPTIONS item 110).
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn split_parts_never_start_inside_leading_doc_comment() {
+        // P1-4/5, P4-2/7: a fn with a long doc comment that splits
+        // must not produce a part titled with a comment line, or a
+        // part starting inside the doc comment; part 2's description
+        // is a body line, not the declaration repeated.
+        let mut src = String::new();
+        for i in 0..40 {
+            src.push_str(&format!("/// doc line {i}\n"));
+        }
+        src.push_str("fn big() {\n");
+        for i in 0..120 {
+            src.push_str(&format!("    let x{i} = {i};\n"));
+        }
+        src.push_str("}\n");
+        let o = outline_treesitter(
+            &src,
+            &Tier1Options { max_section_lines: 50, ..opts("rust") },
+        );
+        check_ok(&o, &src);
+        assert!(o.splits > 0, "162-line fn must split at max 50");
+        let parts = &o.sections[0].children;
+        assert_eq!(parts.len(), 4, "parts: {parts:?}");
+        // No part is titled with a comment line.
+        for p in parts {
+            assert!(
+                !p.description.starts_with("///")
+                    && !p.description.starts_with("/**")
+                    && !p.description.starts_with('*'),
+                "part titled with a comment line: {:?}",
+                p.description
+            );
+        }
+        // Part 1 covers the whole doc comment; its description is
+        // the first code line (the declaration).
+        assert_eq!((parts[0].start_line, parts[0].end_line), (1, 41));
+        assert_eq!(parts[0].description, "fn big() {");
+        // Part 2 starts after the doc comment, on a body line.
+        assert_eq!(parts[1].start_line, 42);
+        assert_eq!(parts[1].description, "let x0 = 0;");
+        // Parts tile the fn exactly, within the size cap.
+        assert_eq!(parts[3].end_line, 162);
+        assert!(parts.iter().all(|p| p.line_count() <= 50));
+    }
+
+    // -----------------------------------------------------------------
     // Health check + timeout.
     // -----------------------------------------------------------------
 

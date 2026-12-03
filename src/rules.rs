@@ -331,27 +331,52 @@ fn split_sections(
             if s.is_leaf() && s.line_count() > max_lines {
             let len = s.line_count();
             let n = len.div_ceil(max_lines);
-            // Near-equal chunks, each <= max_lines.
-            let base = len / n;
-            let rem = len % n;
+            // Comment-ness of every line in the leaf
+            // (block-comment aware), and the end of its leading
+            // comment block: no split may start inside it.
+            let commentish = comment_lines(lines, s.start_line, s.end_line);
+            let comment_end =
+                leading_comment_block_end(lines, s.start_line, s.end_line, &commentish);
             let mut parts = Vec::with_capacity(n);
             let mut cur = s.start_line;
+            let mut remaining_parts = n;
             for k in 1..=n {
-                let size = base + if k <= rem { 1 } else { 0 };
-                let end = cur + size - 1;
-                let desc = lines
-                    .get(cur - 1..end)
-                    .and_then(|chunk| {
-                        chunk
-                            .iter()
-                            .find(|l| !l.trim().is_empty())
-                            .map(|l| normalize_ws(l))
-                    })
-                    .unwrap_or_else(|| s.description.clone());
+                let end = if k == n {
+                    // Last part takes the rest, so the parts tile
+                    // the leaf exactly even when earlier boundaries
+                    // moved off the arithmetic grid.
+                    s.end_line
+                } else {
+                    // Near-equal target over what is left (not the
+                    // original grid: earlier blank-line moves shift
+                    // the remainder), then the boundary choice.
+                    let remaining_len = s.end_line - cur + 1;
+                    let size = remaining_len.div_ceil(remaining_parts);
+                    let arith_end = cur + size - 1;
+                    choose_split_end(
+                        lines,
+                        cur,
+                        arith_end,
+                        s.end_line,
+                        max_lines,
+                        remaining_parts - 1,
+                        if k == 1 { comment_end } else { 0 },
+                    )
+                };
+                let desc = part_description(
+                    lines,
+                    cur,
+                    end,
+                    &commentish,
+                    s.start_line,
+                    k == 1,
+                    &s.description,
+                );
                 let mut part = Section::new(&format!("part {k}/{n}"), &desc, cur, end);
                 part.synthetic = true;
                 parts.push(part);
                 cur = end + 1;
+                remaining_parts -= 1;
             }
                 counts.splits += n;
                 s.children = parts;
@@ -361,6 +386,161 @@ fn split_sections(
             stack.push(&mut s.children);
         }
     }
+}
+
+/// Comment-ness of each line in `[start, end]` (1-based inclusive),
+/// language-agnostic: line comments (`//`, `#`, `--`, `;`, `%`),
+/// one-line and multi-line block comments (`/* ... */`,
+/// `<!-- ... -->`). A line is comment-ish only when it holds no code
+/// outside the comment: `/* c */ int x;` is code, and code after a
+/// block closer on the same line is code. `split_sections` has no
+/// language, so this is deliberately a superset heuristic — a line
+/// misread as a comment only shifts a part description or a split
+/// point, never a range. (A `#[derive]`-style attribute line reads
+/// as a comment: for descriptions that only skips the attribute in
+/// favour of the declaration line, which is the wanted text.)
+fn comment_lines(lines: &[String], start: usize, end: usize) -> Vec<bool> {
+    let mut out = Vec::with_capacity(end - start + 1);
+    // Closer of the block comment currently open, if any.
+    let mut in_block: Option<&str> = None;
+    for n in start..=end {
+        let t = lines[n - 1].trim();
+        let is_c: bool;
+        if let Some(close) = in_block {
+            // Inside a block comment: comment-ish up to the closer;
+            // code after the closer makes the line code.
+            match t.find(close) {
+                Some(p) => {
+                    is_c = t[p + close.len()..].trim().is_empty();
+                    in_block = None;
+                }
+                None => {
+                    is_c = true;
+                }
+            }
+        } else if t.starts_with("/*") || t.starts_with("<!--") {
+            let (open, close) = if t.starts_with("/*") {
+                ("/*", "*/")
+            } else {
+                ("<!--", "-->")
+            };
+            match t[open.len()..].find(close) {
+                Some(p) => {
+                    // One-line block: comment-ish only when nothing
+                    // follows the closer.
+                    is_c = t[open.len() + p + close.len()..].trim().is_empty();
+                }
+                None => {
+                    is_c = true;
+                    in_block = Some(close);
+                }
+            }
+        } else {
+            is_c = ["//", "#", "--", ";", "%"].iter().any(|m| t.starts_with(m));
+        }
+        out.push(is_c);
+    }
+    out
+}
+
+/// Last line of the leaf's leading comment block: scan from `start`
+/// while lines are comment-ish or blank; the block end is the last
+/// comment-ish line seen (`start - 1` when the leaf starts with
+/// code). Blank lines inside the block do not end it (a doc comment
+/// split by blank lines is still one block).
+fn leading_comment_block_end(lines: &[String], start: usize, end: usize, commentish: &[bool]) -> usize {
+    let mut block_end = start - 1;
+    for n in start..=end {
+        if commentish[n - start] {
+            block_end = n;
+        } else if !is_blank(&lines[n - 1]) {
+            break;
+        }
+    }
+    block_end
+}
+
+/// Choose the end line of a chunk that is not the last: prefer a
+/// blank line near the arithmetic end, never before the
+/// leading-comment floor, and always feasible — the chunk stays
+/// within `max_lines` and the remaining lines still fit the parts
+/// after it (each at least one line, at most `max_lines`). Falls
+/// back to the arithmetic end when no blank line qualifies, or
+/// when the floor itself is infeasible (a leading comment block
+/// longer than `max_lines` cannot be kept whole — the split inside
+/// it is unavoidable).
+fn choose_split_end(
+    lines: &[String],
+    cur: usize,
+    arith_end: usize,
+    leaf_end: usize,
+    max_lines: usize,
+    parts_after: usize,
+    floor: usize,
+) -> usize {
+    // Feasible window for the boundary: at least one line in the
+    // chunk, at most `max_lines`, at least one line per part after,
+    // and the remainder within the parts-after capacity.
+    let lo = cur
+        .max(floor)
+        .max(leaf_end.saturating_sub(parts_after * max_lines));
+    let hi = (cur + max_lines - 1).min(leaf_end - parts_after);
+    let target = arith_end.max(floor);
+    let target = if target <= hi { target } else { arith_end };
+    // Blank lines near the target (within half a max chunk either
+    // way), nearest first, ties to the earlier line; a blank on the
+    // chunk's first line is not a split point (it would make a
+    // one-line blank chunk).
+    let w = max_lines / 2;
+    let blo = target.saturating_sub(w).max(lo);
+    let bhi = (target + w).min(hi);
+    let mut best: Option<usize> = None;
+    for b in blo..=bhi {
+        if b > cur && is_blank(&lines[b - 1]) {
+            let d = b.abs_diff(target);
+            match best {
+                None => best = Some(b),
+                Some(prev)
+                    if d < prev.abs_diff(target)
+                        || (d == prev.abs_diff(target) && b < prev) =>
+                {
+                    best = Some(b)
+                }
+                _ => {}
+            }
+        }
+    }
+    best.unwrap_or(target)
+}
+
+/// Description of a split part: the first non-blank, non-comment,
+/// non-closer line of the chunk; for part 1, the parent's
+/// declaration line when the chunk holds no such line (an
+/// all-comment first chunk); otherwise the chunk's first non-blank
+/// line, then the parent's description.
+fn part_description(
+    lines: &[String],
+    start: usize,
+    end: usize,
+    commentish: &[bool],
+    leaf_start: usize,
+    first_part: bool,
+    parent_desc: &str,
+) -> String {
+    for n in start..=end {
+        let line = &lines[n - 1];
+        if is_blank(line) || commentish[n - leaf_start] || is_closer_line(line) {
+            continue;
+        }
+        return normalize_ws(line);
+    }
+    if first_part {
+        return parent_desc.to_string();
+    }
+    (start..=end)
+        .find(|&n| !is_blank(&lines[n - 1]))
+        .map(|n| normalize_ws(&lines[n - 1]))
+        .unwrap_or_else(|| parent_desc.to_string())
 }
 
 /// Kinds whose one-line leaves may merge into `kind (N items)` groups.
@@ -690,6 +870,78 @@ mod tests {
         ] {
             assert!(!is_delimiter_only_line(line), "{line:?} must NOT be delimiter-only");
         }
+    }
+
+    #[test]
+    fn split_never_starts_inside_leading_doc_comment() {
+        // P1-4/5: a leaf whose first 120 lines are a `/** ... */`
+        // doc comment must not split inside the comment: part 1
+        // covers the whole comment, no part is titled `/**`, and
+        // part 2 starts after the comment on the declaration line.
+        let mut lines: Vec<String> = Vec::new();
+        lines.push("/**".to_string());
+        for i in 0..118 {
+            lines.push(format!(" * doc line {i}"));
+        }
+        lines.push(" */".to_string());
+        lines.push("fn f() {".to_string());
+        for i in 0..198 {
+            lines.push(format!("    let x{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        assert_eq!(lines.len(), 320);
+        let mut s = leaf("fn", 1, 320);
+        s.description = "fn f() {".to_string();
+        let mut sections = vec![s];
+        let counts = postprocess(&mut sections, &lines, 150, 4, false);
+        assert_eq!(counts.splits, 3);
+        let parts = &sections[0].children;
+        assert_eq!(parts.len(), 3);
+        // Part 1 covers the whole leading comment block.
+        assert_eq!((parts[0].start_line, parts[0].end_line), (1, 120));
+        // No part is titled with a comment opener/closer line.
+        for p in parts {
+            assert!(
+                !p.description.starts_with("/**")
+                    && !p.description.starts_with('*')
+                    && p.description != "*/",
+                "part titled with a comment line: {:?}",
+                p.description
+            );
+        }
+        // Part 1 falls back to the parent's declaration line.
+        assert_eq!(parts[0].description, "fn f() {");
+        // Part 2 starts after the comment, on the declaration line.
+        assert_eq!(parts[1].start_line, 121);
+        assert_eq!(parts[1].description, "fn f() {");
+        // Every part is within the size cap.
+        assert!(parts.iter().all(|p| p.line_count() <= 150));
+    }
+
+    #[test]
+    fn split_prefers_blank_lines() {
+        // Split points prefer blank lines near the arithmetic
+        // boundary: with blanks at L100 and L110 and an arithmetic
+        // end of L107, part 1 ends at L110 (the nearer blank), not
+        // L107 — and the parts still tile the leaf exactly.
+        let mut lines: Vec<String> = Vec::new();
+        for i in 0..320 {
+            if i == 99 || i == 109 {
+                lines.push(String::new());
+            } else {
+                lines.push(format!("line {i}"));
+            }
+        }
+        let mut sections = vec![leaf("code", 1, 320)];
+        let counts = postprocess(&mut sections, &lines, 150, 4, false);
+        assert_eq!(counts.splits, 3);
+        let parts = &sections[0].children;
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].end_line, 110, "part 1 must end at the nearer blank line");
+        assert_eq!(parts[0].start_line, 1);
+        assert_eq!(parts[1].start_line, 111);
+        assert_eq!(parts[2].end_line, 320);
+        assert!(parts.iter().all(|p| p.line_count() <= 150));
     }
 
     #[test]
