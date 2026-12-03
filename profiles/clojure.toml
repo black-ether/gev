@@ -15,7 +15,6 @@ escape = "\\"
 kind = "namespace"
 pattern = '^\s*\(ns\s+(?P<name>[^\s\)]+)'
 name_group = "name"
-eof_scope = true
 
 [[declaration]]
 kind = "fn"

@@ -2464,6 +2464,98 @@ pattern = '^\s*\}\s*else\s*\{'
         assert!(!f.synthetic, "real fn must have synthetic=false");
     }
 
+    #[test]
+    fn kotlin_fun_with_nested_generics_is_section() {
+        // A `fun` whose type-parameter list itself contains a
+        // generic (`Comparable<T>` — one level of nesting) must
+        // still match the profile instead of falling back to the
+        // generic tier (Round A: nested-generics regex).
+        let src = "fun <T : Comparable<T>> maxOf(a: T, b: T): T {\n    return if (a > b) a else b\n}\n";
+        let o = outline_source(src, "kotlin");
+        check_ok(&o, src);
+        assert!(!o.fallback, "kotlin must not fall back to generic");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let f = flat.iter().find(|s| s.kind == "fn").expect("fn section");
+        assert!(f.description.contains("maxOf"), "fn name: {:?}", f.description);
+        assert_eq!((f.start_line, f.end_line), (1, 3));
+    }
+
+    #[test]
+    fn rust_impl_with_nested_generics_is_section() {
+        // An `impl` whose type-parameter list itself contains a
+        // generic (`Iterator<Item = String>` — one level of
+        // nesting) must still match the profile (Round A:
+        // nested-generics regex).
+        let src = "impl<I: Iterator<Item = String>> Processor<I> {\n    fn run(&mut self) {}\n}\n";
+        let o = outline_source(src, "rust");
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let imp = flat.iter().find(|s| s.kind == "impl").expect("impl section");
+        assert!(imp.description.contains("Processor"), "impl name: {:?}", imp.description);
+        assert_eq!((imp.start_line, imp.end_line), (1, 3));
+    }
+
+    #[test]
+    fn clojure_ns_does_not_swallow_defns() {
+        // Without `eof_scope`, the `ns` form ends at its own
+        // closing paren and the `defn`s are top-level siblings,
+        // not children swallowed by a whole-file `ns` range
+        // (Round A: clojure namespace fix).
+        let src = fixture("clojure", "sample.clj");
+        let o = outline_source(&src, "clojure");
+        check_ok(&o, &src);
+        let ns = o.sections.iter().find(|s| s.kind == "namespace").expect("ns section");
+        // Starts at L1: the two `;;` header comments fold into the
+        // section (standard comment attachment); ends at L4, its own
+        // closing paren — not at end of file.
+        assert_eq!((ns.start_line, ns.end_line), (1, 4), "ns ends at its closing paren");
+        assert!(
+            !ns.children.iter().any(|c| c.kind == "fn"),
+            "defns must not be children of ns: {:?}",
+            ns.children.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()
+        );
+        let top_fns: Vec<&Section> = o.sections.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(top_fns.len(), 2, "both defns are top-level");
+        assert!(top_fns.iter().all(|s| s.start_line > ns.end_line));
+    }
+
+    #[test]
+    fn powershell_foreach_object_scriptblock_is_section() {
+        // A pipeline into `ForEach-Object { … }` (and its `%`
+        // alias, plus the same-shaped `Where-Object` / `?`) is a
+        // scriptblock section; a bare command name with no block
+        // is not (Round A: powershell scriptblock declaration).
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        for (src, want_kind) in [
+            ("Get-ChildItem -Path . | ForEach-Object {\n    Write-Host $_.Name\n}\n", "foreach-object"),
+            ("Get-ChildItem | % {\n    Write-Host $_.Name\n}\n", "foreach-object"),
+            ("Get-ChildItem | Where-Object {\n    $_.Length -gt 0\n}\n", "where-object"),
+            ("Get-ChildItem | ? {\n    $_.Length -gt 0\n}\n", "where-object"),
+        ] {
+            let o = outline_profile(src, &profile, &opts("powershell"));
+            check_ok(&o, src);
+            let mut flat = Vec::new();
+            flatten(&o.sections, &mut flat);
+            let sb = flat
+                .iter()
+                .find(|s| s.kind == want_kind)
+                .unwrap_or_else(|| panic!("{want_kind} section missing for {src:?}: {:?}", flat.iter().map(|s| s.kind.clone()).collect::<Vec<_>>()));
+            assert_eq!((sb.start_line, sb.end_line), (1, 3), "{src:?}");
+        }
+        // Bare command name with no block: no scriptblock section.
+        let src = "Get-ChildItem | ForEach-Object -Process $handler\n";
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            flat.iter().all(|s| s.kind != "foreach-object"),
+            "bare ForEach-Object without a block must not be a section"
+        );
+    }
+
     // -----------------------------------------------------------------
     // One test per shipped profile: fixture outlines, partition holds,
     // and a language-specific construct is captured.

@@ -38,7 +38,7 @@ name_group = "name"
 
 [[declaration]]
 kind = "impl"
-pattern = '^\s*impl(?:<[^>]*>)?\s+(?P<name>.+?)\s*\{'
+pattern = '^\s*impl(?:<(?:[^<>]|<[^<>]*>)*>)?\s+(?P<name>.+?)\s*\{'
 name_group = "name"
 
 [[declaration]]
