@@ -37,6 +37,17 @@ multiline = true
 kind = "param"
 pattern = '^\s*param\s*\('
 
+# Hashtable assignment: `$var = @{ ... }` (optionally typed, e.g.
+# `[PSCustomObject]@{ ... }`). Without this the multi-line literal
+# is gap code and gets merged into the neighbouring top-level leaf,
+# so its opening line never appears (dsa.ps1 `$DefaultColors = @{`
+# was swallowed into the `$b=...` leaf). The `{` opens the block,
+# so the section spans to the matching `}`.
+[[declaration]]
+kind = "hashtable"
+pattern = '^\s*\$(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\[[^\]]*\]\s*)?@\{'
+name_group = "name"
+
 [[declaration]]
 kind = "switch"
 pattern = '^\s*switch\s+.*\{'
