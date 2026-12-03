@@ -1176,7 +1176,16 @@ fn brace_end(
         let mut zeroed = false;
         let mut opener_after_zero = false;
         for c in lexed.lines[li].clean.chars() {
-            if c == open {
+            if c == open && (seen || all_depth <= 0) {
+                // Before the block opens, a `{` nested inside a bracket
+                // group the declaration opened (e.g. a `[ValidateScript({
+                // ... })]` scriptblock inside PowerShell's `param(...)`)
+                // is not this declaration's block opener — it belongs to
+                // the nested group. Only a `{` at the declaration's own
+                // bracket level opens its block. Once the block is open,
+                // every `{` counts toward depth so the matching close is
+                // found (a nested `if {` must not end the enclosing
+                // function at its own `}`).
                 depth += 1;
                 seen = true;
                 if zeroed {
