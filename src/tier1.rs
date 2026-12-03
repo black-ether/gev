@@ -1145,6 +1145,75 @@ fn strip_string_delims(raw: &str) -> String {
 // Tree building (arena-based, iterative) + gap filling.
 // ---------------------------------------------------------------------
 
+/// Post-pass over the candidate list (document order, after
+/// `walk_tree`, before `build_tree`): a line shared by two siblings
+/// — the earlier sibling ends on the line the later sibling starts
+/// (`}impl S {`) — belongs to the LATER sibling. The earlier
+/// candidate's `end_line` shrinks by one, guarded by "no descendant
+/// of the earlier candidate ends on the shared line" (else the child
+/// would escape the parent); if that guard fails, the later
+/// sibling's `start_line` grows by one instead, guarded
+/// symmetrically by "no descendant of the later sibling starts on
+/// that line". If both guards fail, the tree is left alone and the
+/// existing fallback path handles it. Single-line candidates are
+/// never shrunk or pushed past their own range.
+fn fix_shared_closing_lines(candidates: &mut [Candidate]) {
+    for i in 0..candidates.len() {
+        let Some(j) = ((i + 1)..candidates.len())
+            .find(|&j| candidates[j].parent == candidates[i].parent)
+        else {
+            continue;
+        };
+        let shared = candidates[i].end_line;
+        if candidates[j].start_line != shared {
+            continue;
+        }
+        let shrinkable = candidates[i].end_line > candidates[i].start_line
+            && !has_descendant_ending_on(candidates, i, shared);
+        if shrinkable {
+            candidates[i].end_line -= 1;
+        } else if candidates[j].end_line > candidates[j].start_line
+            && !has_descendant_starting_on(candidates, j, shared)
+        {
+            candidates[j].start_line += 1;
+        }
+        // else: leave alone; the fallback path handles it.
+    }
+}
+
+/// True when some descendant of `anc` (via parent links) ends on
+/// `line`.
+fn has_descendant_ending_on(candidates: &[Candidate], anc: usize, line: usize) -> bool {
+    has_descendant_matching(candidates, anc, |c| c.end_line == line)
+}
+
+/// True when some descendant of `anc` starts on `line`.
+fn has_descendant_starting_on(candidates: &[Candidate], anc: usize, line: usize) -> bool {
+    has_descendant_matching(candidates, anc, |c| c.start_line == line)
+}
+
+fn has_descendant_matching(
+    candidates: &[Candidate],
+    anc: usize,
+    pred: impl Fn(&Candidate) -> bool,
+) -> bool {
+    candidates.iter().enumerate().any(|(d, c)| {
+        d != anc && pred(c) && is_descendant_of(candidates, d, anc)
+    })
+}
+
+/// True when candidate `d` has `anc` in its parent chain.
+fn is_descendant_of(candidates: &[Candidate], d: usize, anc: usize) -> bool {
+    let mut p = candidates[d].parent;
+    while let Some(x) = p {
+        if x == anc {
+            return true;
+        }
+        p = candidates[x].parent;
+    }
+    false
+}
+
 /// Build the nested section tree from the candidate list (which is
 /// in DFS pre-order: parents precede children). Arena-based so deep
 /// nesting needs no recursion.
@@ -1705,10 +1774,14 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
     if share > opts.error_share_fallback {
         return fallback("error-share", err_lines);
     }
-    let walk = crate::timing::span("t1-walk", || walk_tree(tree.root_node(), &opts.lang, source));
+    let mut walk = crate::timing::span("t1-walk", || walk_tree(tree.root_node(), &opts.lang, source));
     if walk.candidates.is_empty() {
         return fallback("no-sections", err_lines);
     }
+    // A line shared by two siblings belongs to the later sibling
+    // (see `fix_shared_closing_lines`); without this, `}impl S {`
+    // yields overlapping siblings and fails verification.
+    fix_shared_closing_lines(&mut walk.candidates);
     let mut sections = crate::timing::span("t1-build", || {
         let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, opts.standalone_comments, opts.show_comments);
         sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.comments, &walk.string_spans);
@@ -2338,6 +2411,45 @@ mod tests {
         // Parts tile the fn exactly, within the size cap.
         assert_eq!(parts[3].end_line, 162);
         assert!(parts.iter().all(|p| p.line_count() <= 50));
+    }
+
+    // -----------------------------------------------------------------
+    // Round B: shared closing line (ASSUMPTIONS item 111).
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn shared_closing_line_belongs_to_next_sibling() {
+        // The pre-existing tier1 property seed (ASSUMPTIONS item
+        // 89): when `}` and `impl` share one line, the struct and
+        // the impl overlap on that line. The shared line belongs to
+        // the later sibling: struct L1-2, impl L3-7, `fn new` still
+        // nested under the impl.
+        let src = "struct S {\n    f: i32,\n}impl S {\n    fn new() -> Self {\n        Self { f: 0 }\n    }\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let strukt = flat.iter().find(|s| s.kind == "struct").expect("struct");
+        assert_eq!((strukt.start_line, strukt.end_line), (1, 2));
+        let imp = flat.iter().find(|s| s.kind == "impl").expect("impl");
+        assert_eq!((imp.start_line, imp.end_line), (3, 7));
+        let f = flat.iter().find(|s| s.description == "fn new() -> Self {").expect("fn new");
+        assert_eq!((f.start_line, f.end_line), (4, 6));
+        assert!(
+            imp.children.iter().any(|c| c.description == "fn new() -> Self {"),
+            "fn new must stay nested under the impl"
+        );
+        // And the proptest seed's own spelling (a newline between
+        // `}impl` and ` S {`) also verifies.
+        let src = "struct S {\n    f: i32,\n}impl\n S {\n    fn new() -> Self {\n        Self { f: 0 }\n    }\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let strukt = flat.iter().find(|s| s.kind == "struct").expect("struct");
+        assert_eq!((strukt.start_line, strukt.end_line), (1, 2));
+        let imp = flat.iter().find(|s| s.kind == "impl").expect("impl");
+        assert_eq!((imp.start_line, imp.end_line), (3, 8));
     }
 
     // -----------------------------------------------------------------
