@@ -541,6 +541,86 @@ fn is_wrapper_kind(kind: &str) -> bool {
     kind.contains("decorat") || kind.contains("template") || kind.contains("export") || kind.contains("declar")
 }
 
+/// Node kinds that become synthetic wrapper parents when they sit
+/// between a qualifying section and its qualifying ancestor, so the
+/// structural tree is faithful (children nest under the wrapper,
+/// not the grandparent). Control-flow statements and expressions,
+/// object/table literals, calls, and closures. A wrapper must span
+/// at least two lines: a single-line node cannot parent a
+/// multi-line section, so it never serves the parentage purpose.
+/// NOT included, deliberately:
+/// * `assignment_expression` — the assigned function's own
+///   description already carries the assignment text, and a
+///   wrapper starting on the same line would duplicate it in the
+///   compressed display;
+/// * body containers (`block`, `statement_block`, `class_body`,
+///   `declaration_list`, …) — transparent, the enclosing section
+///   is the parent;
+/// * `is_wrapper_kind` nodes (decorators/templates/exports) —
+///   the pending-range mechanism owns them.
+fn is_structural_wrapper_kind(kind: &str) -> bool {
+    matches!(kind,
+        // Control flow — statement forms.
+        "if_statement" | "else_clause" | "elseif_clause" | "elif_clause"
+        | "for_statement" | "for_in_statement" | "for_of_statement" | "foreach_statement"
+        | "while_statement" | "do_statement" | "switch_statement"
+        | "try_statement" | "catch_clause" | "finally_clause"
+        | "with_statement" | "unless_statement" | "until_statement"
+        | "select_statement"
+        // Control flow — expression forms (Rust et al.).
+        | "if_expression" | "match_expression" | "loop_expression"
+        | "for_expression" | "while_expression" | "do_expression" | "try_expression"
+        // Control flow — bare keywords (Ruby et al.).
+        | "if" | "unless" | "while" | "until" | "for" | "begin" | "case"
+        | "rescue_clause" | "ensure_clause"
+        // Object literals / tables / composite literals / arrays.
+        | "object" | "object_literal" | "table_constructor" | "struct_expression"
+        | "composite_literal" | "array" | "array_literal"
+        // Calls.
+        | "call_expression" | "function_call" | "method_invocation"
+        // Closures (function-like but not in the anonymous-fn list).
+        | "closure_expression" | "lambda_expression"
+    )
+}
+
+/// Display kind for a structural wrapper: the short label used in
+/// outlines (`if_statement` -> `if`, `call_expression` -> `call`).
+/// Falls back to [`kind_label`] for kinds not listed here.
+fn wrapper_kind_label(kind: &str) -> String {
+    match kind {
+        "if_statement" | "if_expression" | "if" => "if".to_string(),
+        "else_clause" => "else".to_string(),
+        "elseif_clause" | "elif_clause" => "elseif".to_string(),
+        "for_statement" | "for_expression" | "for" | "for_in_statement" | "for_of_statement"
+        | "foreach_statement" => "for".to_string(),
+        "while_statement" | "while_expression" | "while" => "while".to_string(),
+        "do_statement" | "do_expression" => "do".to_string(),
+        "switch_statement" => "switch".to_string(),
+        "match_expression" => "match".to_string(),
+        "loop_expression" => "loop".to_string(),
+        "try_statement" | "try_expression" => "try".to_string(),
+        "catch_clause" => "catch".to_string(),
+        "finally_clause" => "finally".to_string(),
+        "with_statement" => "with".to_string(),
+        "unless_statement" | "unless" => "unless".to_string(),
+        "until_statement" | "until" => "until".to_string(),
+        "select_statement" => "select".to_string(),
+        "begin" => "begin".to_string(),
+        "case" => "case".to_string(),
+        "rescue_clause" => "rescue".to_string(),
+        "ensure_clause" => "ensure".to_string(),
+        "object" | "object_literal" => "object".to_string(),
+        "table_constructor" => "table".to_string(),
+        "struct_expression" => "struct".to_string(),
+        "composite_literal" => "composite".to_string(),
+        "array" | "array_literal" => "array".to_string(),
+        "call_expression" | "function_call" | "method_invocation" => "call".to_string(),
+        "closure_expression" => "closure".to_string(),
+        "lambda_expression" => "lambda".to_string(),
+        other => kind_label(other),
+    }
+}
+
 /// Kind label for a section: strip a declaration suffix, then map
 /// the stem to the short label used in outlines (`function` -> `fn`).
 fn kind_label(kind: &str) -> String {
@@ -624,6 +704,10 @@ struct Candidate<'a> {
     end_line: usize,
     /// Line the description is taken from (the name node's line).
     desc_line: usize,
+    /// True for a synthetic wrapper parent (a structural node such
+    /// as `if_statement` / `object` / `call_expression` that is not
+    /// itself a section but parents qualifying descendants).
+    is_wrapper: bool,
 }
 
 /// Data for a node that qualifies as a section (generic policy or
@@ -1046,24 +1130,56 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
                     start_line: start,
                     end_line: end,
                     desc_line: name_node.start_position().row + 1,
+                    is_wrapper: false,
                 });
                 (None, Some(idx))
             }
             None => {
-                let pending = if node != root
-                    && is_wrapper_kind(kind)
-                    && wrapper_child(&node, lang, &name_fields, &body_fields, source, &ancestors, 0).is_some()
+                // Structural wrapper: a named, multi-line node of
+                // a wrapper kind becomes a synthetic wrapper
+                // parent, so qualifying descendants nest under it
+                // instead of promoting to the grandparent (Round D:
+                // JS `if` branches, object literals, callbacks).
+                // The wrapper consumes any pending range (as a
+                // qualifying node would) and parents the subtree.
+                if node != root
+                    && node.is_named()
+                    && is_structural_wrapper_kind(kind)
+                    && node.start_position().row != node.end_position().row
                 {
-                    let ws = node.start_position().row + 1;
-                    let we = node_end_line(&node);
-                    Some(match pending {
-                        Some((ps, pe)) => (ps.min(ws), pe.max(we)),
-                        None => (ws, we),
-                    })
+                    let mut start = node.start_position().row + 1;
+                    let mut end = node_end_line(&node);
+                    if let Some((ps, pe)) = pending {
+                        start = start.min(ps);
+                        end = end.max(pe);
+                    }
+                    let idx = walk.candidates.len();
+                    walk.candidates.push(Candidate {
+                        node,
+                        parent,
+                        kind: wrapper_kind_label(kind),
+                        start_line: start,
+                        end_line: end,
+                        desc_line: node.start_position().row + 1,
+                        is_wrapper: true,
+                    });
+                    (None, Some(idx))
                 } else {
-                    pending
-                };
-                (pending, parent)
+                    let pending = if node != root
+                        && is_wrapper_kind(kind)
+                        && wrapper_child(&node, lang, &name_fields, &body_fields, source, &ancestors, 0).is_some()
+                    {
+                        let ws = node.start_position().row + 1;
+                        let we = node_end_line(&node);
+                        Some(match pending {
+                            Some((ps, pe)) => (ps.min(ws), pe.max(we)),
+                            None => (ws, we),
+                        })
+                    } else {
+                        pending
+                    };
+                    (pending, parent)
+                }
             }
         };
         // Descend (children pushed in reverse for document order).
@@ -1422,6 +1538,29 @@ fn build_tree(
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
         let mut section = Section::new(&c.kind, &desc, c.start_line, c.end_line);
+        // A wrapper parent is synthetic scaffolding, not a
+        // declaration; its children record the skipped wrapper
+        // kinds (outermost first) so the promotion is visible in
+        // the model and in JSON without walking the tree.
+        if c.is_wrapper {
+            section.synthetic = true;
+        }
+        // `skipped`: the kind labels of the wrapper ancestors
+        // between this candidate and its nearest non-wrapper
+        // ancestor (exclusive), outermost first. Parents precede
+        // children in the candidate list, so the walk-up is safe.
+        let mut skipped: Vec<String> = Vec::new();
+        let mut up = c.parent;
+        while let Some(p) = up {
+            let pc = &candidates[p];
+            if !pc.is_wrapper {
+                break;
+            }
+            skipped.push(pc.kind.clone());
+            up = pc.parent;
+        }
+        skipped.reverse();
+        section.skipped = skipped;
         let (comment, range_start) = attach_comment(c, comments, source, lines, lang, standalone_comments, show_comments);
         section.comment = comment;
         if let Some(first) = range_start {
@@ -3342,6 +3481,254 @@ mod tests {
             "single-line arrow must not be an fn section: {flat:?}"
         );
     }
+
+    #[test]
+    fn js_if_branch_functions_nest_under_branch_wrappers() {
+        // P3-1 (fs.js): `splitRoot` / `nextPart` appear twice at
+        // top level, identical and context-free, because the `if` /
+        // `else` wrappers are dropped and the branch bodies promote.
+        // Round D: the branches are synthetic wrapper parents, so
+        // each branch's function nests under its own branch.
+        let js = "let splitRoot;\nif (isWindows) {\n  splitRoot = function splitRoot(str) {\n    return str;\n  };\n} else {\n  splitRoot = function splitRoot(str) {\n    return str;\n  };\n}\n";
+        let o = outline_treesitter(js, &opts("javascript"));
+        check_ok(&o, js);
+        assert!(
+            !o.sections.iter().any(|s| s.kind == "fn"),
+            "splitRoot must not promote to top level: {:?}",
+            o.sections
+                .iter()
+                .map(|s| (s.kind.clone(), s.description.clone()))
+                .collect::<Vec<_>>()
+        );
+        let ifw = o
+            .sections
+            .iter()
+            .find(|s| s.kind == "if")
+            .expect("top-level if wrapper");
+        assert!(ifw.synthetic, "if wrapper is synthetic");
+        assert_eq!((ifw.start_line, ifw.end_line), (2, 10));
+        let win = ifw
+            .children
+            .iter()
+            .find(|s| s.kind == "fn")
+            .expect("windows splitRoot");
+        assert_eq!((win.start_line, win.end_line), (3, 5));
+        assert_eq!(win.skipped, vec!["if".to_string()]);
+        let elsew = ifw
+            .children
+            .iter()
+            .find(|s| s.kind == "else")
+            .expect("else wrapper");
+        assert!(elsew.synthetic, "else wrapper is synthetic");
+        assert_eq!((elsew.start_line, elsew.end_line), (6, 10));
+        let posix = elsew
+            .children
+            .iter()
+            .find(|s| s.kind == "fn")
+            .expect("posix splitRoot");
+        assert_eq!((posix.start_line, posix.end_line), (7, 9));
+        assert_eq!(posix.skipped, vec!["if".to_string(), "else".to_string()]);
+        // Exactly one splitRoot per branch, distinct parents.
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let roots: Vec<&&Section> = flat.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(roots.len(), 2, "exactly two splitRoot sections: {roots:?}");
+    }
+
+    #[test]
+    fn js_object_literal_members_nest_under_object() {
+        // P3-2 (fs.js `module.exports = fs = { … }`): getters and
+        // setters inside the object literal promote to top level.
+        // Round D: the object literal is a synthetic wrapper parent.
+        let js = "module.exports = fs = {\n  get ReadStream() {\n    return null;\n  },\n  set ReadStream(val) {\n  },\n};\n";
+        let o = outline_treesitter(js, &opts("javascript"));
+        check_ok(&o, js);
+        assert!(
+            !o.sections.iter().any(|s| s.kind == "method"),
+            "getters/setters must not promote to top level: {:?}",
+            o.sections
+                .iter()
+                .map(|s| (s.kind.clone(), s.description.clone()))
+                .collect::<Vec<_>>()
+        );
+        let obj = o
+            .sections
+            .iter()
+            .find(|s| s.kind == "object")
+            .expect("object wrapper");
+        assert!(obj.synthetic, "object wrapper is synthetic");
+        assert_eq!((obj.start_line, obj.end_line), (1, 7));
+        assert_eq!(obj.children.len(), 2, "both accessors nest under the object");
+        assert!(obj.children.iter().all(|c| c.kind == "method"));
+        assert!(
+            obj.children.iter().all(|c| c.skipped == vec!["object".to_string()]),
+            "accessors record the skipped object: {:?}",
+            obj.children.iter().map(|c| c.skipped.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn js_object_define_properties_pairs_nest() {
+        // os.js finding #7: `EOL: {` / `devNull: {` — members of
+        // the object literal passed to `ObjectDefineProperties` —
+        // promote to top level (as `code` gap leaves). Round D:
+        // the call and the object literal are synthetic wrappers,
+        // so the pairs nest under them instead.
+        let js = "ObjectDefineProperties(module.exports, {\n  EOL: {\n    __proto__: null,\n    value: '\\n',\n  },\n\n  devNull: {\n    __proto__: null,\n    value: '/dev/null',\n  },\n});\n";
+        let o = outline_treesitter(js, &opts("javascript"));
+        check_ok(&o, js);
+        // The pairs must not be top-level sections (they were
+        // `code` gap leaves); they nest under the call/object.
+        assert!(
+            !o.sections.iter().any(|s| s.description.starts_with("EOL:")),
+            "EOL must not be a top-level section: {:?}",
+            o.sections.iter().map(|s| s.description.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            !o.sections.iter().any(|s| s.description.starts_with("devNull:")),
+            "devNull must not be a top-level section"
+        );
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let call = o
+            .sections
+            .iter()
+            .find(|s| s.kind == "call")
+            .expect("call wrapper");
+        assert!(call.synthetic, "call wrapper is synthetic");
+        assert_eq!((call.start_line, call.end_line), (1, 11));
+        let obj = call
+            .children
+            .iter()
+            .find(|s| s.kind == "object")
+            .expect("object wrapper under the call");
+        assert!(obj.synthetic, "object wrapper is synthetic");
+        let eol = obj
+            .children
+            .iter()
+            .find(|s| s.description.starts_with("EOL:"))
+            .expect("EOL nests under the object");
+        assert!(eol.synthetic && eol.kind == "object", "EOL is an object wrapper");
+        assert_eq!((eol.start_line, eol.end_line), (2, 5));
+        let dev = obj
+            .children
+            .iter()
+            .find(|s| s.description.starts_with("devNull:"))
+            .expect("devNull nests under the object");
+        assert!(dev.synthetic && dev.kind == "object", "devNull is an object wrapper");
+        assert_eq!((dev.start_line, dev.end_line), (7, 10));
+    }
+
+    #[test]
+    fn lua_anonymous_functions_nest_without_parameter_sections() {
+        // P3-4 (quicksort.lua): the outer anonymous function
+        // contains the inner one, `quicksort` nests inside that,
+        // and the parameter comments never become top-level
+        // sections. (Already true after Round C; this locks it in
+        // while wrappers land around it.)
+        let lua = "return function(choose_pivot)\n\tchoose_pivot = choose_pivot or math.random\n\treturn function(list, less_than)\n\t\tless_than = less_than or function(a, b)\n\t\t\treturn a < b\n\t\tend\n\t\tlocal function quicksort(from, to)\n\t\t\tif from >= to then\n\t\t\t\treturn\n\t\t\tend\n\t\tend\n\t\tquicksort(1, #list)\n\tend\nend\n";
+        let o = outline_treesitter(lua, &opts("lua"));
+        check_ok(&o, lua);
+        assert_eq!(o.sections.len(), 1, "only the outer function at top level: {:?}", o.sections.iter().map(|s| s.description.clone()).collect::<Vec<_>>());
+        let outer = &o.sections[0];
+        assert_eq!(outer.kind, "fn");
+        let inner = outer
+            .children
+            .iter()
+            .find(|s| s.kind == "fn" && s.description.contains("return function(list"))
+            .expect("inner fn");
+        let qs = inner
+            .children
+            .iter()
+            .find(|s| s.description.contains("quicksort"))
+            .expect("quicksort nested under inner");
+        assert_eq!(qs.kind, "fn");
+        // No gap leaf anywhere: the whole file is functions, so a
+        // parameter comment must never tile into a `code` section.
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            !flat.iter().any(|s| s.kind == "code"),
+            "no parameter/code section anywhere: {:?}",
+            flat.iter().map(|s| (s.kind.clone(), s.description.clone())).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn control_flow_wrappers_appear_in_function_bodies() {
+        // R17: function bodies contain `for` / `while` / `if`
+        // blocks but rrg showed no depth-2 children (d2 output
+        // identical to d1). Round D: the control-flow nodes are
+        // synthetic wrapper parents, so the bodies gain wrapper
+        // children — while `-d1` (the top-level section list) is
+        // unchanged: no wrapper ever promotes to top level.
+        // TypeScript: nested for/if.
+        let ts = "export const bubbleSort = (arr: number[]): number[] => {\n  for (let i = 0; i < arr.length; i++) {\n    for (let j = 0; j < arr.length - 1; j++) {\n      if (arr[j] > arr[j + 1]) {\n        const temp: number = arr[j];\n        arr[j] = arr[j + 1];\n        arr[j + 1] = temp;\n      }\n    }\n  }\n  return arr;\n};\n";
+        let o = outline_treesitter(ts, &opts("typescript"));
+        check_ok(&o, ts);
+        assert_eq!(o.sections.len(), 1, "d1 unchanged: only bubbleSort at top level");
+        let f = &o.sections[0];
+        assert_eq!(f.kind, "fn");
+        let for1 = f
+            .children
+            .iter()
+            .find(|s| s.kind == "for")
+            .expect("outer for wrapper");
+        assert!(for1.synthetic, "for wrapper is synthetic");
+        let for2 = for1
+            .children
+            .iter()
+            .find(|s| s.kind == "for")
+            .expect("inner for wrapper");
+        let ifw = for2
+            .children
+            .iter()
+            .find(|s| s.kind == "if")
+            .expect("if wrapper");
+        assert!(ifw.synthetic && ifw.children.is_empty(), "if wrapper is a childless leaf");
+        // Julia is profile-only (no tree-sitter grammar is linked:
+        // `language_for("julia")` is `None`), so tier-1 wrappers
+        // cannot apply to it. The Julia R17 case — `quick_sort.jl`
+        // through tier 2 — needs profile control-flow declarations
+        // or tier-2 wrapper support, which is out of Round D scope;
+        // it is recorded as a remaining limitation (see
+        // ASSUMPTIONS.md). The tier-1 languages below cover the
+        // mechanism.
+        // PHP: if/foreach.
+        let php = "<?php\nfunction quickSort(array $input): array\n{\n    if ($input === []) {\n        return [];\n    }\n    foreach ($input as $value) {\n        $value <= 1 ? $a[] = $value : $b[] = $value;\n    }\n    return $input;\n}\n";
+        let o = outline_treesitter(php, &opts("php"));
+        check_ok(&o, php);
+        assert!(
+            !o.sections.iter().any(|s| s.synthetic && s.kind != "code"),
+            "no synthetic wrapper at top level: {:?}",
+            o.sections.iter().map(|s| (s.kind.clone(), s.synthetic)).collect::<Vec<_>>()
+        );
+        let f = o
+            .sections
+            .iter()
+            .find(|s| s.kind == "fn")
+            .expect("quickSort fn");
+        assert!(
+            f.children.iter().any(|s| s.kind == "if" && s.synthetic),
+            "if wrapper under quickSort"
+        );
+        assert!(
+            f.children.iter().any(|s| s.kind == "for" && s.synthetic),
+            "foreach wrapper (kind for) under quickSort: {:?}",
+            f.children.iter().map(|s| (s.kind.clone(), s.synthetic)).collect::<Vec<_>>()
+        );
+        // C++: if.
+        let cpp = "void mergeSort(int *arr, int l, int r) {\n    if (l < r) {\n        int m = l + (r - l) / 2;\n        mergeSort(arr, l, m);\n    }\n}\n";
+        let o = outline_treesitter(cpp, &opts("cpp"));
+        check_ok(&o, cpp);
+        assert_eq!(o.sections.len(), 1, "d1 unchanged: only mergeSort at top level");
+        let f = &o.sections[0];
+        assert!(
+            f.children.iter().any(|s| s.kind == "if" && s.synthetic),
+            "if wrapper under mergeSort"
+        );
+    }
+
 }
 
 

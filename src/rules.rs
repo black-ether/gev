@@ -374,6 +374,14 @@ fn split_sections(
                 );
                 let mut part = Section::new(&format!("part {k}/{n}"), &desc, cur, end);
                 part.synthetic = true;
+                // Split parts sit at the leaf's structural position,
+                // so they keep its skipped wrappers; when the split
+                // leaf is itself a wrapper, the parts record it too
+                // (their parent is the wrapper).
+                part.skipped = s.skipped.clone();
+                if s.synthetic && is_wrapper_label(&s.kind) {
+                    part.skipped.push(s.kind.clone());
+                }
                 parts.push(part);
                 cur = end + 1;
                 remaining_parts -= 1;
@@ -386,6 +394,22 @@ fn split_sections(
             stack.push(&mut s.children);
         }
     }
+}
+
+/// Kind labels of synthetic wrapper parents (the labels
+/// `tier1::wrapper_kind_label` produces). A synthetic section with
+/// one of these kinds is a wrapper, not a declaration: a real
+/// section with the same label (an Elixir `call` def, a `struct`
+/// definition) is never synthetic, so the flag distinguishes them.
+/// Used when split parts inherit their parent's `skipped` record.
+fn is_wrapper_label(kind: &str) -> bool {
+    matches!(
+        kind,
+        "if" | "else" | "elseif" | "for" | "while" | "do" | "switch" | "match" | "loop"
+            | "try" | "catch" | "finally" | "with" | "unless" | "until" | "select"
+            | "begin" | "case" | "rescue" | "ensure" | "object" | "table" | "struct"
+            | "composite" | "array" | "call" | "closure" | "lambda"
+    )
 }
 
 /// Comment-ness of each line in `[start, end]` (1-based inclusive),

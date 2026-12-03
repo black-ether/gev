@@ -6,7 +6,7 @@ sample.py
 ├── MAX_ITEMS = 100                                               L13
 ├── class Parser:                                                 L16
 ├── def main( … )                                                 L33
-├── if __name__ == "__main__":                                    L43-44
+├── if __name__ == "__main__":                                    L43
 ├── def logged( … )                                               L47
 ├── def greet( … )                                                L52
 └── class Greeter:                                                L58

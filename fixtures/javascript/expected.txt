@@ -3,5 +3,6 @@ L1-5   | import { readFile } from "node:fs";
 L7-26  | export class Parser {
 L12-15 |   constructor(src) {
 L17-25 |   nextToken() {
+L21-23 |     if (this.pos >= this.src.length) {
 L28-31 | const double = (n) => {
 L33-37 | export function main() {

@@ -6,7 +6,9 @@ L11    |   pos: usize,
 L14-31 | impl Parser {
 L16-19 |   pub fn new(src: String) -> Self {
 L21-30 |   pub fn next_token(&mut self) -> Option<String> {
+L22-24 |     if self.pos >= self.src.len() {
 L33-40 | fn main() {
+L36-38 |   while let Some(tok) = p.next_token() {
 L42-46 | pub trait Parsable {
 L44-45 |   fn parse(&mut self) -> Option<String>;
 L48-52 | impl Parsable for Parser {

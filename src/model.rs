@@ -92,6 +92,16 @@ pub struct Section {
     /// synthetic but not gaps.
     #[serde(skip)]
     pub gap: bool,
+    /// Kind labels of the synthetic-wrapper ancestors between this
+    /// section and its nearest non-wrapper ancestor, outermost
+    /// first (e.g. `["if", "else"]` for a function in the `else`
+    /// branch of a top-level `if`). Empty for ordinary sections.
+    /// The wrapper ancestors themselves are real nodes in the
+    /// tree (see `is_wrapper_link`); this records the promotion
+    /// so JSON consumers see it without walking the tree.
+    /// Omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
     /// Number of descendants hidden when this section is folded at the
     /// requested depth. Computed at render time, not stored by producers.
     #[serde(skip)]
@@ -110,8 +120,33 @@ impl Section {
             members: Vec::new(),
             synthetic: false,
             gap: false,
+            skipped: Vec::new(),
             hidden_descendants: 0,
         }
+    }
+
+    /// True when this section is a collapsible wrapper link: a
+    /// synthetic wrapper, or a tier-3 structural grouping header
+    /// (`code`/`text`), with exactly one child. Renderers fold
+    /// such a node into its child — the child's displayed
+    /// description is prefixed with the wrapper chain joined by
+    /// ` › ` — instead of showing it as its own line. A real
+    /// declaration (`fn`, `class`, …) never collapses, however
+    /// few children it has: it always keeps its own line, so a
+    /// function body gaining wrapper children does not change
+    /// `-d1` output. See ASSUMPTIONS.md (Round D).
+    pub fn is_wrapper_link(&self) -> bool {
+        if self.children.len() != 1 {
+            return false;
+        }
+        // Tier-1 synthetic wrappers (`if`/`object`/`call`/…)
+        // and tier-3 grouping headers are structural scaffolding;
+        // a single-child chain of them carries no branching
+        // information, so joining it loses nothing. Gap leaves,
+        // split parts and merged groups are childless, so they
+        // never match; a `code`/`text` section with a child is a
+        // tier-3 header (no tier-1/2 declaration uses those kinds).
+        self.synthetic || matches!(self.kind.as_str(), "code" | "text")
     }
 
     /// Number of lines this section spans (inclusive).

@@ -4,4 +4,5 @@ L4     | namespace Sample;
 L6-26  | class Parser {
 L13-15 |   public function __construct(string $src) {
 L17-25 |   public function nextToken(): ?string {
+L21-23 |     if ($this->pos >= strlen($this->src)) {
 L28-31 | function double(int $n): int {

@@ -6,4 +6,5 @@ L12    |   src string
 L13    |   pos int
 L16-19 | func NewParser(src string) *Parser {
 L21-29 | func (p *Parser) NextToken() string {
+L23-25 |   if p.pos >= len(p.src) {
 L31-34 | func main() {
