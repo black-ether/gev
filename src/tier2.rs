@@ -2992,6 +2992,44 @@ pattern = '^\s*\}\s*else\s*\{'
         );
     }
 
+    #[test]
+    fn powershell_scriptblock_if_nests_at_depth_three() {
+        // Round D task 5 (verify-holds): the asd.ps1 L296 `if`
+        // is depth 3 — under its ForEach-Object scriptblock,
+        // itself under the outer `if`. Tier-2 nesting is
+        // range-containment, so the chain must hold.
+        let src = "if ($targetPath) {\n    Get-ChildItem -Path $targetPath | ForEach-Object {\n        if ($_.Name -eq \"x\") {\n            Write-Host $_.Name\n        }\n    }\n}\n";
+        let o = outline_source(src, "powershell");
+        check_ok(&o, src);
+        assert_eq!(o.sections.len(), 1, "one top-level if");
+        let outer = &o.sections[0];
+        assert_eq!(outer.kind, "if");
+        assert_eq!((outer.start_line, outer.end_line), (1, 7));
+        let sb = outer.children.iter().find(|s| s.kind == "foreach-object").expect("scriptblock child");
+        assert_eq!((sb.start_line, sb.end_line), (2, 6));
+        let inner = sb.children.iter().find(|s| s.kind == "if").expect("inner if at depth 3");
+        assert_eq!((inner.start_line, inner.end_line), (3, 5));
+    }
+
+    #[test]
+    fn kotlin_partition_body_under_partition() {
+        // Round D (verify-holds): the QuickSort.kt `partition`
+        // body (while/if with a blank line inside) stays inside
+        // the `partition` fn — no body section leaks to top
+        // level. The KDoc case is fixed via the Round A regex;
+        // tier 3 does not own this path.
+        let src = "fun partition(arr: IntArray, low: Int, high: Int): Int {\n    val pivot = arr[high]\n    var i = low - 1\n\n    var j = low\n    while (j < high) {\n        if (arr[j] < pivot) {\n            i++\n            swap(arr, i, j)\n        }\n        j++\n    }\n    swap(arr, i + 1, high)\n    return i + 1\n}\n";
+        let o = outline_source(src, "kotlin");
+        check_ok(&o, src);
+        assert!(!o.fallback, "kotlin must not fall back to generic");
+        assert_eq!(o.sections.len(), 1, "partition is the only top-level section");
+        let f = &o.sections[0];
+        assert_eq!(f.kind, "fn");
+        assert!(f.description.contains("partition"), "fn name: {:?}", f.description);
+        assert_eq!((f.start_line, f.end_line), (1, 15), "partition spans its whole body");
+        assert!(f.children.is_empty(), "no control-flow child sections in the profile");
+    }
+
     // -----------------------------------------------------------------
     // One test per shipped profile: fixture outlines, partition holds,
     // and a language-specific construct is captured.
