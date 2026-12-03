@@ -1825,6 +1825,29 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexe
     let mut section = Section::new(&kind, &desc, start, end);
     section.synthetic = synthetic;
     section.gap = gap;
+    // Members: one entry per declaration-like line in the run, so
+    // the grouped lines are recoverable (Round C): every non-blank
+    // line that is not a folded-in comment line (in
+    // comments-dropped mode a comment line never describes the
+    // leaf, per the description search above) and not a shebang
+    // line. A comment line kept in show-comments mode is a member
+    // with kind "comment".
+    section.members = (start..=end)
+        .filter(|&n| {
+            !is_blank(&lines[n - 1])
+                && !lines[n - 1].trim_start().starts_with("#!")
+                && (show_comments || !gap_comment_line(n, lines, lang, lexed, profile))
+        })
+        .map(|n| crate::model::Member {
+            line: n,
+            text: normalize_ws(&lines[n - 1]),
+            kind: if gap_comment_line(n, lines, lang, lexed, profile) {
+                "comment".to_string()
+            } else {
+                kind.clone()
+            },
+        })
+        .collect();
     section
 }
 
@@ -2854,6 +2877,27 @@ pattern = '^\s*\}\s*else\s*\{'
         let f = flat.iter().find(|s| s.kind == "fn").expect("fn section");
         assert!(!f.gap, "real fn must have gap=false");
         assert!(!f.synthetic, "real fn must have synthetic=false");
+    }
+
+    #[test]
+    fn gap_leaf_lists_one_member_per_line() {
+        // Round C: a gap leaf records one member per
+        // declaration-like line in its run, so the grouped lines
+        // are recoverable.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "$x = 1\n$y = 2\n\nfunction Get-Thing {\n    return $x\n}\n";
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let code = flat.iter().find(|s| s.kind == "code" && s.start_line == 1).expect("code gap leaf");
+        assert_eq!((code.start_line, code.end_line), (1, 2));
+        assert_eq!(code.members.len(), 2);
+        assert_eq!(code.members[0].line, 1);
+        assert_eq!(code.members[0].text, "$x = 1");
+        assert_eq!(code.members[0].kind, "code");
+        assert_eq!(code.members[1].line, 2);
+        assert_eq!(code.members[1].text, "$y = 2");
     }
 
     #[test]

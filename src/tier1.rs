@@ -1557,6 +1557,21 @@ fn fill_top_level(
             .unwrap_or_default();
         let mut section = Section::new("imports", &desc, *s, *e);
         section.synthetic = true;
+        // Members: one entry per import node in the group, so the
+        // grouped imports are recoverable beyond the group's first
+        // line (Round C).
+        section.members = top_imports
+            .iter()
+            .filter(|(is, _)| *is >= *s && *is <= *e)
+            .map(|(is, _)| crate::model::Member {
+                line: *is,
+                text: lines
+                    .get(*is - 1)
+                    .map(|l| normalize_ws(l))
+                    .unwrap_or_default(),
+                kind: "import".to_string(),
+            })
+            .collect();
         sections.push(section);
     }
     sections.sort_by_key(|s| s.start_line);
@@ -1868,6 +1883,29 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[
     let mut section = Section::new(&kind, &desc, start, end);
     section.synthetic = synthetic;
     section.gap = gap;
+    // Members: one entry per declaration-like line in the run, so
+    // the grouped lines are recoverable (Round C): every non-blank
+    // line that is not a folded-in comment line (in
+    // comments-dropped mode a comment line never describes the
+    // leaf, per the description search above) and not a shebang
+    // line. A comment line kept in show-comments mode is a member
+    // with kind "comment".
+    section.members = (start..=end)
+        .filter(|&n| {
+            !is_blank(&lines[n - 1])
+                && !lines[n - 1].trim_start().starts_with("#!")
+                && (show_comments || !gap_comment_line(n, lines, lang, comments))
+        })
+        .map(|n| crate::model::Member {
+            line: n,
+            text: normalize_ws(&lines[n - 1]),
+            kind: if gap_comment_line(n, lines, lang, comments) {
+                "comment".to_string()
+            } else {
+                kind.clone()
+            },
+        })
+        .collect();
     section
 }
 
@@ -3185,6 +3223,48 @@ mod tests {
             .collect();
         assert_eq!(gs.len(), 1, "nested g clauses are one section: {flat:?}");
         assert_eq!((gs[0].start_line, gs[0].end_line), (3, 6));
+    }
+
+    #[test]
+    fn imports_group_lists_each_member() {
+        // Round C: an `imports` group records each import node as
+        // a member, so the grouped imports are recoverable beyond
+        // the group's first line.
+        let py = "import os\nimport sys\nfrom collections import defaultdict\n\ndef f():\n    pass\n";
+        let o = outline_treesitter(py, &opts("python"));
+        check_ok(&o, py);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let imports = flat.iter().find(|s| s.kind == "imports").expect("imports group");
+        assert_eq!((imports.start_line, imports.end_line), (1, 3));
+        assert_eq!(imports.members.len(), 3);
+        assert_eq!(imports.members[0].line, 1);
+        assert_eq!(imports.members[0].text, "import os");
+        assert_eq!(imports.members[0].kind, "import");
+        assert_eq!(imports.members[1].line, 2);
+        assert_eq!(imports.members[1].text, "import sys");
+        assert_eq!(imports.members[2].line, 3);
+        assert_eq!(imports.members[2].text, "from collections import defaultdict");
+    }
+
+    #[test]
+    fn gap_leaf_lists_one_member_per_line() {
+        // Round C: a gap leaf records one member per
+        // declaration-like line in its run, so the grouped lines
+        // are recoverable.
+        let src = "print(1)\nprint(2)\nprint(3)\n\ndef f():\n    pass\n";
+        let o = outline_treesitter(src, &opts("python"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let leaf = flat.iter().find(|s| s.kind == "code" && s.start_line == 1).expect("code gap leaf");
+        assert_eq!((leaf.start_line, leaf.end_line), (1, 3));
+        assert_eq!(leaf.members.len(), 3);
+        assert_eq!(leaf.members[0].line, 1);
+        assert_eq!(leaf.members[0].text, "print(1)");
+        assert_eq!(leaf.members[0].kind, "code");
+        assert_eq!(leaf.members[2].line, 3);
+        assert_eq!(leaf.members[2].text, "print(3)");
     }
 
     #[test]

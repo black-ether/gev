@@ -26,7 +26,7 @@
 //!   they fit on one line; multi-line block comments are treated as
 //!   ordinary text lines.
 
-use crate::model::Section;
+use crate::model::{Member, Section};
 use crate::rules::{
     comment_block_sentence, indent_of, is_blank, is_closer_line, is_comment_line,
     line_comment_markers, looks_like_code_line, looks_like_license, normalize_lines,
@@ -727,6 +727,12 @@ fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: boo
         } else {
             s.kind = "comment".to_string();
         }
+        // Members for gap leaves (Round C): one entry per
+        // declaration-like own line (see `gap_members`).
+        if s.synthetic && s.gap {
+            let kind = s.kind.clone();
+            s.members = gap_members(&kind, &own, lines, markers, block_end, show_comments);
+        }
         return;
     }
     // Kind by content sniff over own non-comment lines.
@@ -735,11 +741,64 @@ fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: boo
         !is_blank(line) && strip_comment(line, markers).is_none() && looks_like_code_line(line)
     });
     s.kind = if code_like { "code".to_string() } else { "text".to_string() };
+    // Members for gap leaves (Round C): one entry per
+    // declaration-like own line (see `gap_members`).
+    if s.synthetic && s.gap {
+        let kind = s.kind.clone();
+        s.members = gap_members(&kind, &own, lines, markers, block_end, show_comments);
+    }
     // A license block attached above a real declaration is not a
     // description: drop the comment, keep the range.
     if !comment_texts.is_empty() && looks_like_license(&comment_texts.join(" ")) {
         s.comment = None;
     }
+}
+
+/// Members for a tier-3 gap leaf (Round C): one entry per
+/// declaration-like own line, so the grouped lines are
+/// recoverable. A line counts when it is non-blank and (in
+/// comments-dropped mode) not a comment line; in show-comments
+/// mode comment lines are members too, with kind "comment".
+/// Shebang lines never count. The comment predicate mirrors the
+/// description search above (leading block-comment span plus line
+/// markers); block-comment interior lines away from the leading
+/// block read as code, as they do there.
+fn gap_members(
+    kind: &str,
+    own: &[usize],
+    lines: &[String],
+    markers: &[&str],
+    block_end: Option<usize>,
+    show_comments: bool,
+) -> Vec<Member> {
+    own.iter()
+        .filter(|&&n| {
+            let line = &lines[n - 1];
+            if is_blank(line) || line.trim_start().starts_with("#!") {
+                return false;
+            }
+            show_comments || !is_comment_like(n, line, markers, block_end)
+        })
+        .map(|&n| {
+            let line = &lines[n - 1];
+            Member {
+                line: n,
+                text: normalize_ws(line),
+                kind: if is_comment_like(n, line, markers, block_end) {
+                    "comment".to_string()
+                } else {
+                    kind.to_string()
+                },
+            }
+        })
+        .collect()
+}
+
+/// True when line `n` (1-based) is a comment line for the member
+/// predicate: inside the leading block-comment span, or a line
+/// comment for the language.
+fn is_comment_like(n: usize, line: &str, markers: &[&str], block_end: Option<usize>) -> bool {
+    block_end.map(|e| n <= e).unwrap_or(false) || strip_comment(line, markers).is_some()
 }
 
 #[cfg(test)]
@@ -854,6 +913,27 @@ mod tests {
         check_ok(&o, md);
         let heading = o.sections.iter().find(|s| s.kind == "heading").expect("heading");
         assert!(!heading.gap, "heading must have gap=false");
+    }
+
+    #[test]
+    fn gap_leaf_lists_one_member_per_line() {
+        // Round C: a gap leaf records one member per
+        // declaration-like line in its run, so the grouped lines
+        // are recoverable.
+        let src = "import os\n\ndef foo():\n    x = 1\n    return x\n";
+        let o = outline_generic(src, &opts("python"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let inner = flat.iter().find(|s| s.description == "x = 1").expect("body leaf");
+        assert!(inner.gap);
+        assert_eq!((inner.start_line, inner.end_line), (4, 5));
+        assert_eq!(inner.members.len(), 2);
+        assert_eq!(inner.members[0].line, 4);
+        assert_eq!(inner.members[0].text, "x = 1");
+        assert_eq!(inner.members[0].kind, "code");
+        assert_eq!(inner.members[1].line, 5);
+        assert_eq!(inner.members[1].text, "return x");
     }
 
     #[test]
