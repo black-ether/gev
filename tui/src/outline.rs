@@ -197,16 +197,95 @@ pub fn outline_loaded(
     )
 }
 
+/// A loaded and outlined file, with the tree-verification
+/// outcome.
+pub struct Loaded {
+    pub outline: FileOutline,
+    /// The file's normalized source lines.
+    pub lines: Vec<String>,
+    /// `Some(message)` when `verify_tree` rejected the outline:
+    /// the viewer then shows a flat line list instead of the
+    /// section tree.
+    pub tree_error: Option<String>,
+}
+
+/// Verify a produced outline against the library's partition
+/// contract and package it for the viewer. The producers are
+/// verified only by the library's own tests — nothing in the
+/// library's production path calls `verify_tree` — so the viewer
+/// checks every tree it consumes (the foundation review's S5)
+/// and refuses to render a malformed one.
+pub fn finish(outline: FileOutline, lines: Vec<String>) -> Loaded {
+    let tree_error =
+        match rrg::rules::verify_tree(&outline.sections, outline.total_lines, &lines) {
+            Ok(()) => None,
+            Err(e) => Some(e),
+        };
+    Loaded {
+        outline,
+        lines,
+        tree_error,
+    }
+}
+
 /// Load and outline one file end to end, panic-isolated as a
 /// whole (mirrors the CLI's `process_file`).
-pub fn process_file(display: &str, profiles: &LazyProfiles) -> Result<(FileOutline, Vec<String>), LoadError> {
+pub fn process_file(display: &str, profiles: &LazyProfiles) -> Result<Loaded, LoadError> {
     let (bytes, text) = load_text_file(display, rrg::model::defaults::MAX_FILE_BYTES)?;
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         outline_loaded(display, &bytes, &text, profiles)
     })) {
-        Ok(pair) => Ok(pair),
+        Ok((outline, lines)) => Ok(finish(outline, lines)),
         Err(_) => Err(LoadError::Failed(
             "internal error while outlining (isolated)".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rrg::model::{Section, Stats, Tier};
+
+    /// A hand-built outline over `lines`, for exercising
+    /// `finish` with trees no real producer would emit.
+    fn hand_outline(sections: Vec<Section>, lines: &[String]) -> FileOutline {
+        let stats = Stats::compute(&sections, lines, 0, 0, Tier::Generic, 0, 0.0);
+        FileOutline {
+            path: "hand.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: String::new(),
+            sections,
+            stats,
+            fallback_reason: None,
+            lang_unknown: false,
+        }
+    }
+
+    #[test]
+    fn finish_accepts_a_valid_tree() {
+        let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
+        let tree = vec![Section::new("fn", "fn a() {", 1, 2)];
+        let loaded = finish(hand_outline(tree, &lines), lines);
+        assert_eq!(loaded.tree_error, None);
+    }
+
+    #[test]
+    fn finish_rejects_overlapping_siblings() {
+        // Two sibling sections covering the same lines: the
+        // partition guarantee says every non-blank line is
+        // covered exactly once, so this must be rejected.
+        let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
+        let tree = vec![
+            Section::new("fn", "fn a() {", 1, 2),
+            Section::new("fn", "fn a() {", 1, 2),
+        ];
+        let loaded = finish(hand_outline(tree, &lines), lines);
+        assert!(
+            loaded.tree_error.is_some(),
+            "overlapping siblings must fail verification"
+        );
     }
 }

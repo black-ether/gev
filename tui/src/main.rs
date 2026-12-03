@@ -27,8 +27,8 @@ fn main() -> ExitCode {
         }
     };
     let profiles = rrg::tier2::LazyProfiles::new(None);
-    let (outline, lines) = match outline::process_file(&path, &profiles) {
-        Ok(pair) => pair,
+    let loaded = match outline::process_file(&path, &profiles) {
+        Ok(loaded) => loaded,
         Err(LoadError::Skipped(notice)) => {
             eprintln!("{notice}");
             return ExitCode::from(1);
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let model = Model::new(outline, lines);
+    let model = Model::new(loaded);
     if dump {
         let mut out = String::new();
         for row in &model.rows {

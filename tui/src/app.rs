@@ -33,6 +33,7 @@ use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use rrg::model::FileOutline;
 
 use crate::model::{self, Node, Path, Row, RowKind};
+use crate::outline;
 
 /// The interactive state (the Elm "model").
 pub struct Model {
@@ -40,8 +41,15 @@ pub struct Model {
     pub outline: FileOutline,
     /// The file's normalized source lines.
     pub lines: Vec<String>,
-    /// The display tree over `outline.sections`.
+    /// The display tree over `outline.sections` (empty in the
+    /// flat fallback view).
     pub nodes: Vec<Node>,
+    /// The header row text: the file path plus any status badges
+    /// (fallback / degraded / unknown language / flat view).
+    pub header: String,
+    /// True when the outline failed verification: the rows are a
+    /// flat line list and there is no tree to expand.
+    pub flat: bool,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// The current visible rows (rebuilt whenever fold state
@@ -62,15 +70,32 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(outline: FileOutline, lines: Vec<String>) -> Model {
-        let nodes = model::build_tree(&outline.sections);
+    pub fn new(loaded: outline::Loaded) -> Model {
+        let outline::Loaded {
+            outline,
+            lines,
+            tree_error,
+        } = loaded;
+        let header = model::header_line(&outline, tree_error.as_deref());
+        let flat = tree_error.is_some();
         let expanded = HashSet::new();
-        let rows = model::visible_rows(&outline.path, &outline.sections, &nodes, &lines, &expanded);
+        // A tree that failed verification is never built or
+        // rendered: the rows are a flat list of the file's lines.
+        let (nodes, rows) = if flat {
+            (Vec::new(), model::flat_rows(&header, &lines))
+        } else {
+            let nodes = model::build_tree(&outline.sections);
+            let rows =
+                model::visible_rows(&header, &outline.sections, &nodes, &lines, &expanded);
+            (nodes, rows)
+        };
         let selected = if rows.len() > 1 { 1 } else { 0 };
         Model {
             outline,
             lines,
             nodes,
+            header,
+            flat,
             expanded,
             rows,
             selected,
@@ -92,8 +117,17 @@ impl Model {
     }
 
     fn rebuild(&mut self) {
+        if self.flat {
+            // Flat rows never change (there is no fold state);
+            // only the selection/scroll clamps below apply.
+            if self.selected >= self.rows.len() {
+                self.selected = self.rows.len().saturating_sub(1);
+            }
+            self.clamp_scroll();
+            return;
+        }
         self.rows = model::visible_rows(
-            &self.outline.path,
+            &self.header,
             &self.outline.sections,
             &self.nodes,
             &self.lines,
@@ -470,5 +504,74 @@ fn event_loop(
             }
             _ => {}
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RowKind;
+    use crate::outline::{finish, outline_loaded};
+    use rrg::model::{Section, Stats, Tier};
+
+    fn loaded_for(display: &str, source: &str) -> outline::Loaded {
+        let profiles = rrg::tier2::LazyProfiles::new(None);
+        let (outline, lines) = outline_loaded(display, source.as_bytes(), source, &profiles);
+        finish(outline, lines)
+    }
+
+    #[test]
+    fn unknown_language_file_shows_badge() {
+        let model = Model::new(loaded_for("probe.zzz", "hello\nworld\n"));
+        assert!(!model.flat);
+        assert_eq!(
+            model.rows[0].text,
+            "probe.zzz  [unknown language: generic outline]"
+        );
+    }
+
+    #[test]
+    fn known_language_file_has_no_badge() {
+        let model = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        assert!(!model.flat);
+        // The header is exactly the path, as the CLI prints it.
+        assert_eq!(model.rows[0].text, "sample.rs");
+    }
+
+    #[test]
+    fn invalid_outline_falls_back_to_flat_view() {
+        // Two overlapping sibling sections violate the partition
+        // guarantee; no producer emits this, so build it by hand.
+        let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
+        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
+        let outline = FileOutline {
+            path: "hand.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: String::new(),
+            sections: vec![
+                Section::new("fn", "fn a() {", 1, 2),
+                Section::new("fn", "fn a() {", 1, 2),
+            ],
+            stats,
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        let model = Model::new(finish(outline, lines));
+        assert!(model.flat);
+        assert!(model.nodes.is_empty());
+        // Header + one plain row per source line, badge visible.
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(
+            model.rows[0].text,
+            "hand.rs  [invalid outline: flat view]"
+        );
+        assert!(model.rows[1..]
+            .iter()
+            .all(|r| matches!(r.kind, RowKind::Body { .. })));
+        assert!(model.rows[1].text.ends_with("fn a() {"));
+        assert!(model.rows[2].text.ends_with('}'));
     }
 }

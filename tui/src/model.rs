@@ -27,7 +27,7 @@
 
 use std::collections::HashSet;
 
-use rrg::model::Section;
+use rrg::model::{FileOutline, Section};
 use rrg::rules::{normalize_ws, truncate};
 
 /// CLI default `--sig-len`.
@@ -57,6 +57,25 @@ pub struct Node {
     pub children: Vec<Node>,
 }
 
+impl Drop for Node {
+    fn drop(&mut self) {
+        // Iterative teardown (explicit stack): a display tree
+        // can be as deep as the section tree itself — the
+        // library's tests reach 10,000 levels, which is exactly
+        // what forced the manual iterative `Drop` on the
+        // library's own `Section` (src/model.rs in the `rrg`
+        // crate). Draining children into a worklist first means
+        // every node is dropped with an empty child list, so
+        // the drop never recurses.
+        let mut stack: Vec<Node> = Vec::new();
+        stack.append(&mut self.children);
+        while let Some(mut n) = stack.pop() {
+            stack.append(&mut n.children);
+            // `n` drops here with no children: no recursion.
+        }
+    }
+}
+
 /// Fetch the section at an index path.
 pub fn section_at<'a>(roots: &'a [Section], path: &[usize]) -> &'a Section {
     let mut cur = &roots[path[0]];
@@ -80,32 +99,60 @@ fn resolve<'a>(roots: &'a [Section], head: &[usize]) -> (&'a Section, Path) {
 }
 
 /// Build the display tree for a file's top-level sections.
+///
+/// Iterative post-order assembly (explicit frame stack): a
+/// section tree can be 10,000 levels deep, and a recursive build
+/// overflows the stack (the library hit the same wall with its
+/// renderer and its `Section` drop).
 pub fn build_tree(sections: &[Section]) -> Vec<Node> {
-    sections
-        .iter()
-        .enumerate()
-        .map(|(i, _)| build_node(sections, vec![i], 1))
-        .collect()
-}
-
-fn build_node(roots: &[Section], head: Path, depth: usize) -> Node {
-    let (target_section, target) = resolve(roots, &head);
-    let children = target_section
-        .children
-        .iter()
-        .enumerate()
-        .map(|(j, _)| {
-            let mut p = target.clone();
-            p.push(j);
-            build_node(roots, p, depth + 1)
-        })
-        .collect();
-    Node {
-        head,
-        target,
-        depth,
-        children,
+    struct Frame {
+        head: Path,
+        target: Path,
+        depth: usize,
+        child_total: usize,
+        next_child: usize,
+        children: Vec<Node>,
     }
+    fn make_frame(roots: &[Section], head: Path, depth: usize) -> Frame {
+        let (target_section, target) = resolve(roots, &head);
+        Frame {
+            head,
+            target,
+            depth,
+            child_total: target_section.children.len(),
+            next_child: 0,
+            children: Vec::new(),
+        }
+    }
+    let mut roots: Vec<Node> = Vec::new();
+    for i in 0..sections.len() {
+        let mut stack = vec![make_frame(sections, vec![i], 1)];
+        while !stack.is_empty() {
+            let top = stack.len() - 1;
+            if stack[top].next_child < stack[top].child_total {
+                let j = stack[top].next_child;
+                stack[top].next_child += 1;
+                let mut p = stack[top].target.clone();
+                p.push(j);
+                let depth = stack[top].depth + 1;
+                let frame = make_frame(sections, p, depth);
+                stack.push(frame);
+            } else {
+                let frame = stack.pop().expect("stack non-empty");
+                let node = Node {
+                    head: frame.head,
+                    target: frame.target,
+                    depth: frame.depth,
+                    children: frame.children,
+                };
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(node),
+                    None => roots.push(node),
+                }
+            }
+        }
+    }
+    roots
 }
 
 /// Range string for a span: `L{start}` for a single line,
@@ -252,15 +299,15 @@ pub enum RowKind {
 
 /// Collect the visible display nodes in display order (a node's
 /// children are visible only when the node is expanded).
-fn visible_nodes<'a>(
-    nodes: &'a [Node],
-    expanded: &HashSet<Path>,
-    out: &mut Vec<&'a Node>,
-) {
-    for n in nodes {
+/// Iterative (explicit stack): display depth is tree depth.
+fn visible_nodes<'a>(nodes: &'a [Node], expanded: &HashSet<Path>, out: &mut Vec<&'a Node>) {
+    let mut stack: Vec<&'a Node> = nodes.iter().rev().collect();
+    while let Some(n) = stack.pop() {
         out.push(n);
         if expanded.contains(&n.head) {
-            visible_nodes(&n.children, expanded, out);
+            for c in n.children.iter().rev() {
+                stack.push(c);
+            }
         }
     }
 }
@@ -269,8 +316,12 @@ fn visible_nodes<'a>(
 /// the file header row, then each visible section's header row,
 /// with an expanded section's body lines and child rows
 /// interleaved in source order directly under it.
+///
+/// The walk is iterative (explicit task stack): the display tree
+/// can be as deep as the section tree itself, and a recursive
+/// emit overflows on pathological nesting.
 pub fn visible_rows(
-    display_path: &str,
+    header: &str,
     roots: &[Section],
     nodes: &[Node],
     source_lines: &[String],
@@ -290,70 +341,128 @@ pub fn visible_rows(
         .unwrap_or(0);
 
     let mut rows = vec![Row {
-        text: display_path.to_string(),
+        text: header.to_string(),
         kind: RowKind::FileHeader,
     }];
-    for n in nodes {
-        emit_node(roots, n, source_lines, expanded, width, &mut rows);
+    enum Task<'a> {
+        Node(&'a Node),
+        Body { line_no: usize, owner: &'a Node },
     }
-    rows
-}
-
-fn emit_node(
-    roots: &[Section],
-    node: &Node,
-    source_lines: &[String],
-    expanded: &HashSet<Path>,
-    width: usize,
-    rows: &mut Vec<Row>,
-) {
-    rows.push(Row {
-        text: header_text(roots, node, width),
-        kind: RowKind::Section {
-            head: node.head.clone(),
-            depth: node.depth,
-        },
-    });
-    if !expanded.contains(&node.head) {
-        return;
-    }
-    // The section's own body lines and its child rows, interleaved
-    // in source order (children keyed by their declaration line),
-    // as the renderer's inline mode interleaves them.
-    enum Item<'a> {
-        Body(usize),
-        Child(&'a Node),
-    }
-    let mut items: Vec<(usize, Item)> = Vec::new();
-    for n in body_lines(roots, node, source_lines) {
-        items.push((n, Item::Body(n)));
-    }
-    for c in &node.children {
-        items.push((child_key(roots, c, source_lines), Item::Child(c)));
-    }
-    items.sort_by_key(|(k, _)| *k);
-    let indent = "  ".repeat(node.depth);
-    for (_, item) in items {
-        match item {
-            Item::Body(n) => {
+    let mut stack: Vec<Task> = nodes.iter().rev().map(Task::Node).collect();
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Node(node) => {
+                rows.push(Row {
+                    text: header_text(roots, node, width),
+                    kind: RowKind::Section {
+                        head: node.head.clone(),
+                        depth: node.depth,
+                    },
+                });
+                if !expanded.contains(&node.head) {
+                    continue;
+                }
+                // The section's own body lines and its child
+                // rows, interleaved in source order (children
+                // keyed by their declaration line), as the
+                // renderer's inline mode interleaves them.
+                // Pushed in reverse so the stack pops them in
+                // that order.
+                enum Item<'a> {
+                    Body(usize),
+                    Child(&'a Node),
+                }
+                let mut items: Vec<(usize, Item)> = Vec::new();
+                for n in body_lines(roots, node, source_lines) {
+                    items.push((n, Item::Body(n)));
+                }
+                for c in &node.children {
+                    items.push((child_key(roots, c, source_lines), Item::Child(c)));
+                }
+                items.sort_by_key(|(k, _)| *k);
+                for (_, item) in items.into_iter().rev() {
+                    stack.push(match item {
+                        Item::Body(n) => Task::Body {
+                            line_no: n,
+                            owner: node,
+                        },
+                        Item::Child(c) => Task::Node(c),
+                    });
+                }
+            }
+            Task::Body { line_no: n, owner } => {
                 let raw = source_lines.get(n - 1).map(String::as_str).unwrap_or("");
-                // Gutter prefix: right-aligned number in the range
-                // column, ` | `, then the depth indent — the
-                // prefix width is where tab expansion starts
+                // Gutter prefix: right-aligned number in the
+                // range column, ` | `, then the depth indent —
+                // the prefix width is where tab expansion starts
                 // counting.
+                let indent = "  ".repeat(owner.depth);
                 let prefix = format!("{:>width$} | {indent}", n, width = width);
                 let text = format!("{prefix}{}", expand_tabs(raw, prefix.chars().count()));
                 rows.push(Row {
                     text,
                     kind: RowKind::Body {
                         line_no: n,
-                        owner: node.head.clone(),
+                        owner: owner.head.clone(),
                     },
                 });
             }
-            Item::Child(c) => emit_node(roots, c, source_lines, expanded, width, rows),
         }
     }
+    rows
+}
+
+/// The viewer's header row text: the file path, plus a compact
+/// badge for each way the outline is less than a plain,
+/// full-fidelity tree — a tier fallback (with the reason string
+/// the CLI itself uses), degraded error regions, an unknown
+/// language, or a failed tree verification (the flat view).
+/// These are exactly the states the CLI's JSON exposes
+/// (`fallback_reason`, `lang_unknown`, `degraded` in
+/// `src/output.rs`); the CLI's text output shows none of them,
+/// and the parity requirement covers the section rows, not this
+/// line — the header is the viewer's own.
+pub fn header_line(outline: &FileOutline, tree_error: Option<&str>) -> String {
+    let mut s = outline.path.clone();
+    if let Some(reason) = &outline.fallback_reason {
+        s.push_str(&format!("  [fallback: {reason}]"));
+    } else if outline.stats.error_region_lines > 0 {
+        s.push_str("  [degraded]");
+    }
+    if outline.lang_unknown {
+        s.push_str("  [unknown language: generic outline]");
+    }
+    if tree_error.is_some() {
+        s.push_str("  [invalid outline: flat view]");
+    }
+    s
+}
+
+/// The flat fallback view, used when an outline fails
+/// verification: the header row, then every source line as a
+/// plain body row (no sections, nothing to expand), in the same
+/// gutter format body lines use — the line number right-aligned
+/// in a column as wide as the file's widest range string
+/// (`L{last}`).
+pub fn flat_rows(header: &str, source_lines: &[String]) -> Vec<Row> {
+    let width = format!("L{}", source_lines.len()).chars().count();
+    let mut rows = vec![Row {
+        text: header.to_string(),
+        kind: RowKind::FileHeader,
+    }];
+    for (i, raw) in source_lines.iter().enumerate() {
+        let n = i + 1;
+        let prefix = format!("{:>width$} | ", n, width = width);
+        let text = format!("{prefix}{}", expand_tabs(raw, prefix.chars().count()));
+        rows.push(Row {
+            text,
+            kind: RowKind::Body {
+                line_no: n,
+                owner: Vec::new(),
+            },
+        });
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -472,6 +581,104 @@ mod tests {
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
         assert_eq!(rows[1].text, "L9-100  | fn big() {");
         assert!(rows.iter().any(|r| r.text == "L99-100 |   fn inner() {"));
+    }
+
+    #[test]
+    fn deep_tree_builds_rows_and_drops() {
+        // 10,000 nested sections — the depth the library's own
+        // tests use, and the depth that forced the library's
+        // iterative `Section` drop. The old recursive build /
+        // emit / drop overflowed the stack here; the iterative
+        // versions must survive build, row emission (collapsed
+        // and one level expanded), and teardown.
+        let depth = 10_000;
+        let mut cur = sec("fn", "fn leaf() {", depth, depth, vec![]);
+        for d in (1..depth).rev() {
+            cur = sec("fn", "fn x() {", d, depth, vec![cur]);
+        }
+        let tree = vec![cur];
+        let src: Vec<String> = (1..=depth).map(|i| format!("line {i}")).collect();
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(rows.len(), 2);
+        let mut expanded = HashSet::new();
+        expanded.insert(vec![0]);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
+        // Header, root header, root's one unclaimed body line
+        // (line 1), and the child header at depth 2.
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            rows[3].kind,
+            RowKind::Section { depth: 2, .. }
+        ));
+        drop(nodes);
+        drop(tree);
+    }
+
+    #[test]
+    fn flat_rows_list_every_line() {
+        let src = lines("one\ntwo\nthree\n");
+        let rows = flat_rows("f.txt", &src);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows[0].kind, RowKind::FileHeader));
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        // Width is "L3" = 2, so numbers right-align in 2 columns.
+        assert_eq!(texts, vec!["f.txt", " 1 | one", " 2 | two", " 3 | three"]);
+        assert!(rows[1..]
+            .iter()
+            .all(|r| matches!(r.kind, RowKind::Body { .. })));
+    }
+
+    fn hand_outline(
+        fallback_reason: Option<String>,
+        lang_unknown: bool,
+        error_region_lines: usize,
+    ) -> FileOutline {
+        use rrg::model::{Stats, Tier};
+        let lines = vec!["fn a() {".to_string(), "}".to_string()];
+        let sections = vec![sec("fn", "fn a() {", 1, 2, vec![])];
+        let stats = Stats::compute(&sections, &lines, 0, 0, Tier::Treesitter, error_region_lines, 0.0);
+        FileOutline {
+            path: "a.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Treesitter,
+            hash: String::new(),
+            sections,
+            stats,
+            fallback_reason,
+            lang_unknown,
+        }
+    }
+
+    #[test]
+    fn header_line_badges() {
+        // Plain outline: the header is exactly the path (the
+        // CLI-parity shape).
+        assert_eq!(header_line(&hand_outline(None, false, 0), None), "a.rs");
+        // A tier fallback shows the CLI's own reason string.
+        assert_eq!(
+            header_line(
+                &hand_outline(Some("error-share".to_string()), false, 3),
+                None
+            ),
+            "a.rs  [fallback: error-share]"
+        );
+        // Error regions without a fallback: degraded.
+        assert_eq!(
+            header_line(&hand_outline(None, false, 3), None),
+            "a.rs  [degraded]"
+        );
+        // Unknown language, and the flat-view badge on a failed
+        // verification.
+        assert_eq!(
+            header_line(&hand_outline(None, true, 0), None),
+            "a.rs  [unknown language: generic outline]"
+        );
+        assert_eq!(
+            header_line(&hand_outline(None, false, 0), Some("boom")),
+            "a.rs  [invalid outline: flat view]"
+        );
     }
 
     #[test]
