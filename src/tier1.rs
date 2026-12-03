@@ -810,6 +810,55 @@ fn qualifies<'a>(
     None
 }
 
+/// Kind label for a node that is a declaration rejected ONLY by the
+/// single-line policy (spec item 33): it would qualify under the
+/// generic policy (name + body), an override-table extra rule, or
+/// the anonymous-function rule, but starts and ends on one line.
+/// Returns `None` when the node is not a declaration at all.
+/// Used to record single-line declarations for identity recovery
+/// (Check 1): length is a presentation criterion, not a structural
+/// classification criterion, so a single-line function must stay
+/// identifiable as a function in the internal representation even
+/// though it is not rendered as an independent section.
+fn single_line_decl_kind(
+    node: &Node,
+    lang: &str,
+    name_fields: &[&str],
+    body_fields: &[&str],
+    source: &str,
+    ancestors: &[&str],
+) -> Option<String> {
+    let kind = node.kind();
+    if !node.is_named() || is_excluded_kind(kind) {
+        return None;
+    }
+    if node.start_position().row != node.end_position().row {
+        return None;
+    }
+    // Generic policy: name field + body-like field.
+    if find_name_node(node, name_fields, source).is_some() && has_body_like(node, body_fields) {
+        return Some(kind_label(kind));
+    }
+    // Override-table extra shapes (the multi-line body requirement
+    // does not apply here — the single-line reject is what this
+    // helper tests around).
+    if let Some((label, _)) = extra_section_hit(node, lang, body_fields, source, ancestors, false) {
+        return Some(label);
+    }
+    // Anonymous functions.
+    if matches!(
+        kind,
+        "function_definition" | "function_expression" | "arrow_function" | "function_declaration"
+    ) && has_body_like(node, body_fields)
+        && !ancestors
+            .last()
+            .is_some_and(|k| *k == "variable_declarator" || *k == "binary_operator")
+    {
+        return Some(kind_label(kind));
+    }
+    None
+}
+
 /// Evaluate one override-table extra-section rule against a node.
 /// Returns the label and the name node when the rule matches.
 fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str, ancestors: &[&str]) -> Option<(String, Node<'a>)> {
@@ -1053,6 +1102,18 @@ fn wrapper_child<'a>(
 
 /// Walk the tree once (iterative DFS), collecting section
 /// candidates, comment nodes, and top-level import nodes.
+/// A single-line declaration recorded for identity recovery
+/// (Check 1): a node that `qualifies()` rejects only for the
+/// single-line policy (spec item 33). It is not a section, but its
+/// identity is preserved as a recoverable member — the line, the
+/// declaration kind label, and the parent candidate index
+/// (`None` = top level, attached to the covering gap leaf instead).
+struct SingleLineDecl {
+    line: usize,
+    kind: String,
+    parent: Option<usize>,
+}
+
 struct Walk<'a> {
     candidates: Vec<Candidate<'a>>,
     comments: Vec<CommentNode>,
@@ -1063,12 +1124,14 @@ struct Walk<'a> {
     /// inside one such span into a single leaf, so a module
     /// docstring is one section, not one per paragraph.
     string_spans: Vec<(usize, usize)>,
+    /// Single-line declarations (see `SingleLineDecl`).
+    single_line: Vec<SingleLineDecl>,
 }
 
 fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
     let name_fields = name_fields_for(lang);
     let body_fields = body_fields_for(lang);
-    let mut walk = Walk { candidates: Vec::new(), comments: Vec::new(), top_imports: Vec::new(), string_spans: Vec::new() };
+    let mut walk = Walk { candidates: Vec::new(), comments: Vec::new(), top_imports: Vec::new(), string_spans: Vec::new(), single_line: Vec::new() };
     // Work item: node, pending wrapper range (1-based lines),
     // parent candidate index, direct child of the root, and the
     // kinds of the node's named ancestors (root-to-parent order)
@@ -1135,6 +1198,25 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
                 (None, Some(idx))
             }
             None => {
+                // Single-line declaration identity (Check 1): a
+                // node rejected only by the single-line policy is
+                // recorded with its declaration kind, so it stays
+                // identifiable as a function/method/etc. in the
+                // internal representation even though it is not a
+                // section. It is attached as a member to its parent
+                // section in `build_tree` (nested) or to the
+                // covering gap leaf in `fill_top_level` (top level).
+                if node != root {
+                    if let Some(label) = single_line_decl_kind(
+                        &node, lang, &name_fields, &body_fields, source, &ancestors,
+                    ) {
+                        walk.single_line.push(SingleLineDecl {
+                            line: node.start_position().row + 1,
+                            kind: label,
+                            parent,
+                        });
+                    }
+                }
                 // Structural wrapper: a named, multi-line node of
                 // a wrapper kind becomes a synthetic wrapper
                 // parent, so qualifying descendants nest under it
@@ -1525,6 +1607,7 @@ fn build_tree(
     lang: &str,
     standalone_comments: bool,
     show_comments: bool,
+    single_line: &[SingleLineDecl],
 ) -> Vec<Section> {
     struct Arena {
         section: Section,
@@ -1538,6 +1621,21 @@ fn build_tree(
             .map(|l| normalize_ws(l))
             .unwrap_or_default();
         let mut section = Section::new(&c.kind, &desc, c.start_line, c.end_line);
+        // Single-line declarations nested under this section
+        // (Check 1): they are not child sections, but their
+        // identity is recoverable as members with their declaration
+        // kind, so a future definition view can find them without
+        // parsing descriptions.
+        for decl in single_line.iter().filter(|d| d.parent == Some(idx)) {
+            section.members.push(crate::model::Member {
+                line: decl.line,
+                text: lines
+                    .get(decl.line - 1)
+                    .map(|l| normalize_ws(l))
+                    .unwrap_or_default(),
+                kind: decl.kind.clone(),
+            });
+        }
         // A wrapper parent is synthetic scaffolding, not a
         // declaration; its children record the skipped wrapper
         // kinds (outermost first) so the promotion is visible in
@@ -1670,6 +1768,7 @@ fn fill_top_level(
     show_comments: bool,
     comments: &[CommentNode],
     string_spans: &[(usize, usize)],
+    single_line: &std::collections::HashMap<usize, String>,
 ) -> Vec<Section> {
     let total = lines.len();
     if total == 0 {
@@ -1752,7 +1851,7 @@ fn fill_top_level(
                 }
                 // else: blank-only gap — leave the start alone.
             } else {
-                let (leaves, delim) = gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, show_comments, comments, string_spans);
+                let (leaves, delim) = gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, show_comments, comments, string_spans, single_line);
                 if let Some((ds, de)) = delim {
                     // The gap held only delimiter lines: fold them
                     // into the previous section as trailer lines,
@@ -1797,19 +1896,19 @@ fn fill_top_level(
                 // from the last section: its own `comment` leaves
                 // (gap leaves with comments shown, so the lines
                 // stay covered).
-                let (leaves, delim) = gap_leaves(lines, cursor, total, lang, standalone_comments, true, comments, string_spans);
+                let (leaves, delim) = gap_leaves(lines, cursor, total, lang, standalone_comments, true, comments, string_spans, single_line);
                 if let Some((ds, de)) = delim {
                     // A delimiter-only gap cannot reach this branch
                     // (a delimiter line is a code line), but stay
                     // total anyway: keep one leaf for the span (see
                     // the trailing-gap note below — a trailing
                     // delimiter is never the last section's trailer).
-                    out.push(gap_leaf(lines, ds, de, lang, comments, true));
+                    out.push(gap_leaf(lines, ds, de, lang, comments, true, single_line));
                 }
                 out.extend(leaves);
             }
         } else {
-            let (leaves, delim) = gap_leaves(lines, cursor, total, lang, standalone_comments, show_comments, comments, string_spans);
+            let (leaves, delim) = gap_leaves(lines, cursor, total, lang, standalone_comments, show_comments, comments, string_spans, single_line);
             if let Some((ds, de)) = delim {
                 // The trailing gap held only delimiter lines: keep
                 // one leaf for them instead of folding them into the
@@ -1820,7 +1919,7 @@ fn fill_top_level(
                 // section past its own closer (the range bug the
                 // paren-group test pins). One leaf also means the
                 // outline is never empty for a non-empty gap.
-                out.push(gap_leaf(lines, ds, de, lang, comments, true));
+                out.push(gap_leaf(lines, ds, de, lang, comments, true, single_line));
             }
             out.extend(leaves);
         }
@@ -1863,6 +1962,7 @@ fn gap_leaves(
     show_comments: bool,
     comments: &[CommentNode],
     string_spans: &[(usize, usize)],
+    single_line: &std::collections::HashMap<usize, String>,
 ) -> (Vec<Section>, Option<(usize, usize)>) {
     let mut out = Vec::new();
     let mut i = start;
@@ -1901,7 +2001,7 @@ fn gap_leaves(
             }
             pending = None;
             pending_delim = None;
-            out.push(gap_leaf(lines, leaf_start, leaf_end, lang, comments, show_comments));
+            out.push(gap_leaf(lines, leaf_start, leaf_end, lang, comments, show_comments, single_line));
             i = leaf_end + 1;
             continue;
         }
@@ -1933,7 +2033,7 @@ fn gap_leaves(
                 while m < j && gap_comment_line(m, lines, lang, comments) == is_c {
                     m += 1;
                 }
-                out.push(gap_leaf(lines, k, m - 1, lang, comments, true));
+                out.push(gap_leaf(lines, k, m - 1, lang, comments, true, single_line));
                 k = m;
             }
         } else if !show_comments {
@@ -1963,12 +2063,12 @@ fn gap_leaves(
                 } else {
                     let leaf_start = pending.map(|(ps, _)| ps).unwrap_or(k);
                     pending = None;
-                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, comments, false));
+                    out.push(gap_leaf(lines, leaf_start, m - 1, lang, comments, false, single_line));
                 }
                 k = m;
             }
         } else {
-            out.push(gap_leaf(lines, i, j - 1, lang, comments, true));
+            out.push(gap_leaf(lines, i, j - 1, lang, comments, true, single_line));
         }
         if out.len() > out_len_before {
             if let Some((ps, _)) = pending_delim.take() {
@@ -2006,7 +2106,7 @@ fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, comments
 
 /// One gap leaf for a line span: a maximal non-blank run, or one
 /// comment/code sub-run of it in standalone mode.
-fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode], show_comments: bool) -> Section {
+fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode], show_comments: bool, single_line: &std::collections::HashMap<usize, String>) -> Section {
     let top_of_file = start == 1;
     let (kind, synthetic, gap) = gap_kind(lines, start, end, lang, top_of_file);
     // A shebang line never describes a section (P1 rule); use
@@ -2028,7 +2128,10 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[
     // comments-dropped mode a comment line never describes the
     // leaf, per the description search above) and not a shebang
     // line. A comment line kept in show-comments mode is a member
-    // with kind "comment".
+    // with kind "comment". A line that is a recorded single-line
+    // declaration (Check 1) carries its declaration kind instead
+    // of the gap kind, so the declaration stays identifiable as a
+    // function/method/etc. without parsing the description.
     section.members = (start..=end)
         .filter(|&n| {
             !is_blank(&lines[n - 1])
@@ -2040,6 +2143,8 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[
             text: normalize_ws(&lines[n - 1]),
             kind: if gap_comment_line(n, lines, lang, comments) {
                 "comment".to_string()
+            } else if let Some(decl_kind) = single_line.get(&n) {
+                decl_kind.clone()
             } else {
                 kind.clone()
             },
@@ -2262,9 +2367,16 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
     // (see `fix_shared_closing_lines`); without this, `}impl S {`
     // yields overlapping siblings and fails verification.
     fix_shared_closing_lines(&mut walk.candidates);
+    // Single-line declaration identity (Check 1): line -> kind label,
+    // for gap leaves (top level) and parent-section members (nested).
+    let single_line_map: std::collections::HashMap<usize, String> = walk
+        .single_line
+        .iter()
+        .map(|d| (d.line, d.kind.clone()))
+        .collect();
     let mut sections = crate::timing::span("t1-build", || {
-        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, &opts.lang, opts.standalone_comments, opts.show_comments);
-        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.comments, &walk.string_spans);
+        let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.single_line);
+        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.comments, &walk.string_spans, &single_line_map);
         sections
     });
     // Haskell: adjacent clauses of one binding are a single section
@@ -3787,9 +3899,42 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn single_line_declarations_are_recoverable_members() {
+        // Check 1: a single-line function is not a section (spec
+        // item 33), but it stays identifiable as a function in the
+        // internal representation — as a member with its
+        // declaration kind, on the covering gap leaf (top level)
+        // or on its parent section (nested). The section kind
+        // stays `code`, so default text output is unchanged.
+        let src = "package main\n\nfunc main() { println(\"hi\") }\n\nfunc long() {\n\tprintln(\"multi\")\n}\n";
+        let o = outline_treesitter(src, &opts("go"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let leaf = flat
+            .iter()
+            .find(|s| s.start_line == 3)
+            .expect("single-line func gap leaf");
+        assert_eq!(leaf.kind, "code");
+        assert_eq!(leaf.members.len(), 1);
+        assert_eq!(leaf.members[0].kind, "fn");
+        assert_eq!(leaf.members[0].line, 3);
+        // Nested: a single-line method inside an impl is a member
+        // of the impl, not a child section, and not invisible.
+        let src = "struct Foo;\n\nimpl Foo {\n    fn bar(&self) { println!(\"x\") }\n    fn baz(&self) {\n        println!(\"y\");\n    }\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let imp = flat.iter().find(|s| s.kind == "impl").expect("impl section");
+        assert_eq!(imp.children.len(), 1);
+        assert_eq!(imp.children[0].kind, "fn");
+        assert_eq!(imp.members.len(), 1);
+        assert_eq!(imp.members[0].kind, "fn");
+        assert_eq!(imp.members[0].line, 4);
+        assert_eq!(imp.members[0].text, "fn bar(&self) { println!(\"x\") }");
+    }
+
 }
-
-
-
-
-
