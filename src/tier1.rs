@@ -3620,6 +3620,64 @@ mod tests {
     }
 
     #[test]
+    fn ruby_top_level_if_block_is_one_wrapper() {
+        // Comparison finding #29 (quicksort.rb): the top-level
+        // `if $0 == __FILE__` block was split into two top-level
+        // code leaves at the blank line, and the bare statement
+        // `list = gets.split.map(&:to_i)` was listed as its own
+        // top-level section. Round D: the block is one synthetic
+        // `if` wrapper covering the whole block; the bare statement
+        // is inside its range, not a section of its own.
+        let o = outline_fixture("ruby", "top_level_if.rb");
+        let src = fixture("ruby", "top_level_if.rb");
+        check_ok(&o, &src);
+        assert_eq!(o.sections.len(), 2, "method + if wrapper at top level: {:?}", o.sections.iter().map(|s| s.description.clone()).collect::<Vec<_>>());
+        let ifw = o
+            .sections
+            .iter()
+            .find(|s| s.kind == "if")
+            .expect("top-level if wrapper");
+        assert!(ifw.synthetic, "if wrapper is synthetic");
+        assert_eq!((ifw.start_line, ifw.end_line), (10, 15));
+        assert!(ifw.children.is_empty(), "no qualifying descendants inside the block: {:?}", ifw.children);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            !flat.iter().any(|s| s.description.contains("list = gets")),
+            "bare statement must not be a section: {:?}",
+            flat.iter().map(|s| s.description.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn swift_extension_does_not_swallow_trailing_commented_code() {
+        // Comparison finding #37 (QuickSort.swift): the extension's
+        // range overran its closing brace and swallowed the trailing
+        // commented-out test code (P1-3 fold). Round B gated the
+        // trailing fold on contiguity: with a blank line between,
+        // the comment is its own leaf and the extension ends at its
+        // closing brace.
+        let src = fixture("swift", "extension_trailing_comment.swift");
+        let o = outline_treesitter(
+            &src,
+            &Tier1Options { show_comments: false, ..opts("swift") },
+        );
+        check_ok(&o, &src);
+        let ext = o
+            .sections
+            .iter()
+            .find(|s| s.description.starts_with("extension Array"))
+            .expect("extension section");
+        assert_eq!((ext.start_line, ext.end_line), (1, 7), "extension ends at its closing brace");
+        let comment = o
+            .sections
+            .iter()
+            .find(|s| s.kind == "comment")
+            .expect("trailing comment leaf");
+        assert_eq!((comment.start_line, comment.end_line), (9, 14));
+    }
+
+    #[test]
     fn lua_anonymous_functions_nest_without_parameter_sections() {
         // P3-4 (quicksort.lua): the outer anonymous function
         // contains the inner one, `quicksort` nests inside that,
