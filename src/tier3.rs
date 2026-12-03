@@ -1192,6 +1192,39 @@ mod tests {
     }
 
     #[test]
+    fn ten_thousand_level_indentation_drops_on_a_small_stack() {
+        // Regression test for the Windows stack overflow (tier-3
+        // 10,000-level test): construction, finalization, counting
+        // and flattening are all iterative and complete on a 1 MiB
+        // stack, but dropping the 10,000-deep tree used to recurse
+        // once per level through the derived `Drop` and overflow.
+        // The drop must stay iterative (see `Section`'s `Drop`
+        // impl in model.rs), so the whole body — including the
+        // drop — runs on a 1 MiB thread.
+        let child = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let n = 10_000;
+                let lines: Vec<String> = (0..n).map(|i| format!("level{i}")).collect();
+                let indents: Vec<usize> = (0..n).collect();
+                let mut sections = build_indent(&lines, &indents, &[], 0, n - 1, "text");
+                finalize_tree(&mut sections, &lines, "text", true);
+                assert_eq!(count_all(&sections), n);
+                assert_eq!(sections.len(), 1);
+                let mut flat = Vec::new();
+                flatten(&sections, &mut flat);
+                assert_eq!(flat.last().unwrap().description, "level9999");
+                drop(flat);
+                drop(sections);
+            })
+            .unwrap();
+        assert!(
+            child.join().is_ok(),
+            "10,000-deep tier-3 tree must drop on a 1 MiB stack"
+        );
+    }
+
+    #[test]
     fn nineteen_hundred_level_indentation_outlines_end_to_end() {
         // End-to-end through `outline_generic` (including the
         // partition check): 1,900 levels is the deepest indent
