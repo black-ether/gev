@@ -3157,6 +3157,41 @@ mod tests {
     }
 
     #[test]
+    fn ten_thousand_level_nesting_drops_on_a_small_stack() {
+        // Regression test for the Windows stack overflow (tier-1
+        // 10,000-level test): same shared cause as the tier-3 test
+        // — the 10,000-deep tree dropped through the derived
+        // recursive `Drop`. The whole tier-1 pipeline plus the drop
+        // runs on a 1 MiB thread.
+        let child = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let mut src = String::new();
+                for i in 0..10_000 {
+                    src.push_str(&format!("mod m{i} {{\n"));
+                }
+                src.push_str("fn f() {\n    x();\n}\n");
+                for _ in 0..10_000 {
+                    src.push_str("}\n");
+                }
+                let o = outline_treesitter(&src, &opts("rust"));
+                assert!(!o.fallback, "nested mods must stay tier 1: {:?}", o.fallback_reason);
+                assert_eq!(count_all(&o.sections), 10_001);
+                let mut flat = Vec::new();
+                flatten(&o.sections, &mut flat);
+                assert_eq!(flat.last().unwrap().description, "fn f() {");
+                check_ok(&o, &src);
+                drop(flat);
+                drop(o);
+            })
+            .unwrap();
+        assert!(
+            child.join().is_ok(),
+            "10,000-deep tier-1 tree must drop on a 1 MiB stack"
+        );
+    }
+
+    #[test]
     fn tier1_partition_and_split_merge_on_real_code() {
         // Oversized tier-1 leaf splits; tiny runs merge (rules.rs
         // reused, not duplicated).
