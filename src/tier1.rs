@@ -319,6 +319,28 @@ struct ExtraSection {
     label_by_target: HashMap<String, String>,
     #[serde(default)]
     allow_single_line: bool,
+    /// Ancestor kinds that veto the rule: the rule never fires
+    /// when any ancestor of the node has one of these kinds
+    /// (parent-context rules: a Python assignment fires at module
+    /// level and in class bodies, never inside a function/lambda;
+    /// a C declaration fires at file scope, never inside a
+    /// function body). Opt-in per rule; rules without it behave
+    /// exactly as before.
+    #[serde(default)]
+    when_not_inside_kind: Vec<String>,
+    /// The node must have no `body` field, or a body whose kind is
+    /// not `block` (bodiless/interface methods: a single-line
+    /// method WITH a block body stays a `code` leaf per item 33).
+    #[serde(default)]
+    when_no_body: bool,
+    /// The node's source text must end with `;` (C/C++
+    /// declarations). A declaration without one is tree-sitter's
+    /// error recovery for a qualifier-only line (`noinline`,
+    /// `static noinline_for_stack`) above a function definition:
+    /// that stray node overlaps the function and must never become
+    /// a section of its own.
+    #[serde(default)]
+    require_semicolon: bool,
 }
 
 fn overrides() -> &'static OverridesFile {
@@ -618,6 +640,7 @@ fn extra_section_hit<'a>(
     lang: &str,
     body_fields: &[&str],
     source: &str,
+    ancestors: &[&str],
     allow_single: bool,
 ) -> Option<(String, Node<'a>)> {
     let ov = overrides_for(lang)?;
@@ -625,7 +648,7 @@ fn extra_section_hit<'a>(
         if rule.kind != node.kind() || rule.allow_single_line != allow_single {
             continue;
         }
-        if let Some((label, name_node)) = extra_match(node, rule, source) {
+        if let Some((label, name_node)) = extra_match(node, rule, source, ancestors) {
             if allow_single {
                 return Some((label, name_node));
             }
@@ -661,7 +684,7 @@ fn qualifies<'a>(
     // policy reject: the rule itself is the qualification, and these
     // members have no body by nature. This does not touch the
     // single-line policy for functions (spec item 33).
-    if let Some(hit) = extra_section_hit(node, lang, body_fields, source, true) {
+    if let Some(hit) = extra_section_hit(node, lang, body_fields, source, ancestors, true) {
         return Some(hit);
     }
     if node.start_position().row == node.end_position().row {
@@ -675,7 +698,7 @@ fn qualifies<'a>(
         }
     }
     // Override-table extra shapes (multi-line).
-    if let Some(hit) = extra_section_hit(node, lang, body_fields, source, false) {
+    if let Some(hit) = extra_section_hit(node, lang, body_fields, source, ancestors, false) {
         return Some(hit);
     }
     // Anonymous functions: a multi-line node whose kind is
@@ -705,7 +728,46 @@ fn qualifies<'a>(
 
 /// Evaluate one override-table extra-section rule against a node.
 /// Returns the label and the name node when the rule matches.
-fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option<(String, Node<'a>)> {
+fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str, ancestors: &[&str]) -> Option<(String, Node<'a>)> {
+    // `when_not_inside_kind`: no ancestor may have one of these
+    // kinds (parent-context rules).
+    if !rule.when_not_inside_kind.is_empty()
+        && rule.when_not_inside_kind.iter().any(|k| ancestors.contains(&k.as_str()))
+    {
+        return None;
+    }
+    // `when_no_body`: the node must have no `body` field, or a body
+    // whose kind is not `block` (bodiless/interface methods).
+    if rule.when_no_body {
+        if let Some(body) = node.child_by_field_name("body") {
+            if body.kind() == "block" {
+                return None;
+            }
+        }
+    }
+    // `require_semicolon`: the node's source text must end with `;`.
+    if rule.require_semicolon && !node_text(node, source).trim_end().ends_with(';') {
+        return None;
+    }
+    // A C/C++ `declaration` that defines a struct/union/enum type
+    // (`struct S { ... } s;`) is the type's section, not a variable
+    // section: the type specifier child qualifies generically, and
+    // the declaration's name (`s`) sits on the closing line, so its
+    // description would be `} s;`. The variable stays a trailer
+    // line of the type section (current behaviour). A reference to
+    // an already-defined type (`struct S *p;`) has no body on the
+    // specifier and still matches.
+    if node.kind() == "declaration" {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.is_named()
+                && matches!(child.kind(), "struct_specifier" | "union_specifier" | "enum_specifier")
+                && child.child_by_field_name("body").is_some()
+            {
+                return None;
+            }
+        }
+    }
     // `when_target_text`: the `target` field's text (Elixir `def`).
     if !rule.when_target_text.is_empty() {
         let target = node.child_by_field_name("target")?;
@@ -769,13 +831,11 @@ fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option
 fn extra_name_node<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option<Node<'a>> {
     if let Some(field) = &rule.name_field {
         if let Some(n) = node.child_by_field_name(field) {
-            if is_identifier_like(n.kind()) {
-                return Some(n);
-            }
-            if let Some(found) = first_identifier_in(n) {
-                return Some(found);
-            }
-            return Some(n);
+            // Guard (decision 9): only fire when the leftmost
+            // identifier is a plain name. A subscript, attribute,
+            // or pattern on the left (`arr[0] = 1`, `obj.attr = 2`,
+            // `a, b = 1, 2`) is not a declaration of that name.
+            return plain_name_node(n);
         }
     }
     if let Some(want) = &rule.name_child_kind {
@@ -798,6 +858,49 @@ fn extra_name_node<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Op
         return node.named_child(idx as u32);
     }
     find_name_node(node, &["name"], source)
+}
+
+/// The plain name inside a name-field node, if its leftmost
+/// identifier is reached only through transparent declarator
+/// wrappers (C `pointer` / `array` / `function` / `init` /
+/// `reference` declarators, Java `variable_declarator`,
+/// `qualified_identifier` — last identifier wins, mirroring
+/// `first_identifier_in`). Returns `None` when the leftmost
+/// identifier sits under a subscript, attribute, pattern, or any
+/// other non-name shape: those are not declarations of that name.
+fn plain_name_node<'a>(mut node: Node<'a>) -> Option<Node<'a>> {
+    loop {
+        if is_identifier_like(node.kind()) {
+            return Some(node);
+        }
+        if node.kind() == "qualified_identifier" {
+            let mut last = None;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if is_identifier_like(child.kind()) {
+                    last = Some(child);
+                }
+            }
+            return last;
+        }
+        if matches!(
+            node.kind(),
+            "pointer_declarator"
+                | "array_declarator"
+                | "function_declarator"
+                | "parenthesized_declarator"
+                | "init_declarator"
+                | "reference_declarator"
+                | "variable_declarator"
+        ) {
+            match node.named_child(0) {
+                Some(first) => node = first,
+                None => return None,
+            }
+        } else {
+            return None;
+        }
+    }
 }
 
 /// A collected comment node (tree-sitter `comment` nodes are
@@ -2186,7 +2289,7 @@ mod tests {
         assert_eq!(strukt.start_line, 4, "struct still starts at its #[derive] line");
         // And a comment contiguous with uncovered code above it is
         // split out of the gap run instead of swallowed into it.
-        let src = "x = 1\n# Comment about foo.\ndef foo():\n    pass\n";
+        let src = "print(1)\n# Comment about foo.\ndef foo():\n    pass\n";
         let o = outline_treesitter(
             src,
             &Tier1Options { standalone_comments: true, ..opts("python") },
@@ -2224,7 +2327,7 @@ mod tests {
         assert_eq!(strukt.start_line, 1, "struct covers its doc comment as header lines");
         // A comment directly above a fn is covered as the fn's
         // header line, not split out as its own section.
-        let src = "x = 1\n# Comment about foo.\ndef foo():\n    pass\n";
+        let src = "print(1)\n# Comment about foo.\ndef foo():\n    pass\n";
         let o = outline_treesitter(
             src,
             &Tier1Options { show_comments: false, ..opts("python") },
@@ -2665,12 +2768,15 @@ mod tests {
         // Every leaf produced by `gap_leaf` is a gap: `gap=true`
         // and `synthetic=true`, not just license headers. Real
         // sections stay `gap=false` (Round A model fix).
-        let src = "x = 1\ny = 2\n\ndef greet():\n    return x\n\n# standalone note\n\ndef bye():\n    return 0\n";
+        // (Top-level assignments used to be the `code` leaf here;
+        // since Round C they are `assignment` sections, so the
+        // leaf is bare statements instead.)
+        let src = "print(1)\nprint(2)\n\ndef greet():\n    return 1\n\n# standalone note\n\ndef bye():\n    return 0\n";
         let o = outline_treesitter(src, &opts("python"));
         check_ok(&o, src);
         let mut flat = Vec::new();
         flatten(&o.sections, &mut flat);
-        // Top-level assignments: one `code` gap leaf.
+        // Top-level bare statements: one `code` gap leaf.
         let code = flat.iter().find(|s| s.kind == "code" && s.start_line == 1).expect("code gap leaf");
         assert_eq!((code.start_line, code.end_line), (1, 2));
         assert!(code.gap, "code gap leaf must have gap=true");
@@ -2685,6 +2791,149 @@ mod tests {
         let f = flat.iter().find(|s| s.kind == "fn" && s.description.starts_with("def greet")).expect("fn greet");
         assert!(!f.gap, "real fn must have gap=false");
         assert!(!f.synthetic, "real fn must have synthetic=false");
+    }
+
+    #[test]
+    fn python_module_and_class_assignments_are_sections() {
+        // P2-1: module-level assignments and class attributes are
+        // sections (override-table `assignment` rule, name via the
+        // `left` field); assignments inside a function or lambda
+        // never are (parent-context condition), and neither are
+        // assignments whose leftmost identifier is not a plain
+        // name (subscript / attribute / tuple pattern).
+        let py = "VERSION = \"1.0\"\nMAX_ITEMS = 100\n\n\nclass Parser:\n    x = 1\n    y: int = 2\n    z: str\n\n    def __init__(self, src):\n        self.src = src\n        local = 1\n\n\ndef f():\n    a = 1\n    return a\n\n\narr = [1]\narr[0] = 9\nobj.attr = 2\na, b = 1, 2\n";
+        let o = outline_treesitter(py, &opts("python"));
+        check_ok(&o, py);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        for want in ["VERSION = \"1.0\"", "MAX_ITEMS = 100", "x = 1", "y: int = 2", "z: str", "arr = [1]"] {
+            assert!(descs.contains(&want), "assignment section {want}: {descs:?}");
+            let s = flat.iter().find(|s| s.description == want).unwrap();
+            assert_eq!(s.kind, "assignment", "{want} kind");
+            assert!(!s.gap && !s.synthetic, "{want} is a real section");
+        }
+        // Negative cases: nothing inside a function body, and no
+        // subscript / attribute / tuple assignment, is a section.
+        for not in ["self.src = src", "local = 1", "a = 1", "arr[0] = 9", "obj.attr = 2", "a, b = 1, 2"] {
+            assert!(
+                !flat.iter().any(|s| s.description == *not && s.kind == "assignment"),
+                "must not be an assignment section: {not}: {descs:?}"
+            );
+        }
+        // The class attributes nest under the class, the module
+        // constants are top-level.
+        let cls = flat.iter().find(|s| s.description == "class Parser:").expect("class");
+        let attr = flat.iter().find(|s| s.description == "x = 1").unwrap();
+        assert!(attr.start_line > cls.start_line && attr.end_line <= cls.end_line);
+    }
+
+    #[test]
+    fn c_file_scope_declarations_are_sections() {
+        // P2: C file-scope declarations are sections (name via the
+        // `declarator` field); prototypes are included (decision 8);
+        // locals inside a function body never are; enumerators are
+        // sections; a stray error-recovery `declaration` for a
+        // qualifier-only line (`noinline`, `static
+        // noinline_for_stack`) never is — it has no `;`.
+        let c = "int gvar;\nstatic const int MAX = 10;\nint proto(int x);\nint arr[4];\nint *ptr;\n\nenum Color {\n    RED,\n    GREEN = 2,\n    BLUE\n};\n\nint main(void) {\n    int local = 1;\n    return local;\n}\n";
+        let o = outline_treesitter(c, &opts("c"));
+        check_ok(&o, c);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        for want in ["int gvar;", "static const int MAX = 10;", "int proto(int x);", "int arr[4];", "int *ptr;"] {
+            assert!(descs.contains(&want), "declaration section {want}: {descs:?}");
+            let s = flat.iter().find(|s| s.description == want).unwrap();
+            assert_eq!(s.kind, "decl", "{want} kind");
+        }
+        for want in ["RED,", "GREEN = 2,", "BLUE"] {
+            assert!(descs.contains(&want), "enumerator section {want}: {descs:?}");
+            let s = flat.iter().find(|s| s.description == want).unwrap();
+            assert_eq!(s.kind, "enumerator", "{want} kind");
+        }
+        assert!(
+            !flat.iter().any(|s| s.description.contains("int local")),
+            "local declaration must not be a section: {descs:?}"
+        );
+
+        // Qualifier-only lines do not become declaration sections:
+        // the stray node tree-sitter builds for them lacks `;`.
+        let c2 = "noinline\nstatic unsigned long long simple_strntoull(const char *startp)\n{\n\treturn 0;\n}\n\n/* doc */\nstatic noinline_for_stack\nstruct fmt format_decode(struct fmt fmt)\n{\n\treturn fmt;\n}\n";
+        let o = outline_treesitter(c2, &opts("c"));
+        check_ok(&o, c2);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        assert!(
+            !flat.iter().any(|s| s.kind == "decl"),
+            "no declaration section from qualifier lines: {descs:?}"
+        );
+        assert!(
+            flat.iter().any(|s| s.kind == "fn" && s.description.contains("format_decode")),
+            "format_decode is still an fn section: {descs:?}"
+        );
+
+        // A struct definition with a trailing variable
+        // (`struct S { ... } s;`) is the struct's section, not a
+        // variable section titled `} s;`.
+        let c3 = "struct S {\n    int x;\n} s;\n";
+        let o = outline_treesitter(c3, &opts("c"));
+        check_ok(&o, c3);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            !flat.iter().any(|s| s.description == "} s;"),
+            "struct-with-variable must not gain a `}} s;` section: {flat:?}"
+        );
+        assert!(flat.iter().any(|s| s.kind == "struct" && s.description == "struct S {"));
+    }
+
+    #[test]
+    fn bodiless_methods_enum_members_and_property_rules() {
+        // Bodiless/interface methods are sections (no body by
+        // nature); a single-line method WITH a block body stays a
+        // `code` leaf (item 33 lock); Java enum constants and C#
+        // properties are sections.
+        let java = "interface I {\n    void m();\n    int n(String s);\n}\n\nclass C {\n    void f() {}\n\n    void g() {\n        int x = 1;\n    }\n\n    enum E {\n        A,\n        B\n    }\n}\n";
+        let o = outline_treesitter(java, &opts("java"));
+        check_ok(&o, java);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        for want in ["void m();", "int n(String s);"] {
+            assert!(descs.contains(&want), "bodiless method {want}: {descs:?}");
+            assert_eq!(flat.iter().find(|s| s.description == want).unwrap().kind, "method");
+        }
+        let f = flat.iter().find(|s| s.description == "void f() {}");
+        assert!(
+            f.is_none() || f.unwrap().kind != "method",
+            "single-line block method must not be a method section: {descs:?}"
+        );
+        assert!(flat.iter().any(|s| s.kind == "method" && s.description.contains("void g()")));
+        for want in ["A,", "B"] {
+            assert!(descs.contains(&want), "enum constant {want}: {descs:?}");
+            assert_eq!(flat.iter().find(|s| s.description == want).unwrap().kind, "enum_constant");
+        }
+
+        let cs = "class C {\n    public int Prop { get; set; }\n\n    void M();\n\n    int N() => 42;\n\n    void O() {}\n\n    void P() {\n        int x = 1;\n    }\n}\n";
+        let o = outline_treesitter(cs, &opts("csharp"));
+        check_ok(&o, cs);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let descs: Vec<&str> = flat.iter().map(|s| s.description.as_str()).collect();
+        let prop = flat.iter().find(|s| s.description.contains("Prop { get; set; }")).expect("property");
+        assert_eq!(prop.kind, "property", "C# property: {descs:?}");
+        for want in ["void M();", "int N() => 42;"] {
+            assert!(descs.contains(&want), "bodiless/arrow method {want}: {descs:?}");
+            assert_eq!(flat.iter().find(|s| s.description == want).unwrap().kind, "method");
+        }
+        let oo = flat.iter().find(|s| s.description == "void O() {}");
+        assert!(
+            oo.is_none() || oo.unwrap().kind != "method",
+            "single-line block method must not be a method section: {descs:?}"
+        );
+        assert!(flat.iter().any(|s| s.kind == "method" && s.description.contains("void P()")));
     }
 
     #[test]

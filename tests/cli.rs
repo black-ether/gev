@@ -904,7 +904,11 @@ fn line_depth_two_interleaves_code_with_children() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("3 >             self.src = src"), "{out}");
-    assert!(out.contains("5 >       marker = 1"), "{out}");
+    // `marker = 1` is a class attribute, so since Round C it is
+    // its own `assignment` section at depth 2 — its inlined line
+    // sits one level deeper than when it was bare code under the
+    // class.
+    assert!(out.contains("5 >         marker = 1"), "{out}");
     assert!(out.contains("7 >         def next_token(self):"), "{out}");
     let init = out.find("def __init__").unwrap();
     let marker = out.find("5 >").unwrap();
