@@ -4,7 +4,12 @@
 ranges — so a small language model (0.3B–2B) can navigate code it cannot
 read whole. A second command fetches a section by number.
 
-**Status: P6 complete (final).** Tier 1 (tree-sitter) covers 21 languages (see
+**Status: P6 complete (final).** Branch `fix/structural-reliability`
+(unmerged) adds structural-reliability fixes and Windows-compatibility
+corrections (iterative `Section` destruction, CRLF snapshot
+comparison, platform-independent path assertions) plus a Windows +
+Linux CI matrix (`.github/workflows/test.yml`, `cargo test --all` on
+`ubuntu-latest` and `windows-latest`). Tier 1 (tree-sitter) covers 21 languages (see
 below) and Tier 2 (TOML profiles, `profiles/`) covers 19, of which 10
 overlap with tier 1 and 9 have no grammar in this build. `--tier auto`
 prefers tree-sitter, then profile, then generic; `--tier profile`
@@ -54,6 +59,12 @@ it as text/code leaves).
 export PATH="$HOME/.cargo/bin:$PATH"   # required: non-login shells may not have cargo on PATH
 cargo build --release
 ```
+
+Windows: Rust via rustup + Visual Studio Build Tools with the
+"Desktop development with C++" workload (the tree-sitter grammars
+compile C at build time) + Git for Windows. No Python is needed to
+build or test. `cargo test --all` is the command validated on
+Windows.
 
 ## Usage
 
@@ -219,9 +230,12 @@ files containing NUL bytes are skipped with a notice.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo test        # 140 tests: 97 unit + 38 CLI integration + 4 proptest
-                  # property tests (1,000 + 256 + 256 + 256 cases) + 1 snapshot
+cargo test --all   # 177 lib + 46 CLI + 4 property + 2 snapshot
+                   # (proptest: 1,000 + 256 + 256 + 256 cases)
 ```
+
+CI (`.github/workflows/test.yml`) runs `cargo test --all` on
+`ubuntu-latest` and `windows-latest` on every push and pull request.
 
 Unit tests cover: id stability across depths, range + partition
 invariants, folding `(+N)` counts, `--max-tokens` depth reduction,
@@ -238,7 +252,8 @@ grammar (root kind, zero/few ERROR nodes, expected named nodes), the
 generic selection policy, comment attachment exceptions (Python
 docstrings, Rust `//!`, JSDoc/Javadoc), health-check fallback
 (partially and mostly broken files), parse timeout on a pathological
-input, 10,000-level nesting without stack overflow, and partition/range
+input, 10,000-level nesting without stack overflow (including the
+drop, on a 1 MiB thread), and partition/range
 invariants on tier-1 output.
 Tier-2 tests cover: profile loading (embedded 19, malformed rejected,
 directory override, missing dir silent, path matching), the
@@ -327,7 +342,11 @@ ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
 - Deep nesting cannot overflow the stack: tier 1, tier 3
   (`build_indent`/`finalize_list`, iterative since P4), the
   post-processing, verification, id assignment, JSON rendering and
-  text rendering are all iterative; a 10,000-level file outlines
+  text rendering are all iterative, and destruction is too — a manual
+  `Drop` drains a section's children onto a heap stack (the derived
+  recursive destructor overflowed a 1 MiB thread on Windows at
+  destruction time, after every other stage had completed; fixed
+  2026-12-03, see ASSUMPTIONS.md 124). A 10,000-level file outlines
   cleanly through every tier. Heading nesting is bounded by levels
   1–6 and `wrapper_child` by depth 16 (see ASSUMPTIONS.md 55).
 - Every non-empty text file produces at least one section. Lines
