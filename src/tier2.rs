@@ -2053,6 +2053,78 @@ fn gap_comment_line(
 // Entry point.
 // ---------------------------------------------------------------------
 
+/// Merge an `if`/`elseif`/`else` chain (and a `try`/`catch`/`finally`
+/// chain) into a single section: extend the head's `end` to the last
+/// branch's `end`, so the branches nest under it via the normal
+/// nesting stack (their spans fall inside the extended head span).
+/// Runs after `compute_end` (ends are assigned) and before nesting.
+///
+/// Only contiguous chains merge: every line between the previous
+/// decl's end and the next branch's line must be blank, so a branch
+/// separated from its head by code or a comment stays a sibling.
+/// `switch`/`case`/`default` are untouched (cases already nest
+/// inside the switch's braces). The head keeps its kind (`if` /
+/// `try`); the branches keep theirs (`elseif` / `else` / `catch` /
+/// `finally`).
+///
+/// Partition-safe: the extended head span exactly covers what the
+/// branches covered, and `verify_tree` counts a parent's lines
+/// outside its children as the parent's own lines, so the head's
+/// own body lines stay covered once.
+fn merge_control_chains(decls: &mut [RawDecl], lines: &[String]) {
+    let mut i = 0;
+    while i < decls.len() {
+        // Branch kinds that may follow this head. `try` may go
+        // directly to `finally`, or to `catch` (possibly several)
+        // then optionally `finally`.
+        let (branches, allow_finally): (&[&str], bool) = match decls[i].kind.as_str() {
+            "if" => (&["elseif", "else"], false),
+            "try" => (&["catch"], true),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut end = decls[i].end;
+        let mut j = i + 1;
+        while j < decls.len() {
+            // Skip decls nested inside the current span (their line
+            // is within the chain's end so far); the first decl
+            // starting after `end` is the candidate branch. A plain
+            // `decls[i + 1]` check is wrong here: nested decls
+            // inside the head's body sit between the head and its
+            // branch in the flat list.
+            while j < decls.len() && decls[j].line <= end {
+                j += 1;
+            }
+            if j >= decls.len() {
+                break;
+            }
+            let k = decls[j].kind.as_str();
+            let is_branch = branches.contains(&k) || (allow_finally && k == "finally");
+            if !is_branch {
+                break;
+            }
+            // Contiguous: the branch starts after the previous
+            // decl's end, with only blank lines between.
+            let contiguous =
+                decls[j].line > end && (end + 1..decls[j].line).all(|n| is_blank(&lines[n]));
+            if !contiguous {
+                break;
+            }
+            end = decls[j].end;
+            // After an `else` or a `finally` the chain is closed.
+            if k == "else" || k == "finally" {
+                break;
+            }
+        }
+        if end != decls[i].end {
+            decls[i].end = end;
+        }
+        i += 1;
+    }
+}
+
 /// Outline a file with a compiled profile. Falls back to the
 /// generic tier when the profile matches no declarations — never an
 /// empty outline for a non-empty file.
@@ -2099,6 +2171,10 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     }
     // PowerShell prototype: parameters as child sections of `param(...)`.
     add_param_decls(&mut decls, &lexed, profile);
+    // Control-flow chains: an `if`/`elseif`/`else` (or
+    // `try`/`catch`/`finally`) chain is one section, the branches
+    // nesting under the head.
+    merge_control_chains(&mut decls, &lines);
     // Nesting: parents precede children (decls are in line order).
     let mut parent: Vec<Option<usize>> = vec![None; decls.len()];
     let mut stack: Vec<usize> = Vec::new();
@@ -2640,7 +2716,9 @@ pattern = '^\s*if\s*\(.*\{'
 
     /// A `} elseif {` / `} else {` line closes the previous block
     /// and opens the next one: the shared line belongs to the next
-    /// node, and each node contains its own body.
+    /// node, and each node contains its own body. The chain is one
+    /// section: the head `if` spans the whole chain and the branches
+    /// nest under it (parent/children, not siblings).
     #[test]
     fn else_chain_shared_lines_belong_to_next_node() {
         let toml = r##"
@@ -2666,20 +2744,16 @@ pattern = '^\s*\}\s*else\s*\{'
         let src = "if ($a) {\n    one\n} elseif ($b) {\n    two\n} else {\n    three\n}\n";
         let o = outline_profile(src, &profile, &opts("ps-test"));
         check_ok(&o, src);
-        let flat: Vec<&Section> = {
-            let mut f = Vec::new();
-            flatten(&o.sections, &mut f);
-            f
-        };
-        let ifs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "if").collect();
-        assert_eq!(ifs.len(), 1);
-        assert_eq!((ifs[0].start_line, ifs[0].end_line), (1, 2));
-        let eifs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "elseif").collect();
-        assert_eq!(eifs.len(), 1);
-        assert_eq!((eifs[0].start_line, eifs[0].end_line), (3, 4));
-        let elses: Vec<&&Section> = flat.iter().filter(|s| s.kind == "else").collect();
-        assert_eq!(elses.len(), 1);
-        assert_eq!((elses[0].start_line, elses[0].end_line), (5, 7));
+        // One root: the `if` spanning the whole chain.
+        assert_eq!(o.sections.len(), 1);
+        let head = &o.sections[0];
+        assert_eq!(head.kind, "if");
+        assert_eq!((head.start_line, head.end_line), (1, 7));
+        assert_eq!(head.children.len(), 2);
+        assert_eq!(head.children[0].kind, "elseif");
+        assert_eq!((head.children[0].start_line, head.children[0].end_line), (3, 4));
+        assert_eq!(head.children[1].kind, "else");
+        assert_eq!((head.children[1].start_line, head.children[1].end_line), (5, 7));
     }
 
     #[test]
