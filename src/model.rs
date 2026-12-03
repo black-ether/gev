@@ -123,6 +123,27 @@ pub struct Section {
     pub hidden_descendants: usize,
 }
 
+impl Drop for Section {
+    /// Iterative destruction: a deeply nested tree (10,000 levels)
+    /// must not overflow the stack when dropped. The derived `Drop`
+    /// recurses once per nesting level through `children` — the
+    /// 10,000-level tier-1/tier-3 tests overflowed a 1 MiB thread
+    /// (Windows `STATUS_STACK_OVERFLOW`) at destruction time, after
+    /// construction, traversal and validation had all completed on
+    /// the same stack. Draining each node's children onto an
+    /// explicit heap stack keeps destruction O(1) in stack: a node
+    /// whose children were drained drops shallowly (its own `Drop`
+    /// then runs on an empty `children` vec and returns at once).
+    /// The other fields (`members`, `skipped`) are flat vecs of
+    /// leaves and never recurse.
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(node.children.drain(..));
+        }
+    }
+}
+
 impl Section {
     pub fn new(kind: &str, description: &str, start_line: usize, end_line: usize) -> Self {
         Self {
