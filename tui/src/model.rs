@@ -32,6 +32,8 @@ use std::collections::HashSet;
 use rrg::model::{FileOutline, Section};
 use rrg::rules::truncate;
 
+use crate::highlight::{FileHighlights, Group, LineSpan};
+
 /// CLI default `--sig-len`.
 pub const SIG_LEN: usize = 100;
 /// CLI default `--comment-len`.
@@ -231,11 +233,71 @@ fn expand_tabs(text: &str, start_col: usize) -> String {
     out
 }
 
+/// `expand_tabs` with per-character style groups carried
+/// through the expansion: returns the expanded text and the
+/// spans re-expressed as character ranges over it. A tab
+/// expands to spaces that keep the tab character's group.
+/// The text produced is exactly `expand_tabs`'s (same column
+/// counting); with no spans at all it delegates to it.
+fn expand_tabs_styled(
+    raw: &str,
+    spans: &[LineSpan],
+    start_col: usize,
+) -> (String, Vec<LineSpan>) {
+    if spans.is_empty() {
+        return (expand_tabs(raw, start_col), Vec::new());
+    }
+    // The group of each character of `raw`.
+    let n_chars = raw.chars().count();
+    let mut groups: Vec<Option<Group>> = vec![None; n_chars];
+    for &(s, e, g) in spans {
+        for cell in groups.iter_mut().take(e.min(n_chars)).skip(s) {
+            *cell = Some(g);
+        }
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut out_spans: Vec<LineSpan> = Vec::new();
+    let mut col = start_col;
+    let mut out_chars = 0usize;
+    let mut run: Option<(usize, Group)> = None;
+    for (i, ch) in raw.chars().enumerate() {
+        let g = groups[i];
+        match (run, g) {
+            (Some((_, rg)), Some(ng)) if rg == ng => {}
+            (Some((st, rg)), next) => {
+                out_spans.push((st, out_chars, rg));
+                run = next.map(|ng| (out_chars, ng));
+            }
+            (None, next) => run = next.map(|ng| (out_chars, ng)),
+        }
+        if ch == '\t' {
+            let n = 8 - (col % 8);
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+            out_chars += n;
+        } else {
+            out.push(ch);
+            col += 1;
+            out_chars += 1;
+        }
+    }
+    if let Some((st, rg)) = run {
+        out_spans.push((st, out_chars, rg));
+    }
+    (out, out_spans)
+}
+
 /// One visible row of the viewer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub text: String,
     pub kind: RowKind,
+    /// Styled spans over `text`, in character offsets
+    /// (Step 0.5): non-empty only on body rows of a file
+    /// whose language has a grammar. The gutter prefix is
+    /// never inside a span. `text` itself is unchanged by
+    /// styling — `--dump` and the parity tests read only it.
+    pub spans: Vec<LineSpan>,
 }
 
 /// What a row is, for interaction.
@@ -279,6 +341,21 @@ pub fn visible_rows(
     source_lines: &[String],
     expanded: &HashSet<Path>,
 ) -> Vec<Row> {
+    visible_rows_hl(header, roots, nodes, source_lines, expanded, None)
+}
+
+/// `visible_rows` with Step 0.5 highlighting: when
+/// `highlights` is present, body rows carry styled spans
+/// over their text (see `Row::spans`); everything else —
+/// the text itself included — is exactly as without.
+pub fn visible_rows_hl(
+    header: &str,
+    roots: &[Section],
+    nodes: &[Node],
+    source_lines: &[String],
+    expanded: &HashSet<Path>,
+    highlights: Option<&FileHighlights>,
+) -> Vec<Row> {
     // Range column width over the visible sections, as the
     // renderer computes it over the sections it displays.
     let mut visible: Vec<&Node> = Vec::new();
@@ -295,6 +372,7 @@ pub fn visible_rows(
     let mut rows = vec![Row {
         text: header.to_string(),
         kind: RowKind::FileHeader,
+        spans: Vec::new(),
     }];
     enum Task<'a> {
         Node(&'a Node),
@@ -310,6 +388,7 @@ pub fn visible_rows(
                         head: node.head.clone(),
                         depth: node.depth,
                     },
+                    spans: Vec::new(),
                 });
                 if !expanded.contains(&node.head) {
                     continue;
@@ -350,13 +429,29 @@ pub fn visible_rows(
                 // counting.
                 let indent = "  ".repeat(owner.depth);
                 let prefix = format!("{:>width$} | {indent}", n, width = width);
-                let text = format!("{prefix}{}", expand_tabs(raw, prefix.chars().count()));
+                let prefix_chars = prefix.chars().count();
+                let (body, spans) = match highlights {
+                    Some(hl) => {
+                        let (body, spans) =
+                            expand_tabs_styled(raw, hl.line(n), prefix_chars);
+                        // Re-base the body spans over the full
+                        // row text (the prefix is never styled).
+                        let spans = spans
+                            .into_iter()
+                            .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
+                            .collect();
+                        (body, spans)
+                    }
+                    None => (expand_tabs(raw, prefix_chars), Vec::new()),
+                };
+                let text = format!("{prefix}{body}");
                 rows.push(Row {
                     text,
                     kind: RowKind::Body {
                         line_no: n,
                         owner: owner.head.clone(),
                     },
+                    spans,
                 });
             }
         }
@@ -595,6 +690,87 @@ mod tests {
             ),
             "a.rs  [outline: sibling sections overlap near L2]"
         );
+    }
+
+    #[test]
+    fn highlighted_body_rows_carry_spans_text_unchanged() {
+        // Step 0.5: with highlights present, body rows carry
+        // spans over their text — and the text itself is
+        // byte-identical to the plain row's (styling is a
+        // side channel; --dump and parity read only text).
+        let tree = vec![sec("fn", "fn greet() {", 1, 3, vec![])];
+        let src = lines("fn greet() {\n    let s = \"hi\";\n}\n");
+        let nodes = build_tree(&tree);
+        let mut expanded = HashSet::new();
+        expanded.insert(vec![0]);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let plain = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
+        let styled = visible_rows_hl("a.rs", &tree, &nodes, &src, &expanded, Some(&hl));
+        let plain_texts: Vec<&str> = plain.iter().map(|r| r.text.as_str()).collect();
+        let styled_texts: Vec<&str> = styled.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(styled_texts, plain_texts);
+        // Header and section rows never carry spans.
+        assert!(styled[0].spans.is_empty() && styled[1].spans.is_empty());
+        // The string literal's span slices exactly the
+        // literal out of the row text, and no span reaches
+        // into the gutter prefix ("   2 |   ", 9 chars).
+        let row = &styled[2];
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 9));
+        let string_span = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::String)
+            .expect("string literal is styled");
+        let (s, e, _) = *string_span;
+        let sliced: String = row.text.chars().skip(s).take(e - s).collect();
+        assert_eq!(sliced, "\"hi\"");
+    }
+
+    #[test]
+    fn highlighted_spans_survive_tab_expansion() {
+        // A tab-indented Go body line: the span of `println`
+        // must land on the expanded text, past the spaces
+        // the tab became.
+        let tree = vec![sec("fn", "func main() {", 3, 5, vec![])];
+        let src = lines("package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n");
+        let nodes = build_tree(&tree);
+        let mut expanded = HashSet::new();
+        expanded.insert(vec![0]);
+        let hl = crate::highlight::highlight("go", &src).expect("go highlights");
+        let styled = visible_rows_hl("main.go", &tree, &nodes, &src, &expanded, Some(&hl));
+        let row = styled
+            .iter()
+            .find(|r| matches!(r.kind, RowKind::Body { line_no: 4, .. }))
+            .expect("line 4 is a body row");
+        assert!(!row.text.contains('\t'), "tabs are expanded: {:?}", row.text);
+        // The span over `println` starts past the expanded
+        // tab and slices exactly the identifier. Its group is
+        // Variable: that is what the reference highlighter
+        // produces for the Go query here (the blanket
+        // @variable pattern is emitted after the builtin
+        // pattern and wins the tie) — the test pins the
+        // span's PLACEMENT, and records the group the pinned
+        // query actually yields.
+        let f = row
+            .spans
+            .iter()
+            .find(|&&(s, e, _)| {
+                row.text.chars().skip(s).take(e - s).collect::<String>() == "println"
+            })
+            .expect("println carries a span");
+        assert_eq!(f.2, Group::Variable);
+        let str_span = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::String)
+            .expect("the string literal is styled");
+        let sliced: String = row
+            .text
+            .chars()
+            .skip(str_span.0)
+            .take(str_span.1 - str_span.0)
+            .collect();
+        assert_eq!(sliced, "\"hi\"");
     }
 
     #[test]

@@ -32,6 +32,7 @@ use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
 use rrg::model::FileOutline;
 
+use crate::highlight::{self, FileHighlights};
 use crate::model::{self, Node, Path, Row, RowKind};
 use crate::outline;
 
@@ -47,6 +48,10 @@ pub struct Model {
     /// (fallback / degraded / unknown language / outline
     /// warning).
     pub header: String,
+    /// Step 0.5 syntax highlighting for the file, computed
+    /// once at open (`None` for languages without a grammar —
+    /// those render plain, as in Step 0).
+    pub highlights: Option<FileHighlights>,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// The current visible rows (rebuilt whenever fold state
@@ -79,13 +84,25 @@ impl Model {
         // warning only badges the header; the tree is built and
         // rendered exactly as for a clean outline.
         let nodes = model::build_tree(&outline.sections);
-        let rows = model::visible_rows(&header, &outline.sections, &nodes, &lines, &expanded);
+        // Highlighting is computed once, here at open; the
+        // row builder only reads the finished spans, so
+        // scrolling and folding never re-highlight.
+        let highlights = highlight::highlight(&outline.lang, &lines);
+        let rows = model::visible_rows_hl(
+            &header,
+            &outline.sections,
+            &nodes,
+            &lines,
+            &expanded,
+            highlights.as_ref(),
+        );
         let selected = if rows.len() > 1 { 1 } else { 0 };
         Model {
             outline,
             lines,
             nodes,
             header,
+            highlights,
             expanded,
             rows,
             selected,
@@ -107,12 +124,13 @@ impl Model {
     }
 
     fn rebuild(&mut self) {
-        self.rows = model::visible_rows(
+        self.rows = model::visible_rows_hl(
             &self.header,
             &self.outline.sections,
             &self.nodes,
             &self.lines,
             &self.expanded,
+            self.highlights.as_ref(),
         );
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
@@ -318,6 +336,45 @@ impl Model {
     }
 }
 
+/// One row as a ratatui line: a single span for plain rows;
+/// for a highlighted body row, the text is cut at the span
+/// boundaries — unstyled gaps (the gutter prefix included)
+/// in the default style, styled runs in their group's style.
+/// The selection's reverse video is added over every span,
+/// coloured or not, exactly as it was over the plain row.
+fn row_line(row: &Row, selected: bool) -> Line<'static> {
+    let base = if selected {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default()
+    };
+    if row.spans.is_empty() {
+        return Line::from(Span::styled(row.text.clone(), base));
+    }
+    // Character index → byte index into `row.text`.
+    let mut byte_idx: Vec<usize> = row.text.char_indices().map(|(b, _)| b).collect();
+    byte_idx.push(row.text.len());
+    let text = &row.text;
+    let mut spans: Vec<Span> = Vec::with_capacity(row.spans.len() * 2 + 1);
+    let mut pos = 0usize; // in characters
+    for &(s, e, group) in &row.spans {
+        if s > pos {
+            spans.push(Span::styled(text[byte_idx[pos]..byte_idx[s]].to_string(), base));
+        }
+        let style = if selected {
+            group.style().add_modifier(Modifier::REVERSED)
+        } else {
+            group.style()
+        };
+        spans.push(Span::styled(text[byte_idx[s]..byte_idx[e]].to_string(), style));
+        pos = e;
+    }
+    if pos < byte_idx.len() - 1 {
+        spans.push(Span::styled(text[byte_idx[pos]..].to_string(), base));
+    }
+    Line::from(spans)
+}
+
 fn draw(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     model.area = area;
@@ -326,12 +383,7 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     let end = (model.scroll + h).min(model.rows.len());
     let mut lines: Vec<Line> = Vec::with_capacity(end - model.scroll);
     for (i, row) in model.rows[model.scroll..end].iter().enumerate() {
-        let style = if model.scroll + i == model.selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(row.text.clone(), style)));
+        lines.push(row_line(row, model.scroll + i == model.selected));
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
