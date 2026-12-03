@@ -1,0 +1,20 @@
+[package]
+name = "rrg-view"
+version = "0.1.0"
+edition = "2021"
+description = "Inline, clickable outline viewer for rrg (TUI Step 0 prototype)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rrg-view"
+path = "src/main.rs"
+
+[lib]
+name = "rrg_view"
+path = "src/lib.rs"
+
+[dependencies]
+# Pinned exactly (=x.y.z), following the repo's DECISION.md convention.
+rrg = { path = ".." }
+ratatui = { version = "=0.30.2", features = ["crossterm_0_29"] }
+crossterm = "=0.29.0"
