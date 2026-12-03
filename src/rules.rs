@@ -356,6 +356,17 @@ fn merge_level(
             merged.comment.clone_from(&first.comment);
             merged.synthetic = true;
             merged.gap = sections[i..j].iter().all(|s| s.gap);
+            // The grouped items are recoverable as `members`
+            // (line, text, kind each); the count lives in
+            // `members.len()`, not just in the kind string.
+            merged.members = sections[i..j]
+                .iter()
+                .map(|s| crate::model::Member {
+                    line: s.start_line,
+                    text: s.description.clone(),
+                    kind: s.kind.clone(),
+                })
+                .collect();
             counts.merges += 1;
             sections.splice(i..j, [merged]);
         }
@@ -588,6 +599,31 @@ mod tests {
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].kind, "code (6 items)");
         assert_eq!((sections[0].start_line, sections[0].end_line), (1, 6));
+    }
+
+    #[test]
+    fn merge_tiny_runs_populates_members() {
+        // A merged group records its grouped items as `members`
+        // (line, text, kind each), so the items are recoverable
+        // beyond the count embedded in the kind string.
+        let lines: Vec<String> = (0..6).map(|i| format!("line {i}")).collect();
+        let mut sections: Vec<Section> = (0..6)
+            .map(|i| {
+                let mut s = leaf("code", i + 1, i + 1);
+                s.description = format!("line {i}");
+                s
+            })
+            .collect();
+        let counts = postprocess(&mut sections, &lines, 150, 4, false);
+        assert_eq!(counts.merges, 1);
+        assert_eq!(sections.len(), 1);
+        let members = &sections[0].members;
+        assert_eq!(members.len(), 6);
+        assert_eq!(members[0].line, 1);
+        assert_eq!(members[0].text, "line 0");
+        assert_eq!(members[0].kind, "code");
+        assert_eq!(members[5].line, 6);
+        assert_eq!(members[5].text, "line 5");
     }
 
     #[test]

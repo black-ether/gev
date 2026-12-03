@@ -392,8 +392,16 @@ fn build_paragraph(
     build_indent(lines, indents, start, end, lang)
 }
 
+/// One leaf of the indentation tree: a statement run with no
+/// indented body. Leaves are gap content (no declaration of their
+/// own), so they are synthetic gaps — the tier3 analogue of a
+/// `gap_leaf` in tiers 1/2. Header nodes (with a body) and headings
+/// are real structure and are built elsewhere, not here.
 fn leaf(start0: usize, end0: usize) -> Section {
-    Section::new("", "", start0 + 1, end0 + 1)
+    let mut s = Section::new("", "", start0 + 1, end0 + 1);
+    s.synthetic = true;
+    s.gap = true;
+    s
 }
 
 /// One step of the indentation-tree scan at line `i` of level
@@ -816,6 +824,36 @@ mod tests {
         assert!(o.sections[0].synthetic);
         assert_eq!(o.sections[1].description, "fn main() {}");
         assert_eq!(o.sections[1].comment, None);
+    }
+
+    #[test]
+    fn gap_leaves_are_marked_gap_and_synthetic() {
+        // Every leaf produced by the generic tier's indent tree is
+        // gap content: `gap=true` and `synthetic=true`, not just
+        // license headers. Header nodes (with an indented body)
+        // and headings are real structure and stay `gap=false`
+        // (Round A model fix).
+        let src = "import os\n\ndef foo():\n    x = 1\n    return x\n";
+        let o = outline_generic(src, &opts("python"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let leaf = flat.iter().find(|s| s.description == "import os").expect("import leaf");
+        assert!(leaf.is_leaf());
+        assert!(leaf.gap, "generic leaf must have gap=true");
+        assert!(leaf.synthetic, "generic leaf must have synthetic=true");
+        let body = flat.iter().find(|s| s.description == "def foo():").expect("def node");
+        assert!(!body.is_leaf());
+        assert!(!body.gap, "header node with a body must have gap=false");
+        let inner = flat.iter().find(|s| s.description == "x = 1").expect("body leaf");
+        assert!(inner.gap, "body leaf must have gap=true");
+        assert!(inner.synthetic, "body leaf must have synthetic=true");
+        // Headings are real structure, not gaps.
+        let md = "# Title\n\nsome body\n";
+        let o = outline_generic(md, &opts("markdown"));
+        check_ok(&o, md);
+        let heading = o.sections.iter().find(|s| s.kind == "heading").expect("heading");
+        assert!(!heading.gap, "heading must have gap=false");
     }
 
     #[test]

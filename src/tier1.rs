@@ -1184,7 +1184,8 @@ fn build_tree(
 
 /// Kind of a gap leaf from its lines: `header` for a top-of-file
 /// license block, `comment` for all-comment runs (or a leading
-/// triple-quoted docstring), else `code`.
+/// triple-quoted docstring), else `code`. Every gap leaf is a
+/// synthetic gap (`synthetic=true, gap=true`) — not just headers.
 fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file: bool) -> (String, bool, bool) {
     // A run that is exactly one block comment (`/* ... */`,
     // `<!-- ... -->`): its inner text decides header vs comment.
@@ -1215,7 +1216,7 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
                 if top_of_file && looks_like_license(&texts.join(" ")) {
                     return ("header".to_string(), true, true);
                 }
-                return ("comment".to_string(), false, false);
+                return ("comment".to_string(), true, true);
             }
             break;
         }
@@ -1240,9 +1241,9 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
         return ("header".to_string(), true, true);
     }
     if all_comment || docstring_start {
-        return ("comment".to_string(), false, false);
+        return ("comment".to_string(), true, true);
     }
-    ("code".to_string(), false, false)
+    ("code".to_string(), true, true)
 }
 
 /// Fill top-level gaps: group consecutive import nodes into one
@@ -2140,6 +2141,33 @@ mod tests {
         assert_eq!((field.start_line, field.end_line), (5, 5));
         let strukt = flat.iter().find(|s| s.description.starts_with("type P struct")).expect("struct");
         assert_eq!((strukt.start_line, strukt.end_line), (3, 7));
+    }
+
+    #[test]
+    fn gap_leaves_are_marked_gap_and_synthetic() {
+        // Every leaf produced by `gap_leaf` is a gap: `gap=true`
+        // and `synthetic=true`, not just license headers. Real
+        // sections stay `gap=false` (Round A model fix).
+        let src = "x = 1\ny = 2\n\ndef greet():\n    return x\n\n# standalone note\n\ndef bye():\n    return 0\n";
+        let o = outline_treesitter(src, &opts("python"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        // Top-level assignments: one `code` gap leaf.
+        let code = flat.iter().find(|s| s.kind == "code" && s.start_line == 1).expect("code gap leaf");
+        assert_eq!((code.start_line, code.end_line), (1, 2));
+        assert!(code.gap, "code gap leaf must have gap=true");
+        assert!(code.synthetic, "code gap leaf must have synthetic=true");
+        // Standalone comment run between the functions: a `comment`
+        // gap leaf (separated by blanks, so it attaches to neither).
+        let comment = flat.iter().find(|s| s.kind == "comment").expect("comment gap leaf");
+        assert_eq!((comment.start_line, comment.end_line), (7, 7));
+        assert!(comment.gap, "comment gap leaf must have gap=true");
+        assert!(comment.synthetic, "comment gap leaf must have synthetic=true");
+        // Real declarations are not gaps.
+        let f = flat.iter().find(|s| s.kind == "fn" && s.description.starts_with("def greet")).expect("fn greet");
+        assert!(!f.gap, "real fn must have gap=false");
+        assert!(!f.synthetic, "real fn must have synthetic=false");
     }
 }
 

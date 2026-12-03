@@ -1529,7 +1529,8 @@ fn attach_comment(
 
 /// Kind of a gap leaf from its lines: `header` for a top-of-file
 /// license block, `comment` for all-comment runs (or a leading
-/// triple-quoted docstring), else `code`.
+/// triple-quoted docstring), else `code`. Every gap leaf is a
+/// synthetic gap (`synthetic=true, gap=true`) — not just headers.
 fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file: bool, lexed: &Lexed) -> (String, bool, bool) {
     let first = lines[start - 1].trim();
     for (open, close) in [("/*", "*/"), ("<!--", "-->")] {
@@ -1556,7 +1557,7 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
                 if top_of_file && looks_like_license(&texts.join(" ")) {
                     return ("header".to_string(), true, true);
                 }
-                return ("comment".to_string(), false, false);
+                return ("comment".to_string(), true, true);
             }
             break;
         }
@@ -1586,9 +1587,9 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
         return ("header".to_string(), true, true);
     }
     if all_comment || docstring_start {
-        return ("comment".to_string(), false, false);
+        return ("comment".to_string(), true, true);
     }
-    ("code".to_string(), false, false)
+    ("code".to_string(), true, true)
 }
 
 /// Gap leaves for an uncovered line span: maximal runs of
@@ -2441,6 +2442,26 @@ pattern = '^\s*\}\s*else\s*\{'
         assert!(k.contains(&"namespace".to_string()), "{k:?}");
         assert!(k.contains(&"fn".to_string()), "{k:?}");
         assert!(k.contains(&"macro".to_string()), "{k:?}");
+    }
+
+    #[test]
+    fn gap_leaves_are_marked_gap_and_synthetic() {
+        // Every leaf produced by `gap_leaf` is a gap: `gap=true`
+        // and `synthetic=true`, not just license headers. Real
+        // sections stay `gap=false` (Round A model fix).
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "$x = 1\n$y = 2\n\nfunction Get-Thing {\n    return $x\n}\n";
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let code = flat.iter().find(|s| s.kind == "code" && s.start_line == 1).expect("code gap leaf");
+        assert_eq!((code.start_line, code.end_line), (1, 2));
+        assert!(code.gap, "code gap leaf must have gap=true");
+        assert!(code.synthetic, "code gap leaf must have synthetic=true");
+        let f = flat.iter().find(|s| s.kind == "fn").expect("fn section");
+        assert!(!f.gap, "real fn must have gap=false");
+        assert!(!f.synthetic, "real fn must have synthetic=false");
     }
 
     // -----------------------------------------------------------------

@@ -46,6 +46,20 @@ impl Tier {
     }
 }
 
+/// One grouped item inside a section: a member of an `imports`
+/// group or of a merged `kind (N items)` group. The count that used
+/// to live in the kind string (`code (4 items)`) now lives in
+/// `Section.members.len()`; the JSON kind is the plain kind.
+#[derive(Debug, Clone, Serialize)]
+pub struct Member {
+    /// 1-based line of the item.
+    pub line: usize,
+    /// The item's source text (whitespace-normalized description).
+    pub text: String,
+    /// The item's own kind (e.g. `code`, `import`).
+    pub kind: String,
+}
+
 /// One section of a file outline.
 #[derive(Debug, Clone, Serialize)]
 pub struct Section {
@@ -63,6 +77,11 @@ pub struct Section {
     pub comment: Option<String>,
     /// Child sections.
     pub children: Vec<Section>,
+    /// Grouped items this section stands for (members of an
+    /// `imports` group or of a merged `kind (N items)` group).
+    /// Empty for ordinary sections; omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Member>,
     /// True when the section does not correspond to a single
     /// declaration/heading in the source: gap sections, `part k/n`
     /// splits, and merged `kind (N items)` groups.
@@ -88,6 +107,7 @@ impl Section {
             end_line,
             comment: None,
             children: Vec::new(),
+            members: Vec::new(),
             synthetic: false,
             gap: false,
             hidden_descendants: 0,

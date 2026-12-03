@@ -397,8 +397,24 @@ fn prune_for_json(sections: &[Section], depth_used: usize) -> Vec<Section> {
     cloned
 }
 
+/// Plain kind for JSON output: a merged group's `kind (N items)`
+/// string is normalized to its base kind (`code (6 items)` ->
+/// `code`); the count lives in `members.len()`, not in the kind.
+/// Any other kind passes through unchanged.
+fn normalize_kind(kind: &str) -> &str {
+    if let Some(rest) = kind.strip_suffix(" items)") {
+        if let Some((base, count)) = rest.rsplit_once(" (") {
+            if !base.is_empty() && !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) {
+                return base;
+            }
+        }
+    }
+    kind
+}
+
 fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
-    json!({
+    let mut obj = json!({
+        "kind": normalize_kind(&s.kind),
         "description": s.description,
         "start_line": s.start_line,
         "end_line": s.end_line,
@@ -406,7 +422,11 @@ fn section_json_value(s: &Section, children: Vec<Value>) -> Value {
         "synthetic": s.synthetic,
         "hidden_descendants": s.hidden_descendants,
         "children": children,
-    })
+    });
+    if !s.members.is_empty() {
+        obj["members"] = json!(s.members);
+    }
+    obj
 }
 
 /// Build the JSON value for a section tree, bottom-up and
@@ -496,7 +516,7 @@ pub fn render_stats_total(stats: &Stats) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FileOutline, Section, Stats, Tier};
+    use crate::model::{FileOutline, Member, Section, Stats, Tier};
 
     fn sample_outline() -> FileOutline {
         let mut root = Section::new("fn", "fn main() {", 1, 10);
@@ -574,12 +594,47 @@ mod tests {
         assert_eq!(v["path"], "src/main.rs");
         assert_eq!(v["tier"], "generic");
         assert_eq!(v["hash"], "9f3a1c");
-        // No ids, no kind: sections are addressed by position and
-        // described by their source text, not a label.
+        // No ids: sections are addressed by position and described
+        // by their source text, not a label. Kind IS in JSON (Round
+        // A: restored, so consumers can tell a real `fn` from a
+        // `code` gap leaf); members are omitted when empty.
         assert!(v["sections"][0].get("id").is_none());
-        assert!(v["sections"][0].get("kind").is_none());
+        assert_eq!(v["sections"][0]["kind"], "fn");
+        assert_eq!(v["sections"][0]["children"][0]["kind"], "code");
+        assert!(v["sections"][0].get("members").is_none());
         assert_eq!(v["sections"][0]["description"], "fn main() {");
         assert_eq!(v["sections"][0]["children"][0]["description"], "let x = 1;");
+    }
+
+    #[test]
+    fn json_members_and_normalized_kind() {
+        // A merged `code (N items)` group: JSON carries the plain
+        // kind `code` (no count embedded) and the grouped items as
+        // `members`, so the count lives in `members.len()`.
+        let mut group = Section::new("code (2 items)", "let x = 1;", 1, 2);
+        group.members = vec![
+            Member { line: 1, text: "let x = 1;".to_string(), kind: "code".to_string() },
+            Member { line: 2, text: "let y = 2;".to_string(), kind: "code".to_string() },
+        ];
+        group.synthetic = true;
+        let o = FileOutline {
+            path: "x".to_string(),
+            lang: "text".to_string(),
+            total_lines: 2,
+            tier: Tier::Generic,
+            hash: "aaaaaa".to_string(),
+            sections: vec![group],
+            stats: Stats::default(),
+        };
+        let s = render_outline_json(&o, 1, 1, None);
+        let v: Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["sections"][0]["kind"], "code");
+        let members = v["sections"][0]["members"].as_array().expect("members array");
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["line"], 1);
+        assert_eq!(members[0]["text"], "let x = 1;");
+        assert_eq!(members[0]["kind"], "code");
+        assert_eq!(members[1]["line"], 2);
     }
 
     #[test]
