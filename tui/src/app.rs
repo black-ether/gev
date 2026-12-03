@@ -41,15 +41,12 @@ pub struct Model {
     pub outline: FileOutline,
     /// The file's normalized source lines.
     pub lines: Vec<String>,
-    /// The display tree over `outline.sections` (empty in the
-    /// flat fallback view).
+    /// The display tree over `outline.sections`.
     pub nodes: Vec<Node>,
     /// The header row text: the file path plus any status badges
-    /// (fallback / degraded / unknown language / flat view).
+    /// (fallback / degraded / unknown language / outline
+    /// warning).
     pub header: String,
-    /// True when the outline failed verification: the rows are a
-    /// flat line list and there is no tree to expand.
-    pub flat: bool,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// The current visible rows (rebuilt whenever fold state
@@ -74,28 +71,21 @@ impl Model {
         let outline::Loaded {
             outline,
             lines,
-            tree_error,
+            tree_warning,
         } = loaded;
-        let header = model::header_line(&outline, tree_error.as_deref());
-        let flat = tree_error.is_some();
+        let header = model::header_line(&outline, tree_warning.as_deref());
         let expanded = HashSet::new();
-        // A tree that failed verification is never built or
-        // rendered: the rows are a flat list of the file's lines.
-        let (nodes, rows) = if flat {
-            (Vec::new(), model::flat_rows(&header, &lines))
-        } else {
-            let nodes = model::build_tree(&outline.sections);
-            let rows =
-                model::visible_rows(&header, &outline.sections, &nodes, &lines, &expanded);
-            (nodes, rows)
-        };
+        // Verification is advisory (see `outline::finish`): a
+        // warning only badges the header; the tree is built and
+        // rendered exactly as for a clean outline.
+        let nodes = model::build_tree(&outline.sections);
+        let rows = model::visible_rows(&header, &outline.sections, &nodes, &lines, &expanded);
         let selected = if rows.len() > 1 { 1 } else { 0 };
         Model {
             outline,
             lines,
             nodes,
             header,
-            flat,
             expanded,
             rows,
             selected,
@@ -117,15 +107,6 @@ impl Model {
     }
 
     fn rebuild(&mut self) {
-        if self.flat {
-            // Flat rows never change (there is no fold state);
-            // only the selection/scroll clamps below apply.
-            if self.selected >= self.rows.len() {
-                self.selected = self.rows.len().saturating_sub(1);
-            }
-            self.clamp_scroll();
-            return;
-        }
         self.rows = model::visible_rows(
             &self.header,
             &self.outline.sections,
@@ -524,7 +505,6 @@ mod tests {
     #[test]
     fn unknown_language_file_shows_badge() {
         let model = Model::new(loaded_for("probe.zzz", "hello\nworld\n"));
-        assert!(!model.flat);
         assert_eq!(
             model.rows[0].text,
             "probe.zzz  [unknown language: generic outline]"
@@ -534,15 +514,20 @@ mod tests {
     #[test]
     fn known_language_file_has_no_badge() {
         let model = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        assert!(!model.flat);
         // The header is exactly the path, as the CLI prints it.
         assert_eq!(model.rows[0].text, "sample.rs");
     }
 
     #[test]
-    fn invalid_outline_falls_back_to_flat_view() {
+    fn invalid_outline_renders_tree_with_badge() {
         // Two overlapping sibling sections violate the partition
-        // guarantee; no producer emits this, so build it by hand.
+        // guarantee; no producer emits this exact shape, so build
+        // it by hand. (Real producers do emit milder violations —
+        // pp.ps1's overlapping chain-merge siblings — which is
+        // why the policy is advisory.) Verification must still
+        // run and surface the violation in the header, but the
+        // tree renders: both sections appear as section rows,
+        // not as a flat line list.
         let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
         let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
         let outline = FileOutline {
@@ -560,18 +545,18 @@ mod tests {
             lang_unknown: false,
         };
         let model = Model::new(finish(outline, lines));
-        assert!(model.flat);
-        assert!(model.nodes.is_empty());
-        // Header + one plain row per source line, badge visible.
+        assert_eq!(model.nodes.len(), 2);
+        // Header + one section row per sibling — a tree, not the
+        // old flat fallback (which showed one body row per line).
         assert_eq!(model.rows.len(), 3);
         assert_eq!(
             model.rows[0].text,
-            "hand.rs  [invalid outline: flat view]"
+            "hand.rs  [outline: sibling sections overlap near L1]"
         );
         assert!(model.rows[1..]
             .iter()
-            .all(|r| matches!(r.kind, RowKind::Body { .. })));
-        assert!(model.rows[1].text.ends_with("fn a() {"));
-        assert!(model.rows[2].text.ends_with('}'));
+            .all(|r| matches!(r.kind, RowKind::Section { .. })));
+        assert_eq!(model.rows[1].text, "L1-2 | fn a() {");
+        assert_eq!(model.rows[2].text, "L1-2 | fn a() {");
     }
 }

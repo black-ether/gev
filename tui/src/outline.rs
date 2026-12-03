@@ -203,28 +203,61 @@ pub struct Loaded {
     pub outline: FileOutline,
     /// The file's normalized source lines.
     pub lines: Vec<String>,
-    /// `Some(message)` when `verify_tree` rejected the outline:
-    /// the viewer then shows a flat line list instead of the
-    /// section tree.
-    pub tree_error: Option<String>,
+    /// `Some(message)` when `verify_tree` rejected the outline
+    /// (its first violation). Advisory only: the header badges
+    /// it and the tree renders anyway (see `finish`).
+    pub tree_warning: Option<String>,
 }
 
 /// Verify a produced outline against the library's partition
 /// contract and package it for the viewer. The producers are
 /// verified only by the library's own tests — nothing in the
 /// library's production path calls `verify_tree` — so the viewer
-/// checks every tree it consumes (the foundation review's S5)
-/// and refuses to render a malformed one.
-pub fn finish(outline: FileOutline, lines: Vec<String>) -> Loaded {
-    let tree_error =
+/// checks every tree it consumes (the foundation review's S5).
+///
+/// The check is **advisory** (Jojo's decision, 2026-12-04):
+/// genuine producer output can violate the strict contract —
+/// overlapping chain-merge siblings in pp.ps1, duplicate
+/// same-line enum-variant siblings in the library's own
+/// src/tier2.rs (the latter deliberate, documented behaviour) —
+/// so a failure badges the header with the first violation and
+/// the tree renders normally, keeping the viewer's output
+/// byte-identical to the CLI's. Refusing to render cost more
+/// (a flat line list for real files) than the violations do.
+///
+/// One hard guard remains, applied after verification so the
+/// warning describes the tree as produced: every section range
+/// is clamped into the file's line bounds. The row builder
+/// iterates section ranges (`body_lines`, `decl_line` in
+/// model.rs), so a wildly out-of-bounds end line would hang it
+/// and a 0 line number would underflow its `n - 1` indexing;
+/// clamping bounds both by the real line count. It is a no-op
+/// for every in-bounds tree — overlaps and duplicates, the
+/// violations real producers actually emit, are untouched.
+pub fn finish(mut outline: FileOutline, lines: Vec<String>) -> Loaded {
+    let tree_warning =
         match rrg::rules::verify_tree(&outline.sections, outline.total_lines, &lines) {
             Ok(()) => None,
             Err(e) => Some(e),
         };
+    clamp_ranges(&mut outline.sections, outline.total_lines);
     Loaded {
         outline,
         lines,
-        tree_error,
+        tree_warning,
+    }
+}
+
+/// Clamp every section's range into `1..=total_lines` (and
+/// `start <= end`), iteratively — a section tree can be 10,000
+/// levels deep. See `finish` for why this guard exists.
+fn clamp_ranges(sections: &mut [Section], total_lines: usize) {
+    let hi = total_lines.max(1);
+    let mut stack: Vec<&mut Section> = sections.iter_mut().collect();
+    while let Some(s) = stack.pop() {
+        s.start_line = s.start_line.clamp(1, hi);
+        s.end_line = s.end_line.clamp(s.start_line, hi);
+        stack.extend(s.children.iter_mut());
     }
 }
 
@@ -269,23 +302,58 @@ mod tests {
         let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
         let tree = vec![Section::new("fn", "fn a() {", 1, 2)];
         let loaded = finish(hand_outline(tree, &lines), lines);
-        assert_eq!(loaded.tree_error, None);
+        assert_eq!(loaded.tree_warning, None);
     }
 
     #[test]
-    fn finish_rejects_overlapping_siblings() {
-        // Two sibling sections covering the same lines: the
-        // partition guarantee says every non-blank line is
-        // covered exactly once, so this must be rejected.
+    fn finish_reports_overlapping_siblings_but_keeps_the_tree() {
+        // Two sibling sections covering the same lines violate
+        // the partition guarantee, so verification must report
+        // it — but under the advisory policy (see `finish`) the
+        // tree is kept intact for rendering, ranges included:
+        // overlaps are not the out-of-bounds class the clamp
+        // guards against.
         let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
         let tree = vec![
             Section::new("fn", "fn a() {", 1, 2),
             Section::new("fn", "fn a() {", 1, 2),
         ];
         let loaded = finish(hand_outline(tree, &lines), lines);
+        let warning = loaded
+            .tree_warning
+            .expect("overlapping siblings must fail verification");
         assert!(
-            loaded.tree_error.is_some(),
-            "overlapping siblings must fail verification"
+            warning.contains("overlap"),
+            "unexpected violation message: {warning}"
         );
+        assert_eq!(loaded.outline.sections.len(), 2);
+        assert_eq!(
+            (
+                loaded.outline.sections[1].start_line,
+                loaded.outline.sections[1].end_line
+            ),
+            (1, 2),
+            "in-bounds ranges pass through unclamped"
+        );
+    }
+
+    #[test]
+    fn finish_clamps_out_of_bounds_ranges() {
+        // The one class verification failure must not hand to
+        // the row builder raw: ranges escaping the file (a huge
+        // end line would hang its range iteration; a 0 line
+        // number would underflow its indexing). The warning
+        // still reports the tree as produced; the ranges are
+        // clamped into the file's bounds.
+        let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
+        let inner = Section::new("fn", "fn inner() {", 0, 2);
+        let mut tree = vec![Section::new("fn", "fn a() {", 1, 999)];
+        tree[0].children = vec![inner];
+        let loaded = finish(hand_outline(tree, &lines), lines);
+        assert!(loaded.tree_warning.is_some());
+        let outer = &loaded.outline.sections[0];
+        assert_eq!((outer.start_line, outer.end_line), (1, 2));
+        let child = &outer.children[0];
+        assert_eq!((child.start_line, child.end_line), (1, 2));
     }
 }

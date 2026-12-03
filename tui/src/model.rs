@@ -416,13 +416,15 @@ pub fn visible_rows(
 /// badge for each way the outline is less than a plain,
 /// full-fidelity tree — a tier fallback (with the reason string
 /// the CLI itself uses), degraded error regions, an unknown
-/// language, or a failed tree verification (the flat view).
-/// These are exactly the states the CLI's JSON exposes
-/// (`fallback_reason`, `lang_unknown`, `degraded` in
-/// `src/output.rs`); the CLI's text output shows none of them,
-/// and the parity requirement covers the section rows, not this
-/// line — the header is the viewer's own.
-pub fn header_line(outline: &FileOutline, tree_error: Option<&str>) -> String {
+/// language, or a failed tree verification (the first violation
+/// `verify_tree` reported; advisory only — the tree still
+/// renders, see `outline::finish`). The state badges are exactly
+/// the states the CLI's JSON exposes (`fallback_reason`,
+/// `lang_unknown`, `degraded` in `src/output.rs`); the CLI's
+/// text output shows none of them, and the parity requirement
+/// covers the section rows, not this line — the header is the
+/// viewer's own.
+pub fn header_line(outline: &FileOutline, tree_warning: Option<&str>) -> String {
     let mut s = outline.path.clone();
     if let Some(reason) = &outline.fallback_reason {
         s.push_str(&format!("  [fallback: {reason}]"));
@@ -432,37 +434,10 @@ pub fn header_line(outline: &FileOutline, tree_error: Option<&str>) -> String {
     if outline.lang_unknown {
         s.push_str("  [unknown language: generic outline]");
     }
-    if tree_error.is_some() {
-        s.push_str("  [invalid outline: flat view]");
+    if let Some(warning) = tree_warning {
+        s.push_str(&format!("  [outline: {}]", truncate(warning, SIG_LEN)));
     }
     s
-}
-
-/// The flat fallback view, used when an outline fails
-/// verification: the header row, then every source line as a
-/// plain body row (no sections, nothing to expand), in the same
-/// gutter format body lines use — the line number right-aligned
-/// in a column as wide as the file's widest range string
-/// (`L{last}`).
-pub fn flat_rows(header: &str, source_lines: &[String]) -> Vec<Row> {
-    let width = format!("L{}", source_lines.len()).chars().count();
-    let mut rows = vec![Row {
-        text: header.to_string(),
-        kind: RowKind::FileHeader,
-    }];
-    for (i, raw) in source_lines.iter().enumerate() {
-        let n = i + 1;
-        let prefix = format!("{:>width$} | ", n, width = width);
-        let text = format!("{prefix}{}", expand_tabs(raw, prefix.chars().count()));
-        rows.push(Row {
-            text,
-            kind: RowKind::Body {
-                line_no: n,
-                owner: Vec::new(),
-            },
-        });
-    }
-    rows
 }
 
 #[cfg(test)]
@@ -615,20 +590,6 @@ mod tests {
         drop(tree);
     }
 
-    #[test]
-    fn flat_rows_list_every_line() {
-        let src = lines("one\ntwo\nthree\n");
-        let rows = flat_rows("f.txt", &src);
-        assert_eq!(rows.len(), 4);
-        assert!(matches!(rows[0].kind, RowKind::FileHeader));
-        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        // Width is "L3" = 2, so numbers right-align in 2 columns.
-        assert_eq!(texts, vec!["f.txt", " 1 | one", " 2 | two", " 3 | three"]);
-        assert!(rows[1..]
-            .iter()
-            .all(|r| matches!(r.kind, RowKind::Body { .. })));
-    }
-
     fn hand_outline(
         fallback_reason: Option<String>,
         lang_unknown: bool,
@@ -669,15 +630,18 @@ mod tests {
             header_line(&hand_outline(None, false, 3), None),
             "a.rs  [degraded]"
         );
-        // Unknown language, and the flat-view badge on a failed
-        // verification.
+        // Unknown language, and the advisory badge on a failed
+        // verification: the first violation, in brackets.
         assert_eq!(
             header_line(&hand_outline(None, true, 0), None),
             "a.rs  [unknown language: generic outline]"
         );
         assert_eq!(
-            header_line(&hand_outline(None, false, 0), Some("boom")),
-            "a.rs  [invalid outline: flat view]"
+            header_line(
+                &hand_outline(None, false, 0),
+                Some("sibling sections overlap near L2")
+            ),
+            "a.rs  [outline: sibling sections overlap near L2]"
         );
     }
 
