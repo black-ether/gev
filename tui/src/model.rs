@@ -157,19 +157,43 @@ pub fn build_tree(sections: &[Section]) -> Vec<Node> {
     roots
 }
 
+/// The displayed description fragments of a section row: each
+/// wrapper-link chain fragment (in chain order), then the chain
+/// target's own fragment. Each fragment is paired with the
+/// section it belongs to and holds exactly the text
+/// `header_text` displays for it (`truncate`d to `SIG_LEN`).
+///
+/// The walk mirrors `rrg::output::chain_prefix` exactly: follow
+/// wrapper links from the head section, skipping a link whose
+/// `start_line` equals its child's (that link contributes no
+/// fragment), and finish with the section the walk lands on —
+/// the chain target.
+fn header_fragments<'a>(roots: &'a [Section], node: &Node) -> Vec<(&'a Section, String)> {
+    let mut frags: Vec<(&Section, String)> = Vec::new();
+    let mut cur = section_at(roots, &node.head);
+    while cur.is_wrapper_link() {
+        let child = &cur.children[0];
+        if cur.start_line != child.start_line {
+            frags.push((cur, truncate(&cur.description, SIG_LEN)));
+        }
+        cur = child;
+    }
+    frags.push((cur, truncate(&cur.description, SIG_LEN)));
+    frags
+}
+
 /// The rendered text of one section row at the given range-column
 /// width (mirror of the section arm of `render_sections` in
 /// output.rs, minus the trailing newline).
 pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
     let head_s = section_at(roots, &node.head);
     let target_s = section_at(roots, &node.target);
-    let prefix = rrg::output::chain_prefix(head_s, SIG_LEN);
     let indent = "  ".repeat(node.depth - 1);
-    let desc = if prefix.is_empty() {
-        truncate(&target_s.description, SIG_LEN)
-    } else {
-        format!("{prefix} › {}", truncate(&target_s.description, SIG_LEN))
-    };
+    let desc = header_fragments(roots, node)
+        .into_iter()
+        .map(|(_, f)| f)
+        .collect::<Vec<_>>()
+        .join(" › ");
     let range = rrg::output::range_str(head_s.start_line, head_s.end_line);
     let padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
     let mut line = format!("{padded} | {indent}{desc}");
@@ -177,6 +201,84 @@ pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
         line.push_str(&format!("   // {}", truncate(c, COMMENT_LEN)));
     }
     line
+}
+
+/// The styled spans of one displayed description fragment,
+/// expressed as character offsets relative to the fragment's
+/// own start in the row text. Empty when the fragment cannot be
+/// tied verbatim to its section's declaration line:
+///
+/// * the section's declaration line is located with the
+///   library's `own_start_line_opt` (the first line in its range
+///   whose whitespace-normalized text equals the description);
+///   no match (synthetic sections) → plain;
+/// * the line, with its leading whitespace removed, must start
+///   with the section's description *verbatim* — a line whose
+///   internal whitespace was collapsed into the description
+///   fails this stricter check and stays plain;
+/// * the fragment's spans are the declaration line's highlight
+///   spans intersected with the source-covered part of the
+///   fragment, `[lead, lead + covered)`, clipped to that range
+///   and shifted by `-lead`. `covered` caps at `SIG_LEN`: when
+///   the description was truncated, the fragment's extra char
+///   is the `'…'` ellipsis, which is not source text and stays
+///   unspanned.
+fn fragment_spans(
+    section: &Section,
+    fragment: &str,
+    source_lines: &[String],
+    hl: &FileHighlights,
+) -> Vec<LineSpan> {
+    if section.description.is_empty() {
+        return Vec::new();
+    }
+    let Some(decl) = rrg::output::own_start_line_opt(section, source_lines) else {
+        return Vec::new();
+    };
+    let Some(line) = source_lines.get(decl - 1) else {
+        return Vec::new();
+    };
+    let line_chars: Vec<char> = line.chars().collect();
+    let lead = line_chars.iter().take_while(|c| c.is_whitespace()).count();
+    let trimmed: String = line_chars[lead..].iter().collect();
+    if !trimmed.starts_with(&section.description) {
+        return Vec::new();
+    }
+    let covered = fragment.chars().count().min(SIG_LEN);
+    let hi = lead + covered;
+    hl.line(decl)
+        .iter()
+        .filter_map(|&(s, e, g)| {
+            let (s, e) = (s.max(lead), e.min(hi));
+            (s < e).then_some((s - lead, e - lead, g))
+        })
+        .collect()
+}
+
+/// The styled spans of a section header row, over the row's
+/// full text (character offsets, the `Row::spans` convention).
+/// Only the description area can carry spans: the description
+/// starts at char `width + 3 + 2 * (depth - 1)` (the range
+/// padded to `width`, then `" | "`, then the indent), the
+/// fragments are laid out left to right joined by `" › "`
+/// (3 chars), and neither the gutter nor the `   // comment`
+/// suffix is ever spanned.
+fn header_spans(
+    roots: &[Section],
+    node: &Node,
+    width: usize,
+    source_lines: &[String],
+    hl: &FileHighlights,
+) -> Vec<LineSpan> {
+    let mut out: Vec<LineSpan> = Vec::new();
+    let mut cursor = width + 3 + 2 * (node.depth - 1);
+    for (section, fragment) in header_fragments(roots, node) {
+        for (s, e, g) in fragment_spans(section, &fragment, source_lines, hl) {
+            out.push((s + cursor, e + cursor, g));
+        }
+        cursor += fragment.chars().count() + 3; // fragment + " › "
+    }
+    out
 }
 
 /// Sort key for a child header row among its parent's body lines:
@@ -293,10 +395,14 @@ pub struct Row {
     pub text: String,
     pub kind: RowKind,
     /// Styled spans over `text`, in character offsets
-    /// (Step 0.5): non-empty only on body rows of a file
-    /// whose language has a grammar. The gutter prefix is
-    /// never inside a span. `text` itself is unchanged by
-    /// styling — `--dump` and the parity tests read only it.
+    /// (Step 0.5): on body rows, the source text's spans;
+    /// on section rows, spans over the description area
+    /// only (the fragments that could be tied verbatim to
+    /// their declaration lines — see `header_spans`). Only
+    /// present for a file whose language has a grammar. The
+    /// gutter prefix is never inside a span. `text` itself
+    /// is unchanged by styling — `--dump` and the parity
+    /// tests read only it.
     pub spans: Vec<LineSpan>,
 }
 
@@ -346,8 +452,9 @@ pub fn visible_rows(
 
 /// `visible_rows` with Step 0.5 highlighting: when
 /// `highlights` is present, body rows carry styled spans
-/// over their text (see `Row::spans`); everything else —
-/// the text itself included — is exactly as without.
+/// over their text and section rows carry spans over
+/// their description area (see `Row::spans`); everything
+/// else — the text itself included — is exactly as without.
 pub fn visible_rows_hl(
     header: &str,
     roots: &[Section],
@@ -388,7 +495,10 @@ pub fn visible_rows_hl(
                         head: node.head.clone(),
                         depth: node.depth,
                     },
-                    spans: Vec::new(),
+                    spans: match highlights {
+                        Some(hl) => header_spans(roots, node, width, source_lines, hl),
+                        None => Vec::new(),
+                    },
                 });
                 if !expanded.contains(&node.head) {
                     continue;
@@ -709,8 +819,17 @@ mod tests {
         let plain_texts: Vec<&str> = plain.iter().map(|r| r.text.as_str()).collect();
         let styled_texts: Vec<&str> = styled.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(styled_texts, plain_texts);
-        // Header and section rows never carry spans.
-        assert!(styled[0].spans.is_empty() && styled[1].spans.is_empty());
+        // The file header row never carries spans; the
+        // section row now carries spans over its description
+        // area only ("L1-3 | " is 7 chars, so every span
+        // starts at or after char 7).
+        assert!(styled[0].spans.is_empty());
+        assert!(
+            !styled[1].spans.is_empty(),
+            "the fn greet() header is coloured: {:?}",
+            styled[1].text
+        );
+        assert!(styled[1].spans.iter().all(|&(s, _, _)| s >= 7));
         // The string literal's span slices exactly the
         // literal out of the row text, and no span reaches
         // into the gutter prefix ("   2 |   ", 9 chars).
@@ -771,6 +890,237 @@ mod tests {
             .take(str_span.1 - str_span.0)
             .collect();
         assert_eq!(sliced, "\"hi\"");
+    }
+
+    /// Slice a row's text by a span's character offsets.
+    fn sliced(row: &Row, span: &LineSpan) -> String {
+        row.text
+            .chars()
+            .skip(span.0)
+            .take(span.1 - span.0)
+            .collect()
+    }
+
+    fn section_row(rows: &[Row], depth: usize) -> &Row {
+        rows.iter()
+            .find(|r| matches!(r.kind, RowKind::Section { depth: d, .. } if d == depth))
+            .expect("section row exists")
+    }
+
+    #[test]
+    fn header_verbatim_declaration_is_coloured() {
+        let tree = vec![sec("fn", "pub fn greet() {", 1, 3, vec![])];
+        let src = lines("pub fn greet() {\n    greet_body();\n}\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        assert_eq!(row.text, "L1-3 | pub fn greet() {");
+        // Description area starts after "L1-3 | " (7 chars):
+        // the gutter is never spanned.
+        assert!(!row.spans.is_empty());
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 7));
+        let kw = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Keyword)
+            .expect("pub is styled Keyword");
+        assert_eq!(sliced(row, kw), "pub");
+        let f = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Function)
+            .expect("greet is styled Function");
+        assert_eq!(sliced(row, f), "greet");
+    }
+
+    #[test]
+    fn header_indented_declaration_spans_land_on_description() {
+        // The child's declaration line is indented in the
+        // source; its description is the trimmed line. The
+        // spans must be shifted past both the row indent and
+        // the source line's own leading whitespace.
+        let tree = vec![sec(
+            "fn",
+            "fn outer() {",
+            1,
+            4,
+            vec![sec("fn", "pub fn inner() {", 2, 3, vec![])],
+        )];
+        let src = lines("fn outer() {\n    pub fn inner() {\n    }\n}\n");
+        let nodes = build_tree(&tree);
+        let mut expanded = HashSet::new();
+        expanded.insert(vec![0]);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &expanded, Some(&hl));
+        let row = section_row(&rows, 2);
+        assert_eq!(row.text, "L2-3 |   pub fn inner() {");
+        // Description area: width 4 + " | " + 2-space indent = 9.
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 9));
+        let kw = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Keyword)
+            .expect("pub is styled Keyword");
+        assert_eq!(sliced(row, kw), "pub");
+        let f = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Function)
+            .expect("inner is styled Function");
+        assert_eq!(sliced(row, f), "inner");
+    }
+
+    #[test]
+    fn header_truncated_description_leaves_ellipsis_unspanned() {
+        let name = "a".repeat(110);
+        let desc = format!("pub fn {name}() {{");
+        let src = lines(&format!("{desc}\n}}\n"));
+        let tree = vec![sec("fn", &desc, 1, 2, vec![])];
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        // Description area starts at char 7 ("L1-2 | "); the
+        // displayed fragment is SIG_LEN source chars + '…'.
+        let desc_start = 7;
+        let ellipsis = desc_start + SIG_LEN;
+        let chars: Vec<char> = row.text.chars().collect();
+        assert_eq!(chars[ellipsis], '…');
+        assert!(!row.spans.is_empty());
+        assert!(
+            row.spans
+                .iter()
+                .all(|&(s, e, _)| s >= desc_start && e <= ellipsis),
+            "spans stay within the first SIG_LEN description chars: {:?}",
+            row.spans
+        );
+    }
+
+    #[test]
+    fn header_chain_fragments_colour_from_their_own_lines() {
+        // Wrapper start_line (1) differs from the child's (2),
+        // so both fragments display: `if x { › fn inner() {`.
+        let mut wrapper = sec(
+            "if",
+            "if x {",
+            1,
+            4,
+            vec![sec("fn", "fn inner() {", 2, 3, vec![])],
+        );
+        wrapper.synthetic = true;
+        let tree = vec![wrapper];
+        let src = lines("if x {\n    fn inner() {\n    }\n}\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        assert_eq!(row.text, "L1-4 | if x { › fn inner() {");
+        // fragA coloured from the wrapper's line: `if` Keyword.
+        let kw = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Keyword)
+            .expect("if is styled Keyword");
+        assert_eq!(sliced(row, kw), "if");
+        // fragB coloured from the child's line: `inner` Function.
+        let f = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Function)
+            .expect("inner is styled Function");
+        assert_eq!(sliced(row, f), "inner");
+        // The " › " separator chars carry no span.
+        let sep = row.text.chars().position(|c| c == '›').expect("separator");
+        assert!(
+            row.spans.iter().all(|&(s, e, _)| sep < s || sep >= e),
+            "separator unspanned: {:?}",
+            row.spans
+        );
+    }
+
+    #[test]
+    fn header_chain_fragment_with_collapsed_whitespace_stays_plain() {
+        // The wrapper's source line has a double space that its
+        // description collapsed: the normalized match finds the
+        // line, but the verbatim check fails, so fragA stays
+        // plain while the child's fragment still colours.
+        let mut wrapper = sec(
+            "if",
+            "if x {",
+            1,
+            4,
+            vec![sec("fn", "fn inner() {", 2, 3, vec![])],
+        );
+        wrapper.synthetic = true;
+        let tree = vec![wrapper];
+        let src = lines("if  x {\n    fn inner() {\n    }\n}\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        assert_eq!(row.text, "L1-4 | if x { › fn inner() {");
+        // fragA occupies chars 7..13 ("L1-4 | " + "if x {").
+        assert!(
+            row.spans.iter().all(|&(s, e, _)| e <= 7 || s >= 13),
+            "fragA is plain: {:?}",
+            row.spans
+        );
+        let f = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Function)
+            .expect("inner is styled Function");
+        assert_eq!(sliced(row, f), "inner");
+    }
+
+    #[test]
+    fn header_synthetic_section_stays_plain() {
+        // The description matches no source line, so
+        // own_start_line_opt finds nothing and the row is plain.
+        let tree = vec![sec("group", "no such line anywhere", 1, 2, vec![])];
+        let src = lines("fn a() {\n}\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        assert_eq!(row.text, "L1-2 | no such line anywhere");
+        assert!(
+            row.spans.is_empty(),
+            "synthetic header is plain: {:?}",
+            row.spans
+        );
+    }
+
+    #[test]
+    fn header_members_never_shown_and_comment_suffix_unspanned() {
+        let mut s = sec("fn", "fn greet() {", 1, 3, vec![]);
+        s.members = vec![rrg::model::Member {
+            line: 2,
+            text: "greet_body();".to_string(),
+            kind: "code".to_string(),
+        }];
+        s.comment = Some("Greets warmly.".to_string());
+        let tree = vec![s];
+        let src = lines("fn greet() {\n    greet_body();\n}\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        // Header text exactly as without members/highlighting:
+        // members never appear; the comment suffix is present.
+        assert_eq!(row.text, "L1-3 | fn greet() {   // Greets warmly.");
+        // The description colours, and no span touches the
+        // comment suffix.
+        let suffix = row.text.find("   //").expect("comment suffix");
+        assert!(!row.spans.is_empty());
+        assert!(row.spans.iter().all(|&(_, e, _)| e <= suffix));
+        let kw = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Keyword)
+            .expect("fn is styled Keyword");
+        assert_eq!(sliced(row, kw), "fn");
     }
 
     #[test]
