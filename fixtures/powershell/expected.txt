@@ -1,6 +1,8 @@
 fixtures/powershell/sample.ps1
 L1-8   | [CmdletBinding()]
 L9-15  | param(
+L10-11 |   [string]$Name,
+L13-14 |   [switch]$Loud
 L17-26 | function Get-Greeting {
 L18    |   param([string]$Who)
 L19-20 |   if ($Loud) {
