@@ -10,12 +10,14 @@
 pub mod comments;
 pub mod common;
 pub mod markdown;
+pub mod stats;
 
 pub use comments::{
     extract_comments, CommentBlock, CommentExtraction, CommentFragment, CommentPlacement,
     CommentRole, LineClassification, LineKind, SectionCandidate,
 };
 pub use common::{LineRange, SourceInput, SourceLine};
+pub use stats::{comment_statistics, extract_comment_statistics, CommentDistribution, CommentStatistics};
 pub use markdown::{
     extract_markdown, MarkdownDocument, MarkdownHeading, MarkdownHeadingKind, MarkdownTreeNode,
 };

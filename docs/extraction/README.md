@@ -111,3 +111,36 @@ compatibility report): candidates start at their own comment rather
 than at line 1, and following-code association stops at a clear
 dedent boundary instead of always running to the next marker or EOF.
 
+## Module C — Comment statistics
+
+Interface:
+
+```rust
+let stats = rrg::extract::comment_statistics(&extraction); // reuse
+let stats = rrg::extract::extract_comment_statistics(source); // lex + count
+```
+
+The pure function counts Module B's per-line classifications — the
+file is never re-scanned. It exposes total / code / comment / blank /
+mixed line counts, `comment_percentage`, standalone block count,
+fragment and candidate counts, the structured section-marker count,
+and a distribution (comment lines by file quarter; fragments by
+placement).
+
+Conventions (also in the module's rustdoc): the four line counts sum
+to the total; a mixed line (code + comment) counts as code for the
+percentage, matching the tokei convention `comment_pct.py` used;
+block-comment interior lines are comment lines, string/heredoc
+interior lines are code lines. No threshold for choosing an outline
+kind is defined — that rendering decision is explicitly deferred.
+
+Tokei verdict: **not adopted** as a dependency. Tokei 15.0.0 can
+parse in-memory text but returns only aggregate counts — its
+per-line state machine is private, so it cannot supply line
+classifications, ranges, or block counts — and it would add a large,
+duplicate dependency tree to an exactly-pinned crate. It remains an
+external cross-check oracle for aggregate percentages. (The tokei
+binary is not installed in this environment, so `comment_pct.py`
+itself returns `None` here; the convention, not a run, is what
+Module C matches.)
+
