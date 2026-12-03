@@ -763,6 +763,17 @@ fn find_regex_literal_folder_and_no_match() {
     assert!(out.contains("├──"), "{out}");
     assert!(out.contains("L1  > def foo():"), "{out}");
     assert!(out.contains("L4  > def bar():"), "{out}");
+    // `-c/--context` (find-only) shows context lines around each
+    // match, marked `|`; matches stay `>`. The context line here is
+    // the `return 1` under `def foo()`.
+    let o = run(&["find", "-c", "1", "def foo", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("1 >   def foo():"), "{out}");
+    assert!(out.contains("2 |       return 1"), "{out}");
+    // `line` does not take `-c` — the flag is find-only.
+    let o = run(&["line", "1", a.to_str().unwrap(), "-c", "1"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
     // Literal mode: a regex metacharacter is matched exactly.
     let o = run(&["find", "-F", "def (foo", a.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));

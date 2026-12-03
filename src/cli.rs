@@ -15,6 +15,7 @@
 //! `--tier treesitter|profile` print a not-yet-implemented notice
 //! and fall back to generic; the tree-sitter mapping lands in P2.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
@@ -151,6 +152,10 @@ pub enum Command {
         /// Match the pattern literally instead of as a regex.
         #[arg(long, short = 'F')]
         fixed_strings: bool,
+        /// Lines of context to show around each matching line, marked
+        /// `|` (matches are `>`). Default 0: only the matching lines.
+        #[arg(long, short = 'c', default_value_t = 0)]
+        context: usize,
         /// Regex pattern to search for.
         pattern: String,
         /// File or directory to search.
@@ -222,8 +227,8 @@ fn print_stdout(text: &str) {
 pub fn run(args: Cli) -> ExitCode {
     match args.command {
         Some(Command::Line { spec, path }) => run_line(&args.opts, args.opts.tree, spec, path),
-        Some(Command::Find { fixed_strings, pattern, path }) => {
-            run_find(&args.opts, args.opts.tree, fixed_strings, pattern, path)
+        Some(Command::Find { fixed_strings, context, pattern, path }) => {
+            run_find(&args.opts, args.opts.tree, fixed_strings, context, pattern, path)
         }
         None => run_outline(args),
     }
@@ -763,6 +768,7 @@ fn run_find(
     top_opts: &OutlineOpts,
     tree: bool,
     fixed_strings: bool,
+    context: usize,
     pattern: String,
     path: String,
 ) -> ExitCode {
@@ -838,7 +844,22 @@ fn run_find(
         if let Some(n) = note {
             stderr_lines.push(n);
         }
-        let show: Vec<(usize, bool)> = matches.iter().map(|&n| (n, true)).collect();
+        // The lines to show inline: each match, marked `>`, plus
+        // `--context` lines either side, marked `|`. Windows
+        // overlap freely — a line that is both a match and a
+        // context line of a neighbour is a target.
+        let total = lines.len();
+        let mut shown: HashMap<usize, bool> = HashMap::new();
+        for &m in &matches {
+            let lo = m.saturating_sub(context).max(1);
+            let hi = (m + context).min(total);
+            for n in lo..=hi {
+                shown.entry(n).or_insert(false);
+            }
+            shown.insert(m, true);
+        }
+        let mut show: Vec<(usize, bool)> = shown.into_iter().collect();
+        show.sort_unstable();
         if tree {
             let by_section =
                 crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);

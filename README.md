@@ -206,8 +206,9 @@ L11-17 | type Item struct { // [L1] type
 ...
 ```
 
-`-F/--fixed-strings` matches the pattern literally. An invalid
-regex is a usage error (exit 2). No matches prints
+`-F/--fixed-strings` matches the pattern literally. `-c/--context N`
+(find-only) shows N lines around each match, marked `|` (matches are
+`>`). An invalid regex is a usage error (exit 2). No matches prints
 `rrg: no matches for '<pattern>' in <path>` on stdout and exits 1
 (grep convention). Binary files are skipped with a notice, as
 elsewhere. Both commands reuse the outline command's
