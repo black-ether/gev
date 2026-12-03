@@ -113,7 +113,7 @@ pub(crate) fn render_outline_tree(outline: &FileOutline, lines: &[String], opts:
 
 fn render_tree_at_depth(outline: &FileOutline, lines: &[String], depth: usize, opts: &RenderOpts, inline: Option<&InlineMap>) -> String {
     let mut out = String::new();
-    out.push_str(&file_title(outline, lines));
+    out.push_str(&file_title(outline, lines, opts.show_comments));
     out.push('\n');
     if depth == 0 {
         return out;
@@ -306,13 +306,19 @@ fn is_group_marker(raw: &str) -> bool {
 /// is the `Purpose:` line of the leading comment block, verbatim
 /// (one trailing `.` stripped); else the first content line of that
 /// block; else the basename alone. (R1)
-fn file_title(outline: &FileOutline, lines: &[String]) -> String {
+fn file_title(outline: &FileOutline, lines: &[String], show_comments: bool) -> String {
     let base = outline
         .path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(&outline.path)
         .to_string();
+    // With comments dropped (the default) the title is just the
+    // basename — the description comes from the leading comment
+    // block, which is not shown.
+    if !show_comments {
+        return base;
+    }
     let desc = leading_block(lines).and_then(|(start, end)| {
         for line in &lines[start - 1..end.min(lines.len())] {
             let t = line.trim();
@@ -588,7 +594,7 @@ fn build_forest(
     let total = outline.total_lines;
     let markers = scan_markers(lines);
     let groups = partition_groups(&markers, total);
-    let header = leading_header(lines);
+    let header = if opts.show_comments { leading_header(lines) } else { None };
     let header_range = header.as_ref().map(|h| (h.start, h.end));
     let mut top: Vec<TNode> = Vec::new();
     if groups.is_empty() {
@@ -653,7 +659,11 @@ fn decl_line(s: &Section, lines: &[String]) -> usize {
 
 fn is_comment_line(text: &str) -> bool {
     let t = text.trim();
-    t.starts_with('#') || t.starts_with("//")
+    t.starts_with('#')
+        || t.starts_with("//")
+        || t.starts_with("<#")
+        || t.starts_with("/*")
+        || t.starts_with("<!--")
 }
 
 /// True when a section is a `#region` / `#endregion` marker line:
@@ -708,7 +718,7 @@ fn build_member(
             // Straddling the header end: only the post-header lines
             // survive, as statement detail lines (pp.ps1's
             // `[CmdletBinding]` line under group 0.1).
-            let details = expand_lines_as_details(lines, he + 1, s.end_line);
+            let details = expand_lines_as_details(lines, he + 1, s.end_line, opts.show_comments);
             return (details, 1);
         }
     }
@@ -808,13 +818,18 @@ fn build_section_node(
     // statement inside it; a childless code/imports section with no
     // heading comment becomes a bare leaf (first statement + count).
     if s.children.is_empty() && (s.kind == "code" || s.kind == "imports") {
-        if let Some(head) = heading_comment(s, lines) {
-            let title = clean_title(&lines[head - 1]);
-            let mut details = expand_lines_as_details(lines, head + 1, s.end_line);
-            mark_inline_details(&mut details, inline_lines_for(s, inline));
-            return TNode::container(&title, s.start_line, extend_end(lines, s.end_line), details);
+        // With comments dropped, a heading comment does not make
+        // the section a container titled by that comment — it falls
+        // through to the bare leaf, whose title comes from code.
+        if opts.show_comments {
+            if let Some(head) = heading_comment(s, lines) {
+                let title = clean_title(&lines[head - 1]);
+                let mut details = expand_lines_as_details(lines, head + 1, s.end_line, opts.show_comments);
+                mark_inline_details(&mut details, inline_lines_for(s, inline));
+                return TNode::container(&title, s.start_line, extend_end(lines, s.end_line), details);
+            }
         }
-        let bare = build_bare_leaf(s, lines);
+        let bare = build_bare_leaf(s, lines, opts.show_comments);
         let inline_nodes = inline_detail_nodes(s, inline);
         if inline_nodes.is_empty() {
             return bare;
@@ -1034,7 +1049,14 @@ fn first_code_or_comment_line(s: &Section, lines: &[String]) -> Option<usize> {
 
 /// A bare `code` leaf (no leading comment): one line — the first
 /// statement's summary over the leaf's full span. (R7)
-fn build_bare_leaf(s: &Section, lines: &[String]) -> TNode {
+fn build_bare_leaf(s: &Section, lines: &[String], show_comments: bool) -> TNode {
+    // With comments dropped, the title is the section's own
+    // description — the tiers already computed it from a code line,
+    // so it never names a folded-in comment (not even a block
+    // comment's interior lines, which a line-based check cannot see).
+    if !show_comments {
+        return TNode::leaf(&truncate(&s.description, 100), s.start_line, s.end_line);
+    }
     let stmts = split_statements(lines, s.start_line, s.end_line);
     if stmts.is_empty() {
         return TNode::leaf(&truncate(&s.description, 100), s.start_line, s.end_line);
@@ -1046,14 +1068,19 @@ fn build_bare_leaf(s: &Section, lines: &[String]) -> TNode {
 
 /// Expand a line range into statement detail lines (statement
 /// splitting, same-variable merging, summaries). Comment lines
-/// become detail lines with the cleaned comment text.
-fn expand_lines_as_details(lines: &[String], start: usize, end: usize) -> Vec<TNode> {
+/// become detail lines with the cleaned comment text — unless
+/// comments are dropped, in which case they are skipped entirely.
+fn expand_lines_as_details(lines: &[String], start: usize, end: usize, show_comments: bool) -> Vec<TNode> {
     let stmts = split_statements(lines, start, end);
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut details: Vec<TNode> = Vec::new();
     // (lhs var, start, end, rhs summary) of the previous assignment,
     // for same-variable merging (R7).
     let mut prev: Option<(String, usize, usize, String)> = None;
+    // Block-comment state, for the comments-dropped case: a line
+    // inside `<# … #>`, `/* … */` or `<!-- … -->` is a comment even
+    // though it does not start with a comment marker.
+    let mut in_block: Option<&str> = None;
     for (a, b) in stmts {
         let text = join_lines(lines, a, b);
         let t = text.trim();
@@ -1061,11 +1088,41 @@ fn expand_lines_as_details(lines: &[String], start: usize, end: usize) -> Vec<TN
             prev = None;
             continue;
         }
+        if !show_comments {
+            if let Some(closer) = in_block {
+                if t.contains(closer) {
+                    in_block = None;
+                }
+                prev = None;
+                continue;
+            }
+            // A block-comment opener on this statement: the whole
+            // statement is a comment, and later statements are too
+            // until the closer appears.
+            let mut opens_block = false;
+            for (opener, closer) in [("<#", "#>"), ("/*", "*/"), ("<!--", "-->")] {
+                if let Some(pos) = t.find(opener) {
+                    if !t[pos + opener.len()..].contains(closer) {
+                        in_block = Some(closer);
+                    }
+                    opens_block = true;
+                    break;
+                }
+            }
+            if opens_block {
+                prev = None;
+                continue;
+            }
+        }
         if is_comment_line(t) {
             // Group-marker lines belong to their group and are never
             // detail lines (e.g. the `#T1|0.1 …` line straddling the
             // header end is already the group title).
             if is_group_marker(t) {
+                prev = None;
+                continue;
+            }
+            if !show_comments {
                 prev = None;
                 continue;
             }

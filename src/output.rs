@@ -35,6 +35,10 @@ pub struct RenderOpts {
     pub comment_len: usize,
     /// Auto-reduce depth so the outline fits within N tokens.
     pub max_tokens: Option<usize>,
+    /// Show comments in the outline (`--show-comments`). Off by
+    /// default: the tree's file title drops its comment-derived
+    /// description and the `Header:` node is omitted.
+    pub show_comments: bool,
 }
 
 /// Result of rendering one file's outline as text.
@@ -468,7 +472,7 @@ mod tests {
     }
 
     fn opts(depth: usize) -> RenderOpts {
-        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None }
+        RenderOpts { depth, sig_len: 100, comment_len: 80, max_tokens: None, show_comments: true }
     }
 
     #[test]
@@ -510,7 +514,7 @@ mod tests {
         let full_tokens = full.text.chars().count() / 4;
         let r = render_outline_text(
             &o,
-            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1) },
+            &RenderOpts { depth: 3, sig_len: 100, comment_len: 80, max_tokens: Some(full_tokens - 1), show_comments: true },
         );
         assert!(r.reduced.is_some());
         assert!(r.depth_used < 3);
@@ -547,7 +551,7 @@ mod tests {
             sections: vec![s],
             stats: Stats::default(),
         };
-        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None });
+        let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None, show_comments: true });
         assert!(r.text.contains("你好世…"));
         assert!(r.text.contains("// 😀😀…"));
     }

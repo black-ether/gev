@@ -1,8 +1,7 @@
-fixtures/cpp/sample.cpp  cpp  31L
-L1     | comment // Sample C++ fixture for rrg tier-1 tests.
-L2-3   | imports #include <string>
-L5-31  | namespace sample {
-L7-24  |   class Parser {   // A tiny parser state holder.
-L10-11 |     fn explicit Parser(std::string src)
-L13-19 |     fn std::string next_token() {   // Return the next token, or empty at end of input.
-L26-29 |   fn T doubled(T value) {
+fixtures/cpp/sample.cpp
+L1-3   | #include <string>
+L4-31  | namespace sample {
+L7-24  |   class Parser {
+L10-11 |     explicit Parser(std::string src)
+L13-19 |     std::string next_token() {
+L26-29 |   T doubled(T value) {

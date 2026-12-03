@@ -82,10 +82,11 @@ pub struct OutlineOpts {
     /// them to the following declaration. With the flag on, a
     /// comment is either a section or an annotation, never both:
     /// doc comments become `comment` sections and items lose their
-    /// trailing `// ...` notes. The default attaches comments to
-    /// the item below them. Applies to the tree-sitter and profile
-    /// tiers; the generic fallback keeps its leading-comment
-    /// annotation (see ASSUMPTIONS.md).
+    /// trailing `// ...` notes. Only has an effect together with
+    /// `--show-comments` — with comments dropped (the default)
+    /// there is nothing to make standalone. Applies to the
+    /// tree-sitter and profile tiers; the generic fallback keeps
+    /// its leading-comment annotation (see ASSUMPTIONS.md).
     #[arg(long, global = true)]
     pub standalone_comments: bool,
 
@@ -95,9 +96,10 @@ pub struct OutlineOpts {
     /// the outline shows code structure only, like codecore's, and
     /// the two can be compared head-to-head on structure alone.
     /// Comment lines are treated as blank for gap purposes (they do
-    /// not become gap leaves). Applies to the tree-sitter and
-    /// profile tiers; the generic fallback keeps its
-    /// leading-comment annotation either way.
+    /// not become gap leaves). Applies to the tree-sitter, profile
+    /// and generic tiers (the generic tier's leading-comment
+    /// annotation is dropped too; a leaf made only of comments
+    /// still shows, since its description *is* the comment text).
     #[arg(long, global = true)]
     pub show_comments: bool,
 
@@ -562,6 +564,7 @@ fn run_outline(args: Cli) -> ExitCode {
         sig_len: opts.sig_len,
         comment_len: opts.comment_len,
         max_tokens: opts.max_tokens,
+        show_comments: opts.show_comments,
     };
     // Outline in parallel; `collect` preserves input order, so the
     // output stays deterministic.
@@ -738,6 +741,7 @@ fn run_line(top_opts: &OutlineOpts, tree: bool, spec: String, path: String) -> E
         sig_len: top_opts.sig_len,
         comment_len: top_opts.comment_len,
         max_tokens: None,
+        show_comments: top_opts.show_comments,
     };
     let out = if tree {
         let by_section = crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);

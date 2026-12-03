@@ -1,9 +1,8 @@
-fixtures/typescript/sample.ts  typescript  32L
-L1     | comment // Sample TypeScript fixture for rrg tier-1 tests.
-L3     | imports import { Parser } from "./parser";
-L5-9   | interface export interface User {   // A user record.
-L11-14 | type export type Status =   // A string union type.
-L16-20 | enum export enum Fruit {   // Kinds of fruit.
-L22-28 | class export class Store {
-L25-27 |   method add(user: User): void {
-L30-32 | fn export const greet = (name: string): string => {
+fixtures/typescript/sample.ts
+L1-3   | import { Parser } from "./parser";
+L4-9   | export interface User {
+L10-14 | export type Status =
+L15-20 | export enum Fruit {
+L21-28 | export class Store {
+L25-27 |   add(user: User): void {
+L29-32 | export const greet = (name: string): string => {

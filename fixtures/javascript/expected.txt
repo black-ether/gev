@@ -1,8 +1,7 @@
-fixtures/javascript/sample.js  javascript  37L
-L1-3   | comment // Sample JavaScript fixture for rrg tier-1 tests.
-L5     | imports import { readFile } from "node:fs";
-L7-26  | class export class Parser {   // A tiny parser state holder.
-L12-15 |   method constructor(src) {
-L17-25 |   method nextToken() {   // Return the next token, or null at end of input.
-L28-31 | fn const double = (n) => {   // An arrow function stored in a const.
-L33-37 | fn export function main() {   // A plain function declaration.
+fixtures/javascript/sample.js
+L1-5   | import { readFile } from "node:fs";
+L6-26  | export class Parser {
+L12-15 |   constructor(src) {
+L17-25 |   nextToken() {
+L27-31 | const double = (n) => {
+L32-37 | export function main() {

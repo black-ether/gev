@@ -1,6 +1,5 @@
-fixtures/c/sample.c  c  24L
-L1     | comment // Sample C fixture for rrg tier-1 tests.
-L2-4   | imports #include <stdio.h>
-L6-10  | struct Parser {   // A tiny parser state holder.
-L12-18 | fn struct Parser *parser_new(const char *src) {   // Create a new parser over src.
-L20-24 | fn int main(void) {
+fixtures/c/sample.c
+L1-4   | #include <stdio.h>
+L5-10  | struct Parser {
+L11-18 | struct Parser *parser_new(const char *src) {
+L19-24 | int main(void) {
