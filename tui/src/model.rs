@@ -3,9 +3,11 @@
 //! state.
 //!
 //! Formatting mirrors `src/output.rs` in the `rrg` crate (the
-//! numbered renderer) function by function, because that module's
-//! helpers (`resolve_link`, `chain_prefix`, `own_start_line`,
-//! `range_str`, `max_range_width`) are private:
+//! numbered renderer) function by function. Since B1 the
+//! renderer's helpers (`resolve_link`, `chain_prefix`,
+//! `own_start_line`, `range_str`) are published and called
+//! directly; what remains local is the visible-rows adaptation
+//! of the same rules:
 //!
 //! * a section row is `{range padded to the widest visible range}
 //!   | {indent}{description}`, with the indent two spaces per
@@ -28,7 +30,7 @@
 use std::collections::HashSet;
 
 use rrg::model::{FileOutline, Section};
-use rrg::rules::{normalize_ws, truncate};
+use rrg::rules::truncate;
 
 /// CLI default `--sig-len`.
 pub const SIG_LEN: usize = 100;
@@ -85,17 +87,15 @@ pub fn section_at<'a>(roots: &'a [Section], path: &[usize]) -> &'a Section {
     cur
 }
 
-/// Follow wrapper links from the section at `head` (mirror of
-/// `resolve_link` in output.rs): returns the rendered section and
-/// its path.
+/// Follow wrapper links from the section at `head`: returns the
+/// rendered section and its path, via the library's published
+/// `resolve_link_counted` — the rendered section's path is the
+/// head's path extended by one first-child step per link.
 fn resolve<'a>(roots: &'a [Section], head: &[usize]) -> (&'a Section, Path) {
-    let mut cur = section_at(roots, head);
-    let mut target = head.to_vec();
-    while cur.is_wrapper_link() {
-        target.push(0);
-        cur = &cur.children[0];
-    }
-    (cur, target)
+    let (target, _, links) = rrg::output::resolve_link_counted(section_at(roots, head));
+    let mut target_path = head.to_vec();
+    target_path.extend(std::iter::repeat_n(0, links));
+    (target, target_path)
 }
 
 /// Build the display tree for a file's top-level sections.
@@ -155,52 +155,20 @@ pub fn build_tree(sections: &[Section]) -> Vec<Node> {
     roots
 }
 
-/// Range string for a span: `L{start}` for a single line,
-/// `L{start}-{end}` otherwise. Mirror of output.rs.
-fn range_str(start: usize, end: usize) -> String {
-    if start == end {
-        format!("L{start}")
-    } else {
-        format!("L{start}-{end}")
-    }
-}
-
-/// The compressed-path prefix for a link chain (mirror of
-/// `chain_prefix` in output.rs): the links' descriptions joined
-/// by ` › `, each truncated to `SIG_LEN`, skipping a link whose
-/// description line is the same as its child's.
-fn chain_prefix(roots: &[Section], head: &[usize]) -> String {
-    let mut prefix = String::new();
-    let mut cur = section_at(roots, head);
-    while cur.is_wrapper_link() {
-        let child = &cur.children[0];
-        if cur.start_line != child.start_line {
-            let part = truncate(&cur.description, SIG_LEN);
-            if prefix.is_empty() {
-                prefix = part;
-            } else {
-                prefix = format!("{prefix} › {part}");
-            }
-        }
-        cur = child;
-    }
-    prefix
-}
-
 /// The rendered text of one section row at the given range-column
 /// width (mirror of the section arm of `render_sections` in
 /// output.rs, minus the trailing newline).
 pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
     let head_s = section_at(roots, &node.head);
     let target_s = section_at(roots, &node.target);
-    let prefix = chain_prefix(roots, &node.head);
+    let prefix = rrg::output::chain_prefix(head_s, SIG_LEN);
     let indent = "  ".repeat(node.depth - 1);
     let desc = if prefix.is_empty() {
         truncate(&target_s.description, SIG_LEN)
     } else {
         format!("{prefix} › {}", truncate(&target_s.description, SIG_LEN))
     };
-    let range = range_str(head_s.start_line, head_s.end_line);
+    let range = rrg::output::range_str(head_s.start_line, head_s.end_line);
     let padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
     let mut line = format!("{padded} | {indent}{desc}");
     if let Some(c) = &target_s.comment {
@@ -209,29 +177,13 @@ pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
     line
 }
 
-/// The line a section's description comes from (mirror of
-/// `own_start_line` in output.rs, but returning `None` when no
-/// line matches, so callers can tell a real declaration line from
-/// the fallback): the first line in the section's range whose
-/// whitespace-normalized text equals its description.
-fn decl_line(s: &Section, source_lines: &[String]) -> Option<usize> {
-    if s.description.is_empty() {
-        return None;
-    }
-    (s.start_line..=s.end_line).find(|&n| {
-        source_lines
-            .get(n - 1)
-            .is_some_and(|l| normalize_ws(l) == s.description)
-    })
-}
-
 /// Sort key for a child header row among its parent's body lines:
-/// the child's own declaration line (mirror of the ordering in
-/// `assign_inline_lines` / `render_sections`), falling back to
-/// the range start.
+/// the child's own declaration line (the library's published
+/// `own_start_line_opt`: the line its description comes from, or
+/// `None` when no line matches), falling back to the range start.
 fn child_key(roots: &[Section], child: &Node, source_lines: &[String]) -> usize {
     let head_s = section_at(roots, &child.head);
-    decl_line(head_s, source_lines).unwrap_or(head_s.start_line)
+    rrg::output::own_start_line_opt(head_s, source_lines).unwrap_or(head_s.start_line)
 }
 
 /// The source lines an expanded node shows as its own body: every
@@ -240,7 +192,7 @@ fn child_key(roots: &[Section], child: &Node, source_lines: &[String]) -> usize 
 /// node's own declaration line (the header row already shows it).
 fn body_lines(roots: &[Section], node: &Node, source_lines: &[String]) -> Vec<usize> {
     let head_s = section_at(roots, &node.head);
-    let decl = decl_line(head_s, source_lines);
+    let decl = rrg::output::own_start_line_opt(head_s, source_lines);
     let child_spans: Vec<(usize, usize)> = node
         .children
         .iter()
@@ -335,7 +287,7 @@ pub fn visible_rows(
         .iter()
         .map(|n| {
             let hs = section_at(roots, &n.head);
-            range_str(hs.start_line, hs.end_line).chars().count()
+            rrg::output::range_str(hs.start_line, hs.end_line).chars().count()
         })
         .max()
         .unwrap_or(0);

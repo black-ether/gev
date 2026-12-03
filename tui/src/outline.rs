@@ -1,200 +1,53 @@
 //! File loading and outline production for the viewer.
 //!
-//! This mirrors the CLI's own pipeline (`src/cli.rs` in the `rrg`
-//! crate: `load_text_file` + `outline_loaded` with default
-//! options, `--tier auto`) using only the library's public API,
-//! because `outline_loaded` itself is private to the CLI module.
-//! The mirroring is deliberate and narrow: same size limit, same
-//! binary check, same detection, same tier dispatch (tree-sitter
-//! when a grammar is linked, then the profile tier, then generic),
-//! same tier-1 health-check fallback routing, same panic
-//! isolation. If the CLI's dispatch changes, this file must be
-//! re-checked against it — the parity tests in `tests/parity.rs`
-//! are the tripwire.
+//! Since B1 this is a thin wrapper over the library's published
+//! pipeline (`rrg::cli::outline_file` / `rrg::cli::outline_text`
+//! with `OutlineOptions::default()` — the CLI's own defaults):
+//! file loading, detection, tier dispatch (tree-sitter when a
+//! grammar is linked, then the profile tier, then generic), the
+//! tier-1 health-check fallback routing and both layers of
+//! panic isolation live in the library now, shared with the
+//! CLI, so the outlines the viewer produces cannot drift from
+//! `rrg`'s. What stays in this file is viewer policy only:
+//! `finish` (advisory `verify_tree` + range clamping) and the
+//! `Loaded` packaging.
 
-use std::path::Path;
-use std::time::Instant;
-
-use rrg::detect::{detect_with_content, LangKind};
-use rrg::model::{FileOutline, Section, Tier};
-use rrg::rules::{fnv1a_hex, normalize_lines};
+use rrg::cli::{OutlineOptions, OutlineOutcome};
+use rrg::model::{FileOutline, Section};
 use rrg::tier2::LazyProfiles;
 
-/// Why a file could not be loaded (before outlining).
+/// Why a file could not be loaded or outlined.
 pub enum LoadError {
-    /// Failed with a reason (missing file, directory, read error).
+    /// Failed with a reason (missing file, directory, read
+    /// error, internal pipeline error).
     Failed(String),
     /// Skipped with a notice (binary, over the size limit).
     Skipped(String),
 }
 
-/// Read a file's bytes, enforcing the CLI's size limit and binary
-/// (NUL) check. Returns the raw bytes and the lossily decoded text.
-/// Mirrors `load_text_file` in the CLI (without the memory-map
-/// fast path, which does not affect the result).
-pub fn load_text_file(display: &str, max_bytes: usize) -> Result<(Vec<u8>, String), LoadError> {
-    let path = Path::new(display);
-    let md = std::fs::metadata(path)
-        .map_err(|e| LoadError::Failed(format!("cannot read file: {e}")))?;
-    if md.is_dir() {
-        return Err(LoadError::Failed("is a directory".to_string()));
-    }
-    let size = md.len() as usize;
-    if size > max_bytes {
-        return Err(LoadError::Skipped(format!(
-            "NOTICE {display} skipped: file is {size} bytes, over the {max_bytes}-byte limit"
-        )));
-    }
-    let bytes = std::fs::read(path)
-        .map_err(|e| LoadError::Failed(format!("cannot read file: {e}")))?;
-    if bytes.contains(&0) {
-        return Err(LoadError::Skipped(format!(
-            "NOTICE {display} skipped: binary file (contains NUL bytes)"
-        )));
-    }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((bytes, text))
-}
-
 /// Outline already-loaded file content with the CLI's default
-/// options (`--tier auto`, comments dropped, split leaf sections
-/// above 150 lines, merge runs of 4+). Returns the outline and the
-/// file's normalized source lines.
+/// options. Returns the outline and the file's normalized
+/// source lines. (Kept under the name and shape the parity
+/// tests and app tests use.)
 ///
-/// Mirrors `outline_loaded` in `src/cli.rs`; see this module's
-/// docs. Panics inside a tier are isolated exactly as the CLI
-/// isolates them; a panic in the dispatch itself propagates to the
-/// caller (the CLI marks the file failed in that case; the viewer
-/// reports the error and exits).
+/// The library entry point isolates panics and reports them as
+/// `OutlineOutcome::Failed`; this wrapper's original contract
+/// let a dispatch-level panic propagate, and its callers still
+/// treat one as a hard failure — so a `Failed` outcome panics
+/// here with the library's reason.
 pub fn outline_loaded(
     display: &str,
     bytes: &[u8],
     text: &str,
     profiles: &LazyProfiles,
 ) -> (FileOutline, Vec<String>) {
-    let detected = detect_with_content(display, text);
-    let lines = normalize_lines(text);
-    let max_section_lines = rrg::model::defaults::MAX_LEAF_LINES;
-    let merge_min = rrg::model::defaults::MERGE_RUN_MIN;
-    let t3opts = rrg::tier3::Tier3Options {
-        lang: detected.lang.clone(),
-        max_section_lines,
-        merge_run_min: merge_min,
-        show_comments: false,
-    };
-    let t1opts = rrg::tier1::Tier1Options {
-        lang: detected.lang.clone(),
-        max_section_lines,
-        merge_run_min: merge_min,
-        standalone_comments: false,
-        show_comments: false,
-        ..rrg::tier1::Tier1Options::default()
-    };
-    let t2opts = rrg::tier2::Tier2Options {
-        lang: detected.lang.clone(),
-        max_section_lines,
-        merge_run_min: merge_min,
-        standalone_comments: false,
-        show_comments: false,
-    };
-    let has_grammar = rrg::tier1::has_grammar(&detected.lang);
-    let started = Instant::now();
-
-    type Parts = (
-        Vec<Section>,
-        usize,
-        usize,
-        Tier,
-        usize,
-        Option<String>,
-    );
-
-    // Generic tier, panic-isolated (mirrors the CLI's `generic`).
-    let generic = |reason: Option<&'static str>| -> Parts {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rrg::tier3::outline_generic(text, &t3opts)
-        })) {
-            Ok(o) => (
-                o.sections,
-                o.splits,
-                o.merges,
-                Tier::Generic,
-                0,
-                reason.map(|r| r.to_string()),
-            ),
-            Err(_) => (
-                Vec::new(),
-                0,
-                0,
-                Tier::Generic,
-                0,
-                reason.map(|r| r.to_string()),
-            ),
-        }
-    };
-    // Profile tier, panic-isolated. `None` when there is no profile
-    // or the tier panicked (the caller then falls back to generic).
-    let try_profile = |reason: Option<&'static str>| -> Option<Parts> {
-        let p = profiles
-            .get()
-            .for_lang(&detected.lang)
-            .or_else(|| profiles.get().for_path(display))?;
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rrg::tier2::outline_profile(text, &p, &t2opts)
-        })) {
-            Ok(t2) => Some((
-                t2.sections,
-                t2.splits,
-                t2.merges,
-                t2.tier,
-                0,
-                reason.map(|r| r.to_string()),
-            )),
-            Err(_) => None,
-        }
-    };
-
-    let (sections, splits, merges, tier, error_lines, fallback_reason) = if has_grammar {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rrg::tier1::outline_treesitter(text, &t1opts)
-        })) {
-            Ok(o) if !o.fallback => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, None),
-            Ok(o) => {
-                // Tier-1 health-check fallback: prefer tier 2 when
-                // a profile exists for this language. The fallback
-                // reason is tier 1's, whichever tier wins.
-                let reason = o.fallback_reason.map(|r| r.to_string());
-                match try_profile(None) {
-                    Some(t2) if t2.3 == Tier::Profile => {
-                        (t2.0, t2.1, t2.2, t2.3, t2.4, reason)
-                    }
-                    _ => (o.sections, o.splits, o.merges, o.tier, o.error_region_lines, reason),
-                }
-            }
-            Err(_) => generic(Some("tier-panic")),
-        }
-    } else if let Some(t2) = try_profile(None) {
-        t2
-    } else {
-        generic(None)
-    };
-    let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let stats = rrg::model::Stats::compute(&sections, &lines, splits, merges, tier, error_lines, parse_ms);
-    let lang_unknown = detected.kind == LangKind::Unknown;
-    (
-        FileOutline {
-            path: display.to_string(),
-            lang: detected.lang,
-            total_lines: lines.len(),
-            tier,
-            hash: fnv1a_hex(bytes),
-            sections,
-            stats,
-            fallback_reason,
-            lang_unknown,
-        },
-        lines,
-    )
+    match rrg::cli::outline_text(display, bytes, text, &OutlineOptions::default(), profiles) {
+        OutlineOutcome::Outlined(outline, _note, lines) => (outline, lines),
+        OutlineOutcome::Failed(reason) => panic!("{reason}"),
+        // The in-memory entry never skips: the content is
+        // already loaded, so there is nothing to skip.
+        OutlineOutcome::Skipped(notice) => panic!("{notice}"),
+    }
 }
 
 /// A loaded and outlined file, with the tree-verification
@@ -261,17 +114,15 @@ fn clamp_ranges(sections: &mut [Section], total_lines: usize) {
     }
 }
 
-/// Load and outline one file end to end, panic-isolated as a
-/// whole (mirrors the CLI's `process_file`).
+/// Load and outline one file end to end via the library's
+/// published [`outline_file`](rrg::cli::outline_file) (which
+/// carries the panic isolation), then apply the viewer's
+/// `finish` policy.
 pub fn process_file(display: &str, profiles: &LazyProfiles) -> Result<Loaded, LoadError> {
-    let (bytes, text) = load_text_file(display, rrg::model::defaults::MAX_FILE_BYTES)?;
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        outline_loaded(display, &bytes, &text, profiles)
-    })) {
-        Ok((outline, lines)) => Ok(finish(outline, lines)),
-        Err(_) => Err(LoadError::Failed(
-            "internal error while outlining (isolated)".to_string(),
-        )),
+    match rrg::cli::outline_file(display, &OutlineOptions::default(), profiles) {
+        OutlineOutcome::Outlined(outline, _note, lines) => Ok(finish(outline, lines)),
+        OutlineOutcome::Skipped(notice) => Err(LoadError::Skipped(notice)),
+        OutlineOutcome::Failed(reason) => Err(LoadError::Failed(reason)),
     }
 }
 
