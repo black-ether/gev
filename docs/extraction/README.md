@@ -71,3 +71,43 @@ cargo run --example extraction_probe -- markdown <file>
 ```
 
 It is a test harness, not a proposed rrg command.
+
+## Module B — Comments
+
+Interface:
+
+```rust
+let out = rrg::extract::extract_comments(source); // language from
+// `source.language`, else inferred from `source.path`'s extension
+```
+
+`CommentExtraction` contains:
+
+- `lines`: per-line `LineKind` (blank / code / comment / mixed) —
+  the lexical record Module C reuses instead of re-scanning;
+- `fragments`: every comment occurrence with its exact `raw_text`,
+  cleaned `text_lines`, placement (standalone / leading / trailing /
+  embedded), and semantic `roles`;
+- `blocks`: standalone blocks (runs of consecutive standalone line
+  comments, or one self-contained block comment) with cleaned
+  first-sentence titles in the prototype's convention (first
+  sentence, decoration stripped, 80-char cap; separator-only and
+  bare-number blocks have no title);
+- `section_candidates`: a titled block plus the following code
+  associated with it — header grouping, range, following-code range,
+  title-line indent, and an explicit-marker flag;
+- `leading_code_range` / `unassociated_code_ranges`: code that no
+  candidate claims.
+
+Roles are non-exclusive: license header, file header, declaration
+documentation, logical section marker, inline explanatory,
+commented-out code (heuristic), ordinary.
+
+The lexer is a per-language-profile state machine: comment markers
+inside strings, template literals, raw strings, and common heredoc /
+here-string forms are not comments; Python docstrings are code.
+Two prototype behaviours are corrected, not reproduced (see the
+compatibility report): candidates start at their own comment rather
+than at line 1, and following-code association stops at a clear
+dedent boundary instead of always running to the next marker or EOF.
+

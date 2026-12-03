@@ -11,12 +11,14 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use rrg::extract::{extract_markdown, SourceInput};
+use std::path::Path;
+
+use rrg::extract::{extract_comments, extract_markdown, SourceInput};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() != 3 {
-        eprintln!("usage: extraction_probe <markdown> <file>");
+        eprintln!("usage: extraction_probe <markdown|comments> <file>");
         return ExitCode::from(2);
     }
     let content = match fs::read_to_string(&args[2]) {
@@ -26,9 +28,10 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let input = SourceInput::new(&content);
+    let input = SourceInput::new(&content).with_path(Path::new(&args[2]));
     let json = match args[1].as_str() {
         "markdown" => serde_json::to_string_pretty(&extract_markdown(input)),
+        "comments" => serde_json::to_string_pretty(&extract_comments(input)),
         _ => {
             eprintln!("unknown extraction kind: {}", args[1]);
             return ExitCode::from(2);
