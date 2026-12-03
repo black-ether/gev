@@ -839,12 +839,17 @@ struct Walk<'a> {
     comments: Vec<CommentNode>,
     /// Direct named children of the root that are import nodes.
     top_imports: Vec<(usize, usize)>,
+    /// 1-based inclusive spans of triple-quoted string literals
+    /// (`"""..."""` / `'''...'''`): gap filling merges every run
+    /// inside one such span into a single leaf, so a module
+    /// docstring is one section, not one per paragraph.
+    string_spans: Vec<(usize, usize)>,
 }
 
 fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
     let name_fields = name_fields_for(lang);
     let body_fields = body_fields_for(lang);
-    let mut walk = Walk { candidates: Vec::new(), comments: Vec::new(), top_imports: Vec::new() };
+    let mut walk = Walk { candidates: Vec::new(), comments: Vec::new(), top_imports: Vec::new(), string_spans: Vec::new() };
     // Work item: node, pending wrapper range (1-based lines),
     // parent candidate index, direct child of the root.
     let mut stack: Vec<(Node<'a>, Option<(usize, usize)>, Option<usize>, bool)> =
@@ -859,6 +864,19 @@ fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
                 text: node_text(&node, source).to_string(),
             });
             continue;
+        }
+        // Triple-quoted string spans (Python `"""..."""` /
+        // `'''...'''`): only the `string` node itself counts — its
+        // `string_start` / `string_content` children share the
+        // "string" substring in their kind but are not literals.
+        if node.is_named() && node.kind() == "string" {
+            let t = node_text(&node, source).trim_start();
+            if t.starts_with("\"\"\"") || t.starts_with("'''") {
+                walk.string_spans.push((
+                    node.start_position().row + 1,
+                    node_end_line(&node),
+                ));
+            }
         }
         // Top-level import nodes (direct children of the root only —
         // import_spec/import_clause children of an import node share
@@ -1258,6 +1276,7 @@ fn fill_top_level(
     standalone_comments: bool,
     show_comments: bool,
     comments: &[CommentNode],
+    string_spans: &[(usize, usize)],
 ) -> Vec<Section> {
     let total = lines.len();
     if total == 0 {
@@ -1325,7 +1344,19 @@ fn fill_top_level(
                 }
                 // else: blank-only gap — leave the start alone.
             } else {
-                out.extend(gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, show_comments, comments));
+                let (leaves, delim) = gap_leaves(lines, cursor, s.start_line - 1, lang, standalone_comments, show_comments, comments, string_spans);
+                if let Some((ds, de)) = delim {
+                    // The gap held only delimiter lines: fold them
+                    // into the previous section as trailer lines,
+                    // or into this section as header lines when
+                    // there is no previous section.
+                    if let Some(prev) = out.last_mut() {
+                        prev.end_line = de;
+                    } else {
+                        s.start_line = s.start_line.min(ds);
+                    }
+                }
+                out.extend(leaves);
             }
         }
         cursor = s.end_line + 1;
@@ -1354,10 +1385,36 @@ fn fill_top_level(
                     }
                 }
             } else {
-                out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, true, comments));
+                // The gap held only comment lines but is separated
+                // from the last section: its own `comment` leaves
+                // (gap leaves with comments shown, so the lines
+                // stay covered).
+                let (leaves, delim) = gap_leaves(lines, cursor, total, lang, standalone_comments, true, comments, string_spans);
+                if let Some((ds, de)) = delim {
+                    // A delimiter-only gap cannot reach this branch
+                    // (a delimiter line is a code line), but stay
+                    // total anyway: keep one leaf for the span (see
+                    // the trailing-gap note below — a trailing
+                    // delimiter is never the last section's trailer).
+                    out.push(gap_leaf(lines, ds, de, lang, comments, true));
+                }
+                out.extend(leaves);
             }
         } else {
-            out.extend(gap_leaves(lines, cursor, total, lang, standalone_comments, show_comments, comments));
+            let (leaves, delim) = gap_leaves(lines, cursor, total, lang, standalone_comments, show_comments, comments, string_spans);
+            if let Some((ds, de)) = delim {
+                // The trailing gap held only delimiter lines: keep
+                // one leaf for them instead of folding them into the
+                // last section. The last section already ends at its
+                // own closer (by construction, in both tiers), so a
+                // trailing delimiter closes an enclosing construct
+                // or is stray noise — folding it in would extend the
+                // section past its own closer (the range bug the
+                // paren-group test pins). One leaf also means the
+                // outline is never empty for a non-empty gap.
+                out.push(gap_leaf(lines, ds, de, lang, comments, true));
+            }
+            out.extend(leaves);
         }
     }
     out
@@ -1377,6 +1434,18 @@ fn fill_top_level(
 /// covered. The caller guarantees the gap holds at least one code
 /// line (see `fill_top_level`), so every comment sub-run finds a
 /// code leaf to fold into.
+///
+/// Two run-level rules apply before that split, in both modes:
+/// * a run starting inside a triple-quoted string span merges
+///   every run inside that span into one leaf (a module docstring
+///   is one leaf, not one per paragraph);
+/// * a delimiter-only run (bare closers: `}`, `});`, `} else {`,
+///   …) folds into the previous leaf in this gap as a trailer
+///   line, or is held to fold into the next leaf as a header
+///   line. When the whole gap is delimiter-only runs, no leaf is
+///   produced here: the span is returned so the caller can fold it
+///   into a neighbouring section (or keep one leaf when there is
+///   no neighbour at all).
 fn gap_leaves(
     lines: &[String],
     start: usize,
@@ -1385,12 +1454,15 @@ fn gap_leaves(
     standalone: bool,
     show_comments: bool,
     comments: &[CommentNode],
-) -> Vec<Section> {
+    string_spans: &[(usize, usize)],
+) -> (Vec<Section>, Option<(usize, usize)>) {
     let mut out = Vec::new();
     let mut i = start;
     // A comment-only run held for the next code leaf (leading
     // comments before the first code line of the gap).
     let mut pending: Option<(usize, usize)> = None;
+    // A leading delimiter-only run held for the next leaf.
+    let mut pending_delim: Option<(usize, usize)> = None;
     while i <= end {
         while i <= end && is_blank(&lines[i - 1]) {
             i += 1;
@@ -1402,6 +1474,47 @@ fn gap_leaves(
         while j <= end && !is_blank(&lines[j - 1]) {
             j += 1;
         }
+        // 1. String-span merge: the run starts inside one
+        // triple-quoted string span — merge every run inside that
+        // span (across blank lines) into a single leaf.
+        if let Some((_, se)) = crate::rules::span_containing(string_spans, i) {
+            let span_end = se.min(end);
+            let mut m = span_end;
+            while m > i && is_blank(&lines[m - 1]) {
+                m -= 1;
+            }
+            let leaf_end = m;
+            let mut leaf_start = i;
+            if let Some((ps, _)) = pending_delim {
+                leaf_start = leaf_start.min(ps);
+            }
+            if let Some((ps, _)) = pending {
+                leaf_start = leaf_start.min(ps);
+            }
+            pending = None;
+            pending_delim = None;
+            out.push(gap_leaf(lines, leaf_start, leaf_end, lang, comments, show_comments));
+            i = leaf_end + 1;
+            continue;
+        }
+        // 2. Delimiter-only run: fold into the previous leaf as a
+        // trailer line, or hold it for the next leaf.
+        if (i..j).all(|n| crate::rules::is_delimiter_only_line(&lines[n - 1])) {
+            if let Some(last) = out.last_mut() {
+                last.end_line = j - 1;
+            } else {
+                pending_delim = Some(match pending_delim {
+                    Some((ps, _)) => (ps, j - 1),
+                    None => (i, j - 1),
+                });
+            }
+            i = j;
+            continue;
+        }
+        // 3. Ordinary run: the existing comment/code split. A held
+        // delimiter run folds into the first leaf this run creates
+        // (its start extends back over the delimiter lines).
+        let out_len_before = out.len();
         if standalone {
             // Split the run into maximal sub-runs of equal
             // comment-ness.
@@ -1449,6 +1562,13 @@ fn gap_leaves(
         } else {
             out.push(gap_leaf(lines, i, j - 1, lang, comments, true));
         }
+        if out.len() > out_len_before {
+            if let Some((ps, _)) = pending_delim.take() {
+                if let Some(leaf) = out.get_mut(out_len_before) {
+                    leaf.start_line = leaf.start_line.min(ps);
+                }
+            }
+        }
         i = j;
     }
     // A trailing comment run with no following code in this gap:
@@ -1459,7 +1579,12 @@ fn gap_leaves(
             last.end_line = pe;
         }
     }
-    out
+    // A held delimiter span with no leaf at all: the gap held only
+    // delimiter runs. The caller folds it into a neighbour (or
+    // keeps one leaf). A held span alongside leaves cannot happen:
+    // the first leaf created consumes it (see step 3 above).
+    let delim = if out.is_empty() { pending_delim } else { None };
+    (out, delim)
 }
 
 /// True when the line span holds at least one code line (a
@@ -1586,7 +1711,7 @@ pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {
     }
     let mut sections = crate::timing::span("t1-build", || {
         let mut sections = build_tree(&walk.candidates, &walk.comments, source, &lines, opts.standalone_comments, opts.show_comments);
-        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.comments);
+        sections = fill_top_level(sections, &walk.top_imports, &lines, &opts.lang, opts.standalone_comments, opts.show_comments, &walk.comments, &walk.string_spans);
         sections
     });
     let counts = crate::timing::span("t1-postprocess", || {
@@ -2120,6 +2245,50 @@ mod tests {
         assert_eq!((a.start_line, a.end_line), (1, 3));
         let b = flat.iter().find(|s| s.description == "fn b() {").expect("fn b");
         assert_eq!(b.start_line, 5, "doc comment folds into fn b");
+    }
+
+    // -----------------------------------------------------------------
+    // Round B: gap/fill overhaul — docstring spans + delimiter
+    // folds (ASSUMPTIONS items 108-109).
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn module_docstring_is_one_leaf() {
+        // P4-1: a module docstring is one leaf, not one section per
+        // paragraph (runs inside one triple-quoted string span
+        // merge, across blank lines).
+        let src = "\"\"\"\nPara one.\n\nPara two.\n\nPara three.\n\"\"\"\n\ndef f():\n    pass\n";
+        for show in [true, false] {
+            let o = outline_treesitter(src, &Tier1Options { show_comments: show, ..opts("python") });
+            check_ok(&o, src);
+            let mut flat = Vec::new();
+            flatten(&o.sections, &mut flat);
+            assert_eq!(flat.len(), 2, "one docstring leaf + fn (show={show}): {flat:?}");
+            let doc = &flat[0];
+            assert_eq!((doc.start_line, doc.end_line), (1, 7), "docstring is one leaf (show={show})");
+            assert_eq!(doc.kind, "comment");
+            assert_eq!(flat[1].description, "def f():");
+        }
+    }
+
+    #[test]
+    fn bare_closers_fold_into_neighbours() {
+        // P4-3: a blank-separated bare closer (`});`) is not a
+        // section of its own — it folds into the neighbouring
+        // section as a trailer line.
+        let src = "fn a() {\n    x();\n}\n\n});\n\nfn b() {\n    y();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            flat.iter().all(|s| s.description != "});"),
+            "no bare-closer section: {flat:?}"
+        );
+        let a = flat.iter().find(|s| s.description == "fn a() {").expect("fn a");
+        assert_eq!((a.start_line, a.end_line), (1, 5), "closer folds into fn a as a trailer line");
+        let b = flat.iter().find(|s| s.description == "fn b() {").expect("fn b");
+        assert_eq!(b.start_line, 7);
     }
 
     // -----------------------------------------------------------------

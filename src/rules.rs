@@ -202,6 +202,81 @@ pub fn is_closer_line(line: &str) -> bool {
     )
 }
 
+/// True when a line holds no code beyond block closers and branch
+/// continuations: `}`, `});`, `},`, `)`, `]`, and `} else {` /
+/// `} catch {` / `} finally {` (with an optional `if (...)` /
+/// `(...)` condition and an optional `{` / `;`). Line-shape-based,
+/// not word-based: a real statement such as Python's `else:` does
+/// not match (no leading closer, no `{`), and a closer line
+/// carrying a trailing comment does not match either. Used by
+/// `gap_leaves` (tiers 1 and 2) to fold bare closers into
+/// neighbouring sections instead of making them sections.
+pub fn is_delimiter_only_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // Shape 1: closers only, with an optional trailing `,` or `;`.
+    let core = t
+        .strip_suffix(',')
+        .or_else(|| t.strip_suffix(';'))
+        .unwrap_or(t);
+    if !core.is_empty() && core.chars().all(|c| matches!(c, '}' | ')' | ']')) {
+        return true;
+    }
+    // Shape 2: `}` + else/catch/finally/while [+ optional `if (...)`
+    // / `(...)`] [+ optional `{` / `;`], nothing else.
+    let Some(rest) = t.strip_prefix('}') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let after_kw = ["else", "catch", "finally", "while"].iter().find_map(|k| {
+        rest.strip_prefix(k).filter(|r| {
+            r.is_empty() || r.starts_with(|c: char| !c.is_alphanumeric() && c != '_')
+        })
+    });
+    let Some(after_kw) = after_kw else {
+        return false;
+    };
+    let mut r = after_kw.trim_start();
+    if let Some(after_if) = r.strip_prefix("if").filter(|s| {
+        s.is_empty() || s.starts_with(|c: char| !c.is_alphanumeric() && c != '_')
+    }) {
+        r = after_if.trim_start();
+    }
+    if r.starts_with('(') {
+        // Skip a balanced parenthesised condition.
+        let mut depth = 0i32;
+        let mut closed = false;
+        for (idx, c) in r.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        r = r[idx + 1..].trim_start();
+                        closed = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closed {
+            return false;
+        }
+    }
+    let r = r.strip_prefix('{').or_else(|| r.strip_prefix(';')).unwrap_or(r);
+    r.trim().is_empty()
+}
+
+/// First span (start, end — 1-based inclusive) containing `line`,
+/// if any. Used to test whether a gap run sits inside one string
+/// span (tiers 1 and 2).
+pub fn span_containing(spans: &[(usize, usize)], line: usize) -> Option<(usize, usize)> {
+    spans.iter().copied().find(|&(s, e)| line >= s && line <= e)
+}
+
 /// Estimate tokens as characters / 4 (spec estimate).
 pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count() / 4
@@ -575,6 +650,46 @@ mod tests {
         assert_eq!(strip_comment("# comment", &["#"]), Some("comment".to_string()));
         assert_eq!(strip_comment("/* block */", &["//"]), Some("block".to_string()));
         assert_eq!(strip_comment("let x = 1;", &["//"]), None);
+    }
+
+    #[test]
+    fn delimiter_only_line_shapes() {
+        // Bare closers and branch continuations (P4-3).
+        for line in [
+            "}",
+            "});",
+            "},",
+            ")",
+            "];",
+            "})",
+            "} else {",
+            "} else if (x) {",
+            "} catch (e) {",
+            "} catch {",
+            "} finally {",
+            "} while (x);",
+            "} else",
+            "    });   ",
+        ] {
+            assert!(is_delimiter_only_line(line), "{line:?} must be delimiter-only");
+        }
+        // Real statements and decorated closers must NOT match:
+        // the predicate is line-shape-based, not word-based.
+        for line in [
+            "",
+            "else:",
+            "end",
+            "} else foo",
+            "let x = 1;",
+            "} // comment",
+            "} else { // c",
+            "foo();",
+            "} else if x {",
+            "x = }",
+            "} else (x) y",
+        ] {
+            assert!(!is_delimiter_only_line(line), "{line:?} must NOT be delimiter-only");
+        }
     }
 
     #[test]
