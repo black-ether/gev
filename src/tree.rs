@@ -31,7 +31,7 @@ use std::collections::HashMap;
 
 use crate::model::{FileOutline, Section};
 use crate::output::{InlineLine, RenderOpts, RenderedText};
-use crate::rules::{estimate_tokens, truncate};
+use crate::rules::{estimate_tokens, normalize_ws, truncate};
 
 /// Maximum leaf span (lines) expanded into per-statement detail lines.
 /// Minimum length (lines) of a leading comment run to become a Header
@@ -758,15 +758,34 @@ fn inline_detail_nodes(s: &Section, inline: Option<&InlineMap>) -> Vec<(usize, T
         .collect()
 }
 
+/// A section's own declaration line: the first line in its range
+/// whose whitespace-normalized text equals its description (the
+/// description is that line, normalized). A section's range can
+/// start above that line on a folded-in header comment, and a
+/// parent and its first child can share that start — ordering
+/// children by the range start would put the child ahead of a
+/// parent's own declaration line. Falls back to the range start
+/// for sections whose description matches no line (synthetic
+/// groups).
+fn own_start(s: &Section, lines: &[String]) -> usize {
+    if s.description.is_empty() {
+        return s.start_line;
+    }
+    (s.start_line..=s.end_line)
+        .find(|&n| lines.get(n - 1).is_some_and(|l| normalize_ws(l) == s.description))
+        .unwrap_or(s.start_line)
+}
+
 /// Merge child section nodes with a section's inline detail lines,
-/// in source order (by start line). An inline line sorts before a
-/// child starting on the same line, matching the numbered format.
-fn merge_inline(children: Vec<TNode>, inline_nodes: Vec<(usize, TNode)>) -> Vec<TNode> {
+/// in source order (by each child's own declaration line, and each
+/// inline line's number). An inline line sorts before a child
+/// starting on the same line, matching the numbered format.
+fn merge_inline(children: Vec<(usize, TNode)>, inline_nodes: Vec<(usize, TNode)>) -> Vec<TNode> {
     // Inline lines first, then children: the stable sort keeps an
     // inline line ahead of a child starting on the same line,
     // matching the numbered format.
     let mut items: Vec<(usize, TNode)> = inline_nodes;
-    items.extend(children.into_iter().map(|c| (c.start, c)));
+    items.extend(children);
     items.sort_by_key(|(k, _)| *k);
     items.into_iter().map(|(_, n)| n).collect()
 }
@@ -803,10 +822,13 @@ fn build_section_node(
     if let Some(title) = member_title(s) {
         let mut self_leaf = self_leaf_line(s, lines);
         self_leaf.suffix = String::new();
-        let mut children = vec![self_leaf];
+        let mut children: Vec<(usize, TNode)> = vec![(own_start(s, lines), self_leaf)];
         if cur_depth < depth {
             for c in &s.children {
-                children.push(build_section_node(c, lines, depth, cur_depth + 1, opts, inline));
+                children.push((
+                    own_start(c, lines),
+                    build_section_node(c, lines, depth, cur_depth + 1, opts, inline),
+                ));
             }
         }
         let children = merge_inline(children, inline_detail_nodes(s, inline));
@@ -844,10 +866,15 @@ fn build_section_node(
     // else a leaf line.
     if !s.children.is_empty() && cur_depth < depth {
         let label = section_title(s, lines, opts);
-        let children: Vec<TNode> = s
+        let children: Vec<(usize, TNode)> = s
             .children
             .iter()
-            .map(|c| build_section_node(c, lines, depth, cur_depth + 1, opts, inline))
+            .map(|c| {
+                (
+                    own_start(c, lines),
+                    build_section_node(c, lines, depth, cur_depth + 1, opts, inline),
+                )
+            })
             .collect();
         let children = merge_inline(children, inline_detail_nodes(s, inline));
         return TNode::container(&label, s.start_line, extend_end(lines, s.end_line), children);

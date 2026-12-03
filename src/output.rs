@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::model::{FileOutline, Section, Stats};
-use crate::rules::{compute_hidden_counts, estimate_tokens, truncate};
+use crate::rules::{compute_hidden_counts, estimate_tokens, normalize_ws, truncate};
 
 /// Rendering options shared by text and JSON output.
 #[derive(Debug, Clone, Copy)]
@@ -88,8 +88,13 @@ pub(crate) struct InlineLine {
 /// Code lines to inject after a section's outline line in `rrg line`,
 /// keyed by section address. The line number is right-aligned in the
 /// range column (see render_sections), so no width is stored here.
+/// Inline context for the numbered renderer: which source lines
+/// to show under each section, and each displayed section's own
+/// declaration line (used to order a section's own code lines
+/// against its children — see `assign_inline_lines`).
 struct InlineCtx<'a> {
     by_section: &'a HashMap<*const Section, Vec<InlineLine>>,
+    own_start: &'a HashMap<*const Section, usize>,
 }
 
 /// Render one file's outline as text, injecting the given source
@@ -112,40 +117,71 @@ pub fn render_outline_text_with_lines(
     if opts.depth == 0 {
         return out;
     }
-    let by_section =
+    let (by_section, own_start) =
         assign_inline_lines(&outline.sections, opts.depth, source_lines, show);
-    let inline = InlineCtx { by_section: &by_section };
+    let inline = InlineCtx { by_section: &by_section, own_start: &own_start };
     render_sections(&outline.sections, 1, opts.depth, opts, Some(&inline), &mut out);
     out
 }
 
 /// Assign each (line_no, is_target) to the deepest displayed
-/// section containing it, and collect the source text. Lines that
+/// section containing it, and collect the source text. A section
+/// contains a line from its own declaration line (the line its
+/// description comes from) to its end — not from its range start,
+/// which can sit above it on a folded-in header comment. Lines that
 /// fall in a gap (no displayed section contains them — a blank
 /// line between sections, or a comment dropped by
 /// `--show-comments`) attach to the nearest preceding displayed
 /// section, or the first section when there is none, so the code
 /// block stays together and in order. Returns the map keyed by
-/// section address.
+/// section address, plus each displayed section's own declaration
+/// line (the numbered renderer orders a section's own code lines
+/// against its children by it, so a parent's declaration line
+/// prints before a child that folds the same header comment).
 pub(crate) fn assign_inline_lines(
     sections: &[Section],
     depth_limit: usize,
     source_lines: &[String],
     show: &[(usize, bool)],
-) -> HashMap<*const Section, Vec<InlineLine>> {
-    // Displayed sections in pre-order: (address, start, end, depth).
+) -> (
+    HashMap<*const Section, Vec<InlineLine>>,
+    HashMap<*const Section, usize>,
+) {
+    // Displayed sections in pre-order: (address, own_start, end,
+    // depth). `own_start` is the line the section's description
+    // comes from — the first line in its range whose
+    // whitespace-normalized text equals its description. A section's
+    // range can start above that line (a folded-in header comment),
+    // and a parent and its first child can share that start; using
+    // the range start for containment would let a parent's own
+    // declaration line attach to the child. Sections whose
+    // description matches no line (synthetic groups) fall back to
+    // the range start.
     let mut displayed: Vec<(*const Section, usize, usize, usize)> = Vec::new();
     let mut stack: Vec<(&Section, usize)> = sections.iter().rev().map(|s| (s, 1)).collect();
     while let Some((s, d)) = stack.pop() {
         if d > depth_limit {
             continue;
         }
-        displayed.push((s as *const Section, s.start_line, s.end_line, d));
+        let own_start = if s.description.is_empty() {
+            s.start_line
+        } else {
+            (s.start_line..=s.end_line)
+                .find(|&n| {
+                    source_lines
+                        .get(n - 1)
+                        .is_some_and(|l| normalize_ws(l) == s.description)
+                })
+                .unwrap_or(s.start_line)
+        };
+        displayed.push((s as *const Section, own_start, s.end_line, d));
         stack.extend(s.children.iter().rev().map(|c| (c, d + 1)));
     }
     let mut by_section: HashMap<*const Section, Vec<InlineLine>> = HashMap::new();
+    let own_start_map: HashMap<*const Section, usize> =
+        displayed.iter().map(|&(ptr, start, _, _)| (ptr, start)).collect();
     if displayed.is_empty() {
-        return by_section;
+        return (by_section, own_start_map);
     }
     for &(line_no, is_target) in show {
         // Deepest displayed section containing this line.
@@ -181,7 +217,7 @@ pub(crate) fn assign_inline_lines(
             .or_default()
             .push(InlineLine { line_no, is_target, text });
     }
-    by_section
+    (by_section, own_start_map)
 }
 
 /// Range string for a section: `L{start}` for a single line,
@@ -279,7 +315,15 @@ fn render_sections(
                     }
                 }
                 for c in &s.children {
-                    items.push((c.start_line, RenderItem::Section(c, d + 1)));
+                    // Order a child by its own declaration line,
+                    // not its range start: a child that folds the
+                    // same header comment as its parent starts
+                    // above its declaration, and a parent's own code
+                    // line before that declaration must print first.
+                    let key = inline
+                        .and_then(|ctx| ctx.own_start.get(&(c as *const Section)).copied())
+                        .unwrap_or(c.start_line);
+                    items.push((key, RenderItem::Section(c, d + 1)));
                 }
                 items.sort_by_key(|(k, _)| *k);
                 for (_, it) in items.into_iter().rev() {

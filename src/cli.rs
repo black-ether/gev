@@ -749,7 +749,8 @@ fn run_line(top_opts: &OutlineOpts, tree: bool, spec: String, path: String) -> E
         show_comments: top_opts.show_comments,
     };
     let out = if tree {
-        let by_section = crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);
+        let (by_section, _) =
+            crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);
         crate::tree::render_outline_tree(&outline, &lines, &render_opts, Some(&by_section)).text
     } else {
         crate::output::render_outline_text_with_lines(&outline, &render_opts, &lines, &show)
@@ -861,7 +862,7 @@ fn run_find(
         let mut show: Vec<(usize, bool)> = shown.into_iter().collect();
         show.sort_unstable();
         if tree {
-            let by_section =
+            let (by_section, _) =
                 crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);
             out.push_str(
                 &crate::tree::render_outline_tree(&outline, &lines, &render_opts, Some(&by_section))

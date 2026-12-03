@@ -853,6 +853,39 @@ fn line_tree_shows_inline_lines_as_details() {
 }
 
 #[test]
+fn inline_declaration_line_attaches_to_its_section() {
+    // A class and its first child fold the same header comment, so
+    // both ranges start on the comment line. The class's own
+    // declaration line must inline under the class, before the
+    // constructor — not under the constructor (the deepest section
+    // containing the line by range start).
+    let d = TempDir::new("inline-decl");
+    let f = d.write(
+        "a.js",
+        "/** A line item. */\nclass Item {\n  constructor() {\n  }\n  reserve() {\n  }\n}\n",
+    );
+    let o = run(&["line", "2", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let decl = out.find("2 >   class Item {").expect("inline decl line");
+    let ctor = out.find("constructor()").expect("constructor line");
+    assert!(decl < ctor, "{out}");
+    // Same for `find`, in both views.
+    let o = run(&["find", "class Item", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let decl = out.find("2 >   class Item {").expect("inline decl line");
+    let ctor = out.find("constructor()").expect("constructor line");
+    assert!(decl < ctor, "{out}");
+    let o = run(&["find", "--tree", "class Item", f.to_str().unwrap(), "-d", "2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let decl = out.find("L2  > class Item {").expect("inline decl line");
+    let ctor = out.find("constructor()").expect("constructor line");
+    assert!(decl < ctor, "{out}");
+}
+
+#[test]
 fn line_depth_two_interleaves_code_with_children() {
     let d = TempDir::new("line-depth2");
     let f = d.write(
