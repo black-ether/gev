@@ -1023,6 +1023,163 @@ fn find_decls(profile: &CompiledProfile, lexed: &Lexed) -> Vec<RawDecl> {
     out
 }
 
+/// PowerShell-only prototype: turn each parameter inside a `param(...)`
+/// block into a proper `parameter` section (a child of the `param`
+/// section), titled by its `[type]$Name` line, spanning its attribute
+/// lines. A parameter is multi-line (attributes + type/name), so it
+/// cannot be a profile pattern — tier2's declaration model is one
+/// line per section, and a bare regex would also claim `$var = ...`
+/// assignments outside any param block. This scans only inside a
+/// `param` block's span, so it cannot misfire elsewhere. Runs after
+/// `compute_end` (the param block's span must be known — this is why
+/// the `brace_end` fix is a prerequisite: without it the param section
+/// is cut short at the first `{` inside its paren group and the
+/// parameters after it are not inside it) and before nesting. Gated
+/// to the PowerShell profile id, so no other language is affected.
+fn add_param_decls(
+    decls: &mut Vec<RawDecl>,
+    lexed: &Lexed,
+    profile: &CompiledProfile,
+) {
+    if profile.profile.id != "powershell" {
+        return;
+    }
+    let Ok(param_re) = regex::Regex::new(
+        // A bracket group may nest one level (`[string[]]`,
+        // `[object[]]` array types), so the group content is
+        // non-bracket chars or a nested `[...]` group — a plain
+        // `[^\]]*` stops at the first `]` inside `[string[]]` and
+        // the parameter is missed entirely.
+        r"^\s*(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*\$(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|,|\)|$)",
+    ) else {
+        return;
+    };
+    let param_spans: Vec<(usize, usize)> = decls
+        .iter()
+        .filter(|d| d.kind == "param")
+        .map(|d| (d.line, d.end))
+        .collect();
+    if param_spans.is_empty() {
+        return;
+    }
+    let mut new_decls: Vec<RawDecl> = Vec::new();
+    // Decls to drop: control-flow declarations inside a parameter's
+    // attribute lines (e.g. the `if`/`else` of a `[ValidateScript({
+    // ... })]`) would overlap the parameter section as siblings and
+    // fail `verify_tree`'s sibling-overlap check. They sit inside an
+    // attribute value, not outline structure.
+    let mut drop_lines: Vec<usize> = Vec::new();
+    for (pstart, pend) in &param_spans {
+        let mut li = pstart + 1;
+        while li <= *pend {
+            if lexed.lines[li].comment_only {
+                li += 1;
+                continue;
+            }
+            let Some(caps) = param_re.captures(&lexed.lines[li].clean) else {
+                li += 1;
+                continue;
+            };
+            let name = caps.name("name").map(|m| m.as_str().to_string());
+            let decl_line = li;
+            let start = param_attr_start(decl_line, *pstart, lexed, &param_re);
+            // End via `blockless_end`, not `logical_end`: inside the
+            // `param(...)` paren group (and inside function bodies)
+            // `logical_start` is false for every line, so
+            // `logical_end` runs to the end of the enclosing block
+            // and the parameter would swallow the rest of the block
+            // as children. `blockless_end` returns the decl line
+            // (or the bracket-group close for a multi-line default).
+            // One exception: a bracketless decl line (a typeless
+            // `$Name,`) — `blockless_end` returns `logical_end` for
+            // it, which is the enclosing block's end here, so a
+            // typeless parameter must end at its own line.
+            let has_bracket = lexed.lines[decl_line]
+                .clean
+                .chars()
+                .any(|c| matches!(c, '(' | '[' | '{' | ')' | ']' | '}'));
+            let mut param_decl = RawDecl {
+                line: decl_line,
+                kind: "parameter".to_string(),
+                name,
+                level: 0,
+                eof_scope: false,
+                match_end: caps.get(0).map(|m| m.end()).unwrap_or(0),
+                end: decl_line,
+                start,
+                comment: None,
+            };
+            if has_bracket {
+                param_decl.end = blockless_end(lexed, &param_decl);
+            }
+            let end = param_decl.end;
+            for d in decls.iter() {
+                if d.line >= start && d.line < decl_line {
+                    drop_lines.push(d.line);
+                }
+            }
+            new_decls.push(param_decl);
+            li = end + 1;
+        }
+    }
+    if !drop_lines.is_empty() {
+        decls.retain(|d| !drop_lines.contains(&d.line));
+    }
+    decls.extend(new_decls);
+    decls.sort_by_key(|d| d.line);
+}
+
+/// Extend a parameter declaration's start backward over its attribute
+/// lines. Attribute lines start with `[`; a multi-line attribute
+/// (e.g. `[ValidateScript({ ... })]`, `[ValidateSet(...)]`) spans
+/// lines, so the scan tracks bracket depth going up: a closer seen
+/// below means a group opened above, and the scan continues while
+/// inside such a group. Stops at a blank line, at the previous
+/// parameter's declaration line, or at a line that is neither an
+/// attribute line nor inside a bracket group. Never goes above the
+/// `param(` line.
+fn param_attr_start(
+    decl_line: usize,
+    param_line: usize,
+    lexed: &Lexed,
+    param_re: &regex::Regex,
+) -> usize {
+    let mut start = decl_line;
+    let mut need: i64 = 0;
+    while start > param_line + 1 {
+        let above = start - 1;
+        let clean = lexed.lines[above].clean.trim();
+        if clean.is_empty() {
+            break;
+        }
+        if param_re.is_match(&lexed.lines[above].clean) {
+            break;
+        }
+        let (openers, closers) = bracket_counts(&lexed.lines[above].clean);
+        need = (need + closers).saturating_sub(openers);
+        if clean.starts_with('[') || need > 0 {
+            start = above;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+/// Count bracket openers and closers on a clean line.
+fn bracket_counts(clean: &str) -> (i64, i64) {
+    let mut openers = 0i64;
+    let mut closers = 0i64;
+    for c in clean.chars() {
+        match c {
+            '(' | '[' | '{' => openers += 1,
+            ')' | ']' | '}' => closers += 1,
+            _ => {}
+        }
+    }
+    (openers, closers)
+}
+
 /// Last non-blank line at or before `end` (0-based), or `None`.
 fn last_non_blank(lines: &[String], end: usize) -> Option<usize> {
     (0..=end.min(lines.len().saturating_sub(1)))
@@ -1940,6 +2097,8 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
         d.end = compute_end(&d, &decls, &lexed, &lines, profile);
         decls[idx] = d;
     }
+    // PowerShell prototype: parameters as child sections of `param(...)`.
+    add_param_decls(&mut decls, &lexed, profile);
     // Nesting: parents precede children (decls are in line order).
     let mut parent: Vec<Option<usize>> = vec![None; decls.len()];
     let mut stack: Vec<usize> = Vec::new();
