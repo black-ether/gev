@@ -1,0 +1,12 @@
+/* Base styles: opinionated defaults. */
+html {
+  color: #222;
+}
+
+/*
+ * Remove text-shadow in selection highlight.
+ * Customize the background color to match your design.
+ */
+::-moz-selection {
+  background: #b3d4fc;
+}

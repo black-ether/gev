@@ -1,0 +1,393 @@
+/home/hatch/workspace/rrg/.tmp/fetch/powerpath/pp.ps1:
+1-2566 | section (391)
+1-17 | File: PowerPath.ps1 Purpose: A script for managing command and path bookmarks...
+19-21 | T1|0.1 Parameter Definition
+├── 22-33 | Command Parameter
+├── 35-49 | Add/Set Command
+├── 51-54 | Rename/Remove Command
+├── 56-60 | List Command
+├── 62-70 | Run Command
+├── 72-73 | Help Command
+└── 75-81 | Remaining Arguments
+83-91 | T1|0.2 Initial Setup
+93-96 | 2. Initialize global and script variables
+100-108 | T1|0.3 Configuration
+110-118 | 0.2 Check for Configuration File |(Validation)
+119-129 | Prepare Default Configuration Object |(Setup)#Config
+130-132 | 0.3| Set Configuration
+├── 133-135 | 4.1 Set Configuration from file
+├── 136-144 | 4.1 Handle Missing Properties (#ErrorHandling)
+└── 145-150 | 4.2 Fallback to Default Configuration @Fallback
+153-188 | T1|1 Parameter Handling
+191-197 | T1|2 Main Command Processing
+├── 198-202 | [T2|A.
+├── 203-204 | T2-)H1Aa-) Command Adding Logic
+│   ├── 205-207 | 0 Initialize variables
+│   ├── 208-217 | a| Create Global Command Variable |Execution
+│   └── 218-219 | b| Save Command Script Definition to File
+│       ├── 220-229 | 1| Determine target command file path
+│       ├── 231-237 | 2| Prepare command record object (Index starts at 0 temporarily)
+│       ├── 239-243 | 3| Write record to CSV
+│       │   └── 244-250 | 3.1| Create new file if it doesn't exist
+│       ├── 251-261 | 3.1| Read existing data
+│       │   ├── 262-274 | 3.2 Overwrite existing
+│       │   └── 275-289 | 3.3 Append new
+│       ├── 290-295 | 3.e (#ErrorHandling)
+│       └── 296-308 | 4| Report save result (masking path)
+├── 310-311 | Ab: Add Path Mapping (via -Path and optionally -Name/-Group) (Execution)
+│   ├── 313-319 | (a1) Determine/Validate Path and Custom Name (Setup/Validation) 1. Check for...
+│   │   └── 320-329 | 1.1 Set flags, use argument as name, CWD as path, validate name.
+│   ├── 330-331 | 2. Standard path/name determination.
+│   ├── 332-347 | 2.1 Determine custom name (explicit from -Name or empty).
+│   ├── 348-359 | 2.2 Resolve and validate the provided path argument.
+│   ├── 362-365 | (b1) Check for Potential Variable Name Conflicts (Validation) 1. Determine...
+│   ├── 366-373 | 2. Warn if this name conflicts with existing environment or global PowerShell...
+│   ├── 376-379 | (c1) Load or Initialize Mappings List (Setup) 1. Determine the target data...
+│   │   └── 380-383 | Load fresh for the specific group
+│   ├── 384-387 | Use pre-loaded global mappings if available, otherwise initialize
+│   ├── 388-390 | Ensure local $mappings variable reflects the correct list (global or freshly...
+│   ├── 391-395 | 2. Ensure $mappings is a valid, initialized List object.
+│   ├── 398-400 | (d1) Check for Existing Mapping (Validation) 1. Find if the resolved path...
+│   ├── 403-404 | (e1) Add New Path Mapping (if not existing) (Execution)
+│   │   ├── 405-406 | 1. Attempt to add the new path, re-index, and save the list.
+│   │   │   ├── 407-412 | 1.1 Add new mapping object to the list (Setup).
+│   │   │   ├── 414-416 | 1.2 Re-index mappings list after sorting (Execution).
+│   │   │   ├── 417-425 | Sort by Path to ensure stable indexing
+│   │   │   ├── 427-428 | 1.3 Save updated mappings list to file (Execution).
+│   │   │   └── 430-441 | 1.4 Report successful addition (masking paths) (Egress).
+│   │   └── 443-447 | 1.5 Handle errors during add/save process (Error Handling).
+│   └── 450-451 | (f1) Handle Existing Path Mapping (if existing) (Execution/Validation)
+│       ├── 452-453 | 1. Path already exists.
+│       ├── 454-458 | 1.1 Determine warning message components (Setup).
+│       ├── 460-462 | 1.2 Check if name update is required (Validation).
+│       │   ├── 463-465 | 1.3 If update needed: Modify mapping, re-index, and save list (Execution).
+│       │   ├── 467-477 | Re-index needed to maintain sorted order consistency, even if only name changed
+│       │   └── 478-480 | Save the updated list
+│       └── 481-484 | 1.4 If no update needed: Display warning only (Egress).
+├── 489-496 | Mode: Handle Unrecognized Parameter Set (Error Handling)
+│   ├── 525-533 | Find ALL *.csv files (Original behavior restored by -a)
+│   ├── 535-545 | Add all found FileInfo objects to the list
+│   ├── 546-570 | Find ONLY the default command file (New default behavior when -a is NOT used)...
+│   ├── 571-572 | This can happen if -cg group file not found, or if default file not...
+│   ├── 573-580 | Globals should already be cleared in the specific error paths above that lead...
+│   ├── 734-743 | Parameter not used, use config file value (if valid)
+│   └── 744-746 | Parameter not used and config value unavailable/invalid, use default
+├── 497-499 | B LIST COMMAND
+├── 500-503 | This block determines WHICH files to process and puts them in $filesToProcess
+│   ├── 504-506 | Handle -cg parameter: Find the SPECIFIC group file
+│   └── 507-515 | Write-Host "Processing Group: $CommandGroupFilter" -ForegroundColor Green Try...
+│       └── 516-524 | Handle case where the specific group file doesn't exist
+├── 582-585 | Loop through all the files identified earlier (either all CSVs or just the...
+│   ├── 587-594 | Skip empty files before trying to import to avoid errors
+│   │   ├── 595-597 | Read the CSV content Use -ErrorAction Stop to catch parsing errors in the...
+│   │   ├── 599-603 | Check if import resulted in null/empty (e.g., only headers)
+│   │   └── 605-608 | If we successfully imported data, add this file's path to our list of...
+│   ├── 609-612 | Catch errors during Import-Csv (e.g., file not found, access denied,...
+│   └── 614-615 | Ensure iteration works correctly even if CSV has only one data row
+│       ├── 616-620 | Validate that required columns exist AND contain non-whitespace data
+│       │   ├── 622-627 | Create the command object, add the sequential index and the SourceFile
+│       │   │   └── 628-629 | Condition will be added below if valid
+│       │   ├── 630-633 | 2. Check for and validate the Condition column value
+│       │   │   └── 634-637 | Add the trimmed Condition value to the properties hashtable
+│       │   ├── 638-639 | 3. Create the PSCustomObject from the properties hashtable ONCE
+│       │   ├── 641-642 | 4. Add the fully formed object to the list ONCE
+│       │   └── 644-646 | 5. Increment index ONLY after successfully adding an object
+│       └── 647-654 | Report skipped rows due to missing/empty required data
+├── 656-657 | Check if *any* valid commands were found across all processed files
+│   ├── 658-660 | Construct a message indicating the scope (specific group or all files)
+│   └── 661-666 | Clear globals since nothing was listed
+├── 668-671 | Update Global Variables --- Store the accumulated, indexed list (now...
+├── 672-675 | Store all *successfully* processed file paths, joined by a semicolon
+├── 677-683 | 4. Format and Display Commands --- Command Listing Logic
+│   ├── 684-689 | Prepare parameters for the new function
+│   │   └── 690-692 | ColorMode = $effectiveColorMode ColorConfig = $powerpathConfi
+│   ├── 693-696 | Conditionally add ConditionValue if the property exists on the object
+│   └── 698-703 | Call the new function and write its multi-line output
+├── 705-708 | # --- end main command processing logic
+├── 709-715 | Path Listing Logic --- Determine Effective Color Mode --- Priority:...
+│   ├── 716-718 | Parameter was explicitly used
+│   └── 720-733 | Check if config exists and if the value needs updating
+├── 748-750 | Save Config if it was Updated
+│   └── 751-777 | Use a sufficient depth to ensure nested objects like AdvancedColors are saved...
+├── 778-785 | Cache Handling
+├── 786-791 | End Cache Handling
+├── 792-797 | Main Listing Loop
+│   ├── 798-804 | Size Calculation/Caching
+│   │   ├── 806-808 | Check if the path exists in the cache for this group
+│   │   │   └── 809-815 | Check if the LastWriteTime matches the cached one
+│   │   │       └── 816-819 | Time mismatch, needs recalculation (handled below)
+│   │   ├── 820-821 | Not in cache, needs calculation (handled below)
+│   │   ├── 823-826 | If size wasn't retrieved from cache, calculate and update cache
+│   │   │   ├── 827-830 | Folder: Use COM-based folder size calculation
+│   │   │   ├── 831-833 | File: Use .Length property and format
+│   │   │   └── 834-844 | Update the cache with the new size and current timestamp
+│   │   └── 845-847 | $sizeStr remains "N/A" from initialization above
+│   ├── 848-859 | End Size Calculation/Caching
+│   └── 860-862 | End Format and Output
+├── 864-872 | Cache Cleanup --- Remove entries from the cache that are no longer in the...
+├── 873-878 | End of Cache Cleanup
+│   ├── 922-929 | For commands, the 'content' to match is the script block string
+│   ├── 930-937 | For paths, the 'content' to match is the file system path string
+│   ├── 965-968 | Handling Path Removal (Original Logic) --- Use the single path list file...
+│   ├── 970-975 | Extra Check: Ensure the path list file exists
+│   ├── 976-979 | This case should be caught by the initial $validSources check, but included...
+│   ├── 1222-1224 | General catch for errors during the main removal process (after pre-checks)...
+│   └── 1225-1229 | Consider logging $PSItem.ScriptStackTrace here if debugging complex issues
+├── 879-882 | REMOVE COMMAND
+├── 884-890 | PRE-CHECKS ===--- 1. Check if the last list operation was actually 'powerpath...
+├── 891-893 | Store whether we're removing a path or command
+├── 895-899 | 2. Check if the list and source file info exist
+├── 900-901 | Get the list content from globals
+├── 903-904 | Check Index validity against the retrieved list
+├── 906-908 | Find the specific item to remove from the list based on Index
+├── 910-914 | Get key details from the mapping to remove
+│   └── 915-921 | This is unlikely if List commands populate CustomName, but good safeguard
+├── 938-939 | Initial Debug Log - uses correctly derived values
+├── 940-946 | End Get key details
+│   ├── 947-949 | Handling Command Removal --- Check if the mapping object has the SourceFile...
+│   │   ├── 950-952 | Get the specific file path from the mapping object
+│   │   └── 954-959 | Extra Check: Ensure the determined file actually exists before proceeding
+│   └── 960-964 | This should not happen if 'pp ls -lc' ran correctly, but added as a safeguard
+├── 980-983 | End Target Data File Determination
+│   ├── 984-986 | Determine Variable Name and Remove Associated Global Variable
+│   ├── 988-993 | Determine name based on removal type
+│   │   ├── 994-999 | For paths, first try VariableInfo.Name
+│   │   ├── 1000-1005 | If VariableInfo didn't work, try CustomName as fallback for paths
+│   │   └── 1006-1015 | If still no name, try deriving from path (last resort)
+│   ├── 1017-1028 | Now, only if we successfully determined a name, try to remove the variable
+│   ├── 1029-1032 | End Variable Removal
+│   │   ├── 1033-1036 | Read the current content ONLY from the specific target file
+│   │   │   ├── 1037-1041 | Use -Delimiter ',' explicitly if needed, though usually auto-detected
+│   │   │   └── 1042-1045 | Use 'continue' to skip to the next top-level command in the switch, or...
+│   │   ├── 1046-1048 | If file doesn't exist, there's nothing to remove from it.
+│   │   ├── 1050-1053 | Filter the content read *FROM THE FILE*, excluding the row where content AND...
+│   │   ├── 1055-1056 | Local variable for re-indexed data, needed ONLY if saving paths AND updating...
+│   │   ├── 1058-1061 | Prepare content for Set-Content based on type
+│   │   │   ├── 1062-1064 | Re-index and Format for PATH file (Index, Path, CustomName)
+│   │   │   └── 1065-1074 | CORRECT: Sort the filtered content ($contentToSave) before re-indexing
+│   │   │       └── 1075-1082 | Handle potential $null values during replacement
+│   │   ├── 1083-1085 | MODIFIED: Re-index Commands Logic
+│   │   ├── 1086-1089 | Decide on sorting order, e.g., by original index if available & numeric, or...
+│   │   │   └── 1090-1104 | Ensure properties exist before accessing
+│   │   ├── 1105-1108 | No need to assign to $reindexedContentToSave as commands don't use it...
+│   │   ├── 1109-1110 | break (or handle error)
+│   │   ├── 1112-1114 | Write the content array to the file, overwriting completely Use try/catch for...
+│   │   │   └── 1115-1125 | Ensure directory exists before writing (important if file didn't exist)
+│   │   │       ├── 1126-1127 | This case means the file was empty or only contained the item we removed
+│   │   │       └── 1128-1140 | Write just the header back if it was a known type, otherwise clear
+│   │   └── 1141-1147 | End Re-index and Conditional Save
+│   ├── 1148-1151 | END OF FILE PROCESSING BLOCK
+│   │   ├── 1152-1160 | Cache Invalidation
+│   │   ├── 1162-1175 | Update Path Variables --- This ensures remaining variables reflect correct...
+│   │   ├── 1177-1180 | Update Global Map Cache --- Update $global:powerpathMappings only if it was...
+│   │   │   └── 1181-1190 | Create a new list from the reindexed objects, ensuring VariableInfo is populated
+│   │   └── 1191-1193 | End Update Global Map Cache
+│   ├── 1194-1196 | No specific post-save actions needed for command removal besides removing the...
+│   ├── 1197-1203 | End Post-Save Actions
+│   │   └── 1204-1206 | Default file, no group name needed in message context
+│   ├── 1207-1209 | File has a group suffix
+│   ├── 1211-1212 | Construct the group part of the message
+│   ├── 1213-1214 | Determine item type for message (already determined earlier)
+│   ├── 1216-1217 | Construct and write message (using $groupMsg)
+│   └── 1218-1221 | End Final Success Message
+├── 1230-1231 | RENAME COMMAND
+├── 1233-1236 | Initial Parameter Validation
+├── 1238-1246 | PRE-CHECKS ===--- 1. Check if the last list operation was valid
+├── 1248-1252 | 2. Check if the list data exists
+├── 1253-1257 | Check required file info exists for paths
+├── 1259-1260 | Get the list content from globals
+├── 1262-1263 | Check Index validity AFTER getting mappings
+├── 1265-1267 | Find the specific item to rename
+├── 1269-1274 | Name Conflict Validation
+│   └── 1275-1282 | For commands, check against CustomName only
+├── 1283-1302 | For paths, check against CustomName AND derived VariableInfo.Name
+├── 1304-1310 | Check against Global/Env variables
+├── 1311-1314 | End Name Conflict Validation
+│   ├── 1315-1335 | Get Key Details from Old Mapping (BEFORE Removing Variable)
+│   ├── 1336-1362 | End Get Key Details
+│   ├── 1363-1366 | End Target Data File Determination
+│   ├── 1367-1370 | Determine the OLD variable name based on type
+│   │   ├── 1371-1377 | Paths use VariableInfo.Name primarily
+│   │   └── 1378-1380 | Derivation fallback is less reliable for finding variable name, handled if...
+│   ├── 1382-1393 | Remove the old global variable only if we found a valid name
+│   ├── 1394-1397 | End Handle Old Variable
+│   │   ├── 1398-1408 | Read the specific target file content
+│   │   │   └── 1409-1412 | This condition shouldn't be reached due to earlier Test-Path, but safeguard.
+│   │   ├── 1414-1419 | Iterate through the file content and create the updated list
+│   │   │   ├── 1421-1422 | Check if the current row's content AND original name match the item to rename
+│   │   │   │   ├── 1424-1425 | Found the row - create a new object with the NEW CustomName and correct...
+│   │   │   │   │   └── 1426-1435 | <<< MODIFIED: Add original Index from $row safely
+│   │   │   │   ├── 1436-1439 | CHANGE (Safer): Assign directly from $row.Path
+│   │   │   │   ├── 1440-1443 | Add Index property later if re-indexing paths (Original comment)
+│   │   │   │   └── 1444-1447 | Optional: Update Debug message to reflect matching by Index
+│   │   │   └── 1448-1451 | Not the row to rename - add it unchanged
+│   │   ├── 1453-1454 | Check if we actually found and updated the intended row in the file
+│   │   │   ├── 1455-1456 | If the loop finished and we never found the Index, issue the correct warning
+│   │   │   └── 1457-1458 | Consider adding 'break' or 'return' if needed
+│   │   ├── 1460-1462 | Re-index (Paths Only) and Save the Target File Conditionally --- Local...
+│   │   ├── 1464-1467 | Prepare content for Set-Content based on type
+│   │   │   ├── 1468-1470 | Re-index and Format for PATH file (Index, Path, CustomName)
+│   │   │   ├── 1471-1472 | CORRECT: Sort the UPDATED content ($updatedFileContent) before re-indexing
+│   │   │   │   └── 1473-1483 | Ensure item has required properties before accessing
+│   │   │   └── 1484-1490 | Handle potential $null values during replacement
+│   │   ├── 1491-1505 | Format for COMMAND file (CommandScript, CustomName) --- Use...
+│   │   │   └── 1506-1511 | Handle potential $null values during replacement
+│   │   ├── 1512-1517 | NOTE: $reindexedContentToSave remains $null in this branch, which is correct
+│   │   ├── 1519-1521 | Write the content array to the file, overwriting completely Use try/catch for...
+│   │   │   └── 1522-1532 | Ensure directory exists before writing
+│   │   │       └── 1533-1540 | This case means the updated list was empty
+│   │   └── 1541-1547 | End Re-index and Conditional Save
+│   ├── 1548-1553 | END OF FILE PROCESSING BLOCK
+│   │   ├── 1554-1564 | $reindexedContentToSave was calculated during the save step for paths
+│   │   ├── 1566-1578 | Update Path Variables
+│   │   ├── 1580-1582 | Update Global Map Cache
+│   │   │   └── 1583-1594 | Create a new list from the reindexed objects, ensuring VariableInfo is populated
+│   │   └── 1595-1597 | End Update Global Map Cache
+│   ├── 1598-1609 | Create NEW Command Variable --- CORRECTED: Uses $oldValue which was derived...
+│   ├── 1610-1611 | End Create NEW Command Variable
+│   ├── 1612-1623 | End Conditional Post-Save Actions
+│   ├── 1625-1626 | Determine item type for message
+│   ├── 1627-1629 | Use $customNameToMatch (original custom name) for the message
+│   └── 1630-1634 | End Output Message
+├── 1635-1640 | Optionally add stack trace for debugging: Write-Error ($PSItem | Format-List...
+├── 1641-1664 | Command Object Structure (Blueprint) This defines the standard object...
+├── 1665-1680 | Get Inputs from Parameters
+├── 1681-1692 | End Get Inputs
+├── 1693-1699 | End Determine Iteration Count
+│   ├── 1700-1704 | (Existing Input Resolution Logic - Creates $actionsToPerform) --- (Includes...
+│   ├── 1705-1712 | 1. Direct Path Check
+│   ├── 1713-1717 | 2. Command Variable Check
+│   ├── 1718-1722 | 3. List File Check
+│   ├── 1723-1730 | 4. Determine Action
+│   ├── 1731-1738 | 5. Add Action
+│   └── 1739-1745 | (End of Input Resolution Snippet)
+├── 1746-1751 | End Resolve Inputs
+├── 1753-1762 | Determine if this is a single command variable run
+│   ├── 1764-1772 | Capture caller's global variables ONCE if needed
+│   └── 1774-1790 | Main Action Execution Loop
+│       ├── 1792-1847 | Prepare the list of CommandInfo objects for this action
+│       ├── 1848-1863 | End Preparation
+│       │   ├── 1864-1866 | Sequential Execution
+│       │   ├── 1867-1875 | Define output control vars ONCE per command --- $isSingleCommandRun was...
+│       │   │   ├── 1876-1877 | Create a basic skipped result for reporting
+│       │   │   ├── 1878-1884 | FIX: Add standard result properties before setting
+│       │   │   ├── 1885-1890 | END FIX
+│       │   │   ├── 1892-1896 | >>> Condition Evaluation Logic (Handles Variables & Lists) <<<
+│       │   │   ├── 1898-1899 | Step 1: Get the Condition String Source
+│       │   │   │   └── 1900-1908 | For lists, the condition comes directly from the CSV row data (if exists)
+│       │   │   ├── 1909-1925 | For command variables, look up the condition in the DEFAULT CSV
+│       │   │   │   └── 1926-1931 | Continue, $conditionString remains null
+│       │   │   ├── 1933-1934 | Step 2: Evaluate the obtained Condition String (if any)
+│       │   │   │   ├── 1935-1940 | First, check for {$VarName} pattern
+│       │   │   │   │   ├── 1941-1950 | Execute the PP Variable
+│       │   │   │   │   └── 1951-1953 | Fall through to standard evaluation below
+│       │   │   │   └── 1955-1965 | If not handled by pattern, evaluate as standard PowerShell
+│       │   │   ├── 1966-1969 | Condition string was empty/null from source, default to run
+│       │   │   ├── 1971-1972 | Store the final results of the evaluation IF a condition existed initially.
+│       │   │   │   └── 1973-1980 | This checks if a condition was originally present either in the CSV row OR...
+│       │   │   ├── 1981-1986 | Ensure properties are removed if no condition was ever present for this...
+│       │   │   ├── 1988-1990 | Skip Handling (uses $shouldRun determined above)
+│       │   │   │   ├── 1991-1996 | Create the skipped result object (using Add-Member fix)
+│       │   │   │   ├── 1997-2004 | Handle skip result (Store or Print)
+│       │   │   │   ├── 2005-2006 | End skip result handling
+│       │   │   │   ├── 2008-2010 | $isSingleCommandAction = ($action.Type -eq 'command') $showOutput = (-not...
+│       │   │   │   │   ├── 2011-2012 | Determine color: Yellow if evaluation failed, Red if condition was just false
+│       │   │   │   │   ├── 2013-2015 | Write the line using CommandString and the condition string
+│       │   │   │   │   └── 2016-2020 | If there was an error evaluating, show it as a warning
+│       │   │   │   └── 2021-2024 | End Ideal Skip Output
+│       │   │   ├── 2025-2031 | <<< END CORRECTED Condition Evaluation Logic <<< --- --- Execute If Not Skipped
+│       │   │   │   └── 2032-2034 | Use CommandString, no status icon or time here
+│       │   │   ├── 2035-2040 | End Step 2
+│       │   │   ├── 2041-2045 | End Execution
+│       │   │   │   ├── 2046-2053 | Write the captured output directly
+│       │   │   │   ├── 2054-2057 | If it failed but output was empty, show the ErrorRecord
+│       │   │   │   └── 2058-2060 | Optional: Add spacing if output was displayed if (-not...
+│       │   │   ├── 2061-2067 | End Step 3
+│       │   │   │   └── 2068-2073 | If it failed, *now* check BreakOnError (original logic is fine)
+│       │   │   ├── 2074-2079 | End Conditional Output
+│       │   │   │   └── 2080-2082 | $script:StopPPRun = $true
+│       │   │   ├── 2083-2093 | Print live output only if storing for list report if ($showLiveOutput) { # if...
+│       │   │   ├── 2094-2095 | End execution result handling
+│       │   │   └── 2097-2101 | Add result only if executed
+│       │   ├── 2102-2110 | Parallel Execution (Integrated from User's Previous Version)
+│       │   ├── 2111-2115 | Mark commands for parallel execution (for reporting)
+│       │   ├── 2117-2118 | Use $using:executionModulePath defined earlier
+│       │   │   ├── 2119-2136 | Inside the Parallel Thread
+│       │   │   ├── 2138-2141 | Step 1: Get the Condition String Source
+│       │   │   │   ├── 2142-2143 | Write-Host "PARALLEL-DEBUG: Found Condition property from list item...
+│       │   │   │   └── 2144-2147 | Write-Host "PARALLEL-DEBUG: No Condition property found for list item...
+│       │   │   ├── 2148-2155 | Write-Host "PARALLEL-DEBUG: Action type is 'command' for...
+│       │   │   │   └── 2156-2163 | Write-Host "PARALLEL-DEBUG: Found condition in default CSV for...
+│       │   │   ├── 2165-2166 | Step 2: Evaluate the obtained Condition String (if any)
+│       │   │   │   ├── 2167-2169 | First, check for {$VarName} pattern
+│       │   │   │   │   ├── 2170-2177 | Write-Host "PARALLEL-DEBUG: Condition matches variable pattern for...
+│       │   │   │   │   │   ├── 2178-2180 | Execute the PP Variable Write-Host "PARALLEL-DEBUG: Variable...
+│       │   │   │   │   │   │   ├── 2181-2184 | Note: Make sure $variableValue actually holds the ScriptBlock
+│       │   │   │   │   │   │   └── 2185-2191 | Write-Host "PARALLEL-DEBUG: PP Variable execution result: $result ->...
+│       │   │   │   │   │   └── 2192-2195 | Write-Host "PARALLEL-DEBUG: Variable `$${variableName}` not found/not...
+│       │   │   │   │   └── 2196-2199 | Write-Host "PARALLEL-DEBUG: Global Variable `$${variableName}` not found.
+│       │   │   │   └── 2201-2202 | If not handled by pattern, evaluate as standard PowerShell
+│       │   │   │       └── 2203-2207 | Write-Host "PARALLEL-DEBUG: Evaluating condition as standard PS:...
+│       │   │   │           └── 2208-2215 | Write-Host "PARALLEL-DEBUG: Standard PS condition result: $result ->...
+│       │   │   ├── 2216-2217 | Condition string was empty/null from source, default to run
+│       │   │   ├── 2218-2219 | Write-Host "PARALLEL-DEBUG: No condition string found or string was empty,...
+│       │   │   ├── 2221-2222 | Skip Handling (uses $shouldRun determined above)
+│       │   │   │   └── 2223-2234 | Create the skipped result object (using Add-Member fix)
+│       │   │   ├── 2235-2248 | <<< END CORRECTED Parallel Condition Evaluation Logic <<<
+│       │   │   ├── 2250-2252 | Execute the command Capture output is generally true for parallel to get...
+│       │   │   ├── 2254-2259 | Signal break AFTER failure, if applicable
+│       │   │   └── 2260-2263 | End of Parallel Thread
+│       │   ├── 2265-2269 | Post-Parallel Processing
+│       │   │   ├── 2270-2271 | Add results to the main list used for reporting
+│       │   │   └── 2272-2293 | Increment counters based on the actual status returned from the thread
+│       │   ├── 2294-2298 | Calculate FINAL counts AFTER iteration loop
+│       │   └── 2301-2304 | Summary for this Action --- --- Consolidated Processing Footer (with counts)
+│       ├── 2305-2308 | Use FINAL counts here
+│       ├── 2309-2310 | Use FINAL counts and total results count
+│       ├── 2311-2312 | You might want $listTotalPotentialCommands * $iterationCount for the...
+│       ├── 2313-2324 | End Consolidated Footer
+│       └── 2325-2330 | End Execute Prepared Commands
+├── 2331-2333 | Cleanup Env Var
+├── 2334-2335 | End Cleanup
+├── 2337-2338 | Final Report Generation
+├── 2339-2345 | Write-Host "`n--- Command Status Report ---" -ForegroundColor Cyan
+│   └── 2346-2352 | $currentIter = $iterGroup.Name $headerSuffix = if ($iterationCount -gt 1) { "...
+│       ├── 2353-2354 | Reset flag for each result
+│       ├── 2355-2356 | Prepare placeholder for condition details
+│       ├── 2358-2365 | 1. Determine Base Info (Same as before)
+│       ├── 2366-2370 | Show duration only if executed (Success or Failure)
+│       ├── 2372-2378 | 2. Check for Condition Info and Prepare Details
+│       │   ├── 2380-2394 | Determine Status Text & Color
+│       │   └── 2396-2403 | Store details needed for printing
+│       ├── 2405-2406 | 3. Append OTHER details ONLY IF Manual Print is NOT needed
+│       │   ├── 2407-2408 | Keep your existing logic for appending Error/Skipped details here
+│       │   │   ├── 2409-2410 | Original Failure Handling
+│       │   │   ├── 2411-2417 | ... (CommandNotFoundException check) ...
+│       │   │   └── 2418-2421 | End Original Failure Handling
+│       │   └── 2422-2424 | IMPORTANT: No need for the SkippedCondition elseif here anymore, because it's...
+│       ├── 2425-2426 | 4. Printing
+│       │   ├── 2427-2428 | Print base line (Icon, Index, Duration, Cmd)
+│       │   ├── 2429-2431 | Print condition part: " | C=X [ script ]"
+│       │   ├── 2432-2433 | Print condition script itself in brackets, default color (or choose Gray)
+│       │   ├── 2434-2437 | Append reason if eval failed
+│       │   └── 2438-2440 | Terminate line
+│       └── 2441-2447 | Default behavior: Print the fully constructed $outputLine for results without...
+├── 2448-2452 | Write-Host "-----------------------------" -ForegroundColor Cyan
+│   └── 2558-2566 | Add more 'elseif ($PSCmdlet.ParameterSetName -eq ...)' here for future 'set'...
+└── 2453-2455 | SET COMMAND
+    ├── 2456-2457 | Logic for setting/updating condition
+    ├── 2459-2468 | 1. Determine Target Command CSV File
+    ├── 2470-2475 | 2. Check if CSV exists
+    ├── 2477-2479 | 3. Import the CSV data
+    │   └── 2480-2486 | Use -LiteralPath to handle potential special characters
+    ├── 2488-2489 | Handle potentially empty CSV after import
+    ├── 2491-2493 | 4. Find the command by CustomName (case-sensitive match for reliability) If...
+    ├── 2495-2500 | 5. Handle if command not found
+    ├── 2501-2506 | Note: Assuming no duplicates due to 'add' overwriting.
+    │   └── 2507-2512 | Add empty string as default.
+    ├── 2513-2519 | This state is unlikely if commandToUpdate was found, but good to acknowledge.
+    ├── 2522-2529 | 7. Update the Condition property for the target command
+    ├── 2532-2534 | 8. Export the modified data back to CSV
+    │   ├── 2535-2540 | Ensure consistent export even if only one command exists
+    │   └── 2541-2554 | Select only expected columns to avoid extra PSObject properties, ensure...
+    └── 2555-2557 | End logic for Set Condition
