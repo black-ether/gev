@@ -81,13 +81,13 @@ rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex
 ```
 
 Output (one header line per file, then one line per section, 2-space
-indent per level; `(+N)` = hidden descendants when folded):
+indent per level):
 
 ```text
-fixtures/rust/sample.rs  rust  59L
-[1] comment // Sample Rust fixture for the P0 tree-sitter smoke test. L1-3
-[2] imports use std::collections::HashMap;    L5
-[3] struct pub struct Parser {                L7-12   // A tiny parser state holder.
+fixtures/rust/sample.rs
+L1-5   | use std::collections::HashMap;
+L6-12  | pub struct Parser {
+L13-31 | impl Parser {
 ```
 
 Depth: `-d/--depth N` (default 1; 0 = file header only). The last
@@ -156,11 +156,11 @@ comma-separated items (`3,10-12`) — and one file. It prints the
 file's outline (depth from `-d`, default 1) with the requested
 lines inlined as code directly under their section, so a line or
 range is highlighted without leaving the outline view. The
-requested lines are marked `>` and the context lines `|`, the
-same `N > code` style as `find`, indented one level
-under their section; the rest of the outline is unchanged. Code
-lines are interleaved with child sections in source order, so a
-range spanning a section boundary still reads top to bottom.
+requested lines are marked `>` and the context lines `|`,
+indented one level under their section; the rest of the outline
+is unchanged. Code lines are interleaved with child sections in
+source order, so a range spanning a section boundary still reads
+top to bottom.
 The inlined code is the verbatim source — comments included —
 whatever `--show-comments` does to the outline. Exactly the
 requested lines print — no context lines — and consecutive
@@ -186,13 +186,24 @@ range, and non-numeric input are spec errors (exit 1).
 
 `find` takes a regex and a file or a directory (recursive,
 respecting `.gitignore`, sorted — the same walk as the outline
-command) and prints one block per match, grouped by file
-with a file header per block. Only the matching lines print
-(`  42 | code`), each marked `>`:
+command). It prints each file that has a match as its outline
+(depth from `-d`, default 1), with the matching lines inlined as
+code directly under their section, marked `>` — the same
+presentation as `line`, so each hit shows in its structural
+context (rg already does the bare grep form). The inlined code
+is the verbatim source — comments included — whatever
+`--show-comments` does to the outline. `--tree` renders the
+matches as detail lines under their section:
 
 ```text
---- fixtures/python/sample.py L19 ---
-19 >     def __init__(self, src):
+order_service.go
+L1-4   | package main
+L6     | import "fmt"
+L8-9   | const MaxRetries = 3
+     8 >   // MaxRetries is a top-level constant.
+     9 >   const MaxRetries = 3
+L11-17 | type Item struct { // [L1] type
+...
 ```
 
 `-F/--fixed-strings` matches the pattern literally. An invalid

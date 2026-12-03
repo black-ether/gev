@@ -101,51 +101,6 @@ pub fn merge_runs(targets: &[usize], total: usize) -> Vec<(usize, usize)> {
     windows
 }
 
-/// Label for a block's header: the target lines inside the block,
-/// consecutive runs collapsed to ranges (`L3`, `L10-12`,
-/// `L23, L67`).
-pub fn label_for(targets_in_window: &[usize]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut run: Option<(usize, usize)> = None;
-    let flush = |run: &mut Option<(usize, usize)>, parts: &mut Vec<String>| {
-        if let Some((a, b)) = run.take() {
-            if a == b {
-                parts.push(format!("L{a}"));
-            } else {
-                parts.push(format!("L{a}-{b}"));
-            }
-        }
-    };
-    for &n in targets_in_window {
-        match run {
-            Some((a, b)) if n == b + 1 => run = Some((a, n)),
-            _ => {
-                flush(&mut run, &mut parts);
-                run = Some((n, n));
-            }
-        }
-    }
-    flush(&mut run, &mut parts);
-    parts.join(", ")
-}
-
-/// Render one block of lines: a `--- path LABEL ---` header, then
-/// the lines `lo..=hi` with `>` on target lines and `|` on
-/// context lines. Line numbers are right-aligned to the width of
-/// the largest line number in the block. Always ends with a
-/// trailing newline.
-pub fn render_block(path: &str, label: &str, lines: &[String], lo: usize, hi: usize, targets: &HashSet<usize>) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("--- {path} {label} ---\n"));
-    let width = hi.to_string().len();
-    for n in lo..=hi {
-        let line = lines.get(n - 1).map(|s| s.as_str()).unwrap_or("");
-        let mark = if targets.contains(&n) { '>' } else { '|' };
-        out.push_str(&format!("{n:>width$} {mark} {line}\n"));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,27 +146,5 @@ mod tests {
         // Clamped at the file edges.
         assert_eq!(merge_runs(&[1], 3), vec![(1, 1)]);
         assert_eq!(merge_runs(&[3], 3), vec![(3, 3)]);
-    }
-
-    #[test]
-    fn labels_collapse_runs() {
-        assert_eq!(label_for(&[3]), "L3");
-        assert_eq!(label_for(&[10, 11, 12]), "L10-12");
-        assert_eq!(label_for(&[23, 67]), "L23, L67");
-        assert_eq!(label_for(&[3, 10, 11, 12]), "L3, L10-12");
-    }
-
-    #[test]
-    fn block_marks_targets_and_aligns() {
-        let lines: Vec<String> = (1..=12).map(|n| format!("line {n}")).collect();
-        let targets: HashSet<usize> = [3].into_iter().collect();
-        let out = render_block("a.rs", "L3", &lines, 1, 5, &targets);
-        assert!(out.starts_with("--- a.rs L3 ---\n"), "{out}");
-        assert!(out.contains("1 | line 1\n"), "{out}");
-        assert!(out.contains("3 > line 3\n"), "{out}");
-        // Width follows the largest line number in the block.
-        let out = render_block("a.rs", "L12", &lines, 10, 12, &[12].into_iter().collect());
-        assert!(out.contains("10 | line 10\n"), "{out}");
-        assert!(out.contains("12 > line 12\n"), "{out}");
     }
 }

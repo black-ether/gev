@@ -223,7 +223,7 @@ pub fn run(args: Cli) -> ExitCode {
     match args.command {
         Some(Command::Line { spec, path }) => run_line(&args.opts, args.opts.tree, spec, path),
         Some(Command::Find { fixed_strings, pattern, path }) => {
-            run_find(&args.opts, fixed_strings, pattern, path)
+            run_find(&args.opts, args.opts.tree, fixed_strings, pattern, path)
         }
         None => run_outline(args),
     }
@@ -761,6 +761,7 @@ fn run_line(top_opts: &OutlineOpts, tree: bool, spec: String, path: String) -> E
 
 fn run_find(
     top_opts: &OutlineOpts,
+    tree: bool,
     fixed_strings: bool,
     pattern: String,
     path: String,
@@ -794,8 +795,22 @@ fn run_find(
     let mut any_match = false;
     let mut searched_any = false;
     let mut out = String::new();
+    // The outline is the base view (depth from `-d`, default 1),
+    // with the matching lines injected inline under their section,
+    // marked `>` — the same presentation as `line`, so a search
+    // shows each hit in its structural context instead of as a
+    // bare grep block. (rg already does the grep form.)
+    let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
+    let depth = top_opts.depth.unwrap_or(1).max(1);
+    let render_opts = RenderOpts {
+        depth,
+        sig_len: top_opts.sig_len,
+        comment_len: top_opts.comment_len,
+        max_tokens: None,
+        show_comments: top_opts.show_comments,
+    };
     for file in &files {
-        let (_bytes, text) = match load_text_file(file, top_opts.max_file_bytes) {
+        let (bytes, text) = match load_text_file(file, top_opts.max_file_bytes) {
             Ok(pair) => pair,
             Err(LoadError::Skipped(notice)) => {
                 stderr_lines.push(notice);
@@ -809,7 +824,6 @@ fn run_find(
         };
         searched_any = true;
         let lines = crate::rules::normalize_lines(&text);
-        let total = lines.len();
         let matches: Vec<usize> = lines
             .iter()
             .enumerate()
@@ -820,12 +834,25 @@ fn run_find(
             continue;
         }
         any_match = true;
-        let match_set: HashSet<usize> = matches.iter().copied().collect();
-        for (lo, hi) in crate::lines::merge_runs(&matches, total) {
-            let in_window: Vec<usize> =
-                matches.iter().copied().filter(|n| *n >= lo && *n <= hi).collect();
-            let label = crate::lines::label_for(&in_window);
-            out.push_str(&crate::lines::render_block(file, &label, &lines, lo, hi, &match_set));
+        let (outline, note, _lines) = outline_loaded(file, &bytes, &text, top_opts, &profiles);
+        if let Some(n) = note {
+            stderr_lines.push(n);
+        }
+        let show: Vec<(usize, bool)> = matches.iter().map(|&n| (n, true)).collect();
+        if tree {
+            let by_section =
+                crate::output::assign_inline_lines(&outline.sections, depth, &lines, &show);
+            out.push_str(
+                &crate::tree::render_outline_tree(&outline, &lines, &render_opts, Some(&by_section))
+                    .text,
+            );
+        } else {
+            out.push_str(&crate::output::render_outline_text_with_lines(
+                &outline,
+                &render_opts,
+                &lines,
+                &show,
+            ));
         }
     }
     if !out.is_empty() {

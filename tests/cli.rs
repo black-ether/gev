@@ -742,17 +742,27 @@ fn find_regex_literal_folder_and_no_match() {
     let d = TempDir::new("find-all");
     let a = d.write("sub/a.py", "def foo():\n    return 1\n\ndef bar():\n    return 2\n");
     let b = d.write("sub/b.py", "x = 1\n# def not-a-def\n");
-    // Regex across a directory: matches grouped by file. Each
-    // match is its own block (no context lines).
+    // Regex across a directory: each file with a match prints its
+    // outline (like `line`), with the matching lines inlined under
+    // their section, marked `>`.
     let o = run(&["find", "def \\w+", d.path.join("sub").to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("a.py L1"), "{out}");
-    assert!(out.contains("a.py L4"), "{out}");
-    assert!(out.contains("1 > def foo():"), "{out}");
-    assert!(out.contains("4 > def bar():"), "{out}");
-    assert!(out.contains("b.py L2"), "{out}");
-    assert!(out.contains("2 > # def not-a-def"), "{out}");
+    assert!(out.contains("sub/a.py"), "{out}");
+    assert!(out.contains("L1-2 | def foo():"), "{out}");
+    assert!(out.contains("1 >   def foo():"), "{out}");
+    assert!(out.contains("L3-5 | def bar():"), "{out}");
+    assert!(out.contains("4 >   def bar():"), "{out}");
+    assert!(out.contains("sub/b.py"), "{out}");
+    assert!(out.contains("L1-2 | x = 1"), "{out}");
+    assert!(out.contains("2 >   # def not-a-def"), "{out}");
+    // `--tree` renders the matches as detail lines under their section.
+    let o = run(&["find", "--tree", "def \\w+", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("├──"), "{out}");
+    assert!(out.contains("L1  > def foo():"), "{out}");
+    assert!(out.contains("L4  > def bar():"), "{out}");
     // Literal mode: a regex metacharacter is matched exactly.
     let o = run(&["find", "-F", "def (foo", a.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
