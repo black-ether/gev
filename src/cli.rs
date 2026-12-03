@@ -134,6 +134,66 @@ pub struct OutlineOpts {
     pub merge_min: usize,
 }
 
+/// Pipeline-only outline options, extracted from [`OutlineOpts`]
+/// for the published library entry points ([`outline_text`] /
+/// [`outline_file`]). The CLI keeps its clap struct and converts
+/// (see the `From` impl below). Render-only flags (`depth`,
+/// `max_tokens`, `sig_len`, `comment_len`, `json`, `tree`,
+/// `stats`) are deliberately absent: they never reach the
+/// pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineOptions {
+    /// Force a language instead of detecting it (`--lang`).
+    pub lang: Option<String>,
+    /// Which extraction tier to use (`--tier`).
+    pub tier: TierOpt,
+    /// Split leaf sections longer than this many lines
+    /// (`--max-section-lines`).
+    pub max_section_lines: usize,
+    /// Merge runs of at least this many consecutive one-line
+    /// same-kind sections (`--merge-min`).
+    pub merge_min: usize,
+    /// Show comments in the outline (`--show-comments`; see
+    /// [`OutlineOpts`] for the full semantics).
+    pub show_comments: bool,
+    /// Show comments as their own sections
+    /// (`--standalone-comments`).
+    pub standalone_comments: bool,
+    /// Skip files larger than this many bytes
+    /// (`--max-file-bytes`; read only by the file-level entry
+    /// point).
+    pub max_file_bytes: usize,
+}
+
+impl Default for OutlineOptions {
+    /// The CLI's current defaults.
+    fn default() -> Self {
+        OutlineOptions {
+            lang: None,
+            tier: TierOpt::Auto,
+            max_section_lines: crate::model::defaults::MAX_LEAF_LINES,
+            merge_min: crate::model::defaults::MERGE_RUN_MIN,
+            show_comments: false,
+            standalone_comments: false,
+            max_file_bytes: crate::model::defaults::MAX_FILE_BYTES,
+        }
+    }
+}
+
+impl From<&OutlineOpts> for OutlineOptions {
+    fn from(o: &OutlineOpts) -> Self {
+        OutlineOptions {
+            lang: o.lang.clone(),
+            tier: o.tier,
+            max_section_lines: o.max_section_lines,
+            merge_min: o.merge_min,
+            show_comments: o.show_comments,
+            standalone_comments: o.standalone_comments,
+            max_file_bytes: o.max_file_bytes,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Outline the file with a line or range shown inline as code
@@ -238,8 +298,13 @@ pub fn run(args: Cli) -> ExitCode {
 // File loading.
 // ---------------------------------------------------------------------
 
-/// What happened when a single file was processed.
-enum FileOutcome {
+/// What happened when a single file was processed: the result
+/// of the published entry points ([`outline_text`] /
+/// [`outline_file`]). Payloads are pre-formatted strings in the
+/// CLI's voice (notices, reasons); a typed error enum is a
+/// possible future version, not this one.
+#[derive(Debug)]
+pub enum OutlineOutcome {
     /// Outlined successfully; the note (if any) explains a
     /// per-file tier fallback (`--tier treesitter` on a language
     /// with no grammar). The lines are the file's normalized
@@ -319,7 +384,7 @@ fn outline_loaded(
     display: &str,
     bytes: &[u8],
     text: &str,
-    opts: &OutlineOpts,
+    opts: &OutlineOptions,
     profiles: &crate::tier2::LazyProfiles,
 ) -> (FileOutline, Option<String>, Vec<String>) {
     let detected: Detected = crate::timing::span("detect", || match &opts.lang {
@@ -463,26 +528,63 @@ fn outline_loaded(
     )
 }
 
-/// Process one file end to end (load + outline). The outlining
-/// step is panic-isolated as a whole: a panic anywhere in a tier,
-/// stats computation or rendering of one file reports
-/// `ERROR path …` for that file instead of aborting the run (the
-/// tier calls are individually isolated too; this is the outer
-/// net for code between/after them, e.g. `Stats::compute`).
-fn process_file(display: &str, opts: &OutlineOpts, profiles: &crate::tier2::LazyProfiles) -> FileOutcome {
-    match crate::timing::span("load", || load_text_file(display, opts.max_file_bytes)) {
-        Ok((bytes, text)) => {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                outline_loaded(display, &bytes, &text, opts, profiles)
-            })) {
-                Ok((outline, note, lines)) => FileOutcome::Outlined(outline, note, lines),
-                Err(_) => FileOutcome::Failed(
-                    "internal error while outlining (isolated; other files continue)".to_string(),
-                ),
-            }
-        }
-        Err(LoadError::Skipped(notice)) => FileOutcome::Skipped(notice),
-        Err(LoadError::Failed(reason)) => FileOutcome::Failed(reason),
+/// Outline already-loaded file content: the published
+/// in-memory entry point, wrapping the internal pipeline in the
+/// same outer panic net as [`outline_file`] (a panic anywhere in
+/// detection, normalization, a tier or stats computation is
+/// reported as [`OutlineOutcome::Failed`] instead of aborting
+/// the caller; the tier calls are individually isolated too).
+/// `display` is both the outline's path label and the key for
+/// profile-by-path matching.
+///
+/// The profile policy is the caller's explicit choice: the
+/// entry points use exactly the profile set they are handed.
+/// `LazyProfiles::new(dir)` layers the embedded profiles,
+/// `~/.config/rrg/profiles/` and `dir` (later sources override
+/// by id); `LazyProfiles::preloaded(ProfileSet::load_embedded())`
+/// is embedded-only. The CLI passes the layered `new(...)` set.
+///
+/// Two environment behaviours are inherited, not configurable
+/// per call: with `RRG_TIMING` set, timing spans print to
+/// stderr (the flag is read once, process-wide); and a caught
+/// panic still prints through the default panic hook — the
+/// library installs no hook, so hosts that want silence must
+/// install their own. Note also that
+/// `FileOutline.stats.parse_time_ms` varies run to run, so
+/// outlines are not byte-stable; compare structure, not stats,
+/// for equality.
+pub fn outline_text(
+    display: &str,
+    bytes: &[u8],
+    text: &str,
+    opts: &OutlineOptions,
+    profiles: &crate::tier2::LazyProfiles,
+) -> OutlineOutcome {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        outline_loaded(display, bytes, text, opts, profiles)
+    })) {
+        Ok((outline, note, lines)) => OutlineOutcome::Outlined(outline, note, lines),
+        Err(_) => OutlineOutcome::Failed(
+            "internal error while outlining (isolated; other files continue)".to_string(),
+        ),
+    }
+}
+
+/// Process one file end to end (load + outline): the published
+/// file-level entry point. Loads the file itself (size limit
+/// and binary check from `opts.max_file_bytes`, memory-mapped
+/// read above 64 KiB, lossy UTF-8 decoding), then outlines it
+/// via [`outline_text`], inheriting its panic isolation and the
+/// profile-policy and environment notes documented there.
+pub fn outline_file(
+    path: &str,
+    opts: &OutlineOptions,
+    profiles: &crate::tier2::LazyProfiles,
+) -> OutlineOutcome {
+    match crate::timing::span("load", || load_text_file(path, opts.max_file_bytes)) {
+        Ok((bytes, text)) => outline_text(path, &bytes, &text, opts, profiles),
+        Err(LoadError::Skipped(notice)) => OutlineOutcome::Skipped(notice),
+        Err(LoadError::Failed(reason)) => OutlineOutcome::Failed(reason),
     }
 }
 
@@ -588,6 +690,7 @@ fn run_outline(args: Cli) -> ExitCode {
     let mut stderr_lines: Vec<String> = Vec::new();
     stderr_lines.extend(collect_errors);
     let opts = &args.opts;
+    let popts = OutlineOptions::from(opts);
     let render_opts = RenderOpts {
         depth: resolved.depth,
         sig_len: opts.sig_len,
@@ -597,10 +700,10 @@ fn run_outline(args: Cli) -> ExitCode {
     };
     // Outline in parallel; `collect` preserves input order, so the
     // output stays deterministic.
-    let outcomes: Vec<(String, FileOutcome)> = crate::timing::span("outline-all", || {
+    let outcomes: Vec<(String, OutlineOutcome)> = crate::timing::span("outline-all", || {
         files
             .par_iter()
-            .map(|f| (f.clone(), process_file(f, opts, &profiles)))
+            .map(|f| (f.clone(), outline_file(f, &popts, &profiles)))
             .collect()
     });
     let mut stdout_text = String::new();
@@ -610,7 +713,7 @@ fn run_outline(args: Cli) -> ExitCode {
         let _render = crate::timing::Span::new("render");
         for (_path, outcome) in &outcomes {
         match outcome {
-            FileOutcome::Outlined(o, note, lines) => {
+            OutlineOutcome::Outlined(o, note, lines) => {
                 if let Some(n) = note {
                     if !notes.contains(n) {
                         notes.push(n.clone());
@@ -634,10 +737,10 @@ fn run_outline(args: Cli) -> ExitCode {
                     stdout_text.push_str(&rendered.text);
                 }
             }
-            FileOutcome::Skipped(notice) => {
+            OutlineOutcome::Skipped(notice) => {
                 stderr_lines.push(notice.clone());
             }
-            FileOutcome::Failed(reason) => {
+            OutlineOutcome::Failed(reason) => {
                 any_failed = true;
                 stderr_lines.push(format!("ERROR {_path} {reason}"));
             }
@@ -760,7 +863,20 @@ fn run_line(top_opts: &OutlineOpts, tree: bool, spec: String, path: String) -> E
     // with the shown lines injected inline under their section.
     // A tier-fallback note goes to stderr, as in the outline path.
     let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
-    let (outline, note, _lines) = outline_loaded(&path, &bytes, &text, top_opts, &profiles);
+    let popts = OutlineOptions::from(top_opts);
+    let (outline, note, _lines) = match outline_text(&path, &bytes, &text, &popts, &profiles) {
+        OutlineOutcome::Outlined(o, n, l) => (o, n, l),
+        OutlineOutcome::Failed(reason) => {
+            eprintln!("ERROR {path} {reason}");
+            return ExitCode::from(1);
+        }
+        OutlineOutcome::Skipped(notice) => {
+            // Unreachable (the content is already loaded, so
+            // there is nothing to skip); kept for exhaustiveness.
+            eprintln!("{notice}");
+            return ExitCode::from(1);
+        }
+    };
     if let Some(n) = note {
         eprintln!("{n}");
     }
@@ -832,6 +948,7 @@ fn run_find(
     // shows each hit in its structural context instead of as a
     // bare grep block. (rg already does the grep form.)
     let profiles = crate::tier2::LazyProfiles::new(top_opts.profile_dir.clone());
+    let popts = OutlineOptions::from(top_opts);
     let depth = top_opts.depth.unwrap_or(1).max(1);
     let render_opts = RenderOpts {
         depth,
@@ -865,7 +982,20 @@ fn run_find(
             continue;
         }
         any_match = true;
-        let (outline, note, _lines) = outline_loaded(file, &bytes, &text, top_opts, &profiles);
+        let (outline, note, _lines) = match outline_text(file, &bytes, &text, &popts, &profiles) {
+            OutlineOutcome::Outlined(o, n, l) => (o, n, l),
+            OutlineOutcome::Failed(reason) => {
+                any_failed = true;
+                stderr_lines.push(format!("ERROR {file} {reason}"));
+                continue;
+            }
+            OutlineOutcome::Skipped(notice) => {
+                // Unreachable (the content is already loaded);
+                // kept for exhaustiveness.
+                stderr_lines.push(notice);
+                continue;
+            }
+        };
         if let Some(n) = note {
             stderr_lines.push(n);
         }
@@ -966,22 +1096,14 @@ mod tests {
         // between them is the third. (`fn b() {}` alone would be a
         // single-line non-section, so it is written multi-line.)
         let text = "fn a() {\n    x();\n}\n\nstruct S {\n    f: i32,\n}\n\nfn b() {\n}\n";
-        let opts = OutlineOpts {
-            depth: None,
-            max_tokens: None,
-            sig_len: 100,
-            comment_len: 80,
-            json: false,
-            tree: false,
-            tier: TierOpt::Auto,
-            profile_dir: None,
+        let opts = OutlineOptions {
             lang: Some("rust".to_string()),
-            stats: false,
-            max_file_bytes: 2_000_000,
+            tier: TierOpt::Auto,
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
             show_comments: false,
+            max_file_bytes: 2_000_000,
         };
         let profiles =  &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
         let (o1, _, _) = outline_loaded("a.rs", text.as_bytes(), text, &opts, profiles);
@@ -1007,23 +1129,15 @@ mod tests {
         assert_eq!(o1.hash.len(), 6);
     }
 
-    fn outline_opts(tier: TierOpt, lang: &str) -> OutlineOpts {
-        OutlineOpts {
-            depth: None,
-            max_tokens: None,
-            sig_len: 100,
-            comment_len: 80,
-            json: false,
-            tree: false,
-            tier,
-            profile_dir: None,
+    fn outline_opts(tier: TierOpt, lang: &str) -> OutlineOptions {
+        OutlineOptions {
             lang: Some(lang.to_string()),
-            stats: false,
-            max_file_bytes: 2_000_000,
+            tier,
             max_section_lines: 150,
             merge_min: 4,
             standalone_comments: false,
             show_comments: false,
+            max_file_bytes: 2_000_000,
         }
     }
 

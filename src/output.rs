@@ -134,16 +134,28 @@ pub fn render_outline_text_with_lines(
 /// link never consumes a depth level, so a deep wrapper chain
 /// still shows at `-d1`. This is the ONE shared promotion rule
 /// (Round D); the tree renderer resolves chains the same way.
-fn resolve_link<'a>(s: &'a Section) -> (&'a Section, Option<&'a Section>) {
+pub fn resolve_link<'a>(s: &'a Section) -> (&'a Section, Option<&'a Section>) {
+    let (cur, head, _) = resolve_link_counted(s);
+    (cur, head)
+}
+
+/// Like [`resolve_link`], but also returns the number of links
+/// followed (the chain length). Consumers keyed by index path
+/// (which cannot use the returned references as identities) can
+/// reconstruct the rendered section's path as the head's path
+/// extended by that many first-child steps.
+pub fn resolve_link_counted<'a>(s: &'a Section) -> (&'a Section, Option<&'a Section>, usize) {
     let mut head = None;
     let mut cur = s;
+    let mut links = 0;
     while cur.is_wrapper_link() {
         if head.is_none() {
             head = Some(cur);
         }
+        links += 1;
         cur = &cur.children[0];
     }
-    (cur, head)
+    (cur, head, links)
 }
 
 /// The compressed-path prefix for a link chain: the links'
@@ -155,7 +167,7 @@ fn resolve_link<'a>(s: &'a Section) -> (&'a Section, Option<&'a Section>) {
 /// child's description already carries that line. Text equality
 /// alone would wrongly drop two different lines that happen to
 /// read the same.
-fn chain_prefix(s: &Section, sig_len: usize) -> String {
+pub fn chain_prefix(s: &Section, sig_len: usize) -> String {
     let mut prefix = String::new();
     let mut cur = s;
     while cur.is_wrapper_link() {
@@ -192,6 +204,21 @@ fn own_start_line(s: &Section, source_lines: &[String]) -> usize {
                 .is_some_and(|l| normalize_ws(l) == s.description)
         })
         .unwrap_or(s.start_line)
+}
+
+/// [`own_start_line`] without the fallback: `None` when the
+/// description is empty or matches no line in the range, for
+/// consumers that need to tell a real declaration line from the
+/// range start.
+pub fn own_start_line_opt(s: &Section, source_lines: &[String]) -> Option<usize> {
+    if s.description.is_empty() {
+        return None;
+    }
+    (s.start_line..=s.end_line).find(|&n| {
+        source_lines
+            .get(n - 1)
+            .is_some_and(|l| normalize_ws(l) == s.description)
+    })
 }
 
 /// description comes from) to its end — not from its range start,
@@ -280,7 +307,7 @@ pub(crate) fn assign_inline_lines(
 
 /// Range string for a span: `L{start}` for a single line,
 /// `L{start}-{end}` otherwise.
-fn range_str(start: usize, end: usize) -> String {
+pub fn range_str(start: usize, end: usize) -> String {
     if start == end {
         format!("L{start}")
     } else {
