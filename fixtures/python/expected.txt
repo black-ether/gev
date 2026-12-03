@@ -9,8 +9,7 @@ L19-22 |   def __init__(self, src):
 L24-30 |   def next_token(self):
 L26-27 |     if self.pos >= len(self.src):
 L33-40 | def main():
-L36-40 |   while True:
-L38-39 |     if tok is None:
+L36-40 |   while True: › if tok is None:
 L43-44 | if __name__ == "__main__":
 L47-49 | def logged(fn):
 L52-55 | def greet(name):
