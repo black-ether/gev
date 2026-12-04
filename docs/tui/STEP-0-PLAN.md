@@ -1192,3 +1192,46 @@ pixel-verified with PIL: all 199 border-glyph cells
 carry the accent in the pyte grid; the PNG holds
 687,918 pixels of exactly the ink `#0f111a`, 63,664 of
 the panel `#171a2b`, and 1,320 of the accent `#7aa2f7`.
+
+## Addendum — 2026-12-04: Defect fix — the `c` (compact) toggle now reports itself
+
+**What was reported.** On Windows, the `c` key appeared
+dead in cmd.exe and in Git Bash under winpty, while the
+same key visibly worked in PowerShell / Windows Terminal.
+The files used in the failing shells were INTEGRATION.md
+and code files; the working test was theme.toml.
+
+**What the mechanism actually was.** Not an input bug.
+The event loop already discards `KeyEventKind::Release`
+events, so the press+release double-toggle theory was
+checked against the code and disproven — the filter
+exists. The real cause: `toggle_compact` was the only
+toggle that set no status message (`cycle_theme` sets
+`theme: <name>`; the compact toggle set nothing). Its
+sole visible effect is root line rows appearing or
+disappearing, so on a file with no root gap lines the
+keypress changed nothing on screen — indistinguishable
+from a dead key. theme.toml has blank lines between its
+tables, which are root rows, so the same key visibly
+worked there. Same binary, different file, opposite
+impression.
+
+**The change.** `toggle_compact` now sets the status to
+`compact: on` / `compact: off` through the ordinary
+status mechanism, mirroring the theme key's pattern —
+transient, replaced by the next real status message.
+Nothing else changed: the toggle itself, the anchor
+relocation, and the footer rendering are as before.
+
+**Validation.** Unit: the existing toggle test now pins
+the status in both directions, and a new test pins the
+reported case — a file with no root lines, where the
+rows do not change and the status is the toggle's only
+effect. TUI suite 262 green (245 lib + 6 bin + 2 golden
++ 9 highlight), goldens byte-unchanged, main package
+233/233 untouched. PTY: the truthful/compact smoke was
+extended from 14 to 19 checks — the status text is now
+asserted on toggle in both directions, and a second
+session opens a no-root-lines file and asserts
+`compact: on` appears there; all 16 other suites pass at
+their established counts.

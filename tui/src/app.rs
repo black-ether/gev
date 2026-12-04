@@ -779,7 +779,11 @@ impl Model {
     /// where possible — the same anchor-and-relocate the
     /// fold rebuilds use; when the selected row itself is a
     /// root line row that compact mode removes, the selection
-    /// stays at its (clamped) index.
+    /// stays at its (clamped) index. The toggle names itself
+    /// in the status line (`compact: on` / `compact: off`),
+    /// through the ordinary status mechanism: without it, on
+    /// a file with no root line rows the keypress changes
+    /// nothing visible and reads as a dead key.
     /// Adopt the theme set's active preset as the rendered
     /// theme: `theme`, `theme_invalid` and the header badge
     /// move together. Called after the active preset or
@@ -855,6 +859,11 @@ impl Model {
     fn toggle_compact(&mut self) {
         let anchor = self.rows[self.selected].kind.clone();
         self.compact = !self.compact;
+        self.status = Some(if self.compact {
+            "compact: on".to_string()
+        } else {
+            "compact: off".to_string()
+        });
         self.rebuild();
         if let Some(i) = self.rows.iter().position(|r| r.kind == anchor) {
             self.selected = i;
@@ -3423,6 +3432,7 @@ mod tests {
         select_section(&mut m, &[1]);
         press(&mut m, KeyCode::Char('c'));
         assert!(m.compact);
+        assert_eq!(m.status.as_deref(), Some("compact: on"));
         assert_eq!(m.rows.len(), 3);
         assert!(
             m.rows
@@ -3434,6 +3444,7 @@ mod tests {
         // still on b.
         press(&mut m, KeyCode::Char('c'));
         assert!(!m.compact);
+        assert_eq!(m.status.as_deref(), Some("compact: off"));
         assert_eq!(m.rows.len(), 4);
         assert_eq!(selected_section_head(&m), Some(vec![1]));
     }
@@ -3452,6 +3463,38 @@ mod tests {
         // bounds on some other row.
         assert!(m.selected < m.rows.len());
         assert!(!matches!(m.rows[m.selected].kind, RowKind::RootLine { .. }));
+    }
+
+    #[test]
+    fn c_on_a_file_with_no_root_lines_still_reports_the_toggle() {
+        // Two adjacent sections with no gap lines between
+        // or around them: compact mode removes nothing, so
+        // the toggle's only visible effect is its status
+        // line — the case that read as a dead key.
+        let src = "fn a() {\n    x();\n}\nfn b() {\n    y();\n}\n";
+        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+        let sections = vec![
+            Section::new("fn", "fn a() {", 1, 3),
+            Section::new("fn", "fn b() {", 4, 6),
+        ];
+        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
+        let outline = FileOutline {
+            path: "nogap.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: String::new(),
+            sections,
+            stats,
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        let mut m = Model::new(finish(outline, lines));
+        let rows_before = m.rows.len();
+        press(&mut m, KeyCode::Char('c'));
+        assert!(m.compact);
+        assert_eq!(m.rows.len(), rows_before);
+        assert_eq!(m.status.as_deref(), Some("compact: on"));
     }
 
     // ----- Step 1: Enter entry, edit mode, Esc flows -----
