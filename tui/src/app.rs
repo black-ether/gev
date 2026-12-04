@@ -15,7 +15,8 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, Write};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -42,7 +43,7 @@ use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
-use crate::theme::{BorderStyle, LoadedTheme, Theme, ThemeSet};
+use crate::theme::{BorderStyle, LoadedTheme, PresetId, Theme, ThemeSet};
 
 /// An in-progress edit-mode mouse drag (item 3): the
 /// press position is the selection's fixed end, and the
@@ -97,6 +98,15 @@ pub struct Model {
     /// `sync_theme_from_set` whenever the active preset or
     /// the Custom slot changes (the `t` key, a live reload).
     pub theme_set: ThemeSet,
+    /// Live reload of the Custom slot: the theme file's
+    /// path (when one could be resolved) and the last seen
+    /// `(mtime, len)` signature of it — `None` signature =
+    /// the file is absent (or unreadable as metadata). The
+    /// event loop stats the file once per poll tick and
+    /// re-resolves it when the signature moves; see
+    /// `poll_theme_file`.
+    theme_path: Option<PathBuf>,
+    theme_sig: Option<(SystemTime, u64)>,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// Compact mode: the root line rows (source lines that
@@ -240,6 +250,11 @@ impl Model {
         let theme_set = ThemeSet::from_loaded(&loaded_theme);
         let theme = theme_set.active_theme();
         let theme_invalid = theme_set.active_invalid();
+        // The live-reload watch starts from the file's
+        // current signature, so the first poll tick does
+        // not mistake the startup state for a change.
+        let theme_path = theme_set.custom_path().map(PathBuf::from);
+        let theme_sig = theme_path.as_deref().and_then(file_signature);
         let mut header = model::header_line(&outline, tree_warning.as_deref());
         if theme_invalid {
             header.push_str("  [theme: invalid, using defaults]");
@@ -275,6 +290,8 @@ impl Model {
             theme,
             theme_invalid,
             theme_set,
+            theme_path,
+            theme_sig,
             edit: None,
             clipboard_payload: None,
             live: None,
@@ -787,6 +804,52 @@ impl Model {
         self.sync_theme_from_set();
         self.rebuild();
         self.ensure_selected_visible();
+    }
+
+    /// How long the event loop may block before it must
+    /// wake anyway: the sooner of the re-highlight
+    /// debounce deadline and the theme-file poll tick.
+    /// The loop therefore wakes at least every
+    /// `THEME_POLL_TICK` even when idle — the cost is one
+    /// stat per tick plus a no-diff redraw.
+    pub fn poll_wait(&self) -> Duration {
+        const THEME_POLL_TICK: Duration = Duration::from_millis(500);
+        match self.rehighlight_wait() {
+            Some(wait) => wait.min(THEME_POLL_TICK),
+            None => THEME_POLL_TICK,
+        }
+    }
+
+    /// One live-reload poll of the theme file (called by
+    /// the event loop on each poll timeout): stat the
+    /// file, and when its signature moved, re-resolve it
+    /// into the Custom slot. On `Custom` a change applies
+    /// immediately (an invalid edit keeps the last good
+    /// look and raises the badge; a deletion keeps the
+    /// look and clears the badge); on a built-in preset
+    /// the slot updates silently, so cycling to `Custom`
+    /// lands on the fresh file. A file appearing where
+    /// none existed joins the cycle from then on.
+    pub fn poll_theme_file(&mut self) {
+        let Some(path) = self.theme_path.clone() else {
+            return;
+        };
+        let sig = file_signature(&path);
+        if sig == self.theme_sig {
+            return;
+        }
+        self.theme_sig = sig;
+        let changed = match sig {
+            None => self.theme_set.note_custom_deleted(),
+            Some(_) => {
+                let loaded = crate::theme::load_from_path(&path);
+                self.theme_set.note_custom_reloaded(&loaded)
+            }
+        };
+        if changed && self.theme_set.active() == PresetId::Custom {
+            self.sync_theme_from_set();
+            self.rebuild();
+        }
     }
 
     fn toggle_compact(&mut self) {
@@ -2142,6 +2205,16 @@ fn parse_leading_number(text: &str) -> Option<usize> {
 /// `width` columns after text `left`: `Some(pad)` when at
 /// least one separating space fits, else `None` (the
 /// indicator is dropped — the left content takes priority).
+/// The change signature the theme live-reload watch
+/// compares: `(mtime, len)` of the file, or `None` when
+/// it is absent (or its metadata cannot be read). The
+/// length rides along so a same-tick rewrite of different
+/// content still registers on coarse-mtime filesystems.
+fn file_signature(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
 fn right_align_pad(left: &str, indicator: &str, width: usize) -> Option<usize> {
     right_align_pad_width(UnicodeWidthStr::width(left), indicator, width)
 }
@@ -2599,20 +2672,20 @@ fn event_loop(
             out.write_all(sequence.as_bytes())?;
             out.flush()?;
         }
-        // Debounced live re-highlighting (Step 1.5): while
-        // a refresh is pending, block on `poll` with the
-        // remaining debounce interval as the timeout instead
-        // of the indefinite `read` — no busy-waiting, and
-        // the timeout exists only in that window. A timeout
-        // expiry runs the (whole-file) highlight pass off
-        // the keystroke path and redraws; an event that
-        // arrives first is handled normally and the wait is
-        // recomputed at the top of the loop.
-        if let Some(wait) = model.rehighlight_wait() {
-            if !event::poll(wait)? {
-                model.refresh_rehighlight_if_due();
-                continue;
-            }
+        // Debounced live re-highlighting (Step 1.5) and
+        // theme live reload (theme switcher stage 2) share
+        // one poll: block on `poll` with `poll_wait` — the
+        // sooner of the re-highlight deadline and the
+        // theme poll tick — instead of the indefinite
+        // `read`. A timeout runs whichever work is due and
+        // redraws; an event that arrives first is handled
+        // normally and the waits are recomputed at the top
+        // of the loop. No busy-waiting: the timeout exists
+        // only as this single bounded wait.
+        if !event::poll(model.poll_wait())? {
+            model.refresh_rehighlight_if_due();
+            model.poll_theme_file();
+            continue;
         }
         match event::read()? {
             Event::Key(key) => {
@@ -2756,6 +2829,147 @@ mod tests {
         assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "t");
         assert_eq!(m.theme_set.active(), PresetId::Default);
         assert_ne!(m.status.as_deref(), Some("theme: Midnight"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A temp dir holding (once written) a theme file for
+    /// the live-reload tests; returns (dir, theme path).
+    fn theme_watch_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rrg-view-theme-watch-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("theme.toml");
+        (dir, path)
+    }
+
+    fn model_on_theme_file(path: &std::path::Path) -> Model {
+        let loaded_theme = crate::theme::load_from_path(path);
+        Model::with_theme(loaded_for("sample.rs", "fn main() {\n}\n"), loaded_theme)
+    }
+
+    #[test]
+    fn poll_wait_is_the_theme_tick_when_idle() {
+        let m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        assert_eq!(m.poll_wait(), std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn live_reload_applies_a_valid_edit_while_on_custom() {
+        use crate::theme::PresetId;
+        let (dir, path) = theme_watch_home("valid-edit");
+        std::fs::write(&path, "[highlight]\nkeyword = \"green\"\n").unwrap();
+        let mut m = model_on_theme_file(&path);
+        assert_eq!(m.theme_set.active(), PresetId::Custom);
+        // A no-change poll is a no-op.
+        m.poll_theme_file();
+        assert_eq!(m.status, None);
+        // Rewrite with different content (and length, so
+        // the signature moves even on a coarse-mtime fs).
+        std::fs::write(
+            &path,
+            "[highlight]\nkeyword = \"light-magenta\"\nstring = \"gray\"\n",
+        )
+        .unwrap();
+        m.poll_theme_file();
+        assert!(!m.theme_invalid);
+        assert_eq!(
+            m.theme.style(crate::highlight::Group::Keyword),
+            ratatui::style::Style::default().fg(ratatui::style::Color::LightMagenta)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn live_reload_invalid_edit_keeps_last_good_then_recovers() {
+        let (dir, path) = theme_watch_home("invalid-edit");
+        std::fs::write(&path, "[ui]\naccent = \"red\"\n").unwrap();
+        let mut m = model_on_theme_file(&path);
+        let good_theme = m.theme.clone();
+        assert!(!m.theme_invalid);
+        // Break the file: the last good look stays, the
+        // badge appears.
+        std::fs::write(&path, "not [valid toml at all, nope").unwrap();
+        m.poll_theme_file();
+        assert!(m.theme_invalid);
+        assert_eq!(m.theme, good_theme);
+        assert!(m.header.contains("[theme: invalid, using defaults]"));
+        // Fix it with a different look: the badge clears
+        // and the new look applies.
+        std::fs::write(&path, "[ui]\naccent = \"green\"\nborder = \"plain\"\n").unwrap();
+        m.poll_theme_file();
+        assert!(!m.theme_invalid);
+        assert!(!m.header.contains("[theme: invalid"));
+        assert_eq!(m.theme.ui().accent, ratatui::style::Color::Green);
+        assert_eq!(m.theme.ui().border, crate::theme::BorderStyle::Plain);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn live_reload_deletion_keeps_the_look() {
+        use crate::theme::PresetId;
+        let (dir, path) = theme_watch_home("deletion");
+        std::fs::write(&path, "[ui]\naccent = \"red\"\n").unwrap();
+        let mut m = model_on_theme_file(&path);
+        let good_theme = m.theme.clone();
+        std::fs::remove_file(&path).unwrap();
+        m.poll_theme_file();
+        assert_eq!(m.theme, good_theme);
+        assert!(!m.theme_invalid);
+        assert_eq!(m.theme_set.active(), PresetId::Custom);
+        assert!(m.theme_set.custom_available());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn live_reload_is_silent_on_a_builtin_preset() {
+        use crate::theme::PresetId;
+        let (dir, path) = theme_watch_home("silent");
+        std::fs::write(&path, "[highlight]\nkeyword = \"green\"\n").unwrap();
+        let mut m = model_on_theme_file(&path);
+        press(&mut m, KeyCode::Char('t')); // Custom -> Default
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        std::fs::write(&path, "[highlight]\nkeyword = \"red\"\nstring = \"gray\"\n").unwrap();
+        m.poll_theme_file();
+        // Nothing visible moved…
+        assert_eq!(m.theme, crate::theme::Theme::built_in());
+        // …but cycling around to Custom lands on the
+        // fresh file.
+        for _ in 0..4 {
+            press(&mut m, KeyCode::Char('t'));
+        }
+        assert_eq!(m.theme_set.active(), PresetId::Custom);
+        assert_eq!(
+            m.theme.style(crate::highlight::Group::Keyword),
+            ratatui::style::Style::default().fg(ratatui::style::Color::Red)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn live_reload_file_appearing_joins_the_cycle() {
+        use crate::theme::PresetId;
+        let (dir, path) = theme_watch_home("appearing");
+        // No file at startup: Default, Custom unavailable.
+        let mut m = model_on_theme_file(&path);
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        assert!(!m.theme_set.custom_available());
+        std::fs::write(&path, "[highlight]\nkeyword = \"green\"\n").unwrap();
+        m.poll_theme_file();
+        assert!(m.theme_set.custom_available());
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        assert_eq!(m.theme, crate::theme::Theme::built_in());
+        for _ in 0..4 {
+            press(&mut m, KeyCode::Char('t'));
+        }
+        assert_eq!(m.theme_set.active(), PresetId::Custom);
+        assert_eq!(
+            m.theme.style(crate::highlight::Group::Keyword),
+            ratatui::style::Style::default().fg(ratatui::style::Color::Green)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

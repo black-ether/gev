@@ -58,6 +58,15 @@
 //! startup `Custom` is active when a theme file was there
 //! (valid or not), `Default` otherwise — so a run with no
 //! file renders exactly as before presets existed.
+//!
+//! While the viewer runs, the theme file is watched by
+//! polling (see `app::Model::poll_theme_file`): a changed
+//! file is re-resolved into the `Custom` slot — applied
+//! at once when `Custom` is active, silently otherwise.
+//! An edit that does not parse keeps the last good theme
+//! and raises the invalid badge rather than tearing the
+//! look down; deleting the file keeps the last good theme
+//! too and clears the badge.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -418,6 +427,50 @@ impl ThemeSet {
             return next;
         }
         self.active // Unreachable: Default is never skipped.
+    }
+
+    /// Absorb a fresh resolution of the theme file (the
+    /// live-reload path: the file appeared, or its content
+    /// changed). A valid resolution replaces the Custom
+    /// theme and clears the invalid flag; an invalid one
+    /// keeps the last good theme and sets the flag — a
+    /// half-typed edit in the user's editor must not tear
+    /// the look down to the defaults mid-session. Either
+    /// way the file's existence puts (or keeps) `Custom`
+    /// in the cycle. Returns whether the Custom slot's
+    /// rendered state (theme, flag, availability) changed.
+    pub fn note_custom_reloaded(&mut self, loaded: &LoadedTheme) -> bool {
+        let before = (
+            self.custom_theme.clone(),
+            self.custom_invalid,
+            self.custom_available,
+        );
+        self.custom_available = true;
+        if let Some(path) = &loaded.source {
+            self.custom_path = Some(path.clone());
+        }
+        if loaded.invalid {
+            self.custom_invalid = true;
+        } else {
+            self.custom_theme = loaded.theme.clone();
+            self.custom_invalid = false;
+        }
+        (
+            self.custom_theme.clone(),
+            self.custom_invalid,
+            self.custom_available,
+        ) != before
+    }
+
+    /// Absorb the theme file's deletion: the last good
+    /// theme stays (and `Custom` stays in the cycle — it
+    /// was there), only the invalid flag clears, since the
+    /// thing that did not parse is gone. Returns whether
+    /// the rendered state changed.
+    pub fn note_custom_deleted(&mut self) -> bool {
+        let changed = self.custom_invalid;
+        self.custom_invalid = false;
+        changed
     }
 }
 
@@ -1424,5 +1477,54 @@ mod tests {
         let set = ThemeSet::from_loaded(&load("not [valid toml"));
         assert!(format_presets_section(&set)
             .contains("  Custom — /tmp/theme.toml (invalid) (active)\n"));
+    }
+
+    #[test]
+    fn custom_reload_keeps_last_good_on_invalid_and_survives_deletion() {
+        let good = load("[highlight]\nkeyword = \"green\"\n");
+        let mut set = ThemeSet::from_loaded(&good);
+        // A valid reload replaces the theme.
+        let better = load("[highlight]\nkeyword = \"red\"\nstring = \"gray\"\n");
+        assert!(set.note_custom_reloaded(&better));
+        assert_eq!(set.active_theme(), better.theme);
+        // An invalid reload keeps the last good theme and
+        // only raises the flag.
+        let broken = load("not [valid toml");
+        assert!(set.note_custom_reloaded(&broken));
+        assert_eq!(set.active_theme(), better.theme);
+        assert!(set.active_invalid());
+        // The same invalid reload again changes nothing.
+        assert!(!set.note_custom_reloaded(&broken));
+        // Deletion keeps the look, clears the flag, and
+        // Custom stays in the cycle.
+        assert!(set.note_custom_deleted());
+        assert!(!set.active_invalid());
+        assert_eq!(set.active_theme(), better.theme);
+        assert!(set.custom_available());
+        assert!(!set.note_custom_deleted(), "a second deletion is a no-op");
+    }
+
+    #[test]
+    fn custom_appearing_after_startup_joins_the_cycle() {
+        let mut set = ThemeSet::from_loaded(&LoadedTheme::built_in());
+        assert!(!set.custom_available());
+        let appeared = load("[highlight]\nkeyword = \"green\"\n");
+        assert!(set.note_custom_reloaded(&appeared));
+        assert!(set.custom_available());
+        // Still on Default — the appearance is silent —
+        // but the cycle now reaches Custom.
+        assert_eq!(set.active(), PresetId::Default);
+        let landed: Vec<PresetId> = (0..5).map(|_| set.cycle_next()).collect();
+        assert_eq!(
+            landed,
+            vec![
+                PresetId::Midnight,
+                PresetId::Contrast,
+                PresetId::Bare,
+                PresetId::Custom,
+                PresetId::Default
+            ]
+        );
+        assert_eq!(set.active_theme(), Theme::built_in());
     }
 }
