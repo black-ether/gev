@@ -36,6 +36,23 @@ pub enum Ending {
     None,
 }
 
+/// The line ending a not-yet-existing file's new lines take
+/// (Step 2): the OS convention — CRLF on Windows, LF
+/// everywhere else. There are no existing bytes to learn an
+/// ending from, so the platform default is synthesised
+/// instead; a new file also has no BOM (see
+/// `app::Model::create_session`'s synthesised raw facts).
+pub fn default_new_file_ending() -> Ending {
+    #[cfg(windows)]
+    {
+        Ending::CrLf
+    }
+    #[cfg(not(windows))]
+    {
+        Ending::Lf
+    }
+}
+
 impl Ending {
     /// The ending's bytes on disk (empty for `None`).
     pub fn bytes(self) -> &'static [u8] {
@@ -262,6 +279,18 @@ mod tests {
         assert_round_trip(b"\n");
         // An empty file has no lines at all.
         assert_eq!(RawFile::parse(b"").lines.len(), 0);
+    }
+
+    #[test]
+    fn default_new_file_ending_is_the_os_convention() {
+        // Step 2: a not-yet-existing file's new lines take
+        // CRLF on Windows, LF elsewhere (this VM is Linux,
+        // so the LF branch is the one that runs here; the
+        // Windows branch is the same cfg by construction).
+        #[cfg(windows)]
+        assert_eq!(default_new_file_ending(), Ending::CrLf);
+        #[cfg(not(windows))]
+        assert_eq!(default_new_file_ending(), Ending::Lf);
     }
 
     #[test]

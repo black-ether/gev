@@ -38,7 +38,7 @@ use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDI
 use crate::highlight::{self, FileHighlights};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
-use crate::rawfile::{RawFile, RawLine};
+use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
 use crate::theme::{LoadedTheme, Theme};
 
 /// The interactive state (the Elm "model").
@@ -96,6 +96,17 @@ pub struct Model {
     /// header carries the `[read-only]` badge and edit mode
     /// is refused.
     pub read_only: bool,
+    /// Step 2 create session (`rrg-view new <absent path>`):
+    /// the target does not exist on disk, there is no
+    /// outline (no sections at all), and the session opened
+    /// directly in edit mode on a whole-file buffer (see
+    /// `Model::create_session`). The header carries the
+    /// `[new file]` badge. Leaving the session (clean Esc,
+    /// or a confirmed discard) ends it — there is no view
+    /// to return to — and nothing is written to disk this
+    /// stage: the first save is Stage 2's work, so Ctrl+S
+    /// is inert in a create session.
+    pub create: bool,
     /// The outline's tree-verification warning, stored (not
     /// just baked into the header) so `refresh_header` can
     /// rebuild the header with it.
@@ -190,6 +201,7 @@ impl Model {
             live: None,
             status: None,
             read_only: false,
+            create: false,
             tree_warning: stored_tree_warning,
             cursor_pos: None,
             expanded,
@@ -201,6 +213,90 @@ impl Model {
             term_size: (0, 0),
             last_click: None,
         }
+    }
+
+    /// A Step 2 create session for a path that does not
+    /// exist yet (`rrg-view new <path>`; `main` routes only
+    /// absent paths here — an existing path opens as a
+    /// completely normal view session).
+    ///
+    /// Language detection reuses the loader's own pipeline:
+    /// the path is run through `outline::outline_loaded`
+    /// over empty content, so the language id is exactly the
+    /// one the pipeline detects from the path's extension /
+    /// filename (`detect_with_content` on empty text — no
+    /// second mapping is invented here). The resulting
+    /// outline has no sections and is never rendered as a
+    /// view; it only carries the path and the detected
+    /// language. The model's line set is the buffer's
+    /// baseline: one empty line.
+    ///
+    /// The session opens directly in edit mode: an
+    /// `EditState` over the whole future file — the
+    /// degenerate Step 1 case, buffer range = the whole
+    /// file (lines 1..=1 at open, one empty unterminated
+    /// line), depth 0 (every buffer line is a root-level
+    /// line, so no indent), cursor at the top. Its `path`
+    /// is the empty path: no section owns the buffer, and
+    /// `rebuild`'s create branch renders it without the
+    /// section-splice machinery. Byte facts are synthesised
+    /// for the not-yet-existing file: no BOM, and the
+    /// buffer's dominant ending is the OS-conventional one
+    /// (`rawfile::default_new_file_ending`), so split lines
+    /// take it via the editor's ordinary Policy B rules.
+    /// The live highlight provider's baseline is that one
+    /// empty line, so its splice is just the buffer text.
+    ///
+    /// Nothing is written to disk here (or anywhere this
+    /// stage): discarding the session leaves no file.
+    pub fn create_session(path: String, loaded_theme: LoadedTheme, compact: bool) -> Model {
+        let profiles = LazyProfiles::new(None);
+        let (outline, _empty_lines) = outline::outline_loaded(&path, b"", "", &profiles);
+        let mut model = Model::with_options(outline::finish(outline, Vec::new()), loaded_theme, compact);
+        model.path = path;
+        model.create = true;
+        // The virtual file is one empty line (the buffer's
+        // baseline), whatever the empty load produced.
+        model.lines = vec![String::new()];
+        model.highlights = highlight::highlight(&model.outline.lang, &model.lines);
+        // Synthesised raw facts for the absent file: no
+        // BOM, one empty unterminated line, the hash of the
+        // empty byte string. (Stage 2's first save replaces
+        // these with the written bytes' real facts.)
+        model.raw = Some(RawFile {
+            bom: false,
+            lines: vec![RawLine {
+                text: String::new(),
+                ending: Ending::None,
+            }],
+            hash: rrg::rules::fnv1a_hex(b""),
+        });
+        let state = EditState::new(
+            Vec::new(),
+            1,
+            (1, 1),
+            vec![BufLine {
+                text: String::new(),
+                ending: Ending::None,
+            }],
+            0,
+            0,
+            0,
+            Some(default_new_file_ending()),
+            None,
+        );
+        model.live = Some(LiveHighlights::new(
+            model.outline.lang.clone(),
+            model.lines.clone(),
+            model.highlights.as_ref(),
+            state.start_line,
+            state.orig_range,
+        ));
+        model.edit = Some(state);
+        model.status = Some(EDIT_HINT.to_string());
+        model.refresh_header();
+        model.rebuild();
+        model
     }
 
     /// The height cap: at most ~80% of the terminal height.
@@ -227,10 +323,57 @@ impl Model {
         if self.read_only {
             header.push_str("  [read-only]");
         }
+        if self.create {
+            header.push_str("  [new file]");
+        }
         self.header = header;
     }
 
     fn rebuild(&mut self) {
+        // Create session (Step 2): there is no outline to
+        // splice the buffer into — the rows are the header
+        // plus the whole-file buffer's rows, rendered by the
+        // same `EditState::render_block` (through the live
+        // span provider) a section buffer uses. The gutter
+        // width derives from the buffer's baseline (one
+        // line) plus its live delta, i.e. the buffer's
+        // current line count.
+        if self.create {
+            let width = model::gutter_width(
+                self.lines.len(),
+                self.edit.as_ref().map_or(0, |e| e.delta()),
+            );
+            if let (Some(edit), Some(live)) = (self.edit.as_ref(), self.live.as_mut()) {
+                live.observe_version(edit.version, Instant::now());
+            }
+            let mut rows = vec![Row {
+                text: self.header.clone(),
+                kind: RowKind::FileHeader,
+                spans: Vec::new(),
+            }];
+            match &self.edit {
+                Some(edit) => {
+                    let provider = match &self.live {
+                        Some(live) => SpanProvider::live(live),
+                        None => SpanProvider::new(None, edit.start_line, edit.orig_line_count()),
+                    };
+                    rows.extend(edit.render_block(width, &provider));
+                    // Selection and the terminal cursor follow
+                    // the buffer cursor's line (row 0 is the
+                    // header, buffer lines follow it).
+                    self.selected = 1 + edit.cursor_line;
+                    let col = edit.cursor_display_col(width);
+                    self.cursor_pos = Some((self.selected, col as u16));
+                }
+                None => {
+                    self.selected = 0;
+                    self.cursor_pos = None;
+                }
+            }
+            self.rows = rows;
+            self.clamp_scroll();
+            return;
+        }
         // Gutter width: in view mode the file's total; in
         // an edit session the live would-be total (original
         // + the buffer's delta), matching `build_rows` so
@@ -692,9 +835,13 @@ impl Model {
 
     /// Leave edit mode, dropping the buffer; the selection
     /// lands on the edited section's header row if present.
-    fn exit_edit(&mut self) {
+    /// Returns true when the whole session should end:
+    /// a create session has no view to return to, so
+    /// leaving its buffer quits the viewer (nothing was
+    /// ever written to disk for it).
+    fn exit_edit(&mut self) -> bool {
         let Some(edit) = self.edit.take() else {
-            return;
+            return self.create;
         };
         self.live = None;
         let path = edit.path.clone();
@@ -707,12 +854,14 @@ impl Model {
             self.selected = i;
         }
         self.ensure_selected_visible();
+        self.create
     }
 
     /// Esc (and Ctrl+C) inside edit mode: ask before
     /// discarding a dirty buffer; a clean buffer exits at
-    /// once.
-    fn esc_edit(&mut self) {
+    /// once. Returns true when the session should end (see
+    /// `exit_edit`).
+    fn esc_edit(&mut self) -> bool {
         let dirty = self.edit.as_ref().is_some_and(|e| e.dirty);
         if dirty {
             if let Some(edit) = &mut self.edit {
@@ -720,8 +869,9 @@ impl Model {
             }
             self.status =
                 Some("Discard unsaved changes? y = discard · n/Esc = keep editing".to_string());
+            false
         } else {
-            self.exit_edit();
+            self.exit_edit()
         }
     }
 
@@ -785,6 +935,13 @@ impl Model {
     /// resolves, the file is still saved and edit mode
     /// closes with a notice.
     fn save_edit(&mut self) {
+        // Step 2 Stage 1: a create session's first save is
+        // not wired yet (Stage 2) — Ctrl+S is inert here:
+        // it writes nothing and leaves the buffer untouched.
+        if self.create {
+            self.status = Some("save unavailable for a new file yet".to_string());
+            return;
+        }
         let Some(edit) = self.edit.as_ref() else {
             return;
         };
@@ -929,7 +1086,7 @@ impl Model {
         // A pending discard confirmation swallows all keys.
         if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Discard)) {
             match key.code {
-                KeyCode::Char('y') => self.exit_edit(),
+                KeyCode::Char('y') => return self.exit_edit(),
                 KeyCode::Char('n') | KeyCode::Esc => {
                     if let Some(edit) = &mut self.edit {
                         edit.pending = None;
@@ -943,8 +1100,8 @@ impl Model {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Esc => self.esc_edit(),
-            KeyCode::Char('c') if ctrl => self.esc_edit(),
+            KeyCode::Esc => return self.esc_edit(),
+            KeyCode::Char('c') if ctrl => return self.esc_edit(),
             KeyCode::Char('s') if ctrl => self.save_edit(),
             KeyCode::Enter => {
                 if let Some(edit) = &mut self.edit {
@@ -2210,6 +2367,203 @@ mod tests {
             .is_some_and(|s| s.starts_with("saved") && s.contains("no longer exists")));
         assert!(m.selected < m.rows.len());
         std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    // ----- Step 2 Stage 1: create sessions -----
+
+    /// A create-session model for a path in a fresh temp
+    /// sub-directory that does not exist. Returns the model,
+    /// the target path (as given on the "command line"), and
+    /// the directory (the caller cleans it up).
+    fn create_model(name: &str, file_name: &str) -> (Model, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rrg-view-step2-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir creates");
+        let target = dir.join(file_name);
+        assert!(!target.exists(), "create target must start absent");
+        let display = target.to_string_lossy().into_owned();
+        (
+            Model::create_session(display, LoadedTheme::built_in(), false),
+            target,
+            dir,
+        )
+    }
+
+    fn type_str(m: &mut Model, s: &str) {
+        for c in s.chars() {
+            press(m, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn create_session_opens_in_edit_mode_on_an_empty_buffer_with_badge() {
+        let (m, target, dir) = create_model("initial", "draft.rs");
+        assert!(m.create);
+        assert_eq!(m.path, target.to_string_lossy());
+        // Header: the target path as given, plus the badge.
+        assert_eq!(
+            m.rows[0].text,
+            format!("{}  [new file]", target.to_string_lossy())
+        );
+        assert_eq!(m.rows[0].kind, RowKind::FileHeader);
+        // No outline: no sections, no nodes — the whole
+        // future file is the buffer.
+        assert!(m.outline.sections.is_empty());
+        assert!(m.nodes.is_empty());
+        // Edit mode is active from the start, on one empty
+        // line, cursor at the top, not dirty.
+        let edit = m.edit.as_ref().expect("create session opens in edit mode");
+        assert_eq!(edit.lines.len(), 1);
+        assert_eq!(edit.lines[0].text, "");
+        assert_eq!(edit.lines[0].ending, crate::rawfile::Ending::None);
+        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 0));
+        assert!(!edit.dirty);
+        // Synthesised byte defaults: no BOM, and new lines
+        // take the OS-conventional ending.
+        assert_eq!(edit.dominant, Some(crate::rawfile::default_new_file_ending()));
+        let raw = m.raw.as_ref().expect("synthesised raw facts");
+        assert!(!raw.bom);
+        // Rows: header + the one buffer line; the selection
+        // and terminal cursor sit on the buffer line.
+        assert_eq!(m.rows.len(), 2);
+        assert_eq!(m.rows[1].kind, RowKind::Edit { index: 0 });
+        assert_eq!(m.rows[1].text, "1   | ");
+        assert_eq!(m.selected, 1);
+        assert_eq!(m.cursor_pos.map(|(r, _)| r), Some(1));
+        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
+        // Merely opening the session wrote nothing.
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn create_session_editing_mechanics_and_inert_ctrl_s() {
+        let (mut m, target, dir) = create_model("mechanics", "notes.txt");
+        // Typing, Enter split, Backspace join: the ordinary
+        // Step 1 mechanics, over the whole-file buffer.
+        type_str(&mut m, "ab");
+        press(&mut m, KeyCode::Enter);
+        type_str(&mut m, "cd");
+        let edit = m.edit.as_ref().unwrap();
+        assert!(edit.dirty);
+        assert_eq!(
+            edit.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            vec!["ab", "cd"]
+        );
+        // The split line took the synthesised dominant
+        // (OS-conventional) ending; the last line is still
+        // unterminated.
+        assert_eq!(
+            edit.lines[0].ending,
+            crate::rawfile::default_new_file_ending()
+        );
+        assert_eq!(edit.lines[1].ending, crate::rawfile::Ending::None);
+        assert_eq!(m.rows.len(), 3, "header + two buffer rows");
+        // Ctrl+S is inert this stage: no write, buffer and
+        // dirty state untouched.
+        press_ctrl_s(&mut m);
+        assert!(!target.exists(), "inert Ctrl+S must not write");
+        let edit = m.edit.as_ref().expect("still editing after Ctrl+S");
+        assert!(edit.dirty);
+        assert_eq!(edit.lines.len(), 2);
+        // Backspace at a line start joins back to one line.
+        press(&mut m, KeyCode::Home);
+        press(&mut m, KeyCode::Backspace);
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.lines.len(), 1);
+        assert_eq!(edit.lines[0].text, "abcd");
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn create_session_rs_buffer_highlights_live_but_txt_stays_plain() {
+        use crate::highlight::Group;
+        // `.rs`: detection (the loader pipeline's, from the
+        // path) yields rust, and the live provider colours
+        // the buffer from the first edits.
+        let (mut m, _target, dir) = create_model("hl-rs", "code.rs");
+        assert_eq!(m.outline.lang, "rust");
+        type_str(&mut m, "fn a() {}");
+        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
+        m.refresh_rehighlight_if_due();
+        let row = m
+            .rows
+            .iter()
+            .find(|r| r.kind == (RowKind::Edit { index: 0 }))
+            .expect("buffer row exists");
+        assert!(
+            row.spans.iter().any(|&(_, _, g)| g == Group::Keyword),
+            "rust buffer is highlighted live: {:?}",
+            row.spans
+        );
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+        // `.txt`: detection yields text — no grammar, so the
+        // buffer stays plain but fully editable.
+        let (mut m, _target, dir) = create_model("hl-txt", "notes.txt");
+        assert_eq!(m.outline.lang, "text");
+        type_str(&mut m, "fn a() {}");
+        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
+        m.refresh_rehighlight_if_due();
+        let row = m
+            .rows
+            .iter()
+            .find(|r| r.kind == (RowKind::Edit { index: 0 }))
+            .expect("buffer row exists");
+        assert!(row.spans.is_empty(), "text buffer renders plain");
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn a() {}");
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn create_session_extensionless_path_is_plain_and_editable() {
+        let (mut m, target, dir) = create_model("noext", "notes");
+        assert_eq!(m.outline.lang, "unknown");
+        type_str(&mut m, "hello");
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "hello");
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn create_session_discard_leaves_no_file_on_disk() {
+        let (mut m, target, dir) = create_model("discard", "gone.rs");
+        type_str(&mut m, "fn never_saved() {}");
+        assert!(m.edit.as_ref().unwrap().dirty);
+        // Esc asks first (and does not quit); `n` keeps
+        // editing; Esc + `y` discards — which ends the
+        // session (there is no view to return to).
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!quit);
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Discard)
+        );
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(!quit);
+        assert!(m.edit.is_some(), "`n` keeps editing");
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!quit);
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(quit, "discarding a create session ends it");
+        assert!(m.edit.is_none());
+        assert!(!target.exists(), "discard leaves no file on disk");
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn create_session_clean_esc_ends_it_and_leaves_no_file() {
+        let (mut m, target, dir) = create_model("cleanesc", "empty.md");
+        assert!(!m.edit.as_ref().unwrap().dirty);
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(quit, "a clean create buffer's Esc ends the session");
+        assert!(m.edit.is_none());
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
     }
 
     #[test]

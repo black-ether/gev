@@ -3,6 +3,16 @@
 //!
 //! Usage:
 //!   rrg-view <file>         open the file's outline in the viewer
+//!   rrg-view new <path>     create a new file at <path>: opens
+//!                           directly in edit mode on an empty
+//!                           buffer (Step 2). If <path> already
+//!                           exists, it opens as a completely
+//!                           normal view session instead —
+//!                           `new` never overwrites. A bare
+//!                           path that does not exist is still
+//!                           an error, exactly as before: the
+//!                           `new` verb is what carries the
+//!                           creation intent.
 //!   rrg-view --dump <file>  print the collapsed view's rows as
 //!                           plain text and exit (the first frame,
 //!                           for parity checks against `rrg`)
@@ -25,60 +35,140 @@ use rrg_view::app::{self, Model};
 use rrg_view::outline::{self, LoadError};
 use rrg_view::theme;
 
-fn main() -> ExitCode {
-    install_panic_hook();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+const USAGE: &str = "usage: rrg-view [--dump] [--compact] <file>\n       rrg-view new [--compact] <path>\n       rrg-view --theme";
+
+/// What the command line asked for, after parsing.
+#[derive(Debug, PartialEq)]
+enum Parsed {
+    /// `--theme` alone: print the effective theme and exit.
+    Theme,
+    /// Open an existing file (view, or `--dump`).
+    Open {
+        path: String,
+        dump: bool,
+        compact: bool,
+    },
+    /// `new <path>`: create the file if absent, open it
+    /// normally if it already exists (the routing decision
+    /// itself is `route`).
+    New { path: String, compact: bool },
+}
+
+/// Parse the arguments (program name already stripped).
+/// `Err(())` is a usage error; the caller prints `USAGE`
+/// and exits 2.
+///
+/// The pre-Step-2 grammar is preserved exactly for the open
+/// route: `--dump` / `--compact` flags may appear in any
+/// position, the first non-flag token is the path, and any
+/// further token is a usage error. The `new` verb may also
+/// appear in any position among the flags, but it takes
+/// exactly one path, and combining it with `--dump` (there
+/// is no outline to dump for a file that does not exist
+/// yet) or `--theme` is a usage error rather than a guess.
+fn parse_args(args: &[String]) -> Result<Parsed, ()> {
     if args.len() == 1 && args[0] == "--theme" {
         // Print the effective theme and exit, without
         // opening a file.
+        return Ok(Parsed::Theme);
+    }
+    let mut dump = false;
+    let mut compact = false;
+    let mut create = false;
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--dump" => dump = true,
+            "--compact" => compact = true,
+            "new" if !create => create = true,
+            _ if path.is_none() => path = Some(arg.clone()),
+            _ => return Err(()),
+        }
+    }
+    let Some(path) = path else {
+        return Err(());
+    };
+    if create {
+        if dump || args.iter().any(|a| a == "--theme") {
+            return Err(());
+        }
+        Ok(Parsed::New { path, compact })
+    } else {
+        Ok(Parsed::Open { path, dump, compact })
+    }
+}
+
+/// The effective route for a parsed invocation: a `new`
+/// request for a path that already exists is a plain open
+/// (byte-untouched, view mode); only an absent path starts
+/// a create session.
+#[derive(Debug, PartialEq)]
+enum Route {
+    Open,
+    Create,
+}
+
+fn route(parsed: &Parsed) -> Route {
+    match parsed {
+        Parsed::New { path, .. } if !std::path::Path::new(path).exists() => Route::Create,
+        _ => Route::Open,
+    }
+}
+
+fn main() -> ExitCode {
+    install_panic_hook();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = match parse_args(&args) {
+        Ok(parsed) => parsed,
+        Err(()) => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if parsed == Parsed::Theme {
         let loaded = theme::load();
         print!("{}", theme::format_listing(&loaded));
         return ExitCode::SUCCESS;
     }
-    let mut dump = false;
-    let mut compact = false;
-    let mut path: Option<String> = None;
-    for arg in &args {
-        match arg.as_str() {
-            "--dump" => dump = true,
-            "--compact" => compact = true,
-            _ if path.is_none() => path = Some(arg.clone()),
-            _ => {
-                eprintln!("usage: rrg-view [--dump] [--compact] <file>\n       rrg-view --theme");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let Some(path) = path else {
-        eprintln!("usage: rrg-view [--dump] [--compact] <file>\n       rrg-view --theme");
-        return ExitCode::from(2);
-    };
     // The theme is loaded once, here at startup, and
     // threaded into the viewer; `--dump` ignores it (its
     // output is plain text, byte-identical either way).
     let loaded_theme = theme::load();
-    let profiles = rrg::tier2::LazyProfiles::new(None);
-    let loaded = match outline::process_file(&path, &profiles) {
-        Ok(loaded) => loaded,
-        Err(LoadError::Skipped(notice)) => {
-            eprintln!("{notice}");
-            return ExitCode::from(1);
-        }
-        Err(LoadError::Failed(reason)) => {
-            eprintln!("ERROR {path} {reason}");
-            return ExitCode::from(1);
-        }
+    let (path, dump, compact) = match &parsed {
+        Parsed::Open { path, dump, compact } => (path.clone(), *dump, *compact),
+        Parsed::New { path, compact } => (path.clone(), false, *compact),
+        Parsed::Theme => unreachable!("handled above"),
     };
-    let model = Model::with_options(loaded, loaded_theme, compact);
-    if dump {
-        let mut out = String::new();
-        for row in &model.rows {
-            out.push_str(&row.text);
-            out.push('\n');
+    let model = if route(&parsed) == Route::Create {
+        // Step 2: an absent path under `new` starts a create
+        // session — edit mode on an empty buffer, nothing
+        // written to disk until a save exists (Stage 2).
+        Model::create_session(path, loaded_theme, compact)
+    } else {
+        let profiles = rrg::tier2::LazyProfiles::new(None);
+        let loaded = match outline::process_file(&path, &profiles) {
+            Ok(loaded) => loaded,
+            Err(LoadError::Skipped(notice)) => {
+                eprintln!("{notice}");
+                return ExitCode::from(1);
+            }
+            Err(LoadError::Failed(reason)) => {
+                eprintln!("ERROR {path} {reason}");
+                return ExitCode::from(1);
+            }
+        };
+        let model = Model::with_options(loaded, loaded_theme, compact);
+        if dump {
+            let mut out = String::new();
+            for row in &model.rows {
+                out.push_str(&row.text);
+                out.push('\n');
+            }
+            print!("{out}");
+            return ExitCode::SUCCESS;
         }
-        print!("{out}");
-        return ExitCode::SUCCESS;
-    }
+        model
+    };
     match app::run(model) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -100,4 +190,130 @@ fn install_panic_hook() {
         let _ = crossterm::terminal::disable_raw_mode();
         original(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bare_path_opens_as_before() {
+        assert_eq!(
+            parse_args(&args(&["file.rs"])),
+            Ok(Parsed::Open {
+                path: "file.rs".to_string(),
+                dump: false,
+                compact: false
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["--dump", "--compact", "file.rs"])),
+            Ok(Parsed::Open {
+                path: "file.rs".to_string(),
+                dump: true,
+                compact: true
+            })
+        );
+        // Flags after the path keep working, as before.
+        assert_eq!(
+            parse_args(&args(&["file.rs", "--compact"])),
+            Ok(Parsed::Open {
+                path: "file.rs".to_string(),
+                dump: false,
+                compact: true
+            })
+        );
+    }
+
+    #[test]
+    fn theme_alone_is_the_theme_route() {
+        assert_eq!(parse_args(&args(&["--theme"])), Ok(Parsed::Theme));
+    }
+
+    #[test]
+    fn new_takes_exactly_one_path() {
+        assert_eq!(
+            parse_args(&args(&["new", "draft.rs"])),
+            Ok(Parsed::New {
+                path: "draft.rs".to_string(),
+                compact: false
+            })
+        );
+        // --compact keeps its meaning alongside `new`, in
+        // either position.
+        for v in [&["new", "--compact", "d.rs"][..], &["--compact", "new", "d.rs"][..]] {
+            assert_eq!(
+                parse_args(&args(v)),
+                Ok(Parsed::New {
+                    path: "d.rs".to_string(),
+                    compact: true
+                })
+            );
+        }
+        // No path, two paths, and a doubled verb are usage
+        // errors.
+        assert_eq!(parse_args(&args(&["new"])), Err(()));
+        assert_eq!(parse_args(&args(&["new", "a.rs", "b.rs"])), Err(()));
+        assert_eq!(parse_args(&args(&["new", "new", "a.rs"])), Err(()));
+    }
+
+    #[test]
+    fn new_with_dump_or_theme_is_a_usage_error() {
+        // Neither makes sense for a file that does not exist
+        // yet: error cleanly (exit 2 via the caller) rather
+        // than panicking or guessing.
+        assert_eq!(parse_args(&args(&["new", "--dump", "a.rs"])), Err(()));
+        assert_eq!(parse_args(&args(&["--dump", "new", "a.rs"])), Err(()));
+        assert_eq!(parse_args(&args(&["new", "--theme", "a.rs"])), Err(()));
+    }
+
+    #[test]
+    fn usage_errors_from_the_old_grammar_still_error() {
+        assert_eq!(parse_args(&args(&[])), Err(()));
+        assert_eq!(parse_args(&args(&["a.rs", "b.rs"])), Err(()));
+        assert_eq!(parse_args(&args(&["--dump"])), Err(()));
+    }
+
+    #[test]
+    fn route_new_on_absent_path_creates_on_existing_path_opens() {
+        let dir = std::env::temp_dir().join(format!(
+            "rrg-view-step2-route-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir creates");
+        let existing = dir.join("here.rs");
+        std::fs::write(&existing, "fn a() {}\n").expect("temp file writes");
+        let absent = dir.join("not-here.rs");
+        let existing_s = existing.to_string_lossy().into_owned();
+        let absent_s = absent.to_string_lossy().into_owned();
+
+        let new_absent = Parsed::New {
+            path: absent_s.clone(),
+            compact: false,
+        };
+        assert_eq!(route(&new_absent), Route::Create);
+        let new_existing = Parsed::New {
+            path: existing_s.clone(),
+            compact: false,
+        };
+        assert_eq!(
+            route(&new_existing),
+            Route::Open,
+            "`new` on an existing path is a normal open"
+        );
+        // A bare path is never a create route, even when
+        // absent (it errors in the loader, as before).
+        let bare_absent = Parsed::Open {
+            path: absent_s,
+            dump: false,
+            compact: false,
+        };
+        assert_eq!(route(&bare_absent), Route::Open);
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
 }
