@@ -42,7 +42,7 @@ use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
-use crate::theme::{BorderStyle, LoadedTheme, Theme};
+use crate::theme::{BorderStyle, LoadedTheme, Theme, ThemeSet};
 
 /// An in-progress edit-mode mouse drag (item 3): the
 /// press position is the selection's fixed end, and the
@@ -89,6 +89,14 @@ pub struct Model {
     /// The theme file existed but did not parse, so `theme`
     /// is entirely the defaults; the header line badges it.
     pub theme_invalid: bool,
+    /// The theme switcher: the preset set (four built-in
+    /// looks plus the `Custom` slot the startup theme file
+    /// resolved into) and which preset is active. `theme`
+    /// and `theme_invalid` above are the active preset's
+    /// rendered values, kept in sync by
+    /// `sync_theme_from_set` whenever the active preset or
+    /// the Custom slot changes (the `t` key, a live reload).
+    pub theme_set: ThemeSet,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// Compact mode: the root line rows (source lines that
@@ -223,12 +231,15 @@ impl Model {
             raw,
         } = loaded;
         let path = outline.path.clone();
-        let LoadedTheme {
-            theme,
-            source: _,
-            invalid: theme_invalid,
-            checked_path: _,
-        } = loaded_theme;
+        // The startup load becomes the switcher's Custom
+        // slot; the active preset (Custom when a theme
+        // file was there, Default otherwise) supplies the
+        // rendered theme and the invalid flag. With no
+        // file this is exactly the pre-switcher behaviour:
+        // Default IS `Theme::built_in()`, flag clear.
+        let theme_set = ThemeSet::from_loaded(&loaded_theme);
+        let theme = theme_set.active_theme();
+        let theme_invalid = theme_set.active_invalid();
         let mut header = model::header_line(&outline, tree_warning.as_deref());
         if theme_invalid {
             header.push_str("  [theme: invalid, using defaults]");
@@ -263,6 +274,7 @@ impl Model {
             highlights,
             theme,
             theme_invalid,
+            theme_set,
             edit: None,
             clipboard_payload: None,
             live: None,
@@ -751,6 +763,32 @@ impl Model {
     /// fold rebuilds use; when the selected row itself is a
     /// root line row that compact mode removes, the selection
     /// stays at its (clamped) index.
+    /// Adopt the theme set's active preset as the rendered
+    /// theme: `theme`, `theme_invalid` and the header badge
+    /// move together. Called after the active preset or
+    /// the Custom slot changes (a `t` cycle, a live
+    /// reload); the caller rebuilds.
+    fn sync_theme_from_set(&mut self) {
+        self.theme = self.theme_set.active_theme();
+        self.theme_invalid = self.theme_set.active_invalid();
+        self.refresh_header();
+    }
+
+    /// The `t` key (view mode): cycle the theme preset —
+    /// the look swaps and redraws immediately — and name
+    /// the preset landed on in the status line, through
+    /// the ordinary status mechanism (the next real status
+    /// message replaces it). In edit mode `t` never
+    /// reaches here: it types the letter (see
+    /// `handle_edit_key`).
+    fn cycle_theme(&mut self) {
+        let preset = self.theme_set.cycle_next();
+        self.status = Some(format!("theme: {}", preset.name()));
+        self.sync_theme_from_set();
+        self.rebuild();
+        self.ensure_selected_visible();
+    }
+
     fn toggle_compact(&mut self) {
         let anchor = self.rows[self.selected].kind.clone();
         self.compact = !self.compact;
@@ -1696,6 +1734,7 @@ impl Model {
             // must precede plain `c` (compact toggle).
             KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Char('c') => self.toggle_compact(),
+            KeyCode::Char('t') => self.cycle_theme(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.page(-1),
@@ -1805,17 +1844,23 @@ impl Model {
                     " Enter edit ",
                     " Ctrl+S save ",
                     " c compact ",
+                    " t theme ",
                     " q quit ",
                 ]
             };
             let badge_style = Style::default().fg(Color::Black).bg(ui.accent);
             let mut spans: Vec<Span> = Vec::new();
             let mut used = 0usize;
-            for (i, badge) in badges.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::raw(" "));
-                    used += 1;
-                }
+            // No separator spans between badges: each
+            // badge carries its own padding spaces, and
+            // with the `t theme` badge added, separators
+            // on top pushed the row past what an 80-column
+            // framed footer can hold alongside the position
+            // indicator — the indicator (which yields only
+            // when it cannot fit) stopped fitting at the
+            // commonest width. Two spaces of the badges'
+            // own padding still separate them visually.
+            for badge in badges.iter() {
                 spans.push(Span::styled(badge.to_string(), badge_style));
                 used += UnicodeWidthStr::width(*badge);
             }
@@ -2646,6 +2691,72 @@ mod tests {
             model.rows[0].text,
             "sample.rs  [theme: invalid, using defaults]"
         );
+    }
+
+    #[test]
+    fn t_key_cycles_presets_and_names_each_in_the_status() {
+        use crate::theme::PresetId;
+        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        assert_eq!(m.theme, crate::theme::Theme::built_in());
+        // No theme file: Custom is skipped, the cycle is
+        // Default -> Midnight -> Contrast -> Bare -> Default.
+        for (name, preset) in [
+            ("Midnight", PresetId::Midnight),
+            ("Contrast", PresetId::Contrast),
+            ("Bare", PresetId::Bare),
+            ("Default", PresetId::Default),
+        ] {
+            press(&mut m, KeyCode::Char('t'));
+            assert_eq!(m.theme_set.active(), preset);
+            assert_eq!(m.status.as_deref(), Some(format!("theme: {name}").as_str()));
+            assert_eq!(m.theme, preset.builtin_theme().unwrap());
+            assert!(!m.theme_invalid);
+        }
+        // Bare is the pre-chrome look: no frame.
+        press(&mut m, KeyCode::Char('t'));
+        press(&mut m, KeyCode::Char('t'));
+        press(&mut m, KeyCode::Char('t'));
+        assert_eq!(m.theme_set.active(), PresetId::Bare);
+        assert!(!m.framed());
+    }
+
+    #[test]
+    fn t_key_from_a_file_backed_custom_wraps_to_default() {
+        use crate::theme::PresetId;
+        let loaded_theme = crate::theme::load_from_str(
+            "[highlight]\nkeyword = \"green\"\n",
+            Some(std::path::PathBuf::from("/tmp/theme.toml")),
+        );
+        let file_theme = loaded_theme.theme.clone();
+        let mut m = Model::with_theme(loaded_for("sample.rs", "fn main() {\n}\n"), loaded_theme);
+        // Startup: the file makes Custom the active preset.
+        assert_eq!(m.theme_set.active(), PresetId::Custom);
+        assert_eq!(m.theme, file_theme);
+        // Custom is last in the order, so `t` wraps to
+        // Default — and the file's green keyword goes away.
+        press(&mut m, KeyCode::Char('t'));
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        assert_eq!(m.theme, crate::theme::Theme::built_in());
+        assert_eq!(m.status.as_deref(), Some("theme: Default"));
+        // All the way around, Custom lands on the file again.
+        for _ in 0..4 {
+            press(&mut m, KeyCode::Char('t'));
+        }
+        assert_eq!(m.theme_set.active(), PresetId::Custom);
+        assert_eq!(m.theme, file_theme);
+    }
+
+    #[test]
+    fn t_in_edit_mode_types_the_letter_instead_of_switching() {
+        use crate::theme::PresetId;
+        let (mut m, _target, dir) = create_model("theme-t", "draft.rs");
+        assert!(m.edit.is_some(), "a create session opens in edit mode");
+        press(&mut m, KeyCode::Char('t'));
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "t");
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        assert_ne!(m.status.as_deref(), Some("theme: Midnight"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

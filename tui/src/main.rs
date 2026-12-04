@@ -23,7 +23,8 @@
 //!                           section) are omitted; the `c` key
 //!                           toggles the mode live in the viewer
 //!   rrg-view --theme        print the effective highlight
-//!                           theme (and where it came from) and
+//!                           theme (and where it came from),
+//!                           plus the theme preset list, and
 //!                           exit; see `docs/tui/THEME.md`
 
 use std::io;
@@ -127,7 +128,12 @@ fn main() -> ExitCode {
     };
     if parsed == Parsed::Theme {
         let loaded = theme::load();
-        print!("{}", theme::format_listing(&loaded));
+        let set = theme::ThemeSet::from_loaded(&loaded);
+        print!(
+            "{}{}",
+            theme::format_listing(&loaded),
+            theme::format_presets_section(&set)
+        );
         return ExitCode::SUCCESS;
     }
     // The theme is loaded once, here at startup, and

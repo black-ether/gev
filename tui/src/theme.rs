@@ -48,6 +48,16 @@
 //! per entry like `[highlight]`'s, except that a `[ui]`
 //! that is not a table falls back to the UI defaults alone
 //! — it does not invalidate the highlight theme.
+//!
+//! Themes are switchable at runtime: `PresetId` names a
+//! small set of complete looks (highlight styles and
+//! `[ui]` chrome together) — four built in, plus `Custom`,
+//! which is whatever this file resolves to. `ThemeSet`
+//! holds the set and the active preset; the viewer's `t`
+//! key cycles it and the look updates in real time. At
+//! startup `Custom` is active when a theme file was there
+//! (valid or not), `Default` otherwise — so a run with no
+//! file renders exactly as before presets existed.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -183,6 +193,262 @@ impl LoadedTheme {
             checked_path: None,
         }
     }
+}
+
+/// A named, complete look the viewer can switch between
+/// at runtime: highlight styles and `[ui]` chrome as one
+/// value. Four presets are built in; `Custom` is whatever
+/// the user's theme file resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetId {
+    Default,
+    Midnight,
+    Contrast,
+    Bare,
+    Custom,
+}
+
+impl PresetId {
+    /// The preset's name, as the status line and the
+    /// `--theme` listing spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            PresetId::Default => "Default",
+            PresetId::Midnight => "Midnight",
+            PresetId::Contrast => "Contrast",
+            PresetId::Bare => "Bare",
+            PresetId::Custom => "Custom",
+        }
+    }
+
+    /// The `t` key's cycle order.
+    pub const ORDER: [PresetId; 5] = [
+        PresetId::Default,
+        PresetId::Midnight,
+        PresetId::Contrast,
+        PresetId::Bare,
+        PresetId::Custom,
+    ];
+
+    /// The built-in theme of a preset; `None` for `Custom`,
+    /// whose theme comes from the theme file instead.
+    pub fn builtin_theme(self) -> Option<Theme> {
+        match self {
+            PresetId::Default => Some(Theme::built_in()),
+            PresetId::Midnight => Some(midnight_theme()),
+            PresetId::Contrast => Some(contrast_theme()),
+            PresetId::Bare => Some(bare_theme()),
+            PresetId::Custom => None,
+        }
+    }
+}
+
+/// Midnight: a tinted dark look — deep ink backgrounds
+/// under lightened syntax colours, so it exercises the
+/// background support the other presets leave unset.
+fn midnight_theme() -> Theme {
+    let ink = Color::Rgb(0x0f, 0x11, 0x1a);
+    let panel = Color::Rgb(0x17, 0x1a, 0x2b);
+    let accent = Color::Rgb(0x7a, 0xa2, 0xf7);
+    let mut theme = Theme::built_in();
+    theme.styles[Group::Keyword.index()] = Style::default().fg(Color::LightMagenta);
+    theme.styles[Group::String.index()] = Style::default().fg(Color::LightGreen);
+    // The default's dark-gray comment would sink into the
+    // ink; gray keeps it quiet but legible.
+    theme.styles[Group::Comment.index()] = Style::default()
+        .fg(Color::Gray)
+        .add_modifier(Modifier::ITALIC);
+    theme.styles[Group::Function.index()] = Style::default().fg(accent);
+    theme.styles[Group::Type.index()] = Style::default().fg(Color::LightYellow);
+    theme.styles[Group::Constant.index()] = Style::default().fg(Color::LightCyan);
+    theme.styles[Group::Property.index()] = Style::default().fg(Color::LightBlue);
+    theme.styles[Group::Tag.index()] = Style::default().fg(Color::LightRed);
+    theme.ui = UiTheme {
+        border: BorderStyle::Rounded,
+        accent,
+        background: Some(ink),
+        chrome_background: Some(panel),
+        footer_hints: true,
+    };
+    theme
+}
+
+/// Contrast: high-contrast legibility — the vivid light
+/// variant of every named colour, bold keywords, chrome
+/// on, no background tints (the contrast is carried by
+/// the foregrounds).
+fn contrast_theme() -> Theme {
+    let mut theme = Theme::built_in();
+    theme.styles[Group::Keyword.index()] = Style::default()
+        .fg(Color::LightMagenta)
+        .add_modifier(Modifier::BOLD);
+    theme.styles[Group::String.index()] = Style::default().fg(Color::LightGreen);
+    theme.styles[Group::Comment.index()] = Style::default()
+        .fg(Color::Gray)
+        .add_modifier(Modifier::ITALIC);
+    theme.styles[Group::Function.index()] = Style::default().fg(Color::LightBlue);
+    theme.styles[Group::Type.index()] = Style::default().fg(Color::LightYellow);
+    theme.styles[Group::Constant.index()] = Style::default().fg(Color::LightCyan);
+    theme.styles[Group::Property.index()] = Style::default().fg(Color::White);
+    theme.styles[Group::Variable.index()] = Style::default().fg(Color::White);
+    theme.styles[Group::Operator.index()] = Style::default().fg(Color::White);
+    theme.styles[Group::Tag.index()] = Style::default().fg(Color::LightRed);
+    theme.ui = UiTheme {
+        border: BorderStyle::Rounded,
+        accent: Color::Yellow,
+        background: None,
+        chrome_background: None,
+        footer_hints: true,
+    };
+    theme
+}
+
+/// Bare: the pre-chrome look — the default syntax colours
+/// with no frame and no footer hints, so a footer row
+/// renders only when a status message does, exactly as
+/// before the chrome pass.
+fn bare_theme() -> Theme {
+    let mut theme = Theme::built_in();
+    theme.ui = UiTheme {
+        border: BorderStyle::None,
+        footer_hints: false,
+        ..UiTheme::default()
+    };
+    theme
+}
+
+/// The switchable theme set the viewer holds: the four
+/// built-in presets plus the `Custom` slot (the theme
+/// file's latest resolution), and which preset is active.
+///
+/// Startup selection (from `from_loaded`): `Custom` when
+/// a theme file was there at startup — valid or not, so
+/// the invalid-file badge behaviour is unchanged — and
+/// `Default` otherwise.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeSet {
+    active: PresetId,
+    /// The theme `Custom` renders: the file's resolution,
+    /// or the last good one while the current file is
+    /// invalid (the live-reload rule; see
+    /// `note_custom_reloaded`).
+    custom_theme: Theme,
+    /// The theme file's current state does not parse, so
+    /// `Custom` is showing `custom_theme` under the
+    /// invalid badge.
+    custom_invalid: bool,
+    /// The theme file's path, when one could be resolved
+    /// (the file itself may or may not be there).
+    custom_path: Option<PathBuf>,
+    /// A theme file was there at startup or has appeared
+    /// since: `Custom` is part of the `t` cycle. Once true
+    /// this stays true — a deleted file leaves `Custom`
+    /// in the cycle, rendering its last good theme.
+    custom_available: bool,
+}
+
+impl ThemeSet {
+    /// Build the set from the startup load: the loaded
+    /// theme becomes the `Custom` slot.
+    pub fn from_loaded(loaded: &LoadedTheme) -> ThemeSet {
+        let available = loaded.source.is_some();
+        ThemeSet {
+            active: if available {
+                PresetId::Custom
+            } else {
+                PresetId::Default
+            },
+            custom_theme: loaded.theme.clone(),
+            custom_invalid: loaded.invalid,
+            custom_path: loaded
+                .source
+                .clone()
+                .or_else(|| loaded.checked_path.clone()),
+            custom_available: available,
+        }
+    }
+
+    /// The active preset.
+    pub fn active(&self) -> PresetId {
+        self.active
+    }
+
+    /// Whether `Custom` is part of the cycle (a theme
+    /// file was there at startup or has appeared since).
+    pub fn custom_available(&self) -> bool {
+        self.custom_available
+    }
+
+    /// The theme file's path, when one could be resolved.
+    pub fn custom_path(&self) -> Option<&Path> {
+        self.custom_path.as_deref()
+    }
+
+    /// The theme the active preset renders.
+    pub fn active_theme(&self) -> Theme {
+        match self.active {
+            PresetId::Custom => self.custom_theme.clone(),
+            preset => preset
+                .builtin_theme()
+                .expect("a built-in preset always has a theme"),
+        }
+    }
+
+    /// The header-badge condition: only `Custom` can be
+    /// invalid, and only while it is active.
+    pub fn active_invalid(&self) -> bool {
+        self.active == PresetId::Custom && self.custom_invalid
+    }
+
+    /// Advance to the next preset in `PresetId::ORDER`,
+    /// skipping `Custom` when no theme file is available,
+    /// and return the preset landed on.
+    pub fn cycle_next(&mut self) -> PresetId {
+        let order = PresetId::ORDER;
+        let cur = order
+            .iter()
+            .position(|p| *p == self.active)
+            .expect("the active preset is in the cycle order");
+        for step in 1..=order.len() {
+            let next = order[(cur + step) % order.len()];
+            if next == PresetId::Custom && !self.custom_available {
+                continue;
+            }
+            self.active = next;
+            return next;
+        }
+        self.active // Unreachable: Default is never skipped.
+    }
+}
+
+/// The `--theme` listing's `presets:` section: one line
+/// per preset in cycle order, the active one marked, and
+/// `Custom` annotated with its source — the file path,
+/// `(invalid)` when the current file does not parse, or
+/// `absent` when there is no file.
+pub fn format_presets_section(set: &ThemeSet) -> String {
+    let mut out = String::from("presets:\n");
+    for preset in PresetId::ORDER {
+        let mut line = format!("  {}", preset.name());
+        if preset == PresetId::Custom {
+            if set.custom_available {
+                if let Some(path) = &set.custom_path {
+                    line.push_str(&format!(" — {}", path.display()));
+                }
+                if set.custom_invalid {
+                    line.push_str(" (invalid)");
+                }
+            } else {
+                line.push_str(" — absent");
+            }
+        }
+        if preset == set.active {
+            line.push_str(" (active)");
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 /// The user's home directory, resolved from an environment
@@ -1015,5 +1281,148 @@ mod tests {
         assert_eq!(loaded.source, Some(theme_file.clone()));
         assert!(format_listing(&loaded).contains("keyword = green\n"));
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn default_preset_is_exactly_the_built_in_theme() {
+        assert_eq!(
+            PresetId::Default.builtin_theme(),
+            Some(Theme::built_in())
+        );
+        assert_eq!(PresetId::Custom.builtin_theme(), None);
+    }
+
+    #[test]
+    fn bare_preset_is_the_pre_chrome_look() {
+        let bare = PresetId::Bare.builtin_theme().unwrap();
+        // Default syntax colours, group for group.
+        for group in Group::ALL {
+            assert_eq!(bare.style(group), group.style(), "{group:?}");
+        }
+        assert_eq!(bare.ui().border, BorderStyle::None);
+        assert!(!bare.ui().footer_hints);
+        assert_eq!(bare.ui().background, None);
+        assert_eq!(bare.ui().chrome_background, None);
+    }
+
+    #[test]
+    fn midnight_preset_exercises_the_backgrounds() {
+        let midnight = PresetId::Midnight.builtin_theme().unwrap();
+        let ui = midnight.ui();
+        assert_eq!(ui.border, BorderStyle::Rounded);
+        assert_eq!(ui.background, Some(Color::Rgb(0x0f, 0x11, 0x1a)));
+        assert_eq!(ui.chrome_background, Some(Color::Rgb(0x17, 0x1a, 0x2b)));
+        assert_eq!(ui.accent, Color::Rgb(0x7a, 0xa2, 0xf7));
+        assert!(ui.footer_hints);
+        // Syntax colours lightened for the ink: the
+        // comment is gray (not the default's dark-gray),
+        // still italic; function takes the accent.
+        assert_eq!(
+            midnight.style(Group::Comment),
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::ITALIC)
+        );
+        assert_eq!(
+            midnight.style(Group::Function),
+            Style::default().fg(Color::Rgb(0x7a, 0xa2, 0xf7))
+        );
+        assert_eq!(
+            midnight.style(Group::Keyword),
+            Style::default().fg(Color::LightMagenta)
+        );
+    }
+
+    #[test]
+    fn contrast_preset_bolds_keywords_and_stays_tint_free() {
+        let contrast = PresetId::Contrast.builtin_theme().unwrap();
+        let keyword = contrast.style(Group::Keyword);
+        assert_eq!(keyword.fg, Some(Color::LightMagenta));
+        assert!(keyword.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(contrast.ui().accent, Color::Yellow);
+        assert_eq!(contrast.ui().border, BorderStyle::Rounded);
+        assert_eq!(contrast.ui().background, None);
+        assert_eq!(contrast.ui().chrome_background, None);
+        assert_eq!(
+            contrast.style(Group::Variable),
+            Style::default().fg(Color::White)
+        );
+    }
+
+    #[test]
+    fn theme_set_without_a_file_starts_on_default_and_skips_custom() {
+        let mut set = ThemeSet::from_loaded(&LoadedTheme::built_in());
+        assert_eq!(set.active(), PresetId::Default);
+        assert!(!set.custom_available());
+        assert!(!set.active_invalid());
+        assert_eq!(set.active_theme(), Theme::built_in());
+        // The full cycle, Custom skipped throughout.
+        let landed: Vec<PresetId> = (0..4).map(|_| set.cycle_next()).collect();
+        assert_eq!(
+            landed,
+            vec![
+                PresetId::Midnight,
+                PresetId::Contrast,
+                PresetId::Bare,
+                PresetId::Default
+            ]
+        );
+    }
+
+    #[test]
+    fn theme_set_with_a_file_starts_on_custom_and_cycles_through_it() {
+        let loaded = load("[highlight]\nkeyword = \"green\"\n");
+        let mut set = ThemeSet::from_loaded(&loaded);
+        assert_eq!(set.active(), PresetId::Custom);
+        assert!(set.custom_available());
+        assert!(!set.active_invalid());
+        assert_eq!(set.active_theme(), loaded.theme);
+        assert_eq!(
+            set.custom_path(),
+            Some(Path::new("/tmp/theme.toml"))
+        );
+        // Custom is last in the order: from Custom the
+        // cycle wraps to Default, and Bare leads back
+        // into Custom.
+        assert_eq!(set.cycle_next(), PresetId::Default);
+        assert_eq!(set.cycle_next(), PresetId::Midnight);
+        assert_eq!(set.cycle_next(), PresetId::Contrast);
+        assert_eq!(set.cycle_next(), PresetId::Bare);
+        assert_eq!(set.cycle_next(), PresetId::Custom);
+        assert_eq!(set.active_theme(), loaded.theme);
+    }
+
+    #[test]
+    fn theme_set_with_an_invalid_file_starts_on_custom_badged() {
+        let loaded = load("not [valid toml");
+        let set = ThemeSet::from_loaded(&loaded);
+        assert_eq!(set.active(), PresetId::Custom);
+        assert!(set.active_invalid());
+        assert_eq!(set.active_theme(), Theme::built_in());
+        // Cycling away to a built-in clears the badge
+        // condition: only an active Custom can be invalid.
+        let mut set = set;
+        assert_eq!(set.cycle_next(), PresetId::Default);
+        assert!(!set.active_invalid());
+    }
+
+    #[test]
+    fn presets_section_marks_active_and_custom_source() {
+        // No file: Default active, Custom absent.
+        let set = ThemeSet::from_loaded(&LoadedTheme::built_in());
+        assert_eq!(
+            format_presets_section(&set),
+            "presets:\n  Default (active)\n  Midnight\n  Contrast\n  Bare\n  Custom — absent\n"
+        );
+        // A file: Custom active, named by its path.
+        let set = ThemeSet::from_loaded(&load("[highlight]\nkeyword = \"green\"\n"));
+        assert_eq!(
+            format_presets_section(&set),
+            "presets:\n  Default\n  Midnight\n  Contrast\n  Bare\n  Custom — /tmp/theme.toml (active)\n"
+        );
+        // An invalid file: the (invalid) note rides along.
+        let set = ThemeSet::from_loaded(&load("not [valid toml"));
+        assert!(format_presets_section(&set)
+            .contains("  Custom — /tmp/theme.toml (invalid) (active)\n"));
     }
 }
