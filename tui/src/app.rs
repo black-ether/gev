@@ -12,6 +12,7 @@
 //! scrollback above the shell prompt). The visible behaviour is
 //! the plan's inline viewport; only the mechanism differs.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
+use unicode_width::UnicodeWidthChar;
 
 use rrg::model::FileOutline;
 
@@ -1418,6 +1420,82 @@ fn find_node<'a>(nodes: &'a [Node], head: &Path) -> Option<&'a Node> {
     None
 }
 
+/// The view-mode clip marker (long-line handling, Feature
+/// 2): when a row's display width exceeds the frame width,
+/// the row would be hard-clipped at the right edge with no
+/// sign anything was cut — so the LAST visible cell shows
+/// `…` (the same glyph `--dump` uses for truncated
+/// descriptions), replacing the final visible glyph.
+///
+/// Purely a frame-render behaviour, applied in `draw` to
+/// view-mode rows only (section headers, body rows,
+/// root-line rows and the file header alike): the model's
+/// row text never changes, `--dump` output and the goldens
+/// are untouched, and edit mode is not affected (its buffer
+/// soft-wraps instead — Feature 1). A row that fits, or
+/// fills the width exactly, is returned unchanged: the
+/// marker appears if and only if the row is clipped.
+///
+/// Widths are terminal display widths (`unicode_width`,
+/// the same measure ratatui clips by), never byte or char
+/// counts, so a multi-byte glyph is never split: glyphs are
+/// kept whole while they fit in the cells before the
+/// marker's cell; a wide glyph that would straddle the
+/// boundary is dropped and the gap padded with spaces, so
+/// the marker always lands exactly in the last cell.
+fn with_clip_marker(row: &Row, width: usize) -> Cow<'_, Row> {
+    if width == 0 {
+        return Cow::Borrowed(row);
+    }
+    let total: usize = row
+        .text
+        .chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum();
+    if total <= width {
+        return Cow::Borrowed(row);
+    }
+    // Reserve the last cell for the marker; keep whole
+    // glyphs while they fit before it.
+    let limit = width - 1;
+    let mut used = 0usize;
+    let mut keep = 0usize; // glyphs kept, in characters
+    for ch in row.text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > limit {
+            break;
+        }
+        used += w;
+        keep += 1;
+    }
+    let mut text: String = row.text.chars().take(keep).collect();
+    // A wide glyph dropped at the boundary leaves a gap:
+    // pad it so the marker sits in the last cell exactly.
+    text.extend(std::iter::repeat_n(' ', limit - used));
+    text.push('…');
+    // Styled spans are character offsets over the row text:
+    // clamp them to the kept prefix (a span crossing the
+    // boundary is cut at it, one past it is dropped), so
+    // `row_line`'s slicing stays in bounds. The marker
+    // itself is unstyled, like the gutter prefix.
+    let spans = row
+        .spans
+        .iter()
+        .filter_map(|&(s, e, group)| {
+            if s >= keep {
+                None
+            } else {
+                Some((s, e.min(keep), group))
+            }
+        })
+        .collect();
+    Cow::Owned(Row {
+        text,
+        kind: row.kind.clone(),
+        spans,
+    })
+}
+
 /// One row as a ratatui line: a single span for plain rows;
 /// for a highlighted body row, the text is cut at the span
 /// boundaries — unstyled gaps (the gutter prefix included)
@@ -1467,9 +1545,19 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     let h = (area.height as usize).saturating_sub(status_h);
     let end = (model.scroll + h).min(model.rows.len());
     let mut lines: Vec<Line> = Vec::with_capacity(end - model.scroll + status_h);
+    // View mode only: a row wider than the frame gets the
+    // clip marker (see `with_clip_marker`). An edit session
+    // renders its buffer soft-wrapped (Feature 1) and its
+    // other rows as before — no marker while editing.
+    let view_mode = model.edit.is_none();
     for (i, row) in model.rows[model.scroll..end].iter().enumerate() {
+        let row = if view_mode {
+            with_clip_marker(row, area.width as usize)
+        } else {
+            Cow::Borrowed(row)
+        };
         lines.push(row_line(
-            row,
+            &row,
             model.scroll + i == model.selected,
             &model.theme,
         ));
@@ -2942,6 +3030,127 @@ mod tests {
             "not a directory"
         );
         std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    // ----- view-mode clip marker (long-line Feature 2) -----
+
+    fn plain_row(text: &str, kind: RowKind) -> Row {
+        Row {
+            text: text.to_string(),
+            kind,
+            spans: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn clip_marker_absent_when_the_line_fits() {
+        let row = plain_row("abc", RowKind::RootLine { line_no: 1 });
+        let marked = with_clip_marker(&row, 10);
+        assert!(matches!(marked, Cow::Borrowed(_)), "no copy, no marker");
+        assert_eq!(marked.text, "abc");
+    }
+
+    #[test]
+    fn clip_marker_absent_when_the_line_exactly_fills_the_width() {
+        // Exactly at the width is NOT clipped: the boundary
+        // case — every glyph is visible, so no marker.
+        let row = plain_row(
+            "abcde",
+            RowKind::Body {
+                line_no: 1,
+                owner: vec![0],
+            },
+        );
+        let marked = with_clip_marker(&row, 5);
+        assert!(matches!(marked, Cow::Borrowed(_)));
+        assert_eq!(marked.text, "abcde");
+    }
+
+    #[test]
+    fn clip_marker_replaces_the_last_visible_cell_when_one_over() {
+        // One cell over the width IS clipped: the marker
+        // takes the last visible cell, the row's display
+        // width is exactly the frame width, and the model
+        // row itself is untouched.
+        let row = plain_row(
+            "abcdef",
+            RowKind::Body {
+                line_no: 1,
+                owner: vec![0],
+            },
+        );
+        let marked = with_clip_marker(&row, 5);
+        assert_eq!(marked.text, "abcd…");
+        assert_eq!(row.text, "abcdef", "the model row never changes");
+    }
+
+    #[test]
+    fn clip_marker_on_a_section_header_row() {
+        let row = plain_row(
+            "1 ▶ | a very long section description here",
+            RowKind::Section {
+                head: vec![0],
+                depth: 1,
+            },
+        );
+        let marked = with_clip_marker(&row, 20);
+        assert_eq!(marked.text, "1 ▶ | a very long s…");
+        assert_eq!(marked.text.chars().count(), 20);
+    }
+
+    #[test]
+    fn clip_marker_on_a_root_line_row() {
+        let row = plain_row(
+            "7   | a root line that runs well past the frame edge",
+            RowKind::RootLine { line_no: 7 },
+        );
+        let marked = with_clip_marker(&row, 16);
+        assert_eq!(marked.text, "7   | a root li…");
+        assert_eq!(marked.text.chars().count(), 16);
+    }
+
+    #[test]
+    fn clip_marker_never_splits_a_wide_glyph_at_the_boundary() {
+        // 文 is two cells wide. At width 5 the first 文 fits
+        // whole before the marker's cell; the second would
+        // straddle the boundary and is dropped whole.
+        let row = plain_row("ab文文x", RowKind::RootLine { line_no: 1 });
+        let marked = with_clip_marker(&row, 5);
+        assert_eq!(marked.text, "ab文…");
+        // A wide glyph starting in the last kept cell leaves
+        // a one-cell gap: it is padded, so the marker still
+        // lands exactly in the last visible cell.
+        let row = plain_row("abc文x", RowKind::RootLine { line_no: 1 });
+        let marked = with_clip_marker(&row, 5);
+        assert_eq!(marked.text, "abc …");
+    }
+
+    #[test]
+    fn clip_marker_clamps_highlight_spans_to_the_kept_prefix() {
+        use crate::highlight::Group;
+        let mut row = plain_row(
+            "abcdefghij",
+            RowKind::Body {
+                line_no: 1,
+                owner: vec![0],
+            },
+        );
+        row.spans = vec![
+            (1, 3, Group::Keyword),  // fully kept
+            (3, 9, Group::String),   // crosses the boundary: clamped
+            (8, 10, Group::Comment), // past the boundary: dropped
+        ];
+        let marked = with_clip_marker(&row, 6);
+        assert_eq!(marked.text, "abcde…");
+        assert_eq!(
+            marked.spans,
+            vec![(1, 3, Group::Keyword), (3, 5, Group::String)]
+        );
+        // The marked row still renders through `row_line`
+        // without panicking on its span slicing.
+        let line = row_line(&marked, false, &Theme::built_in());
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered, "abcde…");
     }
 
     #[test]

@@ -18,6 +18,10 @@ path = "src/lib.rs"
 rrg = { path = ".." }
 ratatui = { version = "=0.30.2", features = ["crossterm_0_29"] }
 crossterm = "=0.29.0"
+# Display-width measurement for the view-mode clip marker:
+# the same version ratatui 0.30 itself resolves to, so the
+# marker's width math agrees with the renderer's clipping.
+unicode-width = "=0.2.3"
 # Theme file (`theme.toml`): pinned exactly as the `rrg`
 # crate pins them (see ../Cargo.toml).
 serde = { version = "=1.0.229", features = ["derive"] }

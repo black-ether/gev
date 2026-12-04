@@ -377,3 +377,69 @@ this addendum (Stage 3, this commit). The design note is
   re-run green at their established counts: truthful/compact
   14/14, arrow 13/13, comments 8/8, edit 14/14, edit-live
   11/11, edit-renumber 13/13.
+
+## Addendum — 2026-12-04: Long-line handling as built
+
+Long lines are handled in two features, one per mode. Both
+are display-only: the model's row text, `--dump` output and
+the golden fixtures are byte-unchanged by either.
+
+- **Feature 1 — soft wrap in EDIT mode** (commit `8831715`).
+  A buffer line wider than the space the layout leaves for
+  its text breaks into continuation rows: the first segment
+  carries the line's gutter (number, marker slot, `|`,
+  indent), continuations repeat the indent under a blank
+  gutter, and the text continues at the same left column.
+  Segmentation is over the tab-expanded text, by display
+  columns, breaking mid-word when a token has no break
+  point. The cursor is always visible — selection and the
+  terminal cursor sit on the wrap segment the buffer cursor
+  is on — and ↑/↓ move by DISPLAY rows (with a goal column),
+  not by buffer lines. Wrapping follows the terminal's
+  current width and re-flows on resize; with no width known
+  (or no room) a line renders as a single segment, as
+  before. A save writes the buffer lines byte-exact: wrap
+  never reaches the disk.
+- **Feature 2 — clip marker in VIEW mode** (this commit).
+  View mode still renders one model row per screen row, but
+  a row that would be clipped at the frame width now shows
+  `…` in its last visible cell, replacing the final glyph —
+  the same glyph `--dump` uses for truncated descriptions —
+  so truncation is visible instead of silent. It applies to
+  every view-mode row kind (section headers, body rows,
+  root-line rows, the file header) and only in view mode:
+  an edit session's rows are untouched (Feature 1's wrap
+  covers its buffer). The boundary is exact: a row that
+  fits, or fills the width exactly, gets no marker; one
+  cell over gets the marker. Widths are terminal display
+  widths (`unicode-width`, pinned to the version ratatui
+  itself resolves to, so the marker's math agrees with the
+  renderer's clipping): a multi-byte or wide glyph is never
+  split — a wide glyph that would straddle the boundary is
+  dropped whole and the gap padded, so the marker always
+  lands exactly in the last cell. Highlight spans are
+  clamped to the kept prefix; the marker itself is
+  unstyled. The logic is one function (`with_clip_marker`
+  in `tui/src/app.rs`) applied in `draw` to a borrowed-or-
+  cloned row — the model is never mutated.
+- **Not built:** full soft wrap in VIEW mode remains a
+  possible later step. It was not needed to make
+  truncation honest (the marker does that at a fraction of
+  the complexity), and view mode's one-row-per-line
+  mapping — which scrolling, selection and the fold arrows
+  all count on — stays intact until someone decides the
+  wrap is worth reworking them for.
+- **Bars.** TUI suite 151/151 (144 existing + 7 new unit
+  tests for the marker: fits → no marker, exactly at width
+  → no marker, one over → marker as the last visible cell,
+  header / body / root-line rows, wide-glyph boundary, span
+  clamping), main package 233/233, golden fixtures
+  byte-unchanged. New PTY smoke `pty_clip_marker_smoke.py`:
+  13/13 — at 40 columns a long header row and a long body
+  row each end with `…` in the last cell and the clipped
+  line occupies one screen row; at 120 columns the same
+  lines show in full with no marker anywhere. All
+  pre-existing PTY smokes re-run green at their established
+  counts: truthful/compact 14/14, arrow 13/13, comments 8/8,
+  edit 14/14, edit-live 11/11, edit-renumber 13/13, create
+  25/25, edit-wrap 19/19.
