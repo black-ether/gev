@@ -3744,6 +3744,35 @@ mod tests {
     }
 
     #[test]
+    fn row_line_selection_reversal_keeps_a_backgrounded_spans_background() {
+        use ratatui::style::{Color, Modifier};
+
+        use crate::highlight::Group;
+
+        // A theme whose keyword style carries a background.
+        let loaded_theme = crate::theme::load_from_str(
+            "[highlight]\nkeyword = { color = \"dark-gray\", background = \"#1a1a2e\" }\n",
+            None,
+        );
+        let mut row = plain_row(
+            "hello world",
+            RowKind::Body {
+                line_no: 1,
+                owner: vec![0],
+            },
+        );
+        row.spans = vec![(0, 5, Group::Keyword)];
+        let line = row_line(&row, true, &loaded_theme.theme);
+        // The selected keyword run keeps its fg and bg, with
+        // REVERSED added over them.
+        let keyword = &line.spans[0];
+        assert_eq!(keyword.content.as_ref(), "hello");
+        assert_eq!(keyword.style.fg, Some(Color::DarkGray));
+        assert_eq!(keyword.style.bg, Some(Color::Rgb(0x1a, 0x1a, 0x2e)));
+        assert!(keyword.style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
     fn shift_arrows_extend_typing_replaces_and_save_is_byte_exact() {
         let (mut m, path) = temp_model("seltype", TWO_ROOT_SRC);
         select_section(&mut m, &[0]);

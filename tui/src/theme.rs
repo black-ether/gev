@@ -26,18 +26,28 @@
 //!
 //! An entry is either a colour (a name, a 0–255 integer for
 //! an indexed colour, or a `#rrggbb` string) or a table with
-//! `color` / `italic` / `bold` fields. An entry fully
-//! specifies its group's style: a plain colour entry carries
-//! no modifiers, and a table entry's missing flags are
-//! `false`.
+//! `color` / `italic` / `bold` / `background` fields. The
+//! `background` field (table form only, same colour grammar
+//! as `color`) sets the style's background; a plain colour
+//! entry carries no modifiers and no background, and a table
+//! entry's missing flags are `false` and its missing
+//! background is unset.
 //!
 //! Fallback is per entry and never panics: an unknown group
 //! name is ignored, and an entry with an unknown colour or a
-//! wrong-typed value keeps its default while its valid
-//! siblings still apply. Only a file that does not parse as
-//! TOML at all (or whose `[highlight]` is not a table) falls
-//! back wholesale — and that case is flagged, so the viewer
-//! can badge it in the header line and `--theme` can say so.
+//! wrong-typed value — a bad `background` included — keeps
+//! its default while its valid siblings still apply. Only a
+//! file that does not parse as TOML at all (or whose
+//! `[highlight]` is not a table) falls back wholesale — and
+//! that case is flagged, so the viewer can badge it in the
+//! header line and `--theme` can say so.
+//!
+//! The same file may carry a `[ui]` table with the chrome
+//! settings (`UiTheme`): `border`, `accent`, `background`,
+//! `chrome_background` and `footer_hints`. Its fallback is
+//! per entry like `[highlight]`'s, except that a `[ui]`
+//! that is not a table falls back to the UI defaults alone
+//! — it does not invalidate the highlight theme.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -47,11 +57,59 @@ use serde::Deserialize;
 
 use crate::highlight::Group;
 
+/// The chrome border style, from `[ui] border`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyle {
+    Rounded,
+    Plain,
+    None,
+}
+
+impl BorderStyle {
+    /// The TOML / `--theme` listing spelling of this value.
+    pub fn name(&self) -> &'static str {
+        match self {
+            BorderStyle::Rounded => "rounded",
+            BorderStyle::Plain => "plain",
+            BorderStyle::None => "none",
+        }
+    }
+}
+
+/// The resolved `[ui]` chrome settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiTheme {
+    pub border: BorderStyle,
+    /// Accent colour for chrome highlights. The built-in
+    /// default is `Color::LightBlue` — a clear blue that
+    /// stays legible on both dark and light terminals.
+    pub accent: Color,
+    /// Overall background: `None` = the terminal default.
+    pub background: Option<Color>,
+    /// Chrome (border / footer) background: `None` = the
+    /// terminal default.
+    pub chrome_background: Option<Color>,
+    pub footer_hints: bool,
+}
+
+impl Default for UiTheme {
+    fn default() -> UiTheme {
+        UiTheme {
+            border: BorderStyle::Rounded,
+            accent: Color::LightBlue,
+            background: None,
+            chrome_background: None,
+            footer_hints: true,
+        }
+    }
+}
+
 /// A resolved highlight theme: one `Style` per `Group`,
-/// indexed by `Group::index`.
+/// indexed by `Group::index`, plus the `[ui]` settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
     styles: [Style; 10],
+    ui: UiTheme,
 }
 
 impl Theme {
@@ -63,7 +121,15 @@ impl Theme {
         for group in Group::ALL {
             styles[group.index()] = group.style();
         }
-        Theme { styles }
+        Theme {
+            styles,
+            ui: UiTheme::default(),
+        }
+    }
+
+    /// The resolved `[ui]` chrome settings.
+    pub fn ui(&self) -> &UiTheme {
+        &self.ui
     }
 
     /// The resolved style of one group.
@@ -220,23 +286,31 @@ pub fn load_from_str(text: &str, source: Option<PathBuf>) -> LoadedTheme {
         invalid: false,
         checked_path: None,
     };
-    let Some(highlight) = raw.highlight else {
-        // A parseable file with no [highlight] table simply
-        // overrides nothing.
-        return loaded;
-    };
-    let Some(table) = highlight.as_table() else {
-        return invalid();
-    };
-    for (name, entry) in table {
-        let Some(group) = Group::from_name(name) else {
-            continue; // Unknown group name: ignore the entry.
+    if let Some(highlight) = raw.highlight {
+        let Some(table) = highlight.as_table() else {
+            return invalid();
         };
-        if let Some(style) = parse_entry(entry) {
-            loaded.theme.styles[group.index()] = style;
+        for (name, entry) in table {
+            let Some(group) = Group::from_name(name) else {
+                continue; // Unknown group name: ignore the entry.
+            };
+            if let Some(style) = parse_entry(entry) {
+                loaded.theme.styles[group.index()] = style;
+            }
+            // An entry that does not parse keeps its default;
+            // its siblings are unaffected.
         }
-        // An entry that does not parse keeps its default;
-        // its siblings are unaffected.
+    }
+    // A parseable file with no [highlight] table simply
+    // overrides nothing. A [ui] that is not a table falls
+    // back to the UI defaults alone (unlike [highlight],
+    // whose non-table form invalidates the whole file):
+    // the UI settings stay at their defaults and the
+    // highlight overrides above still apply.
+    if let Some(ui) = raw.ui {
+        if let Some(table) = ui.as_table() {
+            loaded.theme.ui = parse_ui(table);
+        }
     }
     loaded
 }
@@ -276,15 +350,84 @@ pub fn format_listing(loaded: &LoadedTheme) -> String {
             loaded.theme.describe(group)
         ));
     }
+    let ui = loaded.theme.ui();
+    out.push_str("ui:\n");
+    out.push_str(&format!("border = {}\n", ui.border.name()));
+    out.push_str(&format!("accent = {}\n", describe_colour(Some(ui.accent))));
+    out.push_str(&format!(
+        "background = {}\n",
+        describe_colour(ui.background)
+    ));
+    out.push_str(&format!(
+        "chrome_background = {}\n",
+        describe_colour(ui.chrome_background)
+    ));
+    out.push_str(&format!("footer_hints = {}\n", ui.footer_hints));
     out
 }
 
-/// The raw file shape: only `[highlight]` is read, and it is
-/// kept as a generic value so one bad entry cannot fail the
-/// whole file's deserialization.
+/// The raw file shape: only `[highlight]` and `[ui]` are
+/// read, and both are kept as generic values so one bad
+/// entry cannot fail the whole file's deserialization.
 #[derive(Deserialize)]
 struct RawFile {
     highlight: Option<toml::Value>,
+    ui: Option<toml::Value>,
+}
+
+/// Parse the `[ui]` table over the defaults: unknown keys
+/// are ignored, and a field with a wrong-typed or invalid
+/// value keeps its default while its valid siblings apply.
+fn parse_ui(table: &toml::value::Table) -> UiTheme {
+    let mut ui = UiTheme::default();
+    for (name, value) in table {
+        match name.as_str() {
+            "border" => {
+                if let Some(border) = parse_border(value) {
+                    ui.border = border;
+                }
+            }
+            // An accent must be an actual colour: "default"
+            // names no colour, so it falls back like any
+            // other invalid value.
+            "accent" => {
+                if let Some(Colour::Set(c)) = parse_colour(value) {
+                    ui.accent = c;
+                }
+            }
+            // For the backgrounds, "default" (or a missing
+            // entry) means the terminal default: unset.
+            "background" => match parse_colour(value) {
+                Some(Colour::Set(c)) => ui.background = Some(c),
+                Some(Colour::Default) => ui.background = None,
+                None => {}
+            },
+            "chrome_background" => match parse_colour(value) {
+                Some(Colour::Set(c)) => ui.chrome_background = Some(c),
+                Some(Colour::Default) => ui.chrome_background = None,
+                None => {}
+            },
+            "footer_hints" => {
+                if let toml::Value::Boolean(b) = value {
+                    ui.footer_hints = *b;
+                }
+            }
+            _ => {} // Unknown key: ignore it.
+        }
+    }
+    ui
+}
+
+fn parse_border(value: &toml::Value) -> Option<BorderStyle> {
+    let toml::Value::String(s) = value else {
+        return None;
+    };
+    match s.trim().to_lowercase().as_str() {
+        "rounded" => Some(BorderStyle::Rounded),
+        "plain" => Some(BorderStyle::Plain),
+        "none" => Some(BorderStyle::None),
+        _ => None,
+    }
 }
 
 /// One parsed colour: a ratatui colour plus nothing else —
@@ -349,15 +492,23 @@ fn parse_colour(value: &toml::Value) -> Option<Colour> {
 /// keeps the group's default.
 fn parse_entry(value: &toml::Value) -> Option<Style> {
     match value {
-        // A bare colour: that colour, no modifiers.
+        // A bare colour: that colour, no modifiers, no
+        // background.
         toml::Value::String(_) | toml::Value::Integer(_) => {
             let colour = parse_colour(value)?;
-            Some(style_of(colour, false, false))
+            Some(style_of(colour, None, false, false))
         }
         toml::Value::Table(table) => {
             let colour = match table.get("color") {
                 Some(v) => parse_colour(v)?,
                 None => Colour::Default,
+            };
+            // A bad background invalidates the whole entry,
+            // exactly like a bad `color` or flag: the caller
+            // keeps the group's default.
+            let background = match table.get("background") {
+                Some(v) => Some(parse_colour(v)?),
+                None => None,
             };
             let flag = |key: &str| -> Option<bool> {
                 match table.get(key) {
@@ -366,16 +517,21 @@ fn parse_entry(value: &toml::Value) -> Option<Style> {
                     Some(_) => None,
                 }
             };
-            Some(style_of(colour, flag("italic")?, flag("bold")?))
+            Some(style_of(colour, background, flag("italic")?, flag("bold")?))
         }
         _ => None,
     }
 }
 
-fn style_of(colour: Colour, italic: bool, bold: bool) -> Style {
+fn style_of(colour: Colour, background: Option<Colour>, italic: bool, bold: bool) -> Style {
     let mut style = Style::default();
     if let Colour::Set(c) = colour {
         style = style.fg(c);
+    }
+    // `background = "default"` names no colour, so — like a
+    // default foreground — it leaves the field unset.
+    if let Some(Colour::Set(c)) = background {
+        style = style.bg(c);
     }
     if italic {
         style = style.add_modifier(Modifier::ITALIC);
@@ -386,9 +542,10 @@ fn style_of(colour: Colour, italic: bool, bold: bool) -> Style {
     style
 }
 
-/// Describe a style in the `--theme` vocabulary.
-fn describe_style(style: Style) -> String {
-    let mut out = match style.fg {
+/// Describe one colour slot in the `--theme` vocabulary;
+/// an unset (or reset) slot is `default`.
+fn describe_colour(colour: Option<Color>) -> String {
+    match colour {
         None => "default".to_string(),
         Some(Color::Reset) => "default".to_string(),
         Some(Color::Black) => "black".to_string(),
@@ -409,7 +566,18 @@ fn describe_style(style: Style) -> String {
         Some(Color::White) => "white".to_string(),
         Some(Color::Indexed(n)) => format!("indexed({n})"),
         Some(Color::Rgb(r, g, b)) => format!("#{r:02x}{g:02x}{b:02x}"),
-    };
+    }
+}
+
+/// Describe a style in the `--theme` vocabulary: the
+/// foreground, then `on <background>` when a background is
+/// set, then the modifiers — `dark-gray on #1a1a2e +
+/// italic`, `red`, …
+fn describe_style(style: Style) -> String {
+    let mut out = describe_colour(style.fg);
+    if let Some(bg) = style.bg {
+        out.push_str(&format!(" on {}", describe_colour(Some(bg))));
+    }
     if style.add_modifier.contains(Modifier::ITALIC) {
         out.push_str(" + italic");
     }
@@ -537,7 +705,7 @@ mod tests {
         // its header line says so.
         let listing = format_listing(&LoadedTheme::built_in());
         let lines: Vec<&str> = listing.lines().collect();
-        assert_eq!(lines.len(), 11);
+        assert_eq!(lines.len(), 17);
         assert_eq!(
             lines[0],
             "theme: built-in defaults (no home directory could be resolved)"
@@ -552,6 +720,179 @@ mod tests {
         assert_eq!(lines[8], "variable = default");
         assert_eq!(lines[9], "operator = default");
         assert_eq!(lines[10], "tag = red");
+        assert_eq!(lines[11], "ui:");
+        assert_eq!(lines[12], "border = rounded");
+        assert_eq!(lines[13], "accent = light-blue");
+        assert_eq!(lines[14], "background = default");
+        assert_eq!(lines[15], "chrome_background = default");
+        assert_eq!(lines[16], "footer_hints = true");
+    }
+
+    #[test]
+    fn table_entry_background_sets_style_bg() {
+        let loaded = load(
+            "[highlight]\ncomment = { color = \"dark-gray\", background = \"#1a1a2e\", italic = true }\n",
+        );
+        assert!(!loaded.invalid);
+        let expected = Style::default()
+            .fg(Color::DarkGray)
+            .bg(Color::Rgb(0x1a, 0x1a, 0x2e))
+            .add_modifier(Modifier::ITALIC);
+        assert_eq!(loaded.theme.style(Group::Comment), expected);
+    }
+
+    #[test]
+    fn background_listing_format_is_fg_on_bg_then_modifiers() {
+        let loaded = load(
+            "[highlight]\ncomment = { color = \"dark-gray\", background = \"#1a1a2e\", italic = true }\n",
+        );
+        assert_eq!(
+            loaded.theme.describe(Group::Comment),
+            "dark-gray on #1a1a2e + italic"
+        );
+        let listing = format_listing(&loaded);
+        assert!(listing.contains("comment = dark-gray on #1a1a2e + italic\n"));
+    }
+
+    #[test]
+    fn bad_background_invalidates_whole_entry_sibling_still_applies() {
+        // The established pattern: any bad field in a table
+        // entry makes the whole entry fall back to its
+        // default — background follows it.
+        let loaded = load(
+            "[highlight]\nkeyword = \"green\"\ncomment = { color = \"dark-gray\", background = \"not-a-colour\", italic = true }\n",
+        );
+        assert!(!loaded.invalid);
+        assert_eq!(
+            loaded.theme.style(Group::Keyword),
+            Style::default().fg(Color::Green)
+        );
+        assert_eq!(loaded.theme.style(Group::Comment), Group::Comment.style());
+    }
+
+    #[test]
+    fn plain_string_entry_has_no_background() {
+        let loaded = load("[highlight]\nkeyword = \"green\"\n");
+        let style = loaded.theme.style(Group::Keyword);
+        assert_eq!(style, Style::default().fg(Color::Green));
+        assert_eq!(style.bg, None);
+    }
+
+    #[test]
+    fn jojo_real_world_shapes_parse() {
+        let loaded = load(
+            "[highlight]\ncomment = { color = \"dark-gray\", italic = true }\nkeyword = \"green\"\nstring = \"gray\"\n",
+        );
+        assert!(!loaded.invalid);
+        assert_eq!(
+            loaded.theme.style(Group::Comment),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC)
+        );
+        assert_eq!(loaded.theme.style(Group::Comment).bg, None);
+        assert_eq!(
+            loaded.theme.style(Group::Keyword),
+            Style::default().fg(Color::Green)
+        );
+        assert_eq!(
+            loaded.theme.style(Group::String),
+            Style::default().fg(Color::Gray)
+        );
+    }
+
+    #[test]
+    fn ui_defaults_are_the_built_in_theme() {
+        let ui = Theme::built_in().ui().clone();
+        assert_eq!(ui, UiTheme::default());
+        assert_eq!(ui.border, BorderStyle::Rounded);
+        assert_eq!(ui.accent, Color::LightBlue);
+        assert_eq!(ui.background, None);
+        assert_eq!(ui.chrome_background, None);
+        assert!(ui.footer_hints);
+        // A file with no [ui] table keeps them too.
+        let loaded = load("[highlight]\nkeyword = \"red\"\n");
+        assert_eq!(loaded.theme.ui(), &UiTheme::default());
+    }
+
+    #[test]
+    fn ui_each_field_parses() {
+        let loaded = load(
+            "[ui]\nborder = \"plain\"\naccent = \"cyan\"\nbackground = \"#101018\"\nchrome_background = 17\nfooter_hints = false\n",
+        );
+        assert!(!loaded.invalid);
+        let ui = loaded.theme.ui();
+        assert_eq!(ui.border, BorderStyle::Plain);
+        assert_eq!(ui.accent, Color::Cyan);
+        assert_eq!(ui.background, Some(Color::Rgb(0x10, 0x10, 0x18)));
+        assert_eq!(ui.chrome_background, Some(Color::Indexed(17)));
+        assert!(!ui.footer_hints);
+        // "none" border and explicit "default" backgrounds.
+        let loaded = load("[ui]\nborder = \"none\"\nbackground = \"default\"\n");
+        assert_eq!(loaded.theme.ui().border, BorderStyle::None);
+        assert_eq!(loaded.theme.ui().background, None);
+    }
+
+    #[test]
+    fn ui_invalid_values_fall_back_per_entry() {
+        let loaded = load(
+            "[ui]\nborder = \"wobbly\"\naccent = \"not-a-colour\"\nbackground = true\nfooter_hints = \"yes\"\nchrome_background = \"#202028\"\n",
+        );
+        assert!(!loaded.invalid);
+        let ui = loaded.theme.ui();
+        assert_eq!(ui.border, BorderStyle::Rounded);
+        assert_eq!(ui.accent, Color::LightBlue);
+        assert_eq!(ui.background, None);
+        assert!(ui.footer_hints);
+        // The one valid sibling still applies.
+        assert_eq!(ui.chrome_background, Some(Color::Rgb(0x20, 0x20, 0x28)));
+    }
+
+    #[test]
+    fn ui_non_table_falls_back_to_ui_defaults_only() {
+        // [highlight] overrides still apply and the file is
+        // not flagged invalid: only the UI settings default.
+        let loaded = load("ui = \"rounded\"\n[highlight]\nkeyword = \"red\"\n");
+        assert!(!loaded.invalid);
+        assert_eq!(
+            loaded.theme.style(Group::Keyword),
+            Style::default().fg(Color::Red)
+        );
+        assert_eq!(loaded.theme.ui(), &UiTheme::default());
+    }
+
+    #[test]
+    fn ui_unknown_keys_are_ignored() {
+        let loaded = load("[ui]\nbogus = \"plain\"\nborder = \"plain\"\n");
+        assert!(!loaded.invalid);
+        assert_eq!(loaded.theme.ui().border, BorderStyle::Plain);
+        assert_eq!(loaded.theme.ui().accent, Color::LightBlue);
+    }
+
+    #[test]
+    fn ui_listing_lines_follow_the_highlight_listing() {
+        let loaded = load("[ui]\nborder = \"none\"\naccent = \"cyan\"\nfooter_hints = false\n");
+        let listing = format_listing(&loaded);
+        assert!(listing.contains(
+            "ui:\nborder = none\naccent = cyan\nbackground = default\nchrome_background = default\nfooter_hints = false\n"
+        ));
+    }
+
+    #[test]
+    fn reversed_over_backgrounded_span_keeps_its_background() {
+        // The composition `row_line` uses: the group's
+        // style, REVERSED added over it. The background (and
+        // foreground) survive — REVERSED is a modifier, not
+        // a replacement style.
+        let loaded =
+            load("[highlight]\ncomment = { color = \"dark-gray\", background = \"#1a1a2e\" }\n");
+        let style = loaded
+            .theme
+            .style(Group::Comment)
+            .add_modifier(Modifier::REVERSED);
+        assert_eq!(style.bg, Some(Color::Rgb(0x1a, 0x1a, 0x2e)));
+        assert_eq!(style.fg, Some(Color::DarkGray));
+        assert!(style.add_modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
