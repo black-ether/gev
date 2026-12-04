@@ -1,8 +1,14 @@
 ../fixtures/go/sample.go
  1 | // Sample Go fixture for rrg tier-1 tests.
+
  3 | package sample
+
  5 | import (
+
 10 | type Parser struct {   // Parser holds parse state.
+
 16 | func NewParser(src string) *Parser {   // NewParser creates a Parser over src.
+
 21 | func (p *Parser) NextToken() string {   // NextToken returns the next token, or "" at end of input.
+
 31 | func main() {

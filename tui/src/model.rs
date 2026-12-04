@@ -21,6 +21,14 @@
 //!   same line-number column, then ` | `, then the indent (two
 //!   spaces per the owning section's display depth), then the
 //!   source text verbatim.
+//! * at the root level only, the gap between two consecutive
+//!   top-level sections belongs to no section; when that gap
+//!   contains at least one blank (empty or whitespace-only)
+//!   source line it renders as exactly one blank separator row
+//!   (see `RowKind::Separator`), however many lines the gap
+//!   holds. Adjacent top-level sections, and gaps with no blank
+//!   line, get no separator, and there is never one before the
+//!   first or after the last top-level section.
 //!
 //! The line-number column width is the digit count of the
 //! file's total line count — one stable column for the whole
@@ -425,12 +433,44 @@ pub enum RowKind {
     Section { head: Path, depth: usize },
     /// A source line shown under its expanded owning section.
     Body { line_no: usize, owner: Path },
+    /// A compressed root-level gap between two consecutive
+    /// top-level sections (see `root_gap_separator`). It has no
+    /// owner section and no line number: its text is empty, it
+    /// is selectable like any other non-header row, and the
+    /// fold keys (Enter / ← / →) are no-ops on it.
+    Separator,
+}
+
+/// Whether the root-level gap between two consecutive top-level
+/// nodes renders as one separator row: the gap is the lines
+/// strictly between the previous node's stored (head) range end
+/// and the next node's stored (head) range start, and a
+/// separator is inserted iff at least one of those lines is
+/// blank (empty or whitespace-only). Non-blank gap lines are
+/// never shown at root level — with or without a separator —
+/// so a gap of only non-blank lines gets no separator, and a
+/// mixed gap gets exactly one (for its blank lines).
+fn root_gap_separator(
+    roots: &[Section],
+    prev: &Node,
+    next: &Node,
+    source_lines: &[String],
+) -> bool {
+    let prev_s = section_at(roots, &prev.head);
+    let next_s = section_at(roots, &next.head);
+    if next_s.start_line <= prev_s.end_line.saturating_add(1) {
+        return false;
+    }
+    (prev_s.end_line + 1..next_s.start_line)
+        .any(|n| source_lines.get(n - 1).is_some_and(|l| l.trim().is_empty()))
 }
 
 /// Build the full visible-row list for the current fold state:
 /// the file header row, then each visible section's header row,
 /// with an expanded section's body lines and child rows
-/// interleaved in source order directly under it.
+/// interleaved in source order directly under it, and one blank
+/// separator row between consecutive top-level sections whose
+/// gap contains a blank line (see `root_gap_separator`).
 ///
 /// The walk is iterative (explicit task stack): the display tree
 /// can be as deep as the section tree itself, and a recursive
@@ -472,10 +512,33 @@ pub fn visible_rows_hl(
     enum Task<'a> {
         Node(&'a Node),
         Body { line_no: usize, owner: &'a Node },
+        Separator,
     }
-    let mut stack: Vec<Task> = nodes.iter().rev().map(Task::Node).collect();
+    // Top-level tasks in source order, with a separator task
+    // between two consecutive root nodes whose gap qualifies
+    // (root level only — separators are never inserted inside
+    // a section, where every line already renders as a body
+    // line when expanded). Pushed in reverse so the stack pops
+    // them in that order; a separator therefore lands after the
+    // previous root node's whole (possibly expanded) subtree
+    // and before the next root node's header row.
+    let mut top: Vec<Task> = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if i > 0 && root_gap_separator(roots, &nodes[i - 1], node, source_lines) {
+            top.push(Task::Separator);
+        }
+        top.push(Task::Node(node));
+    }
+    let mut stack: Vec<Task> = top.into_iter().rev().collect();
     while let Some(task) = stack.pop() {
         match task {
+            Task::Separator => {
+                rows.push(Row {
+                    text: String::new(),
+                    kind: RowKind::Separator,
+                    spans: Vec::new(),
+                });
+            }
             Task::Node(node) => {
                 rows.push(Row {
                     text: header_text(roots, node, width),
@@ -617,7 +680,115 @@ mod tests {
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         // The source has 7 lines, so the line-number column is
         // 1 char wide: each header shows its start line only.
-        assert_eq!(texts, vec!["a.rs", "1 | fn a() {", "5 | struct S {"]);
+        // Line 4 is a blank root-level gap line, so exactly one
+        // blank separator row sits between the two headers.
+        assert_eq!(texts, vec!["a.rs", "1 | fn a() {", "", "5 | struct S {"]);
+    }
+
+    fn two_roots(a_end: usize, b_start: usize, b_end: usize) -> Vec<Section> {
+        vec![
+            sec("fn", "fn a() {", 1, a_end, vec![]),
+            sec("fn", "fn b() {", b_start, b_end, vec![]),
+        ]
+    }
+
+    fn texts(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    fn separator_count(rows: &[Row]) -> usize {
+        rows.iter().filter(|r| r.kind == RowKind::Separator).count()
+    }
+
+    #[test]
+    fn root_gap_of_one_blank_line_is_one_separator() {
+        // a spans 1-3, b spans 5-7: line 4 is blank.
+        let tree = two_roots(3, 5, 7);
+        let src = lines("fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        // Exactly one separator, between the two headers — and
+        // none before the first or after the last root section.
+        assert_eq!(
+            texts(&rows),
+            vec!["a.rs", "1 | fn a() {", "", "5 | fn b() {"]
+        );
+        assert_eq!(rows[2].kind, RowKind::Separator);
+        assert!(rows[2].spans.is_empty());
+    }
+
+    #[test]
+    fn root_gap_of_many_blank_lines_is_still_one_separator() {
+        // a spans 1-3, b spans 8-10: lines 4-7 are all blank
+        // (one of them whitespace-only) — compressed to one row.
+        let tree = two_roots(3, 8, 10);
+        let src = lines("fn a() {\n    x();\n}\n\n   \n\n\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(separator_count(&rows), 1);
+        // 10 source lines → the line-number column is 2 wide.
+        assert_eq!(
+            texts(&rows),
+            vec!["a.rs", " 1 | fn a() {", "", " 8 | fn b() {"]
+        );
+    }
+
+    #[test]
+    fn adjacent_root_sections_have_no_separator() {
+        // a spans 1-3, b starts at 4: no gap at all.
+        let tree = two_roots(3, 4, 6);
+        let src = lines("fn a() {\n    x();\n}\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(separator_count(&rows), 0);
+        assert_eq!(texts(&rows), vec!["a.rs", "1 | fn a() {", "4 | fn b() {"]);
+    }
+
+    #[test]
+    fn root_gap_rule_depends_only_on_blank_presence() {
+        // Mixed gap: line 4 is a non-blank unowned line, line 5
+        // is blank. The rule keys on blank presence alone, so
+        // there is exactly one separator — and the non-blank
+        // line itself is still never shown at root level.
+        let tree = two_roots(3, 6, 8);
+        let src = lines("fn a() {\n    x();\n}\nunowned();\n\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(separator_count(&rows), 1);
+        assert!(texts(&rows).iter().all(|t| !t.contains("unowned")));
+        // A gap with only non-blank lines gets no separator.
+        let tree = two_roots(3, 5, 7);
+        let src = lines("fn a() {\n    x();\n}\nunowned();\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(separator_count(&rows), 0);
+    }
+
+    #[test]
+    fn root_separator_present_collapsed_and_partially_expanded() {
+        // Same two-root shape as the one-blank test; expanding
+        // the first root inserts its body lines above the
+        // separator, which stays between the two root subtrees.
+        let tree = two_roots(3, 5, 7);
+        let src = lines("fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(separator_count(&rows), 1);
+        let mut expanded = HashSet::new();
+        expanded.insert(vec![0]);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
+        assert_eq!(
+            texts(&rows),
+            vec![
+                "a.rs",
+                "1 | fn a() {",
+                "2 |       x();",
+                "3 |   }",
+                "",
+                "5 | fn b() {"
+            ]
+        );
+        assert_eq!(rows[4].kind, RowKind::Separator);
     }
 
     #[test]

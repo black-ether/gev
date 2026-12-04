@@ -271,6 +271,8 @@ impl Model {
             // A body line's section is the section that
             // directly owns the line.
             RowKind::Body { owner, .. } => owner.clone(),
+            // A separator row has no owner section: → is a no-op.
+            RowKind::Separator => return,
             RowKind::FileHeader => return,
         };
         let Some(node) = find_node(&self.nodes, &target) else {
@@ -340,6 +342,8 @@ impl Model {
                     }
                 }
             }
+            // A separator row has no owner section: ← is a no-op.
+            RowKind::Separator => {}
             RowKind::FileHeader => {}
         }
     }
@@ -927,6 +931,60 @@ mod tests {
         match &m.rows[m.selected].kind {
             RowKind::Body { line_no, .. } => assert_eq!(*line_no, 6),
             other => panic!("selection must stay on the line-6 body row, got {other:?}"),
+        }
+    }
+
+    /// Two top-level sections with a one-blank-line gap
+    /// (line 4) between them: the root view is header, a's
+    /// title, a separator row, b's title.
+    fn two_root_model() -> Model {
+        let src = "fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n";
+        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+        let sections = vec![
+            Section::new("fn", "fn a() {", 1, 3),
+            Section::new("fn", "fn b() {", 5, 7),
+        ];
+        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
+        let outline = FileOutline {
+            path: "two.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: String::new(),
+            sections,
+            stats,
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        Model::new(finish(outline, lines))
+    }
+
+    #[test]
+    fn separator_row_is_navigable_and_fold_keys_are_noops_on_it() {
+        let mut m = two_root_model();
+        let sep = m
+            .rows
+            .iter()
+            .position(|r| r.kind == RowKind::Separator)
+            .expect("root gap renders a separator row");
+        assert_eq!(m.rows[sep].text, "");
+        // ↑/↓ land on it like any other row.
+        m.selected = sep - 1;
+        press(&mut m, KeyCode::Down);
+        assert_eq!(m.selected, sep);
+        press(&mut m, KeyCode::Down);
+        assert_eq!(m.selected, sep + 1);
+        press(&mut m, KeyCode::Up);
+        assert_eq!(m.selected, sep);
+        // Enter / → / ← on the owner-less row: no panic, no
+        // fold change, selection stays put.
+        let rows_before = m.rows.len();
+        for code in [KeyCode::Enter, KeyCode::Right, KeyCode::Left] {
+            press(&mut m, code);
+            assert!(m.expanded.is_empty(), "{code:?} must not fold anything");
+            assert_eq!(m.rows.len(), rows_before);
+            assert_eq!(m.selected, sep);
+            assert_eq!(m.rows[m.selected].kind, RowKind::Separator);
         }
     }
 
