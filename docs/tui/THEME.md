@@ -12,19 +12,23 @@ The theme file is `theme.toml` in the `rrg` config
 directory:
 
 ```
-$HOME/.config/rrg/theme.toml
+<home>/.config/rrg/theme.toml
 ```
 
-It is resolved as the sibling of the user profile
-directory: the viewer takes the parent of the directory
-`rrg::tier2::user_profile_dir()` returns
-(`$HOME/.config/rrg/profiles`) and appends `theme.toml`.
+`<home>` is the first of these environment variables
+that is set and non-empty:
 
-The path is `$HOME`-based on every platform — **Windows
-uses the same `$HOME/.config/rrg/` location as the
-profiles; `%APPDATA%` is not used**, matching how `rrg`
-resolves profiles. If `HOME` is unset, no file is looked
-for and the defaults apply.
+1. `HOME` — the usual case on Unix;
+2. `%USERPROFILE%` — Windows;
+3. `%HOMEDRIVE%` + `%HOMEPATH%` combined — Windows,
+   when `%USERPROFILE%` is unavailable.
+
+Windows does not define `HOME` as an environment
+variable (the `$HOME` PowerShell shows is a shell
+variable, not an exported one), which is why the
+Windows fallbacks exist; `%APPDATA%` is not used. If
+none of the variables resolves, no file is looked for
+and the defaults apply.
 
 The file is read once at startup. To see the theme
 currently in effect (and where it came from), run:
@@ -32,6 +36,12 @@ currently in effect (and where it came from), run:
 ```
 rrg-view --theme
 ```
+
+When no file was loaded, `--theme`'s first line says
+why: it names the path that was checked and held no
+`theme.toml` (e.g. `theme: built-in defaults
+(no theme.toml at C:\Users\ncode\.config\rrg\theme.toml)`),
+or reports that no home directory could be resolved.
 
 ## Format
 
@@ -100,7 +110,10 @@ Names are case-insensitive.
 Nothing in the theme file can make the viewer fail or
 panic; every problem degrades to defaults:
 
-- **No file** → built-in defaults, silently.
+- **No file** → built-in defaults. Nothing is shown in
+  the viewer, but `rrg-view --theme` names the path it
+  checked (or reports that no home directory could be
+  resolved) — a theme file is never silently ignored.
 - **Per-entry problems stay per-entry**: an unknown group
   name is ignored; an entry with an unknown colour name, a
   wrong-typed value (e.g. a boolean, or an integer outside

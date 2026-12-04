@@ -1,14 +1,22 @@
 //! The user-editable highlight theme for `rrg-view`.
 //!
-//! At startup the viewer looks for `theme.toml` next to the
-//! user profile directory — the sibling of the directory
-//! `rrg::tier2::user_profile_dir()` returns, i.e.
-//! `$HOME/.config/rrg/theme.toml` (the same `$HOME`-based
-//! layout on every platform, Windows included; `rrg` does
-//! not use `%APPDATA%`). When the file is absent the built-in
-//! defaults — exactly `Group::style()` — apply and nothing
-//! is said about it. When it is present, its `[highlight]`
-//! table overrides the defaults entry by entry:
+//! At startup the viewer looks for `theme.toml` in the
+//! `rrg` config directory: `<home>/.config/rrg/theme.toml`.
+//! The home directory is the first of these variables that
+//! is set and non-empty: `HOME`, then `%USERPROFILE%`,
+//! then `%HOMEDRIVE%` + `%HOMEPATH%`. `HOME` is the usual
+//! Unix case; the other two are the variables Windows
+//! actually sets — Windows does not define `HOME` as an
+//! environment variable (the `$HOME` PowerShell shows is
+//! a shell variable, not an exported one), so a `HOME`-only
+//! lookup silently finds no home there. `%APPDATA%` is not
+//! used. When no home directory resolves, or the file is
+//! absent, the built-in defaults — exactly `Group::style()`
+//! — apply; the viewer itself says nothing about that, but
+//! `rrg-view --theme` reports which path it checked (or
+//! that no home directory could be resolved). When the file
+//! is present, its `[highlight]` table overrides the
+//! defaults entry by entry:
 //!
 //! ```toml
 //! [highlight]
@@ -31,6 +39,7 @@
 //! back wholesale — and that case is flagged, so the viewer
 //! can badge it in the header line and `--theme` can say so.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use ratatui::style::{Color, Modifier, Style};
@@ -88,34 +97,81 @@ pub struct LoadedTheme {
     /// `theme` is entirely the defaults. The viewer badges
     /// this once in its header line.
     pub invalid: bool,
+    /// When no file was loaded (`source` is `None`): the
+    /// path that was checked and held no theme file, so the
+    /// `--theme` listing can say where it looked. `None`
+    /// here means no home directory could be resolved at
+    /// all, so there was nowhere to look. Meaningless when
+    /// `source` is `Some`.
+    pub checked_path: Option<PathBuf>,
 }
 
 impl LoadedTheme {
-    /// The no-file outcome: built-in defaults, no source.
+    /// The no-file outcome: built-in defaults, no source,
+    /// and no path was (or could be) checked.
     pub fn built_in() -> LoadedTheme {
         LoadedTheme {
             theme: Theme::built_in(),
             source: None,
             invalid: false,
+            checked_path: None,
         }
     }
 }
 
-/// The theme file's path: the parent of the user profile
-/// directory (`$HOME/.config/rrg/profiles`), plus
-/// `theme.toml` — i.e. `$HOME/.config/rrg/theme.toml`.
-/// `None` when `HOME` is unset (then there is nowhere to
-/// look, and the defaults apply).
+/// The user's home directory, resolved from an environment
+/// lookup (a parameter, so the tests can drive the whole
+/// chain without touching the real environment). The first
+/// variable that is set and non-empty wins: `HOME`, then
+/// `USERPROFILE`, then `HOMEDRIVE` + `HOMEPATH` combined.
+/// The fallbacks exist for Windows, which does not define
+/// `HOME` as an environment variable; on Unix the extra
+/// variables are simply never set, so the chain still ends
+/// at `HOME` there.
+fn home_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name: &str| get(name).filter(|v| !v.is_empty());
+    if let Some(home) = var("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = var("USERPROFILE") {
+        return Some(PathBuf::from(profile));
+    }
+    if let (Some(drive), Some(path)) = (var("HOMEDRIVE"), var("HOMEPATH")) {
+        let mut joined = drive;
+        joined.push(&path);
+        return Some(PathBuf::from(joined));
+    }
+    None
+}
+
+/// The theme file's path under a given environment lookup:
+/// `<home>/.config/rrg/theme.toml`, or `None` when no home
+/// directory resolves (then there is nowhere to look, and
+/// the defaults apply).
+fn theme_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    home_dir_with(get).map(|home| home.join(".config").join("rrg").join("theme.toml"))
+}
+
+/// The theme file's path: `<home>/.config/rrg/theme.toml`
+/// with the home directory resolved as `home_dir_with`
+/// describes. This deliberately does NOT derive from
+/// `rrg::tier2::user_profile_dir()`: that library helper is
+/// `HOME`-only by design on its side, which on Windows
+/// silently resolves to nothing and would leave a valid
+/// theme file invisible.
 pub fn theme_path() -> Option<PathBuf> {
-    rrg::tier2::user_profile_dir()?
-        .parent()
-        .map(|dir| dir.join("theme.toml"))
+    theme_path_with(&|name| std::env::var_os(name))
 }
 
 /// Load the theme from its default location. A missing
 /// file is the ordinary no-theme case, not an error.
 pub fn load() -> LoadedTheme {
-    match theme_path() {
+    load_with(&|name| std::env::var_os(name))
+}
+
+/// `load` over an injectable environment lookup.
+fn load_with(get: &dyn Fn(&str) -> Option<OsString>) -> LoadedTheme {
+    match theme_path_with(get) {
         Some(path) => load_from_path(&path),
         None => LoadedTheme::built_in(),
     }
@@ -127,13 +183,19 @@ pub fn load() -> LoadedTheme {
 pub fn load_from_path(path: &Path) -> LoadedTheme {
     match std::fs::read_to_string(path) {
         Ok(text) => load_from_str(&text, Some(path.to_path_buf())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LoadedTheme::built_in(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LoadedTheme {
+            theme: Theme::built_in(),
+            source: None,
+            invalid: false,
+            checked_path: Some(path.to_path_buf()),
+        },
         // The file is there but unreadable: surface it like
         // an unparseable file rather than failing silently.
         Err(_) => LoadedTheme {
             theme: Theme::built_in(),
             source: Some(path.to_path_buf()),
             invalid: true,
+            checked_path: None,
         },
     }
 }
@@ -146,6 +208,7 @@ pub fn load_from_str(text: &str, source: Option<PathBuf>) -> LoadedTheme {
         theme: Theme::built_in(),
         source: invalid_source.clone(),
         invalid: true,
+        checked_path: None,
     };
     let raw: RawFile = match toml::from_str(text) {
         Ok(raw) => raw,
@@ -155,6 +218,7 @@ pub fn load_from_str(text: &str, source: Option<PathBuf>) -> LoadedTheme {
         theme: Theme::built_in(),
         source,
         invalid: false,
+        checked_path: None,
     };
     let Some(highlight) = raw.highlight else {
         // A parseable file with no [highlight] table simply
@@ -178,19 +242,31 @@ pub fn load_from_str(text: &str, source: Option<PathBuf>) -> LoadedTheme {
 }
 
 /// The `--theme` listing: a source line, then one line per
-/// group in `Group::ALL` order.
+/// group in `Group::ALL` order. When the defaults are in
+/// use because no file was loaded, the source line says
+/// why: the path that was checked, or that no home
+/// directory could be resolved — a theme file must never
+/// be silently ignored again.
 pub fn format_listing(loaded: &LoadedTheme) -> String {
     let mut out = String::new();
-    match (&loaded.source, loaded.invalid) {
-        (None, _) => out.push_str("theme: built-in defaults\n"),
-        (Some(path), false) => {
+    match (&loaded.source, loaded.invalid, &loaded.checked_path) {
+        (Some(path), false, _) => {
             out.push_str(&format!("theme: {}\n", path.display()));
         }
-        (Some(path), true) => {
+        (Some(path), true, _) => {
             out.push_str(&format!(
                 "theme: {} (invalid, using defaults)\n",
                 path.display()
             ));
+        }
+        (None, _, Some(path)) => {
+            out.push_str(&format!(
+                "theme: built-in defaults (no theme.toml at {})\n",
+                path.display()
+            ));
+        }
+        (None, _, None) => {
+            out.push_str("theme: built-in defaults (no home directory could be resolved)\n");
         }
     }
     for group in Group::ALL {
@@ -445,18 +521,27 @@ mod tests {
     #[test]
     fn missing_file_is_built_in_without_invalid_flag() {
         let dir = std::env::temp_dir().join(format!("rrg-theme-test-{}", std::process::id()));
-        let loaded = load_from_path(&dir.join("no-such-theme.toml"));
+        let path = dir.join("no-such-theme.toml");
+        let loaded = load_from_path(&path);
         assert!(!loaded.invalid);
         assert_eq!(loaded.source, None);
+        // The checked path is remembered, so `--theme` can
+        // say where it looked instead of staying silent.
+        assert_eq!(loaded.checked_path, Some(path));
         assert_eq!(loaded.theme, Theme::built_in());
     }
 
     #[test]
     fn listing_with_no_file_lists_all_ten_groups_at_defaults() {
+        // `built_in()` is the no-home-directory outcome, and
+        // its header line says so.
         let listing = format_listing(&LoadedTheme::built_in());
         let lines: Vec<&str> = listing.lines().collect();
         assert_eq!(lines.len(), 11);
-        assert_eq!(lines[0], "theme: built-in defaults");
+        assert_eq!(
+            lines[0],
+            "theme: built-in defaults (no home directory could be resolved)"
+        );
         assert_eq!(lines[1], "keyword = magenta");
         assert_eq!(lines[2], "string = green");
         assert_eq!(lines[3], "comment = dark-gray + italic");
@@ -476,5 +561,118 @@ mod tests {
         assert!(listing.starts_with("theme: /tmp/theme.toml (invalid, using defaults)\n"));
         // And the groups listed are the defaults.
         assert!(listing.contains("keyword = magenta\n"));
+    }
+
+    /// An environment lookup backed by a fixed set of
+    /// variables, so the resolver tests never touch the
+    /// real environment.
+    fn fake_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |name| map.get(name).map(|v| OsString::from(v.as_str()))
+    }
+
+    #[test]
+    fn home_prefers_home_when_set() {
+        let env = fake_env(&[("HOME", "/home/jo"), ("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(home_dir_with(&env), Some(PathBuf::from("/home/jo")));
+        assert_eq!(
+            theme_path_with(&env),
+            Some(PathBuf::from("/home/jo/.config/rrg/theme.toml"))
+        );
+    }
+
+    #[test]
+    fn home_falls_back_to_userprofile_when_home_unset_or_empty() {
+        let unset = fake_env(&[("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(
+            home_dir_with(&unset),
+            Some(PathBuf::from("C:\\Users\\ncode"))
+        );
+        let empty = fake_env(&[("HOME", ""), ("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(
+            home_dir_with(&empty),
+            Some(PathBuf::from("C:\\Users\\ncode"))
+        );
+        assert_eq!(
+            theme_path_with(&unset),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/rrg/theme.toml"))
+        );
+    }
+
+    #[test]
+    fn home_combines_homedrive_and_homepath_as_last_resort() {
+        let env = fake_env(&[("HOMEDRIVE", "C:"), ("HOMEPATH", "\\Users\\ncode")]);
+        assert_eq!(home_dir_with(&env), Some(PathBuf::from("C:\\Users\\ncode")));
+        // USERPROFILE still outranks the pair.
+        let env = fake_env(&[
+            ("USERPROFILE", "D:\\Users\\ncode"),
+            ("HOMEDRIVE", "C:"),
+            ("HOMEPATH", "\\Users\\ncode"),
+        ]);
+        assert_eq!(home_dir_with(&env), Some(PathBuf::from("D:\\Users\\ncode")));
+    }
+
+    #[test]
+    fn home_is_none_when_nothing_resolves() {
+        let env = fake_env(&[]);
+        assert_eq!(home_dir_with(&env), None);
+        assert_eq!(theme_path_with(&env), None);
+        // Half of the HOMEDRIVE/HOMEPATH pair is not enough.
+        let env = fake_env(&[("HOMEDRIVE", "C:")]);
+        assert_eq!(home_dir_with(&env), None);
+    }
+
+    #[test]
+    fn listing_names_the_checked_path_when_no_file_was_there() {
+        let dir = std::env::temp_dir().join(format!("rrg-theme-test-{}", std::process::id()));
+        let path = dir.join("no-such-theme.toml");
+        let expected = format!(
+            "theme: built-in defaults (no theme.toml at {})",
+            path.display()
+        );
+        let listing = format_listing(&load_from_path(&path));
+        assert_eq!(listing.lines().next(), Some(expected.as_str()));
+    }
+
+    /// A temp home directory holding a theme.toml that sets
+    /// keyword to green; returns (home, theme file).
+    fn write_theme_home(tag: &str) -> (PathBuf, PathBuf) {
+        let home =
+            std::env::temp_dir().join(format!("rrg-theme-home-{}-{tag}", std::process::id()));
+        let rrg_dir = home.join(".config").join("rrg");
+        std::fs::create_dir_all(&rrg_dir).unwrap();
+        let theme_file = rrg_dir.join("theme.toml");
+        std::fs::write(&theme_file, "[highlight]\nkeyword = \"green\"\n").unwrap();
+        (home, theme_file)
+    }
+
+    #[test]
+    fn load_with_finds_theme_toml_under_a_temp_home() {
+        let (home, theme_file) = write_theme_home("home");
+        let env = fake_env(&[("HOME", home.to_str().unwrap())]);
+        let loaded = load_with(&env);
+        assert!(!loaded.invalid);
+        assert_eq!(loaded.source, Some(theme_file.clone()));
+        let listing = format_listing(&loaded);
+        assert!(listing.starts_with(&format!("theme: {}\n", theme_file.display())));
+        assert!(listing.contains("keyword = green\n"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn load_with_finds_theme_toml_via_userprofile_when_home_is_unset() {
+        // Jojo's Windows case: HOME is not an environment
+        // variable there, so the file under %USERPROFILE%
+        // must be found through the fallback.
+        let (home, theme_file) = write_theme_home("userprofile");
+        let env = fake_env(&[("USERPROFILE", home.to_str().unwrap())]);
+        let loaded = load_with(&env);
+        assert!(!loaded.invalid);
+        assert_eq!(loaded.source, Some(theme_file.clone()));
+        assert!(format_listing(&loaded).contains("keyword = green\n"));
+        std::fs::remove_dir_all(&home).ok();
     }
 }

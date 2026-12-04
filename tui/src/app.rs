@@ -227,6 +227,7 @@ impl Model {
             theme,
             source: _,
             invalid: theme_invalid,
+            checked_path: _,
         } = loaded_theme;
         let mut header = model::header_line(&outline, tree_warning.as_deref());
         if theme_invalid {
