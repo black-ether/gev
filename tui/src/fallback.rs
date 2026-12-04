@@ -233,7 +233,7 @@ fn line_spans(
 
     let mut spans: Vec<LineSpan> = Vec::new();
     let mut seg_start = 0usize;
-    let mut emit = |spans: &mut Vec<LineSpan>, stack: &ScopeStack, from: usize, to: usize| {
+    let emit = |spans: &mut Vec<LineSpan>, stack: &ScopeStack, from: usize, to: usize| {
         if from >= to {
             return;
         }
@@ -251,7 +251,12 @@ fn line_spans(
     };
     for (pos, op) in ops {
         emit(&mut spans, stack, seg_start, *pos);
-        stack.apply(op);
+        // `apply` can only fail on a `Restore` op when no
+        // scopes were cleared (ScopeError's sole variant);
+        // it mutates nothing in that case, so the walk
+        // continues with the stack as it stood — at worst
+        // a cosmetic mis-style, never corruption.
+        let _ = stack.apply(op);
         seg_start = *pos;
     }
     emit(&mut spans, stack, seg_start, line.len());
