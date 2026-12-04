@@ -832,7 +832,7 @@ itself: keyword, name, and trailing comment cells now
 carry their theme colours on every class/def header,
 methods included.
 
-## Addendum — 2026-12-04: Syntect fallback highlighting (PowerShell / Julia / HCL) as built
+## Addendum — 2026-12-04: Syntect fallback highlighting (PowerShell / Julia / HCL / Markdown) as built
 
 Decided by Jojo after a measured probe: adopt syntect,
 trimmed, as the fallback engine for the languages with no
@@ -845,11 +845,13 @@ takes ~246 ms, 3–4× the tree-sitter engine per line.
 **Grammars.** syntect's bundled set contains none of the
 four missing languages, and upstream PowerShell ships only
 a `.tmLanguage` syntect cannot read — so the grammars are
-bat's pinned vendored copies (bat v0.27.0), recorded in
-`tui/syntaxes/PROVENANCE.md`: PowerShell (bat's own
+vendored pinned copies, recorded in
+`tui/syntaxes/PROVENANCE.md`: PowerShell, Julia and
+Terraform are bat's pins (bat v0.27.0) — PowerShell (bat's own
 converted copy), Julia (JuliaEditorSupport/Julia-sublime @
 3366b10), Terraform (alexlouden/Terraform.tmLanguage @
-54d8350). `build.rs` compiles them into a syntect dump at
+54d8350) — while Markdown and its HTML companion come
+from the older syntect-bundled revision (next section). `build.rs` compiles them into a syntect dump at
 build time; startup loads the blob (~10 ms) instead of
 parsing YAML (~0.5 s), and a grammar that fails to parse
 fails the build loudly. `.hcl` files use the Terraform
@@ -857,22 +859,37 @@ grammar (the viewer maps its `hcl` id to it; the dedicated
 HCL grammar is an `extends:`-only stub syntect rejects, and
 the Terraform grammar declares the `hcl` extension itself).
 
-**Markdown is excluded, on verification.** Its closure at
-bat's pin (sublimehq/Packages @ 759d6ee, 26 files) parses,
-links and dumps cleanly under syntect 5.3.0 — but the
-grammar reaches paragraphs, and through them bold/links/
-code spans, inline HTML and top-level fenced code blocks,
-only via Sublime's `branch_point`/`branch`/`fail`
-mechanism (setext-heading disambiguation in `main`).
-syntect 5.3.0's parser implements no branching at all
-(verified in its sources and empirically: with the same
-driving code, syntect's bundled older Markdown grammar
-produces fence/bold scopes where the pinned one produces
-none). Headings, lists and indented code blocks do engage,
-so shipping it would have silently degraded Markdown to
-partial colour. Markdown renders plain, exactly as before
-the fallback existed, until syntect supports branching or
-a pre-branching grammar pin is chosen.
+**Markdown shipped via the older grammar** (Jojo's
+decision, after the stop below). The first attempt used
+Markdown's closure at bat's pin (sublimehq/Packages @
+759d6ee, 26 files): it parses, links and dumps cleanly
+under syntect 5.3.0 — but the grammar reaches paragraphs,
+and through them bold/links/code spans, inline HTML and
+top-level fenced code blocks, only via Sublime's
+`branch_point`/`branch`/`fail` mechanism (setext-heading
+disambiguation in `main`). syntect 5.3.0's parser
+implements no branching at all, so those constructs
+scored zero scopes; shipping it would have silently
+degraded Markdown to headings-and-lists-only colour, and
+it was stopped on that verification. The vendored
+grammar is instead the older, pre-branching revision
+syntect's own bundled set is built from — sublimehq/
+Packages at the pin syntect v5.3.0 records for its
+bundled Packages submodule (`fa6b862`), recorded in
+`tui/syntaxes/PROVENANCE.md`. Verified before wiring, with
+the same driving code: headings scope
+(`markup.heading.*`, title text in
+`entity.name.section.*`), a paragraph's bold, link and
+inline code all scope, and a fenced block scopes as raw
+with its language name as a constant. The same
+revision's HTML grammar is vendored alongside as a
+companion — the Markdown grammar `include`s
+`scope:text.html.basic` for inline HTML — and sits in
+the set only so those includes resolve; it is never
+selected as a viewer language. (Its own CSS/JS embeds
+stay inert: those syntaxes are not in the set, and
+fenced-code embeds for languages outside the set stay
+unscoped inside the fence, which itself scopes as raw.)
 
 **Engine and mapping** (`tui/src/fallback.rs`). A ParseState
 + ScopeStack walk produces the same `FileHighlights` shape
@@ -884,8 +901,22 @@ Scopes map to the ten theme groups by prefix, in this
 order: `keyword.operator.*` → Operator (before the keyword
 root it shares), `variable.other.member.*` → Property
 (before the variable root), `support.function.*` /
-`entity.name.function.*` → Function, `storage.type.*` →
-Type, `support.variable.*` → Variable, then by root:
+`entity.name.function.*` → Function, `entity.name.tag.*`
+→ Tag, `storage.type.*` →
+Type, `support.variable.*` → Variable, then the Markdown
+assignments — `markup.heading.*` → Type (headings are
+this tool's section titles in a Markdown file; the title
+text inherits it from `entity.name.section.*` on the
+outward walk), `markup.raw.*` → String (inline code and
+fenced blocks are literals), `markup.underline.link.*` →
+Property (link destinations; the description text stays
+unstyled under its `meta.link.*` scopes),
+`markup.quote.*` → Comment, `markup.bold.*` /
+`markup.italic.*` → Keyword, and the list bullet scopes
+(`markup.list.*` containing `.bullet.`) → Operator (the
+wider `markup.list.*` scopes wrap the whole item's text
+and stay unstyled, so list text keeps the default
+colour) — then by root:
 `keyword` → Keyword, `string` → String, `comment` →
 Comment, `constant` → Constant, `variable` → Variable.
 Unmapped scopes (`punctuation.*`, `meta.*`, …) stay
@@ -916,20 +947,26 @@ problem on Windows (untestable here).
 
 **Validation.** New unit tests pin the mapping (incl.
 operator-before-keyword, unmapped → default), the exact
-engine selection (the three languages only; Markdown and
-grammar languages never engage), named PowerShell groups
+engine selection (the four languages only; grammar
+languages never engage), named PowerShell groups
 on real lines (cmdlet → Function, `$null` → Constant,
 comment → Comment, `if` → Keyword, string → String),
-Julia/Terraform smoke spans, block-comment state carry,
+Julia/Terraform smoke spans, Markdown spans on the four
+constructs that scored zero under bat's pin (heading →
+Type, bold → Keyword, link URL → Property, inline code
+and fence body → String, quote → Comment, bullet →
+Operator), block-comment state carry,
 and — at the app level — that a `.ps1` edit session and a
 `.ps1` create session hold no live provider and keep
 at-open spans across an edit. New PTY smoke
-`pty_fallback_smoke.py` (15/15): cell-level fg on the
+`pty_fallback_smoke.py`: cell-level fg on the
 fixture's header and body, the real pp.ps1 coloured in
 collapsed and expanded views, a Julia fixture coloured, a
-Markdown fixture rendering (plain, per the exclusion),
+Markdown fixture coloured (heading, bold, fence — flipped
+from the plain-rendering assertions of the exclusion
+build) plus a real repo Markdown file's heading cells,
 and a byte-exact `.ps1` edit save with fg unchanged after
-typing. Full tui suite green (191 lib + integration +
+typing. Full tui suite green (193 lib + integration +
 goldens byte-unchanged), main package 233/233, all
 pre-existing PTY smokes at their established counts.
 Note: the Step 0.5 colour smoke's standing expectation

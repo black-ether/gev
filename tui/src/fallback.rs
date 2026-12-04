@@ -1,7 +1,7 @@
 //! Fallback syntax highlighting (syntect) for the languages
-//! that have no tree-sitter grammar: PowerShell, Julia and
+//! that have no tree-sitter grammar: PowerShell, Julia,
 //! HCL (highlighted with the Terraform grammar — see
-//! `syntaxes/PROVENANCE.md`).
+//! `syntaxes/PROVENANCE.md`) and Markdown.
 //!
 //! Design points:
 //!
@@ -27,14 +27,21 @@
 //!   use the Static span provider (at-open spans) — a v1
 //!   decision made in `app.rs`, where the live provider is
 //!   simply never constructed for these languages.
-//! * Markdown is NOT a fallback language, deliberately: its
-//!   grammar at bat's pin reaches paragraphs (and with them
-//!   most inline markup and fenced code blocks) only through
-//!   Sublime's `branch_point`/`branch`/`fail` mechanism,
-//!   which syntect 5.3.0 does not implement — it would
-//!   silently degrade to headings-and-lists-only colour. See
-//!   `syntaxes/PROVENANCE.md`. Markdown renders plain, as
-//!   before the fallback existed.
+//! * Markdown's grammar is NOT bat's pin: at that pin the
+//!   grammar reaches paragraphs (and with them most inline
+//!   markup and fenced code blocks) only through Sublime's
+//!   `branch_point`/`branch`/`fail` mechanism, which
+//!   syntect 5.3.0 does not implement — it silently
+//!   degraded to headings-and-lists-only colour. The
+//!   vendored Markdown grammar is the older, pre-branching
+//!   revision syntect's own bundled set is built from
+//!   (verified to scope headings, bold, links, inline code
+//!   and fenced blocks), with the same revision's HTML
+//!   grammar alongside as a companion: the Markdown grammar
+//!   `include`s `scope:text.html.basic` for inline HTML,
+//!   and the HTML syntax sits in the set only so those
+//!   includes resolve — it is never selected as a viewer
+//!   language. See `syntaxes/PROVENANCE.md`.
 
 use std::sync::OnceLock;
 
@@ -47,10 +54,9 @@ use crate::highlight::{FileHighlights, Group, LineSpan};
 const SYNTAX_DUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fallback-syntaxes.bin"));
 
 /// Whether `lang` (an `rrg` language id) is served by this
-/// fallback. Grammar languages are never served here, and
-/// neither is Markdown (see the module docs).
+/// fallback. Grammar languages are never served here.
 pub fn supports(lang: &str) -> bool {
-    matches!(lang, "powershell" | "julia" | "hcl")
+    matches!(lang, "powershell" | "julia" | "hcl" | "markdown")
 }
 
 /// The syntect syntax name for a fallback language id.
@@ -63,6 +69,7 @@ fn syntax_name(lang: &str) -> Option<&'static str> {
         "powershell" => "PowerShell",
         "julia" => "Julia",
         "hcl" => "Terraform",
+        "markdown" => "Markdown",
         _ => return None,
     })
 }
@@ -83,11 +90,16 @@ fn syntax_set() -> Option<&'static SyntaxSet> {
 /// group, by prefix. Two prefixes must be checked before
 /// their roots: `keyword.operator.*` is Operator, not
 /// Keyword, and `variable.other.member.*` is Property, not
-/// Variable. Scopes no rule claims (`punctuation.*`,
-/// `meta.*`, `markup.*`, …) stay unstyled — the caller walks
-/// the scope stack outward until a scope maps, so an
-/// unmapped leaf inside a mapped region (a punctuation mark
-/// inside a string) still takes the region's group.
+/// Variable. The Markdown `markup.*` assignments are listed
+/// in the plan addendum; of them, only the list *bullet*
+/// scopes map (the wider `markup.list.*` scopes wrap the
+/// whole item's text and stay unstyled, so list text keeps
+/// the default colour). Scopes no rule claims
+/// (`punctuation.*`, `meta.*`, …) stay unstyled — the
+/// caller walks the scope stack outward until a scope
+/// maps, so an unmapped leaf inside a mapped region (a
+/// punctuation mark inside a string) still takes the
+/// region's group.
 pub fn group_for_scope(scope: &str) -> Option<Group> {
     if scope.starts_with("keyword.operator") {
         return Some(Group::Operator);
@@ -98,6 +110,11 @@ pub fn group_for_scope(scope: &str) -> Option<Group> {
     if scope.starts_with("support.function") || scope.starts_with("entity.name.function") {
         return Some(Group::Function);
     }
+    if scope.starts_with("entity.name.tag") {
+        // HTML tags, reached through Markdown's inline-HTML
+        // includes.
+        return Some(Group::Tag);
+    }
     if scope.starts_with("storage.type") {
         return Some(Group::Type);
     }
@@ -106,6 +123,34 @@ pub fn group_for_scope(scope: &str) -> Option<Group> {
         // (`$PSScriptRoot`): the probe over real files showed
         // them landing here, and they are variables.
         return Some(Group::Variable);
+    }
+    // Markdown markup (the `markup.*` family has no shared
+    // root rule — each construct is assigned individually).
+    if scope.starts_with("markup.heading") {
+        // Headings are this tool's section titles in a
+        // Markdown file; the heading text itself rides in
+        // `entity.name.section.*` inside the heading scope
+        // and inherits this group on the outward walk.
+        return Some(Group::Type);
+    }
+    if scope.starts_with("markup.raw") {
+        // Inline code and fenced code blocks are literals.
+        return Some(Group::String);
+    }
+    if scope.starts_with("markup.underline.link") {
+        // Link destinations (the description text stays
+        // unstyled under its `meta.link.*` scopes).
+        return Some(Group::Property);
+    }
+    if scope.starts_with("markup.quote") {
+        return Some(Group::Comment);
+    }
+    if scope.starts_with("markup.bold") || scope.starts_with("markup.italic") {
+        return Some(Group::Keyword);
+    }
+    if scope.starts_with("markup.list") && scope.contains(".bullet.") {
+        // The bullet scopes only — see the doc comment.
+        return Some(Group::Operator);
     }
     Some(match scope.split('.').next().unwrap_or("") {
         "keyword" => Group::Keyword,
@@ -285,7 +330,50 @@ mod tests {
             None
         );
         assert_eq!(group_for_scope("meta.function.powershell"), None);
-        assert_eq!(group_for_scope("markup.heading.1.markdown"), None);
+        // The Markdown markup assignments (plan addendum).
+        assert_eq!(
+            group_for_scope("markup.heading.1.markdown"),
+            Some(Group::Type)
+        );
+        assert_eq!(
+            group_for_scope("markup.raw.code-fence.markdown"),
+            Some(Group::String)
+        );
+        assert_eq!(
+            group_for_scope("markup.raw.inline.markdown"),
+            Some(Group::String)
+        );
+        assert_eq!(
+            group_for_scope("markup.underline.link.markdown"),
+            Some(Group::Property)
+        );
+        assert_eq!(
+            group_for_scope("markup.quote.markdown"),
+            Some(Group::Comment)
+        );
+        assert_eq!(
+            group_for_scope("markup.bold.markdown"),
+            Some(Group::Keyword)
+        );
+        assert_eq!(
+            group_for_scope("markup.italic.markdown"),
+            Some(Group::Keyword)
+        );
+        assert_eq!(
+            group_for_scope("markup.list.unnumbered.bullet.markdown"),
+            Some(Group::Operator)
+        );
+        assert_eq!(
+            group_for_scope("markup.list.numbered.bullet.markdown"),
+            Some(Group::Operator)
+        );
+        // The wider list scopes wrap the item text: unstyled.
+        assert_eq!(group_for_scope("markup.list.unnumbered.markdown"), None);
+        // Inline-HTML tags inside Markdown.
+        assert_eq!(
+            group_for_scope("entity.name.tag.inline.any.html"),
+            Some(Group::Tag)
+        );
     }
 
     #[test]
@@ -293,14 +381,13 @@ mod tests {
         assert!(supports("powershell"));
         assert!(supports("julia"));
         assert!(supports("hcl"));
-        // Grammar languages never engage the fallback, and
-        // Markdown is excluded on purpose (module docs).
+        assert!(supports("markdown"));
+        // Grammar languages never engage the fallback.
         assert!(!supports("rust"));
         assert!(!supports("python"));
-        assert!(!supports("markdown"));
         let lines = vec!["fn main() {}".to_string()];
         assert!(highlight("rust", &lines).is_none());
-        assert!(highlight("markdown", &lines).is_none());
+        assert!(highlight("html", &lines).is_none());
     }
 
     #[test]
@@ -343,5 +430,31 @@ mod tests {
         let src = "<# start\nmiddle\nend #>\n$x = 1";
         let h = hl("powershell", src);
         assert_eq!(group_at(&h, src, 2, "middle"), Some(Group::Comment));
+    }
+
+    #[test]
+    fn markdown_spans_hit_the_markup_groups() {
+        // The constructs that scored ZERO scopes under
+        // bat's branch-point grammar pin, verified against
+        // the vendored pre-branching grammar: headings,
+        // bold, a link, inline code, a fenced block — plus
+        // quotes and list bullets.
+        let src = "# Heading One\n\nA paragraph with **bold text**, a [link](https://example.com), and `inline code` in it.\n\n- list item\n\n> a block quote\n\n```rust\nfn main() {}\n```";
+        let h = hl("markdown", src);
+        // Heading text rides in `entity.name.section.*`
+        // inside the heading scope: Type either way.
+        assert_eq!(group_at(&h, src, 1, "Heading"), Some(Group::Type));
+        assert_eq!(group_at(&h, src, 3, "bold text"), Some(Group::Keyword));
+        assert_eq!(
+            group_at(&h, src, 3, "https://example.com"),
+            Some(Group::Property)
+        );
+        assert_eq!(group_at(&h, src, 3, "inline code"), Some(Group::String));
+        assert_eq!(group_at(&h, src, 5, "-"), Some(Group::Operator));
+        assert_eq!(group_at(&h, src, 7, "block quote"), Some(Group::Comment));
+        // The fence body is raw; the fence's language name
+        // is a constant.
+        assert_eq!(group_at(&h, src, 10, "fn main"), Some(Group::String));
+        assert_eq!(group_at(&h, src, 9, "rust"), Some(Group::Constant));
     }
 }

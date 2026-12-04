@@ -257,7 +257,11 @@ fn header_text_at(
 /// * the section's declaration line is located with the
 ///   library's `own_start_line_opt` (the first line in its range
 ///   whose whitespace-normalized text equals the description);
-///   no match (synthetic sections) → plain;
+///   no match (synthetic sections) → plain. One exception: an
+///   ATX heading, whose description is the heading text with
+///   the `#` marker stripped, so no line ever equals it —
+///   `atx_decl_line` locates it by the same equality on the
+///   text after the marker, and the alignment starts there;
 /// * the description is then aligned with the line (leading
 ///   whitespace removed): the description is the line's
 ///   whitespace-normalized form, so the two can differ in
@@ -285,19 +289,37 @@ fn fragment_spans(
     if section.description.is_empty() {
         return Vec::new();
     }
-    let Some(decl) = rrg::output::own_start_line_opt(section, source_lines) else {
-        return Vec::new();
+    // Resolve the declaration line and the char offset the
+    // description aligns from: normally the line's first
+    // non-whitespace char; for an ATX heading, just past the
+    // `#` marker.
+    let (decl, start) = match rrg::output::own_start_line_opt(section, source_lines) {
+        Some(d) => {
+            let lc: Vec<char> = source_lines[d - 1].chars().collect();
+            let lead = lc.iter().take_while(|c| c.is_whitespace()).count();
+            (d, lead)
+        }
+        None => {
+            let Some(d) = atx_decl_line(section, source_lines) else {
+                return Vec::new();
+            };
+            let lc: Vec<char> = source_lines[d - 1].chars().collect();
+            let Some(off) = atx_text_offset(&lc) else {
+                return Vec::new();
+            };
+            (d, off)
+        }
     };
     let Some(line) = source_lines.get(decl - 1) else {
         return Vec::new();
     };
     let line_chars: Vec<char> = line.chars().collect();
-    let lead = line_chars.iter().take_while(|c| c.is_whitespace()).count();
-    // Align the description with the trimmed line, building the
-    // source-char → description-char map described above.
+    // Align the description with the line from `start`,
+    // building the source-char → description-char map
+    // described above.
     let desc_chars: Vec<char> = section.description.chars().collect();
     let mut src_to_desc: Vec<usize> = Vec::new();
-    let (mut si, mut di) = (lead, 0);
+    let (mut si, mut di) = (start, 0);
     while di < desc_chars.len() {
         if desc_chars[di].is_whitespace() {
             let run_start = si;
@@ -318,20 +340,66 @@ fn fragment_spans(
             di += 1;
         }
     }
-    let covered_src = si - lead;
+    let covered_src = si - start;
     let covered = fragment.chars().count().min(SIG_LEN);
     hl.line(decl)
         .iter()
         .filter_map(|&(s, e, g)| {
-            let (s, e) = (s.max(lead), e.min(lead + covered_src));
+            let (s, e) = (s.max(start), e.min(start + covered_src));
             if s >= e {
                 return None;
             }
-            let (ds, de) = (src_to_desc[s - lead], src_to_desc[e - lead - 1] + 1);
+            let (ds, de) = (src_to_desc[s - start], src_to_desc[e - start - 1] + 1);
             let (ds, de) = (ds.min(covered), de.min(covered));
             (ds < de).then_some((ds, de, g))
         })
         .collect()
+}
+
+/// The char offset where an ATX heading's text starts:
+/// after the leading whitespace, a run of `#`, and the
+/// whitespace following it. `None` when the line has no
+/// such marker (a `#` run not followed by whitespace is
+/// not a heading marker).
+fn atx_text_offset(line_chars: &[char]) -> Option<usize> {
+    let mut i = 0;
+    while i < line_chars.len() && line_chars[i].is_whitespace() {
+        i += 1;
+    }
+    let hashes = i;
+    while i < line_chars.len() && line_chars[i] == '#' {
+        i += 1;
+    }
+    if i == hashes {
+        return None;
+    }
+    let after = i;
+    while i < line_chars.len() && line_chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i == after {
+        return None;
+    }
+    Some(i)
+}
+
+/// The ATX-heading case of declaration-line lookup: a
+/// Markdown heading's description is its text with the `#`
+/// marker stripped, so `own_start_line_opt`'s full-line
+/// equality can never match it. The first line in the
+/// section's range that is an ATX heading whose text after
+/// the marker, whitespace-normalized, equals the
+/// description — the same equality, one marker removed.
+fn atx_decl_line(section: &Section, source_lines: &[String]) -> Option<usize> {
+    (section.start_line..=section.end_line).find(|&n| {
+        source_lines.get(n - 1).is_some_and(|line| {
+            let lc: Vec<char> = line.chars().collect();
+            atx_text_offset(&lc).is_some_and(|off| {
+                let rest: String = lc[off..].iter().collect();
+                rrg::rules::normalize_ws(&rest) == section.description
+            })
+        })
+    })
 }
 
 /// The styled spans of a section header row, over the row's
@@ -2092,6 +2160,30 @@ mod tests {
             "synthetic header is plain: {:?}",
             row.spans
         );
+    }
+
+    #[test]
+    fn header_markdown_atx_heading_colours() {
+        // A Markdown heading's description is the heading
+        // text with the `#` marker stripped, so the library's
+        // full-line lookup cannot find its decl line; the ATX
+        // fallback in fragment_spans locates it, and the
+        // title takes the heading spans (Type, via the
+        // syntect fallback's markup mapping).
+        let tree = vec![sec("heading", "Title", 1, 3, vec![])];
+        let src = lines("# Title\n\nbody\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight_with_fallback("markdown", &src)
+            .expect("markdown highlights");
+        let rows = visible_rows_hl("a.md", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        assert_eq!(row.text, "1 ▶ | Title");
+        let ty = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Type)
+            .expect("Title is styled Type");
+        assert_eq!(sliced(row, ty), "Title");
     }
 
     #[test]

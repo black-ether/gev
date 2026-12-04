@@ -353,7 +353,7 @@ pub fn highlight(lang: &str, lines: &[String]) -> Option<FileHighlights> {
 /// Whether `lang` is served by the syntect fallback engine
 /// (`crate::fallback`): the languages with no tree-sitter
 /// grammar that the fallback covers — PowerShell, Julia,
-/// HCL. The editor's session setup consults this to keep
+/// HCL, Markdown. The editor's session setup consults this to keep
 /// fallback languages on the Static span provider (the
 /// fallback pass is far too heavy to re-run per edit; see
 /// `crate::fallback`'s module docs).
