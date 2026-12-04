@@ -37,7 +37,7 @@ use rrg::model::FileOutline;
 use rrg::tier2::LazyProfiles;
 
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
-use crate::highlight::{self, FileHighlights};
+use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
@@ -361,6 +361,7 @@ impl Model {
                 text: self.header.clone(),
                 kind: RowKind::FileHeader,
                 spans: Vec::new(),
+                reversed: None,
             }];
             match &self.edit {
                 Some(edit) => {
@@ -1257,6 +1258,7 @@ impl Model {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Esc => return self.esc_edit(),
             KeyCode::Char('c') if ctrl => return self.esc_edit(),
@@ -1282,44 +1284,72 @@ impl Model {
                 self.rebuild();
                 self.ensure_selected_visible();
             }
+            // Arrows / Home / End: with Shift they EXTEND
+            // the text selection (anchor + active cursor);
+            // without, they move and collapse it. The
+            // collapse rules live on `EditState`'s moves.
             KeyCode::Left => {
                 if let Some(edit) = &mut self.edit {
-                    edit.move_left();
+                    if shift {
+                        edit.move_left_extend();
+                    } else {
+                        edit.move_left();
+                    }
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
             }
             KeyCode::Right => {
                 if let Some(edit) = &mut self.edit {
-                    edit.move_right();
+                    if shift {
+                        edit.move_right_extend();
+                    } else {
+                        edit.move_right();
+                    }
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
             }
             KeyCode::Up => {
                 if let Some(edit) = &mut self.edit {
-                    edit.move_up();
+                    if shift {
+                        edit.move_up_extend();
+                    } else {
+                        edit.move_up();
+                    }
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
             }
             KeyCode::Down => {
                 if let Some(edit) = &mut self.edit {
-                    edit.move_down();
+                    if shift {
+                        edit.move_down_extend();
+                    } else {
+                        edit.move_down();
+                    }
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
             }
             KeyCode::Home => {
                 if let Some(edit) = &mut self.edit {
-                    edit.home();
+                    if shift {
+                        edit.home_extend();
+                    } else {
+                        edit.home();
+                    }
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
             }
             KeyCode::End => {
                 if let Some(edit) = &mut self.edit {
-                    edit.end();
+                    if shift {
+                        edit.end_extend();
+                    } else {
+                        edit.end();
+                    }
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
@@ -1493,44 +1523,69 @@ fn with_clip_marker(row: &Row, width: usize) -> Cow<'_, Row> {
         text,
         kind: row.kind.clone(),
         spans,
+        reversed: row.reversed,
     })
 }
 
-/// One row as a ratatui line: a single span for plain rows;
-/// for a highlighted body row, the text is cut at the span
-/// boundaries — unstyled gaps (the gutter prefix included)
-/// in the default style, styled runs in their group's style.
-/// The selection's reverse video is added over every span,
-/// coloured or not, exactly as it was over the plain row.
+/// One row as a ratatui line: the text is cut into runs of
+/// equal (highlight group, reversed) cells — unstyled gaps
+/// (the gutter prefix included) in the default style,
+/// styled runs in their group's style. REVERSED is added
+/// over a run when the whole row is the viewer's selection
+/// (`selected`), or when the run lies inside the row's
+/// text-selection overlay (`Row::reversed`, edit mode) —
+/// in both cases over whatever style the cells already
+/// carry, coloured or not.
 fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
-    let base = if selected {
-        Style::default().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::default()
-    };
-    if row.spans.is_empty() {
+    let n = row.text.chars().count();
+    if n == 0 {
+        let base = if selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
         return Line::from(Span::styled(row.text.clone(), base));
+    }
+    // Per-cell highlight group (spans are the only source;
+    // later spans win, as in `expand_tabs_styled`).
+    let mut groups: Vec<Option<Group>> = vec![None; n];
+    for &(s, e, g) in &row.spans {
+        for cell in groups.iter_mut().take(e.min(n)).skip(s) {
+            *cell = Some(g);
+        }
+    }
+    // Per-cell reversed flag: the whole-row selection, or
+    // the text-selection overlay range.
+    let mut reversed = vec![selected; n];
+    if let Some((s, e)) = row.reversed {
+        for cell in reversed.iter_mut().take(e.min(n)).skip(s) {
+            *cell = true;
+        }
     }
     // Character index → byte index into `row.text`.
     let mut byte_idx: Vec<usize> = row.text.char_indices().map(|(b, _)| b).collect();
     byte_idx.push(row.text.len());
     let text = &row.text;
-    let mut spans: Vec<Span> = Vec::with_capacity(row.spans.len() * 2 + 1);
-    let mut pos = 0usize; // in characters
-    for &(s, e, group) in &row.spans {
-        if s > pos {
-            spans.push(Span::styled(text[byte_idx[pos]..byte_idx[s]].to_string(), base));
+    let mut spans: Vec<Span> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let (g, r) = (groups[i], reversed[i]);
+        let mut j = i + 1;
+        while j < n && groups[j] == g && reversed[j] == r {
+            j += 1;
         }
-        let style = if selected {
-            theme.style(group).add_modifier(Modifier::REVERSED)
-        } else {
-            theme.style(group)
+        let mut style = match g {
+            Some(g) => theme.style(g),
+            None => Style::default(),
         };
-        spans.push(Span::styled(text[byte_idx[s]..byte_idx[e]].to_string(), style));
-        pos = e;
-    }
-    if pos < byte_idx.len() - 1 {
-        spans.push(Span::styled(text[byte_idx[pos]..].to_string(), base));
+        if r {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        spans.push(Span::styled(
+            text[byte_idx[i]..byte_idx[j]].to_string(),
+            style,
+        ));
+        i = j;
     }
     Line::from(spans)
 }
@@ -1550,6 +1605,15 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     // renders its buffer soft-wrapped (Feature 1) and its
     // other rows as before — no marker while editing.
     let view_mode = model.edit.is_none();
+    // While a text selection is active in the edit buffer,
+    // the whole-row selection reversal steps aside: the
+    // reversed cells are exactly the selected ones (each
+    // edit row's `Row::reversed` overlay), with the
+    // terminal cursor marking the active end.
+    let text_selection = model
+        .edit
+        .as_ref()
+        .is_some_and(|e| e.has_selection());
     for (i, row) in model.rows[model.scroll..end].iter().enumerate() {
         let row = if view_mode {
             with_clip_marker(row, area.width as usize)
@@ -1558,7 +1622,7 @@ fn draw(frame: &mut Frame, model: &mut Model) {
         };
         lines.push(row_line(
             &row,
-            model.scroll + i == model.selected,
+            model.scroll + i == model.selected && !text_selection,
             &model.theme,
         ));
     }
@@ -3039,6 +3103,7 @@ mod tests {
             text: text.to_string(),
             kind,
             spans: Vec::new(),
+            reversed: None,
         }
     }
 
@@ -3151,6 +3216,110 @@ mod tests {
         let line = row_line(&marked, false, &Theme::built_in());
         let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered, "abcde…");
+    }
+
+    // ----- Editing fine-tuning: Shift+arrow selection -----
+
+    fn press_shift(m: &mut Model, code: KeyCode) {
+        let quit = m.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT));
+        assert!(!quit, "shift+{code:?} must not quit");
+    }
+
+    #[test]
+    fn row_line_reverses_exactly_the_rows_selection_range() {
+        use ratatui::style::Modifier;
+
+        use crate::highlight::Group;
+
+        let mut row = plain_row("hello world", RowKind::Edit { index: 0 });
+        row.spans = vec![(0, 5, Group::Keyword)];
+        row.reversed = Some((3, 8));
+        let line = row_line(&row, false, &Theme::built_in());
+        // The keyword run is cut at the overlay boundary,
+        // and REVERSED covers exactly chars 3..8 — over
+        // the styled run and the plain run alike.
+        let runs: Vec<(&str, bool)> = line
+            .spans
+            .iter()
+            .map(|s| {
+                (
+                    s.content.as_ref(),
+                    s.style.add_modifier.contains(Modifier::REVERSED),
+                )
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                ("hel", false),
+                ("lo", true),
+                (" wo", true),
+                ("rld", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn shift_arrows_extend_typing_replaces_and_save_is_byte_exact() {
+        let (mut m, path) = temp_model("seltype", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // Select "fn" (the buffer cursor starts at (0,0)).
+        press_shift(&mut m, KeyCode::Right);
+        press_shift(&mut m, KeyCode::Right);
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.selection_range(), Some(((0, 0), (0, 2))));
+        assert!(!edit.dirty, "selecting is not a mutation");
+        // The rendered edit row carries the overlay on
+        // exactly those cells (prefix is 6 chars here).
+        let edit_row = m
+            .rows
+            .iter()
+            .find(|r| matches!(r.kind, RowKind::Edit { index: 0 }))
+            .expect("the buffer's first row renders");
+        assert_eq!(edit_row.reversed, Some((6, 8)));
+        // Typing replaces the selection.
+        press(&mut m, KeyCode::Char('F'));
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.lines[0].text, "F a() {");
+        assert!(!edit.has_selection());
+        // And the save lands byte-exact.
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"F a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
+        );
+        // Save-and-stay continues on a FRESH buffer: the
+        // selection does not survive the refresh.
+        let edit = m.edit.as_ref().expect("still editing after save");
+        assert!(!edit.has_selection());
+        assert_eq!(m.status.as_deref(), Some("saved"));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn shift_down_selects_across_lines_and_backspace_deletes_the_range() {
+        let (mut m, path) = temp_model("seldel", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // Shift+Down extends by a display row (no wrap in
+        // this harness: a display row is a line) — the
+        // selection covers line 0 and its line break.
+        press_shift(&mut m, KeyCode::Down);
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.selection_range(), Some(((0, 0), (1, 0))));
+        // Backspace removes the whole range, not one char:
+        // line 1's text becomes the buffer's first line.
+        press(&mut m, KeyCode::Backspace);
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.lines[0].text, "    x();");
+        assert!(!edit.has_selection());
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"    x();\n}\n\nfn b() {\n    y();\n}\n"
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 
     #[test]

@@ -451,6 +451,16 @@ pub struct Row {
     /// is unchanged by styling — `--dump` and the golden
     /// tests read only it.
     pub spans: Vec<LineSpan>,
+    /// The edit-mode text selection overlay: a character
+    /// range over `text` that `app::row_line` renders with
+    /// REVERSED added over whatever style each cell already
+    /// carries (the viewer's selection idiom, applied to a
+    /// range instead of a whole row). Only edit-buffer
+    /// segment rows carry it, and only while a selection is
+    /// active; it is an overlay — the buffer text and the
+    /// highlight spans are untouched by it. `None` on every
+    /// view-mode row.
+    pub reversed: Option<(usize, usize)>,
 }
 
 /// What a row is, for interaction.
@@ -555,7 +565,27 @@ fn render_line_row(
         Some(hl) => hl.line(line_no),
         None => &[],
     };
-    render_text_row(display_no, width, indent, raw, spans)
+    let (text, spans, _) = render_text_row(display_no, width, indent, raw, spans, None);
+    (text, spans)
+}
+
+/// The tab-expanded character positions of a raw character
+/// range over `text`, tabs counted from display column
+/// `start_col` (the row's prefix width) exactly as the row
+/// renderer counts them. Expanding a prefix of the text on
+/// its own gives the same count as expanding it in place —
+/// a boundary's expanded position depends only on the
+/// columns before it. A selected tab therefore covers its
+/// whole expansion.
+fn expanded_range(text: &str, range: (usize, usize), start_col: usize) -> (usize, usize) {
+    let (a, b) = range;
+    let ea = expand_tabs(&text.chars().take(a).collect::<String>(), start_col)
+        .chars()
+        .count();
+    let eb = expand_tabs(&text.chars().take(b).collect::<String>(), start_col)
+        .chars()
+        .count();
+    (ea, eb)
 }
 
 /// Render one numbered row from explicit text and spans:
@@ -566,14 +596,19 @@ fn render_line_row(
 /// rebased past the prefix. The Step 1 edit buffer renders
 /// through this: its text comes from the buffer, not the
 /// file's normalized lines, and its spans come from the
-/// span provider (see `edit::SpanProvider`).
+/// span provider (see `edit::SpanProvider`). `reversed` is
+/// the edit-mode text selection: a character range over
+/// `text` (raw, before expansion) whose cells the row
+/// carries as its `Row::reversed` overlay, re-expressed
+/// over the expanded, prefix-rebased row text.
 pub fn render_text_row(
     line_no: usize,
     width: usize,
     indent: &str,
     text: &str,
     spans: &[LineSpan],
-) -> (String, Vec<LineSpan>) {
+    reversed: Option<(usize, usize)>,
+) -> (String, Vec<LineSpan>, Option<(usize, usize)>) {
     let prefix = format!("{:>width$}   | {indent}", line_no, width = width);
     let prefix_chars = prefix.chars().count();
     let (body, spans) = expand_tabs_styled(text, spans, prefix_chars);
@@ -583,7 +618,11 @@ pub fn render_text_row(
         .into_iter()
         .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
         .collect();
-    (format!("{prefix}{body}"), spans)
+    let reversed = reversed.and_then(|range| {
+        let (ea, eb) = expanded_range(text, range, prefix_chars);
+        (ea < eb).then_some((ea + prefix_chars, eb + prefix_chars))
+    });
+    (format!("{prefix}{body}"), spans, reversed)
 }
 
 /// The soft-wrap segmentation of a tab-expanded line of
@@ -626,30 +665,41 @@ pub(crate) fn wrap_ranges(len: usize, avail: usize) -> Vec<(usize, usize)> {
 /// text itself is never altered. `term_width == 0` means
 /// the terminal width is unknown and disables wrapping —
 /// the result is the single unwrapped row, exactly as
-/// `render_text_row` returns it.
+/// `render_text_row` returns it. `reversed` (a raw
+/// character range over `text`) is the edit-mode text
+/// selection: like a span, it is sliced at the segment
+/// boundaries and carried on each row it touches, in that
+/// row's coordinates — the overlay survives the wrap.
 pub fn render_text_row_segments(
     line_no: usize,
     width: usize,
     indent: &str,
     text: &str,
     spans: &[LineSpan],
+    reversed: Option<(usize, usize)>,
     term_width: usize,
-) -> Vec<(String, Vec<LineSpan>)> {
+) -> Vec<(String, Vec<LineSpan>, Option<(usize, usize)>)> {
     let prefix = format!("{:>width$}   | {indent}", line_no, width = width);
     let prefix_chars = prefix.chars().count();
     let avail = term_width.saturating_sub(prefix_chars);
     if term_width == 0 || avail == 0 {
-        return vec![render_text_row(line_no, width, indent, text, spans)];
+        return vec![render_text_row(line_no, width, indent, text, spans, reversed)];
     }
     let (body, body_spans) = expand_tabs_styled(text, spans, prefix_chars);
     let body_chars: Vec<char> = body.chars().collect();
+    // The selection in expanded body coordinates, sliced
+    // per segment below.
+    let expanded_sel = reversed.map(|range| expanded_range(text, range, prefix_chars));
     let ranges = wrap_ranges(body_chars.len(), avail);
     if ranges.len() == 1 {
         let spans = body_spans
             .into_iter()
             .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
             .collect();
-        return vec![(format!("{prefix}{body}"), spans)];
+        let reversed = expanded_sel.and_then(|(ea, eb)| {
+            (ea < eb).then_some((ea + prefix_chars, eb + prefix_chars))
+        });
+        return vec![(format!("{prefix}{body}"), spans, reversed)];
     }
     let blank = " ".repeat(prefix_chars);
     ranges
@@ -669,7 +719,11 @@ pub fn render_text_row_segments(
                     ))
                 })
                 .collect();
-            (format!("{row_prefix}{segment}"), spans)
+            let reversed = expanded_sel.and_then(|(ea, eb)| {
+                let (s, e) = (ea.max(start), eb.min(end));
+                (s < e).then_some((s - start + prefix_chars, e - start + prefix_chars))
+            });
+            (format!("{row_prefix}{segment}"), spans, reversed)
         })
         .collect()
 }
@@ -800,6 +854,7 @@ fn build_rows(
         text: header.to_string(),
         kind: RowKind::FileHeader,
         spans: Vec::new(),
+        reversed: None,
     }];
     enum Task<'a> {
         Node(&'a Node),
@@ -861,6 +916,7 @@ fn build_rows(
                     text,
                     kind: RowKind::RootLine { line_no: n },
                     spans,
+                    reversed: None,
                 });
             }
             Task::Node(node) => {
@@ -901,6 +957,7 @@ fn build_rows(
                         Some(hl) => header_spans(roots, node, width, source_lines, hl),
                         None => Vec::new(),
                     },
+                    reversed: None,
                 });
                 if !is_expanded {
                     continue;
@@ -948,6 +1005,7 @@ fn build_rows(
                         owner: owner.head.clone(),
                     },
                     spans,
+                    reversed: None,
                 });
             }
         }
@@ -1224,6 +1282,7 @@ mod tests {
                     text: format!("edit {i}"),
                     kind: RowKind::Edit { index: i as usize },
                     spans: Vec::new(),
+                    reversed: None,
                 })
                 .collect(),
             delta,

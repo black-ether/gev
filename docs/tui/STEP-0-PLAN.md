@@ -443,3 +443,72 @@ the golden fixtures are byte-unchanged by either.
   counts: truthful/compact 14/14, arrow 13/13, comments 8/8,
   edit 14/14, edit-live 11/11, edit-renumber 13/13, create
   25/25, edit-wrap 19/19.
+
+## Addendum — 2026-12-04: Editing fine-tuning, item 1 — text selection as built
+
+The edit buffer gains standard text selection (Jojo's
+editing fine-tuning, item 1). The model is an **anchor**
+(the fixed end, a buffer line + CHAR column) plus the
+**cursor** (the active end) on `EditState`; the selection
+is the normalized range between them, and it is empty
+when the anchor is unset or sits exactly on the cursor.
+
+- **Extending.** Shift+←/→ move the active end by chars,
+  CROSSING line boundaries (the plain arrows never cross);
+  Shift+↑/↓ move it by DISPLAY rows — the same wrap-aware
+  movement as the plain keys, so a selection stretches
+  correctly across wrapped segments; Shift+Home/End extend
+  to the logical line's start/end. Selection movement is
+  not a text mutation: it never sets `dirty` and never
+  bumps the buffer version, so the live re-highlight
+  debounce is never triggered by selecting.
+- **Collapsing (pinned).** A plain ← with a selection
+  lands the cursor on the selection's START edge and moves
+  no further; a plain → lands it on the END edge. Plain
+  ↑/↓ (and Home/End) collapse-then-move: the anchor clears
+  with the cursor at its active end, and the move then
+  happens. Any plain move clears the anchor.
+- **Operations.** Typing a character replaces the
+  selection (delete the range, insert — one version bump
+  for the whole replace); Enter replaces, then splits;
+  Backspace/Delete with a selection delete the WHOLE
+  range, not one char. A multi-line range delete merges
+  the first line's head with the last line's tail, and the
+  merged line takes the LAST line's ending — the buffer's
+  usual join rule, so a CRLF/LF-mixed buffer keeps the
+  ending that followed the tail.
+- **Rendering.** The selection is an overlay: each edit
+  segment row carries its slice of the range as
+  `Row::reversed` (raw char range → tab-expanded, sliced
+  at wrap boundaries like the highlight spans), and
+  `row_line` adds REVERSED over exactly those cells,
+  whatever group style they already carry. Buffer text
+  and highlight spans are untouched. While a selection is
+  active, the whole-row reversal of the cursor's row
+  steps aside — the reversed cells are exactly the
+  selected ones, with the terminal cursor at the active
+  end. Entering edit mode starts with no selection; a
+  save's buffer refresh clears it (the fresh `EditState`
+  has no anchor), as does Esc/discard. The mouse stays
+  ignored while editing. Create sessions behave
+  identically (same `EditState`).
+- **Bars.** TUI suite 165/165 (151 existing + 14 new:
+  extension within/across lines, extension across a wrap,
+  Home/End extension, type-to-replace single- and
+  multi-line with the merged-ending check, whole-range
+  Backspace/Delete, the pinned collapse rules, overlay
+  ranges on rendered rows incl. across a wrap, a
+  `row_line` run-level check, and two app-level flows —
+  Shift+arrows through real key handling with a byte-exact
+  save, and a selection surviving nothing across a save).
+  Main package 233/233, golden fixtures byte-unchanged.
+  New PTY smoke `pty_edit_select_smoke.py`: 23/23 — real
+  xterm Shift+arrow sequences select chars (pyte cells
+  reversed on exactly the selected chars, neighbours and
+  other rows plain), typing replaces, Ctrl+S is byte-exact;
+  then a Shift+Down + Shift+End multi-line selection is
+  Backspace-deleted and saved byte-exact. All pre-existing
+  PTY smokes re-run green at their established counts
+  (truthful/compact 14, arrow 13, comments 8, edit 14,
+  edit-live 11, edit-renumber 13, create 25, edit-wrap 19,
+  clip-marker 13).

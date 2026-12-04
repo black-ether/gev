@@ -17,6 +17,16 @@
 //! over the spliced text (never the fragment alone), and
 //! serves the buffer's spans sliced out by line offset,
 //! refreshed on a debounce after the last edit.
+//!
+//! Editing fine-tuning (2026-12-04) adds text selection:
+//! an anchor (the fixed end) plus the cursor (the active
+//! end), extended by Shift+arrows / Shift+Home / Shift+End
+//! and consumed by typing, Enter, Backspace and Delete.
+//! Selection is state, not text — moving it never dirties
+//! the buffer or bumps the highlight version — and it
+//! renders as a REVERSED overlay on the segment rows (see
+//! `model::Row::reversed`), buffer text and highlight
+//! spans untouched.
 
 use std::time::{Duration, Instant};
 
@@ -61,6 +71,13 @@ pub struct EditState {
     pub cursor_line: usize,
     /// Cursor column, as a CHAR index into the line's text.
     pub cursor_col: usize,
+    /// The text selection's fixed end, as (buffer line,
+    /// CHAR column); the cursor is the active end. `None`,
+    /// or an anchor equal to the cursor, means no active
+    /// selection. Set by the first Shift+move, cleared by
+    /// any plain move or text mutation (the operations
+    /// that consume a selection clear it themselves).
+    anchor: Option<(usize, usize)>,
     pub dirty: bool,
     /// Bump count of text mutations (insert / split /
     /// backspace / delete that actually changed text).
@@ -109,6 +126,7 @@ impl EditState {
             lines,
             cursor_line,
             cursor_col,
+            anchor: None,
             dirty: false,
             version: 0,
             pending: None,
@@ -169,7 +187,126 @@ impl EditState {
         }
     }
 
+    // ----- Text selection (editing fine-tuning) -----
+
+    fn cursor_pos(&self) -> (usize, usize) {
+        (self.cursor_line, self.cursor_col)
+    }
+
+    /// The active selection as a normalized (start, end)
+    /// pair of (buffer line, CHAR column) positions, start
+    /// before end in buffer order; the range covers the
+    /// chars from start up to (not including) end. `None`
+    /// when there is no anchor or the anchor sits exactly
+    /// on the cursor (an empty selection selects nothing).
+    pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.anchor?;
+        let cursor = self.cursor_pos();
+        if anchor == cursor {
+            return None;
+        }
+        Some(if anchor < cursor {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        })
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
+    }
+
+    /// Pin the anchor at the cursor if none is set (the
+    /// first Shift+move of a selection gesture).
+    fn anchor_here(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor_pos());
+        }
+    }
+
+    /// Delete the chars of the normalized range
+    /// [start, end): the surviving line is the head of
+    /// start's line joined to the tail of end's line, and
+    /// it takes END's line ending — the ending that
+    /// followed the tail, the same rule a join follows
+    /// (the merged line terminates with the last line's
+    /// ending). The cursor lands on start. Dirty/version
+    /// bookkeeping is the caller's job: the public
+    /// operations fold the deletion into their own single
+    /// bump.
+    fn delete_range(&mut self, start: (usize, usize), end: (usize, usize)) {
+        let head: String = self.lines[start.0]
+            .text
+            .chars()
+            .take(start.1)
+            .collect();
+        let tail: String = self.lines[end.0]
+            .text
+            .chars()
+            .skip(end.1)
+            .collect();
+        let ending = self.lines[end.0].ending;
+        let merged = BufLine {
+            text: format!("{head}{tail}"),
+            ending,
+        };
+        self.lines.splice(start.0..=end.0, [merged]);
+        self.cursor_line = start.0;
+        self.cursor_col = start.1;
+    }
+
+    /// Delete the active selection, if any: the whole
+    /// range goes (not one char), the anchor clears, and
+    /// the deletion counts as one text mutation.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        self.anchor = None;
+        self.delete_range(start, end);
+        self.dirty = true;
+        self.version += 1;
+        true
+    }
+
+    /// Consume the active selection ahead of a text
+    /// mutation (typing, Enter): the range is deleted and
+    /// the anchor cleared, WITHOUT dirty/version
+    /// bookkeeping — the mutation that follows makes its
+    /// own single bump, so a replace counts once.
+    fn consume_selection(&mut self) {
+        if let Some((start, end)) = self.selection_range() {
+            self.anchor = None;
+            self.delete_range(start, end);
+        } else {
+            self.anchor = None;
+        }
+    }
+
+    /// The selected CHAR range on buffer line `index`, in
+    /// raw line coordinates (before tab expansion), when
+    /// the selection covers part of that line: the whole
+    /// line for a line strictly inside the range, the
+    /// partial range on the boundary lines. An empty
+    /// covered line (a blank line inside a multi-line
+    /// selection) yields `None` — it has no cells to mark.
+    fn line_selection(&self, index: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.selection_range()?;
+        if index < start.0 || index > end.0 {
+            return None;
+        }
+        let a = if index == start.0 { start.1 } else { 0 };
+        let b = if index == end.0 {
+            end.1
+        } else {
+            self.char_len(index)
+        };
+        (a < b).then_some((a, b))
+    }
+
     pub fn insert_char(&mut self, c: char) {
+        // Typing replaces the selection, if any.
+        self.consume_selection();
         let line = &mut self.lines[self.cursor_line];
         let byte = line
             .text
@@ -189,6 +326,8 @@ impl EditState {
     /// `new_ending()`; the tail part gets `None` if E was
     /// `None`, otherwise `new_ending()`.
     pub fn split(&mut self) {
+        // Enter replaces the selection, if any, then splits.
+        self.consume_selection();
         let at = self.cursor_line;
         let e = self.lines[at].ending;
         let new_ending = self.new_ending_at(at);
@@ -221,6 +360,11 @@ impl EditState {
     }
 
     pub fn backspace(&mut self) {
+        // With a selection, Backspace deletes the whole
+        // range, not one char.
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor_col > 0 {
             let line = &mut self.lines[self.cursor_line];
             let byte = line
@@ -248,6 +392,11 @@ impl EditState {
     }
 
     pub fn delete_forward(&mut self) {
+        // With a selection, Delete removes the whole
+        // range, not one char.
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor_col < self.char_len(self.cursor_line) {
             let line = &mut self.lines[self.cursor_line];
             let byte = line
@@ -271,14 +420,63 @@ impl EditState {
         }
     }
 
+    /// ←: with an active selection, collapse it to its
+    /// START edge (the cursor lands there, no further
+    /// movement); otherwise step one char left, as before
+    /// (no wrap onto the line above). Any anchor is
+    /// cleared either way.
     pub fn move_left(&mut self) {
+        if let Some((start, _)) = self.selection_range() {
+            self.anchor = None;
+            self.cursor_line = start.0;
+            self.cursor_col = start.1;
+            return;
+        }
+        self.anchor = None;
         self.cursor_col = self.cursor_col.saturating_sub(1);
     }
 
+    /// →: with an active selection, collapse it to its
+    /// END edge; otherwise step one char right (no wrap
+    /// onto the next line). Any anchor is cleared.
     pub fn move_right(&mut self) {
+        if let Some((_, end)) = self.selection_range() {
+            self.anchor = None;
+            self.cursor_line = end.0;
+            self.cursor_col = end.1;
+            return;
+        }
+        self.anchor = None;
         let len = self.char_len(self.cursor_line);
         if self.cursor_col < len {
             self.cursor_col += 1;
+        }
+    }
+
+    /// Shift+←: extend the selection one char left,
+    /// CROSSING line boundaries (at a line's start, onto
+    /// the end of the line above) — unlike the plain move,
+    /// which never crosses. Selection movement is not a
+    /// text mutation: no dirty, no version bump.
+    pub fn move_left_extend(&mut self) {
+        self.anchor_here();
+        if self.cursor_col > 0 {
+            self.cursor_col -= 1;
+        } else if self.cursor_line > 0 {
+            self.cursor_line -= 1;
+            self.cursor_col = self.char_len(self.cursor_line);
+        }
+    }
+
+    /// Shift+→: extend one char right, crossing onto the
+    /// next line's start at a line end.
+    pub fn move_right_extend(&mut self) {
+        self.anchor_here();
+        if self.cursor_col < self.char_len(self.cursor_line) {
+            self.cursor_col += 1;
+        } else if self.cursor_line + 1 < self.lines.len() {
+            self.cursor_line += 1;
+            self.cursor_col = 0;
         }
     }
 
@@ -289,13 +487,32 @@ impl EditState {
     /// clamped by a shorter target segment). With no wrap layout (the
     /// terminal width is unknown), or when nothing wraps,
     /// the segments are the lines themselves and this is
-    /// exactly the logical-line move it always was.
+    /// exactly the logical-line move it always was. An
+    /// active selection COLLAPSES first (the anchor
+    /// clears, the cursor stays at its active end) and
+    /// the move then happens — collapse-then-move.
     pub fn move_up(&mut self) {
+        self.anchor = None;
         self.move_display_row(-1);
     }
 
     /// ↓: one display row down, as `move_up`.
     pub fn move_down(&mut self) {
+        self.anchor = None;
+        self.move_display_row(1);
+    }
+
+    /// Shift+↑ / Shift+↓: extend the selection by one
+    /// display row — the same wrap-aware movement as the
+    /// plain keys, so a selection stretches correctly
+    /// across wrapped segments.
+    pub fn move_up_extend(&mut self) {
+        self.anchor_here();
+        self.move_display_row(-1);
+    }
+
+    pub fn move_down_extend(&mut self) {
+        self.anchor_here();
         self.move_display_row(1);
     }
 
@@ -354,11 +571,28 @@ impl EditState {
         }
     }
 
+    /// Home / End: collapse any selection (the anchor
+    /// clears), then jump to the logical line's start /
+    /// end, as before.
     pub fn home(&mut self) {
+        self.anchor = None;
         self.cursor_col = 0;
     }
 
     pub fn end(&mut self) {
+        self.anchor = None;
+        self.cursor_col = self.char_len(self.cursor_line);
+    }
+
+    /// Shift+Home / Shift+End: extend the selection to
+    /// the logical line's start / end.
+    pub fn home_extend(&mut self) {
+        self.anchor_here();
+        self.cursor_col = 0;
+    }
+
+    pub fn end_extend(&mut self) {
+        self.anchor_here();
         self.cursor_col = self.char_len(self.cursor_line);
     }
 
@@ -468,7 +702,11 @@ impl EditState {
     /// row carries the line's `RowKind::Edit` index, so the
     /// block's rows are the buffer's display rows in order.
     /// Display-only: the buffer lines themselves never
-    /// change, and a save writes them byte-exact.
+    /// change, and a save writes them byte-exact. Each
+    /// segment row also carries the text selection's
+    /// overlay range for its slice of the line
+    /// (`Row::reversed`), so a selection renders across
+    /// wrapped segments and multiple lines.
     pub fn render_block(&self, width: usize, provider: &SpanProvider) -> Vec<Row> {
         let mut rows = Vec::with_capacity(self.lines.len());
         for (index, line) in self.lines.iter().enumerate() {
@@ -478,12 +716,14 @@ impl EditState {
                 &self.indent_for(index),
                 &line.text,
                 provider.spans_for(index),
+                self.line_selection(index),
                 self.layout_term,
             );
-            rows.extend(segments.into_iter().map(|(text, spans)| Row {
+            rows.extend(segments.into_iter().map(|(text, spans, reversed)| Row {
                 text,
                 kind: RowKind::Edit { index },
                 spans,
+                reversed,
             }));
         }
         rows
@@ -1185,6 +1425,293 @@ mod tests {
                 row.spans
             );
         }
+    }
+
+    // ----- Editing fine-tuning: text selection -----
+
+    #[test]
+    fn selection_extends_by_char_within_and_across_lines() {
+        let mut e = buf(
+            &[("abc", Ending::Lf), ("de", Ending::Lf)],
+            None,
+        );
+        e.cursor_col = 1;
+        // Within the line.
+        e.move_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (0, 2))));
+        e.move_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (0, 3))));
+        // Across the boundary: Shift+→ at a line end lands
+        // on the next line's start (the plain move never
+        // crosses).
+        e.move_right_extend();
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 0));
+        assert_eq!(e.selection_range(), Some(((0, 1), (1, 0))));
+        e.move_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (1, 1))));
+        // Back left across the boundary: Shift+← at a
+        // line's start lands on the previous line's end.
+        e.move_left_extend();
+        e.move_left_extend();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 3));
+        // Shrinking back onto the anchor empties the
+        // selection (the anchor itself is kept).
+        e.move_left_extend();
+        e.move_left_extend();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 1));
+        assert_eq!(e.selection_range(), None);
+        assert!(!e.has_selection());
+        // Selection movement is not a text mutation.
+        assert!(!e.dirty);
+        assert_eq!(e.version, 0);
+    }
+
+    #[test]
+    fn selection_extends_by_display_rows_across_a_wrap() {
+        // One 25-char line, segments 10/10/5 (wrap_buf's
+        // layout): Shift+↓ stretches the selection segment
+        // by segment, at the same segment offset.
+        let mut e = wrap_buf(&["abcdefghijklmnopqrstuvwxy", "ab"], 16);
+        e.cursor_col = 3;
+        e.move_down_extend();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 13));
+        assert_eq!(e.selection_range(), Some(((0, 3), (0, 13))));
+        e.move_down_extend();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 23));
+        assert_eq!(e.selection_range(), Some(((0, 3), (0, 23))));
+        // Off the last segment, onto the next line.
+        e.move_down_extend();
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 2));
+        assert_eq!(e.selection_range(), Some(((0, 3), (1, 2))));
+        assert!(!e.dirty);
+        assert_eq!(e.version, 0);
+    }
+
+    #[test]
+    fn selection_home_end_extend_to_the_logical_lines_edges() {
+        let mut e = buf(&[("hello", Ending::Lf)], None);
+        e.cursor_col = 2;
+        e.end_extend();
+        assert_eq!(e.selection_range(), Some(((0, 2), (0, 5))));
+        e.home_extend();
+        // The anchor is still at 2; the cursor crossed it,
+        // so the normalized range flips.
+        assert_eq!(e.selection_range(), Some(((0, 0), (0, 2))));
+        assert!(!e.dirty);
+    }
+
+    #[test]
+    fn typing_replaces_a_single_line_selection_as_one_mutation() {
+        let mut e = buf(&[("hello", Ending::Lf)], None);
+        e.cursor_col = 1;
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (0, 4)))); // "ell"
+        let version = e.version;
+        e.insert_char('a');
+        assert_eq!(texts(&e), vec!["hao"]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 2));
+        assert!(!e.has_selection());
+        assert!(e.dirty);
+        assert_eq!(e.version, version + 1, "a replace counts once");
+    }
+
+    #[test]
+    fn typing_replaces_a_multi_line_selection_and_the_merged_line_takes_the_last_lines_ending() {
+        // CRLF / LF / None mixed buffer: the range delete
+        // merges the first line's head with the last
+        // line's tail, and the merged line terminates with
+        // the LAST line's ending (None here).
+        let mut e = buf(
+            &[
+                ("ab", Ending::CrLf),
+                ("cd", Ending::Lf),
+                ("ef", Ending::None),
+            ],
+            None,
+        );
+        e.cursor_col = 1;
+        e.end_extend(); // (0,1)..(0,2)
+        e.move_right_extend(); // cross to (1,0)
+        e.end_extend(); // (1,2)
+        e.move_right_extend(); // cross to (2,0)
+        e.move_right_extend(); // (2,1)
+        assert_eq!(e.selection_range(), Some(((0, 1), (2, 1))));
+        e.insert_char('X');
+        assert_eq!(texts(&e), vec!["aXf"]);
+        assert_eq!(endings(&e), vec![Ending::None]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 2));
+        assert!(e.dirty);
+    }
+
+    #[test]
+    fn range_delete_merges_head_and_tail_with_the_last_lines_ending() {
+        // The merged-line ending rule on its own: an LF
+        // head line and a CRLF tail line merge into a line
+        // ending CRLF.
+        let mut e = buf(
+            &[("ab", Ending::Lf), ("cd", Ending::CrLf)],
+            None,
+        );
+        e.cursor_col = 1;
+        e.move_right_extend(); // (0,2)
+        e.move_right_extend(); // cross to (1,0)
+        e.move_right_extend(); // (1,1)
+        assert_eq!(e.selection_range(), Some(((0, 1), (1, 1))));
+        assert!(e.delete_selection());
+        assert_eq!(texts(&e), vec!["ad"]);
+        assert_eq!(endings(&e), vec![Ending::CrLf]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 1));
+        assert!(e.dirty);
+        // No selection left: a second delete is a no-op.
+        assert!(!e.delete_selection());
+        assert_eq!(texts(&e), vec!["ad"]);
+    }
+
+    #[test]
+    fn enter_replaces_the_selection_then_splits() {
+        let mut e = buf(&[("hello", Ending::Lf)], None);
+        e.cursor_col = 1;
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right_extend();
+        e.split();
+        assert_eq!(texts(&e), vec!["h", "o"]);
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 0));
+        assert!(!e.has_selection());
+        assert!(e.dirty);
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_the_whole_range_not_one_char() {
+        let mut e = buf(
+            &[("abc", Ending::Lf), ("def", Ending::Lf)],
+            None,
+        );
+        // Select (0,1)..(1,2) — "bc\nde" — and Backspace.
+        e.cursor_col = 1;
+        e.end_extend();
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (1, 2))));
+        e.backspace();
+        assert_eq!(texts(&e), vec!["af"]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 1));
+        // Select the rest and Delete: same whole-range rule.
+        e.end_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (0, 2))));
+        e.delete_forward();
+        assert_eq!(texts(&e), vec!["a"]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 1));
+    }
+
+    #[test]
+    fn plain_arrows_collapse_the_selection_to_the_nearest_edge() {
+        let mut e = buf(
+            &[("abcde", Ending::Lf), ("fghij", Ending::Lf)],
+            None,
+        );
+        // Extended rightward (anchor at the left): ←
+        // collapses to the START edge without moving on.
+        e.cursor_col = 1;
+        e.move_right_extend();
+        e.move_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (0, 3))));
+        e.move_left();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 1));
+        assert!(!e.has_selection());
+        // → collapses to the END edge.
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 3));
+        assert!(!e.has_selection());
+        // Extended leftward (anchor at the right): the
+        // edges are the same — ← to the start, → to the end.
+        e.move_left_extend();
+        e.move_left_extend();
+        assert_eq!(e.selection_range(), Some(((0, 1), (0, 3))));
+        e.move_left();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 1));
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 3));
+        // ↑ collapses (cursor stays at the active end)
+        // and THEN moves: from line 1 the cursor lands on
+        // line 0, selection gone.
+        e.cursor_line = 1;
+        e.cursor_col = 2;
+        e.move_left_extend();
+        assert_eq!(e.selection_range(), Some(((1, 1), (1, 2))));
+        e.move_up();
+        assert_eq!(e.cursor_line, 0);
+        assert!(!e.has_selection());
+        // Home collapses and jumps to the line start.
+        e.cursor_line = 1;
+        e.cursor_col = 3;
+        e.move_left_extend();
+        e.home();
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 0));
+        assert!(!e.has_selection());
+        assert!(!e.dirty, "collapses are movement, not mutation");
+        assert_eq!(e.version, 0);
+    }
+
+    #[test]
+    fn render_block_marks_exactly_the_selected_cells() {
+        // No wrap layout: rows are the plain numbered rows
+        // (gutter width 1; the prefix is the number, the
+        // marker slot, ` | `, and the line's indent).
+        let mut e = buf(
+            &[("hello", Ending::Lf), ("world", Ending::Lf)],
+            None,
+        );
+        let provider = SpanProvider::new(None, 1, 2);
+        // Nothing selected: no overlay anywhere.
+        let rows = e.render_block(1, &provider);
+        assert!(rows.iter().all(|r| r.reversed.is_none()));
+        // Select (0,2)..(1,3): line 0 is marked from char
+        // 2 to its end, line 1 from its start to char 3 —
+        // in row coordinates (prefix 6 + raw char offsets).
+        e.cursor_col = 2;
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right_extend(); // cross to (1,0)
+        e.move_right_extend();
+        e.move_right_extend();
+        e.move_right_extend(); // (1,3)
+        assert_eq!(e.selection_range(), Some(((0, 2), (1, 3))));
+        let rows = e.render_block(1, &provider);
+        // Line 0's prefix is 6 ("1   | ", header indent);
+        // line 1's is 8 (the body indent adds two spaces).
+        assert_eq!(rows[0].reversed, Some((6 + 2, 6 + 5)));
+        assert_eq!(rows[1].reversed, Some((8, 8 + 3)));
+        // The overlay never touches the row text.
+        assert_eq!(rows[0].text, "1   | hello");
+        assert_eq!(rows[1].text, "2   |   world");
+    }
+
+    #[test]
+    fn selection_overlay_is_sliced_across_a_wrap() {
+        // 25-char line, segments 10/10/5, prefix 6: select
+        // chars [5, 22) — the overlay covers the tail of
+        // segment 0, all of segment 1, and the head of
+        // segment 2, each in that row's coordinates.
+        let mut e = wrap_buf(&["abcdefghijklmnopqrstuvwxy"], 16);
+        e.cursor_col = 5;
+        for _ in 0..17 {
+            e.move_right_extend();
+        }
+        assert_eq!(e.selection_range(), Some(((0, 5), (0, 22))));
+        let rows = wrap_rows(&e);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].reversed, Some((6 + 5, 6 + 10)));
+        assert_eq!(rows[1].reversed, Some((6, 6 + 10)));
+        assert_eq!(rows[2].reversed, Some((6, 6 + 2)));
     }
 
     // ----- Step 1.5 Feature 1: the live span provider -----
