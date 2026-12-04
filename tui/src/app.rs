@@ -32,8 +32,9 @@ use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
 use rrg::model::FileOutline;
 
+use crate::edit::{BufLine, EditState, Pending, SpanProvider, EDIT_HINT};
 use crate::highlight::{self, FileHighlights};
-use crate::model::{self, Node, Path, Row, RowKind};
+use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::RawFile;
 use crate::theme::{LoadedTheme, Theme};
@@ -77,6 +78,22 @@ pub struct Model {
     /// unaffected. Set at startup by `--compact`, toggled
     /// live by the `c` key.
     pub compact: bool,
+    /// The Step 1 edit buffer, when edit mode is active.
+    pub edit: Option<EditState>,
+    /// A status line rendered below the rows (the edit-mode
+    /// hint, a discard prompt, an entry refusal notice).
+    pub status: Option<String>,
+    /// The file was found non-writable at edit entry: the
+    /// header carries the `[read-only]` badge and edit mode
+    /// is refused.
+    pub read_only: bool,
+    /// The outline's tree-verification warning, stored (not
+    /// just baked into the header) so `refresh_header` can
+    /// rebuild the header with it.
+    pub tree_warning: Option<String>,
+    /// While editing: the terminal cursor's (row index,
+    /// display column), recomputed on every rebuild.
+    pub cursor_pos: Option<(usize, u16)>,
     /// The current visible rows (rebuilt whenever fold state
     /// changes — the single source of truth is tree + fold state).
     pub rows: Vec<Row>,
@@ -130,6 +147,7 @@ impl Model {
         if theme_invalid {
             header.push_str("  [theme: invalid, using defaults]");
         }
+        let stored_tree_warning = tree_warning;
         let expanded = HashSet::new();
         // Verification is advisory (see `outline::finish`): a
         // warning only badges the header; the tree is built and
@@ -159,6 +177,11 @@ impl Model {
             highlights,
             theme,
             theme_invalid,
+            edit: None,
+            status: None,
+            read_only: false,
+            tree_warning: stored_tree_warning,
+            cursor_pos: None,
             expanded,
             compact,
             rows,
@@ -175,13 +198,43 @@ impl Model {
         ((self.term_size.1 as u32 * 4 / 5) as u16).max(1)
     }
 
-    /// The viewport height the content currently wants.
+    /// The viewport height the content currently wants:
+    /// the rows, plus one line when a status line is present
+    /// (it renders below the rows).
     pub fn desired_height(&self) -> u16 {
-        (self.rows.len() as u16).min(self.cap()).max(1)
+        let extra = if self.status.is_some() { 1 } else { 0 };
+        ((self.rows.len() + extra) as u16).min(self.cap()).max(1)
+    }
+
+    /// Rebuild the header text from the outline plus the
+    /// current badges (tree warning, invalid theme,
+    /// `[read-only]`).
+    fn refresh_header(&mut self) {
+        let mut header = model::header_line(&self.outline, self.tree_warning.as_deref());
+        if self.theme_invalid {
+            header.push_str("  [theme: invalid, using defaults]");
+        }
+        if self.read_only {
+            header.push_str("  [read-only]");
+        }
+        self.header = header;
     }
 
     fn rebuild(&mut self) {
-        self.rows = model::visible_rows_mode(
+        let width = self.lines.len().to_string().len();
+        let edit_rows = self.edit.as_ref().map(|edit| {
+            let provider = SpanProvider::new(
+                self.highlights.as_ref(),
+                edit.start_line,
+                edit.orig_range.1 - edit.orig_range.0 + 1,
+            );
+            EditRows {
+                path: edit.path.clone(),
+                range: edit.orig_range,
+                rows: edit.render_block(width, &provider),
+            }
+        });
+        self.rows = model::visible_rows_full(
             &self.header,
             &self.outline.sections,
             &self.nodes,
@@ -189,9 +242,26 @@ impl Model {
             &self.expanded,
             self.compact,
             self.highlights.as_ref(),
+            edit_rows.as_ref(),
         );
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
+        }
+        match &self.edit {
+            Some(edit) => {
+                // Selection and the terminal cursor follow
+                // the buffer cursor's line.
+                if let Some(i) = self
+                    .rows
+                    .iter()
+                    .position(|r| r.kind == (RowKind::Edit { index: edit.cursor_line }))
+                {
+                    self.selected = i;
+                }
+                let col = edit.cursor_display_col(width);
+                self.cursor_pos = Some((self.selected, col as u16));
+            }
+            None => self.cursor_pos = None,
         }
         self.clamp_scroll();
     }
@@ -321,6 +391,9 @@ impl Model {
             // A root line row has no owner section: → is a no-op.
             RowKind::RootLine { .. } => return,
             RowKind::FileHeader => return,
+            // Edit rows only exist in edit mode, where the
+            // fold keys never reach here.
+            RowKind::Edit { .. } => return,
         };
         let Some(node) = find_node(&self.nodes, &target) else {
             return;
@@ -392,6 +465,7 @@ impl Model {
             // A root line row has no owner section: ← is a no-op.
             RowKind::RootLine { .. } => {}
             RowKind::FileHeader => {}
+            RowKind::Edit { .. } => {}
         }
     }
 
@@ -400,7 +474,251 @@ impl Model {
         self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
     }
 
+    /// Enter (view mode): open the selected row's section
+    /// for editing in place. Resolution: a section title →
+    /// that section (cursor at its start); a body line → its
+    /// owner section, cursor on that line; a root gap line →
+    /// the top-level section above the gap (trailing
+    /// ownership), cursor on the gap line; the file-start
+    /// gap and the file header do nothing.
+    fn enter_edit(&mut self) {
+        let (path, entry_line): (Path, Option<usize>) = match &self.rows[self.selected].kind {
+            RowKind::Section { head, .. } => (head.clone(), None),
+            RowKind::Body { owner, line_no } => (owner.clone(), Some(*line_no)),
+            RowKind::RootLine { line_no } => {
+                let line_no = *line_no;
+                let mut best: Option<(usize, Path)> = None;
+                for node in &self.nodes {
+                    let s = model::section_at(&self.outline.sections, &node.head);
+                    if s.end_line < line_no
+                        && best.as_ref().is_none_or(|(end, _)| s.end_line > *end)
+                    {
+                        best = Some((s.end_line, node.head.clone()));
+                    }
+                }
+                match best {
+                    Some((_, p)) => (p, Some(line_no)),
+                    None => return,
+                }
+            }
+            RowKind::FileHeader | RowKind::Edit { .. } => return,
+        };
+        let Some(node) = find_node(&self.nodes, &path) else {
+            return;
+        };
+        let (target, depth) = (node.target.clone(), node.depth);
+        let section = model::section_at(&self.outline.sections, &target);
+        let (start_line, end_line) = (section.start_line, section.end_line);
+
+        // The buffer extends over the section's trailing
+        // blank gap: blank lines after `end_line`, up to
+        // (not including) the next section's start anywhere
+        // in the tree.
+        let mut start_lines = std::collections::HashSet::new();
+        let mut stack: Vec<&rrg::model::Section> = self.outline.sections.iter().collect();
+        while let Some(s) = stack.pop() {
+            start_lines.insert(s.start_line);
+            stack.extend(s.children.iter());
+        }
+        let mut gap_end = end_line;
+        while gap_end < self.lines.len()
+            && rrg::rules::is_blank(&self.lines[gap_end])
+            && !start_lines.contains(&(gap_end + 1))
+        {
+            gap_end += 1;
+        }
+
+        // Gates, in order: file backing, then writability.
+        let Some(raw) = self.raw.as_ref() else {
+            self.status =
+                Some("editing unavailable: this view has no file backing".to_string());
+            return;
+        };
+        let writable = match std::fs::metadata(&self.path) {
+            Ok(meta) if !meta.permissions().readonly() => {
+                // A probe only: open for writing and drop the
+                // handle immediately — never truncate.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.path)
+                    .is_ok()
+            }
+            _ => false,
+        };
+        if !writable {
+            self.read_only = true;
+            self.refresh_header();
+            self.status = Some("editing unavailable: file is read-only".to_string());
+            self.rebuild();
+            return;
+        }
+
+        self.expanded.insert(path.clone());
+        let lines: Vec<BufLine> = raw.lines[start_line - 1..gap_end]
+            .iter()
+            .map(|l| BufLine {
+                text: l.text.clone(),
+                ending: l.ending,
+            })
+            .collect();
+        let cursor_line = entry_line.map(|n| n - start_line).unwrap_or(0);
+        let dominant = raw.dominant_ending();
+        let above_ending = if start_line > 1 {
+            Some(raw.lines[start_line - 2].ending)
+        } else {
+            None
+        };
+        self.edit = Some(EditState::new(
+            path,
+            start_line,
+            (start_line, gap_end),
+            lines,
+            cursor_line,
+            0,
+            depth,
+            dominant,
+            above_ending,
+        ));
+        self.status = Some(EDIT_HINT.to_string());
+        self.rebuild();
+        self.ensure_selected_visible();
+    }
+
+    /// Leave edit mode, dropping the buffer; the selection
+    /// lands on the edited section's header row if present.
+    fn exit_edit(&mut self) {
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        let path = edit.path.clone();
+        self.status = None;
+        self.cursor_pos = None;
+        self.rebuild();
+        if let Some(i) = self.rows.iter().position(
+            |r| matches!(&r.kind, RowKind::Section { head, .. } if *head == path),
+        ) {
+            self.selected = i;
+        }
+        self.ensure_selected_visible();
+    }
+
+    /// Esc (and Ctrl+C) inside edit mode: ask before
+    /// discarding a dirty buffer; a clean buffer exits at
+    /// once.
+    fn esc_edit(&mut self) {
+        let dirty = self.edit.as_ref().is_some_and(|e| e.dirty);
+        if dirty {
+            if let Some(edit) = &mut self.edit {
+                edit.pending = Some(Pending::Discard);
+            }
+            self.status =
+                Some("Discard unsaved changes? y = discard · n/Esc = keep editing".to_string());
+        } else {
+            self.exit_edit();
+        }
+    }
+
+    fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
+        // A pending discard confirmation swallows all keys.
+        if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Discard)) {
+            match key.code {
+                KeyCode::Char('y') => self.exit_edit(),
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    if let Some(edit) = &mut self.edit {
+                        edit.pending = None;
+                    }
+                    self.status = Some(EDIT_HINT.to_string());
+                }
+                _ => {}
+            }
+            return false;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => self.esc_edit(),
+            KeyCode::Char('c') if ctrl => self.esc_edit(),
+            // Saving is wired in Stage 3: a deliberate no-op here.
+            KeyCode::Char('s') if ctrl => {}
+            KeyCode::Enter => {
+                if let Some(edit) = &mut self.edit {
+                    edit.split();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Backspace => {
+                if let Some(edit) = &mut self.edit {
+                    edit.backspace();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Delete => {
+                if let Some(edit) = &mut self.edit {
+                    edit.delete_forward();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Left => {
+                if let Some(edit) = &mut self.edit {
+                    edit.move_left();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Right => {
+                if let Some(edit) = &mut self.edit {
+                    edit.move_right();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Up => {
+                if let Some(edit) = &mut self.edit {
+                    edit.move_up();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Down => {
+                if let Some(edit) = &mut self.edit {
+                    edit.move_down();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Home => {
+                if let Some(edit) = &mut self.edit {
+                    edit.home();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::End => {
+                if let Some(edit) = &mut self.edit {
+                    edit.end();
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                if let Some(edit) = &mut self.edit {
+                    edit.insert_char(c);
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.edit.is_some() {
+            return self.handle_edit_key(key);
+        }
         match key.code {
             KeyCode::Char('q') => return true,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -413,7 +731,7 @@ impl Model {
             KeyCode::PageDown => self.page(1),
             KeyCode::Char('g') => self.select_first(),
             KeyCode::Char('G') => self.select_last(),
-            KeyCode::Enter => self.expand_selected(),
+            KeyCode::Enter => self.enter_edit(),
             KeyCode::Right => self.expand_deeper(),
             KeyCode::Left => self.collapse_selected(),
             _ => {}
@@ -425,6 +743,9 @@ impl Model {
         match m.kind {
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
+            // While editing, clicks are ignored (the wheel
+            // above still scrolls).
+            MouseEventKind::Down(MouseButton::Left) if self.edit.is_some() => {}
             MouseEventKind::Down(MouseButton::Left) => {
                 let area = self.area;
                 if m.column < area.x
@@ -521,9 +842,12 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     model.area = area;
     model.clamp_scroll();
-    let h = area.height as usize;
+    // The status line (when present) takes the region's
+    // last line; the rows get the rest.
+    let status_h = if model.status.is_some() { 1 } else { 0 };
+    let h = (area.height as usize).saturating_sub(status_h);
     let end = (model.scroll + h).min(model.rows.len());
-    let mut lines: Vec<Line> = Vec::with_capacity(end - model.scroll);
+    let mut lines: Vec<Line> = Vec::with_capacity(end - model.scroll + status_h);
     for (i, row) in model.rows[model.scroll..end].iter().enumerate() {
         lines.push(row_line(
             row,
@@ -531,7 +855,29 @@ fn draw(frame: &mut Frame, model: &mut Model) {
             &model.theme,
         ));
     }
+    if let Some(status) = &model.status {
+        let pending = model
+            .edit
+            .as_ref()
+            .is_some_and(|e| e.pending.is_some());
+        let style = if pending {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(status.clone(), style)));
+    }
     frame.render_widget(Paragraph::new(lines), area);
+    // While editing, show the terminal cursor at the buffer
+    // cursor when its row is inside the visible window.
+    if let Some((row, col)) = model.cursor_pos {
+        if row >= model.scroll && row < end {
+            frame.set_cursor_position((
+                area.x.saturating_add(col),
+                area.y + (row - model.scroll) as u16,
+            ));
+        }
+    }
 }
 
 /// Scroll the whole terminal up by `n` lines (content moves into
@@ -1008,9 +1354,30 @@ mod tests {
         Model::new(finish(outline, lines))
     }
 
+    /// A model over a REAL temp file (Step 1 entry needs a
+    /// file backing: `raw` facts plus a writable path).
+    /// Returns the model and the file's path (the caller
+    /// cleans it up).
+    fn temp_model(name: &str, source: &str) -> (Model, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "rrg-view-step1-{name}-{}.rs",
+            std::process::id()
+        ));
+        std::fs::write(&path, source).expect("temp file writes");
+        let display = path.to_string_lossy().into_owned();
+        let profiles = rrg::tier2::LazyProfiles::new(None);
+        let loaded = match outline::process_file(&display, &profiles) {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("temp file must outline"),
+        };
+        (Model::new(loaded), path)
+    }
+
+    const TWO_ROOT_SRC: &str = "fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n";
+
     #[test]
     fn root_line_row_is_navigable_and_fold_keys_are_noops_on_it() {
-        let mut m = two_root_model();
+        let (mut m, path) = temp_model("rootgap", TWO_ROOT_SRC);
         let gap = m
             .rows
             .iter()
@@ -1025,16 +1392,28 @@ mod tests {
         assert_eq!(m.selected, gap + 1);
         press(&mut m, KeyCode::Up);
         assert_eq!(m.selected, gap);
-        // Enter / → / ← on the owner-less row: no panic, no
-        // fold change, selection stays put.
+        // → / ← on the owner-less row: no panic, no fold
+        // change, selection stays put.
         let rows_before = m.rows.len();
-        for code in [KeyCode::Enter, KeyCode::Right, KeyCode::Left] {
+        for code in [KeyCode::Right, KeyCode::Left] {
             press(&mut m, code);
             assert!(m.expanded.is_empty(), "{code:?} must not fold anything");
             assert_eq!(m.rows.len(), rows_before);
             assert_eq!(m.selected, gap);
             assert_eq!(m.rows[m.selected].kind, RowKind::RootLine { line_no: 4 });
         }
+        // Enter on the gap row (Step 1): enters edit mode
+        // on the section above the gap (a), with the buffer
+        // covering a's range plus the trailing blank line
+        // (lines 1..=4) and the cursor on the gap line.
+        press(&mut m, KeyCode::Enter);
+        let edit = m.edit.as_ref().expect("Enter on the gap enters edit mode");
+        assert_eq!(edit.path, vec![0]);
+        assert_eq!(edit.orig_range, (1, 4));
+        assert_eq!(edit.lines.len(), 4);
+        assert_eq!(edit.cursor_line, 3);
+        assert!(!edit.dirty);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 
     #[test]
@@ -1079,22 +1458,198 @@ mod tests {
         assert!(!matches!(m.rows[m.selected].kind, RowKind::RootLine { .. }));
     }
 
+    // ----- Step 1: Enter entry, edit mode, Esc flows -----
+
+    const NESTED_SRC: &str = "fn a() {\n    stmt_a;\n    fn b() {\n        stmt_b;\n        fn c() {\n            stmt_c;\n        }\n    }\n}\n";
+
     #[test]
-    fn enter_behaviour_is_unchanged() {
-        let mut m = nested_model();
+    fn enter_on_title_enters_edit_and_auto_expands() {
+        let (mut m, path) = temp_model("title", NESTED_SRC);
         expand(&mut m, &[0]);
-        // Enter on an expanded title does NOT expand its
-        // children (that is →'s new job).
+        select_section(&mut m, &[0, 0]); // b, collapsed
+        press(&mut m, KeyCode::Enter);
+        let edit = m.edit.as_ref().expect("Enter on a title enters edit mode");
+        assert_eq!(edit.path, vec![0, 0]);
+        assert_eq!(edit.orig_range, (3, 8));
+        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 0));
+        assert!(!edit.dirty);
+        // Entry auto-expands the edited section.
+        assert!(m.expanded.contains(&vec![0, 0]));
+        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn enter_on_body_line_enters_on_owner_with_cursor_on_that_line() {
+        let (mut m, path) = temp_model("body", NESTED_SRC);
+        expand(&mut m, &[0]);
+        expand(&mut m, &[0, 0]);
+        select_body(&mut m, 4); // stmt_b; — owned by b (3..=8)
+        press(&mut m, KeyCode::Enter);
+        let edit = m.edit.as_ref().expect("Enter on a body line enters edit mode");
+        assert_eq!(edit.path, vec![0, 0]);
+        assert_eq!(edit.cursor_line, 4 - 3);
+        assert_eq!(edit.cursor_col, 0);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn enter_on_file_start_gap_is_noop() {
+        let (mut m, path) = temp_model("startgap", "\n\nfn a() {\n    x();\n}\n");
+        m.selected = m
+            .rows
+            .iter()
+            .position(|r| r.kind == (RowKind::RootLine { line_no: 1 }))
+            .expect("the file-start gap renders root line rows");
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_none());
+        assert!(m.status.is_none());
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn enter_without_file_backing_refuses_with_status() {
+        // Hand-built models have `raw: None`.
+        let mut m = nested_model();
         select_section(&mut m, &[0]);
         press(&mut m, KeyCode::Enter);
-        assert_eq!(expanded_set(&m), vec![vec![0]]);
-        // Enter on a body line is a no-op.
-        select_body(&mut m, 2);
+        assert!(m.edit.is_none());
+        assert_eq!(
+            m.status.as_deref(),
+            Some("editing unavailable: this view has no file backing")
+        );
+    }
+
+    #[test]
+    fn enter_on_read_only_file_is_refused_and_badges_header() {
+        let (mut m, path) = temp_model("readonly", TWO_ROOT_SRC);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).expect("make the temp file read-only");
+        select_section(&mut m, &[0]);
         press(&mut m, KeyCode::Enter);
-        assert_eq!(expanded_set(&m), vec![vec![0]]);
-        // Enter on a collapsed title still expands it.
-        select_section(&mut m, &[0, 0]);
+        assert!(m.edit.is_none());
+        assert!(m.read_only);
+        assert!(
+            m.rows[0].text.ends_with("  [read-only]"),
+            "header gains the badge: {:?}",
+            m.rows[0].text
+        );
+        assert!(m.status.is_some());
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&path, perms);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn editing_replaces_section_rows_and_suppresses_gap_root_lines() {
+        let (mut m, path) = temp_model("render", TWO_ROOT_SRC);
+        let (fresh, fresh_path) = temp_model("render-fresh", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
         press(&mut m, KeyCode::Enter);
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
+        assert!(m.edit.is_some());
+        // The buffer's four rows (a's range + trailing gap)
+        // replace a's own rows, in place, right under the
+        // header; no RootLine for line 4 remains.
+        let edit_rows: Vec<usize> = m
+            .rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                RowKind::Edit { index } => Some(index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edit_rows, vec![0, 1, 2, 3]);
+        assert_eq!(m.rows[1].kind, RowKind::Edit { index: 0 });
+        assert!(
+            m.rows
+                .iter()
+                .all(|r| !matches!(r.kind, RowKind::RootLine { .. })),
+            "root lines inside the buffer range are suppressed"
+        );
+        // Rows outside the section are unchanged: b's header
+        // row reads exactly as in the fresh view model.
+        let b_text = |rows: &[Row]| {
+            rows.iter()
+                .find(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![1]))
+                .expect("b's header row exists")
+                .text
+                .clone()
+        };
+        assert_eq!(b_text(&m.rows), b_text(&fresh.rows));
+        // The selection sits on the cursor's buffer line.
+        assert_eq!(m.rows[m.selected].kind, RowKind::Edit { index: 0 });
+        assert_eq!(m.cursor_pos.map(|(_, c)| c), Some(6));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+        std::fs::remove_file(&fresh_path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn clean_esc_exits_edit_immediately() {
+        let (mut m, path) = temp_model("cleanesc", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_some());
+        press(&mut m, KeyCode::Esc);
+        assert!(m.edit.is_none());
+        assert!(m.status.is_none());
+        assert!(m.cursor_pos.is_none());
+        // The selection lands on the edited section's header.
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn dirty_esc_asks_n_keeps_editing_y_discards() {
+        let (mut m, path) = temp_model("dirtyesc", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::Char('x'));
+        let edit = m.edit.as_ref().unwrap();
+        assert!(edit.dirty);
+        assert!(edit.lines[0].text.starts_with('x'));
+        // Esc on a dirty buffer asks instead of exiting.
+        press(&mut m, KeyCode::Esc);
+        assert!(m.edit.is_some());
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Discard)
+        );
+        assert!(m.status.as_deref().is_some_and(|s| s.contains("Discard")));
+        // `n` returns to editing with the buffer intact.
+        press(&mut m, KeyCode::Char('n'));
+        let edit = m.edit.as_ref().expect("n keeps editing");
+        assert_eq!(edit.pending, None);
+        assert!(edit.lines[0].text.starts_with('x'));
+        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
+        // Esc again, then `y` discards and exits.
+        press(&mut m, KeyCode::Esc);
+        press(&mut m, KeyCode::Char('y'));
+        assert!(m.edit.is_none());
+        assert!(m.status.is_none());
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+        // Nothing is ever written in this stage.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn ctrl_c_in_edit_mode_is_the_discard_flow_not_quit() {
+        let (mut m, path) = temp_model("ctrlc", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::Char('x'));
+        // press() asserts the key does not quit the app.
+        let quit = m.handle_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(!quit);
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Discard)
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 }

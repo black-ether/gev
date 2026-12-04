@@ -349,7 +349,7 @@ fn body_lines(roots: &[Section], node: &Node, source_lines: &[String]) -> Vec<us
 /// `line` output, which prints source text verbatim. Header text
 /// never needs this (descriptions are whitespace-normalized by
 /// the tiers).
-fn expand_tabs(text: &str, start_col: usize) -> String {
+pub(crate) fn expand_tabs(text: &str, start_col: usize) -> String {
     if !text.contains('\t') {
         return text.to_string();
     }
@@ -458,6 +458,25 @@ pub enum RowKind {
     /// any other non-header row, and the fold keys
     /// (Enter / ← / →) are no-ops on it.
     RootLine { line_no: usize },
+    /// A line of the Step 1 edit buffer; `index` is the
+    /// buffer line's index. Edit rows replace the edited
+    /// section's own rows in place (see `EditRows`).
+    Edit { index: usize },
+}
+
+/// The edit buffer's rendered rows, spliced into the row
+/// list in place of one section's rows (Step 1): when
+/// `build_rows` processes the node whose head is `path`, it
+/// emits `rows` verbatim instead of that node's
+/// header/body/children, and top-level root lines whose line
+/// number lies inside `range` (the buffer's 1-based inclusive
+/// range, trailing gap included) are suppressed — they are
+/// already in the buffer.
+#[derive(Debug, Clone)]
+pub struct EditRows {
+    pub path: Path,
+    pub range: (usize, usize),
+    pub rows: Vec<Row>,
 }
 
 /// Render one numbered source-line row (a body line under an
@@ -479,21 +498,38 @@ fn render_line_row(
         .get(line_no - 1)
         .map(String::as_str)
         .unwrap_or("");
+    let spans: &[LineSpan] = match highlights {
+        Some(hl) => hl.line(line_no),
+        None => &[],
+    };
+    render_text_row(line_no, width, indent, raw, spans)
+}
+
+/// Render one numbered row from explicit text and spans:
+/// the same prefix as `render_line_row` (`{n}   | {indent}` —
+/// the line number right-aligned in `width`, a blank
+/// fold-marker slot, ` | `, the indent), tabs expanded from
+/// the prefix, and `spans` (character offsets over `text`)
+/// rebased past the prefix. The Step 1 edit buffer renders
+/// through this: its text comes from the buffer, not the
+/// file's normalized lines, and its spans come from the
+/// span provider (see `edit::SpanProvider`).
+pub fn render_text_row(
+    line_no: usize,
+    width: usize,
+    indent: &str,
+    text: &str,
+    spans: &[LineSpan],
+) -> (String, Vec<LineSpan>) {
     let prefix = format!("{:>width$}   | {indent}", line_no, width = width);
     let prefix_chars = prefix.chars().count();
-    let (body, spans) = match highlights {
-        Some(hl) => {
-            let (body, spans) = expand_tabs_styled(raw, hl.line(line_no), prefix_chars);
-            // Re-base the body spans over the full row text
-            // (the prefix is never styled).
-            let spans = spans
-                .into_iter()
-                .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
-                .collect();
-            (body, spans)
-        }
-        None => (expand_tabs(raw, prefix_chars), Vec::new()),
-    };
+    let (body, spans) = expand_tabs_styled(text, spans, prefix_chars);
+    // Re-base the body spans over the full row text
+    // (the prefix is never styled).
+    let spans = spans
+        .into_iter()
+        .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
+        .collect();
     (format!("{prefix}{body}"), spans)
 }
 
@@ -516,7 +552,7 @@ pub fn visible_rows(
     source_lines: &[String],
     expanded: &HashSet<Path>,
 ) -> Vec<Row> {
-    build_rows(header, roots, nodes, source_lines, expanded, false, None)
+    build_rows(header, roots, nodes, source_lines, expanded, false, None, None)
 }
 
 /// `visible_rows` with Step 0.5 highlighting: when
@@ -540,6 +576,7 @@ pub fn visible_rows_hl(
         expanded,
         false,
         highlights,
+        None,
     )
 }
 
@@ -563,6 +600,34 @@ pub fn visible_rows_mode(
         expanded,
         compact,
         highlights,
+        None,
+    )
+}
+
+/// `visible_rows_mode` with the Step 1 edit buffer: when
+/// `edit` is `Some`, its rows replace the edited section's
+/// rows in place and the buffer range's top-level root
+/// lines are suppressed (see `EditRows`).
+#[allow(clippy::too_many_arguments)]
+pub fn visible_rows_full(
+    header: &str,
+    roots: &[Section],
+    nodes: &[Node],
+    source_lines: &[String],
+    expanded: &HashSet<Path>,
+    compact: bool,
+    highlights: Option<&FileHighlights>,
+    edit: Option<&EditRows>,
+) -> Vec<Row> {
+    build_rows(
+        header,
+        roots,
+        nodes,
+        source_lines,
+        expanded,
+        compact,
+        highlights,
+        edit,
     )
 }
 
@@ -574,6 +639,7 @@ fn build_rows(
     expanded: &HashSet<Path>,
     compact: bool,
     highlights: Option<&FileHighlights>,
+    edit: Option<&EditRows>,
 ) -> Vec<Row> {
     // Line-number column width: the digit count of the file's
     // total line count — one stable column for the whole file,
@@ -618,6 +684,14 @@ fn build_rows(
         let mut events: Vec<(usize, Task)> = Vec::new();
         for (n, &cov) in covered.iter().enumerate().skip(1) {
             if !cov {
+                // Root lines inside the edit buffer's range
+                // are the edited section's trailing gap,
+                // already shown as buffer rows.
+                if let Some(edit) = edit {
+                    if edit.range.0 <= n && n <= edit.range.1 {
+                        continue;
+                    }
+                }
                 events.push((n, Task::RootLine(n)));
             }
         }
@@ -640,6 +714,15 @@ fn build_rows(
                 });
             }
             Task::Node(node) => {
+                // The edited section's rows are the edit
+                // buffer's rows, verbatim: no header, body
+                // or children of its own are emitted.
+                if let Some(edit) = edit {
+                    if node.head == edit.path {
+                        rows.extend(edit.rows.iter().cloned());
+                        continue;
+                    }
+                }
                 // The fold marker (a single character in
                 // the gutter, between the line number and
                 // the `|`): `▼` for an expanded section, `▶`
