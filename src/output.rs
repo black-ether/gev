@@ -61,14 +61,23 @@ pub fn render_header(outline: &FileOutline) -> String {
 
 /// Render one file's outline as text at a fixed depth (no
 /// max-tokens reduction). Always ends with a trailing newline.
-fn render_at_depth(outline: &FileOutline, depth: usize, opts: &RenderOpts) -> String {
+/// `source_lines`, when given, lets the renderer show a
+/// section's docstring / inner-doc lines as its first body
+/// lines (see `render_sections`); without them those lines
+/// cannot be shown verbatim and are simply omitted.
+fn render_at_depth(
+    outline: &FileOutline,
+    depth: usize,
+    opts: &RenderOpts,
+    source_lines: Option<&[String]>,
+) -> String {
     let mut out = String::new();
     out.push_str(&render_header(outline));
     out.push('\n');
     if depth == 0 {
         return out;
     }
-    render_sections(&outline.sections, 1, depth, opts, None, &mut out);
+    render_sections(&outline.sections, 1, depth, opts, None, source_lines, &mut out);
     out
 }
 
@@ -120,7 +129,11 @@ pub fn render_outline_text_with_lines(
     let (by_section, own_start) =
         assign_inline_lines(&outline.sections, opts.depth, source_lines, show);
     let inline = InlineCtx { by_section: &by_section, own_start: &own_start };
-    render_sections(&outline.sections, 1, opts.depth, opts, Some(&inline), &mut out);
+    // Inline mode is unchanged by the docstring-body rendering:
+    // a requested docstring line already shows as an inline line,
+    // so `render_sections` gets no source lines here and emits
+    // no docstring body rows of its own.
+    render_sections(&outline.sections, 1, opts.depth, opts, Some(&inline), None, &mut out);
     out
 }
 
@@ -359,7 +372,7 @@ fn max_range_width(sections: &[Section], depth_limit: usize) -> usize {
 /// (with the indent depth of the section it belongs to).
 enum RenderItem<'a> {
     Section(&'a Section, usize),
-    CodeLine(&'a InlineLine, usize),
+    CodeLine(InlineLine, usize),
 }
 
 fn render_sections(
@@ -368,6 +381,7 @@ fn render_sections(
     depth_limit: usize,
     opts: &RenderOpts,
     inline: Option<&InlineCtx<'_>>,
+    source_lines: Option<&[String]>,
     out: &mut String,
 ) {
     let width = max_range_width(sections, depth_limit);
@@ -401,7 +415,12 @@ fn render_sections(
                 let range = range_str(rstart, rend);
                 let range_padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
                 let mut line = format!("{range_padded} | {indent}{desc}");
-                if let Some(c) = &cur.comment {
+                // Only a leading comment (from above the
+                // declaration) becomes a header suffix; a
+                // docstring / inner-doc comment is the section's
+                // own body content and is shown as body lines
+                // below, never duplicated here.
+                if let Some(c) = cur.header_comment() {
                     line.push_str(&format!("   // {}", truncate(c, opts.comment_len)));
                 }
                 out.push_str(&line);
@@ -416,7 +435,38 @@ fn render_sections(
                 if let Some(ctx) = inline {
                     if let Some(lines) = ctx.by_section.get(&(cur as *const Section)) {
                         for l in lines {
-                            items.push((l.line_no, RenderItem::CodeLine(l, d)));
+                            items.push((l.line_no, RenderItem::CodeLine(l.clone(), d)));
+                        }
+                    }
+                }
+                // Docstring / inner-doc body lines: with the
+                // header suffix suppressed for body-origin
+                // comments, the docstring lines themselves render
+                // as the section's first body content — verbatim,
+                // in the same `N | code` style as inline lines —
+                // at depths where the section's body renders at
+                // all (a deeper level is within the depth limit).
+                // Plain mode only: in inline (`line`/`find`) mode
+                // a docstring line shows when it is requested or
+                // matched, exactly as before. The lines are the
+                // section's own (no child covers the first body
+                // statement), so they sort ahead of every child.
+                if inline.is_none() && d < depth_limit {
+                    if let (Some(lines), Some((a, b))) = (source_lines, cur.comment_lines) {
+                        if cur.comment.is_some()
+                            && cur.comment_origin == crate::model::CommentOrigin::Body
+                        {
+                            for n in a..=b {
+                                if let Some(text) = lines.get(n - 1) {
+                                    items.push((
+                                        n,
+                                        RenderItem::CodeLine(
+                                            InlineLine { line_no: n, is_target: false, text: text.clone() },
+                                            d,
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -460,13 +510,27 @@ fn render_sections(
 /// note (`# depth reduced 3 -> 1 to fit 800 tokens`) is the first
 /// line of the output when it happens.
 pub fn render_outline_text(outline: &FileOutline, opts: &RenderOpts) -> RenderedText {
+    render_outline_text_with_source(outline, opts, None)
+}
+
+/// [`render_outline_text`] with the file's source lines, so a
+/// section's docstring / inner-doc lines can render as its first
+/// body lines (their header suffix is suppressed — see
+/// `Section::header_comment`). Without source lines those lines
+/// cannot be shown verbatim, so the docstring text then appears
+/// only in JSON.
+pub fn render_outline_text_with_source(
+    outline: &FileOutline,
+    opts: &RenderOpts,
+    source_lines: Option<&[String]>,
+) -> RenderedText {
     let _span = crate::timing::Span::new("render-text");
     let mut depth_used = opts.depth;
-    let mut text = render_at_depth(outline, depth_used, opts);
+    let mut text = render_at_depth(outline, depth_used, opts, source_lines);
     if let Some(max) = opts.max_tokens {
         while estimate_tokens(&text) > max && depth_used > 0 {
             depth_used -= 1;
-            text = render_at_depth(outline, depth_used, opts);
+            text = render_at_depth(outline, depth_used, opts, source_lines);
         }
         if depth_used < opts.depth {
             let note = format!(
@@ -790,6 +854,111 @@ mod tests {
         let r = render_outline_text(&o, &RenderOpts { depth: 1, sig_len: 3, comment_len: 2, max_tokens: None, show_comments: true });
         assert!(r.text.contains("你好世…"));
         assert!(r.text.contains("// 😀😀…"));
+    }
+
+    #[test]
+    fn docstring_suffix_suppressed_and_shown_as_body_line() {
+        // Python: the class comment comes from its docstring, so
+        // the header row carries no `   // …` suffix; with source
+        // lines available the docstring line itself renders as
+        // the class's first body line at a depth where its body
+        // renders. A leading comment (Rust `///`) keeps its
+        // suffix verbatim.
+        let src = "class Item:\n    \"\"\"A line item.\"\"\"\n\n    id: int\n\n\ndef main():\n    \"\"\"Entry point.\"\"\"\n    pass\n";
+        let o = crate::tier1::outline_treesitter(
+            src,
+            &crate::tier1::Tier1Options { lang: "python".to_string(), show_comments: true, ..Default::default() },
+        );
+        assert!(!o.fallback, "python must not fall back");
+        let lines = crate::rules::normalize_lines(src);
+        let outline = FileOutline {
+            path: "x.py".to_string(),
+            lang: "python".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Treesitter,
+            hash: "test".to_string(),
+            sections: o.sections,
+            stats: Stats::default(),
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        let r = render_outline_text_with_source(&outline, &opts(3), Some(&lines));
+        let class_row = r.text.lines().find(|l| l.contains("class Item:")).expect("class row");
+        assert!(!class_row.contains("//"), "no docstring suffix on the class row: {class_row}");
+        assert!(
+            r.text.contains("\"\"\"A line item.\"\"\""),
+            "docstring renders as a body line:\n{}",
+            r.text
+        );
+        // The docstring body line sits directly under its class,
+        // ahead of the field child.
+        let pos_doc = r.text.find("\"\"\"A line item.\"\"\"").unwrap();
+        let pos_field = r.text.find("id: int").unwrap();
+        assert!(pos_doc < pos_field, "docstring is the first body content:\n{}", r.text);
+        // At depth 1 the body does not render, so neither does
+        // the docstring line — and still no suffix.
+        let r1 = render_outline_text_with_source(&outline, &opts(1), Some(&lines));
+        assert!(!r1.text.contains("A line item"), "depth 1 shows no body:\n{}", r1.text);
+        // Without source lines the docstring cannot be shown
+        // verbatim; the suffix stays suppressed (JSON still
+        // carries the comment — see the JSON test below).
+        let r_none = render_outline_text(&outline, &opts(3));
+        assert!(!r_none.text.contains("A line item"), "no source, no body line:\n{}", r_none.text);
+        // Leading comment keeps its suffix.
+        let src = "/// Does the thing.\nfn work() {\n    x();\n}\n";
+        let o = crate::tier1::outline_treesitter(
+            src,
+            &crate::tier1::Tier1Options { lang: "rust".to_string(), show_comments: true, ..Default::default() },
+        );
+        let lines = crate::rules::normalize_lines(src);
+        let outline = FileOutline {
+            path: "x.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Treesitter,
+            hash: "test".to_string(),
+            sections: o.sections,
+            stats: Stats::default(),
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        let r = render_outline_text_with_source(&outline, &opts(2), Some(&lines));
+        assert!(
+            r.text.contains("fn work() {   // Does the thing."),
+            "leading suffix kept verbatim:\n{}",
+            r.text
+        );
+    }
+
+    #[test]
+    fn json_still_carries_docstring_comment() {
+        // Origin is render bookkeeping only (`#[serde(skip)]`):
+        // a docstring'd class keeps its `comment` in JSON, with
+        // no origin/span keys leaking into the output shape.
+        let src = "class Item:\n    \"\"\"A line item.\"\"\"\n\n    id: int\n";
+        let o = crate::tier1::outline_treesitter(
+            src,
+            &crate::tier1::Tier1Options { lang: "python".to_string(), show_comments: true, ..Default::default() },
+        );
+        let lines = crate::rules::normalize_lines(src);
+        let outline = FileOutline {
+            path: "x.py".to_string(),
+            lang: "python".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Treesitter,
+            hash: "test".to_string(),
+            sections: o.sections,
+            stats: Stats::default(),
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        let s = render_outline_json(&outline, 3, 3, None);
+        let v: Value = serde_json::from_str(&s).expect("valid JSON");
+        let class = &v["sections"][0];
+        assert_eq!(class["description"], "class Item:");
+        assert_eq!(class["comment"], "A line item.");
+        assert!(class.get("comment_origin").is_none());
+        assert!(class.get("comment_lines").is_none());
     }
 
     #[test]

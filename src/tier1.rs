@@ -1323,6 +1323,13 @@ fn is_inner_doc(raw: &str) -> bool {
 /// line of that block: the caller extends the section's range to
 /// include its own documentation, so the comment lines are the
 /// section's header lines instead of a stray gap leaf (as in tier 3).
+/// Also returns the comment's origin (`Leading` for the preceding
+/// block, `Body` for a docstring / inner docs) and, for `Body`, the
+/// line span of the docstring / inner-doc lines themselves: the
+/// origin drives header-suffix suppression in the renderers (a
+/// body comment must not be repeated on the header line — it is
+/// the section's own body content), and the span lets the
+/// numbered renderer show those lines as body lines instead.
 fn attach_comment(
     candidate: &Candidate,
     comments: &[CommentNode],
@@ -1331,7 +1338,8 @@ fn attach_comment(
     lang: &str,
     standalone: bool,
     show_comments: bool,
-) -> (Option<String>, Option<usize>) {
+) -> (Option<String>, Option<usize>, crate::model::CommentOrigin, Option<(usize, usize)>) {
+    use crate::model::CommentOrigin;
     // 0. Attribute lines between a comment block and the section
     // (Rust `#[derive(...)]` / `#[cfg(...)]`: tree-sitter keeps the
     // attribute_item as a sibling of the item, so the comment block
@@ -1388,7 +1396,7 @@ fn attach_comment(
     // header lines, so the lines stay covered without a `comment`
     // section (see `rules::verify_tree`'s partition rule).
     if standalone {
-        return (None, attr_first);
+        return (None, attr_first, CommentOrigin::Leading, None);
     }
     // 1. Preceding comment block (adjacent lines, no blank gap).
     let mut block: Vec<&CommentNode> = Vec::new();
@@ -1427,27 +1435,28 @@ fn attach_comment(
             // No text, but cover the block as header lines — even a
             // license block, which otherwise becomes a `header`
             // section of its own.
-            return (None, Some(block[0].start_line));
+            return (None, Some(block[0].start_line), CommentOrigin::Leading, None);
         }
         if !joined.is_empty() && !looks_like_license(&joined) {
-            return (comment_block_sentence(&[joined]), Some(block[0].start_line));
+            return (comment_block_sentence(&[joined]), Some(block[0].start_line), CommentOrigin::Leading, None);
         }
-        return (None, attr_first);
+        return (None, attr_first, CommentOrigin::Leading, None);
     }
     // 2. Docstring: first statement of the body is a string literal.
-    if let Some(doc) = docstring_of(candidate.node, source) {
+    if let Some((doc, span)) = docstring_of(candidate.node, source) {
         if !show_comments {
             // No text; the docstring lines are already inside the
             // section's range, so they stay covered.
-            return (None, attr_first);
+            return (None, attr_first, CommentOrigin::Body, Some(span));
         }
         if !looks_like_license(&doc) {
-            return (Some(first_sentence(&doc)), attr_first);
+            return (Some(first_sentence(&doc)), attr_first, CommentOrigin::Body, Some(span));
         }
-        return (None, attr_first);
+        return (None, attr_first, CommentOrigin::Body, Some(span));
     }
     // 3. Inner docs: `//!` comments at the top of the body.
     let mut inner: Vec<String> = Vec::new();
+    let mut inner_span: Option<(usize, usize)> = None;
     for c in comments {
         if c.start_line > candidate.start_line
             && c.start_line <= candidate.start_line + 2
@@ -1455,6 +1464,10 @@ fn attach_comment(
             && is_inner_doc(&c.text)
         {
             inner.push(clean_comment_text(&c.text));
+            inner_span = Some(match inner_span {
+                Some((a, _)) => (a, c.end_line),
+                None => (c.start_line, c.end_line),
+            });
         }
     }
     if !inner.is_empty() {
@@ -1462,13 +1475,13 @@ fn attach_comment(
         if !show_comments {
             // No text; the inner-doc lines are already inside the
             // section's range, so they stay covered.
-            return (None, attr_first);
+            return (None, attr_first, CommentOrigin::Body, inner_span);
         }
         if !looks_like_license(&joined) {
-            return (comment_block_sentence(&[joined]), attr_first);
+            return (comment_block_sentence(&[joined]), attr_first, CommentOrigin::Body, inner_span);
         }
     }
-    (None, attr_first)
+    (None, attr_first, CommentOrigin::Leading, None)
 }
 
 /// True when the trimmed line consists only of C/C++ qualifier
@@ -1494,7 +1507,10 @@ fn is_qualifier_only_line(trimmed: &str) -> bool {
 /// The docstring of a section, if the first statement of its body
 /// is a string literal (Python `"""..."""`, any language's leading
 /// string statement). The string delimiters are stripped.
-fn docstring_of(node: Node, source: &str) -> Option<String> {
+/// Returns the text plus the string node's 1-based inclusive
+/// line span (the docstring lines themselves, for renderers that
+/// show them as the section's body lines).
+fn docstring_of(node: Node, source: &str) -> Option<(String, (usize, usize))> {
     let body = node.child_by_field_name("body")?;
     let first = body.named_child(0)?;
     // Python: `expression_statement` wrapping a `string` node.
@@ -1507,7 +1523,11 @@ fn docstring_of(node: Node, source: &str) -> Option<String> {
         return None;
     }
     let raw = node_text(&stmt, source);
-    Some(strip_string_delims(raw))
+    let span = (
+        stmt.start_position().row + 1,
+        stmt.end_position().row + 1,
+    );
+    Some((strip_string_delims(raw), span))
 }
 
 /// Strip one layer of string delimiters (`"""`, `'''`, `"`, `'`)
@@ -1666,8 +1686,10 @@ fn build_tree(
         }
         skipped.reverse();
         section.skipped = skipped;
-        let (comment, range_start) = attach_comment(c, comments, source, lines, lang, standalone_comments, show_comments);
+        let (comment, range_start, origin, comment_lines) = attach_comment(c, comments, source, lines, lang, standalone_comments, show_comments);
         section.comment = comment;
+        section.comment_origin = origin;
+        section.comment_lines = comment_lines;
         if let Some(first) = range_start {
             section.start_line = first;
         }
@@ -2698,6 +2720,46 @@ mod tests {
         assert_eq!(o.sections[0].kind, "header");
         assert_eq!(o.sections[1].description, "int main() {");
         assert_eq!(o.sections[1].comment, None);
+    }
+
+    #[test]
+    fn comment_origin_recorded_per_source() {
+        use crate::model::CommentOrigin;
+        // Docstring (Python class + method): Body origin, and the
+        // docstring line span is recorded for body rendering.
+        let o = outline_fixture("python", "sample.py");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let parser = flat.iter().find(|s| s.description == "class Parser:").expect("class");
+        assert_eq!(parser.comment_origin, CommentOrigin::Body);
+        assert_eq!(parser.comment_lines, Some((17, 17)), "class docstring line");
+        assert_eq!(parser.header_comment(), None, "docstring is never a header suffix");
+        let next = flat.iter().find(|s| s.description == "def next_token(self):").expect("next");
+        assert_eq!(next.comment_origin, CommentOrigin::Body);
+        assert_eq!(next.comment_lines, Some((25, 25)), "method docstring line");
+        // Leading doc comment (Rust `///` above the item): Leading
+        // origin, no body span, suffix intact.
+        let src = "/// Does the thing.\nfn work() {\n    x();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        let work = &o.sections[0];
+        assert_eq!(work.comment.as_deref(), Some("Does the thing."));
+        assert_eq!(work.comment_origin, CommentOrigin::Leading);
+        assert_eq!(work.comment_lines, None);
+        assert_eq!(work.header_comment(), Some("Does the thing."));
+        // Inner docs inside the body: Body origin with the
+        // inner-doc lines as the span.
+        let src = "fn f() {\n    //! Inner docs.\n    x();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        let f = &o.sections[0];
+        assert_eq!(f.comment.as_deref(), Some("Inner docs."));
+        assert_eq!(f.comment_origin, CommentOrigin::Body);
+        assert_eq!(f.comment_lines, Some((2, 2)));
+        assert_eq!(f.header_comment(), None);
+        // File-leading `//!` attaches via the preceding-block step
+        // (it sits above the first item), so it stays Leading.
+        let src = "//! Module docs for the thing below.\nfn f() {\n    x();\n}\n";
+        let o = outline_treesitter(src, &opts("rust"));
+        assert_eq!(o.sections[0].comment_origin, CommentOrigin::Leading);
     }
 
     #[test]

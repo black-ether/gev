@@ -10,8 +10,10 @@
 //!
 //! * a section row is `{start line right-aligned in the
 //!   line-number column} | {indent}{description}`, with the
-//!   indent two spaces per display depth after the `|`, an
-//!   attached comment rendered as `   // {comment}`, and
+//!   indent two spaces per display depth after the `|`, a
+//!   leading attached comment rendered as `   // {comment}`
+//!   (docstring / inner-doc comments are body content, never a
+//!   header suffix), and
 //!   wrapper-link chains compressed into a ` › `-joined prefix
 //!   at the chain head's depth;
 //! * a body line (a source line shown under its expanded section)
@@ -199,7 +201,12 @@ pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
         .collect::<Vec<_>>()
         .join(" › ");
     let mut line = format!("{:>width$} | {indent}{desc}", head_s.start_line, width = width);
-    if let Some(c) = &target_s.comment {
+    // Only a leading comment (from above the declaration) becomes
+    // a header suffix; a docstring / inner-doc comment is the
+    // section's own body content — it already renders as a body
+    // line when the section is expanded, so a suffix would
+    // duplicate it.
+    if let Some(c) = target_s.header_comment() {
         line.push_str(&format!("   // {}", truncate(c, COMMENT_LEN)));
     }
     line
@@ -1099,6 +1106,38 @@ mod tests {
             .find(|&&(_, _, g)| g == Group::Keyword)
             .expect("fn is styled Keyword");
         assert_eq!(sliced(row, kw), "fn");
+    }
+
+    #[test]
+    fn docstring_comment_has_no_suffix_but_body_line_renders() {
+        // A docstring-sourced comment (Body origin) must not
+        // appear as a `   // …` header suffix — the docstring
+        // line itself is the section's body content, and it
+        // still renders as a body line when expanded.
+        let mut class = sec("class", "class Item:", 1, 3, vec![]);
+        class.comment = Some("A line item.".to_string());
+        class.comment_origin = rrg::model::CommentOrigin::Body;
+        class.comment_lines = Some((2, 2));
+        let tree = vec![class];
+        let src = lines("class Item:\n    \"\"\"A line item.\"\"\"\n    id: int\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("x.py", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(rows[1].text, "1 | class Item:", "no docstring suffix: {:?}", rows[1].text);
+        let mut expanded = HashSet::new();
+        expanded.insert(vec![0]);
+        let rows = visible_rows("x.py", &tree, &nodes, &src, &expanded);
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("\"\"\"A line item.\"\"\"")),
+            "docstring line renders as a body line: {texts:?}"
+        );
+        // A leading comment on the same shape keeps its suffix.
+        let mut class = sec("class", "class Item:", 1, 3, vec![]);
+        class.comment = Some("A line item.".to_string());
+        let tree = vec![class];
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("x.py", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(rows[1].text, "1 | class Item:   // A line item.");
     }
 
     #[test]

@@ -31,7 +31,8 @@ use rayon::prelude::*;
 use crate::detect::{detect_with_content, from_name, Detected, LangKind};
 use crate::model::{FileOutline, Section, Stats, Tier};
 use crate::output::{
-    render_outline_json, render_outline_text, render_stats_line, render_stats_total, RenderOpts,
+    render_outline_json, render_outline_text_with_source, render_stats_line, render_stats_total,
+    RenderOpts,
 };
 use crate::rules::{fnv1a_hex, normalize_lines};
 use crate::tier3::{outline_generic, Tier3Options};
@@ -721,7 +722,7 @@ fn run_outline(args: Cli) -> ExitCode {
                 }
                 outlined.push(o);
                 if opts.json {
-                    let rendered = render_outline_text(o, &render_opts);
+                    let rendered = render_outline_text_with_source(o, &render_opts, Some(lines));
                     let note = rendered.reduced.map(|(from, to)| {
                         format!("reduced {from} -> {to} to fit {} tokens", opts.max_tokens.unwrap_or(0))
                     });
@@ -733,7 +734,7 @@ fn run_outline(args: Cli) -> ExitCode {
                     let rendered = crate::tree::render_outline_tree(o, lines, &render_opts, None);
                     stdout_text.push_str(&rendered.text);
                 } else {
-                    let rendered = render_outline_text(o, &render_opts);
+                    let rendered = render_outline_text_with_source(o, &render_opts, Some(lines));
                     stdout_text.push_str(&rendered.text);
                 }
             }

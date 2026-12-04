@@ -633,6 +633,8 @@ fn merge_level(
                 last.end_line,
             );
             merged.comment.clone_from(&first.comment);
+            merged.comment_origin = first.comment_origin;
+            merged.comment_lines = first.comment_lines;
             merged.synthetic = true;
             merged.gap = sections[i..j].iter().all(|s| s.gap);
             // The grouped items are recoverable as `members`

@@ -46,6 +46,26 @@ impl Tier {
     }
 }
 
+/// Where a section's attached [`Section::comment`] came from.
+/// Renderers show a comment as a trailing `   // …` header suffix
+/// only when it came from *above* the declaration: a docstring or
+/// an inner-doc block lives *inside* the section's own body, so
+/// repeating it on the header line duplicates body content the
+/// viewer can already show (the TUI shows the docstring line
+/// itself when the section is expanded). The comment text stays
+/// in the model and in JSON either way; only the header suffix
+/// is suppressed for `Body`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentOrigin {
+    /// A comment block above the declaration (the tier-2 and
+    /// tier-3 attachment paths only ever produce this).
+    #[default]
+    Leading,
+    /// Inside the body: a leading docstring (first string
+    /// statement) or leading inner-doc (`//!`) comments.
+    Body,
+}
+
 /// One grouped item inside a section: a member of an `imports`
 /// group or of a merged `kind (N items)` group. The count that used
 /// to live in the kind string (`code (4 items)`) now lives in
@@ -90,6 +110,19 @@ pub struct Section {
     /// Attached comment: first sentence, rendered with a `//` marker
     /// regardless of language. `None` when no comment attaches.
     pub comment: Option<String>,
+    /// Origin of `comment` (see [`CommentOrigin`]). Render-time
+    /// bookkeeping only: never serialized, so the JSON shape is
+    /// unchanged.
+    #[serde(skip)]
+    pub comment_origin: CommentOrigin,
+    /// 1-based inclusive line span of a `Body`-origin comment
+    /// (the docstring / inner-doc lines themselves, inside this
+    /// section's range), when the producing tier knows it
+    /// (tier 1 only). The numbered text renderer uses it to show
+    /// the docstring as the section's first body lines instead
+    /// of the suppressed header suffix. Never serialized.
+    #[serde(skip)]
+    pub comment_lines: Option<(usize, usize)>,
     /// Child sections.
     pub children: Vec<Section>,
     /// Grouped items this section stands for (members of an
@@ -154,6 +187,8 @@ impl Section {
             start_byte: None,
             end_byte: None,
             comment: None,
+            comment_origin: CommentOrigin::Leading,
+            comment_lines: None,
             children: Vec::new(),
             members: Vec::new(),
             synthetic: false,
@@ -185,6 +220,19 @@ impl Section {
         // never match; a `code`/`text` section with a child is a
         // tier-3 header (no tier-1/2 declaration uses those kinds).
         self.synthetic || matches!(self.kind.as_str(), "code" | "text")
+    }
+
+    /// The comment to render as this section's trailing
+    /// `   // …` header suffix: the attached comment when it came
+    /// from above the declaration, `None` for a docstring /
+    /// inner-doc comment (that text is body content, shown as
+    /// body lines where a renderer shows body lines — never
+    /// duplicated on the header).
+    pub fn header_comment(&self) -> Option<&str> {
+        match self.comment_origin {
+            CommentOrigin::Leading => self.comment.as_deref(),
+            CommentOrigin::Body => None,
+        }
     }
 
     /// Number of lines this section spans (inclusive).
@@ -482,6 +530,25 @@ pub mod defaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_comment_only_for_leading_origin() {
+        let mut s = Section::new("class", "class Item:", 11, 22);
+        s.comment = Some("A line item on an order.".to_string());
+        // Default origin is Leading: the suffix shows.
+        assert_eq!(s.header_comment(), Some("A line item on an order."));
+        // A docstring-sourced comment stays in the model but
+        // never becomes a header suffix.
+        s.comment_origin = CommentOrigin::Body;
+        assert_eq!(s.header_comment(), None);
+        assert_eq!(s.comment.as_deref(), Some("A line item on an order."));
+        // Neither origin field is serialized: the JSON shape is
+        // exactly the pre-origin shape.
+        let v = serde_json::to_value(&s).expect("section serializes");
+        assert_eq!(v["comment"], "A line item on an order.");
+        assert!(v.get("comment_origin").is_none());
+        assert!(v.get("comment_lines").is_none());
+    }
 
     #[test]
     fn aggregate_tier_is_common_tier_or_mixed() {

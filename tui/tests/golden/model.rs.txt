@@ -3,15 +3,16 @@
  19 | use serde::Serialize;
  21 | pub enum Tier {   // Which tier produced a file's outline.
  36 | impl Tier {
- 49 | pub struct Member {   // One grouped item inside a section: a member of an `imports` group or of a merged…
- 63 | pub struct Section {   // One section of a file outline.
-126 | impl Drop for Section {
-147 | impl Section {
-215 | pub fn count_all(sections: &[Section]) -> usize {   // Total number of sections in the tree (all depths).
-227 | pub fn flatten<'a>(sections: &'a [Section], out: &mut Vec<&'a Section>) {   // Pre-order flattening of the whole tree.
-237 | pub fn sections_by_depth(sections: &[Section]) -> Vec<usize> {   // Number of sections at each depth: index `d - 1` holds the count at depth `d` (to…
-253 | pub struct Stats {   // Coverage statistics for one file (spec section 4).
-289 | impl Stats {
-428 | pub struct FileOutline {   // A whole file's outline: header data + the section tree.
-465 | pub mod defaults {   // Split/merge thresholds from the spec (P1 makes them configurable via `--max-sect…
-482 | mod tests {
+ 49 | pub enum CommentOrigin {   // Where a section's attached [`Section::comment`] came from.
+ 69 | pub struct Member {   // One grouped item inside a section: a member of an `imports` group or of a merged…
+ 83 | pub struct Section {   // One section of a file outline.
+159 | impl Drop for Section {
+180 | impl Section {
+263 | pub fn count_all(sections: &[Section]) -> usize {   // Total number of sections in the tree (all depths).
+275 | pub fn flatten<'a>(sections: &'a [Section], out: &mut Vec<&'a Section>) {   // Pre-order flattening of the whole tree.
+285 | pub fn sections_by_depth(sections: &[Section]) -> Vec<usize> {   // Number of sections at each depth: index `d - 1` holds the count at depth `d` (to…
+301 | pub struct Stats {   // Coverage statistics for one file (spec section 4).
+337 | impl Stats {
+476 | pub struct FileOutline {   // A whole file's outline: header data + the section tree.
+513 | pub mod defaults {   // Split/merge thresholds from the spec (P1 makes them configurable via `--max-sect…
+530 | mod tests {
