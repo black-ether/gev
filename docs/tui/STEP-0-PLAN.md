@@ -706,3 +706,87 @@ the edit-mode handling of press / drag / release.
   arrow 13, comments 8, edit 14, edit-live 11,
   edit-renumber 13, create 25, edit-wrap 19,
   clip-marker 13, edit-select 23, edit-word 23).
+
+## Addendum — 2026-12-04: Editing fine-tuning, item 4 — clipboard as built
+
+Edit mode gains clipboard copy and cut (Jojo's editing
+fine-tuning, item 4, refined binding scheme). The
+mechanism is **OSC 52**: copy/cut hand the selected text
+to the terminal as `ESC ] 52 ; c ; <base64> BEL`, and
+the terminal sets the system clipboard. The base64
+encoder is hand-rolled in the TUI crate (`clipboard.rs`,
+about thirty lines, standard vectors pinned by tests) —
+no new dependency. OSC 52 is **fire-and-forget**: the
+terminal sends no acknowledgement, so the viewer can
+report that it emitted the sequence, never that a
+clipboard read-back succeeded; a terminal that ignores
+OSC 52 simply keeps its old clipboard. The sequence is
+emitted by the event loop only, after `Terminal::draw`
+has completed and flushed the frame, on the same
+stdout, and flushed there — a key handler records the
+payload and never writes to the terminal itself, so the
+sequence cannot interleave with a ratatui frame.
+
+- **Bindings, edit mode.** Ctrl+C **copies** the active
+  selection: buffer, dirty flag, version, cursor, and
+  the selection itself are all untouched, and editing
+  continues. Ctrl+X **cuts**: it records the same exact
+  payload, then deletes the selection through the
+  ordinary selection-deletion path as exactly one
+  dirty/version mutation. Success shows `copied N chars`
+  or `cut N chars` in the status line (N is the payload's
+  character count). With **no selection**, copy and cut
+  are explicit no-ops with the status `nothing selected`:
+  nothing is emitted and no line is copied by guessing
+  (the VS Code copy-the-line behaviour was deliberately
+  not adopted). **Esc remains the discard/exit path**;
+  Ctrl+C no longer discards. While a discard or reload
+  confirmation is pending, Ctrl+C and Ctrl+X are inert —
+  in particular they never count as the reload offer's
+  generic "any other key" dismissal.
+- **Payload bytes.** The payload is built from the
+  buffer representation (`EditState::selected_text`):
+  the first/last lines are clipped to the selection
+  range, and every covered line before the end line
+  contributes **its own ending** (LF, CRLF, or CR from
+  the per-line ending model). A selection ending at the
+  next line's first column therefore includes that line
+  break in the line's own form; no trailing ending is
+  invented when the selection stops inside a line.
+- **Paste.** Ctrl+V / terminal paste are unchanged:
+  text the terminal delivers as ordinary input inserts
+  as before. A crossterm bracketed-paste `Event::Paste`,
+  when one is delivered, is now handled explicitly
+  instead of falling through the event loop's catch-all:
+  its text inserts through the ordinary insert/split
+  paths (LF, CRLF, and lone CR each split once), ignored
+  outside edit mode and while a confirmation is pending.
+- **Bindings, view mode.** **Esc now quits**, backing
+  out of the viewer exactly like `q` (the final frame
+  stays in scrollback, as always). **Ctrl+C no longer
+  quits**: it is a deliberate no-op in view mode, and
+  specifically must not fall through to the plain-`c`
+  compact toggle. Copying a section's text from view
+  mode was explicitly left out of this item.
+- **Create sessions** behave identically (same
+  `EditState`, same handlers); clipboard operations
+  never write the not-yet-created file.
+- **Bars.** TUI suite 199/199 (188 existing + 11 new:
+  base64/OSC 52 vectors, payload construction on a
+  mixed-ending buffer, cut-as-one-mutation, copy
+  preserving buffer/dirty/selection, no-selection
+  no-ops, view-mode Esc/Ctrl+C, both confirmations'
+  inertness, a create-session flow, and bracketed-paste
+  insertion), main package 233/233, golden fixtures
+  byte-unchanged. New PTY smoke
+  `pty_edit_clipboard_smoke.py`: 15/15 — real Ctrl+C /
+  Ctrl+X bytes produce the exact OSC 52 sequence in the
+  raw output (its payload decodes to the selected text),
+  the cut saves byte-exact, and Esc in view mode exits
+  the app. No pre-existing PTY harness used Ctrl+C as
+  an exit key, so none needed migration; all re-run
+  green at their established counts (truthful/compact
+  14, arrow 13, comments 8, edit 14, edit-live 11,
+  edit-renumber 13, create 25, edit-wrap 19,
+  clip-marker 13, edit-select 23, edit-word 23,
+  edit-mouse 19).

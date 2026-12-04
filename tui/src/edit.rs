@@ -47,6 +47,12 @@
 //! line-locally). Mouse gestures are selection state,
 //! exactly like the Shift+arrow ones: they never dirty
 //! the buffer or bump the version.
+//!
+//! Item 4 adds clipboard payload extraction on the same
+//! selection model: `selected_text` reconstructs exactly
+//! the text a range covers, joining covered lines with
+//! each line's own ending, and `cut_selection` returns
+//! that payload while deleting the range as one mutation.
 
 use std::time::{Duration, Instant};
 
@@ -379,6 +385,53 @@ impl EditState {
         self.dirty = true;
         self.version += 1;
         true
+    }
+
+    /// The exact text covered by the active selection.
+    ///
+    /// The payload is built from the buffer's own lines
+    /// and per-line endings, never by re-deriving text from
+    /// the rendered rows. Text on the first and last lines
+    /// is clipped to the range; every covered line before
+    /// the range's end line contributes its own ending, so
+    /// a selection ending at the next line's first column
+    /// includes that line break, with the ending the line
+    /// actually has. No ending is invented after the end
+    /// position: a selection that stops inside the last
+    /// line carries no trailing ending.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection_range()?;
+        let mut text = String::new();
+        for (offset, line) in self.lines[start.0..=end.0].iter().enumerate() {
+            let line_idx = start.0 + offset;
+            let from = if line_idx == start.0 { start.1 } else { 0 };
+            let to = if line_idx == end.0 {
+                end.1
+            } else {
+                line.text.chars().count()
+            };
+            text.extend(line.text.chars().skip(from).take(to - from));
+            if line_idx < end.0 {
+                text.push_str(
+                    std::str::from_utf8(line.ending.bytes()).expect("line endings are ASCII"),
+                );
+            }
+        }
+        Some(text)
+    }
+
+    /// Cut the active selection: return its exact payload
+    /// (see `selected_text`) and delete the range through
+    /// the ordinary selection deletion, so the whole cut
+    /// is exactly one dirty/version mutation.
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        let version = self.version;
+        if !self.delete_selection() {
+            return None;
+        }
+        debug_assert_eq!(self.version, version + 1, "a cut bumps exactly once");
+        Some(text)
     }
 
     /// Consume the active selection ahead of a text
@@ -1915,6 +1968,44 @@ mod tests {
         // No selection left: a second delete is a no-op.
         assert!(!e.delete_selection());
         assert_eq!(texts(&e), vec!["ad"]);
+    }
+
+    #[test]
+    fn selected_text_uses_each_covered_lines_own_ending() {
+        let mut e = buf(
+            &[
+                ("ab", Ending::CrLf),
+                ("cd", Ending::Lf),
+                ("ef", Ending::None),
+            ],
+            None,
+        );
+        e.mouse_extend((0, 1), (2, 1));
+        assert_eq!(e.selected_text().as_deref(), Some("b\r\ncd\ne"));
+
+        // Stopping at the next line's first column includes
+        // the first line's own ending and nothing after it.
+        e.mouse_extend((0, 0), (1, 0));
+        assert_eq!(e.selected_text().as_deref(), Some("ab\r\n"));
+
+        // A range inside one line never gains an ending.
+        e.mouse_extend((1, 1), (1, 2));
+        assert_eq!(e.selected_text().as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn cut_selection_returns_payload_and_deletes_as_one_mutation() {
+        let mut e = buf(&[("ab", Ending::Lf), ("cd", Ending::CrLf)], None);
+        e.mouse_extend((0, 1), (1, 1));
+        let version = e.version;
+        assert_eq!(e.cut_selection().as_deref(), Some("b\nc"));
+        assert_eq!(texts(&e), vec!["ad"]);
+        assert_eq!(endings(&e), vec![Ending::CrLf]);
+        assert_eq!(e.version, version + 1, "a cut counts as one mutation");
+        assert!(e.dirty);
+        assert!(!e.has_selection());
+        assert_eq!(e.cut_selection(), None, "no selection: no second cut");
+        assert_eq!(e.version, version + 1);
     }
 
     #[test]

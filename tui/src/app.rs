@@ -36,6 +36,7 @@ use rrg::model::FileOutline;
 
 use rrg::tier2::LazyProfiles;
 
+use crate::clipboard;
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
 use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
@@ -98,6 +99,12 @@ pub struct Model {
     pub compact: bool,
     /// The Step 1 edit buffer, when edit mode is active.
     pub edit: Option<EditState>,
+    /// Clipboard text waiting to be emitted as OSC 52 by
+    /// the event loop after the next completed draw (item
+    /// 4). The model only records the payload; it never
+    /// writes terminal output from a key handler, so the
+    /// sequence cannot interleave with a ratatui frame.
+    clipboard_payload: Option<String>,
     /// Step 1.5 live re-highlighting for the edit buffer:
     /// present exactly while `edit` is, splicing the buffer
     /// into `lines` and serving whole-file spans (see
@@ -228,6 +235,7 @@ impl Model {
             theme,
             theme_invalid,
             edit: None,
+            clipboard_payload: None,
             live: None,
             status: None,
             read_only: false,
@@ -910,10 +918,9 @@ impl Model {
         self.create
     }
 
-    /// Esc (and Ctrl+C) inside edit mode: ask before
-    /// discarding a dirty buffer; a clean buffer exits at
-    /// once. Returns true when the session should end (see
-    /// `exit_edit`).
+    /// Esc inside edit mode: ask before discarding a
+    /// dirty buffer; a clean buffer exits at once. Returns
+    /// true when the session should end (see `exit_edit`).
     fn esc_edit(&mut self) -> bool {
         let dirty = self.edit.as_ref().is_some_and(|e| e.dirty);
         if dirty {
@@ -925,6 +932,92 @@ impl Model {
             false
         } else {
             self.exit_edit()
+        }
+    }
+
+    /// Take the pending clipboard payload as an OSC 52
+    /// sequence, if a copy/cut has produced one. The event
+    /// loop calls this only after `Terminal::draw` has
+    /// completed and flushed a frame, then writes the
+    /// returned sequence to the same stdout and flushes it.
+    pub fn take_clipboard_osc52(&mut self) -> Option<String> {
+        self.clipboard_payload
+            .take()
+            .map(|text| clipboard::osc52_sequence(&text))
+    }
+
+    /// Ctrl+C / Ctrl+X in edit mode (item 4): copy or cut
+    /// the active selection to the terminal clipboard via
+    /// OSC 52. Copy is pure selection state — the buffer,
+    /// its dirty flag/version, and the selection itself are
+    /// all preserved. Cut first records the exact payload,
+    /// then deletes the selection through `EditState`'s
+    /// ordinary one-mutation path. With no selection both
+    /// are explicit no-ops: a status note, no payload, and
+    /// no guessed line copy.
+    fn copy_or_cut_selection(&mut self, cut: bool) {
+        let text = if cut {
+            self.edit.as_mut().and_then(|edit| edit.cut_selection())
+        } else {
+            self.edit.as_ref().and_then(|edit| edit.selected_text())
+        };
+        let Some(text) = text else {
+            self.clipboard_payload = None;
+            self.status = Some("nothing selected".to_string());
+            return;
+        };
+        let count = text.chars().count();
+        self.clipboard_payload = Some(text);
+        self.status = Some(format!(
+            "{} {count} chars",
+            if cut { "cut" } else { "copied" }
+        ));
+        if cut {
+            self.rebuild();
+            self.ensure_selected_visible();
+        }
+    }
+
+    /// A bracketed-paste event, when the terminal/crossterm
+    /// delivers one: insert its text into the edit buffer
+    /// as ordinary text. Newlines (LF, CRLF, or a lone CR)
+    /// split lines through the same `EditState::split`
+    /// path as the Enter key; all other characters go
+    /// through `insert_char`, so a leading character or
+    /// split consumes an active selection exactly as typing
+    /// does. Paste is ignored outside edit mode and while
+    /// a confirmation is pending, mirroring key handling.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.edit.as_ref().is_none_or(|edit| edit.pending.is_some()) {
+            return;
+        }
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    // CRLF is one line break, as is a lone CR.
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    if let Some(edit) = &mut self.edit {
+                        edit.split();
+                    }
+                }
+                '\n' => {
+                    if let Some(edit) = &mut self.edit {
+                        edit.split();
+                    }
+                }
+                _ => {
+                    if let Some(edit) = &mut self.edit {
+                        edit.insert_char(c);
+                    }
+                }
+            }
+        }
+        if self.edit.is_some() {
+            self.rebuild();
+            self.ensure_selected_visible();
         }
     }
 
@@ -1270,6 +1363,14 @@ impl Model {
         // `reload_from_disk`); any other key keeps editing
         // with the buffer intact.
         if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Reload)) {
+            // Clipboard keys are inert while a confirmation
+            // is pending: they must not accidentally count
+            // as the generic "any other key" dismissal below.
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C' | 'x' | 'X'))
+            {
+                return false;
+            }
             match key.code {
                 KeyCode::Char('y') => self.reload_from_disk(),
                 _ => {
@@ -1300,7 +1401,14 @@ impl Model {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Esc => return self.esc_edit(),
-            KeyCode::Char('c') if ctrl => return self.esc_edit(),
+            // Clipboard (item 4): Ctrl+C copies and
+            // Ctrl+X cuts the selection via OSC 52.
+            // Neither discards or exits; Esc remains the
+            // discard path. The payload is emitted by the
+            // event loop after the next frame (see
+            // `take_clipboard_osc52`).
+            KeyCode::Char('c' | 'C') if ctrl => self.copy_or_cut_selection(false),
+            KeyCode::Char('x' | 'X') if ctrl => self.copy_or_cut_selection(true),
             KeyCode::Char('s') if ctrl => self.save_edit(),
             KeyCode::Enter => {
                 if let Some(edit) = &mut self.edit {
@@ -1431,10 +1539,15 @@ impl Model {
             return self.handle_edit_key(key);
         }
         match key.code {
+            // Esc backs out of the viewer, exactly like q
+            // (item 4); the final frame stays in scrollback.
+            KeyCode::Esc => return true,
             KeyCode::Char('q') => return true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return true
-            }
+            // Ctrl+C no longer quits and is deliberately a
+            // no-op in view mode: copying a section from
+            // view mode is not part of item 4. This arm
+            // must precede plain `c` (compact toggle).
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Char('c') => self.toggle_compact(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
@@ -2026,6 +2139,17 @@ fn event_loop(
     loop {
         adapt_height(terminal, model)?;
         terminal.draw(|f| draw(f, model))?;
+        // OSC 52 clipboard output (item 4) is emitted only
+        // here: after `draw` has completed (ratatui flushes
+        // the frame before returning), on the same stdout,
+        // and flushed before any further event handling.
+        // A key handler therefore can never interleave the
+        // sequence with frame output.
+        if let Some(sequence) = model.take_clipboard_osc52() {
+            let mut out = io::stdout();
+            out.write_all(sequence.as_bytes())?;
+            out.flush()?;
+        }
         // Debounced live re-highlighting (Step 1.5): while
         // a refresh is pending, block on `poll` with the
         // remaining debounce interval as the timeout instead
@@ -2050,6 +2174,7 @@ fn event_loop(
                     return Ok(());
                 }
             }
+            Event::Paste(text) => model.handle_paste(&text),
             Event::Mouse(m) => model.handle_mouse(m),
             Event::Resize(w, h) => {
                 model.term_size = (w, h);
@@ -3902,22 +4027,189 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // ----- Editing fine-tuning, item 4: clipboard -----
+
     #[test]
-    fn ctrl_c_in_edit_mode_is_the_discard_flow_not_quit() {
-        let (mut m, path) = temp_model("ctrlc", TWO_ROOT_SRC);
+    fn ctrl_c_copies_without_touching_the_buffer_dirty_state_or_selection() {
+        let (mut m, path) = temp_model("clipcopy", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press_shift(&mut m, KeyCode::Right);
+        press_shift(&mut m, KeyCode::Right);
+        let before = m.edit.as_ref().unwrap();
+        assert_eq!(before.selection_range(), Some(((0, 0), (0, 2))));
+        assert!(!before.dirty);
+        assert_eq!(before.version, 0);
+
+        press_ctrl(&mut m, KeyCode::Char('c'));
+
+        let edit = m.edit.as_ref().expect("Ctrl+C stays in edit mode");
+        assert_eq!(edit.pending, None, "Ctrl+C must not start the discard flow");
+        assert_eq!(edit.lines[0].text, "fn a() {");
+        assert!(!edit.dirty);
+        assert_eq!(edit.version, 0);
+        assert_eq!(edit.selection_range(), Some(((0, 0), (0, 2))));
+        assert_eq!(m.status.as_deref(), Some("copied 2 chars"));
+        assert_eq!(
+            m.take_clipboard_osc52().as_deref(),
+            Some("\x1b]52;c;Zm4=\x07")
+        );
+        assert_eq!(m.take_clipboard_osc52(), None, "the payload is taken once");
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn copy_and_cut_with_no_selection_are_status_noops() {
+        let (mut m, path) = temp_model("clipnone", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        for code in [KeyCode::Char('c'), KeyCode::Char('x')] {
+            press_ctrl(&mut m, code);
+            let edit = m.edit.as_ref().unwrap();
+            assert_eq!(edit.lines[0].text, "fn a() {");
+            assert!(!edit.dirty);
+            assert_eq!(edit.version, 0);
+            assert_eq!(edit.pending, None);
+            assert_eq!(m.status.as_deref(), Some("nothing selected"));
+            assert_eq!(m.take_clipboard_osc52(), None);
+        }
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn ctrl_x_cuts_with_one_bump_and_the_save_is_byte_exact() {
+        let (mut m, path) = temp_model("clipcut", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press_shift(&mut m, KeyCode::Right);
+        press_shift(&mut m, KeyCode::Right);
+
+        press_ctrl(&mut m, KeyCode::Char('x'));
+
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.lines[0].text, " a() {");
+        assert!(edit.dirty);
+        assert_eq!(edit.version, 1, "the cut is one mutation");
+        assert!(!edit.has_selection());
+        assert_eq!(m.status.as_deref(), Some("cut 2 chars"));
+        assert_eq!(
+            m.take_clipboard_osc52().as_deref(),
+            Some("\x1b]52;c;Zm4=\x07")
+        );
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b" a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn view_mode_esc_quits_and_ctrl_c_is_a_noop() {
+        let mut m = two_root_model();
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!quit, "view-mode Ctrl+C no longer quits");
+        assert!(
+            !m.compact,
+            "view-mode Ctrl+C must not reach the plain-c arm"
+        );
+        assert!(m.edit.is_none());
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(quit, "view-mode Esc quits like q");
+    }
+
+    #[test]
+    fn clipboard_keys_are_inert_while_a_reload_confirmation_is_pending() {
+        let (mut m, path) = temp_model("clipreloadpending", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press_shift(&mut m, KeyCode::Right);
+        press(&mut m, KeyCode::Char('x'));
+        std::fs::write(&path, "fn ext() {\n    z();\n}\n").expect("external rewrite");
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Reload)
+        );
+        let status = m.status.clone();
+        for code in [KeyCode::Char('c'), KeyCode::Char('x')] {
+            press_ctrl(&mut m, code);
+            let edit = m.edit.as_ref().unwrap();
+            assert_eq!(edit.pending, Some(crate::edit::Pending::Reload));
+            assert_eq!(m.status, status, "an inert key must not dismiss the offer");
+            assert!(edit.lines[0].text.starts_with('x'));
+            assert_eq!(m.take_clipboard_osc52(), None);
+        }
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn clipboard_keys_are_inert_while_a_discard_confirmation_is_pending() {
+        let (mut m, path) = temp_model("clipdiscardpending", TWO_ROOT_SRC);
         select_section(&mut m, &[0]);
         press(&mut m, KeyCode::Enter);
         press(&mut m, KeyCode::Char('x'));
-        // press() asserts the key does not quit the app.
-        let quit = m.handle_key(KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-        ));
-        assert!(!quit);
+        press(&mut m, KeyCode::Esc);
         assert_eq!(
             m.edit.as_ref().unwrap().pending,
             Some(crate::edit::Pending::Discard)
         );
+        for code in [KeyCode::Char('c'), KeyCode::Char('x')] {
+            press_ctrl(&mut m, code);
+            let edit = m.edit.as_ref().unwrap();
+            assert_eq!(edit.pending, Some(crate::edit::Pending::Discard));
+            assert!(edit.lines[0].text.starts_with('x'));
+            assert_eq!(m.take_clipboard_osc52(), None);
+        }
         std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn clipboard_works_the_same_in_a_create_session() {
+        let (mut m, target, dir) = create_model("clipboard", "notes.txt");
+        type_str(&mut m, "abc");
+        press(&mut m, KeyCode::Home);
+        press_shift(&mut m, KeyCode::Right);
+        press_shift(&mut m, KeyCode::Right);
+        press_ctrl(&mut m, KeyCode::Char('c'));
+        assert_eq!(m.status.as_deref(), Some("copied 2 chars"));
+        assert_eq!(
+            m.take_clipboard_osc52().as_deref(),
+            Some("\x1b]52;c;YWI=\x07")
+        );
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "abc");
+        press_ctrl(&mut m, KeyCode::Char('x'));
+        assert_eq!(m.status.as_deref(), Some("cut 2 chars"));
+        assert_eq!(
+            m.take_clipboard_osc52().as_deref(),
+            Some("\x1b]52;c;YWI=\x07")
+        );
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "c");
+        assert!(m.create);
+        assert!(
+            !target.exists(),
+            "clipboard operations never write the file"
+        );
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn bracketed_paste_event_text_is_inserted_as_text() {
+        let (mut m, path) = temp_model("clippaste", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        m.handle_paste("X\r\nY");
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.lines[0].text, "X");
+        assert_eq!(edit.lines[1].text, "Yfn a() {");
+        assert!(edit.dirty);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+
+        // Outside edit mode a paste event changes nothing.
+        let mut view = two_root_model();
+        let rows_before = view.rows.clone();
+        view.handle_paste("ignored");
+        assert_eq!(view.rows, rows_before);
+        assert!(view.status.is_none());
     }
 }

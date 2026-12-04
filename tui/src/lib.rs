@@ -8,6 +8,7 @@
 //! output. It modifies no `rrg` code.
 
 pub mod app;
+pub mod clipboard;
 pub mod edit;
 pub mod highlight;
 pub mod model;
