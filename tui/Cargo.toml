@@ -26,6 +26,16 @@ unicode-width = "=0.2.3"
 # crate pins them (see ../Cargo.toml).
 serde = { version = "=1.0.229", features = ["derive"] }
 toml = "=1.2.3"
+# Fallback highlighting for the languages with no tree-sitter
+# grammar (PowerShell / Julia / HCL): syntect, trimmed — no
+# bundled syntaxes, no bundled themes (the grammars are
+# vendored in `syntaxes/`, see its PROVENANCE.md; the theme is
+# the viewer's own scope→group mapping in `src/fallback.rs`).
+# The regex engine is the `regex-onig` feature on these two
+# lines: if the oniguruma C build is ever a problem (e.g. on
+# Windows), switch BOTH lines to `regex-fancy` (pure Rust) —
+# that is the whole switch.
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "dump-load", "regex-onig"] }
 # Step 0.5 highlighting: the tree-sitter core + grammar crates,
 # pinned exactly to the same versions the `rrg` crate pins (see
 # ../Cargo.toml). Highlighting is hand-rolled on the core
@@ -52,3 +62,11 @@ tree-sitter-scala = "=0.26.14"
 tree-sitter-swift = "=0.7.4"
 tree-sitter-typescript = "=0.23.2"
 tree-sitter-zig = "=1.1.2"
+
+[build-dependencies]
+# build.rs compiles the vendored grammars into a syntect dump
+# (OUT_DIR/fallback-syntaxes.bin) so startup loads a binary
+# blob (~10 ms) instead of parsing YAML (~0.5 s). Same engine
+# switch as the runtime line above: `regex-onig` here must
+# match it.
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "yaml-load", "dump-create", "regex-onig"] }

@@ -59,8 +59,12 @@
 //!   reads the spans of the rows it draws.
 //!
 //! Languages with no grammar (profile tier: PowerShell,
-//! Julia, …; generic tier; unknown languages) get `None` and
-//! render exactly as in Step 0 — plain.
+//! Julia, …; generic tier; unknown languages) get `None`
+//! from THIS engine. Three of them — PowerShell, Julia, HCL
+//! — are covered instead by the syntect fallback
+//! (`crate::fallback`), reached through
+//! `highlight_with_fallback`; the rest render exactly as in
+//! Step 0 — plain.
 
 use std::borrow::Cow;
 
@@ -344,6 +348,31 @@ pub fn highlight(lang: &str, lines: &[String]) -> Option<FileHighlights> {
         offset += line.len() + 1; // the '\n' the join inserted
     }
     Some(FileHighlights { lines: out })
+}
+
+/// Whether `lang` is served by the syntect fallback engine
+/// (`crate::fallback`): the languages with no tree-sitter
+/// grammar that the fallback covers — PowerShell, Julia,
+/// HCL. The editor's session setup consults this to keep
+/// fallback languages on the Static span provider (the
+/// fallback pass is far too heavy to re-run per edit; see
+/// `crate::fallback`'s module docs).
+pub fn is_fallback_lang(lang: &str) -> bool {
+    crate::fallback::supports(lang)
+}
+
+/// Highlight one file with the best available engine: the
+/// tree-sitter engine above where a grammar exists, the
+/// syntect fallback (`crate::fallback`) for the languages
+/// it covers. This is the entry point the open / reload /
+/// save paths use. The editor's LIVE re-highlight path
+/// deliberately keeps using `highlight` alone: for fallback
+/// languages it returns `None` there, the live provider
+/// keeps its previous spans, and — the session setup having
+/// never constructed a live provider for them at all — the
+/// question does not arise in practice.
+pub fn highlight_with_fallback(lang: &str, lines: &[String]) -> Option<FileHighlights> {
+    highlight(lang, lines).or_else(|| crate::fallback::highlight(lang, lines))
 }
 
 #[cfg(test)]
