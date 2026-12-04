@@ -586,6 +586,94 @@ pub fn render_text_row(
     (format!("{prefix}{body}"), spans)
 }
 
+/// The soft-wrap segmentation of a tab-expanded line of
+/// `len` display characters into chunks of at most `avail`
+/// columns: a list of `[start, end)` character ranges over
+/// the expanded text. A line that fits — including one
+/// exactly `avail` wide, and the empty line — is a single
+/// segment; a longer line breaks mid-word when it must
+/// (there is no word wrapping: pasted blobs with no spaces
+/// still fit). Shared by the edit buffer's renderer
+/// (`render_text_row_segments`) and its cursor / vertical
+/// movement mapping (`edit`), so the two can never disagree
+/// about where a segment boundary falls.
+pub(crate) fn wrap_ranges(len: usize, avail: usize) -> Vec<(usize, usize)> {
+    if avail == 0 || len <= avail {
+        return vec![(0, len)];
+    }
+    let mut out = Vec::with_capacity(len.div_ceil(avail));
+    let mut start = 0;
+    while start < len {
+        let end = (start + avail).min(len);
+        out.push((start, end));
+        start = end;
+    }
+    out
+}
+
+/// `render_text_row` with soft wrapping (edit mode only):
+/// when the tab-expanded text is wider than the space the
+/// terminal leaves for it — `term_width` columns minus the
+/// row's own prefix (gutter + indent) — it is cut into
+/// display segments of that width, one returned row each.
+/// The first row is exactly `render_text_row`'s output cut
+/// to the first segment; continuation rows carry a blank
+/// gutter (spaces in place of the number, marker slot and
+/// `|`) and continue the text at the same left column, with
+/// the line's spans sliced at the segment boundaries (a
+/// span crossing a boundary continues on the next row,
+/// rebased over that row's text). Display-only: the source
+/// text itself is never altered. `term_width == 0` means
+/// the terminal width is unknown and disables wrapping —
+/// the result is the single unwrapped row, exactly as
+/// `render_text_row` returns it.
+pub fn render_text_row_segments(
+    line_no: usize,
+    width: usize,
+    indent: &str,
+    text: &str,
+    spans: &[LineSpan],
+    term_width: usize,
+) -> Vec<(String, Vec<LineSpan>)> {
+    let prefix = format!("{:>width$}   | {indent}", line_no, width = width);
+    let prefix_chars = prefix.chars().count();
+    let avail = term_width.saturating_sub(prefix_chars);
+    if term_width == 0 || avail == 0 {
+        return vec![render_text_row(line_no, width, indent, text, spans)];
+    }
+    let (body, body_spans) = expand_tabs_styled(text, spans, prefix_chars);
+    let body_chars: Vec<char> = body.chars().collect();
+    let ranges = wrap_ranges(body_chars.len(), avail);
+    if ranges.len() == 1 {
+        let spans = body_spans
+            .into_iter()
+            .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
+            .collect();
+        return vec![(format!("{prefix}{body}"), spans)];
+    }
+    let blank = " ".repeat(prefix_chars);
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, end))| {
+            let segment: String = body_chars[start..end].iter().collect();
+            let row_prefix = if i == 0 { &prefix } else { &blank };
+            let spans = body_spans
+                .iter()
+                .filter_map(|&(s, e, g)| {
+                    let (s, e) = (s.max(start), e.min(end));
+                    (s < e).then_some((
+                        s - start + prefix_chars,
+                        e - start + prefix_chars,
+                        g,
+                    ))
+                })
+                .collect();
+            (format!("{row_prefix}{segment}"), spans)
+        })
+        .collect()
+}
+
 /// Build the full visible-row list for the current fold state:
 /// the file header row, then the root level — in the default
 /// (truthful) mode, every source line that belongs to no

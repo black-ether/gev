@@ -345,6 +345,13 @@ impl Model {
                 self.lines.len(),
                 self.edit.as_ref().map_or(0, |e| e.delta()),
             );
+            // Soft wrap: the buffer renders (and its cursor
+            // / ↑↓ movement maps) against the terminal's
+            // current width.
+            if let Some(edit) = &mut self.edit {
+                let term_cols = self.term_size.0 as usize;
+                edit.set_layout(width, term_cols);
+            }
             if let (Some(edit), Some(live)) = (self.edit.as_ref(), self.live.as_mut()) {
                 live.observe_version(edit.version, Instant::now());
             }
@@ -361,10 +368,11 @@ impl Model {
                     };
                     rows.extend(edit.render_block(width, &provider));
                     // Selection and the terminal cursor follow
-                    // the buffer cursor's line (row 0 is the
-                    // header, buffer lines follow it).
-                    self.selected = 1 + edit.cursor_line;
-                    let col = edit.cursor_display_col(width);
+                    // the buffer cursor's DISPLAY row (row 0 is
+                    // the header, the buffer's display rows —
+                    // wrap segments included — follow it).
+                    let (offset, col) = edit.cursor_display_pos(width);
+                    self.selected = 1 + offset;
                     self.cursor_pos = Some((self.selected, col as u16));
                 }
                 None => {
@@ -385,6 +393,13 @@ impl Model {
             self.lines.len(),
             self.edit.as_ref().map_or(0, |e| e.delta()),
         );
+        // Soft wrap: the buffer renders (and its cursor /
+        // ↑↓ movement maps) against the terminal's current
+        // width.
+        if let Some(edit) = &mut self.edit {
+            let term_cols = self.term_size.0 as usize;
+            edit.set_layout(width, term_cols);
+        }
         // Feed the buffer's version to the live provider:
         // a version it has not refreshed for marks it stale
         // and starts the debounce clock (see the event
@@ -424,15 +439,17 @@ impl Model {
         match &self.edit {
             Some(edit) => {
                 // Selection and the terminal cursor follow
-                // the buffer cursor's line.
-                if let Some(i) = self
+                // the buffer cursor's DISPLAY row: the first
+                // row of its line (its first wrap segment),
+                // plus the segment the cursor sits on.
+                let (offset, col) = edit.cursor_display_pos(width);
+                if let Some(block_start) = self
                     .rows
                     .iter()
-                    .position(|r| r.kind == (RowKind::Edit { index: edit.cursor_line }))
+                    .position(|r| matches!(r.kind, RowKind::Edit { .. }))
                 {
-                    self.selected = i;
+                    self.selected = block_start + offset;
                 }
-                let col = edit.cursor_display_col(width);
                 self.cursor_pos = Some((self.selected, col as u16));
             }
             None => self.cursor_pos = None,
@@ -1556,6 +1573,10 @@ pub fn run(mut model: Model) -> io::Result<()> {
 
     let (tw, th) = terminal::size()?;
     model.term_size = (tw, th);
+    // Rebuild with the real terminal width known: an edit
+    // session (a create session opens in one) soft-wraps
+    // its buffer against it.
+    model.rebuild();
     // Anchor the region at the cursor row (where the shell prompt
     // line is), as an inline viewport would.
     let (_, cy) = crossterm::cursor::position().unwrap_or((0, th.saturating_sub(1)));
@@ -1629,6 +1650,14 @@ fn event_loop(
             Event::Mouse(m) => model.handle_mouse(m),
             Event::Resize(w, h) => {
                 model.term_size = (w, h);
+                // The wrap segmentation depends on the
+                // terminal width: rebuild (edit mode
+                // re-wraps; view rows are width-independent
+                // and come back identical), then keep the
+                // selection — in edit mode, the cursor's
+                // display row — on screen.
+                model.rebuild();
+                model.ensure_selected_visible();
                 // Clamp the region into the new terminal size; the
                 // height re-adapts at the top of the loop.
                 let mut area = model.area;

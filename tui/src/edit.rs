@@ -77,6 +77,16 @@ pub struct EditState {
     /// that line's ending — which may itself be `None` only
     /// for a one-line file, impossible above a buffer).
     pub above_ending: Option<Ending>,
+    /// Soft wrap (edit mode only): the layout the buffer
+    /// was last rendered with — the gutter width and the
+    /// terminal's column count (`0` = unknown, wrapping
+    /// disabled and ↑/↓ keep their logical-line meaning).
+    /// Set by the app on every rebuild (`set_layout`), it
+    /// drives display-row ↑/↓ movement and the cursor's
+    /// display mapping, so movement, rendering and the
+    /// cursor always share one segmentation.
+    layout_gutter: usize,
+    layout_term: usize,
 }
 
 impl EditState {
@@ -105,7 +115,18 @@ impl EditState {
             depth,
             dominant,
             above_ending,
+            layout_gutter: 0,
+            layout_term: 0,
         }
+    }
+
+    /// Record the layout the app is about to render with:
+    /// the gutter (line-number column) width and the
+    /// terminal's width in columns (`0` = unknown, which
+    /// disables wrapping). Called on every rebuild.
+    pub fn set_layout(&mut self, gutter: usize, term_cols: usize) {
+        self.layout_gutter = gutter;
+        self.layout_term = term_cols;
     }
 
     /// The buffer's line count at entry (its original
@@ -261,17 +282,75 @@ impl EditState {
         }
     }
 
+    /// ↑: move one DISPLAY row up — to the previous wrap
+    /// segment of the cursor's line, or to the last segment
+    /// of the line above — preserving the goal display
+    /// column (the cursor's offset within its segment,
+    /// clamped by a shorter target segment). With no wrap layout (the
+    /// terminal width is unknown), or when nothing wraps,
+    /// the segments are the lines themselves and this is
+    /// exactly the logical-line move it always was.
     pub fn move_up(&mut self) {
-        if self.cursor_line > 0 {
-            self.cursor_line -= 1;
-            self.cursor_col = self.cursor_col.min(self.char_len(self.cursor_line));
-        }
+        self.move_display_row(-1);
     }
 
+    /// ↓: one display row down, as `move_up`.
     pub fn move_down(&mut self) {
-        if self.cursor_line + 1 < self.lines.len() {
-            self.cursor_line += 1;
-            self.cursor_col = self.cursor_col.min(self.char_len(self.cursor_line));
+        self.move_display_row(1);
+    }
+
+    fn move_display_row(&mut self, dir: isize) {
+        // Locate the cursor's display row within the whole
+        // buffer block, and the block's display-row count.
+        let gutter = self.layout_gutter;
+        let mut cursor_row = 0usize;
+        let mut total_rows = 0usize;
+        for i in 0..self.lines.len() {
+            let n = self.line_segments(i, gutter).len();
+            if i == self.cursor_line {
+                cursor_row = total_rows + self.cursor_segment(gutter).0;
+            }
+            total_rows += n;
+        }
+        let target = cursor_row as isize + dir;
+        if target < 0 || target >= total_rows as isize {
+            return; // top / bottom display row: no move
+        }
+        let target = target as usize;
+        // The goal display column for this move is the
+        // cursor's offset within its current segment: the
+        // target segment is entered at the same offset,
+        // clamped to the segment's length when it is
+        // shorter (the clamp then re-aims the next move,
+        // exactly as the logical-line move clamps the
+        // column at a shorter line — the behaviour the
+        // pre-wrap movement tests pin).
+        let goal = self.cursor_segment(gutter).1;
+        // Resolve the target display row back to a buffer
+        // (line, segment), then to a char column: the
+        // segment's start plus the goal, clamped to the
+        // segment (a shorter segment or line end clamps;
+        // the goal itself survives for the next move).
+        let mut acc = 0usize;
+        for i in 0..self.lines.len() {
+            let segments = self.line_segments(i, gutter);
+            if target < acc + segments.len() {
+                let (start, end) = segments[target - acc];
+                let pos = (start + goal).min(end.max(start));
+                // A non-final segment's end is the next
+                // segment's start: aiming at the goal on a
+                // full segment may land exactly there, which
+                // is the same char boundary.
+                let pos = pos.min(self.expanded_len(i, gutter));
+                self.cursor_line = i;
+                self.cursor_col = expanded_pos_to_char(
+                    &self.lines[i].text,
+                    self.prefix_chars(i, gutter),
+                    pos,
+                );
+                return;
+            }
+            acc += segments.len();
         }
     }
 
@@ -283,61 +362,186 @@ impl EditState {
         self.cursor_col = self.char_len(self.cursor_line);
     }
 
-    /// One `Row` per buffer line: line number
-    /// `start_line + index`, indent `"  ".repeat(depth - 1)`
-    /// for index 0 (where the section's header text sits)
-    /// and `"  ".repeat(depth)` for the rest (where its body
-    /// lines sit).
-    pub fn render_block(&self, width: usize, provider: &SpanProvider) -> Vec<Row> {
-        self.lines
-            .iter()
-            .enumerate()
-            .map(|(index, line)| {
-                let indent = if index == 0 {
-                    "  ".repeat(self.depth.saturating_sub(1))
-                } else {
-                    "  ".repeat(self.depth)
-                };
-                let (text, spans) = model::render_text_row(
-                    self.start_line + index,
-                    width,
-                    &indent,
-                    &line.text,
-                    provider.spans_for(index),
-                );
-                Row {
-                    text,
-                    kind: RowKind::Edit { index },
-                    spans,
-                }
-            })
-            .collect()
-    }
-
-    /// The display column of the buffer cursor within its
-    /// rendered row: prefix chars + indent chars + the
-    /// tab-expanded width of the buffer text before the
-    /// cursor (tabs counted from the row's start, as the
-    /// row renderer counts them).
-    pub fn cursor_display_col(&self, width: usize) -> usize {
-        let indent = if self.cursor_line == 0 {
+    /// The indent a buffer line renders with:
+    /// `"  ".repeat(depth - 1)` for index 0 (where the
+    /// section's header text sits) and `"  ".repeat(depth)`
+    /// for the rest (where its body lines sit).
+    fn indent_for(&self, index: usize) -> String {
+        if index == 0 {
             "  ".repeat(self.depth.saturating_sub(1))
         } else {
             "  ".repeat(self.depth)
-        };
-        let prefix = format!(
-            "{:>width$}   | {indent}",
-            self.start_line + self.cursor_line,
+        }
+    }
+
+    /// The character count of a buffer line's rendered
+    /// prefix (line number in the gutter column, marker
+    /// slot, ` | `, indent) — the column its text starts
+    /// at, and where tab expansion starts counting.
+    fn prefix_chars(&self, index: usize, width: usize) -> usize {
+        format!(
+            "{:>width$}   | {}",
+            self.start_line + index,
+            self.indent_for(index),
             width = width
-        );
-        let prefix_chars = prefix.chars().count();
-        let before: String = self.lines[self.cursor_line]
+        )
+        .chars()
+        .count()
+    }
+
+    /// The text width available to a buffer line under the
+    /// recorded layout: the terminal width minus its
+    /// prefix. `None` when wrapping is disabled (terminal
+    /// width unknown, or no room at all) — the line then
+    /// renders as a single segment, as before this feature.
+    fn avail_for(&self, index: usize, width: usize) -> Option<usize> {
+        if self.layout_term == 0 {
+            return None;
+        }
+        self.layout_term
+            .checked_sub(self.prefix_chars(index, width))
+            .filter(|avail| *avail > 0)
+    }
+
+    /// The tab-expanded display length of a buffer line
+    /// (tabs counted from its row's start, as the renderer
+    /// counts them).
+    fn expanded_len(&self, index: usize, width: usize) -> usize {
+        model::expand_tabs(
+            &self.lines[index].text,
+            self.prefix_chars(index, width),
+        )
+        .chars()
+        .count()
+    }
+
+    /// A buffer line's wrap segmentation under the recorded
+    /// layout: `[start, end)` ranges over its tab-expanded
+    /// text (`model::wrap_ranges` — the same segmentation
+    /// the renderer slices with). One segment covering the
+    /// whole line when wrapping is disabled for it.
+    fn line_segments(&self, index: usize, width: usize) -> Vec<(usize, usize)> {
+        let len = self.expanded_len(index, width);
+        match self.avail_for(index, width) {
+            Some(avail) => model::wrap_ranges(len, avail),
+            None => vec![(0, len)],
+        }
+    }
+
+    /// The cursor's position within its line's wrap
+    /// segmentation: `(segment index, offset within the
+    /// segment)` in expanded display columns. The mapping
+    /// goes through the same tab expansion the renderer
+    /// uses. A cursor at the very end of a line whose
+    /// expanded length is an exact multiple of the segment
+    /// width stays on the last segment (offset = its full
+    /// width) instead of pointing at a segment that does
+    /// not exist.
+    fn cursor_segment(&self, width: usize) -> (usize, usize) {
+        let index = self.cursor_line;
+        let prefix = self.prefix_chars(index, width);
+        let before: String = self.lines[index]
             .text
             .chars()
             .take(self.cursor_col)
             .collect();
-        prefix_chars + model::expand_tabs(&before, prefix_chars).chars().count()
+        let pos = model::expand_tabs(&before, prefix).chars().count();
+        let segments = self.line_segments(index, width);
+        if pos == self.expanded_len(index, width) && pos > 0 {
+            let last = segments.len() - 1;
+            return (last, pos - segments[last].0);
+        }
+        for (i, &(start, end)) in segments.iter().enumerate() {
+            if pos < end || i == segments.len() - 1 {
+                return (i, pos - start);
+            }
+        }
+        unreachable!("segments cover the whole line")
     }
+
+    /// One `Row` per buffer line — or, with soft wrap, one
+    /// row per wrap SEGMENT of it: a line wider than the
+    /// space the layout leaves for its text breaks into
+    /// continuation rows (blank gutter, text continuing at
+    /// the same left column; see
+    /// `model::render_text_row_segments`). Every segment
+    /// row carries the line's `RowKind::Edit` index, so the
+    /// block's rows are the buffer's display rows in order.
+    /// Display-only: the buffer lines themselves never
+    /// change, and a save writes them byte-exact.
+    pub fn render_block(&self, width: usize, provider: &SpanProvider) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(self.lines.len());
+        for (index, line) in self.lines.iter().enumerate() {
+            let segments = model::render_text_row_segments(
+                self.start_line + index,
+                width,
+                &self.indent_for(index),
+                &line.text,
+                provider.spans_for(index),
+                self.layout_term,
+            );
+            rows.extend(segments.into_iter().map(|(text, spans)| Row {
+                text,
+                kind: RowKind::Edit { index },
+                spans,
+            }));
+        }
+        rows
+    }
+
+    /// The buffer cursor's display position within the
+    /// rendered block: `(display-row offset within the
+    /// block, display column within that row)`. The row
+    /// offset counts wrap segments, so the app can place
+    /// both the selection and the terminal cursor on the
+    /// segment row the cursor actually sits on — the
+    /// cursor is always on a rendered row, however long
+    /// its line is.
+    pub fn cursor_display_pos(&self, width: usize) -> (usize, usize) {
+        let mut row = 0usize;
+        for i in 0..self.cursor_line {
+            row += self.line_segments(i, width).len();
+        }
+        let (segment, offset) = self.cursor_segment(width);
+        (
+            row + segment,
+            self.prefix_chars(self.cursor_line, width) + offset,
+        )
+    }
+
+    /// The display column of the buffer cursor within its
+    /// rendered (segment) row: prefix chars + the cursor's
+    /// offset within its wrap segment, the tab-expanded
+    /// width of the buffer text before the cursor within
+    /// the segment (tabs counted from the row's start, as
+    /// the row renderer counts them).
+    pub fn cursor_display_col(&self, width: usize) -> usize {
+        self.cursor_display_pos(width).1
+    }
+}
+
+/// The char index in `text` whose tab-expanded position
+/// (tabs counted from display column `start_col`, as the
+/// renderer counts them) is `pos`: the char boundary at
+/// exactly `pos` when one exists; a `pos` inside a tab's
+/// expansion lands just past the tab; a `pos` past the end
+/// clamps to the line's char length. The inverse of the
+/// expansion `EditState::cursor_segment` maps through.
+fn expanded_pos_to_char(text: &str, start_col: usize, pos: usize) -> usize {
+    let mut col = start_col;
+    let mut expanded = 0usize;
+    for (i, ch) in text.chars().enumerate() {
+        if expanded >= pos {
+            return i;
+        }
+        let w = if ch == '\t' { 8 - (col % 8) } else { 1 };
+        expanded += w;
+        col += w;
+        if expanded >= pos {
+            return i + 1;
+        }
+    }
+    text.chars().count()
 }
 
 /// How long after the last edit the live provider waits
@@ -789,6 +993,198 @@ mod tests {
         e.cursor_line = 1;
         e.cursor_col = 4;
         assert_eq!(e.cursor_display_col(2), 11 + 4);
+    }
+
+    // ----- Soft wrap (edit mode only) -----
+
+    /// A depth-0 buffer (every line's prefix is the same:
+    /// gutter 1 + 5 = 6 chars) laid out at `term` columns,
+    /// so the available text width is `term - 6`.
+    fn wrap_buf(texts: &[&str], term: usize) -> EditState {
+        let mut e = EditState::new(
+            vec![],
+            1,
+            (1, texts.len()),
+            texts
+                .iter()
+                .map(|t| BufLine {
+                    text: t.to_string(),
+                    ending: Ending::Lf,
+                })
+                .collect(),
+            0,
+            0,
+            0,
+            None,
+            None,
+        );
+        e.set_layout(1, term);
+        e
+    }
+
+    fn wrap_rows(e: &EditState) -> Vec<Row> {
+        let provider = SpanProvider::new(None, 1, e.lines.len());
+        e.render_block(1, &provider)
+    }
+
+    #[test]
+    fn wrap_exact_width_does_not_wrap() {
+        // Available width 10 (term 16 − prefix 6); a line
+        // exactly 10 wide stays one row.
+        let e = wrap_buf(&["0123456789"], 16);
+        let rows = wrap_rows(&e);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "1   | 0123456789");
+    }
+
+    #[test]
+    fn wrap_width_plus_one_wraps_onto_a_blank_gutter_row() {
+        let e = wrap_buf(&["0123456789X"], 16);
+        let rows = wrap_rows(&e);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "1   | 0123456789");
+        // Continuation: blank gutter (no number, no marker),
+        // text at the same left column as the first segment.
+        assert_eq!(rows[1].text, "      X");
+        assert_eq!(rows[1].kind, RowKind::Edit { index: 0 });
+    }
+
+    #[test]
+    fn wrap_long_unbroken_token_breaks_mid_word() {
+        // A 25-char token with no spaces: 10 + 10 + 5,
+        // broken mid-word — the segments reassemble into
+        // the original line exactly.
+        let line = "abcdefghijklmnopqrstuvwxy";
+        let e = wrap_buf(&[line], 16);
+        let rows = wrap_rows(&e);
+        assert_eq!(rows.len(), 3);
+        let joined: String = rows
+            .iter()
+            .map(|r| r.text[6..].to_string())
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(joined, line);
+        assert_eq!(rows[2].text, "      uvwxy");
+        // Display-only: the buffer line itself is untouched.
+        assert_eq!(e.lines[0].text, line);
+    }
+
+    #[test]
+    fn wrap_empty_line_is_one_segment() {
+        let e = wrap_buf(&[""], 16);
+        let rows = wrap_rows(&e);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "1   | ");
+    }
+
+    #[test]
+    fn wrap_tabbed_line_wraps_on_its_expanded_width() {
+        // The tab starts at display column 6, so it expands
+        // to 2 spaces (next 8-stop is 8): expanded width is
+        // 2 + 8 = 10 — exactly the available width, no wrap.
+        let e = wrap_buf(&["\t12345678"], 16);
+        let rows = wrap_rows(&e);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "1   |   12345678");
+        // One more char: expanded width 11 wraps, and the
+        // last segment is just that char.
+        let e = wrap_buf(&["\t123456789"], 16);
+        let rows = wrap_rows(&e);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].text, "      9");
+    }
+
+    #[test]
+    fn wrap_cursor_mapping_round_trips_including_the_very_end() {
+        let line = "abcdefghijklmnopqrstuvwxy"; // 25 chars, segments 10/10/5
+        let mut e = wrap_buf(&[line], 16);
+        for col in 0..=25usize {
+            e.cursor_col = col;
+            let (row, display_col) = e.cursor_display_pos(1);
+            let (segment, offset) = e.cursor_segment(1);
+            assert_eq!(row, segment, "col {col}: block row is the segment");
+            assert_eq!(display_col, 6 + offset, "col {col}");
+            // Round-trip: the display position maps back to
+            // exactly the char column it came from.
+            let segments = e.line_segments(0, 1);
+            let back = expanded_pos_to_char(line, 6, segments[segment].0 + offset);
+            assert_eq!(back, col, "col {col} round-trips");
+        }
+        // The very end of the line: last segment, offset 5.
+        e.cursor_col = 25;
+        assert_eq!(e.cursor_display_pos(1), (2, 6 + 5));
+        // A segment boundary: col 10 is the START of
+        // segment 1, not the end of segment 0.
+        e.cursor_col = 10;
+        assert_eq!(e.cursor_display_pos(1), (1, 6));
+        // End of a line whose length is an exact multiple
+        // of the width stays on the last segment.
+        let mut e = wrap_buf(&["01234567890123456789"], 16);
+        e.cursor_col = 20;
+        assert_eq!(e.cursor_display_pos(1), (1, 6 + 10));
+    }
+
+    #[test]
+    fn wrap_up_down_move_by_display_rows_with_goal_column() {
+        let mut e = wrap_buf(
+            &["abcdefghijklmnopqrstuvwxy", "ab", "ABCDEFGHIJKLMNOPQRSTUVWXY"],
+            16,
+        );
+        // Within the wrapped line: ↓ steps segment to
+        // segment at the same segment offset (the goal).
+        e.cursor_col = 7;
+        e.move_down();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 17));
+        e.move_down();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 25)); // last segment clamps at its end
+        // Between lines: ↓ from the last segment lands on
+        // the next line's first segment; the short line
+        // clamps the column (and re-aims the goal, as the
+        // logical move always has).
+        e.move_down();
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 2));
+        e.move_down();
+        assert_eq!((e.cursor_line, e.cursor_col), (2, 2));
+        // ↑ retraces display rows: last segment of the line
+        // above, at the current offset.
+        e.cursor_line = 1;
+        e.cursor_col = 2;
+        e.move_up();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 22));
+        // Top and bottom display rows are hard stops.
+        e.cursor_line = 0;
+        e.cursor_col = 0;
+        e.move_up();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 0));
+        e.cursor_line = 2;
+        e.cursor_col = 25;
+        e.move_down();
+        assert_eq!((e.cursor_line, e.cursor_col), (2, 25));
+        assert!(!e.dirty, "movement alone never dirties");
+    }
+
+    #[test]
+    fn wrap_highlight_spans_slice_across_the_wrap_boundary() {
+        // A 30-char string literal wraps 10/10/10; the
+        // String span must be sliced at the boundaries and
+        // continue, rebased, on every segment row.
+        let line = "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
+        assert_eq!(line.chars().count(), 30);
+        let e = wrap_buf(&[line], 16);
+        let hl = highlight::highlight("rust", &[line.to_string()])
+            .expect("rust highlights");
+        let provider = SpanProvider::new(Some(&hl), 1, 1);
+        let rows = e.render_block(1, &provider);
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert!(
+                row.spans
+                    .iter()
+                    .any(|&(s, en, g)| g == Group::String && s == 6 && en == 16),
+                "segment row carries the String span across its full text: {:?}",
+                row.spans
+            );
+        }
     }
 
     // ----- Step 1.5 Feature 1: the live span provider -----
