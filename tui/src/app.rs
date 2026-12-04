@@ -35,10 +35,18 @@ use rrg::model::FileOutline;
 use crate::highlight::{self, FileHighlights};
 use crate::model::{self, Node, Path, Row, RowKind};
 use crate::outline;
+use crate::rawfile::RawFile;
 use crate::theme::{LoadedTheme, Theme};
 
 /// The interactive state (the Elm "model").
 pub struct Model {
+    /// The file's path (a clone of `outline.path`), kept
+    /// separately for Step 1's save path.
+    pub path: String,
+    /// The file's raw-byte facts, captured at open (see
+    /// `outline::Loaded::raw`). Nothing reads them yet —
+    /// Step 1's later stages splice and save through them.
+    pub raw: Option<RawFile>,
     /// The file's outline (owns the section tree).
     pub outline: FileOutline,
     /// The file's normalized source lines.
@@ -110,7 +118,9 @@ impl Model {
             outline,
             lines,
             tree_warning,
+            raw,
         } = loaded;
+        let path = outline.path.clone();
         let LoadedTheme {
             theme,
             source: _,
@@ -140,6 +150,8 @@ impl Model {
         );
         let selected = if rows.len() > 1 { 1 } else { 0 };
         Model {
+            path,
+            raw,
             outline,
             lines,
             nodes,

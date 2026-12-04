@@ -16,6 +16,8 @@ use rrg::cli::{OutlineOptions, OutlineOutcome};
 use rrg::model::{FileOutline, Section};
 use rrg::tier2::LazyProfiles;
 
+use crate::rawfile::RawFile;
+
 /// Why a file could not be loaded or outlined.
 pub enum LoadError {
     /// Failed with a reason (missing file, directory, read
@@ -74,6 +76,12 @@ pub struct Loaded {
     /// (its first violation). Advisory only: the header badges
     /// it and the tree renders anyway (see `finish`).
     pub tree_warning: Option<String>,
+    /// The file's raw-byte facts, captured at open by
+    /// `process_file` for Step 1's editing (BOM, per-line
+    /// endings, content hash — see `rawfile`). `None` for
+    /// in-memory loads, which have no disk backing, and
+    /// when the raw read failed (see `process_file`).
+    pub raw: Option<RawFile>,
 }
 
 /// Verify a produced outline against the library's partition
@@ -112,6 +120,10 @@ pub fn finish(mut outline: FileOutline, lines: Vec<String>) -> Loaded {
         outline,
         lines,
         tree_warning,
+        // In-memory loads have no disk backing, so there
+        // are no raw bytes to capture; `process_file`
+        // attaches the facts for real files.
+        raw: None,
     }
 }
 
@@ -134,7 +146,18 @@ fn clamp_ranges(sections: &mut [Section], total_lines: usize) {
 /// `finish` policy.
 pub fn process_file(display: &str, profiles: &LazyProfiles) -> Result<Loaded, LoadError> {
     match rrg::cli::outline_file(display, &tui_options(), profiles) {
-        OutlineOutcome::Outlined(outline, _note, lines) => Ok(finish(outline, lines)),
+        OutlineOutcome::Outlined(outline, _note, lines) => {
+            let mut loaded = finish(outline, lines);
+            // Capture the raw-byte facts for Step 1's
+            // editing, alongside the pipeline's own load.
+            // A failed read (the file raced us, say) must
+            // not break viewing: the facts are simply
+            // absent, as for an in-memory load.
+            if let Ok(bytes) = std::fs::read(display) {
+                loaded.raw = Some(RawFile::parse(&bytes));
+            }
+            Ok(loaded)
+        }
         OutlineOutcome::Skipped(notice) => Err(LoadError::Skipped(notice)),
         OutlineOutcome::Failed(reason) => Err(LoadError::Failed(reason)),
     }
@@ -220,5 +243,32 @@ mod tests {
         assert_eq!((outer.start_line, outer.end_line), (1, 2));
         let child = &outer.children[0];
         assert_eq!((child.start_line, child.end_line), (1, 2));
+    }
+
+    #[test]
+    fn process_file_captures_raw_facts_with_the_outlines_hash() {
+        // A real file on disk: `process_file` attaches the
+        // raw-byte facts, and their hash is the outline's
+        // own hash — the two are computed by the same
+        // function over the same bytes, so the save path's
+        // changed-on-disk guard can compare them directly.
+        let path = std::env::temp_dir().join(format!(
+            "rrg-view-rawfile-test-{}.rs",
+            std::process::id()
+        ));
+        std::fs::write(&path, "fn a() {\r\n    x();\n}\r\n").expect("temp file writes");
+        let display = path.to_string_lossy().into_owned();
+        let profiles = rrg::tier2::LazyProfiles::new(None);
+        let loaded = match process_file(&display, &profiles) {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("temp file must outline"),
+        };
+        let raw = loaded.raw.as_ref().expect("raw facts are captured");
+        let raw_hash = raw.hash.clone();
+        let outline_hash = loaded.outline.hash.clone();
+        let reconstructed = raw.reconstruct();
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+        assert_eq!(raw_hash, outline_hash);
+        assert_eq!(reconstructed, b"fn a() {\r\n    x();\n}\r\n");
     }
 }
