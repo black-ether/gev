@@ -305,3 +305,75 @@ no longer deferred:
   column stays stable across a digit boundary. Renumbering is
   display-only inside an edit session: view-mode rendering and
   `--dump` output are unchanged.
+
+## Addendum — 2026-12-04: Step 2 (file creation) as built
+
+Step 2 is built, in three stages: the `new` invocation and the
+create session (Stage 1, commit `946170c`), the first save
+(Stage 2, commit `629e43a`), and the PTY end-to-end smoke plus
+this addendum (Stage 3, this commit). The design note is
+`~/workspace/rrg-step2-plan.md`; what shipped:
+
+- **Invocation: `rrg-view new <path>`, subcommand required**
+  (Jojo's decision, 2026-12-04: a bare path always means
+  view/edit an existing file, so a typo'd name can never
+  silently become a creation session). A filename is just a
+  path with no directory part — no path means the current
+  directory. `new` on a path that already exists does not
+  overwrite or error: it opens the existing file normally, in
+  view mode. Creation is only ever for absent files.
+- **The create session** opens directly in edit mode on an
+  empty buffer — one empty line, cursor at the top, no
+  outline; the whole future file is the buffer (the
+  degenerate whole-file case of the Step 1 editor, over the
+  same buffer/cursor/ending machinery, unchanged). The header
+  shows the target path as given plus a `[new file]` badge.
+  Live highlighting works from the first keystroke: the
+  extension drives language detection exactly as the existing
+  pipeline detects it, and Step 1.5's live provider highlights
+  the buffer (for a new file the "file text" is just the
+  buffer); an unknown or missing extension is generic and
+  plain, still fully editable — any file type can be created,
+  nothing gates creation on type. New lines take the
+  OS-conventional ending (CRLF on Windows, LF elsewhere), no
+  BOM, final newline exactly as typed. Leaving a create
+  session — Esc's discard confirmation on a dirty buffer, or
+  a clean Esc — ends the viewer (there is no view to return
+  to) and leaves **no file on disk**: discarding a creation
+  costs nothing.
+- **The first save (Ctrl+S)** is guarded by an absent
+  baseline, the mirror of Step 1's hash guard. If the target
+  exists on disk at save time (checked with
+  `symlink_metadata`, so even a dangling symlink counts), the
+  save refuses, writes nothing, and offers the same reload
+  choice as Step 1's guard — with the create-session reading
+  recorded here: the status reads `file now exists on disk —
+  save refused · y = open existing file & discard buffer ·
+  n/Esc = keep editing`, and `y` means abandoning the create
+  buffer and opening the now-existing file as an ordinary
+  view session (status `opened the existing file — create
+  buffer discarded`); any other key dismisses the refusal and
+  keeps editing the unsaved buffer. **The parent directory
+  must exist**: a missing parent fails the save with a status
+  naming the directory (`save failed: parent directory does
+  not exist: …`), buffer intact, and no directories are ever
+  created. On success the buffer's bytes are written in place
+  (the same `fs::write` as Step 1), the just-written file is
+  re-loaded through the normal load path — real `RawFile`
+  facts and all — and the session lands in **view mode** on
+  the new outline with status `created` (it does not stay in
+  edit mode: the edited unit, the whole file, has dissolved
+  into structure). From there, editing is ordinary section
+  editing, identical to a pre-existing file.
+- **Bars.** TUI suite 136/136, main package 233/233, golden
+  fixtures byte-unchanged (view mode is untouched). New PTY
+  smoke `pty_create_smoke.py` (in `~/workspace/rrg-tui-screenshots/`,
+  alongside the earlier smokes): 25/25 — create + save with
+  exact typed bytes and the view-mode landing, live colour in
+  the create buffer, the discard flow (no file afterwards),
+  the absent-baseline guard (refusal visible, external bytes
+  unchanged, dismiss-and-discard), and the missing-parent
+  failure naming the directory. All pre-existing PTY smokes
+  re-run green at their established counts: truthful/compact
+  14/14, arrow 13/13, comments 8/8, edit 14/14, edit-live
+  11/11, edit-renumber 13/13.
