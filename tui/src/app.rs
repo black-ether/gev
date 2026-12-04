@@ -103,9 +103,10 @@ pub struct Model {
     /// `Model::create_session`). The header carries the
     /// `[new file]` badge. Leaving the session (clean Esc,
     /// or a confirmed discard) ends it — there is no view
-    /// to return to — and nothing is written to disk this
-    /// stage: the first save is Stage 2's work, so Ctrl+S
-    /// is inert in a create session.
+    /// to return to — and nothing is written to disk until
+    /// the first save (`save_create`): Ctrl+S writes the
+    /// file and transitions the session to an ordinary
+    /// view session on the new outline, clearing this flag.
     pub create: bool,
     /// The outline's tree-verification warning, stored (not
     /// just baked into the header) so `refresh_header` can
@@ -247,8 +248,9 @@ impl Model {
     /// The live highlight provider's baseline is that one
     /// empty line, so its splice is just the buffer text.
     ///
-    /// Nothing is written to disk here (or anywhere this
-    /// stage): discarding the session leaves no file.
+    /// Nothing is written to disk here: the file only
+    /// appears at the first save (`save_create`), and
+    /// discarding the session before that leaves no file.
     pub fn create_session(path: String, loaded_theme: LoadedTheme, compact: bool) -> Model {
         let profiles = LazyProfiles::new(None);
         let (outline, _empty_lines) = outline::outline_loaded(&path, b"", "", &profiles);
@@ -880,9 +882,18 @@ impl Model {
     /// offer). On success the loaded file is adopted
     /// wholesale and edit mode closes; on failure the
     /// buffer stays exactly as it was.
+    ///
+    /// In a create session this is the abandon path of the
+    /// first save's absent-baseline guard: there is no
+    /// on-disk outline of *this* session's to reload, so
+    /// "reload" means opening the now-existing file as an
+    /// ordinary view session — the create state (and its
+    /// `[new file]` badge) is dropped along with the
+    /// unsaved buffer.
     fn reload_from_disk(&mut self) {
         match outline::process_file(&self.path, &LazyProfiles::new(None)) {
             Ok(loaded) => {
+                let was_create = self.create;
                 let outline::Loaded {
                     outline,
                     lines,
@@ -893,6 +904,7 @@ impl Model {
                 self.lines = lines;
                 self.tree_warning = tree_warning;
                 self.raw = raw;
+                self.create = false;
                 self.nodes = model::build_tree(&self.outline.sections);
                 self.highlights = highlight::highlight(&self.outline.lang, &self.lines);
                 self.refresh_header();
@@ -900,7 +912,11 @@ impl Model {
                 self.edit = None;
                 self.live = None;
                 self.cursor_pos = None;
-                self.status = Some("reloaded from disk — edits discarded".to_string());
+                self.status = Some(if was_create {
+                    "opened the existing file — create buffer discarded".to_string()
+                } else {
+                    "reloaded from disk — edits discarded".to_string()
+                });
                 self.rebuild();
                 self.ensure_selected_visible();
             }
@@ -934,12 +950,132 @@ impl Model {
     /// fresh buffer over its new range; if it no longer
     /// resolves, the file is still saved and edit mode
     /// closes with a notice.
+    /// Ctrl+S in a create session: the first save
+    /// (Step 2 Stage 2).
+    ///
+    /// The create session's baseline is "file absent", so
+    /// the guard is the mirror of `save_edit`'s hash guard:
+    /// if the target exists on disk at save time, the save
+    /// REFUSES — nothing is written — and offers the same
+    /// `Pending::Reload` choice. Here "reload" (`y`) means
+    /// abandoning the create buffer and opening the
+    /// now-existing file as an ordinary view session (see
+    /// `reload_from_disk`); any other key dismisses the
+    /// refusal and keeps editing the unsaved buffer.
+    ///
+    /// The parent directory must exist: a missing parent
+    /// fails the save with a status naming the directory
+    /// (no directories are ever created), buffer intact.
+    ///
+    /// On success the buffer's bytes (each line's text
+    /// joined with its own ending — a new line carries the
+    /// OS-conventional default ending from Stage 1, no BOM,
+    /// final newline exactly as typed) are written in place
+    /// with the same `fs::write` as Step 1's save, and the
+    /// session transitions to an ordinary view session by
+    /// re-loading the just-written file through the normal
+    /// load path (`outline::process_file` — the same path a
+    /// normal open uses, raw facts and all), landing in
+    /// VIEW mode with status `created`. If that re-load
+    /// somehow fails on a file that was just written, the
+    /// written bytes are adopted in memory instead (parsed
+    /// via the published `outline_text` wrapper and
+    /// `RawFile::parse`), so the session never stays a
+    /// create session pointing at a file it just created.
+    fn save_create(&mut self) {
+        let Some(edit) = self.edit.as_ref() else {
+            return;
+        };
+        let buffer_lines: Vec<RawLine> = edit
+            .lines
+            .iter()
+            .map(|l| RawLine {
+                text: l.text.clone(),
+                ending: l.ending,
+            })
+            .collect();
+
+        // Absent-baseline guard: the target must still be
+        // absent. (`symlink_metadata`, so even a dangling
+        // symlink counts as existing — never overwrite
+        // anything the session did not create.)
+        if std::path::Path::new(&self.path).symlink_metadata().is_ok() {
+            if let Some(edit) = &mut self.edit {
+                edit.pending = Some(Pending::Reload);
+            }
+            self.status = Some(
+                "file now exists on disk — save refused · y = open existing file & discard buffer · n/Esc = keep editing"
+                    .to_string(),
+            );
+            return;
+        }
+
+        // Parent check: the directory must already exist.
+        if let Some(parent) = std::path::Path::new(&self.path).parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                self.status = Some(format!(
+                    "save failed: parent directory does not exist: {}",
+                    parent.display()
+                ));
+                return;
+            }
+        }
+
+        // Write the buffer bytes in place.
+        let new_raw = RawFile {
+            bom: false,
+            lines: buffer_lines,
+            hash: String::new(),
+        };
+        let bytes = new_raw.reconstruct();
+        if let Err(e) = std::fs::write(&self.path, &bytes) {
+            self.status = Some(format!("save failed: {e}"));
+            return;
+        }
+
+        // Transition: adopt the just-written file exactly
+        // as a normal open would load it.
+        let loaded = match outline::process_file(&self.path, &LazyProfiles::new(None)) {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let (outline, lines) =
+                    outline::outline_loaded(&self.path, &bytes, &text, &LazyProfiles::new(None));
+                let mut loaded = outline::finish(outline, lines);
+                loaded.raw = Some(RawFile::parse(&bytes));
+                loaded
+            }
+        };
+        let outline::Loaded {
+            outline,
+            lines,
+            tree_warning,
+            raw,
+        } = loaded;
+        self.outline = outline;
+        self.lines = lines;
+        self.tree_warning = tree_warning;
+        self.raw = raw;
+        self.create = false;
+        self.nodes = model::build_tree(&self.outline.sections);
+        self.highlights = highlight::highlight(&self.outline.lang, &self.lines);
+        self.refresh_header();
+        self.expanded.clear();
+        self.edit = None;
+        self.live = None;
+        self.cursor_pos = None;
+        self.status = Some("created".to_string());
+        self.rebuild();
+        // Land where a normal open lands: the first row
+        // below the header.
+        self.selected = if self.rows.len() > 1 { 1 } else { 0 };
+        self.ensure_selected_visible();
+    }
+
     fn save_edit(&mut self) {
-        // Step 2 Stage 1: a create session's first save is
-        // not wired yet (Stage 2) — Ctrl+S is inert here:
-        // it writes nothing and leaves the buffer untouched.
+        // A create session's Ctrl+S is the first save.
         if self.create {
-            self.status = Some("save unavailable for a new file yet".to_string());
+            self.save_create();
             return;
         }
         let Some(edit) = self.edit.as_ref() else {
@@ -1069,8 +1205,11 @@ impl Model {
 
     fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
         // A pending reload offer (a refused save) swallows
-        // all keys: `y` reloads and discards the buffer;
-        // any other key keeps editing with the buffer intact.
+        // all keys: `y` reloads and discards the buffer —
+        // in a create session, it opens the now-existing
+        // file and discards the create buffer (see
+        // `reload_from_disk`); any other key keeps editing
+        // with the buffer intact.
         if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Reload)) {
             match key.code {
                 KeyCode::Char('y') => self.reload_from_disk(),
@@ -2399,6 +2538,19 @@ mod tests {
         }
     }
 
+    /// Type a string with `\n` as the Enter key (a line
+    /// split), so the buffer's per-line endings are the
+    /// editor's own — exactly what a user's typing produces.
+    fn type_text(m: &mut Model, s: &str) {
+        for c in s.chars() {
+            if c == '\n' {
+                press(m, KeyCode::Enter);
+            } else {
+                press(m, KeyCode::Char(c));
+            }
+        }
+    }
+
     #[test]
     fn create_session_opens_in_edit_mode_on_an_empty_buffer_with_badge() {
         let (m, target, dir) = create_model("initial", "draft.rs");
@@ -2441,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    fn create_session_editing_mechanics_and_inert_ctrl_s() {
+    fn create_session_editing_mechanics() {
         let (mut m, target, dir) = create_model("mechanics", "notes.txt");
         // Typing, Enter split, Backspace join: the ordinary
         // Step 1 mechanics, over the whole-file buffer.
@@ -2463,13 +2615,7 @@ mod tests {
         );
         assert_eq!(edit.lines[1].ending, crate::rawfile::Ending::None);
         assert_eq!(m.rows.len(), 3, "header + two buffer rows");
-        // Ctrl+S is inert this stage: no write, buffer and
-        // dirty state untouched.
-        press_ctrl_s(&mut m);
-        assert!(!target.exists(), "inert Ctrl+S must not write");
-        let edit = m.edit.as_ref().expect("still editing after Ctrl+S");
-        assert!(edit.dirty);
-        assert_eq!(edit.lines.len(), 2);
+        assert!(!target.exists(), "nothing is written before the first save");
         // Backspace at a line start joins back to one line.
         press(&mut m, KeyCode::Home);
         press(&mut m, KeyCode::Backspace);
@@ -2563,6 +2709,209 @@ mod tests {
         assert!(quit, "a clean create buffer's Esc ends the session");
         assert!(m.edit.is_none());
         assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    // ----- Step 2 Stage 2: the first save -----
+
+    #[test]
+    fn first_save_writes_exact_bytes_and_lands_in_view_mode_on_the_outline() {
+        let (mut m, target, dir) = create_model("firstsave", "draft.rs");
+        // Typed with Enter splits: the final Enter is the
+        // file's final newline, as typed.
+        type_text(&mut m, "fn a() {\n    x();\n}\n");
+        assert!(m.edit.as_ref().unwrap().dirty);
+        press_ctrl_s(&mut m);
+        // The file exists with exactly the typed bytes
+        // (LF endings on this platform, no BOM).
+        assert_eq!(std::fs::read(&target).unwrap(), b"fn a() {\n    x();\n}\n");
+        // The session transitioned to an ordinary view
+        // session: no create state, no edit buffer, no
+        // `[new file]` badge, `created` status.
+        assert!(!m.create);
+        assert!(m.edit.is_none());
+        assert!(m.live.is_none());
+        assert!(m.cursor_pos.is_none());
+        assert_eq!(m.status.as_deref(), Some("created"));
+        assert!(
+            !m.rows[0].text.contains("[new file]"),
+            "badge is gone after the first save: {:?}",
+            m.rows[0].text
+        );
+        // Landed on the parsed outline of the new file,
+        // selection where a normal open puts it.
+        assert_eq!(m.outline.sections.len(), 1);
+        assert_eq!(m.lines, vec!["fn a() {", "    x();", "}"]);
+        assert_eq!(m.selected, 1);
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+        // The raw baseline is real now: its hash is the
+        // written bytes' hash.
+        let raw = m.raw.as_ref().expect("real raw facts after first save");
+        assert_eq!(raw.hash, rrg::rules::fnv1a_hex(b"fn a() {\n    x();\n}\n"));
+        assert!(!raw.bom);
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn first_save_guard_refuses_when_the_target_appeared_then_dismiss_or_abandon() {
+        let (mut m, target, dir) = create_model("guard2", "draft.rs");
+        type_str(&mut m, "fn mine() {}");
+        // Another process creates the target meanwhile.
+        let external = "fn ext() {\n    z();\n}\n";
+        std::fs::write(&target, external).expect("external creation");
+        press_ctrl_s(&mut m);
+        // Refused: nothing written, buffer intact, the
+        // reload-style offer is pending.
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Reload)
+        );
+        assert!(m
+            .status
+            .as_deref()
+            .is_some_and(|s| s.contains("now exists on disk")));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
+        assert!(m.create);
+        // Dismiss (`n`): keeps editing the unsaved buffer.
+        press(&mut m, KeyCode::Char('n'));
+        let edit = m.edit.as_ref().expect("dismiss keeps editing");
+        assert_eq!(edit.pending, None);
+        assert_eq!(edit.lines[0].text, "fn mine() {}");
+        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
+        assert!(m.create);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
+        // Saving again refuses again; `y` abandons the
+        // create buffer and opens the existing file as an
+        // ordinary view session.
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Reload)
+        );
+        press(&mut m, KeyCode::Char('y'));
+        assert!(m.edit.is_none());
+        assert!(!m.create, "abandon lands in a normal view session");
+        assert_eq!(
+            m.status.as_deref(),
+            Some("opened the existing file — create buffer discarded")
+        );
+        assert!(m.lines.iter().any(|l| l == "fn ext() {"));
+        assert!(!m.rows[0].text.contains("[new file]"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn first_save_with_a_missing_parent_fails_naming_the_directory() {
+        // `new nope/x.rs`: the parent `nope` never exists.
+        let dir = std::env::temp_dir().join(format!(
+            "rrg-view-step2-missingparent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir creates");
+        let target = dir.join("nope").join("x.rs");
+        let display = target.to_string_lossy().into_owned();
+        let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
+        type_str(&mut m, "hello");
+        press_ctrl_s(&mut m);
+        // Failure status names the missing directory; no
+        // file, no auto-mkdir, buffer intact, still a
+        // create session in edit mode.
+        let status = m.status.clone().expect("a failure status is shown");
+        assert!(
+            status.contains("parent directory does not exist") && status.contains("nope"),
+            "status names the missing directory: {status}"
+        );
+        assert!(!target.exists());
+        assert!(!dir.join("nope").exists(), "no directory is created");
+        assert!(m.create);
+        let edit = m.edit.as_ref().expect("still editing after the failure");
+        assert_eq!(edit.lines[0].text, "hello");
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn after_the_first_save_the_session_is_an_ordinary_edit_session() {
+        let (mut m, target, dir) = create_model("ordinary", "code.rs");
+        type_text(&mut m, "fn a() {\n    x();\n}\n");
+        press_ctrl_s(&mut m);
+        assert_eq!(m.status.as_deref(), Some("created"));
+        assert!(m.edit.is_none());
+        // Enter the section, edit, Ctrl+S: Step 1's
+        // save-and-stay, byte for byte.
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_some(), "Enter enters the new file's section");
+        press(&mut m, KeyCode::Char('y'));
+        press_ctrl_s(&mut m);
+        assert!(m.edit.is_some(), "save-and-stay after the transition");
+        assert_eq!(m.status.as_deref(), Some("saved"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"yfn a() {\n    x();\n}\n");
+        // And the hash guard guards it like any opened
+        // file: an external change refuses the next save.
+        std::fs::write(&target, "fn ext() {}\n").expect("external rewrite");
+        press(&mut m, KeyCode::Char('z'));
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Reload)
+        );
+        assert!(m
+            .status
+            .as_deref()
+            .is_some_and(|s| s.contains("changed on disk")));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "fn ext() {}\n");
+        press(&mut m, KeyCode::Char('n'));
+        assert!(m.edit.is_some());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn first_save_of_an_untouched_empty_buffer_creates_an_empty_file() {
+        let (mut m, target, dir) = create_model("empty", "empty.rs");
+        assert!(!m.edit.as_ref().unwrap().dirty, "the buffer is untouched");
+        // A non-dirty buffer still saves: the file is created.
+        press_ctrl_s(&mut m);
+        assert!(target.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+        assert!(!m.create);
+        assert!(m.edit.is_none());
+        assert_eq!(m.status.as_deref(), Some("created"));
+        assert!(m.selected < m.rows.len());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn first_save_write_failure_keeps_the_buffer_and_create_state() {
+        // The target's parent exists but is a regular
+        // file, so the write itself fails (ENOTDIR) even
+        // though the parent check passes.
+        let dir =
+            std::env::temp_dir().join(format!("rrg-view-step2-writefail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir creates");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("blocker file writes");
+        let target = blocker.join("x.rs");
+        let display = target.to_string_lossy().into_owned();
+        let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
+        type_str(&mut m, "hi");
+        press_ctrl_s(&mut m);
+        assert!(
+            m.status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("save failed:")),
+            "the write failure surfaces as a status: {:?}",
+            m.status
+        );
+        assert!(m.create);
+        let edit = m.edit.as_ref().expect("still editing after the failure");
+        assert_eq!(edit.lines[0].text, "hi");
+        assert_eq!(
+            std::fs::read_to_string(&blocker).unwrap(),
+            "not a directory"
+        );
         std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
     }
 
