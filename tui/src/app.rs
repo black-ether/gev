@@ -231,7 +231,15 @@ impl Model {
     }
 
     fn rebuild(&mut self) {
-        let width = self.lines.len().to_string().len();
+        // Gutter width: in view mode the file's total; in
+        // an edit session the live would-be total (original
+        // + the buffer's delta), matching `build_rows` so
+        // buffer rows and renumbered rows below share one
+        // column (Step 1.5 live renumbering).
+        let width = model::gutter_width(
+            self.lines.len(),
+            self.edit.as_ref().map_or(0, |e| e.delta()),
+        );
         // Feed the buffer's version to the live provider:
         // a version it has not refreshed for marks it stale
         // and starts the debounce clock (see the event
@@ -252,6 +260,7 @@ impl Model {
                 path: edit.path.clone(),
                 range: edit.orig_range,
                 rows: edit.render_block(width, &provider),
+                delta: edit.delta(),
             }
         });
         self.rows = model::visible_rows_full(
@@ -1942,6 +1951,47 @@ mod tests {
         assert_eq!(m.cursor_pos.map(|(_, c)| c), Some(6));
         std::fs::remove_file(&path).expect("temp file is cleaned up");
         std::fs::remove_file(&fresh_path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn live_renumbering_shifts_section_below_buffer_and_discard_snaps_back() {
+        // Step 1.5 Feature 2: TWO_ROOT_SRC — a's buffer is
+        // lines 1-4 (range + trailing gap), b starts at 5.
+        let (mut m, path) = temp_model("renumber", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        let b_text = |m: &Model| {
+            m.rows
+                .iter()
+                .find(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![1]))
+                .expect("b's header row exists")
+                .text
+                .clone()
+        };
+        assert_eq!(b_text(&m), "5 ▶ | fn b() {");
+        // Split a buffer line: delta +1, b displays 6 —
+        // while its stored start stays 5 pre-save.
+        press(&mut m, KeyCode::Enter);
+        assert_eq!(m.edit.as_ref().unwrap().delta(), 1);
+        assert_eq!(b_text(&m), "6 ▶ | fn b() {");
+        assert_eq!(m.outline.sections[1].start_line, 5);
+        // Join buffer lines back (Backspace at a line
+        // start undoes the split; a second join on the
+        // next line takes the delta to −1): b displays 4.
+        press(&mut m, KeyCode::Backspace);
+        assert_eq!(m.edit.as_ref().unwrap().delta(), 0);
+        press(&mut m, KeyCode::Down);
+        press(&mut m, KeyCode::Backspace);
+        assert_eq!(m.edit.as_ref().unwrap().delta(), -1);
+        assert_eq!(b_text(&m), "4 ▶ | fn b() {");
+        // Esc + y discards: numbers snap back to the
+        // originals and nothing reached disk.
+        press(&mut m, KeyCode::Esc);
+        press(&mut m, KeyCode::Char('y'));
+        assert!(m.edit.is_none());
+        assert_eq!(b_text(&m), "5 ▶ | fn b() {");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 
     #[test]

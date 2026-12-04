@@ -108,6 +108,22 @@ impl EditState {
         }
     }
 
+    /// The buffer's line count at entry (its original
+    /// range, trailing gap included).
+    pub fn orig_line_count(&self) -> usize {
+        self.orig_range.1 + 1 - self.orig_range.0
+    }
+
+    /// Step 1.5 live renumbering: the live delta — how
+    /// many lines the buffer has gained (positive) or
+    /// lost (negative) since entry. Rows below the buffer
+    /// display their numbers shifted by this amount while
+    /// the edit session is open; stored ranges stay
+    /// pre-edit until the save re-parse.
+    pub fn delta(&self) -> isize {
+        self.lines.len() as isize - self.orig_line_count() as isize
+    }
+
     fn char_len(&self, line: usize) -> usize {
         self.lines[line].text.chars().count()
     }
@@ -718,6 +734,36 @@ mod tests {
         e.move_up(); // top of the buffer
         assert_eq!(e.cursor_line, 0);
         assert!(!e.dirty, "movement alone never dirties");
+    }
+
+    #[test]
+    fn delta_tracks_splits_and_joins_against_the_original_count() {
+        // Step 1.5: delta = current buffer lines − the
+        // original range's line count (trailing gap
+        // included in both).
+        let mut e = buf(
+            &[("ab", Ending::Lf), ("cd", Ending::Lf), ("", Ending::Lf)],
+            None,
+        );
+        assert_eq!(e.orig_line_count(), 3);
+        assert_eq!(e.delta(), 0);
+        e.split();
+        assert_eq!(e.delta(), 1);
+        e.split();
+        assert_eq!(e.delta(), 2);
+        // Join back down through zero into negative.
+        e.cursor_col = 0;
+        e.backspace();
+        assert_eq!(e.delta(), 1);
+        e.backspace();
+        assert_eq!(e.delta(), 0);
+        e.cursor_line = 1;
+        e.cursor_col = 0;
+        e.backspace();
+        assert_eq!(e.delta(), -1);
+        // Pure text edits do not move the delta.
+        e.insert_char('x');
+        assert_eq!(e.delta(), -1);
     }
 
     #[test]

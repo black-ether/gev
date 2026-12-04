@@ -274,3 +274,34 @@ buffer keep their pre-save numbers until the save re-parse rebuilds
 everything); **file creation goes to Step 2/3** (the save path's
 line-space splice + byte reconstruction is the writing machinery a
 create flow will reuse).
+
+## Addendum — 2026-12-04: Step 1.5 (live feedback in edit mode) as built
+
+Step 1.5 is built, and the two items deferred from Step 1 above are
+no longer deferred:
+
+- **Live re-highlighting (Feature 1, commit `123f107`).** The buffer
+  renders through the `SpanProvider` seam in `edit.rs`: a
+  `LiveHighlights` provider splices the buffer into the model's full
+  line set, re-runs the whole-file highlight engine over the spliced
+  text (never the fragment alone, so context-dependent colour —
+  a comment or string opened on one line colouring the next — is
+  right), and serves the buffer's spans sliced out by line offset.
+  Refreshes run on a 125 ms debounce after the last edit, off the
+  keystroke path (the event loop polls with the remaining interval
+  only while a refresh is pending); languages with no grammar keep
+  their previous spans and editing is never disturbed.
+- **Live renumbering (Feature 2).** While an edit session is open,
+  rows below the buffer — body rows, root-line rows, and section
+  header rows alike — display their line numbers shifted by the
+  live delta (the buffer's current line count minus its original
+  line count at entry, trailing-gap lines included in both). Rows
+  above the buffer and the buffer's own lines (already numbered
+  absolutely from the section start) are unchanged; stored ranges
+  and row line numbers stay pre-edit until the save re-parse takes
+  over with true numbers, and discarding the buffer snaps the
+  displayed numbers back to the originals. The gutter width derives
+  from the live would-be total (original total + delta), so the
+  column stays stable across a digit boundary. Renumbering is
+  display-only inside an edit session: view-mode rendering and
+  `--dump` output are unchanged.

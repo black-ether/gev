@@ -211,6 +211,20 @@ fn header_fragments<'a>(roots: &'a [Section], node: &Node) -> Vec<(&'a Section, 
 /// gutter: `▶`, `▼`, or a space — see the module docs), then
 /// ` | `, the indent and the description.
 pub fn header_text(roots: &[Section], node: &Node, width: usize, marker: &str) -> String {
+    header_text_at(roots, node, width, marker, None)
+}
+
+/// `header_text` with an explicit displayed start line
+/// (Step 1.5 live renumbering: a header below the edit
+/// buffer displays its start shifted by the live delta;
+/// the section's stored `start_line` is untouched).
+fn header_text_at(
+    roots: &[Section],
+    node: &Node,
+    width: usize,
+    marker: &str,
+    display_start: Option<usize>,
+) -> String {
     let head_s = section_at(roots, &node.head);
     let target_s = section_at(roots, &node.target);
     let indent = "  ".repeat(node.depth - 1);
@@ -221,7 +235,7 @@ pub fn header_text(roots: &[Section], node: &Node, width: usize, marker: &str) -
         .join(" › ");
     let mut line = format!(
         "{:>width$} {marker} | {indent}{desc}",
-        head_s.start_line,
+        display_start.unwrap_or(head_s.start_line),
         width = width
     );
     // Only a leading comment (from above the declaration) becomes
@@ -477,18 +491,57 @@ pub struct EditRows {
     pub path: Path,
     pub range: (usize, usize),
     pub rows: Vec<Row>,
+    /// Step 1.5 live renumbering: the buffer's live delta
+    /// (current buffer line count − its original line
+    /// count, trailing gap included). Display-only: rows
+    /// below the buffer (original line number > `range.1`)
+    /// show numbers shifted by `delta`, and the gutter
+    /// width derives from the live would-be total
+    /// (`source_lines.len() + delta`). Stored ranges and
+    /// `RowKind` line numbers stay pre-edit until save.
+    pub delta: isize,
+}
+
+impl EditRows {
+    /// The displayed line number for an original
+    /// (pre-edit) line number `n`: shifted by the live
+    /// delta when `n` lies below the buffer, unchanged
+    /// at or above its end.
+    fn displayed(&self, n: usize) -> usize {
+        if n > self.range.1 && self.delta != 0 {
+            (n as isize + self.delta).max(1) as usize
+        } else {
+            n
+        }
+    }
+}
+
+/// The gutter (line-number column) width for a file of
+/// `total_lines` lines under a live renumbering `delta`
+/// (0 in view mode): the digit count of the would-be
+/// total, so the column stays stable if an edit crosses
+/// a digit boundary (99 ↔ 100, say).
+pub fn gutter_width(total_lines: usize, delta: isize) -> usize {
+    let live_total = (total_lines as isize + delta).max(1) as usize;
+    live_total.to_string().len()
 }
 
 /// Render one numbered source-line row (a body line under an
-/// expanded section, or a root line): the line number
-/// right-aligned in a column of the given width, then a blank
-/// fold-marker slot (a space, keeping the `|` in the same
-/// column as on section rows), then ` | `, the indent, and the
-/// source text with tabs expanded — plus, when `highlights` is
-/// present, the line's styled spans rebased over the full row
-/// text (the gutter prefix is never styled).
+/// expanded section, or a root line): the displayed line
+/// number right-aligned in a column of the given width, then
+/// a blank fold-marker slot (a space, keeping the `|` in the
+/// same column as on section rows), then ` | `, the indent,
+/// and the source text with tabs expanded — plus, when
+/// `highlights` is present, the line's styled spans rebased
+/// over the full row text (the gutter prefix is never
+/// styled). The text and highlight spans come from the
+/// original `line_no` (stored coordinates stay pre-edit
+/// during an edit session); only the gutter number is
+/// `display_no` — the two differ exactly for rows below the
+/// edit buffer (Step 1.5 live renumbering).
 fn render_line_row(
     line_no: usize,
+    display_no: usize,
     width: usize,
     indent: &str,
     source_lines: &[String],
@@ -502,7 +555,7 @@ fn render_line_row(
         Some(hl) => hl.line(line_no),
         None => &[],
     };
-    render_text_row(line_no, width, indent, raw, spans)
+    render_text_row(display_no, width, indent, raw, spans)
 }
 
 /// Render one numbered row from explicit text and spans:
@@ -644,8 +697,16 @@ fn build_rows(
     // Line-number column width: the digit count of the file's
     // total line count — one stable column for the whole file,
     // so headers and body lines always align and the width no
-    // longer changes as sections expand or collapse.
-    let width = source_lines.len().to_string().len();
+    // longer changes as sections expand or collapse. During
+    // an edit session the total is the live would-be total
+    // (original + the buffer's delta), so the column reflects
+    // the renumbered display (Step 1.5).
+    let width = gutter_width(source_lines.len(), edit.map_or(0, |e| e.delta));
+    // The displayed number for an original line number:
+    // shifted by the live delta below the edit buffer,
+    // unchanged otherwise (and always unchanged with no
+    // edit session, so view mode and `--dump` are untouched).
+    let displayed = |n: usize| edit.map_or(n, |e| e.displayed(n));
 
     let mut rows = vec![Row {
         text: header.to_string(),
@@ -706,7 +767,8 @@ fn build_rows(
     while let Some(task) = stack.pop() {
         match task {
             Task::RootLine(n) => {
-                let (text, spans) = render_line_row(n, width, "", source_lines, highlights);
+                let (text, spans) =
+                    render_line_row(n, displayed(n), width, "", source_lines, highlights);
                 rows.push(Row {
                     text,
                     kind: RowKind::RootLine { line_no: n },
@@ -740,8 +802,9 @@ fn build_rows(
                 } else {
                     "▶"
                 };
+                let head_start = section_at(roots, &node.head).start_line;
                 rows.push(Row {
-                    text: header_text(roots, node, width, marker),
+                    text: header_text_at(roots, node, width, marker, Some(displayed(head_start))),
                     kind: RowKind::Section {
                         head: node.head.clone(),
                         depth: node.depth,
@@ -789,7 +852,7 @@ fn build_rows(
                 // is where tab expansion starts counting).
                 let indent = "  ".repeat(owner.depth);
                 let (text, spans) =
-                    render_line_row(n, width, &indent, source_lines, highlights);
+                    render_line_row(n, displayed(n), width, &indent, source_lines, highlights);
                 rows.push(Row {
                     text,
                     kind: RowKind::Body {
@@ -1059,6 +1122,194 @@ mod tests {
             texts(&compact),
             vec!["a.rs", "1 ▶ | fn a() {", "5 ▶ | fn b() {"]
         );
+    }
+
+    // ----- Step 1.5 Feature 2: live renumbering -----
+
+    fn dummy_edit(path: Path, range: (usize, usize), delta: isize) -> EditRows {
+        let count = (range.1 + 1 - range.0) as isize + delta;
+        EditRows {
+            path,
+            range,
+            rows: (0..count)
+                .map(|i| Row {
+                    text: format!("edit {i}"),
+                    kind: RowKind::Edit { index: i as usize },
+                    spans: Vec::new(),
+                })
+                .collect(),
+            delta,
+        }
+    }
+
+    fn section_text(rows: &[Row], head: &[usize]) -> String {
+        rows.iter()
+            .find(|r| matches!(&r.kind, RowKind::Section { head: h, .. } if h == head))
+            .expect("section row exists")
+            .text
+            .clone()
+    }
+
+    #[test]
+    fn live_renumbering_shifts_rows_below_the_buffer_by_plus_and_minus_delta() {
+        // a spans 1-3, b spans 5-7, line 4 is a root line.
+        // Editing a (range 1-3): with delta +2 the root line,
+        // b's header AND b's body lines all shift by +2;
+        // with delta −1 they shift by −1. Stored kinds /
+        // line numbers stay pre-edit in both cases.
+        let tree = two_roots(3, 5, 7);
+        let src = lines("fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let expanded = HashSet::from([vec![1]]);
+        for (delta, root, header, body) in [
+            (2, "6   | ", "7 ▼ | fn b() {", vec!["8   |       y();", "9   |   }"]),
+            (-1, "3   | ", "4 ▼ | fn b() {", vec!["5   |       y();", "6   |   }"]),
+        ] {
+            let edit = dummy_edit(vec![0], (1, 3), delta);
+            let rows = visible_rows_full(
+                "a.rs", &tree, &nodes, &src, &expanded, false, None, Some(&edit),
+            );
+            let non_edit: Vec<&Row> = rows
+                .iter()
+                .filter(|r| !matches!(r.kind, RowKind::Edit { .. } | RowKind::FileHeader))
+                .collect();
+            assert_eq!(non_edit[0].text, root, "delta {delta}: root line below");
+            assert_eq!(
+                non_edit[0].kind,
+                RowKind::RootLine { line_no: 4 },
+                "stored line number stays pre-edit"
+            );
+            assert_eq!(non_edit[1].text, header, "delta {delta}: header below");
+            let bodies: Vec<&str> = non_edit[2..].iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(bodies, body, "delta {delta}: body lines below");
+            assert_eq!(non_edit[2].kind, RowKind::Body { line_no: 6, owner: vec![1] });
+        }
+    }
+
+    #[test]
+    fn live_renumbering_leaves_rows_above_the_buffer_and_discard_restores() {
+        // Editing b (range 5-7, delta +3): a's header and
+        // the root line above the buffer are unchanged.
+        let tree = two_roots(3, 5, 7);
+        let src = lines("fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        let edit = dummy_edit(vec![1], (5, 7), 3);
+        let rows = visible_rows_full(
+            "a.rs",
+            &tree,
+            &nodes,
+            &src,
+            &HashSet::new(),
+            false,
+            None,
+            Some(&edit),
+        );
+        // (The numbers above are unchanged, but the
+        // gutter itself follows the live total: 7 + 3 = 10
+        // lines, so the column is 2 wide throughout.)
+        assert_eq!(section_text(&rows, &[0]), " 1 ▶ | fn a() {");
+        assert!(rows.iter().any(|r| r.text == " 4   | "));
+        // Discard = building with no edit session: every
+        // number snaps back to the original.
+        let restored = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(section_text(&restored, &[1]), "5 ▶ | fn b() {");
+        assert!(restored.iter().any(|r| r.text == "4   | "));
+    }
+
+    #[test]
+    fn live_renumbering_shifts_a_nested_header_and_ancestor_body_below() {
+        // Parent 1-10 with children c1 2-4 and c2 6-8.
+        // Editing c1 (range 2-4, delta +1): the parent's
+        // header (above) is unchanged; the parent's body
+        // lines below the buffer and c2's header + body
+        // shift by +1.
+        let tree = vec![sec(
+            "struct",
+            "struct S {",
+            1,
+            10,
+            vec![
+                sec("fn", "fn c1() {", 2, 4, vec![]),
+                sec("fn", "fn c2() {", 6, 8, vec![]),
+            ],
+        )];
+        let src = lines(
+            "struct S {\nfn c1() {\nx();\n}\nmid;\nfn c2() {\ny();\n}\ntail;\n}\n",
+        );
+        let nodes = build_tree(&tree);
+        let expanded = HashSet::from([vec![0], vec![0, 1]]);
+        let edit = dummy_edit(vec![0, 0], (2, 4), 1);
+        let rows = visible_rows_full(
+            "a.rs", &tree, &nodes, &src, &expanded, false, None, Some(&edit),
+        );
+        assert_eq!(section_text(&rows, &[0]), " 1 ▼ | struct S {");
+        // c2's header: original start 6, displayed 7 (the
+        // source has 10 lines, so the width is 2).
+        assert_eq!(section_text(&rows, &[0, 1]), " 7 ▼ |   fn c2() {");
+        // Parent body line 5 (mid;) displays 6; parent body
+        // line 9 (tail;) displays 10; c2's body line 7
+        // displays 8 — all with stored line numbers intact.
+        let body_text = |n: usize| {
+            rows.iter()
+                .find(|r| matches!(&r.kind, RowKind::Body { line_no, .. } if *line_no == n))
+                .expect("body row exists")
+                .text
+                .clone()
+        };
+        assert!(body_text(5).starts_with(" 6   |"), "{}", body_text(5));
+        assert!(body_text(9).starts_with("10   |"), "{}", body_text(9));
+        assert!(body_text(7).starts_with(" 8   |"), "{}", body_text(7));
+    }
+
+    #[test]
+    fn live_gutter_width_crosses_digit_boundaries_with_the_delta() {
+        assert_eq!(gutter_width(99, 0), 2);
+        assert_eq!(gutter_width(99, 1), 3);
+        assert_eq!(gutter_width(100, 0), 3);
+        assert_eq!(gutter_width(100, -1), 2);
+        assert_eq!(gutter_width(7, 0), 1);
+        // 99-line file, delta +1: the would-be total is
+        // 100, so every number pads to width 3 — b's header
+        // (start 98, displayed 99) included.
+        let src: Vec<String> = (1..=99).map(|i| format!("line {i}")).collect();
+        let tree = vec![
+            sec("fn", "fn a() {", 1, 3, vec![]),
+            sec("fn", "fn b() {", 98, 99, vec![]),
+        ];
+        let nodes = build_tree(&tree);
+        let edit = dummy_edit(vec![0], (1, 3), 1);
+        let rows = visible_rows_full(
+            "a.rs",
+            &tree,
+            &nodes,
+            &src,
+            &HashSet::new(),
+            false,
+            None,
+            Some(&edit),
+        );
+        assert_eq!(section_text(&rows, &[1]), " 99 ▶ | fn b() {");
+        // 100-line file, delta −1: the would-be total is
+        // 99, width 2 — b's header (start 99, displayed 98)
+        // carries no extra padding.
+        let src: Vec<String> = (1..=100).map(|i| format!("line {i}")).collect();
+        let tree = vec![
+            sec("fn", "fn a() {", 1, 3, vec![]),
+            sec("fn", "fn b() {", 99, 100, vec![]),
+        ];
+        let nodes = build_tree(&tree);
+        let edit = dummy_edit(vec![0], (1, 3), -1);
+        let rows = visible_rows_full(
+            "a.rs",
+            &tree,
+            &nodes,
+            &src,
+            &HashSet::new(),
+            false,
+            None,
+            Some(&edit),
+        );
+        assert_eq!(section_text(&rows, &[1]), "98 ▶ | fn b() {");
     }
 
     #[test]
