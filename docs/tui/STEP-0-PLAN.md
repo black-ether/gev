@@ -217,3 +217,60 @@ Step 1 candidate: section-scoped editing (double-click a section to edit
 its lines in place, splice back by line range, re-parse). Step 2
 candidate: alternate outline providers from the extraction modules
 (Markdown headings, comment candidates) behind the same view model.
+
+## Addendum — 2026-12-04: Step 1 (section-scoped editing) as built
+
+Step 1 is built, per Jojo's decisions of 2026-12-04 (recorded in the
+Step 1 plan). Where the sketch above and the built behaviour differ,
+the built behaviour is what the code does:
+
+- **Entry is Enter only.** The sketch's double-click entry was
+  superseded: Enter on a section title opens that section for editing
+  (and expands it); on a body line it opens the owning section with
+  the cursor on that line; on a root gap line it opens the section
+  above the gap (trailing ownership); on the file-start gap it does
+  nothing. There is no mouse edit-entry in v1 — clicking a title still
+  just toggles folding. → keeps expand, ← keeps collapse.
+- **Scope: any section is editable**, comment sections included — a
+  section's full line range as plain text (its children's lines ride
+  inside the buffer).
+- **Buffer = the section's range plus its trailing blank gap** (blank
+  lines after the section, up to the next section's start). The gap
+  before the first section is unowned in v1.
+- **Line endings are Policy B**: untouched lines keep their exact
+  bytes, an edited line keeps the ending it had, a split/new line
+  takes the file's dominant ending (falling back to the line above,
+  then LF). Open-edit-save with no changes is byte-identical on disk,
+  for LF, CRLF, BOM, mixed-ending and no-final-newline files alike.
+- **Ctrl+S saves and stays in edit mode.** The save first re-reads
+  the file and compares its FNV-1a hash with the hash captured at
+  open / last save: a mismatch refuses the write (the buffer is
+  never written over an external change) and offers a reload —
+  `y` reloads from disk and discards the edits, `n`/Esc (or any
+  other key) returns to editing with the buffer intact. A passing
+  save splices the buffer into the recorded range, reconstructs the
+  bytes, and writes **in place** (truncate + write, never temp-file
+  + rename, so mode/ownership and symlinks are preserved), then
+  re-parses and rebuilds the tree, restoring expansion by index-path
+  where paths still resolve. If the edited section's path still
+  resolves, editing continues on a fresh buffer over its new range
+  with the dirty flag cleared (status `saved`); if it no longer
+  resolves, the file is still saved and edit mode closes with a
+  notice saying so.
+- **Read-only gate at entry**: writability is probed when Enter is
+  pressed; a non-writable file gets a `[read-only]` header badge and
+  edit mode is refused, rather than failing at Ctrl+S.
+- **Esc leaves edit mode**, asking first when the buffer is dirty
+  since the last save; **Ctrl+C inside edit mode runs the same
+  discard flow** (it does not quit the viewer).
+- The editor is hand-rolled and minimal: type to insert, Enter
+  splits, Backspace/Delete join and delete, arrows/Home/End move.
+  No mouse selection, no undo stack — Esc is the undo.
+
+Deferred, by Jojo's decisions: **live re-highlighting and live
+renumbering go to Step 1.5** (v1 renders the buffer with the at-open
+highlight spans, accepting drift on edited lines, and rows below the
+buffer keep their pre-save numbers until the save re-parse rebuilds
+everything); **file creation goes to Step 2/3** (the save path's
+line-space splice + byte reconstruction is the writing machinery a
+create flow will reuse).

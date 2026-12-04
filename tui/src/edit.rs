@@ -8,12 +8,12 @@
 //! a join takes the lower line's ending. Columns are CHAR
 //! indices into a line's text, never byte indices.
 //!
-//! This stage is the buffer and its rendering only: saving
-//! is wired in a later stage (Ctrl+S is a deliberate no-op
-//! until then), and the buffer renders with the at-open
-//! highlight spans via `SpanProvider` — the seam Step 1.5
-//! swaps for live re-highlighting. Span drift on edited
-//! lines is accepted v1 behaviour.
+//! Saving lives in `app` (`Model::save_edit`: hash guard,
+//! splice, in-place write, re-parse, save-and-stay). The
+//! buffer renders with the at-open highlight spans via
+//! `SpanProvider` — the seam Step 1.5 swaps for live
+//! re-highlighting. Span drift on edited lines is accepted
+//! v1 behaviour.
 
 use crate::highlight::{FileHighlights, LineSpan};
 use crate::model::{self, Path, Row, RowKind};
@@ -33,7 +33,7 @@ pub enum Pending {
     /// Esc on a dirty buffer: discard the buffer and exit?
     Discard,
     /// The file changed on disk at save: reload (discard
-    /// the buffer)? Used in Stage 3; defined now.
+    /// the buffer)?
     Reload,
 }
 

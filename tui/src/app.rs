@@ -32,11 +32,13 @@ use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
 use rrg::model::FileOutline;
 
+use rrg::tier2::LazyProfiles;
+
 use crate::edit::{BufLine, EditState, Pending, SpanProvider, EDIT_HINT};
 use crate::highlight::{self, FileHighlights};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
-use crate::rawfile::RawFile;
+use crate::rawfile::{RawFile, RawLine};
 use crate::theme::{LoadedTheme, Theme};
 
 /// The interactive state (the Elm "model").
@@ -45,8 +47,9 @@ pub struct Model {
     /// separately for Step 1's save path.
     pub path: String,
     /// The file's raw-byte facts, captured at open (see
-    /// `outline::Loaded::raw`). Nothing reads them yet —
-    /// Step 1's later stages splice and save through them.
+    /// `outline::Loaded::raw`). Step 1's save path splices
+    /// and reconstructs through them, and their hash is the
+    /// changed-on-disk guard's baseline.
     pub raw: Option<RawFile>,
     /// The file's outline (owns the section tree).
     pub outline: FileOutline,
@@ -474,6 +477,76 @@ impl Model {
         self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
     }
 
+    /// The edit buffer's 1-based inclusive range for a
+    /// section: its own range plus its trailing blank gap —
+    /// blank lines after `end_line`, up to (not including)
+    /// the next section's start anywhere in the tree. The
+    /// gap before the first section stays unowned. Shared
+    /// by edit entry and the save path, so a section's
+    /// buffer range is computed exactly one way.
+    fn edit_range(&self, section: &rrg::model::Section) -> (usize, usize) {
+        let mut start_lines = std::collections::HashSet::new();
+        let mut stack: Vec<&rrg::model::Section> = self.outline.sections.iter().collect();
+        while let Some(s) = stack.pop() {
+            start_lines.insert(s.start_line);
+            stack.extend(s.children.iter());
+        }
+        let mut gap_end = section.end_line;
+        while gap_end < self.lines.len()
+            && rrg::rules::is_blank(&self.lines[gap_end])
+            && !start_lines.contains(&(gap_end + 1))
+        {
+            gap_end += 1;
+        }
+        (section.start_line, gap_end)
+    }
+
+    /// Build a fresh edit state over `section` (range from
+    /// `edit_range`, lines and endings from the raw facts,
+    /// cursor on buffer line `cursor_line`). `None` when
+    /// the view has no file backing.
+    fn make_edit_state(
+        &self,
+        path: Path,
+        section: &rrg::model::Section,
+        depth: usize,
+        cursor_line: usize,
+    ) -> Option<EditState> {
+        let raw = self.raw.as_ref()?;
+        let (start_line, gap_end) = self.edit_range(section);
+        let lines: Vec<BufLine> = raw.lines[start_line - 1..gap_end]
+            .iter()
+            .map(|l| BufLine {
+                text: l.text.clone(),
+                ending: l.ending,
+            })
+            .collect();
+        let dominant = raw.dominant_ending();
+        let above_ending = if start_line > 1 {
+            Some(raw.lines[start_line - 2].ending)
+        } else {
+            None
+        };
+        Some(EditState::new(
+            path,
+            start_line,
+            (start_line, gap_end),
+            lines,
+            cursor_line,
+            0,
+            depth,
+            dominant,
+            above_ending,
+        ))
+    }
+
+    /// Drop expanded paths that no longer resolve in the
+    /// current tree (after a save / reload re-parse).
+    fn prune_expanded(&mut self) {
+        let nodes = &self.nodes;
+        self.expanded.retain(|p| find_node(nodes, p).is_some());
+    }
+
     /// Enter (view mode): open the selected row's section
     /// for editing in place. Resolution: a section title →
     /// that section (cursor at its start); a body line → its
@@ -508,32 +581,14 @@ impl Model {
         };
         let (target, depth) = (node.target.clone(), node.depth);
         let section = model::section_at(&self.outline.sections, &target);
-        let (start_line, end_line) = (section.start_line, section.end_line);
-
-        // The buffer extends over the section's trailing
-        // blank gap: blank lines after `end_line`, up to
-        // (not including) the next section's start anywhere
-        // in the tree.
-        let mut start_lines = std::collections::HashSet::new();
-        let mut stack: Vec<&rrg::model::Section> = self.outline.sections.iter().collect();
-        while let Some(s) = stack.pop() {
-            start_lines.insert(s.start_line);
-            stack.extend(s.children.iter());
-        }
-        let mut gap_end = end_line;
-        while gap_end < self.lines.len()
-            && rrg::rules::is_blank(&self.lines[gap_end])
-            && !start_lines.contains(&(gap_end + 1))
-        {
-            gap_end += 1;
-        }
+        let start_line = section.start_line;
 
         // Gates, in order: file backing, then writability.
-        let Some(raw) = self.raw.as_ref() else {
+        if self.raw.is_none() {
             self.status =
                 Some("editing unavailable: this view has no file backing".to_string());
             return;
-        };
+        }
         let writable = match std::fs::metadata(&self.path) {
             Ok(meta) if !meta.permissions().readonly() => {
                 // A probe only: open for writing and drop the
@@ -554,31 +609,12 @@ impl Model {
         }
 
         self.expanded.insert(path.clone());
-        let lines: Vec<BufLine> = raw.lines[start_line - 1..gap_end]
-            .iter()
-            .map(|l| BufLine {
-                text: l.text.clone(),
-                ending: l.ending,
-            })
-            .collect();
         let cursor_line = entry_line.map(|n| n - start_line).unwrap_or(0);
-        let dominant = raw.dominant_ending();
-        let above_ending = if start_line > 1 {
-            Some(raw.lines[start_line - 2].ending)
-        } else {
-            None
+        let section = model::section_at(&self.outline.sections, &target);
+        let Some(state) = self.make_edit_state(path, section, depth, cursor_line) else {
+            return;
         };
-        self.edit = Some(EditState::new(
-            path,
-            start_line,
-            (start_line, gap_end),
-            lines,
-            cursor_line,
-            0,
-            depth,
-            dominant,
-            above_ending,
-        ));
+        self.edit = Some(state);
         self.status = Some(EDIT_HINT.to_string());
         self.rebuild();
         self.ensure_selected_visible();
@@ -618,7 +654,181 @@ impl Model {
         }
     }
 
+    /// Reload the file from disk, discarding the edit
+    /// buffer (the `y` answer to a refused save's reload
+    /// offer). On success the loaded file is adopted
+    /// wholesale and edit mode closes; on failure the
+    /// buffer stays exactly as it was.
+    fn reload_from_disk(&mut self) {
+        match outline::process_file(&self.path, &LazyProfiles::new(None)) {
+            Ok(loaded) => {
+                let outline::Loaded {
+                    outline,
+                    lines,
+                    tree_warning,
+                    raw,
+                } = loaded;
+                self.outline = outline;
+                self.lines = lines;
+                self.tree_warning = tree_warning;
+                self.raw = raw;
+                self.nodes = model::build_tree(&self.outline.sections);
+                self.highlights = highlight::highlight(&self.outline.lang, &self.lines);
+                self.refresh_header();
+                self.prune_expanded();
+                self.edit = None;
+                self.cursor_pos = None;
+                self.status = Some("reloaded from disk — edits discarded".to_string());
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+            Err(e) => {
+                let reason = match e {
+                    outline::LoadError::Failed(reason) => reason,
+                    outline::LoadError::Skipped(notice) => notice,
+                };
+                if let Some(edit) = &mut self.edit {
+                    edit.pending = None;
+                }
+                self.status = Some(format!("reload failed: {reason}"));
+            }
+        }
+    }
+
+    /// Ctrl+S in edit mode: save-and-stay.
+    ///
+    /// Hash guard first: the file is re-read and its hash
+    /// compared with the hash captured at open / last save.
+    /// A mismatch refuses the write and offers a reload
+    /// (`Pending::Reload`) — the buffer is never written
+    /// over someone else's change. When the guard passes,
+    /// the buffer is spliced into a CLONE of the raw facts
+    /// (so a failed write leaves the in-memory facts
+    /// untouched), reconstructed, and written in place
+    /// (truncate + write, never temp-file + rename). The
+    /// written bytes are then re-parsed and adopted, and —
+    /// the save-and-stay heart — if the edited section's
+    /// index-path still resolves, edit mode continues on a
+    /// fresh buffer over its new range; if it no longer
+    /// resolves, the file is still saved and edit mode
+    /// closes with a notice.
+    fn save_edit(&mut self) {
+        let Some(edit) = self.edit.as_ref() else {
+            return;
+        };
+        let (orig_range, path) = (edit.orig_range, edit.path.clone());
+        let buffer_lines: Vec<RawLine> = edit
+            .lines
+            .iter()
+            .map(|l| RawLine {
+                text: l.text.clone(),
+                ending: l.ending,
+            })
+            .collect();
+
+        // Hash guard first.
+        let disk_bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.status = Some(format!("save failed: {e}"));
+                return;
+            }
+        };
+        let Some(raw) = self.raw.as_ref() else {
+            self.status = Some("save failed: this view has no file backing".to_string());
+            return;
+        };
+        if rrg::rules::fnv1a_hex(&disk_bytes) != raw.hash {
+            if let Some(edit) = &mut self.edit {
+                edit.pending = Some(Pending::Reload);
+            }
+            self.status = Some(
+                "file changed on disk — save refused · y = reload & discard edits · n/Esc = keep editing"
+                    .to_string(),
+            );
+            return;
+        }
+
+        // Splice on a clone, reconstruct, write in place.
+        let mut new_raw = raw.clone();
+        new_raw.splice(orig_range.0, orig_range.1, buffer_lines);
+        let bytes = new_raw.reconstruct();
+        if let Err(e) = std::fs::write(&self.path, &bytes) {
+            self.status = Some(format!("save failed: {e}"));
+            return;
+        }
+        self.raw = Some(new_raw);
+
+        // Re-parse the written bytes and adopt the result.
+        let text = match String::from_utf8(bytes.clone()) {
+            Ok(text) => text,
+            Err(_) => {
+                // The splice only ever carries text the
+                // pipeline already validated, so this is
+                // unreachable in practice; fall back to a
+                // full reload rather than guessing.
+                self.reload_from_disk();
+                return;
+            }
+        };
+        let (outline, lines) =
+            outline::outline_loaded(&self.path, &bytes, &text, &LazyProfiles::new(None));
+        let loaded = outline::finish(outline, lines);
+        self.outline = loaded.outline;
+        self.lines = loaded.lines;
+        self.tree_warning = loaded.tree_warning;
+        self.nodes = model::build_tree(&self.outline.sections);
+        self.highlights = highlight::highlight(&self.outline.lang, &self.lines);
+        self.refresh_header();
+        self.prune_expanded();
+
+        // Save-and-stay: re-enter the same section on a
+        // fresh buffer over its new range, if it survives.
+        let target_depth = find_node(&self.nodes, &path).map(|n| (n.target.clone(), n.depth));
+        match target_depth {
+            Some((target, depth)) => {
+                let section = model::section_at(&self.outline.sections, &target);
+                match self.make_edit_state(path.clone(), section, depth, 0) {
+                    Some(state) => {
+                        self.expanded.insert(path);
+                        self.edit = Some(state);
+                        self.status = Some("saved".to_string());
+                    }
+                    None => {
+                        self.edit = None;
+                        self.status = Some("saved".to_string());
+                    }
+                }
+            }
+            None => {
+                self.edit = None;
+                self.cursor_pos = None;
+                self.status = Some(
+                    "saved — that section no longer exists in the new outline; edit closed"
+                        .to_string(),
+                );
+            }
+        }
+        self.rebuild();
+        self.ensure_selected_visible();
+    }
+
     fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
+        // A pending reload offer (a refused save) swallows
+        // all keys: `y` reloads and discards the buffer;
+        // any other key keeps editing with the buffer intact.
+        if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Reload)) {
+            match key.code {
+                KeyCode::Char('y') => self.reload_from_disk(),
+                _ => {
+                    if let Some(edit) = &mut self.edit {
+                        edit.pending = None;
+                    }
+                    self.status = Some(EDIT_HINT.to_string());
+                }
+            }
+            return false;
+        }
         // A pending discard confirmation swallows all keys.
         if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Discard)) {
             match key.code {
@@ -638,8 +848,7 @@ impl Model {
         match key.code {
             KeyCode::Esc => self.esc_edit(),
             KeyCode::Char('c') if ctrl => self.esc_edit(),
-            // Saving is wired in Stage 3: a deliberate no-op here.
-            KeyCode::Char('s') if ctrl => {}
+            KeyCode::Char('s') if ctrl => self.save_edit(),
             KeyCode::Enter => {
                 if let Some(edit) = &mut self.edit {
                     edit.split();
@@ -1631,6 +1840,175 @@ mod tests {
         assert_eq!(selected_section_head(&m), Some(vec![0]));
         // Nothing is ever written in this stage.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    // ----- Step 1 Stage 3: Ctrl+S save path -----
+
+    fn press_ctrl_s(m: &mut Model) {
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!quit, "Ctrl+S must not quit");
+    }
+
+    #[test]
+    fn ctrl_s_with_no_edits_round_trips_crlf_bytes_exactly() {
+        let src = "fn a() {\r\n    x();\r\n}\r\n\r\nfn b() {\r\n    y();\r\n}\r\n";
+        let (mut m, path) = temp_model("roundtrip", src);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_some());
+        press_ctrl_s(&mut m);
+        assert_eq!(std::fs::read(&path).unwrap(), src.as_bytes());
+        assert!(m.edit.is_some(), "save-and-stay: still editing");
+        assert_eq!(m.status.as_deref(), Some("saved"));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn ctrl_s_preserves_each_lines_own_ending_policy_b() {
+        // CRLF file with one LF line (line 2) inside the
+        // edited section. Editing that line keeps its LF;
+        // a line created by splitting it takes the file's
+        // dominant ending (CRLF).
+        let src = "fn a() {\r\n    x();\n}\r\n";
+        let (mut m, path) = temp_model("policyb", src);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::Down); // onto the LF line
+        press(&mut m, KeyCode::Char('Z')); // edit its text
+        press(&mut m, KeyCode::Enter); // split it: tail is a new line
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"fn a() {\r\nZ\n    x();\r\n}\r\n"
+        );
+        assert!(m.edit.is_some());
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn save_and_stay_clears_dirty_and_a_second_save_lands() {
+        let (mut m, path) = temp_model("stay", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::Char('x'));
+        press_ctrl_s(&mut m);
+        let edit = m.edit.as_ref().expect("still editing after save");
+        assert_eq!(edit.path, vec![0]);
+        assert!(!edit.dirty, "dirty cleared by the fresh buffer");
+        assert_eq!(m.status.as_deref(), Some("saved"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("xfn a() {"));
+        // The guard baseline moved to the saved hash: a
+        // second immediate save succeeds (it does not
+        // refuse), and its edits land too. The fresh
+        // buffer's cursor is at (0,0), so `y` lands first.
+        press(&mut m, KeyCode::Char('y'));
+        press_ctrl_s(&mut m);
+        assert!(m.edit.is_some());
+        assert_eq!(m.status.as_deref(), Some("saved"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("yxfn a() {"));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn save_with_more_lines_shifts_following_sections() {
+        let (mut m, path) = temp_model("grow", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // Split the first line at its start: the buffer
+        // gains a line above everything in the section.
+        press(&mut m, KeyCode::Enter);
+        press_ctrl_s(&mut m);
+        assert!(m.edit.is_some(), "still editing the same section");
+        assert_eq!(m.edit.as_ref().unwrap().path, vec![0]);
+        // b moved from line 5 to line 6, on disk and in
+        // the re-parsed outline.
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(disk.lines().count(), 8);
+        assert_eq!(m.outline.sections[1].start_line, 6);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn hash_guard_refuses_then_n_keeps_editing_y_reloads() {
+        let (mut m, path) = temp_model("guard", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::Char('x'));
+        // The file changes on disk mid-edit.
+        let external = "fn ext() {\n    z();\n}\n";
+        std::fs::write(&path, external).expect("external rewrite");
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Reload)
+        );
+        assert!(m.status.as_deref().is_some_and(|s| s.contains("changed on disk")));
+        // The buffer was NOT written over the external change.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        // `n` keeps editing, buffer intact.
+        press(&mut m, KeyCode::Char('n'));
+        let edit = m.edit.as_ref().expect("n keeps editing");
+        assert_eq!(edit.pending, None);
+        assert!(edit.lines[0].text.starts_with('x'));
+        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
+        // Saving again prompts again (the guard baseline
+        // did not move).
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            m.edit.as_ref().unwrap().pending,
+            Some(crate::edit::Pending::Reload)
+        );
+        // `y` reloads: edit closed, model shows the
+        // external content.
+        press(&mut m, KeyCode::Char('y'));
+        assert!(m.edit.is_none());
+        assert_eq!(
+            m.status.as_deref(),
+            Some("reloaded from disk — edits discarded")
+        );
+        assert!(m.lines.iter().any(|l| l == "fn ext() {"));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn save_of_a_vanishing_section_saves_but_closes_edit() {
+        let src = "fn only() {\n    x();\n}\n";
+        let (mut m, path) = temp_model("vanish", src);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // Delete every line's text. (Deleting only the
+        // declaration is NOT enough: the fallback producer
+        // turns the orphaned body lines into `code`
+        // sections, and path [0] would resolve to one of
+        // them — verified against the real producer.) A
+        // blank file has no sections at all, so the edited
+        // section's index-path cannot resolve.
+        for (i, len) in ["fn only() {".len(), "    x();".len(), "}".len()]
+            .into_iter()
+            .enumerate()
+        {
+            if i > 0 {
+                press(&mut m, KeyCode::Down);
+            }
+            for _ in 0..len {
+                press(&mut m, KeyCode::Delete);
+            }
+        }
+        press_ctrl_s(&mut m);
+        // The file IS saved with the new content…
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\n\n\n");
+        // …but edit mode closed, with the notice.
+        assert!(m.edit.is_none());
+        assert!(m
+            .status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("saved") && s.contains("no longer exists")));
+        assert!(m.selected < m.rows.len());
         std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 
