@@ -757,8 +757,8 @@ mod tests {
         assert!(model.rows[1..]
             .iter()
             .all(|r| matches!(r.kind, RowKind::Section { .. })));
-        assert_eq!(model.rows[1].text, "1 | ▶ fn a() {");
-        assert_eq!(model.rows[2].text, "1 | ▶ fn a() {");
+        assert_eq!(model.rows[1].text, "1 ▶ | fn a() {");
+        assert_eq!(model.rows[2].text, "1 ▶ | fn a() {");
     }
 
     // ----- arrow-key folding: ← / → from any row -----
@@ -1004,7 +1004,7 @@ mod tests {
             .iter()
             .position(|r| r.kind == (RowKind::RootLine { line_no: 4 }))
             .expect("root gap renders a numbered root line row");
-        assert_eq!(m.rows[gap].text, "4 |   ");
+        assert_eq!(m.rows[gap].text, "4   | ");
         // ↑/↓ land on it like any other row.
         m.selected = gap - 1;
         press(&mut m, KeyCode::Down);

@@ -1,34 +1,34 @@
 ../src/model.rs
-  1 | ▶ //! Common section model. Every tier (tree-sitter, TOML profile, generic
- 18 |   
- 19 |   use serde::Serialize;
- 20 |   
- 21 | ▶ pub enum Tier {   // Which tier produced a file's outline.
- 35 |   
- 36 | ▶ impl Tier {
- 48 |   
- 49 | ▶ pub enum CommentOrigin {   // Where a section's attached [`Section::comment`] came from.
- 68 |   
- 69 | ▶ pub struct Member {   // One grouped item inside a section: a member of an `imports` group or of a merged…
- 82 |   
- 83 | ▶ pub struct Section {   // One section of a file outline.
-158 |   
-159 | ▶ impl Drop for Section {
-179 |   
-180 | ▶ impl Section {
-262 |   
-263 | ▶ pub fn count_all(sections: &[Section]) -> usize {   // Total number of sections in the tree (all depths).
-274 |   
-275 | ▶ pub fn flatten<'a>(sections: &'a [Section], out: &mut Vec<&'a Section>) {   // Pre-order flattening of the whole tree.
-284 |   
-285 | ▶ pub fn sections_by_depth(sections: &[Section]) -> Vec<usize> {   // Number of sections at each depth: index `d - 1` holds the count at depth `d` (to…
-300 |   
-301 | ▶ pub struct Stats {   // Coverage statistics for one file (spec section 4).
-336 |   
-337 | ▶ impl Stats {
-475 |   
-476 | ▶ pub struct FileOutline {   // A whole file's outline: header data + the section tree.
-512 |   
-513 | ▶ pub mod defaults {   // Split/merge thresholds from the spec (P1 makes them configurable via `--max-sect…
-529 |   
-530 | ▶ mod tests {
+  1 ▶ | //! Common section model. Every tier (tree-sitter, TOML profile, generic
+ 18   | 
+ 19   | use serde::Serialize;
+ 20   | 
+ 21 ▶ | pub enum Tier {   // Which tier produced a file's outline.
+ 35   | 
+ 36 ▶ | impl Tier {
+ 48   | 
+ 49 ▶ | pub enum CommentOrigin {   // Where a section's attached [`Section::comment`] came from.
+ 68   | 
+ 69 ▶ | pub struct Member {   // One grouped item inside a section: a member of an `imports` group or of a merged…
+ 82   | 
+ 83 ▶ | pub struct Section {   // One section of a file outline.
+158   | 
+159 ▶ | impl Drop for Section {
+179   | 
+180 ▶ | impl Section {
+262   | 
+263 ▶ | pub fn count_all(sections: &[Section]) -> usize {   // Total number of sections in the tree (all depths).
+274   | 
+275 ▶ | pub fn flatten<'a>(sections: &'a [Section], out: &mut Vec<&'a Section>) {   // Pre-order flattening of the whole tree.
+284   | 
+285 ▶ | pub fn sections_by_depth(sections: &[Section]) -> Vec<usize> {   // Number of sections at each depth: index `d - 1` holds the count at depth `d` (to…
+300   | 
+301 ▶ | pub struct Stats {   // Coverage statistics for one file (spec section 4).
+336   | 
+337 ▶ | impl Stats {
+475   | 
+476 ▶ | pub struct FileOutline {   // A whole file's outline: header data + the section tree.
+512   | 
+513 ▶ | pub mod defaults {   // Split/merge thresholds from the spec (P1 makes them configurable via `--max-sect…
+529   | 
+530 ▶ | mod tests {

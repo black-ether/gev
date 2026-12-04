@@ -178,7 +178,8 @@ blank or not, before the first section, between sections, or
 after the last one — would otherwise never appear. Instead the
 root behaves as a section that is always open: by default
 every such line is a root line row in the body-line format
-(`{num} | {text}`, numbered, with highlight spans like a body
+(`{num}   | {text}` — blank marker slot in the gutter —
+numbered, with highlight spans like a body
 line). The root view therefore shows the whole file's line
 numbers with no gaps. The earlier design — one unnumbered
 blank separator row per root gap containing a blank line — was
@@ -192,17 +193,23 @@ modes. Root line rows have no owner section: they are normal
 navigable rows for ↑/↓/selection, and Enter/←/→ on them are
 no-ops.
 
-Section header rows also carry a fold marker in a fixed
-two-character field immediately after the gutter (after
-`{num} | `, before the depth indent): `▶` when the section is
+Section header rows also carry a fold marker: a single
+character in the gutter, between the line number and the `|`
+(`{num} ▶ | {indent}{description}`): `▶` when the section is
 foldable (expanding it would reveal child sections or body
 lines) and collapsed, `▼` when expanded; a section that
-expansion adds nothing for keeps plain spaces. Body rows and
-root line rows carry the blank field, so every row's text
-starts in the same column. The marker is display text (it
-appears in `--dump` and the goldens); header colour spans are
-offset past it. All of this is TUI-only: the CLI's output, the
-library, and the section tree do not change.
+expansion adds nothing for gets a space in the slot. Body rows
+and root line rows carry the blank slot, so the `|` stays in
+one aligned column on every row. The marker lives in the
+gutter so the content area after the `|` — the depth indent
+and the text — is byte-identical to the pre-marker layout (an
+earlier revision put a two-character marker field in the
+content area, after the `|`; Jojo found it messed up the
+indentation, so it moved). The marker is display text (it
+appears in `--dump` and the goldens); header colour spans
+start past the whole gutter prefix, marker included. All of
+this is TUI-only: the CLI's output, the library, and the
+section tree do not change.
 
 ## Later steps (not this plan)
 
