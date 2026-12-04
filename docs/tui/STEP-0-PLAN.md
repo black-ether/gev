@@ -831,3 +831,109 @@ shapes. Verified end-to-end by a new cell-level PTY smoke,
 itself: keyword, name, and trailing comment cells now
 carry their theme colours on every class/def header,
 methods included.
+
+## Addendum — 2026-12-04: Syntect fallback highlighting (PowerShell / Julia / HCL) as built
+
+Decided by Jojo after a measured probe: adopt syntect,
+trimmed, as the fallback engine for the languages with no
+tree-sitter grammar. The probe's numbers (this VM): trimmed
+syntect ≈ +1.4 MiB estimated growth on the 40 MiB binary —
+the real build grew it by 874,312 B (42,147,064 →
+43,021,376) — and a full pass over the 3,049-line pp.ps1
+takes ~246 ms, 3–4× the tree-sitter engine per line.
+
+**Grammars.** syntect's bundled set contains none of the
+four missing languages, and upstream PowerShell ships only
+a `.tmLanguage` syntect cannot read — so the grammars are
+bat's pinned vendored copies (bat v0.27.0), recorded in
+`tui/syntaxes/PROVENANCE.md`: PowerShell (bat's own
+converted copy), Julia (JuliaEditorSupport/Julia-sublime @
+3366b10), Terraform (alexlouden/Terraform.tmLanguage @
+54d8350). `build.rs` compiles them into a syntect dump at
+build time; startup loads the blob (~10 ms) instead of
+parsing YAML (~0.5 s), and a grammar that fails to parse
+fails the build loudly. `.hcl` files use the Terraform
+grammar (the viewer maps its `hcl` id to it; the dedicated
+HCL grammar is an `extends:`-only stub syntect rejects, and
+the Terraform grammar declares the `hcl` extension itself).
+
+**Markdown is excluded, on verification.** Its closure at
+bat's pin (sublimehq/Packages @ 759d6ee, 26 files) parses,
+links and dumps cleanly under syntect 5.3.0 — but the
+grammar reaches paragraphs, and through them bold/links/
+code spans, inline HTML and top-level fenced code blocks,
+only via Sublime's `branch_point`/`branch`/`fail`
+mechanism (setext-heading disambiguation in `main`).
+syntect 5.3.0's parser implements no branching at all
+(verified in its sources and empirically: with the same
+driving code, syntect's bundled older Markdown grammar
+produces fence/bold scopes where the pinned one produces
+none). Headings, lists and indented code blocks do engage,
+so shipping it would have silently degraded Markdown to
+partial colour. Markdown renders plain, exactly as before
+the fallback existed, until syntect supports branching or
+a pre-branching grammar pin is chosen.
+
+**Engine and mapping** (`tui/src/fallback.rs`). A ParseState
++ ScopeStack walk produces the same `FileHighlights` shape
+as the tree-sitter engine (per-line char spans); both the
+parse state and the scope stack are carried across lines
+(the operations are deltas — a line inside a block comment
+emits no operations and is styled by the inherited stack).
+Scopes map to the ten theme groups by prefix, in this
+order: `keyword.operator.*` → Operator (before the keyword
+root it shares), `variable.other.member.*` → Property
+(before the variable root), `support.function.*` /
+`entity.name.function.*` → Function, `storage.type.*` →
+Type, `support.variable.*` → Variable, then by root:
+`keyword` → Keyword, `string` → String, `comment` →
+Comment, `constant` → Constant, `variable` → Variable.
+Unmapped scopes (`punctuation.*`, `meta.*`, …) stay
+unstyled; the stack is walked outward until a scope maps,
+so an interpolated variable inside a string still paints
+as a variable. `theme.toml` therefore applies to fallback
+languages exactly as to grammar languages, headers
+included (pp.ps1's section titles colour now, through the
+existing correspondence path).
+
+**Where it runs.** Once per file open / reload / save
+re-read, via `highlight::highlight_with_fallback`;
+`highlight()` itself is unchanged and tree-sitter spans
+are bit-for-bit what they were. **Edit mode uses the
+Static span provider for fallback languages** (deliberate
+v1 decision): the ~250 ms whole-file pass must not run per
+edit pause, so `make_live` in `app.rs` never constructs a
+live provider for them — buffers render the at-open spans
+for the whole session, and a save's re-read refreshes them.
+Create sessions in fallback languages behave the same
+(plain buffer until the first save lands it as a real
+file). The dependency is syntect =5.3.0 with default
+features off (no bundled syntaxes/themes) on the
+oniguruma engine; the engine switch is the `regex-onig`
+feature on the two Cargo.toml lines — `regex-fancy`
+(pure Rust) is the fallback if the onig C build is ever a
+problem on Windows (untestable here).
+
+**Validation.** New unit tests pin the mapping (incl.
+operator-before-keyword, unmapped → default), the exact
+engine selection (the three languages only; Markdown and
+grammar languages never engage), named PowerShell groups
+on real lines (cmdlet → Function, `$null` → Constant,
+comment → Comment, `if` → Keyword, string → String),
+Julia/Terraform smoke spans, block-comment state carry,
+and — at the app level — that a `.ps1` edit session and a
+`.ps1` create session hold no live provider and keep
+at-open spans across an edit. New PTY smoke
+`pty_fallback_smoke.py` (15/15): cell-level fg on the
+fixture's header and body, the real pp.ps1 coloured in
+collapsed and expanded views, a Julia fixture coloured, a
+Markdown fixture rendering (plain, per the exclusion),
+and a byte-exact `.ps1` edit save with fg unchanged after
+typing. Full tui suite green (191 lib + integration +
+goldens byte-unchanged), main package 233/233, all
+pre-existing PTY smokes at their established counts.
+Note: the Step 0.5 colour smoke's standing expectation
+"pp.ps1 renders with zero fg SGR" is superseded — that is
+precisely the gap this addendum closes; no scripted smoke
+still asserts it (the new smoke asserts the opposite on
+the real file).

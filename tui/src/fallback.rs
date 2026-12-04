@@ -74,10 +74,8 @@ fn syntax_name(lang: &str) -> Option<&'static str> {
 /// belt-and-braces only.
 fn syntax_set() -> Option<&'static SyntaxSet> {
     static SET: OnceLock<Option<SyntaxSet>> = OnceLock::new();
-    SET.get_or_init(|| {
-        std::panic::catch_unwind(|| syntect::dumps::from_binary(SYNTAX_DUMP)).ok()
-    })
-    .as_ref()
+    SET.get_or_init(|| std::panic::catch_unwind(|| syntect::dumps::from_binary(SYNTAX_DUMP)).ok())
+        .as_ref()
 }
 
 /// Map one syntect scope (dotted, e.g.
@@ -282,7 +280,10 @@ mod tests {
             Some(Group::Type)
         );
         // Unmapped scopes stay unstyled.
-        assert_eq!(group_for_scope("punctuation.definition.string.begin.powershell"), None);
+        assert_eq!(
+            group_for_scope("punctuation.definition.string.begin.powershell"),
+            None
+        );
         assert_eq!(group_for_scope("meta.function.powershell"), None);
         assert_eq!(group_for_scope("markup.heading.1.markdown"), None);
     }
@@ -320,10 +321,17 @@ mod tests {
         assert!(h.lines.iter().any(|l| !l.is_empty()), "julia spans: {h:?}");
         assert_eq!(group_at(&h, jl, 2, "#"), Some(Group::Comment));
 
-        let tf = "resource \"aws_s3_bucket\" \"data\" {\n  bucket = \"my-bucket\"\n  # a comment\n}";
+        let tf =
+            "resource \"aws_s3_bucket\" \"data\" {\n  bucket = \"my-bucket\"\n  # a comment\n}";
         let h = hl("hcl", tf);
-        assert!(h.lines.iter().any(|l| !l.is_empty()), "terraform spans: {h:?}");
-        assert_eq!(group_at(&h, tf, 1, "\"aws_s3_bucket\""), Some(Group::String));
+        assert!(
+            h.lines.iter().any(|l| !l.is_empty()),
+            "terraform spans: {h:?}"
+        );
+        assert_eq!(
+            group_at(&h, tf, 1, "\"aws_s3_bucket\""),
+            Some(Group::String)
+        );
         assert_eq!(group_at(&h, tf, 3, "#"), Some(Group::Comment));
     }
 

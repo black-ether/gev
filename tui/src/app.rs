@@ -168,6 +168,34 @@ pub struct Model {
     edit_drag: Option<EditDrag>,
 }
 
+/// Construct the live highlight provider for an edit
+/// session — except for fallback languages (PowerShell /
+/// Julia / HCL), which stay on the Static span provider:
+/// the syntect pass is far too heavy to re-run per edit
+/// pause (~250 ms over a 3,000-line file vs the live path's
+/// 125 ms debounce), so their buffers render the at-open
+/// spans for the whole session. This is a deliberate v1
+/// decision, recorded in `docs/tui/STEP-0-PLAN.md`.
+fn make_live(
+    lang: &str,
+    file_lines: Vec<String>,
+    highlights: Option<&FileHighlights>,
+    start_line: usize,
+    orig_range: (usize, usize),
+) -> Option<LiveHighlights> {
+    if highlight::is_fallback_lang(lang) {
+        None
+    } else {
+        Some(LiveHighlights::new(
+            lang.to_string(),
+            file_lines,
+            highlights,
+            start_line,
+            orig_range,
+        ))
+    }
+}
+
 impl Model {
     pub fn new(loaded: outline::Loaded) -> Model {
         // No theme file is consulted here: the defaults
@@ -213,7 +241,7 @@ impl Model {
         // Highlighting is computed once, here at open; the
         // row builder only reads the finished spans, so
         // scrolling and folding never re-highlight.
-        let highlights = highlight::highlight(&outline.lang, &lines);
+        let highlights = highlight::highlight_with_fallback(&outline.lang, &lines);
         let rows = model::visible_rows_mode(
             &header,
             &outline.sections,
@@ -299,7 +327,7 @@ impl Model {
         // The virtual file is one empty line (the buffer's
         // baseline), whatever the empty load produced.
         model.lines = vec![String::new()];
-        model.highlights = highlight::highlight(&model.outline.lang, &model.lines);
+        model.highlights = highlight::highlight_with_fallback(&model.outline.lang, &model.lines);
         // Synthesised raw facts for the absent file: no
         // BOM, one empty unterminated line, the hash of the
         // empty byte string. (Stage 2's first save replaces
@@ -326,13 +354,13 @@ impl Model {
             Some(default_new_file_ending()),
             None,
         );
-        model.live = Some(LiveHighlights::new(
-            model.outline.lang.clone(),
+        model.live = make_live(
+            &model.outline.lang,
             model.lines.clone(),
             model.highlights.as_ref(),
             state.start_line,
             state.orig_range,
-        ));
+        );
         model.edit = Some(state);
         model.status = Some(EDIT_HINT.to_string());
         model.refresh_header();
@@ -879,13 +907,13 @@ impl Model {
         let Some(state) = self.make_edit_state(path, section, depth, cursor_line) else {
             return;
         };
-        self.live = Some(LiveHighlights::new(
-            self.outline.lang.clone(),
+        self.live = make_live(
+            &self.outline.lang,
             self.lines.clone(),
             self.highlights.as_ref(),
             state.start_line,
             state.orig_range,
-        ));
+        );
         self.edit = Some(state);
         self.status = Some(EDIT_HINT.to_string());
         self.rebuild();
@@ -1050,7 +1078,7 @@ impl Model {
                 self.raw = raw;
                 self.create = false;
                 self.nodes = model::build_tree(&self.outline.sections);
-                self.highlights = highlight::highlight(&self.outline.lang, &self.lines);
+                self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
                 self.refresh_header();
                 self.prune_expanded();
                 self.edit = None;
@@ -1204,7 +1232,7 @@ impl Model {
         self.raw = raw;
         self.create = false;
         self.nodes = model::build_tree(&self.outline.sections);
-        self.highlights = highlight::highlight(&self.outline.lang, &self.lines);
+        self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
         self.refresh_header();
         self.expanded.clear();
         self.edit = None;
@@ -1291,7 +1319,7 @@ impl Model {
         self.lines = loaded.lines;
         self.tree_warning = loaded.tree_warning;
         self.nodes = model::build_tree(&self.outline.sections);
-        self.highlights = highlight::highlight(&self.outline.lang, &self.lines);
+        self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
         self.refresh_header();
         self.prune_expanded();
 
@@ -1309,22 +1337,31 @@ impl Model {
                         let (start_line, orig_range) = (state.start_line, state.orig_range);
                         let lang = self.outline.lang.clone();
                         let file_lines = self.lines.clone();
-                        match &mut self.live {
-                            Some(live) => live.rebaseline(
-                                lang,
-                                file_lines,
-                                self.highlights.as_ref(),
-                                start_line,
-                                orig_range,
-                            ),
-                            None => {
-                                self.live = Some(LiveHighlights::new(
+                        if highlight::is_fallback_lang(&lang) {
+                            // Static spans (see `make_live`):
+                            // no live provider after a save
+                            // either — the re-read above has
+                            // already refreshed the at-open
+                            // spans for the new file state.
+                            self.live = None;
+                        } else {
+                            match &mut self.live {
+                                Some(live) => live.rebaseline(
                                     lang,
                                     file_lines,
                                     self.highlights.as_ref(),
                                     start_line,
                                     orig_range,
-                                ))
+                                ),
+                                None => {
+                                    self.live = Some(LiveHighlights::new(
+                                        lang,
+                                        file_lines,
+                                        self.highlights.as_ref(),
+                                        start_line,
+                                        orig_range,
+                                    ))
+                                }
                             }
                         }
                         self.edit = Some(state);
@@ -2533,8 +2570,12 @@ mod tests {
     /// Returns the model and the file's path (the caller
     /// cleans it up).
     fn temp_model(name: &str, source: &str) -> (Model, std::path::PathBuf) {
+        temp_model_ext(name, "rs", source)
+    }
+
+    fn temp_model_ext(name: &str, ext: &str, source: &str) -> (Model, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
-            "rrg-view-step1-{name}-{}.rs",
+            "rrg-view-step1-{name}-{}.{ext}",
             std::process::id()
         ));
         std::fs::write(&path, source).expect("temp file writes");
@@ -2634,6 +2675,48 @@ mod tests {
             .spans
             .iter()
             .any(|&(_, _, g)| g == Group::Keyword));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn powershell_edit_uses_static_spans_and_no_live_provider() {
+        use crate::highlight::Group;
+        let src = "function Get-Thing {\n    # a comment\n    Write-Output \"hello\"\n}\n";
+        let (mut m, path) = temp_model_ext("psstatic", "ps1", src);
+        assert_eq!(m.outline.lang, "powershell");
+        // The syntect fallback coloured the file at open:
+        // the comment line carries a Comment span.
+        let open = m.highlights.clone().expect("fallback highlights at open");
+        assert!(
+            open.line(2).iter().any(|&(_, _, g)| g == Group::Comment),
+            "comment line coloured at open: {:?}",
+            open.line(2)
+        );
+        // Enter opens the buffer with NO live provider —
+        // fallback languages stay on the Static provider, so
+        // no re-highlight is ever pending.
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_some());
+        assert!(m.live.is_none());
+        assert_eq!(m.rehighlight_wait(), None);
+        let edit_row = |m: &Model, index: usize| {
+            m.rows
+                .iter()
+                .find(|r| r.kind == (RowKind::Edit { index }))
+                .expect("edit row exists")
+                .clone()
+        };
+        let before = edit_row(&m, 0).spans.clone();
+        assert!(!before.is_empty(), "buffer line 0 carries the at-open spans");
+        // Type a character and run out the debounce: the
+        // rendered spans are still exactly the at-open ones
+        // (with the live engine, `xfunction` would have lost
+        // its styling on refresh).
+        press(&mut m, KeyCode::Char('x'));
+        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
+        m.refresh_rehighlight_if_due();
+        assert!(m.live.is_none());
+        assert_eq!(edit_row(&m, 0).spans, before);
         std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 
@@ -3219,6 +3302,30 @@ mod tests {
             .expect("buffer row exists");
         assert!(row.spans.is_empty(), "text buffer renders plain");
         assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn a() {}");
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn create_session_ps1_buffer_has_no_live_provider() {
+        // A `.ps1` create session: detection yields
+        // powershell, a fallback language — no live provider
+        // is constructed, and the typed buffer renders its
+        // at-open spans (none: the file does not exist yet)
+        // until the first save re-reads it as a real file.
+        let (mut m, _target, dir) = create_model("hl-ps1", "script.ps1");
+        assert_eq!(m.outline.lang, "powershell");
+        assert!(m.live.is_none());
+        type_str(&mut m, "Write-Output \"hi\"");
+        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
+        m.refresh_rehighlight_if_due();
+        assert!(m.live.is_none());
+        let row = m
+            .rows
+            .iter()
+            .find(|r| r.kind == (RowKind::Edit { index: 0 }))
+            .expect("buffer row exists");
+        assert!(row.spans.is_empty(), "ps1 create buffer renders plain until save");
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "Write-Output \"hi\"");
         std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
     }
 
