@@ -717,8 +717,8 @@ mod tests {
         assert!(model.rows[1..]
             .iter()
             .all(|r| matches!(r.kind, RowKind::Section { .. })));
-        assert_eq!(model.rows[1].text, "L1-2 | fn a() {");
-        assert_eq!(model.rows[2].text, "L1-2 | fn a() {");
+        assert_eq!(model.rows[1].text, "1 | fn a() {");
+        assert_eq!(model.rows[2].text, "1 | fn a() {");
     }
 
     // ----- arrow-key folding: ← / → from any row -----

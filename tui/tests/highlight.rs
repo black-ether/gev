@@ -280,6 +280,70 @@ fn all_grammar_languages_produce_captures() {
     }
 }
 
+/// With the TUI's own outline options (comments on), an
+/// unattached comment block becomes a `comment` section, and
+/// its header row colours: the comment title ties verbatim to
+/// its declaration line (the comment line itself), so the
+/// header-span correspondence rule applies and the whole
+/// title carries the highlight parse's `Group::Comment` span.
+#[test]
+fn comment_section_title_is_coloured_comment() {
+    use std::collections::HashSet;
+
+    use rrg_view::highlight::Group;
+    use rrg_view::model::{build_tree, visible_rows_hl, RowKind};
+    use rrg_view::outline::outline_loaded;
+
+    let src = "fn a() {\n}\n\n// Floating comment line one.\n// Floating comment line two.\n\nfn b() {\n}\n";
+    let profiles = rrg::tier2::LazyProfiles::new(None);
+    let (outline, lines) = outline_loaded("probe.rs", src.as_bytes(), src, &profiles);
+    // The TUI options produced a `comment` section for the
+    // unattached block.
+    assert!(
+        outline.sections.iter().any(|s| s.kind == "comment"),
+        "expected a comment section, got {:?}",
+        outline
+            .sections
+            .iter()
+            .map(|s| s.kind.as_str())
+            .collect::<Vec<_>>()
+    );
+    // Highlights computed the way app.rs's Model does: once,
+    // from the outline's language over the file's lines.
+    let hl = highlight(&outline.lang, &lines).expect("rust highlights");
+    let nodes = build_tree(&outline.sections);
+    let rows = visible_rows_hl(
+        "probe.rs",
+        &outline.sections,
+        &nodes,
+        &lines,
+        &HashSet::new(),
+        Some(&hl),
+    );
+    let row = rows
+        .iter()
+        .find(|r| matches!(r.kind, RowKind::Section { .. }) && r.text.contains("Floating"))
+        .expect("comment section header row exists");
+    // 8 source lines → line-number column width 1, so the
+    // description area starts at char 4 ("4 | ").
+    assert_eq!(row.text, "4 | // Floating comment line one.");
+    assert!(!row.spans.is_empty(), "comment title is coloured");
+    assert!(
+        row.spans.iter().all(|&(_, _, g)| g == Group::Comment),
+        "all spans are Group::Comment: {:?}",
+        row.spans
+    );
+    // Every span lies inside the description area, and together
+    // they cover the whole title text.
+    let desc_start = 4;
+    let text_len = row.text.chars().count();
+    assert!(row
+        .spans
+        .iter()
+        .all(|&(s, e, _)| s >= desc_start && e <= text_len));
+    assert_eq!(row.spans, vec![(desc_start, text_len, Group::Comment)]);
+}
+
 /// Profile-tier and unknown languages have no grammar:
 /// highlighting declines and the viewer renders plain.
 #[test]

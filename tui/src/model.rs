@@ -2,30 +2,34 @@
 //! tree, plus the visible-row list derived from it and the fold
 //! state.
 //!
-//! Formatting mirrors `src/output.rs` in the `rrg` crate (the
-//! numbered renderer) function by function. Since B1 the
-//! renderer's helpers (`resolve_link`, `chain_prefix`,
-//! `own_start_line`, `range_str`) are published and called
-//! directly; what remains local is the visible-rows adaptation
-//! of the same rules:
+//! Formatting was originally mirrored on `src/output.rs` in
+//! the `rrg` crate (the numbered renderer) function by function.
+//! Since B1 some of the renderer's helpers (`resolve_link`,
+//! `chain_prefix`, `own_start_line`) are published and called
+//! directly; what remains local is the visible-rows adaptation:
 //!
-//! * a section row is `{range padded to the widest visible range}
-//!   | {indent}{description}`, with the indent two spaces per
-//!   display depth after the `|`, an attached comment rendered as
-//!   `   // {comment}`, and wrapper-link chains compressed into a
-//!   ` › `-joined prefix at the chain head's depth and range;
+//! * a section row is `{start line right-aligned in the
+//!   line-number column} | {indent}{description}`, with the
+//!   indent two spaces per display depth after the `|`, an
+//!   attached comment rendered as `   // {comment}`, and
+//!   wrapper-link chains compressed into a ` › `-joined prefix
+//!   at the chain head's depth;
 //! * a body line (a source line shown under its expanded section)
-//!   uses the `rrg line` inline format: the line number
-//!   right-aligned in the same range column, then ` | `, then the
-//!   indent (two spaces per the owning section's display depth),
-//!   then the source text verbatim.
+//!   uses the same format: the line number right-aligned in the
+//!   same line-number column, then ` | `, then the indent (two
+//!   spaces per the owning section's display depth), then the
+//!   source text verbatim.
 //!
-//! The range column width is computed over the *visible* section
-//! rows, exactly as the renderer computes it over the sections it
-//! displays at a depth limit — so the fully collapsed view (top
-//! level only) is byte-identical to `rrg <file>` at its default
-//! depth of 1. The parity tests prove this against the library's
-//! own `render_outline_text`.
+//! The line-number column width is the digit count of the
+//! file's total line count — one stable column for the whole
+//! file, so headers and body lines always align and the width
+//! does not change as sections expand or collapse.
+//!
+//! The TUI's display now deliberately diverges from the CLI's
+//! text rendering (start-line gutter instead of ranges;
+//! comments on — see `outline::tui_options`), and the golden
+//! tests (`tui/tests/golden.rs`), not CLI parity, pin the
+//! format.
 
 use std::collections::HashSet;
 
@@ -182,9 +186,9 @@ fn header_fragments<'a>(roots: &'a [Section], node: &Node) -> Vec<(&'a Section, 
     frags
 }
 
-/// The rendered text of one section row at the given range-column
-/// width (mirror of the section arm of `render_sections` in
-/// output.rs, minus the trailing newline).
+/// The rendered text of one section row: the section's start
+/// line right-aligned in a line-number column of the given
+/// width, then ` | `, the indent and the description.
 pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
     let head_s = section_at(roots, &node.head);
     let target_s = section_at(roots, &node.target);
@@ -194,9 +198,7 @@ pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
         .map(|(_, f)| f)
         .collect::<Vec<_>>()
         .join(" › ");
-    let range = rrg::output::range_str(head_s.start_line, head_s.end_line);
-    let padded = format!("{}{}", range, " ".repeat(width - range.chars().count()));
-    let mut line = format!("{padded} | {indent}{desc}");
+    let mut line = format!("{:>width$} | {indent}{desc}", head_s.start_line, width = width);
     if let Some(c) = &target_s.comment {
         line.push_str(&format!("   // {}", truncate(c, COMMENT_LEN)));
     }
@@ -258,8 +260,9 @@ fn fragment_spans(
 /// The styled spans of a section header row, over the row's
 /// full text (character offsets, the `Row::spans` convention).
 /// Only the description area can carry spans: the description
-/// starts at char `width + 3 + 2 * (depth - 1)` (the range
-/// padded to `width`, then `" | "`, then the indent), the
+/// starts at char `width + 3 + 2 * (depth - 1)` (the line
+/// number right-aligned in `width`, then `" | "`, then the
+/// indent), the
 /// fragments are laid out left to right joined by `" › "`
 /// (3 chars), and neither the gutter nor the `   // comment`
 /// suffix is ever spanned.
@@ -401,7 +404,7 @@ pub struct Row {
     /// their declaration lines — see `header_spans`). Only
     /// present for a file whose language has a grammar. The
     /// gutter prefix is never inside a span. `text` itself
-    /// is unchanged by styling — `--dump` and the parity
+    /// is unchanged by styling — `--dump` and the golden
     /// tests read only it.
     pub spans: Vec<LineSpan>,
 }
@@ -415,21 +418,6 @@ pub enum RowKind {
     Section { head: Path, depth: usize },
     /// A source line shown under its expanded owning section.
     Body { line_no: usize, owner: Path },
-}
-
-/// Collect the visible display nodes in display order (a node's
-/// children are visible only when the node is expanded).
-/// Iterative (explicit stack): display depth is tree depth.
-fn visible_nodes<'a>(nodes: &'a [Node], expanded: &HashSet<Path>, out: &mut Vec<&'a Node>) {
-    let mut stack: Vec<&'a Node> = nodes.iter().rev().collect();
-    while let Some(n) = stack.pop() {
-        out.push(n);
-        if expanded.contains(&n.head) {
-            for c in n.children.iter().rev() {
-                stack.push(c);
-            }
-        }
-    }
 }
 
 /// Build the full visible-row list for the current fold state:
@@ -463,18 +451,11 @@ pub fn visible_rows_hl(
     expanded: &HashSet<Path>,
     highlights: Option<&FileHighlights>,
 ) -> Vec<Row> {
-    // Range column width over the visible sections, as the
-    // renderer computes it over the sections it displays.
-    let mut visible: Vec<&Node> = Vec::new();
-    visible_nodes(nodes, expanded, &mut visible);
-    let width = visible
-        .iter()
-        .map(|n| {
-            let hs = section_at(roots, &n.head);
-            rrg::output::range_str(hs.start_line, hs.end_line).chars().count()
-        })
-        .max()
-        .unwrap_or(0);
+    // Line-number column width: the digit count of the file's
+    // total line count — one stable column for the whole file,
+    // so headers and body lines always align and the width no
+    // longer changes as sections expand or collapse.
+    let width = source_lines.len().to_string().len();
 
     let mut rows = vec![Row {
         text: header.to_string(),
@@ -578,8 +559,7 @@ pub fn visible_rows_hl(
 /// renders, see `outline::finish`). The state badges are exactly
 /// the states the CLI's JSON exposes (`fallback_reason`,
 /// `lang_unknown`, `degraded` in `src/output.rs`); the CLI's
-/// text output shows none of them, and the parity requirement
-/// covers the section rows, not this line — the header is the
+/// text output shows none of them — the header is the
 /// viewer's own.
 pub fn header_line(outline: &FileOutline, tree_warning: Option<&str>) -> String {
     let mut s = outline.path.clone();
@@ -628,12 +608,9 @@ mod tests {
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        // Widest range among visible (top-level) sections: "L1-3" /
-        // "L5-7" — both 4 chars, no padding.
-        assert_eq!(
-            texts,
-            vec!["a.rs", "L1-3 | fn a() {", "L5-7 | struct S {"]
-        );
+        // The source has 7 lines, so the line-number column is
+        // 1 char wide: each header shows its start line only.
+        assert_eq!(texts, vec!["a.rs", "1 | fn a() {", "5 | struct S {"]);
     }
 
     #[test]
@@ -653,19 +630,20 @@ mod tests {
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         // Header (decl line 1 not repeated), child header at its
         // decl line, then the section's own remaining lines 3,4,5
-        // as body lines in the `rrg line` format (number
-        // right-aligned in the range column width 4, ` | `, one
-        // extra indent level, then the source line verbatim —
-        // including its own leading whitespace).
+        // as body lines (number right-aligned in the line-number
+        // column — width 1 for this 5-line source — ` | `, the
+        // body indent of two spaces per the owning section's
+        // depth, then the source line verbatim — including its
+        // own leading whitespace).
         assert_eq!(
             texts,
             vec![
                 "a.rs",
-                "L1-5 | struct S {",
-                "L2   |   f: i32,",
-                "   3 |       g: i32,",
-                "   4 |       h: i32,",
-                "   5 |   }",
+                "1 | struct S {",
+                "2 |   f: i32,",
+                "3 |       g: i32,",
+                "4 |       h: i32,",
+                "5 |   }",
             ]
         );
     }
@@ -681,7 +659,7 @@ mod tests {
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(texts, vec!["a.rs", "L1-4 | if x { › fn inner() {"]);
+        assert_eq!(texts, vec!["a.rs", "1 | if x { › fn inner() {"]);
         // The fold key is the chain head's path.
         match &rows[1].kind {
             RowKind::Section { head, depth } => {
@@ -693,10 +671,11 @@ mod tests {
     }
 
     #[test]
-    fn width_grows_with_deeper_visible_ranges() {
-        // Top-level range L9-100 (6 chars) with a child at L99-100
-        // (7 chars): collapsed width is 6; expanding grows it to 7
-        // and re-pads the parent row.
+    fn width_is_line_count_digits_and_stable_across_folds() {
+        // The width is the digit count of the file's total line
+        // count (100 lines → width 3), not a function of the
+        // visible sections' ranges: expanding the section does
+        // not re-pad its header row.
         let tree = vec![sec(
             "fn",
             "fn big() {",
@@ -707,12 +686,12 @@ mod tests {
         let src: Vec<String> = (0..100).map(|i| format!("line {}", i + 1)).collect();
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(rows[1].text, "L9-100 | fn big() {");
+        assert_eq!(rows[1].text, "  9 | fn big() {");
         let mut expanded = HashSet::new();
         expanded.insert(vec![0]);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
-        assert_eq!(rows[1].text, "L9-100  | fn big() {");
-        assert!(rows.iter().any(|r| r.text == "L99-100 |   fn inner() {"));
+        assert_eq!(rows[1].text, "  9 | fn big() {");
+        assert!(rows.iter().any(|r| r.text == " 99 |   fn inner() {"));
     }
 
     #[test]
@@ -771,8 +750,7 @@ mod tests {
 
     #[test]
     fn header_line_badges() {
-        // Plain outline: the header is exactly the path (the
-        // CLI-parity shape).
+        // Plain outline: the header is exactly the path.
         assert_eq!(header_line(&hand_outline(None, false, 0), None), "a.rs");
         // A tier fallback shows the CLI's own reason string.
         assert_eq!(
@@ -807,7 +785,7 @@ mod tests {
         // Step 0.5: with highlights present, body rows carry
         // spans over their text — and the text itself is
         // byte-identical to the plain row's (styling is a
-        // side channel; --dump and parity read only text).
+        // side channel; --dump and the golden tests read only text).
         let tree = vec![sec("fn", "fn greet() {", 1, 3, vec![])];
         let src = lines("fn greet() {\n    let s = \"hi\";\n}\n");
         let nodes = build_tree(&tree);
@@ -821,20 +799,20 @@ mod tests {
         assert_eq!(styled_texts, plain_texts);
         // The file header row never carries spans; the
         // section row now carries spans over its description
-        // area only ("L1-3 | " is 7 chars, so every span
-        // starts at or after char 7).
+        // area only ("1 | " is 4 chars, so every span
+        // starts at or after char 4).
         assert!(styled[0].spans.is_empty());
         assert!(
             !styled[1].spans.is_empty(),
             "the fn greet() header is coloured: {:?}",
             styled[1].text
         );
-        assert!(styled[1].spans.iter().all(|&(s, _, _)| s >= 7));
+        assert!(styled[1].spans.iter().all(|&(s, _, _)| s >= 4));
         // The string literal's span slices exactly the
         // literal out of the row text, and no span reaches
-        // into the gutter prefix ("   2 |   ", 9 chars).
+        // into the gutter prefix ("2 |   ", 6 chars).
         let row = &styled[2];
-        assert!(row.spans.iter().all(|&(s, _, _)| s >= 9));
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 6));
         let string_span = row
             .spans
             .iter()
@@ -915,11 +893,11 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "L1-3 | pub fn greet() {");
-        // Description area starts after "L1-3 | " (7 chars):
+        assert_eq!(row.text, "1 | pub fn greet() {");
+        // Description area starts after "1 | " (4 chars):
         // the gutter is never spanned.
         assert!(!row.spans.is_empty());
-        assert!(row.spans.iter().all(|&(s, _, _)| s >= 7));
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 4));
         let kw = row
             .spans
             .iter()
@@ -954,9 +932,9 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &expanded, Some(&hl));
         let row = section_row(&rows, 2);
-        assert_eq!(row.text, "L2-3 |   pub fn inner() {");
-        // Description area: width 4 + " | " + 2-space indent = 9.
-        assert!(row.spans.iter().all(|&(s, _, _)| s >= 9));
+        assert_eq!(row.text, "2 |   pub fn inner() {");
+        // Description area: width 1 + " | " + 2-space indent = 6.
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 6));
         let kw = row
             .spans
             .iter()
@@ -981,9 +959,9 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        // Description area starts at char 7 ("L1-2 | "); the
+        // Description area starts at char 4 ("1 | "); the
         // displayed fragment is SIG_LEN source chars + '…'.
-        let desc_start = 7;
+        let desc_start = 4;
         let ellipsis = desc_start + SIG_LEN;
         let chars: Vec<char> = row.text.chars().collect();
         assert_eq!(chars[ellipsis], '…');
@@ -1015,7 +993,7 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "L1-4 | if x { › fn inner() {");
+        assert_eq!(row.text, "1 | if x { › fn inner() {");
         // fragA coloured from the wrapper's line: `if` Keyword.
         let kw = row
             .spans
@@ -1059,10 +1037,10 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "L1-4 | if x { › fn inner() {");
-        // fragA occupies chars 7..13 ("L1-4 | " + "if x {").
+        assert_eq!(row.text, "1 | if x { › fn inner() {");
+        // fragA occupies chars 4..10 ("1 | " + "if x {").
         assert!(
-            row.spans.iter().all(|&(s, e, _)| e <= 7 || s >= 13),
+            row.spans.iter().all(|&(s, e, _)| e <= 4 || s >= 10),
             "fragA is plain: {:?}",
             row.spans
         );
@@ -1084,7 +1062,7 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "L1-2 | no such line anywhere");
+        assert_eq!(row.text, "1 | no such line anywhere");
         assert!(
             row.spans.is_empty(),
             "synthetic header is plain: {:?}",
@@ -1109,7 +1087,7 @@ mod tests {
         let row = section_row(&rows, 1);
         // Header text exactly as without members/highlighting:
         // members never appear; the comment suffix is present.
-        assert_eq!(row.text, "L1-3 | fn greet() {   // Greets warmly.");
+        assert_eq!(row.text, "1 | fn greet() {   // Greets warmly.");
         // The description colours, and no span touches the
         // comment suffix.
         let suffix = row.text.find("   //").expect("comment suffix");
@@ -1131,9 +1109,9 @@ mod tests {
         let mut expanded = HashSet::new();
         expanded.insert(vec![0]);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
-        // Prefix "   2 |   " is 9 columns; a tab there goes to
-        // column 16, i.e. 7 spaces of expansion after the prefix.
-        let expected = format!("   2 |   {}return;", " ".repeat(7));
+        // Prefix "2 |   " is 6 columns; a tab there goes to
+        // column 8, i.e. 2 spaces of expansion after the prefix.
+        let expected = format!("2 |   {}return;", " ".repeat(2));
         assert_eq!(rows[2].text, expected);
     }
 }

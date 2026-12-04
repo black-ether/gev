@@ -1,0 +1,44 @@
+../../powerpath/pp.ps1  [outline: sibling sections overlap near L556]
+   1 | <#
+   5 | Copyright 2025 Black-Ether (JoJo)
+   7 | Licensed under the Apache License, Version 2.0 (the "License");
+  11 | http://www.apache.org/licenses/LICENSE-2.0
+  13 | Unless required by applicable law or agreed to in writing, software
+  21 | param(
+  81 | Write-Debug "DEBUG Post-Param: Set=[$($PSCmdlet.ParameterSetName)]"
+  85 | #region T1|0.2 Initial Setup
+  87 | #1. Import required modules
+  95 | #2. Initialize global and script variables
+  98 | if (Test-Path $Global:PowerPath_CommandDataDir) {   // Phase 5: once-per-session validated backups of the command data files.
+ 106 | $script:StopPPRun = $false
+ 108 | #endregion
+ 110 | #region T1|0.3 Configuration
+ 112 | #0.1| Set Configuration Variables
+ 120 | #0.2 Check for Configuration File |(Validation)
+ 123 | } elseif (Test-Path $currentDirConfPath) {
+ 125 | } else {
+ 129 | $defaultConfig = [PSCustomObject]@{   // Prepare Default Configuration Object |(Setup)#Config
+ 139 | if ($configFilePath -and (Test-Path $configFilePath)) {   // 0.3| Set Configuration
+ 156 | #endregion
+ 158 | if ($PSCmdlet.ParameterSetName -eq 'HelpSwitch') {   // region T1|1 Parameter Handling
+ 168 | if ($PSCmdlet.ParameterSetName -eq 'Default' -and -not $PSBoundParameters.ContainsKey('Command')) {
+ 172 | if ($PSBoundParameters.ContainsKey('Command') -and $Command -eq 'ls') {
+ 175 | if ($Command -eq 'Add' -and $PSCmdlet.ParameterSetName -eq 'AddCommand') {
+ 186 | if (($Command -in 'add', 'remove', 'rename') -and (-not ($env:PP_IS_NESTED_RUN -eq 'true'))) {
+ 190 | #endregion
+ 192 | switch ($Command.ToLower()) {   // T1|2 Main Command Processing
+1937 | } catch {   // This catch handles errors from the file read/filter/reindex/save process
+1942 | # --- END OF FILE PROCESSING BLOCK ---
+1944 | # --- Conditional Post-Save Actions ---
+1947 | if ($renameType -eq 'powerpath') {
+2008 | # --- End Conditional Post-Save Actions ---
+2010 | # --- Final Success Message ---
+2014 | if ($fileNameNoExt -eq 'pp_commands' -or $fileNameNoExt -eq 'pp_list') {
+2019 | $groupMsg = if ($null -ne $groupName) { "in group '$groupName'" } else { 'in default list' }
+2021 | # Determine item type for message
+2031 | } catch {   // This is the main Try block's catch
+2037 | #endregion RENAME COMMAND
+2039 | 'run' {
+2920 | 'set' {
+3045 | 'help' {
+3049 | }

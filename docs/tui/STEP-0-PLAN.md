@@ -149,6 +149,27 @@ Step 0: roughly 450–700 lines including tests (estimate, not a
 commitment) — smaller than the original sketch because colouring moved
 out. Step 0.5 estimated separately when Step 0 lands.
 
+## Addendum — 2026-12-04: TUI display defaults diverge from the CLI
+
+Jojo's decision (2026-12-04): the TUI no longer aims for byte-parity
+with the CLI's text rendering. Its display defaults are its own:
+
+- Section header rows show the section's exact start line,
+  right-aligned in a line-number column whose width is the digit
+  count of the file's total line count (one stable column for the
+  whole file), instead of the CLI's `L<start>-<end>` range.
+- Comments are shown by default: the TUI calls the library
+  pipeline with its own `OutlineOptions` (`show_comments: true`,
+  `standalone_comments: false`, everything else at the CLI
+  defaults), so attached doc comments appear as trailing
+  annotations and unattached comment blocks appear as their own
+  `comment` sections.
+
+The CLI is unchanged (its renderer, including `range_str`, keeps
+the range format), and CLI byte-parity tests are retired in
+favour of TUI golden tests (`tui/tests/golden.rs`) that pin the
+TUI's own `--dump` format.
+
 ## Later steps (not this plan)
 
 Step 1 candidate: section-scoped editing (double-click a section to edit

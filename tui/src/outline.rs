@@ -1,16 +1,16 @@
 //! File loading and outline production for the viewer.
 //!
 //! Since B1 this is a thin wrapper over the library's published
-//! pipeline (`rrg::cli::outline_file` / `rrg::cli::outline_text`
-//! with `OutlineOptions::default()` — the CLI's own defaults):
+//! pipeline (`rrg::cli::outline_file` / `rrg::cli::outline_text`):
 //! file loading, detection, tier dispatch (tree-sitter when a
 //! grammar is linked, then the profile tier, then generic), the
 //! tier-1 health-check fallback routing and both layers of
 //! panic isolation live in the library now, shared with the
-//! CLI, so the outlines the viewer produces cannot drift from
-//! `rrg`'s. What stays in this file is viewer policy only:
-//! `finish` (advisory `verify_tree` + range clamping) and the
-//! `Loaded` packaging.
+//! CLI (B1). The pipeline is the library's, but the options are
+//! the TUI's own display defaults — comments shown, everything
+//! else at the CLI defaults (see `tui_options`). What stays in
+//! this file is viewer policy only: `finish` (advisory
+//! `verify_tree` + range clamping) and the `Loaded` packaging.
 
 use rrg::cli::{OutlineOptions, OutlineOutcome};
 use rrg::model::{FileOutline, Section};
@@ -25,10 +25,24 @@ pub enum LoadError {
     Skipped(String),
 }
 
-/// Outline already-loaded file content with the CLI's default
-/// options. Returns the outline and the file's normalized
-/// source lines. (Kept under the name and shape the parity
-/// tests and app tests use.)
+/// The TUI's own display options: the pipeline is the
+/// library's (shared, B1), but the options are the TUI's own
+/// display defaults — comments shown, everything else at the
+/// CLI defaults. `standalone_comments` stays false: attached
+/// doc comments become a trailing `// {first line}` annotation
+/// on the item's row, and unattached comment blocks become
+/// their own `comment` sections.
+fn tui_options() -> OutlineOptions {
+    OutlineOptions {
+        show_comments: true,
+        ..OutlineOptions::default()
+    }
+}
+
+/// Outline already-loaded file content with the TUI's own
+/// display options (see `tui_options`). Returns the outline
+/// and the file's normalized source lines. (Kept under the
+/// name and shape the golden tests and app tests use.)
 ///
 /// The library entry point isolates panics and reports them as
 /// `OutlineOutcome::Failed`; this wrapper's original contract
@@ -41,7 +55,7 @@ pub fn outline_loaded(
     text: &str,
     profiles: &LazyProfiles,
 ) -> (FileOutline, Vec<String>) {
-    match rrg::cli::outline_text(display, bytes, text, &OutlineOptions::default(), profiles) {
+    match rrg::cli::outline_text(display, bytes, text, &tui_options(), profiles) {
         OutlineOutcome::Outlined(outline, _note, lines) => (outline, lines),
         OutlineOutcome::Failed(reason) => panic!("{reason}"),
         // The in-memory entry never skips: the content is
@@ -119,7 +133,7 @@ fn clamp_ranges(sections: &mut [Section], total_lines: usize) {
 /// carries the panic isolation), then apply the viewer's
 /// `finish` policy.
 pub fn process_file(display: &str, profiles: &LazyProfiles) -> Result<Loaded, LoadError> {
-    match rrg::cli::outline_file(display, &OutlineOptions::default(), profiles) {
+    match rrg::cli::outline_file(display, &tui_options(), profiles) {
         OutlineOutcome::Outlined(outline, _note, lines) => Ok(finish(outline, lines)),
         OutlineOutcome::Skipped(notice) => Err(LoadError::Skipped(notice)),
         OutlineOutcome::Failed(reason) => Err(LoadError::Failed(reason)),
