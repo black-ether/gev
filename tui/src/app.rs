@@ -26,11 +26,11 @@ use crossterm::terminal::{self, ClearType};
 use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use rrg::model::FileOutline;
 
@@ -42,7 +42,7 @@ use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
-use crate::theme::{LoadedTheme, Theme};
+use crate::theme::{BorderStyle, LoadedTheme, Theme};
 
 /// An in-progress edit-mode mouse drag (item 3): the
 /// press position is the selection's fixed end, and the
@@ -374,12 +374,108 @@ impl Model {
         ((self.term_size.1 as u32 * 4 / 5) as u16).max(1)
     }
 
-    /// The viewport height the content currently wants:
-    /// the rows, plus one line when a status line is present
-    /// (it renders below the rows).
+    /// Chrome pass stage 2: the frame is drawn when the
+    /// theme's border is not `None`.
+    fn framed(&self) -> bool {
+        self.theme.ui().border != BorderStyle::None
+    }
+
+    /// The effective status *message*: in edit mode the
+    /// plain `EDIT_HINT` status is the hint state, not a
+    /// message — it is represented by the edit-mode hint
+    /// badges when footer hints are on, and by the plain
+    /// hint line when they are off. Every other status
+    /// string (pending prompts included) is a message.
+    fn effective_status(&self) -> Option<&str> {
+        match self.status.as_deref() {
+            Some(s) if self.edit.is_some() && s == EDIT_HINT => None,
+            other => other,
+        }
+    }
+
+    /// True when the footer carries content of its own:
+    /// an effective status message, or the hint badges
+    /// (`footer_hints` on).
+    fn footer_active(&self) -> bool {
+        self.effective_status().is_some() || self.theme.ui().footer_hints
+    }
+
+    /// True when a footer/status row is rendered at all.
+    /// This is `footer_active` plus the one legacy case:
+    /// hints off in edit mode, where `EDIT_HINT` still
+    /// renders as the plain status line exactly as before
+    /// the chrome pass (and still occupies a row).
+    fn has_footer_row(&self) -> bool {
+        self.footer_active() || self.status.as_deref() == Some(EDIT_HINT)
+    }
+
+    /// The index of the first row actually rendered in the
+    /// content rect. Unframed this is `scroll`; framed, the
+    /// FileHeader row (index 0) lives in the border title,
+    /// so at `scroll == 0` rendering starts at row 1, and
+    /// once scrolled the header is already past, so
+    /// rendering starts at `scroll`. The single mapping
+    /// used by draw, the terminal cursor and both mouse
+    /// paths, so they cannot drift.
+    fn first_rendered_index(&self) -> usize {
+        if self.framed() {
+            self.scroll.max(1).min(self.rows.len())
+        } else {
+            self.scroll.min(self.rows.len())
+        }
+    }
+
+    /// The content rect's origin in terminal coordinates:
+    /// the outer area inset by the border when framed.
+    fn content_origin(&self) -> (u16, u16) {
+        let inset = if self.framed() { 1 } else { 0 };
+        (
+            self.area.x.saturating_add(inset),
+            self.area.y.saturating_add(inset),
+        )
+    }
+
+    /// The content rect's width: the outer width minus the
+    /// border columns when framed.
+    fn content_width(&self) -> u16 {
+        if self.framed() {
+            self.area.width.saturating_sub(2)
+        } else {
+            self.area.width
+        }
+    }
+
+    /// The terminal width the edit buffer soft-wraps
+    /// against: the content width (the border columns are
+    /// not text columns). `0` stays `0` — the width is
+    /// unknown then and wrapping stays disabled. A known
+    /// width is floored at 10 columns so the wrap
+    /// segmentation never degenerates on a tiny terminal.
+    fn edit_term_cols(&self) -> usize {
+        if self.term_size.0 == 0 {
+            return 0;
+        }
+        let cols = (self.term_size.0 as usize).saturating_sub(if self.framed() { 2 } else { 0 });
+        cols.max(10)
+    }
+
+    /// The viewport height the content currently wants.
+    /// Framed, the FileHeader row moves into the border
+    /// title, so the display rows are `rows - 1`, plus the
+    /// two border rows, plus one footer row when a footer
+    /// renders. With border `none`, hints off and no
+    /// backgrounds this is exactly the pre-chrome formula
+    /// (rows + 1 when a status — `EDIT_HINT` included — is
+    /// present, rows otherwise).
     pub fn desired_height(&self) -> u16 {
-        let extra = if self.status.is_some() { 1 } else { 0 };
-        ((self.rows.len() + extra) as u16).min(self.cap()).max(1)
+        let content_rows = self
+            .rows
+            .len()
+            .saturating_sub(if self.framed() { 1 } else { 0 });
+        let total = content_rows
+            + if self.framed() { 2 } else { 0 }
+            + if self.has_footer_row() { 1 } else { 0 };
+        (total.min(self.cap() as usize) as u16).max(1)
     }
 
     /// Rebuild the header text from the outline plus the
@@ -416,8 +512,8 @@ impl Model {
             // Soft wrap: the buffer renders (and its cursor
             // / ↑↓ movement maps) against the terminal's
             // current width.
+            let term_cols = self.edit_term_cols();
             if let Some(edit) = &mut self.edit {
-                let term_cols = self.term_size.0 as usize;
                 edit.set_layout(width, term_cols);
             }
             if let (Some(edit), Some(live)) = (self.edit.as_ref(), self.live.as_mut()) {
@@ -465,8 +561,8 @@ impl Model {
         // Soft wrap: the buffer renders (and its cursor /
         // ↑↓ movement maps) against the terminal's current
         // width.
+        let term_cols = self.edit_term_cols();
         if let Some(edit) = &mut self.edit {
-            let term_cols = self.term_size.0 as usize;
             edit.set_layout(width, term_cols);
         }
         // Feed the buffer's version to the live provider:
@@ -564,9 +660,14 @@ impl Model {
     }
 
     fn max_scroll(&self) -> usize {
-        self.rows
-            .len()
-            .saturating_sub(self.area.height.max(1) as usize)
+        // The largest scroll whose rendered window still
+        // starts within the rows: the content height is the
+        // number of rows a frame can show, so beyond
+        // `rows - content_height` the window would run past
+        // the last row. (Framed at scroll 0/1 the first
+        // rendered index is 1 either way; the max is still
+        // expressed in scroll units.)
+        self.rows.len().saturating_sub(self.content_height())
     }
 
     fn clamp_scroll(&mut self) {
@@ -577,10 +678,18 @@ impl Model {
     }
 
     fn ensure_selected_visible(&mut self) {
-        let h = self.area.height.max(1) as usize;
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + h {
+        let h = self.content_height();
+        let first = self.first_rendered_index();
+        if self.selected < first {
+            // Framed with the header selected (index 0):
+            // the header is the border title, always
+            // "visible" — scroll 0 is the right answer.
+            self.scroll = if self.framed() && self.selected == 0 {
+                0
+            } else {
+                self.selected
+            };
+        } else if self.selected >= first + h {
             self.scroll = self.selected + 1 - h;
         }
         self.clamp_scroll();
@@ -625,7 +734,7 @@ impl Model {
     }
 
     fn page(&mut self, dir: isize) {
-        let h = self.area.height.max(1) as isize;
+        let h = self.content_height() as isize;
         self.move_selection(dir * h);
     }
 
@@ -1602,13 +1711,127 @@ impl Model {
     }
 
     /// The number of content rows in the viewport: the
-    /// area's height minus the status line (which renders
-    /// on the area's last row when present). Mouse
-    /// coordinates are checked against this, so the status
-    /// line is never mistaken for a content row.
+    /// area's height minus the border rows when framed and
+    /// minus the footer/status row when one renders. Mouse
+    /// coordinates are checked against this, so the border,
+    /// title and footer rows are never mistaken for content
+    /// rows. Minimum 1, as before.
     fn content_height(&self) -> usize {
-        let status_h = if self.status.is_some() { 1 } else { 0 };
-        (self.area.height as usize).saturating_sub(status_h).max(1)
+        (self.area.height as usize)
+            .saturating_sub(if self.framed() { 2 } else { 0 })
+            .saturating_sub(if self.has_footer_row() { 1 } else { 0 })
+            .max(1)
+    }
+
+    /// The footer's position indicator: `line X / Y`,
+    /// where X is the selected row's displayed source line
+    /// and Y the total displayed line count.
+    fn position_indicator(&self) -> String {
+        let total = if self.create {
+            self.edit.as_ref().map_or(self.lines.len(), |e| e.lines.len())
+        } else {
+            (self.lines.len() as isize + self.edit.as_ref().map_or(0, |e| e.delta())).max(1)
+                as usize
+        };
+        let x = if self.rows.is_empty() {
+            1
+        } else {
+            let row = &self.rows[self.selected.min(self.rows.len() - 1)];
+            match &row.kind {
+                RowKind::FileHeader => 1,
+                RowKind::Edit { index } => self
+                    .edit
+                    .as_ref()
+                    .map_or(1, |e| e.start_line + index),
+                RowKind::Body { line_no, .. } | RowKind::RootLine { line_no } => {
+                    parse_leading_number(&row.text).unwrap_or_else(|| {
+                        // The row text normally carries the
+                        // displayed number; fall back to the
+                        // stored number shifted by the live
+                        // delta when below the buffer (the
+                        // `EditRows::displayed` rule).
+                        match &self.edit {
+                            Some(edit) if *line_no > edit.orig_range.1 => {
+                                (*line_no as isize + edit.delta()).max(1) as usize
+                            }
+                            _ => *line_no,
+                        }
+                    })
+                }
+                RowKind::Section { .. } => parse_leading_number(&row.text).unwrap_or(1),
+            }
+        };
+        format!("line {x} / {total}")
+    }
+
+    /// Build the footer row's line for a footer of the
+    /// given width: an effective status message takes the
+    /// footer (with the position indicator right-aligned
+    /// when it fits); otherwise the hint badges (when
+    /// `footer_hints` is on) plus the indicator; otherwise
+    /// — hints off in edit mode — the plain `EDIT_HINT`
+    /// line, exactly as before the chrome pass.
+    fn footer_line(&self, width: usize) -> Line<'static> {
+        let ui = self.theme.ui().clone();
+        if let Some(status) = self.effective_status() {
+            let pending = self
+                .edit
+                .as_ref()
+                .is_some_and(|e| e.pending.is_some());
+            let style = if pending {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let indicator = self.position_indicator();
+            let mut spans = vec![Span::styled(status.to_string(), style)];
+            if let Some(pad) = right_align_pad(status, &indicator, width) {
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.push(Span::raw(indicator));
+            }
+            return Line::from(spans);
+        }
+        if ui.footer_hints {
+            let badges: &[&str] = if self.edit.is_some() {
+                &[
+                    " Ctrl+S save ",
+                    " Esc discard ",
+                    " Ctrl+C copy ",
+                    " Ctrl+X cut ",
+                ]
+            } else {
+                &[
+                    " ←/→ fold ",
+                    " Enter edit ",
+                    " Ctrl+S save ",
+                    " c compact ",
+                    " q quit ",
+                ]
+            };
+            let badge_style = Style::default().fg(Color::Black).bg(ui.accent);
+            let mut spans: Vec<Span> = Vec::new();
+            let mut used = 0usize;
+            for (i, badge) in badges.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(" "));
+                    used += 1;
+                }
+                spans.push(Span::styled(badge.to_string(), badge_style));
+                used += UnicodeWidthStr::width(*badge);
+            }
+            let indicator = self.position_indicator();
+            if let Some(pad) = right_align_pad_width(used, &indicator, width) {
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.push(Span::raw(indicator));
+            }
+            return Line::from(spans);
+        }
+        // Hints off, no message: the only remaining footer
+        // case is the plain edit hint.
+        match self.status.as_deref() {
+            Some(s) => Line::from(Span::styled(s.to_string(), Style::default())),
+            None => Line::from(""),
+        }
     }
 
     /// The edit block's first and last row indices in
@@ -1676,16 +1899,16 @@ impl Model {
             self.edit_drag = None;
             return;
         }
-        let area = self.area;
-        if m.column < area.x || m.column >= area.right() {
+        let (content_x, content_y) = self.content_origin();
+        if m.column < content_x || m.column >= content_x + self.content_width() {
             return;
         }
         let content_h = self.content_height();
-        if m.row < area.y || m.row >= area.y + content_h as u16 {
-            return; // above the viewport, or on the status line
+        if m.row < content_y || m.row >= content_y + content_h as u16 {
+            return; // above the content, or on the footer/border rows
         }
-        let row_idx = self.scroll + (m.row - area.y) as usize;
-        let col = (m.column - area.x) as usize;
+        let row_idx = self.first_rendered_index() + (m.row - content_y) as usize;
+        let col = (m.column - content_x) as usize;
         let Some(pos) = self.edit_position_at(row_idx, col, false) else {
             self.edit_drag = None;
             return;
@@ -1734,17 +1957,17 @@ impl Model {
         if self.edit.as_ref().is_some_and(|e| e.pending.is_some()) {
             return;
         }
-        let area = self.area;
+        let (content_x, content_y) = self.content_origin();
         let content_h = self.content_height();
-        let col = m.column.saturating_sub(area.x) as usize;
-        let row_idx = if m.row < area.y {
+        let col = m.column.saturating_sub(content_x) as usize;
+        let row_idx = if m.row < content_y {
             self.scroll_by(-1);
-            self.scroll
-        } else if m.row >= area.y + content_h as u16 {
+            self.first_rendered_index()
+        } else if m.row >= content_y + content_h as u16 {
             self.scroll_by(1);
-            self.scroll + content_h - 1
+            self.first_rendered_index() + content_h - 1
         } else {
-            self.scroll + (m.row - area.y) as usize
+            self.first_rendered_index() + (m.row - content_y) as usize
         };
         let Some(pos) = self.edit_position_at(row_idx, col, true) else {
             return;
@@ -1800,15 +2023,19 @@ impl Model {
                 self.edit_drag = None;
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                let area = self.area;
-                if m.column < area.x
-                    || m.column >= area.right()
-                    || m.row < area.y
-                    || m.row >= area.bottom()
+                // View mode: clicks outside the content rect
+                // (border, title and footer rows included)
+                // do nothing.
+                let (content_x, content_y) = self.content_origin();
+                let content_h = self.content_height();
+                if m.column < content_x
+                    || m.column >= content_x + self.content_width()
+                    || m.row < content_y
+                    || m.row >= content_y + content_h as u16
                 {
                     return;
                 }
-                let idx = self.scroll + (m.row - area.y) as usize;
+                let idx = self.first_rendered_index() + (m.row - content_y) as usize;
                 if idx >= self.rows.len() {
                     return;
                 }
@@ -1850,6 +2077,78 @@ fn find_node<'a>(nodes: &'a [Node], head: &Path) -> Option<&'a Node> {
         stack.extend(n.children.iter());
     }
     None
+}
+
+/// Parse the leading (displayed) line number from a row's
+/// text: optional leading spaces, then a run of digits.
+/// `None` when the row does not start with a number (the
+/// file header, a wrap continuation, …).
+fn parse_leading_number(text: &str) -> Option<usize> {
+    let trimmed = text.trim_start_matches(' ');
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Padding that right-aligns `indicator` in a footer of
+/// `width` columns after text `left`: `Some(pad)` when at
+/// least one separating space fits, else `None` (the
+/// indicator is dropped — the left content takes priority).
+fn right_align_pad(left: &str, indicator: &str, width: usize) -> Option<usize> {
+    right_align_pad_width(UnicodeWidthStr::width(left), indicator, width)
+}
+
+fn right_align_pad_width(left_width: usize, indicator: &str, width: usize) -> Option<usize> {
+    let iw = UnicodeWidthStr::width(indicator);
+    if left_width + 1 + iw > width {
+        None
+    } else {
+        Some(width - left_width - iw)
+    }
+}
+
+/// Truncate `text` in the MIDDLE with `…` when its display
+/// width exceeds `width`: the head and tail are kept, the
+/// middle is cut. Used for the border title (the file
+/// header), whose ends — the path's start and its badges —
+/// are both informative.
+fn truncate_middle(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_string();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let budget = width - 1; // the ellipsis takes one cell
+    let left_budget = budget / 2;
+    let right_budget = budget - left_budget;
+    let mut left = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > left_budget {
+            break;
+        }
+        used += w;
+        left.push(c);
+    }
+    let mut right = String::new();
+    let mut used = 0usize;
+    for c in text.chars().rev() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > right_budget {
+            break;
+        }
+        used += w;
+        right.insert(0, c);
+    }
+    format!("{left}…{right}")
 }
 
 /// The view-mode clip marker (long-line handling, Feature
@@ -1964,6 +2263,16 @@ fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
             *cell = true;
         }
     }
+    // Per-cell fold-marker flag (chrome pass): a `▶`/`▼`
+    // before the row's first `|` is the fold marker in the
+    // gutter; it takes the theme's accent foreground.
+    let chars: Vec<char> = row.text.chars().collect();
+    let bar = chars.iter().position(|&c| c == '|').unwrap_or(n);
+    let marker: Vec<bool> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| i < bar && (c == '▶' || c == '▼'))
+        .collect();
     // Character index → byte index into `row.text`.
     let mut byte_idx: Vec<usize> = row.text.char_indices().map(|(b, _)| b).collect();
     byte_idx.push(row.text.len());
@@ -1971,15 +2280,20 @@ fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
     let mut spans: Vec<Span> = Vec::new();
     let mut i = 0;
     while i < n {
-        let (g, r) = (groups[i], reversed[i]);
+        let (g, r, mk) = (groups[i], reversed[i], marker[i]);
         let mut j = i + 1;
-        while j < n && groups[j] == g && reversed[j] == r {
+        while j < n && groups[j] == g && reversed[j] == r && marker[j] == mk {
             j += 1;
         }
         let mut style = match g {
             Some(g) => theme.style(g),
             None => Style::default(),
         };
+        if mk {
+            // Accent foreground only: the run's background
+            // and other style aspects are preserved.
+            style = style.fg(theme.ui().accent);
+        }
         if r {
             style = style.add_modifier(Modifier::REVERSED);
         }
@@ -1996,13 +2310,63 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     model.area = area;
     model.clamp_scroll();
-    // The status line (when present) takes the region's
-    // last line; the rows get the rest.
-    let status_h = if model.status.is_some() { 1 } else { 0 };
-    let h = (area.height as usize).saturating_sub(status_h);
-    let end = (model.scroll + h).min(model.rows.len());
-    let mut lines: Vec<Line> = Vec::with_capacity(end - model.scroll + status_h);
-    // View mode only: a row wider than the frame gets the
+    let ui = model.theme.ui().clone();
+    let framed = model.framed();
+    // The outer area gets the border when framed; the
+    // content and footer live in the block's inner area.
+    // Unframed, the inner area is the whole area.
+    let inner = if framed {
+        let mut border_style = Style::default().fg(ui.accent);
+        if let Some(bg) = ui.chrome_background {
+            border_style = border_style.bg(bg);
+        }
+        let mut block_style = Style::default();
+        if let Some(bg) = ui.chrome_background {
+            block_style = block_style.bg(bg);
+        }
+        let title = truncate_middle(
+            &model.header,
+            area.width.saturating_sub(2) as usize,
+        );
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(match ui.border {
+                BorderStyle::Rounded => BorderType::Rounded,
+                _ => BorderType::Plain,
+            })
+            .border_style(border_style)
+            .style(block_style)
+            .title(title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    // Split the inner area: the footer row is its last row
+    // when a footer renders; the content gets the rest.
+    let has_footer = model.has_footer_row();
+    let (content_rect, footer_rect) = if has_footer && inner.height > 0 {
+        let footer = Rect::new(
+            inner.x,
+            inner.y + inner.height - 1,
+            inner.width,
+            1,
+        );
+        let content = Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        (content, Some(footer))
+    } else {
+        (inner, None)
+    };
+    let first = model.first_rendered_index();
+    let end = (first + content_rect.height as usize).min(model.rows.len());
+    let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(first));
+    // View mode only: a row wider than the content gets the
     // clip marker (see `with_clip_marker`). An edit session
     // renders its buffer soft-wrapped (Feature 1) and its
     // other rows as before — no marker while editing.
@@ -2016,38 +2380,40 @@ fn draw(frame: &mut Frame, model: &mut Model) {
         .edit
         .as_ref()
         .is_some_and(|e| e.has_selection());
-    for (i, row) in model.rows[model.scroll..end].iter().enumerate() {
+    for (i, row) in model.rows[first..end].iter().enumerate() {
         let row = if view_mode {
-            with_clip_marker(row, area.width as usize)
+            with_clip_marker(row, content_rect.width as usize)
         } else {
             Cow::Borrowed(row)
         };
         lines.push(row_line(
             &row,
-            model.scroll + i == model.selected && !text_selection,
+            first + i == model.selected && !text_selection,
             &model.theme,
         ));
     }
-    if let Some(status) = &model.status {
-        let pending = model
-            .edit
-            .as_ref()
-            .is_some_and(|e| e.pending.is_some());
-        let style = if pending {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(status.clone(), style)));
+    // The content's base style carries the theme's overall
+    // background, so padded / empty cells are tinted too.
+    let mut content_style = Style::default();
+    if let Some(bg) = ui.background {
+        content_style = content_style.bg(bg);
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(Paragraph::new(lines).style(content_style), content_rect);
+    if let Some(footer) = footer_rect {
+        let mut footer_style = Style::default();
+        if let Some(bg) = ui.chrome_background {
+            footer_style = footer_style.bg(bg);
+        }
+        let line = model.footer_line(footer.width as usize);
+        frame.render_widget(Paragraph::new(line).style(footer_style), footer);
+    }
     // While editing, show the terminal cursor at the buffer
-    // cursor when its row is inside the visible window.
+    // cursor when it is inside the content rect.
     if let Some((row, col)) = model.cursor_pos {
-        if row >= model.scroll && row < end {
+        if row >= first && row < end && col < content_rect.width {
             frame.set_cursor_position((
-                area.x.saturating_add(col),
-                area.y + (row - model.scroll) as u16,
+                content_rect.x.saturating_add(col),
+                content_rect.y + (row - first) as u16,
             ));
         }
     }
@@ -3905,10 +4271,30 @@ mod tests {
         mouse(m, MouseEventKind::Up(MouseButton::Left), column, row);
     }
 
+    /// A chrome-off theme (border `none`, footer hints
+    /// off, no backgrounds): the pre-chrome-pass layout.
+    /// Tests that assert the old geometry run under it;
+    /// framed geometry has its own tests.
+    fn chrome_off_theme() -> LoadedTheme {
+        crate::theme::load_from_str("[ui]\nborder = \"none\"\nfooter_hints = false\n", None)
+    }
+
     /// Give the model a real viewport (the mouse handlers
     /// read `area` / `term_size`): `w` columns at (0, `y`),
-    /// `h` rows tall.
+    /// `h` rows tall. The pre-existing mouse tests were
+    /// written for the unframed layout, so this helper pins
+    /// the model to the chrome-off theme before rebuilding;
+    /// framed mouse tests set their viewport up themselves.
     fn set_viewport(m: &mut Model, w: u16, h: u16, y: u16) {
+        m.theme = chrome_off_theme().theme;
+        m.term_size = (w, 42);
+        m.area = Rect::new(0, y, w, h);
+        m.rebuild();
+    }
+
+    /// `set_viewport` for the framed (default) theme: the
+    /// model keeps its built-in chrome.
+    fn set_viewport_framed(m: &mut Model, w: u16, h: u16, y: u16) {
         m.term_size = (w, 42);
         m.area = Rect::new(0, y, w, h);
         m.rebuild();
@@ -4348,5 +4734,244 @@ mod tests {
         view.handle_paste("ignored");
         assert_eq!(view.rows, rows_before);
         assert!(view.status.is_none());
+    }
+
+    // ----- Chrome pass stage 2: framed rendering + footer -----
+
+    fn line_text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn desired_height_chrome_off_matches_the_old_formula_and_framed_adds_chrome() {
+        let mut m = two_root_model(); // 4 rows, no status
+        m.term_size = (80, 42);
+        // Framed default: (4 - 1 header) + 2 border + 1 footer (hints on).
+        assert_eq!(m.desired_height(), 6);
+        // A status message reuses the footer row: no extra height.
+        m.status = Some("saved".to_string());
+        assert_eq!(m.desired_height(), 6);
+        // Chrome-off: exactly the old formula.
+        m.theme = chrome_off_theme().theme;
+        assert_eq!(m.desired_height(), 5, "rows + 1 for the status");
+        m.status = None;
+        assert_eq!(m.desired_height(), 4, "rows, no status, no footer");
+        // Chrome-off edit mode: EDIT_HINT still occupies its row.
+        let (mut m, path) = temp_model("chromeheight", TWO_ROOT_SRC);
+        m.theme = chrome_off_theme().theme;
+        m.term_size = (80, 42);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
+        let expected = (m.rows.len() as u16 + 1).min(m.cap());
+        assert_eq!(m.desired_height(), expected);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn first_rendered_index_skips_the_header_only_when_framed_at_the_top() {
+        let mut m = two_root_model();
+        assert!(m.framed());
+        m.scroll = 0;
+        assert_eq!(m.first_rendered_index(), 1);
+        m.scroll = 3;
+        assert_eq!(m.first_rendered_index(), 3);
+        m.theme = chrome_off_theme().theme;
+        m.scroll = 0;
+        assert_eq!(m.first_rendered_index(), 0);
+        m.scroll = 3;
+        assert_eq!(m.first_rendered_index(), 3);
+    }
+
+    #[test]
+    fn footer_view_badges_carry_the_position_indicator_right_aligned() {
+        use ratatui::style::Color;
+        let mut m = two_root_model();
+        let line = m.footer_line(80);
+        let text = line_text(&line);
+        assert!(text.starts_with(" ←/→ fold "), "badges first: {text:?}");
+        for badge in [" Enter edit ", " Ctrl+S save ", " c compact ", " q quit "] {
+            assert!(text.contains(badge), "badge {badge:?} in {text:?}");
+        }
+        assert!(text.ends_with("line 1 / 7"), "indicator last: {text:?}");
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
+        // Badge styling: black on the accent colour.
+        let badge = &line.spans[0];
+        assert_eq!(badge.content.as_ref(), " ←/→ fold ");
+        assert_eq!(badge.style.fg, Some(Color::Black));
+        assert_eq!(badge.style.bg, Some(Color::LightBlue));
+        // After navigating to b's title (source line 5) the
+        // indicator follows the selection.
+        select_section(&mut m, &[1]);
+        let text = line_text(&m.footer_line(80));
+        assert!(text.ends_with("line 5 / 7"), "indicator follows: {text:?}");
+    }
+
+    #[test]
+    fn footer_status_message_takes_the_footer_over_badges() {
+        let mut m = two_root_model();
+        m.status = Some("saved".to_string());
+        let text = line_text(&m.footer_line(80));
+        assert!(text.starts_with("saved"), "status first: {text:?}");
+        assert!(!text.contains("fold"), "no badges under a message: {text:?}");
+        assert!(text.ends_with("line 1 / 7"));
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
+        // A narrow footer drops the indicator, not the status.
+        let text = line_text(&m.footer_line(10));
+        assert_eq!(text, "saved");
+    }
+
+    #[test]
+    fn footer_edit_badges_and_position_follow_the_buffer_cursor() {
+        let (mut m, path) = temp_model("chromefooter", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // Status is EDIT_HINT, which is the hint state, not
+        // a message: the edit-mode badges show instead.
+        let text = line_text(&m.footer_line(80));
+        for badge in [" Ctrl+S save ", " Esc discard ", " Ctrl+C copy ", " Ctrl+X cut "] {
+            assert!(text.contains(badge), "badge {badge:?} in {text:?}");
+        }
+        assert!(!text.contains("fold"));
+        assert!(text.ends_with("line 1 / 7"), "cursor on line 1: {text:?}");
+        press(&mut m, KeyCode::Down);
+        let text = line_text(&m.footer_line(80));
+        assert!(text.ends_with("line 2 / 7"), "cursor on line 2: {text:?}");
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+        // Create session: the total is the buffer's line count.
+        let (mut m, target, dir) = create_model("chromepos", "draft.rs");
+        type_text(&mut m, "ab\ncd");
+        let text = line_text(&m.footer_line(80));
+        assert!(text.ends_with("line 2 / 2"), "create total: {text:?}");
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn footer_hints_off_in_edit_mode_is_the_plain_edit_hint_line() {
+        let (mut m, path) = temp_model("chromeplain", TWO_ROOT_SRC);
+        m.theme = chrome_off_theme().theme;
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        assert!(m.has_footer_row(), "the plain hint still occupies a row");
+        assert!(!m.footer_active(), "no message and hints off");
+        assert_eq!(
+            line_text(&m.footer_line(80)),
+            crate::edit::EDIT_HINT,
+            "exactly the pre-chrome status line, no indicator"
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn framed_mouse_click_toggles_the_section_under_the_inset_and_ignores_chrome() {
+        let mut m = two_root_model();
+        set_viewport_framed(&mut m, 80, 24, 0);
+        // Rows on screen: border/title row 0, a at 1, the
+        // root line at 2, b at 3, footer at 22, bottom
+        // border at 23.
+        let rows_before = m.rows.len();
+        for row in [0u16, 22, 23] {
+            mouse_down(&mut m, 2, row);
+            mouse_up(&mut m, 2, row);
+            assert_eq!(m.rows.len(), rows_before, "click on chrome row {row} does nothing");
+            assert!(m.expanded.is_empty());
+        }
+        // Clicking b's title (screen row 3) selects and expands it.
+        mouse_down(&mut m, 2, 3);
+        mouse_up(&mut m, 2, 3);
+        assert_eq!(selected_section_head(&m), Some(vec![1]));
+        assert!(m.expanded.contains(&vec![1]));
+        assert!(m.rows.len() > rows_before, "b's body lines appear");
+    }
+
+    #[test]
+    fn framed_edit_mouse_click_maps_through_the_border_inset() {
+        let (mut m, path) = temp_model("chromemouse", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        set_viewport_framed(&mut m, 80, 24, 0);
+        // The top border row is not content.
+        mouse_down(&mut m, 13, 0);
+        mouse_up(&mut m, 13, 0);
+        assert_eq!(edit_cursor(&m), (0, 0));
+        // Buffer line 1 renders on screen row 2 (content
+        // starts at y=1 with row index 1); its 'x' is at
+        // content col 12, i.e. screen col 13 with the inset.
+        mouse_down(&mut m, 13, 2);
+        mouse_up(&mut m, 13, 2);
+        assert_eq!(edit_cursor(&m), (1, 4));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn row_line_accents_only_the_fold_marker_before_the_bar() {
+        use ratatui::style::Color;
+        let row = plain_row("1 ▶ | fn a() {", RowKind::Section { head: vec![0], depth: 1 });
+        let line = row_line(&row, false, &Theme::built_in());
+        let marker = line
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "▶")
+            .expect("the marker is its own run");
+        assert_eq!(marker.style.fg, Some(Color::LightBlue));
+        // A ▶ after the `|` is content, not a marker: no accent.
+        let row = plain_row("1   | x ▶ y", RowKind::RootLine { line_no: 1 });
+        let line = row_line(&row, false, &Theme::built_in());
+        assert!(line
+            .spans
+            .iter()
+            .all(|s| s.style.fg != Some(Color::LightBlue)));
+    }
+
+    #[test]
+    fn truncate_middle_keeps_both_ends() {
+        assert_eq!(truncate_middle("short", 10), "short");
+        assert_eq!(truncate_middle("abcdefghij", 5), "ab…ij");
+        assert_eq!(truncate_middle("abcdefghij", 1), "…");
+        assert_eq!(truncate_middle("abcdefghij", 0), "");
+    }
+
+    fn draw_text(m: &mut Model, w: u16, h: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+        terminal.draw(|f| draw(f, m)).expect("draw succeeds");
+        let buffer = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chrome_off_draw_is_the_legacy_frame() {
+        let mut m = two_root_model();
+        m.theme = chrome_off_theme().theme;
+        let lines = draw_text(&mut m, 20, 4);
+        assert_eq!(
+            lines,
+            vec!["two.rs", "1 ▶ | fn a() {", "4   |", "5 ▶ | fn b() {"]
+        );
+    }
+
+    #[test]
+    fn framed_draw_puts_the_header_in_the_title_and_badges_in_the_footer() {
+        let mut m = two_root_model();
+        let lines = draw_text(&mut m, 80, 6);
+        assert!(lines[0].starts_with('╭'), "rounded top border: {:?}", lines[0]);
+        assert!(lines[0].contains("two.rs"), "header is the title: {:?}", lines[0]);
+        assert!(lines[1].contains("1 ▶ | fn a() {"), "first content row: {:?}", lines[1]);
+        assert!(
+            !lines[1..4].iter().any(|l| l.contains("two.rs")),
+            "the header is not also a content row"
+        );
+        assert!(lines[4].contains("←/→ fold"), "footer badges: {:?}", lines[4]);
+        assert!(lines[4].contains("line 1 / 7"), "footer position: {:?}", lines[4]);
+        assert!(lines[5].starts_with('╰'), "bottom border: {:?}", lines[5]);
     }
 }
