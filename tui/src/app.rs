@@ -1270,9 +1270,19 @@ impl Model {
                 self.rebuild();
                 self.ensure_selected_visible();
             }
+            // Backspace: with Ctrl it deletes back to the
+            // word-left target (or the selection, when one
+            // is active) — editing fine-tuning item 2.
+            // Crossterm reports a modified Backspace as
+            // KeyCode::Backspace with the CONTROL modifier,
+            // which is the form handled here.
             KeyCode::Backspace => {
                 if let Some(edit) = &mut self.edit {
-                    edit.backspace();
+                    if ctrl {
+                        edit.delete_word_left();
+                    } else {
+                        edit.backspace();
+                    }
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
@@ -1288,9 +1298,16 @@ impl Model {
             // the text selection (anchor + active cursor);
             // without, they move and collapse it. The
             // collapse rules live on `EditState`'s moves.
+            // With Ctrl the arrows move by WORDS (item 2):
+            // Ctrl+Shift extends the selection word-wise,
+            // plain Ctrl moves and collapses it.
             KeyCode::Left => {
                 if let Some(edit) = &mut self.edit {
-                    if shift {
+                    if ctrl && shift {
+                        edit.move_word_left_extend();
+                    } else if ctrl {
+                        edit.move_word_left();
+                    } else if shift {
                         edit.move_left_extend();
                     } else {
                         edit.move_left();
@@ -1301,7 +1318,11 @@ impl Model {
             }
             KeyCode::Right => {
                 if let Some(edit) = &mut self.edit {
-                    if shift {
+                    if ctrl && shift {
+                        edit.move_word_right_extend();
+                    } else if ctrl {
+                        edit.move_word_right();
+                    } else if shift {
                         edit.move_right_extend();
                     } else {
                         edit.move_right();
@@ -3318,6 +3339,53 @@ mod tests {
         assert_eq!(
             std::fs::read(&path).unwrap(),
             b"    x();\n}\n\nfn b() {\n    y();\n}\n"
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    fn press_ctrl(m: &mut Model, code: KeyCode) {
+        let quit = m.handle_key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        assert!(!quit, "ctrl+{code:?} must not quit");
+    }
+
+    fn press_ctrl_shift(m: &mut Model, code: KeyCode) {
+        let quit = m.handle_key(KeyEvent::new(
+            code,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(!quit, "ctrl+shift+{code:?} must not quit");
+    }
+
+    #[test]
+    fn ctrl_shift_arrows_select_words_ctrl_backspace_deletes_and_save_is_byte_exact() {
+        let (mut m, path) = temp_model("wordops", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // Buffer line 0 is "fn a() {": Ctrl+Shift+Right
+        // from its start selects exactly "fn".
+        press_ctrl_shift(&mut m, KeyCode::Right);
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.selection_range(), Some(((0, 0), (0, 2))));
+        assert!(!edit.dirty, "word-selecting is not a mutation");
+        // Plain Ctrl+Right collapses the selection and
+        // moves by words: "a" ends at col 4.
+        press_ctrl(&mut m, KeyCode::Right);
+        let edit = m.edit.as_ref().unwrap();
+        assert!(!edit.has_selection());
+        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 4));
+        // Ctrl+Backspace (crossterm form: Backspace with
+        // CONTROL) deletes back to the word-left target:
+        // from just after "a" that is the word's start, so
+        // exactly "a" goes.
+        press_ctrl(&mut m, KeyCode::Backspace);
+        let edit = m.edit.as_ref().unwrap();
+        assert_eq!(edit.lines[0].text, "fn () {");
+        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 3));
+        assert!(edit.dirty);
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"fn () {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
         );
         std::fs::remove_file(&path).expect("temp file is cleaned up");
     }

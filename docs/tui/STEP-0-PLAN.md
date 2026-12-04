@@ -512,3 +512,94 @@ when the anchor is unset or sits exactly on the cursor.
   (truthful/compact 14, arrow 13, comments 8, edit 14,
   edit-live 11, edit-renumber 13, create 25, edit-wrap 19,
   clip-marker 13).
+
+## Addendum — 2026-12-04: Editing fine-tuning, item 2 — word operations as built
+
+The edit buffer gains word operations (Jojo's editing
+fine-tuning, item 2), built on item 1's anchor + cursor
+selection model. Positions are buffer (line, CHAR
+column) throughout, and the word-boundary model is
+VS Code-style stops over three character classes:
+**Word** = alphanumeric or `_`; **Punct** = non-word
+non-whitespace; **Space** = whitespace. A "run" is a
+maximal run of one class on the buffer's char stream,
+where line boundaries are transparent — a run may span
+lines, and an empty line is crossed, never a stop.
+
+- **Word-left target.** Skip any Space run immediately
+  before the cursor, then skip the run of the class
+  (Word or Punct) now before the cursor — land on that
+  run's start. Mid-word this is the word's start; just
+  after a word, its start; after spaces following a
+  word, that word's start (the spaces are consumed). At
+  a line start the walk continues into the previous
+  line's last run; at the buffer start it is a no-op.
+- **Word-right target.** Skip any Space run immediately
+  ahead of the cursor, then skip the run of the class
+  now ahead of it — land on that run's END. From a
+  word's start one press moves/selects exactly that
+  word; repeated presses advance word by word. At a
+  line end the walk continues into the next line; at
+  the buffer end it is a no-op.
+- **The documented example** (pinned by the semantics
+  table in `edit.rs` tests): on `foo  bar_baz.qux()`
+  (`foo` 0..3, spaces 3..5, `bar_baz` 5..12 — the `_`
+  is a Word char — `.` 12..13 Punct, `qux` 13..16,
+  `()` 16..18, one Punct run), word-right from col 0
+  walks the stops 3, 12, 13, 16, 18; word-left from
+  col 18 walks the starts 16, 13, 12, 5, 0.
+- **Bindings** (edit mode only). Ctrl+←/→ move the
+  cursor to the word target, collapsing any selection
+  (the anchor clears; the target is computed from the
+  cursor, the active end — the same convention as every
+  plain move). Ctrl+Shift+←/→ extend/shrink the
+  selection's active end to the word target through
+  item 1's anchor machinery (the first extension pins
+  the anchor; the active end may cross it, flipping the
+  normalized range). Ctrl+Backspace deletes from the
+  cursor back to the word-left target through the same
+  `delete_range` a selection delete uses, so a
+  cross-line delete merges head and tail with the LAST
+  line's ending; with an active selection, Ctrl+
+  Backspace deletes the SELECTION instead.
+- **Ctrl+Backspace delivery.** The binding is on what
+  crossterm reports as `KeyCode::Backspace` with the
+  CONTROL modifier (e.g. the kitty CSI-u form
+  `ESC [ 127 ; 5 u`, which crossterm parses into exactly
+  that). Many terminals instead deliver Ctrl+Backspace
+  as the raw byte 0x08, which crossterm reports as
+  `Char('h')` + CONTROL; that form is deliberately NOT
+  bound (Ctrl+H is not silently claimed), so on such a
+  terminal Ctrl+Backspace is inert in edit mode —
+  verified by PTY probe (0x08 leaves the buffer
+  untouched; the CSI-u form word-deletes).
+- **Dirty/version.** A word delete is one text
+  mutation (one dirty flag, one version bump, folded
+  with the selection delete when it consumes one);
+  word movement and word-wise selection changes are
+  pure selection state — no dirty, no version bump, so
+  the live re-highlight debounce is never triggered by
+  moving by words.
+- **Bars.** TUI suite 175/175 (165 existing + 10 new:
+  the left/right semantics tables on the documented
+  example incl. both full stop walks, cross-line
+  targets incl. empty-line crossing and buffer
+  extremes, Ctrl+Backspace to the exact target, its
+  cross-line merged-ending case, Ctrl+Backspace with a
+  selection, Ctrl+Shift+→ selecting exactly one word
+  then advancing word by word, Ctrl+Shift+← shrinking
+  back across the anchor, plain Ctrl+arrows collapsing
+  a selection, and one app-level flow through real key
+  handling with a byte-exact save). Main package
+  233/233, golden fixtures byte-unchanged. New PTY
+  smoke `pty_edit_word_smoke.py`: 23/23 — real
+  Ctrl+Shift+arrow sequences (`ESC [ 1 ; 6 C/D`) select
+  exactly one word, extend and shrink word by word
+  (pyte cells reversed on exactly the selected chars),
+  plain Ctrl+→ collapses, Ctrl+Backspace in the CSI-u
+  form deletes word by word, Ctrl+S is byte-exact. All
+  pre-existing PTY smokes re-run green at their
+  established counts (truthful/compact 14, arrow 13,
+  comments 8, edit 14, edit-live 11, edit-renumber 13,
+  create 25, edit-wrap 19, clip-marker 13, edit-select
+  23).

@@ -27,6 +27,15 @@
 //! renders as a REVERSED overlay on the segment rows (see
 //! `model::Row::reversed`), buffer text and highlight
 //! spans untouched.
+//!
+//! Item 2 adds word operations on the same model:
+//! VS Code-style word stops (see `word_left_target` /
+//! `word_right_target` for the pinned semantics), plain
+//! Ctrl+←/→ word movement, Ctrl+Shift+←/→ word-wise
+//! selection extension, and Ctrl+Backspace deleting back
+//! to the word-left target (or the selection, when one is
+//! active). Word movement is selection movement: it never
+//! dirties the buffer or bumps the version.
 
 use std::time::{Duration, Instant};
 
@@ -584,6 +593,180 @@ impl EditState {
         self.cursor_col = self.char_len(self.cursor_line);
     }
 
+    // ----- Word operations (editing fine-tuning, item 2) -----
+
+    /// The char just before position `pos`, looking across
+    /// line boundaries (an empty line above is skipped: the
+    /// char before it is the last char of the line above
+    /// that). `None` at the buffer start.
+    fn char_before(&self, pos: (usize, usize)) -> Option<char> {
+        let (mut line, mut col) = pos;
+        loop {
+            if col > 0 {
+                return self.lines[line].text.chars().nth(col - 1);
+            }
+            if line == 0 {
+                return None;
+            }
+            line -= 1;
+            col = self.char_len(line);
+        }
+    }
+
+    /// The char just ahead of position `pos`, looking
+    /// across line boundaries (empty lines below are
+    /// skipped the same way). `None` at the buffer end.
+    fn char_after(&self, pos: (usize, usize)) -> Option<char> {
+        let (line, col) = pos;
+        if col < self.char_len(line) {
+            return self.lines[line].text.chars().nth(col);
+        }
+        (line + 1..self.lines.len()).find_map(|l| self.lines[l].text.chars().next())
+    }
+
+    /// Step one position back: the previous char boundary,
+    /// or the end of the line above at a line start.
+    /// `None` at the buffer start.
+    fn step_back(&self, pos: (usize, usize)) -> Option<(usize, usize)> {
+        let (line, col) = pos;
+        if col > 0 {
+            Some((line, col - 1))
+        } else if line > 0 {
+            Some((line - 1, self.char_len(line - 1)))
+        } else {
+            None
+        }
+    }
+
+    /// Step one position forward: the next char boundary,
+    /// or the next line's start at a line end. `None` at
+    /// the buffer end.
+    fn step_forward(&self, pos: (usize, usize)) -> Option<(usize, usize)> {
+        let (line, col) = pos;
+        if col < self.char_len(line) {
+            Some((line, col + 1))
+        } else if line + 1 < self.lines.len() {
+            Some((line + 1, 0))
+        } else {
+            None
+        }
+    }
+
+    /// The word-left target from `pos` (VS Code-style
+    /// stops): skip any Space run immediately before the
+    /// position, then skip the run of the class (Word or
+    /// Punct) now before it — the target is that run's
+    /// start. Mid-word this is the word's start; just after
+    /// a word, its start; after spaces following a word,
+    /// that word's start (the spaces are consumed). The
+    /// walk crosses line boundaries: at a line start it
+    /// continues into the previous line's last run. At the
+    /// buffer start the target is the position itself.
+    pub fn word_left_target(&self, pos: (usize, usize)) -> (usize, usize) {
+        let mut p = pos;
+        while let Some(c) = self.char_before(p) {
+            if char_class(c) != CharClass::Space {
+                break;
+            }
+            p = self.step_back(p).expect("a char before steps back");
+        }
+        if let Some(c) = self.char_before(p) {
+            let class = char_class(c);
+            while self.char_before(p).is_some_and(|c| char_class(c) == class) {
+                p = self.step_back(p).expect("a char before steps back");
+            }
+        }
+        p
+    }
+
+    /// The word-right target from `pos`: skip any Space
+    /// run immediately ahead of the position, then skip
+    /// the run of the class (Word or Punct) now ahead of
+    /// it — the target is that run's END. From a word's
+    /// start one step lands exactly on that word's end;
+    /// repeated steps advance word by word. The walk
+    /// crosses line boundaries: at a line end it continues
+    /// into the next line. At the buffer end the target is
+    /// the position itself.
+    pub fn word_right_target(&self, pos: (usize, usize)) -> (usize, usize) {
+        let mut p = pos;
+        while let Some(c) = self.char_after(p) {
+            if char_class(c) != CharClass::Space {
+                break;
+            }
+            p = self.step_forward(p).expect("a char ahead steps forward");
+        }
+        if let Some(c) = self.char_after(p) {
+            let class = char_class(c);
+            while self.char_after(p).is_some_and(|c| char_class(c) == class) {
+                p = self.step_forward(p).expect("a char ahead steps forward");
+            }
+        }
+        p
+    }
+
+    /// Ctrl+←: move the cursor to the word-left target,
+    /// collapsing any selection (the anchor clears; the
+    /// target is computed from the cursor — the active
+    /// end — as with every plain move). Not a mutation.
+    pub fn move_word_left(&mut self) {
+        self.anchor = None;
+        let target = self.word_left_target(self.cursor_pos());
+        self.cursor_line = target.0;
+        self.cursor_col = target.1;
+    }
+
+    /// Ctrl+→: move the cursor to the word-right target,
+    /// collapsing any selection. Not a mutation.
+    pub fn move_word_right(&mut self) {
+        self.anchor = None;
+        let target = self.word_right_target(self.cursor_pos());
+        self.cursor_line = target.0;
+        self.cursor_col = target.1;
+    }
+
+    /// Ctrl+Shift+←: extend/shrink the selection's active
+    /// end to the word-left target (the item 1 anchor
+    /// machinery: the first extension pins the anchor, and
+    /// the active end may cross it). Not a mutation.
+    pub fn move_word_left_extend(&mut self) {
+        self.anchor_here();
+        let target = self.word_left_target(self.cursor_pos());
+        self.cursor_line = target.0;
+        self.cursor_col = target.1;
+    }
+
+    /// Ctrl+Shift+→: extend/shrink the selection's active
+    /// end to the word-right target.
+    pub fn move_word_right_extend(&mut self) {
+        self.anchor_here();
+        let target = self.word_right_target(self.cursor_pos());
+        self.cursor_line = target.0;
+        self.cursor_col = target.1;
+    }
+
+    /// Ctrl+Backspace: delete from the cursor back to the
+    /// word-left target — through `delete_range`, so a
+    /// cross-line delete merges head and tail with the
+    /// LAST line's ending, exactly as a range delete does.
+    /// With an active selection, the SELECTION is deleted
+    /// instead (one mutation, as Backspace). At the buffer
+    /// start (target == cursor) it is a no-op: no dirty,
+    /// no version bump; a real delete bumps exactly once.
+    pub fn delete_word_left(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        self.anchor = None;
+        let target = self.word_left_target(self.cursor_pos());
+        if target == self.cursor_pos() {
+            return;
+        }
+        self.delete_range(target, self.cursor_pos());
+        self.dirty = true;
+        self.version += 1;
+    }
+
     /// Shift+Home / Shift+End: extend the selection to
     /// the logical line's start / end.
     pub fn home_extend(&mut self) {
@@ -757,6 +940,27 @@ impl EditState {
     /// the row renderer counts them).
     pub fn cursor_display_col(&self, width: usize) -> usize {
         self.cursor_display_pos(width).1
+    }
+}
+
+/// The character classes of the word-boundary model
+/// (editing fine-tuning, item 2): `Word` is alphanumeric
+/// or `_`, `Punct` is non-word non-whitespace, `Space` is
+/// whitespace. Word stops are the runs of one class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Punct,
+    Space,
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else if c.is_whitespace() {
+        CharClass::Space
+    } else {
+        CharClass::Punct
     }
 }
 
@@ -1712,6 +1916,248 @@ mod tests {
         assert_eq!(rows[0].reversed, Some((6 + 5, 6 + 10)));
         assert_eq!(rows[1].reversed, Some((6, 6 + 10)));
         assert_eq!(rows[2].reversed, Some((6, 6 + 2)));
+    }
+
+    // ----- Editing fine-tuning, item 2: word operations -----
+
+    /// The documented example line for the semantics
+    /// table: `foo  bar_baz.qux()` — char columns:
+    /// `foo` 0..3, spaces 3..5, `bar_baz` 5..12 (the `_`
+    /// is a Word char), `.` 12..13 (Punct), `qux` 13..16,
+    /// `()` 16..18 (one Punct run).
+    const WORD_EXAMPLE: &str = "foo  bar_baz.qux()";
+
+    #[test]
+    fn word_left_semantics_table() {
+        let e = buf(&[(WORD_EXAMPLE, Ending::Lf)], None);
+        // (from, target): word-left skips any Space run
+        // immediately before the cursor, then the run of
+        // the class now before it, landing on its start.
+        let cases: &[(usize, usize)] = &[
+            (0, 0),   // buffer start: no-op
+            (1, 0),   // mid-word -> the word's start
+            (3, 0),   // just after a word -> its start
+            (4, 0),   // inside the spaces: spaces consumed, then foo
+            (5, 0),   // word start, after spaces -> previous word's start
+            (9, 5),   // mid-word (past the `_`) -> the word's start
+            (12, 5),  // just after bar_baz -> its start
+            (13, 12), // just after the Punct run -> its start
+            (14, 13), // mid-word -> qux's start
+            (16, 13), // just after qux -> its start
+            (17, 16), // inside the Punct run `()` -> its start
+            (18, 16), // buffer end (after `()`) -> the Punct run's start
+        ];
+        for &(from, want) in cases {
+            assert_eq!(
+                e.word_left_target((0, from)),
+                (0, want),
+                "word-left from col {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn word_right_semantics_table() {
+        let e = buf(&[(WORD_EXAMPLE, Ending::Lf)], None);
+        // (from, target): word-right skips any Space run
+        // immediately ahead, then the run of the class now
+        // ahead, landing on its END — from a word's start
+        // one step selects exactly that word.
+        let cases: &[(usize, usize)] = &[
+            (0, 3),   // word start -> exactly that word's end
+            (1, 3),   // mid-word -> the word's end
+            (3, 12),  // just after a word: spaces skipped, next word's end
+            (4, 12),  // inside the spaces -> next word's end
+            (5, 12),  // word start -> exactly bar_baz's end
+            (9, 12),  // mid-word (past the `_`) -> the word's end
+            (12, 13), // on the Punct run -> its end
+            (13, 16), // word start -> exactly qux's end
+            (14, 16), // mid-word -> the word's end
+            (16, 18), // on the Punct run `()` -> its end (one run)
+            (17, 18), // inside the Punct run -> its end
+            (18, 18), // buffer end: no-op
+        ];
+        for &(from, want) in cases {
+            assert_eq!(
+                e.word_right_target((0, from)),
+                (0, want),
+                "word-right from col {from}"
+            );
+        }
+        // Repeated presses from the start advance word by
+        // word through every stop.
+        let mut stops = vec![0];
+        let mut p = (0, 0);
+        while e.word_right_target(p) != p {
+            p = e.word_right_target(p);
+            stops.push(p.1);
+        }
+        assert_eq!(stops, vec![0, 3, 12, 13, 16, 18]);
+        // And word-left walks the starts back.
+        let mut stops = vec![18];
+        let mut p = (0, 18);
+        while e.word_left_target(p) != p {
+            p = e.word_left_target(p);
+            stops.push(p.1);
+        }
+        assert_eq!(stops, vec![18, 16, 13, 12, 5, 0]);
+    }
+
+    #[test]
+    fn word_targets_cross_line_boundaries() {
+        let e = buf(
+            &[
+                ("foo bar", Ending::Lf),
+                ("  baz qux", Ending::Lf),
+                ("next", Ending::Lf),
+            ],
+            None,
+        );
+        // At a line start, word-left continues into the
+        // previous line's last run.
+        assert_eq!(e.word_left_target((1, 0)), (0, 4));
+        // From inside the next line's leading spaces it
+        // consumes them and lands on the same run's start.
+        assert_eq!(e.word_left_target((1, 2)), (0, 4));
+        // At a line end, word-right continues into the
+        // next line: leading spaces skipped, then the run.
+        assert_eq!(e.word_right_target((0, 7)), (1, 5));
+        // From the last word of a line, word-right lands
+        // on the next line's first word's end.
+        assert_eq!(e.word_right_target((1, 6)), (2, 4));
+        // Buffer extremes are no-ops.
+        assert_eq!(e.word_left_target((0, 0)), (0, 0));
+        assert_eq!(e.word_right_target((2, 4)), (2, 4));
+        // An empty line is crossed, not a stop.
+        let e = buf(
+            &[("ab", Ending::Lf), ("", Ending::Lf), ("cd", Ending::Lf)],
+            None,
+        );
+        assert_eq!(e.word_right_target((0, 2)), (2, 2));
+        assert_eq!(e.word_left_target((2, 0)), (0, 0));
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_exactly_to_the_word_left_target() {
+        // Within a line: mid-word deletes back to the
+        // word's start, one mutation.
+        let mut e = buf(&[(WORD_EXAMPLE, Ending::Lf)], None);
+        e.cursor_col = 9;
+        let version = e.version;
+        e.delete_word_left();
+        // Col 9 sits just past the `_` — a Word char, so
+        // this is mid-word and the whole run back to the
+        // word's start (5) goes: "bar_".
+        assert_eq!(texts(&e), vec!["foo  baz.qux()"]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 5));
+        assert!(e.dirty);
+        assert_eq!(e.version, version + 1, "a word delete bumps once");
+        // From just after the spaces: the spaces AND the
+        // word before them go.
+        e.delete_word_left();
+        assert_eq!(texts(&e), vec!["baz.qux()"]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 0));
+        // At the buffer start: a no-op, no further bump.
+        let version = e.version;
+        e.delete_word_left();
+        assert_eq!(texts(&e), vec!["baz.qux()"]);
+        assert_eq!(e.version, version);
+    }
+
+    #[test]
+    fn ctrl_backspace_crosses_lines_and_the_merged_line_takes_the_last_lines_ending() {
+        // Cursor at the second line's start: the delete
+        // reaches into the line above (its last run plus
+        // the join), and the merged line takes the LAST
+        // (second) line's ending — CrLf here, not Lf.
+        let mut e = buf(&[("foo bar", Ending::Lf), ("baz", Ending::CrLf)], None);
+        e.cursor_line = 1;
+        e.cursor_col = 0;
+        e.delete_word_left();
+        assert_eq!(texts(&e), vec!["foo baz"]);
+        assert_eq!(endings(&e), vec![Ending::CrLf]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 4));
+        assert!(e.dirty);
+        assert_eq!(e.version, 1);
+    }
+
+    #[test]
+    fn ctrl_backspace_with_a_selection_deletes_the_selection_instead() {
+        let mut e = buf(&[("hello world", Ending::Lf)], None);
+        e.cursor_col = 6;
+        e.move_right_extend();
+        e.move_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 6), (0, 8)))); // "wo"
+        let version = e.version;
+        e.delete_word_left();
+        // Exactly the selection went — not the word-left
+        // range from the cursor (which would have taken
+        // "hello " too).
+        assert_eq!(texts(&e), vec!["hello rld"]);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 6));
+        assert!(!e.has_selection());
+        assert_eq!(e.version, version + 1);
+    }
+
+    #[test]
+    fn ctrl_shift_right_selects_exactly_one_word_then_advances_word_by_word() {
+        let mut e = buf(&[(WORD_EXAMPLE, Ending::Lf)], None);
+        // From the word's start, one press selects exactly
+        // that word.
+        e.move_word_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 0), (0, 3))));
+        let selected: String = e.lines[0].text.chars().take(3).collect();
+        assert_eq!(selected, "foo", "exactly the first word is selected");
+        // Repeated presses extend word by word.
+        e.move_word_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 0), (0, 12))));
+        e.move_word_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 0), (0, 13))));
+        // Word movement/selection never dirties.
+        assert!(!e.dirty);
+        assert_eq!(e.version, 0);
+    }
+
+    #[test]
+    fn ctrl_shift_left_shrinks_back_across_the_anchor() {
+        let mut e = buf(&[(WORD_EXAMPLE, Ending::Lf)], None);
+        e.cursor_col = 5;
+        e.move_word_right_extend(); // anchor 5, active 12
+        e.move_word_right_extend(); // active 13
+        assert_eq!(e.selection_range(), Some(((0, 5), (0, 13))));
+        // Shrinking back: the active end retreats word by
+        // word toward the anchor...
+        e.move_word_left_extend();
+        assert_eq!(e.selection_range(), Some(((0, 5), (0, 12))));
+        e.move_word_left_extend();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 5));
+        assert_eq!(e.selection_range(), None, "back on the anchor: empty");
+        // ...and past it: the selection flips, the anchor
+        // stays at 5 and the range grows to the left.
+        e.move_word_left_extend();
+        assert_eq!(e.selection_range(), Some(((0, 0), (0, 5))));
+        assert!(!e.dirty);
+        assert_eq!(e.version, 0);
+    }
+
+    #[test]
+    fn plain_ctrl_arrows_move_by_words_and_collapse_a_selection() {
+        let mut e = buf(&[(WORD_EXAMPLE, Ending::Lf)], None);
+        e.move_word_right();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 3));
+        e.move_word_right();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 12));
+        e.move_word_left();
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 5));
+        // With a selection, a plain Ctrl+arrow collapses
+        // it and moves from the cursor (the active end).
+        e.move_word_right_extend();
+        assert_eq!(e.selection_range(), Some(((0, 5), (0, 12))));
+        e.move_word_left();
+        assert!(!e.has_selection());
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 5));
+        assert!(!e.dirty);
+        assert_eq!(e.version, 0);
     }
 
     // ----- Step 1.5 Feature 1: the live span provider -----
