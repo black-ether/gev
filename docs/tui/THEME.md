@@ -48,6 +48,8 @@ or reports that no home directory could be resolved.
 One `[highlight]` table. Keys are the lowercase group
 names: `keyword`, `string`, `comment`, `function`, `type`,
 `constant`, `property`, `variable`, `operator`, `tag`.
+An optional `[ui]` table carries the viewer-chrome
+settings — see "The `[ui]` section" below.
 
 Each entry is either:
 
@@ -104,6 +106,84 @@ plus:
   `keyword = "#ff8800"`.
 
 Names are case-insensitive.
+
+## The highlight `background` field
+
+A table-form highlight entry may also carry a
+`background` field, with the same colour grammar as
+`color` (name, bare `0`–`255` integer, or `"#rrggbb"`):
+
+```toml
+[highlight]
+comment = { color = "dark-gray", background = "#1a1a2e", italic = true }
+```
+
+It sets that group's background colour wherever the
+group's style is painted. Two disciplines:
+
+- Only the table form can carry a background — a
+  bare-colour entry has no modifiers and no background.
+- `background = "default"` names no colour, so the
+  background stays unset (the terminal's own). A bad
+  background value (unknown name, wrong type) invalidates
+  the *whole entry*, exactly like a bad `color`: that
+  group keeps its full default style, while valid
+  sibling entries still apply.
+
+`rrg-view --theme` describes a group with a background
+as `<fg> on <bg>` (followed by any modifiers).
+
+## The `[ui]` section — viewer chrome
+
+The same file may carry a `[ui]` table controlling the
+viewer's frame and footer (the "chrome pass"):
+
+| Key | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `border` | `"rounded"`, `"plain"`, `"none"` | `"rounded"` | Frame drawn around the view. With a border, the file header moves into the top border's title and the content sits one cell in from each edge. `"none"` removes the frame entirely. |
+| `accent` | any colour except `"default"` | `"light-blue"` | Colour of the border, and of the footer hint badges (badge text is black on the accent). Must name an actual colour: `"default"` is invalid here and falls back. |
+| `background` | any colour, or `"default"` | unset | Background painted over the whole content area, including padded/empty cells past a line's text. `"default"` (or omitting it) leaves the terminal's own background. |
+| `chrome_background` | any colour, or `"default"` | unset | Background for the chrome itself: the border block and the footer row. Independent of `background`. |
+| `footer_hints` | `true` / `false` | `true` | Show the hint badges in the footer row (view mode: fold / edit / save / compact / quit; edit mode: save / discard / copy / cut), with the `line X / Y` position indicator right-aligned on the same row. A status message (e.g. `saved`, a discard prompt) takes the footer's left side, with the indicator still right-aligned when it fits. |
+
+With `footer_hints = false` and no status message there
+is no footer row at all — except in edit mode, where the
+plain `EDIT — Ctrl+S save · Esc exit` line still renders
+exactly as it did before the chrome pass.
+
+**Chrome-off equivalence.** `border = "none"` together
+with `footer_hints = false` (and no backgrounds set)
+reproduces the pre-chrome rendering byte-for-byte: the
+header is the first row, rows start at column 0, and a
+footer/status row appears only when a status does. This
+is pinned by a unit test, not just by eye.
+
+**Fallback discipline.** `[ui]` falls back per entry,
+like `[highlight]`: unknown keys are ignored, and a
+field with an invalid value (an unknown border name, a
+non-boolean `footer_hints`, `"default"` for `accent`)
+keeps its default while its valid siblings apply. A
+`[ui]` that is not a table at all falls back to the UI
+defaults alone — it does *not* invalidate the highlight
+theme. `rrg-view --theme` lists the resolved `[ui]`
+values under a `ui:` heading.
+
+## An example theme
+
+Paste-able starting point — a comment background tint
+plus a `[ui]` section:
+
+```toml
+[highlight]
+comment = { color = "dark-gray", background = "#1a1a2e", italic = true }
+
+[ui]
+border = "rounded"
+accent = "light-blue"
+background = "#101018"
+chrome_background = "default"
+footer_hints = true
+```
 
 ## Fallback rules
 

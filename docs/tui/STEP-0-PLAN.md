@@ -974,3 +974,115 @@ Note: the Step 0.5 colour smoke's standing expectation
 precisely the gap this addendum closes; no scripted smoke
 still asserts it (the new smoke asserts the opposite on
 the real file).
+
+## Addendum — 2026-12-04: Chrome pass as built
+
+A framed, themed chrome for the viewer, built in three
+stages on `feature/tui-viewer`:
+
+- **Stage 1** (`9aefbec`, `tui/src/theme.rs` + a small
+  `app.rs` touch): highlight entries gain a `background`
+  field (table form only; a bad background invalidates
+  the whole entry), and the theme file gains a `[ui]`
+  table — `border` / `accent` / `background` /
+  `chrome_background` / `footer_hints` — parsed per entry
+  over the defaults, listed by `--theme` under a `ui:`
+  heading. A non-table `[ui]` falls back to the UI
+  defaults alone and does not invalidate the highlight
+  theme.
+- **Stage 2** (`20e6ebb`, `tui/src/app.rs` only): the
+  frame and footer. When the border is not `none`, a
+  ratatui `Block` frames the view; the FileHeader row
+  moves into the top border's title (middle-truncated),
+  and the footer row — hint badges plus a right-aligned
+  `line X / Y` position indicator — lives inside the
+  frame as the inner area's last row.
+- **Stage 3** (this addendum's commit): validation, the
+  PTY harness updates, a new chrome smoke, these docs,
+  and the framed screenshot. No code changes were needed
+  — every Stage 2 PTY failure classified as a harness
+  layout assumption, none as a defect.
+
+**Defaults chosen.** Border `Rounded`, `footer_hints`
+on, accent `LightBlue`, no background tints (both
+backgrounds unset = terminal default). The border and
+the footer hint badges are painted in the accent; badge
+text is `Black` on the accent background.
+
+**EDIT_HINT as hint state.** In edit mode the plain
+`EDIT_HINT` status string is no longer treated as a
+message: it is the hint *state*. With footer hints on it
+renders as the edit-mode badges (save / discard / copy /
+cut); with hints off it renders as the plain `EDIT_HINT`
+line, exactly as before the pass, and still occupies a
+row. Every other status string (including pending
+prompts) is a message and takes the footer's left side,
+with the position indicator right-aligned when it fits.
+
+**Chrome-off equivalence rule.** `border = "none"` +
+`footer_hints = false` + no backgrounds reproduces the
+pre-pass rendering byte-for-byte — same rows, same
+columns, footer only when a status exists. A unit test
+pins this; the PTY chrome smoke also asserts it at the
+screen level (no border glyphs, header as row 0, content
+rows equal to the `--dump` rows).
+
+**Scrolling.** Framed, the FileHeader row is not a
+content row, so a single mapping — `first_rendered_index`
+(scroll clamped to at least 1 when framed and unscrolled,
+i.e. rendering starts at row 1; once scrolled it starts
+at `scroll`) — is shared by draw, the terminal cursor,
+and both mouse paths, so they cannot drift. Content
+origin is (+1 col, +1 row) inside the border, and the
+edit soft-wrap width shrinks by the two border columns.
+
+**max_scroll off-by-one (disclosed by Stage 2).** The
+pre-pass `max_scroll` subtracted the raw area height and
+a hand-tracked status height; Stage 2 rewrote it over
+`content_height()` (area minus border rows minus the
+footer row when one renders). The old formula could
+allow scrolling one row past the last content row in
+some footer states; the new one is exact by
+construction, and chrome-off keeps the legacy
+row accounting everywhere else.
+
+**Interpretation calls.**
+
+- The position indicator's `X` is the selected row's
+  *displayed* source line (the number in its gutter,
+  live-shifted below an edit buffer), `Y` the total
+  displayed line count (also live-shifted; in a create
+  session, the buffer's line count).
+- A status message and the indicator share the footer:
+  the indicator is dropped, not wrapped, when both do
+  not fit the width.
+- At narrow widths the badge row clips like any other
+  footer content (the 40-column PTY smokes see the first
+  badges only); no badge is ever dropped selectively.
+- Stage 3 harness updates kept every suite's check
+  count: absolute cell coordinates shifted by the
+  frame's (+1, +1) origin, `EDIT_HINT`-text expectations
+  became edit-badge expectations where the hint is now
+  badges, and status checks match the status inside the
+  frame rather than at column 0. The wrap smoke's token
+  now wraps at 32 columns of text width (was 34), and
+  its badge check reads the `Esc discard` badge, the
+  distinguishing edit badge that fits a 40-column footer.
+- The comments smoke's `/tmp` fixture was reconstructed
+  (again) from the script's assertions, this time with
+  the struct's doc comment landing the section's start
+  line on line 5 as the gutter check expects.
+
+**Validation.** TUI suite 242 green, main package
+233/233, goldens byte-unchanged. All 15 pre-existing PTY
+smokes at their established counts, plus the new
+`pty_chrome_smoke.py` at 15 checks (frame + title,
+footer badges + position, indicator tracking, chrome-off
+equivalence, accent recolour at the cell level,
+background painting of padded cells). Screenshot:
+`rrg-tui-screenshots/chrome-pass.png` (110×36, default
+theme, `order_service.py`), pixel-verified with PIL —
+all 199 border-glyph cells carry the accent fg in the
+pyte grid and the PNG holds 10,561 pixels of exactly the
+accent colour as the renderer maps it (ANSI bright blue,
+RGB 92,92,255), badges included.
