@@ -252,23 +252,30 @@ fn header_text_at(
 /// The styled spans of one displayed description fragment,
 /// expressed as character offsets relative to the fragment's
 /// own start in the row text. Empty when the fragment cannot be
-/// tied verbatim to its section's declaration line:
+/// tied to its section's declaration line:
 ///
 /// * the section's declaration line is located with the
 ///   library's `own_start_line_opt` (the first line in its range
 ///   whose whitespace-normalized text equals the description);
 ///   no match (synthetic sections) → plain;
-/// * the line, with its leading whitespace removed, must start
-///   with the section's description *verbatim* — a line whose
-///   internal whitespace was collapsed into the description
-///   fails this stricter check and stays plain;
+/// * the description is then aligned with the line (leading
+///   whitespace removed): the description is the line's
+///   whitespace-normalized form, so the two can differ in
+///   whitespace only — a whitespace char in the description
+///   matches a whole whitespace run in the source (an aligned
+///   trailing comment, a double space in a signature), and
+///   every other char must match exactly. Any other mismatch
+///   → plain. The walk records, for each covered source char,
+///   the description char it corresponds to (a whole run maps
+///   to the single description whitespace char), which carries
+///   spans from source coordinates into the fragment's;
 /// * the fragment's spans are the declaration line's highlight
-///   spans intersected with the source-covered part of the
-///   fragment, `[lead, lead + covered)`, clipped to that range
-///   and shifted by `-lead`. `covered` caps at `SIG_LEN`: when
-///   the description was truncated, the fragment's extra char
-///   is the `'…'` ellipsis, which is not source text and stays
-///   unspanned.
+///   spans intersected with the covered part of the line,
+///   mapped through that alignment and clipped to the
+///   fragment's covered range. The clip caps at `SIG_LEN`:
+///   when the description was truncated, the fragment's extra
+///   char is the `'…'` ellipsis, which is not source text and
+///   stays unspanned.
 fn fragment_spans(
     section: &Section,
     fragment: &str,
@@ -286,17 +293,43 @@ fn fragment_spans(
     };
     let line_chars: Vec<char> = line.chars().collect();
     let lead = line_chars.iter().take_while(|c| c.is_whitespace()).count();
-    let trimmed: String = line_chars[lead..].iter().collect();
-    if !trimmed.starts_with(&section.description) {
-        return Vec::new();
+    // Align the description with the trimmed line, building the
+    // source-char → description-char map described above.
+    let desc_chars: Vec<char> = section.description.chars().collect();
+    let mut src_to_desc: Vec<usize> = Vec::new();
+    let (mut si, mut di) = (lead, 0);
+    while di < desc_chars.len() {
+        if desc_chars[di].is_whitespace() {
+            let run_start = si;
+            while si < line_chars.len() && line_chars[si].is_whitespace() {
+                src_to_desc.push(di);
+                si += 1;
+            }
+            if si == run_start {
+                return Vec::new();
+            }
+            di += 1;
+        } else {
+            if si >= line_chars.len() || line_chars[si] != desc_chars[di] {
+                return Vec::new();
+            }
+            src_to_desc.push(di);
+            si += 1;
+            di += 1;
+        }
     }
+    let covered_src = si - lead;
     let covered = fragment.chars().count().min(SIG_LEN);
-    let hi = lead + covered;
     hl.line(decl)
         .iter()
         .filter_map(|&(s, e, g)| {
-            let (s, e) = (s.max(lead), e.min(hi));
-            (s < e).then_some((s - lead, e - lead, g))
+            let (s, e) = (s.max(lead), e.min(lead + covered_src));
+            if s >= e {
+                return None;
+            }
+            let (ds, de) = (src_to_desc[s - lead], src_to_desc[e - lead - 1] + 1);
+            let (ds, de) = (ds.min(covered), de.min(covered));
+            (ds < de).then_some((ds, de, g))
         })
         .collect()
 }
@@ -444,7 +477,7 @@ pub struct Row {
     /// Styled spans over `text`, in character offsets
     /// (Step 0.5): on body rows, the source text's spans;
     /// on section rows, spans over the description area
-    /// only (the fragments that could be tied verbatim to
+    /// only (the fragments that could be aligned with
     /// their declaration lines — see `header_spans`). Only
     /// present for a file whose language has a grammar. The
     /// gutter prefix is never inside a span. `text` itself
@@ -1941,11 +1974,14 @@ mod tests {
     }
 
     #[test]
-    fn header_chain_fragment_with_collapsed_whitespace_stays_plain() {
+    fn header_chain_fragment_with_collapsed_whitespace_colours_via_alignment() {
         // The wrapper's source line has a double space that its
         // description collapsed: the normalized match finds the
-        // line, but the verbatim check fails, so fragA stays
-        // plain while the child's fragment still colours.
+        // line, and the whitespace-tolerant alignment carries
+        // the spans across, so fragA colours too. (This used to
+        // stay plain under a verbatim prefix check — the defect
+        // behind uncoloured Python class/def headers whose lines
+        // carry aligned trailing comments.)
         let mut wrapper = sec(
             "if",
             "if x {",
@@ -1961,10 +1997,17 @@ mod tests {
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
         assert_eq!(row.text, "1 ▶ | if x { › fn inner() {");
-        // fragA occupies chars 6..12 ("1 ▶ | " + "if x {").
+        let kw = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Keyword)
+            .expect("if is styled Keyword");
+        assert_eq!(sliced(row, kw), "if");
+        // The " › " separator chars still carry no span.
+        let sep = row.text.chars().position(|c| c == '›').expect("separator");
         assert!(
-            row.spans.iter().all(|&(s, e, _)| e <= 6 || s >= 12),
-            "fragA is plain: {:?}",
+            row.spans.iter().all(|&(s, e, _)| sep < s || sep >= e),
+            "separator unspanned: {:?}",
             row.spans
         );
         let f = row
@@ -1973,6 +2016,64 @@ mod tests {
             .find(|&&(_, _, g)| g == Group::Function)
             .expect("inner is styled Function");
         assert_eq!(sliced(row, f), "inner");
+    }
+
+    #[test]
+    fn header_python_aligned_trailing_comment_colours() {
+        // Jojo's order_service.py shape: the source line aligns
+        // its trailing comment with two spaces, the stored
+        // description collapsed them to one. The whole header —
+        // keyword, class name, and the comment itself — colours.
+        let tree = vec![sec("class", "class Item: # [L1] class", 1, 2, vec![])];
+        let src = lines("class Item:  # [L1] class\n    pass\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("python", &src).expect("python highlights");
+        let rows = visible_rows_hl("a.py", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        assert_eq!(row.text, "1 ▶ | class Item: # [L1] class");
+        let kw = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Keyword)
+            .expect("class is styled Keyword");
+        assert_eq!(sliced(row, kw), "class");
+        let ty = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Type)
+            .expect("Item is styled Type");
+        assert_eq!(sliced(row, ty), "Item");
+        let cm = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Comment)
+            .expect("the trailing comment is styled Comment");
+        assert_eq!(sliced(row, cm), "# [L1] class");
+    }
+
+    #[test]
+    fn header_python_double_space_signature_colours() {
+        // A double space inside the signature: the description
+        // collapsed it, the alignment still maps the spans.
+        let tree = vec![sec("def", "def spaced(a, b):", 1, 2, vec![])];
+        let src = lines("def spaced(a,  b):\n    pass\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("python", &src).expect("python highlights");
+        let rows = visible_rows_hl("a.py", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = section_row(&rows, 1);
+        assert_eq!(row.text, "1 ▶ | def spaced(a, b):");
+        let kw = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Keyword)
+            .expect("def is styled Keyword");
+        assert_eq!(sliced(row, kw), "def");
+        let f = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::Function)
+            .expect("spaced is styled Function");
+        assert_eq!(sliced(row, f), "spaced");
     }
 
     #[test]

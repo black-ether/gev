@@ -790,3 +790,44 @@ sequence cannot interleave with a ratatui frame.
   edit-renumber 13, create 25, edit-wrap 19,
   clip-marker 13, edit-select 23, edit-word 23,
   edit-mouse 19).
+
+## Addendum — 2026-12-04: Defect fix — headers whose decl line's whitespace differs from the description now colour
+
+Jojo reported (twice) that Python `class`/`def` section
+headers render with no colour while root lines and body
+lines colour normally. Reproduced at the cell level (PTY +
+pyte) on his `order_service.py`: every class/def header in
+the file was plain. Mechanism: the library stores a
+section's description as the declaration line's
+whitespace-normalized form, and `fragment_spans` located
+that line by the same normalized equality — but then
+demanded the trimmed source line start with the description
+*verbatim*. Any internal whitespace run the normalization
+had collapsed (an aligned trailing comment:
+`class Item:  # [L1] class` vs description
+`class Item: # [L1] class`; a double space inside a
+signature) failed that second check and the fragment's
+spans were discarded. Files whose decl lines are already
+single-spaced (the Step 0.25 corpus) were unaffected, which
+is why an earlier probe concluded — wrongly, for Jojo's
+files — that colouring worked.
+
+Fix (TUI crate only, `model.rs::fragment_spans`): the
+verbatim prefix check is replaced by a whitespace-tolerant
+alignment — a whitespace char in the description matches a
+whole whitespace run in the source, every other char must
+match exactly — and the walk records a source-char →
+description-char map, so highlight spans are carried from
+source coordinates into the displayed fragment's. This
+succeeds exactly when the normalized-equality lookup found
+the line, and fails (plain) exactly when it did not;
+synthetic sections are plain as before, and rows that
+coloured before produce identical spans. The unit test
+that pinned the old stays-plain behaviour was inverted to
+pin the alignment, and two Python regression tests cover
+the aligned-trailing-comment and double-space-signature
+shapes. Verified end-to-end by a new cell-level PTY smoke,
+`pty_header_colour_smoke.py`, on `order_service.py`
+itself: keyword, name, and trailing comment cells now
+carry their theme colours on every class/def header,
+methods included.
