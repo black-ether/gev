@@ -247,6 +247,54 @@ impl Model {
         }
     }
 
+    /// `→`: reveal one deeper level of the section the
+    /// selected row belongs to. On a collapsed section title
+    /// this is the plain expand (the same as Enter); on an
+    /// expanded title or a body line it expands all of that
+    /// section's currently-collapsed *direct* children,
+    /// revealing the next depth level inside it. A section
+    /// with no collapsed direct children (a leaf, or all
+    /// children already expanded) is a no-op — one press
+    /// never expands more than one level. The selection
+    /// stays on the same row.
+    fn expand_deeper(&mut self) {
+        let target: Path = match &self.rows[self.selected].kind {
+            RowKind::Section { head, .. } => {
+                if !self.expanded.contains(head) {
+                    // Collapsed title: expand the section
+                    // itself, exactly as before.
+                    self.expand_selected();
+                    return;
+                }
+                head.clone()
+            }
+            // A body line's section is the section that
+            // directly owns the line.
+            RowKind::Body { owner, .. } => owner.clone(),
+            RowKind::FileHeader => return,
+        };
+        let Some(node) = find_node(&self.nodes, &target) else {
+            return;
+        };
+        let child_heads: Vec<Path> = node.children.iter().map(|c| c.head.clone()).collect();
+        // Expanding the children inserts rows below them,
+        // which can shift the selected row's index (a body
+        // line below a child section, say): remember the row
+        // itself and re-locate it after the rebuild.
+        let anchor = self.rows[self.selected].kind.clone();
+        let mut changed = false;
+        for h in child_heads {
+            changed |= self.expanded.insert(h);
+        }
+        if changed {
+            self.rebuild();
+            if let Some(i) = self.rows.iter().position(|r| r.kind == anchor) {
+                self.selected = i;
+            }
+            self.ensure_selected_visible();
+        }
+    }
+
     fn collapse_selected(&mut self) {
         match &self.rows[self.selected].kind {
             RowKind::Section { head, depth } => {
@@ -313,7 +361,8 @@ impl Model {
             KeyCode::PageDown => self.page(1),
             KeyCode::Char('g') => self.select_first(),
             KeyCode::Char('G') => self.select_last(),
-            KeyCode::Enter | KeyCode::Right => self.expand_selected(),
+            KeyCode::Enter => self.expand_selected(),
+            KeyCode::Right => self.expand_deeper(),
             KeyCode::Left => self.collapse_selected(),
             _ => {}
         }
@@ -361,6 +410,20 @@ impl Model {
             _ => {}
         }
     }
+}
+
+/// Find the display node with the given head path. Iterative
+/// (explicit stack): the display tree can be as deep as the
+/// section tree itself.
+fn find_node<'a>(nodes: &'a [Node], head: &Path) -> Option<&'a Node> {
+    let mut stack: Vec<&Node> = nodes.iter().collect();
+    while let Some(n) = stack.pop() {
+        if n.head == *head {
+            return Some(n);
+        }
+        stack.extend(n.children.iter());
+    }
+    None
 }
 
 /// One row as a ratatui line: a single span for plain rows;
@@ -656,5 +719,233 @@ mod tests {
             .all(|r| matches!(r.kind, RowKind::Section { .. })));
         assert_eq!(model.rows[1].text, "L1-2 | fn a() {");
         assert_eq!(model.rows[2].text, "L1-2 | fn a() {");
+    }
+
+    // ----- arrow-key folding: ← / → from any row -----
+
+    /// A three-level nest, each section with body lines of
+    /// its own: a (1–9) owns lines 2 and 9, b (3–8) owns 4
+    /// and 8, c (5–7) owns 6 and 7.
+    fn nested_model() -> Model {
+        let src = "fn a() {\n    stmt_a;\n    fn b() {\n        stmt_b;\n        fn c() {\n            stmt_c;\n        }\n    }\n}\n";
+        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+        let c = Section::new("fn", "fn c() {", 5, 7);
+        let mut b = Section::new("fn", "fn b() {", 3, 8);
+        b.children = vec![c];
+        let mut a = Section::new("fn", "fn a() {", 1, 9);
+        a.children = vec![b];
+        let sections = vec![a];
+        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
+        let outline = FileOutline {
+            path: "nested.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: String::new(),
+            sections,
+            stats,
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        Model::new(finish(outline, lines))
+    }
+
+    fn press(m: &mut Model, code: KeyCode) {
+        let quit = m.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(!quit, "{code:?} must not quit");
+    }
+
+    fn expand(m: &mut Model, head: &[usize]) {
+        m.expanded.insert(head.to_vec());
+        m.rebuild();
+    }
+
+    fn select_section(m: &mut Model, head: &[usize]) {
+        m.selected = m
+            .rows
+            .iter()
+            .position(|r| matches!(&r.kind, RowKind::Section { head: h, .. } if h.as_slice() == head))
+            .expect("section row is visible");
+    }
+
+    fn select_body(m: &mut Model, line_no: usize) {
+        m.selected = m
+            .rows
+            .iter()
+            .position(|r| matches!(&r.kind, RowKind::Body { line_no: n, .. } if *n == line_no))
+            .expect("body row is visible");
+    }
+
+    fn selected_section_head(m: &Model) -> Option<Path> {
+        match &m.rows[m.selected].kind {
+            RowKind::Section { head, .. } => Some(head.clone()),
+            _ => None,
+        }
+    }
+
+    fn expanded_set(m: &Model) -> Vec<Path> {
+        let mut v: Vec<Path> = m.expanded.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn left_on_deep_body_line_collapses_innermost_section() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        expand(&mut m, &[0, 0]);
+        expand(&mut m, &[0, 0, 0]);
+        select_body(&mut m, 6); // stmt_c; — owned by c, two levels down
+        press(&mut m, KeyCode::Left);
+        // Only c collapsed, and the selection lands on its title.
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
+        assert_eq!(selected_section_head(&m), Some(vec![0, 0, 0]));
+    }
+
+    #[test]
+    fn left_on_expanded_title_collapses_that_section() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        expand(&mut m, &[0, 0]);
+        select_section(&mut m, &[0, 0]);
+        press(&mut m, KeyCode::Left);
+        assert_eq!(expanded_set(&m), vec![vec![0]]);
+        assert_eq!(selected_section_head(&m), Some(vec![0, 0]));
+    }
+
+    #[test]
+    fn left_on_collapsed_title_collapses_its_parent() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        select_section(&mut m, &[0, 0]); // b, collapsed
+        press(&mut m, KeyCode::Left);
+        assert_eq!(expanded_set(&m), Vec::<Path>::new());
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+    }
+
+    #[test]
+    fn left_at_top_level_with_nothing_expanded_is_noop() {
+        let mut m = nested_model();
+        select_section(&mut m, &[0]);
+        let rows_before = m.rows.len();
+        press(&mut m, KeyCode::Left);
+        assert!(m.expanded.is_empty());
+        assert_eq!(m.rows.len(), rows_before);
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+    }
+
+    #[test]
+    fn right_on_collapsed_title_expands_it() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        select_section(&mut m, &[0, 0]);
+        press(&mut m, KeyCode::Right);
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
+        assert_eq!(selected_section_head(&m), Some(vec![0, 0]));
+    }
+
+    #[test]
+    fn right_on_body_line_expands_owning_sections_children() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        // Line 9 is a's own body line *below* b's whole range:
+        // expanding b inserts rows above it, so this also pins
+        // that the selection stays on the same row, not the
+        // same index.
+        select_body(&mut m, 9);
+        press(&mut m, KeyCode::Right);
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
+        match &m.rows[m.selected].kind {
+            RowKind::Body { line_no, owner } => {
+                assert_eq!(*line_no, 9);
+                assert_eq!(owner, &vec![0]);
+            }
+            other => panic!("selection must stay on the line-9 body row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn right_on_nested_body_line_expands_that_sections_children() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        expand(&mut m, &[0, 0]);
+        select_body(&mut m, 4); // stmt_b; — owned by b, not by a
+        press(&mut m, KeyCode::Right);
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0], vec![0, 0, 0]]);
+        match &m.rows[m.selected].kind {
+            RowKind::Body { line_no, owner } => {
+                assert_eq!(*line_no, 4);
+                assert_eq!(owner, &vec![0, 0]);
+            }
+            other => panic!("selection must stay on the line-4 body row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn right_pressed_twice_reveals_the_second_level() {
+        let mut m = nested_model();
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Right); // a itself expands
+        assert_eq!(expanded_set(&m), vec![vec![0]]);
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+        press(&mut m, KeyCode::Right); // a's children expand: b
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
+        // The second level (c's title) is now visible, and the
+        // selection never moved off a's title.
+        assert!(m
+            .rows
+            .iter()
+            .any(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![0, 0, 0])));
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+        // A third press is a no-op: a's *direct* children are
+        // all expanded (c is b's child, not a's).
+        press(&mut m, KeyCode::Right);
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
+    }
+
+    #[test]
+    fn right_on_expanded_title_expands_its_children() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Right);
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
+        assert_eq!(selected_section_head(&m), Some(vec![0]));
+    }
+
+    #[test]
+    fn right_on_leaf_body_line_is_noop() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        expand(&mut m, &[0, 0]);
+        expand(&mut m, &[0, 0, 0]);
+        select_body(&mut m, 6); // owned by the leaf c
+        let rows_before = m.rows.len();
+        press(&mut m, KeyCode::Right);
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0], vec![0, 0, 0]]);
+        assert_eq!(m.rows.len(), rows_before);
+        match &m.rows[m.selected].kind {
+            RowKind::Body { line_no, .. } => assert_eq!(*line_no, 6),
+            other => panic!("selection must stay on the line-6 body row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enter_behaviour_is_unchanged() {
+        let mut m = nested_model();
+        expand(&mut m, &[0]);
+        // Enter on an expanded title does NOT expand its
+        // children (that is →'s new job).
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        assert_eq!(expanded_set(&m), vec![vec![0]]);
+        // Enter on a body line is a no-op.
+        select_body(&mut m, 2);
+        press(&mut m, KeyCode::Enter);
+        assert_eq!(expanded_set(&m), vec![vec![0]]);
+        // Enter on a collapsed title still expands it.
+        select_section(&mut m, &[0, 0]);
+        press(&mut m, KeyCode::Enter);
+        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
     }
 }
