@@ -34,7 +34,7 @@ use rrg::model::FileOutline;
 
 use rrg::tier2::LazyProfiles;
 
-use crate::edit::{BufLine, EditState, Pending, SpanProvider, EDIT_HINT};
+use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
 use crate::highlight::{self, FileHighlights};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
@@ -83,6 +83,12 @@ pub struct Model {
     pub compact: bool,
     /// The Step 1 edit buffer, when edit mode is active.
     pub edit: Option<EditState>,
+    /// Step 1.5 live re-highlighting for the edit buffer:
+    /// present exactly while `edit` is, splicing the buffer
+    /// into `lines` and serving whole-file spans (see
+    /// `edit::LiveHighlights`). Its baseline is reset by
+    /// every save / reload that adopts a new file state.
+    pub live: Option<LiveHighlights>,
     /// A status line rendered below the rows (the edit-mode
     /// hint, a discard prompt, an entry refusal notice).
     pub status: Option<String>,
@@ -181,6 +187,7 @@ impl Model {
             theme,
             theme_invalid,
             edit: None,
+            live: None,
             status: None,
             read_only: false,
             tree_warning: stored_tree_warning,
@@ -225,12 +232,22 @@ impl Model {
 
     fn rebuild(&mut self) {
         let width = self.lines.len().to_string().len();
+        // Feed the buffer's version to the live provider:
+        // a version it has not refreshed for marks it stale
+        // and starts the debounce clock (see the event
+        // loop's poll timeout).
+        if let (Some(edit), Some(live)) = (self.edit.as_ref(), self.live.as_mut()) {
+            live.observe_version(edit.version, Instant::now());
+        }
         let edit_rows = self.edit.as_ref().map(|edit| {
-            let provider = SpanProvider::new(
-                self.highlights.as_ref(),
-                edit.start_line,
-                edit.orig_range.1 - edit.orig_range.0 + 1,
-            );
+            let provider = match &self.live {
+                Some(live) => SpanProvider::live(live),
+                None => SpanProvider::new(
+                    self.highlights.as_ref(),
+                    edit.start_line,
+                    edit.orig_range.1 - edit.orig_range.0 + 1,
+                ),
+            };
             EditRows {
                 path: edit.path.clone(),
                 range: edit.orig_range,
@@ -267,6 +284,43 @@ impl Model {
             None => self.cursor_pos = None,
         }
         self.clamp_scroll();
+    }
+
+    /// How long the event loop may block before a pending
+    /// live re-highlight comes due (`None`: no refresh is
+    /// pending, block indefinitely). Nonzero only while
+    /// editing with unrefreshed edits — view mode and clean
+    /// buffers never pay a poll timeout.
+    pub fn rehighlight_wait(&self) -> Option<Duration> {
+        self.live.as_ref().and_then(|live| live.wait(Instant::now()))
+    }
+
+    /// Run the debounced re-highlight, if one is due: the
+    /// provider splices the buffer into the full line set
+    /// and re-runs the whole-file highlight engine, then
+    /// the rows rebuild on the fresh spans. Never called on
+    /// a keystroke — keystrokes only mark the provider
+    /// stale (via `rebuild`'s version observation).
+    pub fn refresh_rehighlight_if_due(&mut self) {
+        let due = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.due(Instant::now()));
+        if !due {
+            return;
+        }
+        let Some((texts, version)) = self.edit.as_ref().map(|edit| {
+            (
+                edit.lines.iter().map(|l| l.text.clone()).collect::<Vec<String>>(),
+                edit.version,
+            )
+        }) else {
+            return;
+        };
+        if let Some(live) = &mut self.live {
+            live.refresh(&texts, version);
+        }
+        self.rebuild();
     }
 
     fn max_scroll(&self) -> usize {
@@ -614,6 +668,13 @@ impl Model {
         let Some(state) = self.make_edit_state(path, section, depth, cursor_line) else {
             return;
         };
+        self.live = Some(LiveHighlights::new(
+            self.outline.lang.clone(),
+            self.lines.clone(),
+            self.highlights.as_ref(),
+            state.start_line,
+            state.orig_range,
+        ));
         self.edit = Some(state);
         self.status = Some(EDIT_HINT.to_string());
         self.rebuild();
@@ -626,6 +687,7 @@ impl Model {
         let Some(edit) = self.edit.take() else {
             return;
         };
+        self.live = None;
         let path = edit.path.clone();
         self.status = None;
         self.cursor_pos = None;
@@ -677,6 +739,7 @@ impl Model {
                 self.refresh_header();
                 self.prune_expanded();
                 self.edit = None;
+                self.live = None;
                 self.cursor_pos = None;
                 self.status = Some("reloaded from disk — edits discarded".to_string());
                 self.rebuild();
@@ -791,17 +854,42 @@ impl Model {
                 match self.make_edit_state(path.clone(), section, depth, 0) {
                     Some(state) => {
                         self.expanded.insert(path);
+                        // The live provider's baseline is
+                        // the new file state from here on.
+                        let (start_line, orig_range) = (state.start_line, state.orig_range);
+                        let lang = self.outline.lang.clone();
+                        let file_lines = self.lines.clone();
+                        match &mut self.live {
+                            Some(live) => live.rebaseline(
+                                lang,
+                                file_lines,
+                                self.highlights.as_ref(),
+                                start_line,
+                                orig_range,
+                            ),
+                            None => {
+                                self.live = Some(LiveHighlights::new(
+                                    lang,
+                                    file_lines,
+                                    self.highlights.as_ref(),
+                                    start_line,
+                                    orig_range,
+                                ))
+                            }
+                        }
                         self.edit = Some(state);
                         self.status = Some("saved".to_string());
                     }
                     None => {
                         self.edit = None;
+                        self.live = None;
                         self.status = Some("saved".to_string());
                     }
                 }
             }
             None => {
                 self.edit = None;
+                self.live = None;
                 self.cursor_pos = None;
                 self.status = Some(
                     "saved — that section no longer exists in the new outline; edit closed"
@@ -1209,6 +1297,21 @@ fn event_loop(
     loop {
         adapt_height(terminal, model)?;
         terminal.draw(|f| draw(f, model))?;
+        // Debounced live re-highlighting (Step 1.5): while
+        // a refresh is pending, block on `poll` with the
+        // remaining debounce interval as the timeout instead
+        // of the indefinite `read` — no busy-waiting, and
+        // the timeout exists only in that window. A timeout
+        // expiry runs the (whole-file) highlight pass off
+        // the keystroke path and redraws; an event that
+        // arrives first is handled normally and the wait is
+        // recomputed at the top of the loop.
+        if let Some(wait) = model.rehighlight_wait() {
+            if !event::poll(wait)? {
+                model.refresh_rehighlight_if_due();
+                continue;
+            }
+        }
         match event::read()? {
             Event::Key(key) => {
                 if key.kind == KeyEventKind::Release {
@@ -1622,6 +1725,53 @@ mod tests {
         assert_eq!(edit.lines.len(), 4);
         assert_eq!(edit.cursor_line, 3);
         assert!(!edit.dirty);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn edit_typing_stales_live_provider_and_refresh_recolours() {
+        use crate::highlight::Group;
+        let (mut m, path) = temp_model("livehl", TWO_ROOT_SRC);
+        // Selection starts on a's title: Enter opens the
+        // buffer, with a live provider attached and nothing
+        // pending.
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_some());
+        assert!(m.live.as_ref().is_some_and(|l| !l.is_stale()));
+        assert_eq!(m.rehighlight_wait(), None);
+        let edit_row = |m: &Model, index: usize| {
+            m.rows
+                .iter()
+                .find(|r| r.kind == (RowKind::Edit { index }))
+                .expect("edit row exists")
+                .clone()
+        };
+        // At open, `fn` on buffer line 0 is a keyword.
+        assert!(edit_row(&m, 0)
+            .spans
+            .iter()
+            .any(|&(_, _, g)| g == Group::Keyword));
+        // Typing `x` (making `xfn`) marks the provider
+        // stale and starts the debounce — but the rendered
+        // spans are still the at-open ones: keystrokes
+        // never block on a highlight pass.
+        press(&mut m, KeyCode::Char('x'));
+        assert!(m.live.as_ref().is_some_and(|l| l.is_stale()));
+        assert!(m.rehighlight_wait().is_some());
+        assert!(edit_row(&m, 0)
+            .spans
+            .iter()
+            .any(|&(_, _, g)| g == Group::Keyword));
+        // After the debounce interval, the refresh runs the
+        // whole-file engine: `xfn` is no longer a keyword,
+        // and the pending wait clears.
+        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
+        m.refresh_rehighlight_if_due();
+        assert_eq!(m.rehighlight_wait(), None);
+        assert!(!edit_row(&m, 0)
+            .spans
+            .iter()
+            .any(|&(_, _, g)| g == Group::Keyword));
         std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 

@@ -10,12 +10,17 @@
 //!
 //! Saving lives in `app` (`Model::save_edit`: hash guard,
 //! splice, in-place write, re-parse, save-and-stay). The
-//! buffer renders with the at-open highlight spans via
-//! `SpanProvider` — the seam Step 1.5 swaps for live
-//! re-highlighting. Span drift on edited lines is accepted
-//! v1 behaviour.
+//! buffer renders through `SpanProvider` — the seam Step
+//! 1.5 (Feature 1) filled with live re-highlighting: a
+//! `LiveHighlights` splices the buffer into the model's
+//! full line set, re-runs the whole-file highlight engine
+//! over the spliced text (never the fragment alone), and
+//! serves the buffer's spans sliced out by line offset,
+//! refreshed on a debounce after the last edit.
 
-use crate::highlight::{FileHighlights, LineSpan};
+use std::time::{Duration, Instant};
+
+use crate::highlight::{self, FileHighlights, LineSpan};
 use crate::model::{self, Path, Row, RowKind};
 use crate::rawfile::Ending;
 
@@ -57,6 +62,11 @@ pub struct EditState {
     /// Cursor column, as a CHAR index into the line's text.
     pub cursor_col: usize,
     pub dirty: bool,
+    /// Bump count of text mutations (insert / split /
+    /// backspace / delete that actually changed text).
+    /// The live highlight provider keys its staleness off
+    /// this: a version it has not refreshed for is stale.
+    pub version: u64,
     pub pending: Option<Pending>,
     /// The section node's display depth (for indent).
     pub depth: usize,
@@ -90,6 +100,7 @@ impl EditState {
             cursor_line,
             cursor_col,
             dirty: false,
+            version: 0,
             pending: None,
             depth,
             dominant,
@@ -132,6 +143,7 @@ impl EditState {
         line.text.insert(byte, c);
         self.cursor_col += 1;
         self.dirty = true;
+        self.version += 1;
     }
 
     /// Enter inside the buffer: split the cursor line at the
@@ -168,6 +180,7 @@ impl EditState {
         self.cursor_line += 1;
         self.cursor_col = 0;
         self.dirty = true;
+        self.version += 1;
     }
 
     pub fn backspace(&mut self) {
@@ -182,6 +195,7 @@ impl EditState {
             line.text.remove(byte);
             self.cursor_col -= 1;
             self.dirty = true;
+            self.version += 1;
         } else if self.cursor_line > 0 {
             // Join onto the line above: the merged line's
             // ending is the LOWER line's ending.
@@ -192,6 +206,7 @@ impl EditState {
             upper.text.push_str(&lower.text);
             upper.ending = lower.ending;
             self.dirty = true;
+            self.version += 1;
         }
     }
 
@@ -206,6 +221,7 @@ impl EditState {
                 .expect("cursor_col is a char index");
             line.text.remove(byte);
             self.dirty = true;
+            self.version += 1;
         } else if self.cursor_line + 1 < self.lines.len() {
             // Join the next line up: the merged line's
             // ending is the LOWER line's ending.
@@ -214,6 +230,7 @@ impl EditState {
             cur.text.push_str(&lower.text);
             cur.ending = lower.ending;
             self.dirty = true;
+            self.version += 1;
         }
     }
 
@@ -307,13 +324,190 @@ impl EditState {
     }
 }
 
-/// The buffer's highlight-span source: the at-open spans of
-/// the file lines the buffer started from. This is the seam
-/// Step 1.5 swaps for live re-highlighting.
-pub struct SpanProvider<'a> {
-    highlights: Option<&'a FileHighlights>,
+/// How long after the last edit the live provider waits
+/// before re-highlighting (Step 1.5, decision 6: whole-file
+/// parses here measure ~13 ms p95, so a short idle debounce
+/// keeps keystrokes free of highlight work while colour
+/// settles almost immediately after typing stops).
+pub const REHIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(125);
+
+/// The live highlight state for one edit session (Step 1.5
+/// Feature 1). Owns the baseline the buffer splices into —
+/// the model's full in-memory line set as of edit entry /
+/// last save — plus the spans of the most recent whole-file
+/// highlight of the spliced text, sliced to the buffer's
+/// lines. Before the first refresh the cache is the at-open
+/// spans, exactly what Step 1 rendered, so entering edit
+/// mode changes nothing visually until an edit lands.
+#[derive(Debug, Clone)]
+pub struct LiveHighlights {
+    /// The file's language id (the highlight engine's key).
+    lang: String,
+    /// The model's full line set at edit entry / last save:
+    /// the text the buffer's range is spliced into.
+    file_lines: Vec<String>,
+    /// 1-based file line where the buffer starts.
     start_line: usize,
-    orig_count: usize,
+    /// The buffer's range in `file_lines` coordinates
+    /// (1-based inclusive), as of the baseline.
+    orig_range: (usize, usize),
+    /// Spans per buffer line, from the last refresh (or the
+    /// at-open spans before it). Indexed by buffer index.
+    cached: Vec<Vec<LineSpan>>,
+    /// The buffer version `cached` was computed for.
+    synced_version: u64,
+    /// The newest buffer version `observe_version` has
+    /// seen (so rebuilds that carry no new edit — cursor
+    /// moves, resizes — never restart the debounce clock).
+    seen_version: u64,
+    /// An edit has landed that `cached` does not reflect.
+    stale: bool,
+    /// When the most recent unrefreshed edit landed (the
+    /// debounce clock).
+    last_edit: Option<Instant>,
+}
+
+impl LiveHighlights {
+    pub fn new(
+        lang: String,
+        file_lines: Vec<String>,
+        highlights: Option<&FileHighlights>,
+        start_line: usize,
+        orig_range: (usize, usize),
+    ) -> LiveHighlights {
+        let orig_count = orig_range.1 + 1 - orig_range.0;
+        let cached: Vec<Vec<LineSpan>> = (0..orig_count)
+            .map(|i| match highlights {
+                Some(hl) => hl.line(start_line + i).to_vec(),
+                None => Vec::new(),
+            })
+            .collect();
+        LiveHighlights {
+            lang,
+            file_lines,
+            start_line,
+            orig_range,
+            cached,
+            synced_version: 0,
+            seen_version: 0,
+            stale: false,
+            last_edit: None,
+        }
+    }
+
+    /// Adopt a new baseline after a save (which re-parsed
+    /// and rebuilt the model): the provider now splices
+    /// into the new file state and serves its at-open spans
+    /// until the next edit.
+    pub fn rebaseline(
+        &mut self,
+        lang: String,
+        file_lines: Vec<String>,
+        highlights: Option<&FileHighlights>,
+        start_line: usize,
+        orig_range: (usize, usize),
+    ) {
+        *self = LiveHighlights::new(lang, file_lines, highlights, start_line, orig_range);
+    }
+
+    /// Note the buffer's current version: if it differs
+    /// from the version the cache was computed for, the
+    /// provider is stale and the debounce clock (re)starts
+    /// at `now`. Called on every rebuild; a no-op when the
+    /// version has not moved (cursor moves never stale it).
+    pub fn observe_version(&mut self, version: u64, now: Instant) {
+        if version == self.seen_version {
+            return;
+        }
+        self.seen_version = version;
+        if version != self.synced_version {
+            // A new edit: mark stale and (re)start the
+            // debounce clock — every further edit pushes
+            // the deadline out by a full interval.
+            self.stale = true;
+            self.last_edit = Some(now);
+        }
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// The remaining wait before a refresh is due, when one
+    /// is pending (`None` when the cache is current). The
+    /// event loop polls with this as its timeout.
+    pub fn wait(&self, now: Instant) -> Option<Duration> {
+        if !self.stale {
+            return None;
+        }
+        let since = self.last_edit.unwrap_or(now);
+        Some(REHIGHLIGHT_DEBOUNCE.saturating_sub(now.duration_since(since)))
+    }
+
+    /// Whether the debounce interval has elapsed since the
+    /// last edit.
+    pub fn due(&self, now: Instant) -> bool {
+        self.wait(now) == Some(Duration::ZERO)
+    }
+
+    /// Re-highlight: splice `buffer_texts` into the full
+    /// baseline line set, run the existing highlight engine
+    /// over the WHOLE spliced text, and cache the buffer's
+    /// slice of the result by line offset. A fragment-only
+    /// highlight is never attempted — the fragment is not a
+    /// valid file and context-dependent captures (an
+    /// unterminated string or comment opened on one line
+    /// colouring the next) would be wrong.
+    ///
+    /// Degradation: when the engine returns `None` — a
+    /// language with no grammar (powershell / profile /
+    /// markdown / unknown), or any parse/query failure —
+    /// the previous spans are kept (resized to the buffer's
+    /// current line count, new lines plain) and editing
+    /// continues untouched.
+    pub fn refresh(&mut self, buffer_texts: &[String], version: u64) {
+        let mut full: Vec<String> =
+            Vec::with_capacity(self.file_lines.len() + buffer_texts.len());
+        full.extend_from_slice(&self.file_lines[..self.start_line - 1]);
+        full.extend_from_slice(buffer_texts);
+        let tail_start = self.orig_range.1.min(self.file_lines.len());
+        full.extend_from_slice(&self.file_lines[tail_start..]);
+        match highlight::highlight(&self.lang, &full) {
+            Some(hl) => {
+                let start = self.start_line - 1;
+                self.cached = (0..buffer_texts.len())
+                    .map(|i| hl.lines.get(start + i).cloned().unwrap_or_default())
+                    .collect();
+            }
+            None => {
+                self.cached.resize(buffer_texts.len(), Vec::new());
+            }
+        }
+        self.synced_version = version;
+        self.seen_version = version;
+        self.stale = false;
+        self.last_edit = None;
+    }
+
+    /// The cached spans of buffer line `index` (empty when
+    /// the line carries no styling or is out of range).
+    pub fn spans_for(&self, index: usize) -> &[LineSpan] {
+        self.cached.get(index).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+/// The buffer's highlight-span source. Two modes behind
+/// the one seam: the original static source (the at-open
+/// spans of the lines the buffer started from — used when
+/// no live session is attached, e.g. in unit tests) and
+/// the Step 1.5 live source (`LiveHighlights`).
+pub enum SpanProvider<'a> {
+    Static {
+        highlights: Option<&'a FileHighlights>,
+        start_line: usize,
+        orig_count: usize,
+    },
+    Live(&'a LiveHighlights),
 }
 
 impl<'a> SpanProvider<'a> {
@@ -322,25 +516,34 @@ impl<'a> SpanProvider<'a> {
         start_line: usize,
         orig_count: usize,
     ) -> SpanProvider<'a> {
-        SpanProvider {
+        SpanProvider::Static {
             highlights,
             start_line,
             orig_count,
         }
     }
 
-    /// The at-open spans of file line `start_line + index`
-    /// for buffer lines that existed at open
-    /// (`index < orig_count`); inserted lines beyond the
-    /// original count have no spans.
+    pub fn live(live: &'a LiveHighlights) -> SpanProvider<'a> {
+        SpanProvider::Live(live)
+    }
+
     pub fn spans_for(&self, index: usize) -> &[LineSpan] {
-        if index < self.orig_count {
-            match self.highlights {
-                Some(hl) => hl.line(self.start_line + index),
-                None => &[],
+        match self {
+            SpanProvider::Static {
+                highlights,
+                start_line,
+                orig_count,
+            } => {
+                if index < *orig_count {
+                    match highlights {
+                        Some(hl) => hl.line(start_line + index),
+                        None => &[],
+                    }
+                } else {
+                    &[]
+                }
             }
-        } else {
-            &[]
+            SpanProvider::Live(live) => live.spans_for(index),
         }
     }
 }
@@ -540,5 +743,169 @@ mod tests {
         e.cursor_line = 1;
         e.cursor_col = 4;
         assert_eq!(e.cursor_display_col(2), 11 + 4);
+    }
+
+    // ----- Step 1.5 Feature 1: the live span provider -----
+
+    use crate::highlight::Group;
+
+    fn live_for(lang: &str, src: &str, range: (usize, usize)) -> LiveHighlights {
+        let file_lines: Vec<String> = src.lines().map(str::to_string).collect();
+        let hl = highlight::highlight(lang, &file_lines);
+        LiveHighlights::new(
+            lang.to_string(),
+            file_lines,
+            hl.as_ref(),
+            range.0,
+            range,
+        )
+    }
+
+    #[test]
+    fn live_spans_equal_engine_output_for_the_spliced_full_text() {
+        // The buffer covers lines 2-3 of a 4-line file; the
+        // provider must serve exactly what the highlight
+        // engine produces for the spliced WHOLE text,
+        // sliced by line offset — asserted against the
+        // engine run directly on the expected splice.
+        let src = "fn a() {\n    let s = \"hi\";\n    s\n}\n";
+        let mut live = live_for("rust", src, (2, 3));
+        let edited: Vec<String> = vec![
+            "    let s = \"bye\";".to_string(),
+            "    s.len()".to_string(),
+        ];
+        live.observe_version(1, Instant::now());
+        assert!(live.is_stale());
+        live.refresh(&edited, 1);
+        let spliced: Vec<String> = vec![
+            "fn a() {".to_string(),
+            edited[0].clone(),
+            edited[1].clone(),
+            "}".to_string(),
+        ];
+        let engine = highlight::highlight("rust", &spliced).expect("rust highlights");
+        for i in 0..edited.len() {
+            assert_eq!(
+                live.spans_for(i),
+                engine.line(2 + i),
+                "buffer line {i} spans must be the engine's, sliced by offset"
+            );
+        }
+        // And they are not the stale at-open spans: the new
+        // string literal is styled String on buffer line 0.
+        assert!(live
+            .spans_for(0)
+            .iter()
+            .any(|&(_, _, g)| g == Group::String));
+    }
+
+    #[test]
+    fn live_edit_on_one_line_recolours_a_different_buffer_line() {
+        // Whole-text context flows: opening a block
+        // comment on buffer line 0 recolours buffer line 1
+        // (a plain code line at open, its text untouched)
+        // as comment.
+        // A fragment-only or per-line highlight could never
+        // produce this.
+        let src = "fn a() {\n    x();\n    y();\n}\n";
+        let mut live = live_for("rust", src, (1, 4));
+        assert!(!live
+            .spans_for(1)
+            .iter()
+            .any(|&(_, _, g)| g == Group::Comment));
+        // The comment is opened on line 0 and closed on
+        // the last line; lines 1-2 keep their exact text —
+        // only the whole-file context changed. (An
+        // UNTERMINATED block comment is an ERROR node in
+        // the Rust grammar, not a comment capture, so the
+        // closing line is part of the fixture.)
+        let edited: Vec<String> = vec![
+            "/* fn a() {".to_string(),
+            "    x();".to_string(),
+            "    y();".to_string(),
+            "} */".to_string(),
+        ];
+        live.refresh(&edited, 1);
+        let engine = highlight::highlight("rust", &edited).expect("rust highlights");
+        for i in 0..edited.len() {
+            assert_eq!(live.spans_for(i), engine.line(1 + i));
+        }
+        assert!(
+            live.spans_for(1)
+                .iter()
+                .any(|&(_, _, g)| g == Group::Comment),
+            "line 1 recoloured as comment by line 0's edit: {:?}",
+            live.spans_for(1)
+        );
+    }
+
+    #[test]
+    fn live_debounce_state_marks_and_clears() {
+        let src = "fn a() {}\n";
+        let mut live = live_for("rust", src, (1, 1));
+        let t0 = Instant::now();
+        assert!(!live.is_stale());
+        assert_eq!(live.wait(t0), None);
+        // An edit marks the provider stale and starts the
+        // debounce clock.
+        live.observe_version(1, t0);
+        assert!(live.is_stale());
+        assert!(!live.due(t0));
+        assert!(!live.due(t0 + REHIGHLIGHT_DEBOUNCE / 2));
+        assert!(live.due(t0 + REHIGHLIGHT_DEBOUNCE));
+        // A rebuild carrying no new version does NOT push
+        // the deadline out; a further edit does.
+        live.observe_version(1, t0 + REHIGHLIGHT_DEBOUNCE / 2);
+        assert!(live.due(t0 + REHIGHLIGHT_DEBOUNCE));
+        live.observe_version(2, t0 + REHIGHLIGHT_DEBOUNCE / 2);
+        assert!(!live.due(t0 + REHIGHLIGHT_DEBOUNCE));
+        assert!(live.due(t0 + REHIGHLIGHT_DEBOUNCE / 2 + REHIGHLIGHT_DEBOUNCE));
+        // Refresh clears the stale state.
+        live.refresh(&["fn a() {}".to_string()], 2);
+        assert!(!live.is_stale());
+        assert_eq!(live.wait(Instant::now()), None);
+    }
+
+    #[test]
+    fn live_no_grammar_language_stays_unspanned_and_never_fails() {
+        // PowerShell has no grammar: the engine returns
+        // None, the provider keeps plain spans, and the
+        // refresh still clears staleness (editing is never
+        // disturbed).
+        let src = "function Get-X {\n    1\n}\n";
+        let mut live = live_for("powershell", src, (1, 3));
+        live.observe_version(1, Instant::now());
+        live.refresh(
+            &[
+                "function Get-Y {".to_string(),
+                "    1".to_string(),
+                "}".to_string(),
+                "# extra".to_string(),
+            ],
+            1,
+        );
+        assert!(!live.is_stale());
+        for i in 0..4 {
+            assert!(live.spans_for(i).is_empty(), "line {i} unspanned");
+        }
+    }
+
+    #[test]
+    fn live_rebaseline_after_save_serves_the_new_files_spans() {
+        let src = "fn a() {\n    x();\n}\n";
+        let mut live = live_for("rust", src, (1, 3));
+        live.refresh(
+            &["fn a() {".into(), "    \"str\";".into(), "}".into()],
+            7,
+        );
+        // The save adopted a new file state; the provider's
+        // baseline is that state now (its at-open spans,
+        // nothing stale).
+        let new_src = "fn b() {\n    \"str\";\n}\n";
+        let new_lines: Vec<String> = new_src.lines().map(str::to_string).collect();
+        let new_hl = highlight::highlight("rust", &new_lines);
+        live.rebaseline("rust".to_string(), new_lines, new_hl.as_ref(), 1, (1, 3));
+        assert!(!live.is_stale());
+        assert_eq!(live.spans_for(1), new_hl.as_ref().unwrap().line(2));
     }
 }
