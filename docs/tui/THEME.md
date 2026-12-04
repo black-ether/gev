@@ -30,12 +30,19 @@ Windows fallbacks exist; `%APPDATA%` is not used. If
 none of the variables resolves, no file is looked for
 and the defaults apply.
 
-The file is read once at startup. To see the theme
-currently in effect (and where it came from), run:
+The file is read at startup, and the viewer keeps
+watching it while it runs: edits are picked up live
+(see "Presets" below — the file is the `Custom` preset).
+To see the theme currently in effect (and where it came
+from), run:
 
 ```
 rrg-view --theme
 ```
+
+`--theme` prints the effective theme listing followed
+by a `presets:` section naming the switchable looks and
+marking the active one.
 
 When no file was loaded, `--theme`'s first line says
 why: it names the path that was checked and held no
@@ -144,7 +151,7 @@ viewer's frame and footer (the "chrome pass"):
 | `accent` | any colour except `"default"` | `"light-blue"` | Colour of the border, and of the footer hint badges (badge text is black on the accent). Must name an actual colour: `"default"` is invalid here and falls back. |
 | `background` | any colour, or `"default"` | unset | Background painted over the whole content area, including padded/empty cells past a line's text. `"default"` (or omitting it) leaves the terminal's own background. |
 | `chrome_background` | any colour, or `"default"` | unset | Background for the chrome itself: the border block and the footer row. Independent of `background`. |
-| `footer_hints` | `true` / `false` | `true` | Show the hint badges in the footer row (view mode: fold / edit / save / compact / quit; edit mode: save / discard / copy / cut), with the `line X / Y` position indicator right-aligned on the same row. A status message (e.g. `saved`, a discard prompt) takes the footer's left side, with the indicator still right-aligned when it fits. |
+| `footer_hints` | `true` / `false` | `true` | Show the hint badges in the footer row (view mode: fold / edit / save / compact / theme / quit; edit mode: save / discard / copy / cut), with the `line X / Y` position indicator right-aligned on the same row. A status message (e.g. `saved`, a discard prompt) takes the footer's left side, with the indicator still right-aligned when it fits. |
 
 With `footer_hints = false` and no status message there
 is no footer row at all — except in edit mode, where the
@@ -184,6 +191,55 @@ background = "#101018"
 chrome_background = "default"
 footer_hints = true
 ```
+
+## Presets — switching looks at runtime
+
+The viewer holds a small set of named, complete looks
+(highlight styles and `[ui]` chrome together) and
+switches between them live: press **`t`** in view mode
+to cycle to the next preset. The look swaps and redraws
+immediately, and the status line names the preset landed
+on (`theme: Midnight`). In edit mode `t` just types the
+letter — there is no switching while editing. Nothing is
+persisted: each run starts fresh on the startup preset.
+
+The cycle order is **Default → Midnight → Contrast →
+Bare → Custom** (and back to Default):
+
+| Preset | The look |
+| --- | --- |
+| **Default** | Exactly the built-in theme: the default highlight colours, rounded border, `light-blue` accent, no background tints, footer hints on. |
+| **Midnight** | A tinted dark look. `[ui]`: accent `#7aa2f7`, content background `#0f111a` (deep ink), chrome background `#171a2b`. Highlights lightened to read on the ink: keyword `light-magenta`, string `light-green`, comment `gray` + italic, function `#7aa2f7`, type `light-yellow`, constant `light-cyan`, property `light-blue`, tag `light-red`; variable/operator stay plain. |
+| **Contrast** | High-contrast legibility: the vivid light variant of every colour, keyword `light-magenta` + **bold**, comment `gray` + italic, property/variable/operator `white`; accent `yellow`, rounded border, no background tints. |
+| **Bare** | The default highlight colours with the chrome off: `border = "none"`, `footer_hints = false`, no tints — the pre-chrome shape, where a footer row appears only for a status message. |
+| **Custom** | Whatever your `theme.toml` resolves to — the file described by the rest of this document. |
+
+**Startup rule.** If a theme file exists at startup
+(valid or not), the run starts on **Custom**; otherwise
+it starts on **Default**. `Custom` is only in the cycle
+when a file exists (or has existed — see below); with
+no file, `t` cycles the four built-ins only.
+
+**Live reload.** While the viewer runs it polls the
+theme file (one stat every 500 ms — no watcher threads)
+and re-resolves it into the Custom slot when it changes:
+
+- On **Custom**, a valid edit applies immediately —
+  colours, border, tints and all. On a built-in preset
+  the slot updates silently, so cycling to Custom lands
+  on the fresh file.
+- An edit that **does not parse** keeps the last good
+  look and raises the `[theme: invalid, using defaults]`
+  header badge; fixing the file clears the badge and
+  applies. (The badge's wording is the startup one; in
+  this live case what is kept is the last good look, not
+  the defaults — see the addendum in
+  `docs/tui/STEP-0-PLAN.md`.)
+- **Deleting** the file keeps the last good look and
+  clears the badge; Custom stays in the cycle.
+- A file **appearing** where none existed at startup
+  joins the cycle from then on (silently, until you
+  cycle to it).
 
 ## Fallback rules
 

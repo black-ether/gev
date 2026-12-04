@@ -1086,3 +1086,109 @@ all 199 border-glyph cells carry the accent fg in the
 pyte grid and the PNG holds 10,561 pixels of exactly the
 accent colour as the renderer maps it (ANSI bright blue,
 RGB 92,92,255), badges included.
+
+## Addendum — 2026-12-04: Theme switcher as built
+
+Jojo's ask, in his words: presets you can switch, the
+look updates in real time, plus a custom one. `--theme`
+as a static listing was not the feature — this is.
+Three stages, three commits.
+
+**Stage 1 — presets + switching.** `theme.rs` gains
+`PresetId` (Default / Midnight / Contrast / Bare /
+Custom) and `ThemeSet`, the holder the app keeps: the
+four built-in themes plus the Custom slot (the startup
+file resolution) and the active preset. A preset is a
+complete look — highlight styles and `[ui]` chrome as
+one `Theme` value. Values chosen:
+
+- **Default** — exactly `Theme::built_in()`; a file-less
+  run renders byte-identically to before.
+- **Midnight** — accent and function `#7aa2f7`, content
+  background `#0f111a`, chrome background `#171a2b`;
+  keyword light-magenta, string light-green, comment
+  gray + italic (dark-gray would sink into the ink),
+  type light-yellow, constant light-cyan, property
+  light-blue, tag light-red.
+- **Contrast** — the vivid light variant of every named
+  colour, keyword light-magenta + bold, property /
+  variable / operator white, comment gray + italic;
+  accent yellow, no tints.
+- **Bare** — built-in highlights with border `none` and
+  footer hints off: the pre-chrome shape.
+- **Custom** — the theme file's resolution, unchanged
+  semantics.
+
+Startup activates Custom when a theme file was there
+(valid or not — the invalid badge behaves exactly as
+before), Default otherwise. View-mode `t` cycles
+Default → Midnight → Contrast → Bare → Custom,
+skipping Custom when no file is available; the swap is
+in place (theme, invalid flag and header badge move
+together via `sync_theme_from_set`) and the status line
+names the preset (`theme: Midnight`) through the
+ordinary status mechanism. In edit mode `t` types the
+letter — pinned by test. The view footer gains a
+`t theme` badge. `--theme` appends a `presets:` section
+(active marked; Custom's source as path / `(invalid)` /
+absent); the listing above it is byte-stable.
+
+**Badge separator removal (interpretation call).** With
+six badges, the footer's badge row plus the position
+indicator no longer fit an 80-column framed footer
+(68 + 1 + 10 > 78 content cells), and the indicator —
+which by the established rule yields only when it
+cannot fit — stopped appearing at the commonest width.
+Rather than drop a badge or the indicator, the badges
+lost their separator spans: each badge carries its own
+padding, so neighbours still sit two spaces apart, and
+at 80 columns everything fits again (63 + 1 + 10 ≤
+78). Every pinned expectation — the framed-draw unit
+test and the chrome smoke's badge and indicator checks
+— passes unchanged.
+
+**Stage 2 — live reload of Custom.** The event loop's
+poll is unified: it blocks for `Model::poll_wait()`,
+the sooner of the re-highlight debounce deadline and a
+500 ms theme tick (previously it blocked indefinitely
+when no re-highlight was pending). Each timeout stats
+the theme file once — signature `(mtime, len)`, the
+length riding along so a same-tick rewrite registers on
+coarse-mtime filesystems — and re-resolves it into the
+Custom slot on change. No threads, no watcher crates.
+Rules, all pinned by tests:
+
+- On Custom, a valid edit applies at once; on a
+  built-in preset the slot updates silently, so cycling
+  to Custom lands on the fresh file.
+- An invalid edit keeps the last good theme and raises
+  the badge. **Badge call:** the existing string
+  `[theme: invalid, using defaults]` is kept unchanged
+  (it is pinned by the startup unit test; no PTY smoke
+  pins it). In the live case the wording is slightly
+  off — what is kept is the last good look, not the
+  defaults — and that trade is recorded here rather
+  than by inventing a second badge string.
+- Deleting the file keeps the last good look, clears
+  the badge, and Custom stays in the cycle (it was
+  there). A file appearing where none existed joins
+  the cycle from then on, silently.
+
+**Stage 3 — validation.** TUI suite 261 green (244 lib
++ 6 bin + 2 golden + 9 highlight; 19 new tests across
+the stages), main package 233/233, goldens
+byte-unchanged. All 16 pre-existing PTY smokes at their
+established counts with **no harness changes** — the
+event-loop change did not disturb the edit-live
+debounce timing — plus the new
+`pty_theme_switcher_smoke.py` at 18 checks (the cycle
+at cell level incl. Midnight's tint and accent, Custom
+startup, live recolour, invalid-edit badge + last-good
+retention, recovery). Screenshot:
+`rrg-tui-screenshots/midnight.png` (110×36, Midnight on
+`order_service.py`, one `t` from Default), rendered by
+`capture_midnight.py` honouring fg and bg, and
+pixel-verified with PIL: all 199 border-glyph cells
+carry the accent in the pyte grid; the PNG holds
+687,918 pixels of exactly the ink `#0f111a`, 63,664 of
+the panel `#171a2b`, and 1,320 of the accent `#7aa2f7`.
