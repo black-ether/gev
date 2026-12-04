@@ -11,6 +11,10 @@
 //! `'\n'`, exactly what `rrg-view --dump` prints — are compared
 //! against a committed golden file in `tests/golden/`.
 //!
+//! A second, smaller set (`COMPACT_CASES`) pins the
+//! `--compact` dump shape (root line rows omitted) for one
+//! file.
+//!
 //! Regenerate the goldens (after an intentional format change)
 //! with:
 //!
@@ -22,6 +26,7 @@ use std::path::PathBuf;
 
 use rrg_view::app::Model;
 use rrg_view::outline::process_file;
+use rrg_view::theme::LoadedTheme;
 
 /// (display path passed to `process_file`, golden file name).
 /// The display paths are relative to the crate dir (`tui/`),
@@ -45,7 +50,16 @@ fn golden_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Compact-mode cases: the same collapsed dump with
+/// `--compact` (root line rows omitted). At least one file
+/// pins the flag's output shape.
+const COMPACT_CASES: &[(&str, &str)] = &[("../fixtures/python/sample.py", "sample.py.compact.txt")];
+
 fn dump_for(display: &str) -> String {
+    dump_for_mode(display, false)
+}
+
+fn dump_for_mode(display: &str, compact: bool) -> String {
     // Fail with a message naming the expected path when the
     // source file is missing (it lives outside this crate, or
     // the layout changed).
@@ -58,8 +72,8 @@ fn dump_for(display: &str) -> String {
     let profiles = rrg::tier2::LazyProfiles::new(None);
     let loaded = process_file(display, &profiles)
         .unwrap_or_else(|_| panic!("could not outline golden source file: {display}"));
-    // Model::new uses the built-in theme, which --dump ignores.
-    let model = Model::new(loaded);
+    // The built-in theme is used, which --dump ignores.
+    let model = Model::with_options(loaded, LoadedTheme::built_in(), compact);
     let mut out = String::new();
     for row in &model.rows {
         out.push_str(&row.text);
@@ -68,15 +82,13 @@ fn dump_for(display: &str) -> String {
     out
 }
 
-#[test]
-fn golden_dump_outputs() {
+fn check_cases(cases: &[(&str, &str)], compact: bool) {
     let bless = std::env::var_os("UPDATE_GOLDENS").is_some_and(|v| v == "1");
-    for (display, name) in CASES {
-        let actual = dump_for(display);
+    for (display, name) in cases {
+        let actual = dump_for_mode(display, compact);
         let path = golden_path(name);
         if bless {
-            std::fs::create_dir_all(path.parent().expect("golden dir"))
-                .expect("create golden dir");
+            std::fs::create_dir_all(path.parent().expect("golden dir")).expect("create golden dir");
             std::fs::write(&path, &actual)
                 .unwrap_or_else(|e| panic!("write golden {}: {e}", path.display()));
             continue;
@@ -94,4 +106,14 @@ fn golden_dump_outputs() {
              UPDATE_GOLDENS=1 cargo test --test golden"
         );
     }
+}
+
+#[test]
+fn golden_dump_outputs() {
+    check_cases(CASES, false);
+}
+
+#[test]
+fn golden_dump_compact_outputs() {
+    check_cases(COMPACT_CASES, true);
 }

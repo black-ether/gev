@@ -9,26 +9,32 @@
 //! directly; what remains local is the visible-rows adaptation:
 //!
 //! * a section row is `{start line right-aligned in the
-//!   line-number column} | {indent}{description}`, with the
-//!   indent two spaces per display depth after the `|`, a
-//!   leading attached comment rendered as `   // {comment}`
-//!   (docstring / inner-doc comments are body content, never a
-//!   header suffix), and
-//!   wrapper-link chains compressed into a ` › `-joined prefix
-//!   at the chain head's depth;
+//!   line-number column} | {marker}{indent}{description}`,
+//!   where the marker is a fixed two-character fold field
+//!   immediately after the gutter: `▶ ` when the section can
+//!   be expanded and is collapsed, `▼ ` when it is expanded,
+//!   and two spaces when expanding it would reveal nothing
+//!   (it has no children and no unclaimed body lines). The
+//!   indent is two spaces per display depth after the marker,
+//!   a leading attached comment renders as `   // {comment}`
+//!   (docstring / inner-doc comments are body content, never
+//!   a header suffix), and wrapper-link chains compress into
+//!   a ` › `-joined prefix at the chain head's depth;
 //! * a body line (a source line shown under its expanded section)
 //!   uses the same format: the line number right-aligned in the
-//!   same line-number column, then ` | `, then the indent (two
-//!   spaces per the owning section's display depth), then the
-//!   source text verbatim.
-//! * at the root level only, the gap between two consecutive
-//!   top-level sections belongs to no section; when that gap
-//!   contains at least one blank (empty or whitespace-only)
-//!   source line it renders as exactly one blank separator row
-//!   (see `RowKind::Separator`), however many lines the gap
-//!   holds. Adjacent top-level sections, and gaps with no blank
-//!   line, get no separator, and there is never one before the
-//!   first or after the last top-level section.
+//!   same line-number column, then ` | `, a blank marker field,
+//!   then the indent (two spaces per the owning section's
+//!   display depth), then the source text verbatim — so a
+//!   section's own lines and its child rows share one indent
+//!   level, exactly one past its header's description;
+//! * the root level behaves as a section that is always open:
+//!   in the default (truthful) mode, every source line that
+//!   belongs to no top-level section — the gaps before,
+//!   between, and after the root sections, blank or not — is
+//!   a root line row in body-line format (numbered, no
+//!   indent). Compact mode (`--compact`, or the `c` key in
+//!   the viewer) omits root line rows entirely; sub-level
+//!   body lines are the same in both modes.
 //!
 //! The line-number column width is the digit count of the
 //! file's total line count — one stable column for the whole
@@ -198,8 +204,10 @@ fn header_fragments<'a>(roots: &'a [Section], node: &Node) -> Vec<(&'a Section, 
 
 /// The rendered text of one section row: the section's start
 /// line right-aligned in a line-number column of the given
-/// width, then ` | `, the indent and the description.
-pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
+/// width, then ` | `, the fold marker (a fixed two-character
+/// field: `▶ `, `▼ `, or two spaces — see the module docs),
+/// the indent and the description.
+pub fn header_text(roots: &[Section], node: &Node, width: usize, marker: &str) -> String {
     let head_s = section_at(roots, &node.head);
     let target_s = section_at(roots, &node.target);
     let indent = "  ".repeat(node.depth - 1);
@@ -208,7 +216,11 @@ pub fn header_text(roots: &[Section], node: &Node, width: usize) -> String {
         .map(|(_, f)| f)
         .collect::<Vec<_>>()
         .join(" › ");
-    let mut line = format!("{:>width$} | {indent}{desc}", head_s.start_line, width = width);
+    let mut line = format!(
+        "{:>width$} | {marker}{indent}{desc}",
+        head_s.start_line,
+        width = width
+    );
     // Only a leading comment (from above the declaration) becomes
     // a header suffix; a docstring / inner-doc comment is the
     // section's own body content — it already renders as a body
@@ -275,12 +287,12 @@ fn fragment_spans(
 /// The styled spans of a section header row, over the row's
 /// full text (character offsets, the `Row::spans` convention).
 /// Only the description area can carry spans: the description
-/// starts at char `width + 3 + 2 * (depth - 1)` (the line
+/// starts at char `width + 3 + 2 + 2 * (depth - 1)` (the line
 /// number right-aligned in `width`, then `" | "`, then the
-/// indent), the
+/// two-character fold-marker field, then the indent), the
 /// fragments are laid out left to right joined by `" › "`
-/// (3 chars), and neither the gutter nor the `   // comment`
-/// suffix is ever spanned.
+/// (3 chars), and neither the gutter, the marker, nor the
+/// `   // comment` suffix is ever spanned.
 fn header_spans(
     roots: &[Section],
     node: &Node,
@@ -289,7 +301,7 @@ fn header_spans(
     hl: &FileHighlights,
 ) -> Vec<LineSpan> {
     let mut out: Vec<LineSpan> = Vec::new();
-    let mut cursor = width + 3 + 2 * (node.depth - 1);
+    let mut cursor = width + 3 + 2 + 2 * (node.depth - 1);
     for (section, fragment) in header_fragments(roots, node) {
         for (s, e, g) in fragment_spans(section, &fragment, source_lines, hl) {
             out.push((s + cursor, e + cursor, g));
@@ -433,44 +445,62 @@ pub enum RowKind {
     Section { head: Path, depth: usize },
     /// A source line shown under its expanded owning section.
     Body { line_no: usize, owner: Path },
-    /// A compressed root-level gap between two consecutive
-    /// top-level sections (see `root_gap_separator`). It has no
-    /// owner section and no line number: its text is empty, it
-    /// is selectable like any other non-header row, and the
-    /// fold keys (Enter / ← / →) are no-ops on it.
-    Separator,
+    /// A source line at the root level that belongs to no
+    /// top-level section (a gap line — blank or not — before,
+    /// between, or after the root sections). The root behaves
+    /// as a section that is always open, so in the default
+    /// (truthful) mode every such line is a row, numbered and
+    /// formatted like a body line; compact mode omits these
+    /// rows. It has no owner section: it is selectable like
+    /// any other non-header row, and the fold keys
+    /// (Enter / ← / →) are no-ops on it.
+    RootLine { line_no: usize },
 }
 
-/// Whether the root-level gap between two consecutive top-level
-/// nodes renders as one separator row: the gap is the lines
-/// strictly between the previous node's stored (head) range end
-/// and the next node's stored (head) range start, and a
-/// separator is inserted iff at least one of those lines is
-/// blank (empty or whitespace-only). Non-blank gap lines are
-/// never shown at root level — with or without a separator —
-/// so a gap of only non-blank lines gets no separator, and a
-/// mixed gap gets exactly one (for its blank lines).
-fn root_gap_separator(
-    roots: &[Section],
-    prev: &Node,
-    next: &Node,
+/// Render one numbered source-line row (a body line under an
+/// expanded section, or a root line): the line number
+/// right-aligned in a column of the given width, then ` | `,
+/// the blank fold-marker field, the indent, and the source
+/// text with tabs expanded — plus, when `highlights` is
+/// present, the line's styled spans rebased over the full row
+/// text (the gutter prefix is never styled).
+fn render_line_row(
+    line_no: usize,
+    width: usize,
+    indent: &str,
     source_lines: &[String],
-) -> bool {
-    let prev_s = section_at(roots, &prev.head);
-    let next_s = section_at(roots, &next.head);
-    if next_s.start_line <= prev_s.end_line.saturating_add(1) {
-        return false;
-    }
-    (prev_s.end_line + 1..next_s.start_line)
-        .any(|n| source_lines.get(n - 1).is_some_and(|l| l.trim().is_empty()))
+    highlights: Option<&FileHighlights>,
+) -> (String, Vec<LineSpan>) {
+    let raw = source_lines
+        .get(line_no - 1)
+        .map(String::as_str)
+        .unwrap_or("");
+    let prefix = format!("{:>width$} |   {indent}", line_no, width = width);
+    let prefix_chars = prefix.chars().count();
+    let (body, spans) = match highlights {
+        Some(hl) => {
+            let (body, spans) = expand_tabs_styled(raw, hl.line(line_no), prefix_chars);
+            // Re-base the body spans over the full row text
+            // (the prefix is never styled).
+            let spans = spans
+                .into_iter()
+                .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
+                .collect();
+            (body, spans)
+        }
+        None => (expand_tabs(raw, prefix_chars), Vec::new()),
+    };
+    (format!("{prefix}{body}"), spans)
 }
 
 /// Build the full visible-row list for the current fold state:
-/// the file header row, then each visible section's header row,
-/// with an expanded section's body lines and child rows
-/// interleaved in source order directly under it, and one blank
-/// separator row between consecutive top-level sections whose
-/// gap contains a blank line (see `root_gap_separator`).
+/// the file header row, then the root level — in the default
+/// (truthful) mode, every source line that belongs to no
+/// top-level section is a root line row, interleaved with the
+/// top-level sections' header rows in source order — then,
+/// under each expanded section, its body lines and child rows
+/// interleaved in source order. In compact mode the root line
+/// rows are omitted and the root level is sections only.
 ///
 /// The walk is iterative (explicit task stack): the display tree
 /// can be as deep as the section tree itself, and a recursive
@@ -482,13 +512,13 @@ pub fn visible_rows(
     source_lines: &[String],
     expanded: &HashSet<Path>,
 ) -> Vec<Row> {
-    visible_rows_hl(header, roots, nodes, source_lines, expanded, None)
+    build_rows(header, roots, nodes, source_lines, expanded, false, None)
 }
 
 /// `visible_rows` with Step 0.5 highlighting: when
-/// `highlights` is present, body rows carry styled spans
-/// over their text and section rows carry spans over
-/// their description area (see `Row::spans`); everything
+/// `highlights` is present, body and root line rows carry
+/// styled spans over their text and section rows carry spans
+/// over their description area (see `Row::spans`); everything
 /// else — the text itself included — is exactly as without.
 pub fn visible_rows_hl(
     header: &str,
@@ -496,6 +526,49 @@ pub fn visible_rows_hl(
     nodes: &[Node],
     source_lines: &[String],
     expanded: &HashSet<Path>,
+    highlights: Option<&FileHighlights>,
+) -> Vec<Row> {
+    build_rows(
+        header,
+        roots,
+        nodes,
+        source_lines,
+        expanded,
+        false,
+        highlights,
+    )
+}
+
+/// `visible_rows_hl` with the compact-mode switch: compact
+/// omits the root line rows (the root level is sections
+/// only); every other row is identical in both modes.
+pub fn visible_rows_mode(
+    header: &str,
+    roots: &[Section],
+    nodes: &[Node],
+    source_lines: &[String],
+    expanded: &HashSet<Path>,
+    compact: bool,
+    highlights: Option<&FileHighlights>,
+) -> Vec<Row> {
+    build_rows(
+        header,
+        roots,
+        nodes,
+        source_lines,
+        expanded,
+        compact,
+        highlights,
+    )
+}
+
+fn build_rows(
+    header: &str,
+    roots: &[Section],
+    nodes: &[Node],
+    source_lines: &[String],
+    expanded: &HashSet<Path>,
+    compact: bool,
     highlights: Option<&FileHighlights>,
 ) -> Vec<Row> {
     // Line-number column width: the digit count of the file's
@@ -512,36 +585,74 @@ pub fn visible_rows_hl(
     enum Task<'a> {
         Node(&'a Node),
         Body { line_no: usize, owner: &'a Node },
-        Separator,
+        RootLine(usize),
     }
-    // Top-level tasks in source order, with a separator task
-    // between two consecutive root nodes whose gap qualifies
-    // (root level only — separators are never inserted inside
-    // a section, where every line already renders as a body
-    // line when expanded). Pushed in reverse so the stack pops
-    // them in that order; a separator therefore lands after the
-    // previous root node's whole (possibly expanded) subtree
-    // and before the next root node's header row.
+    // Top-level tasks in source order. In compact mode they
+    // are the root nodes alone; in the default (truthful)
+    // mode, every source line covered by no top-level
+    // section's (head) range is a root line task, interleaved
+    // with the nodes by line number (a stable sort: a node's
+    // start line is covered by its own range, so it never
+    // ties with a root line, and overlapping sibling ranges
+    // keep their tree order). Pushed in reverse so the stack
+    // pops them in that order; a root node's whole (possibly
+    // expanded) subtree therefore lands before the root lines
+    // that follow its range.
     let mut top: Vec<Task> = Vec::new();
-    for (i, node) in nodes.iter().enumerate() {
-        if i > 0 && root_gap_separator(roots, &nodes[i - 1], node, source_lines) {
-            top.push(Task::Separator);
+    if compact {
+        top.extend(nodes.iter().map(Task::Node));
+    } else {
+        let mut covered = vec![false; source_lines.len() + 1];
+        for node in nodes {
+            let s = section_at(roots, &node.head);
+            let lo = s.start_line.max(1);
+            let hi = s.end_line.min(source_lines.len());
+            for slot in covered.iter_mut().take(hi + 1).skip(lo) {
+                *slot = true;
+            }
         }
-        top.push(Task::Node(node));
+        let mut events: Vec<(usize, Task)> = Vec::new();
+        for (n, &cov) in covered.iter().enumerate().skip(1) {
+            if !cov {
+                events.push((n, Task::RootLine(n)));
+            }
+        }
+        for node in nodes {
+            let s = section_at(roots, &node.head);
+            events.push((s.start_line, Task::Node(node)));
+        }
+        events.sort_by_key(|(line, _)| *line);
+        top = events.into_iter().map(|(_, t)| t).collect();
     }
     let mut stack: Vec<Task> = top.into_iter().rev().collect();
     while let Some(task) = stack.pop() {
         match task {
-            Task::Separator => {
+            Task::RootLine(n) => {
+                let (text, spans) = render_line_row(n, width, "", source_lines, highlights);
                 rows.push(Row {
-                    text: String::new(),
-                    kind: RowKind::Separator,
-                    spans: Vec::new(),
+                    text,
+                    kind: RowKind::RootLine { line_no: n },
+                    spans,
                 });
             }
             Task::Node(node) => {
+                // The fold marker: `▼ ` for an expanded
+                // section, `▶ ` for a collapsed one that
+                // expanding would change anything for, and
+                // plain spaces when it would reveal nothing
+                // (no children and no unclaimed body lines).
+                let own_lines = body_lines(roots, node, source_lines);
+                let foldable = !node.children.is_empty() || !own_lines.is_empty();
+                let is_expanded = expanded.contains(&node.head);
+                let marker = if !foldable {
+                    "  "
+                } else if is_expanded {
+                    "▼ "
+                } else {
+                    "▶ "
+                };
                 rows.push(Row {
-                    text: header_text(roots, node, width),
+                    text: header_text(roots, node, width, marker),
                     kind: RowKind::Section {
                         head: node.head.clone(),
                         depth: node.depth,
@@ -551,7 +662,7 @@ pub fn visible_rows_hl(
                         None => Vec::new(),
                     },
                 });
-                if !expanded.contains(&node.head) {
+                if !is_expanded {
                     continue;
                 }
                 // The section's own body lines and its child
@@ -565,7 +676,7 @@ pub fn visible_rows_hl(
                     Child(&'a Node),
                 }
                 let mut items: Vec<(usize, Item)> = Vec::new();
-                for n in body_lines(roots, node, source_lines) {
+                for n in own_lines {
                     items.push((n, Item::Body(n)));
                 }
                 for c in &node.children {
@@ -583,29 +694,13 @@ pub fn visible_rows_hl(
                 }
             }
             Task::Body { line_no: n, owner } => {
-                let raw = source_lines.get(n - 1).map(String::as_str).unwrap_or("");
-                // Gutter prefix: right-aligned number in the
-                // range column, ` | `, then the depth indent —
-                // the prefix width is where tab expansion starts
-                // counting.
+                // The indent is two spaces per the owning
+                // section's display depth (the prefix — number
+                // column, ` | `, blank marker field, indent —
+                // is where tab expansion starts counting).
                 let indent = "  ".repeat(owner.depth);
-                let prefix = format!("{:>width$} | {indent}", n, width = width);
-                let prefix_chars = prefix.chars().count();
-                let (body, spans) = match highlights {
-                    Some(hl) => {
-                        let (body, spans) =
-                            expand_tabs_styled(raw, hl.line(n), prefix_chars);
-                        // Re-base the body spans over the full
-                        // row text (the prefix is never styled).
-                        let spans = spans
-                            .into_iter()
-                            .map(|(s, e, g)| (s + prefix_chars, e + prefix_chars, g))
-                            .collect();
-                        (body, spans)
-                    }
-                    None => (expand_tabs(raw, prefix_chars), Vec::new()),
-                };
-                let text = format!("{prefix}{body}");
+                let (text, spans) =
+                    render_line_row(n, width, &indent, source_lines, highlights);
                 rows.push(Row {
                     text,
                     kind: RowKind::Body {
@@ -679,10 +774,15 @@ mod tests {
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         // The source has 7 lines, so the line-number column is
-        // 1 char wide: each header shows its start line only.
-        // Line 4 is a blank root-level gap line, so exactly one
-        // blank separator row sits between the two headers.
-        assert_eq!(texts, vec!["a.rs", "1 | fn a() {", "", "5 | struct S {"]);
+        // 1 char wide: each header shows its start line only,
+        // with a `▶ ` fold marker (both sections can expand).
+        // Line 4 belongs to no section, so it renders as a
+        // numbered root line row between the two headers.
+        assert_eq!(
+            texts,
+            vec!["a.rs", "1 | ▶ fn a() {", "4 |   ", "5 | ▶ struct S {"]
+        );
+        assert_eq!(rows[2].kind, RowKind::RootLine { line_no: 4 });
     }
 
     fn two_roots(a_end: usize, b_start: usize, b_end: usize) -> Vec<Section> {
@@ -696,84 +796,118 @@ mod tests {
         rows.iter().map(|r| r.text.as_str()).collect()
     }
 
-    fn separator_count(rows: &[Row]) -> usize {
-        rows.iter().filter(|r| r.kind == RowKind::Separator).count()
+    fn root_line_count(rows: &[Row]) -> usize {
+        rows.iter()
+            .filter(|r| matches!(r.kind, RowKind::RootLine { .. }))
+            .count()
     }
 
     #[test]
-    fn root_gap_of_one_blank_line_is_one_separator() {
-        // a spans 1-3, b spans 5-7: line 4 is blank.
+    fn root_gap_of_one_blank_line_is_that_line_numbered() {
+        // a spans 1-3, b spans 5-7: line 4 belongs to no
+        // section, so it renders as a numbered root line row
+        // between the two headers.
         let tree = two_roots(3, 5, 7);
         let src = lines("fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n");
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        // Exactly one separator, between the two headers — and
-        // none before the first or after the last root section.
         assert_eq!(
             texts(&rows),
-            vec!["a.rs", "1 | fn a() {", "", "5 | fn b() {"]
+            vec!["a.rs", "1 | ▶ fn a() {", "4 |   ", "5 | ▶ fn b() {"]
         );
-        assert_eq!(rows[2].kind, RowKind::Separator);
+        assert_eq!(rows[2].kind, RowKind::RootLine { line_no: 4 });
         assert!(rows[2].spans.is_empty());
     }
 
     #[test]
-    fn root_gap_of_many_blank_lines_is_still_one_separator() {
+    fn root_gap_of_many_blank_lines_is_every_line() {
         // a spans 1-3, b spans 8-10: lines 4-7 are all blank
-        // (one of them whitespace-only) — compressed to one row.
+        // (one of them whitespace-only) — the truthful root
+        // shows every one of them, numbered.
         let tree = two_roots(3, 8, 10);
         let src = lines("fn a() {\n    x();\n}\n\n   \n\n\nfn b() {\n    y();\n}\n");
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(separator_count(&rows), 1);
+        assert_eq!(root_line_count(&rows), 4);
         // 10 source lines → the line-number column is 2 wide.
+        // The whitespace-only line 5 keeps its source text.
         assert_eq!(
             texts(&rows),
-            vec!["a.rs", " 1 | fn a() {", "", " 8 | fn b() {"]
+            vec![
+                "a.rs",
+                " 1 | ▶ fn a() {",
+                " 4 |   ",
+                " 5 |      ",
+                " 6 |   ",
+                " 7 |   ",
+                " 8 | ▶ fn b() {"
+            ]
         );
     }
 
     #[test]
-    fn adjacent_root_sections_have_no_separator() {
+    fn adjacent_root_sections_have_no_root_lines() {
         // a spans 1-3, b starts at 4: no gap at all.
         let tree = two_roots(3, 4, 6);
         let src = lines("fn a() {\n    x();\n}\nfn b() {\n    y();\n}\n");
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(separator_count(&rows), 0);
-        assert_eq!(texts(&rows), vec!["a.rs", "1 | fn a() {", "4 | fn b() {"]);
+        assert_eq!(root_line_count(&rows), 0);
+        assert_eq!(
+            texts(&rows),
+            vec!["a.rs", "1 | ▶ fn a() {", "4 | ▶ fn b() {"]
+        );
     }
 
     #[test]
-    fn root_gap_rule_depends_only_on_blank_presence() {
-        // Mixed gap: line 4 is a non-blank unowned line, line 5
-        // is blank. The rule keys on blank presence alone, so
-        // there is exactly one separator — and the non-blank
-        // line itself is still never shown at root level.
+    fn root_gap_nonblank_lines_render_with_their_text() {
+        // A non-blank unowned line renders as a root line row
+        // with its text, exactly like a blank one — the
+        // truthful root shows every gap line.
         let tree = two_roots(3, 6, 8);
         let src = lines("fn a() {\n    x();\n}\nunowned();\n\nfn b() {\n    y();\n}\n");
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(separator_count(&rows), 1);
-        assert!(texts(&rows).iter().all(|t| !t.contains("unowned")));
-        // A gap with only non-blank lines gets no separator.
-        let tree = two_roots(3, 5, 7);
-        let src = lines("fn a() {\n    x();\n}\nunowned();\nfn b() {\n    y();\n}\n");
-        let nodes = build_tree(&tree);
-        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(separator_count(&rows), 0);
+        assert_eq!(
+            texts(&rows),
+            vec![
+                "a.rs",
+                "1 | ▶ fn a() {",
+                "4 |   unowned();",
+                "5 |   ",
+                "6 | ▶ fn b() {"
+            ]
+        );
     }
 
     #[test]
-    fn root_separator_present_collapsed_and_partially_expanded() {
+    fn root_lines_before_first_and_after_last_section() {
+        // The root is the whole file: leading blank lines
+        // before the only section and trailing ones after it
+        // are root line rows too.
+        let tree = vec![sec("fn", "fn a() {", 3, 5, vec![])];
+        let src = lines("\n\nfn a() {\n    x();\n}\n\n\n");
+        // `lines()` on a trailing newline yields 7 entries
+        // here (the final empty segment is not a line).
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(
+            texts(&rows),
+            vec!["a.rs", "1 |   ", "2 |   ", "3 | ▶ fn a() {", "6 |   ", "7 |   "]
+        );
+        assert_eq!(root_line_count(&rows), 4);
+    }
+
+    #[test]
+    fn root_line_present_collapsed_and_partially_expanded() {
         // Same two-root shape as the one-blank test; expanding
-        // the first root inserts its body lines above the
-        // separator, which stays between the two root subtrees.
+        // the first root inserts its body lines above the root
+        // line row, which stays between the two root subtrees.
         let tree = two_roots(3, 5, 7);
         let src = lines("fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n");
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(separator_count(&rows), 1);
+        assert_eq!(root_line_count(&rows), 1);
         let mut expanded = HashSet::new();
         expanded.insert(vec![0]);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
@@ -781,14 +915,123 @@ mod tests {
             texts(&rows),
             vec![
                 "a.rs",
-                "1 | fn a() {",
-                "2 |       x();",
-                "3 |   }",
-                "",
-                "5 | fn b() {"
+                "1 | ▼ fn a() {",
+                "2 |         x();",
+                "3 |     }",
+                "4 |   ",
+                "5 | ▶ fn b() {"
             ]
         );
-        assert_eq!(rows[4].kind, RowKind::Separator);
+        assert_eq!(rows[4].kind, RowKind::RootLine { line_no: 4 });
+    }
+
+    #[test]
+    fn compact_mode_omits_exactly_the_root_lines() {
+        // Compact mode is the truthful row list minus the
+        // root line rows — nothing else moves, at any fold
+        // state.
+        let tree = two_roots(3, 5, 7);
+        let src = lines("fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n");
+        let nodes = build_tree(&tree);
+        for expanded in [HashSet::new(), HashSet::from([vec![0]])] {
+            let truthful = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
+            let compact = visible_rows_mode(
+                "a.rs",
+                &tree,
+                &nodes,
+                &src,
+                &expanded,
+                true,
+                None,
+            );
+            assert_eq!(root_line_count(&compact), 0);
+            let filtered: Vec<&Row> = truthful
+                .iter()
+                .filter(|r| !matches!(r.kind, RowKind::RootLine { .. }))
+                .collect();
+            assert_eq!(compact.len(), filtered.len());
+            for (c, t) in compact.iter().zip(&filtered) {
+                assert_eq!(c.text, t.text);
+                assert_eq!(c.kind, t.kind);
+            }
+        }
+        // Collapsed and compact, the view is the pre-separator
+        // root: sections only.
+        let compact = visible_rows_mode(
+            "a.rs",
+            &tree,
+            &nodes,
+            &src,
+            &HashSet::new(),
+            true,
+            None,
+        );
+        assert_eq!(
+            texts(&compact),
+            vec!["a.rs", "1 | ▶ fn a() {", "5 | ▶ fn b() {"]
+        );
+    }
+
+    #[test]
+    fn root_line_carries_highlight_spans_like_a_body_line() {
+        // A non-blank root line is styled from the file's
+        // highlight parse, rebased past the gutter + blank
+        // marker field ("3 |   " is 6 chars).
+        let tree = two_roots(2, 4, 5);
+        let src = lines("fn a() {\n}\nlet s = \"hi\";\nfn b() {\n}\n");
+        let nodes = build_tree(&tree);
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
+        let row = rows
+            .iter()
+            .find(|r| r.kind == (RowKind::RootLine { line_no: 3 }))
+            .expect("line 3 is a root line row");
+        assert_eq!(row.text, "3 |   let s = \"hi\";");
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 6));
+        let str_span = row
+            .spans
+            .iter()
+            .find(|&&(_, _, g)| g == Group::String)
+            .expect("the string literal is styled");
+        let sliced: String = row
+            .text
+            .chars()
+            .skip(str_span.0)
+            .take(str_span.1 - str_span.0)
+            .collect();
+        assert_eq!(sliced, "\"hi\"");
+    }
+
+    #[test]
+    fn fold_markers_follow_foldability_and_state() {
+        // A multi-line comment section is a section like any
+        // other: it has unclaimed body lines, so it is
+        // foldable and carries the arrow.
+        let tree = vec![
+            sec("comment", "// note", 1, 3, vec![]),
+            sec("fn", "fn a() {}", 5, 5, vec![]),
+        ];
+        let src = lines("// note\n// more\n// end\n\nfn a() {}\n");
+        let nodes = build_tree(&tree);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        // The comment section is collapsed and foldable: ▶.
+        // The one-line fn reveals nothing when expanded (its
+        // only line is its declaration): no marker, plain
+        // spaces in the marker field.
+        assert_eq!(rows[1].text, "1 | ▶ // note");
+        assert_eq!(rows[3].text, "5 |   fn a() {}");
+        // Expanded, the comment section's marker flips to ▼
+        // and its body lines carry no marker (blank field).
+        let mut expanded = HashSet::new();
+        expanded.insert(vec![0]);
+        let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
+        assert_eq!(rows[1].text, "1 | ▼ // note");
+        let body: Vec<&str> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Body { .. }))
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(body, vec!["2 |     // more", "3 |     // end"]);
     }
 
     #[test]
@@ -806,22 +1049,24 @@ mod tests {
         expanded.insert(vec![0]);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        // Header (decl line 1 not repeated), child header at its
-        // decl line, then the section's own remaining lines 3,4,5
-        // as body lines (number right-aligned in the line-number
-        // column — width 1 for this 5-line source — ` | `, the
-        // body indent of two spaces per the owning section's
-        // depth, then the source line verbatim — including its
-        // own leading whitespace).
+        // Header (decl line 1 not repeated, `▼` for the
+        // expanded section), child header at its decl line
+        // (a one-line leaf: no marker), then the section's own
+        // remaining lines 3,4,5 as body lines (number
+        // right-aligned in the line-number column — width 1
+        // for this 5-line source — ` | `, the blank marker
+        // field, the body indent of two spaces per the owning
+        // section's depth, then the source line verbatim —
+        // including its own leading whitespace).
         assert_eq!(
             texts,
             vec![
                 "a.rs",
-                "1 | struct S {",
-                "2 |   f: i32,",
-                "3 |       g: i32,",
-                "4 |       h: i32,",
-                "5 |   }",
+                "1 | ▼ struct S {",
+                "2 |     f: i32,",
+                "3 |         g: i32,",
+                "4 |         h: i32,",
+                "5 |     }",
             ]
         );
     }
@@ -837,7 +1082,7 @@ mod tests {
         let nodes = build_tree(&tree);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(texts, vec!["a.rs", "1 | if x { › fn inner() {"]);
+        assert_eq!(texts, vec!["a.rs", "1 | ▶ if x { › fn inner() {"]);
         // The fold key is the chain head's path.
         match &rows[1].kind {
             RowKind::Section { head, depth } => {
@@ -853,7 +1098,8 @@ mod tests {
         // The width is the digit count of the file's total line
         // count (100 lines → width 3), not a function of the
         // visible sections' ranges: expanding the section does
-        // not re-pad its header row.
+        // not re-pad its header row (only the fold marker
+        // flips from ▶ to ▼).
         let tree = vec![sec(
             "fn",
             "fn big() {",
@@ -863,13 +1109,22 @@ mod tests {
         )];
         let src: Vec<String> = (0..100).map(|i| format!("line {}", i + 1)).collect();
         let nodes = build_tree(&tree);
+        // Lines 1-8 precede the section, so they are root line
+        // rows; find the header row by kind, not by index.
+        let header_row = |rows: &[Row]| {
+            rows.iter()
+                .find(|r| matches!(r.kind, RowKind::Section { .. }))
+                .expect("section row exists")
+                .text
+                .clone()
+        };
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(rows[1].text, "  9 | fn big() {");
+        assert_eq!(header_row(&rows), "  9 | ▶ fn big() {");
         let mut expanded = HashSet::new();
         expanded.insert(vec![0]);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
-        assert_eq!(rows[1].text, "  9 | fn big() {");
-        assert!(rows.iter().any(|r| r.text == " 99 |   fn inner() {"));
+        assert_eq!(header_row(&rows), "  9 | ▼ fn big() {");
+        assert!(rows.iter().any(|r| r.text == " 99 | ▶   fn inner() {"));
     }
 
     #[test]
@@ -977,20 +1232,20 @@ mod tests {
         assert_eq!(styled_texts, plain_texts);
         // The file header row never carries spans; the
         // section row now carries spans over its description
-        // area only ("1 | " is 4 chars, so every span
-        // starts at or after char 4).
+        // area only ("1 | ▶ " is 6 chars, so every span
+        // starts at or after char 6).
         assert!(styled[0].spans.is_empty());
         assert!(
             !styled[1].spans.is_empty(),
             "the fn greet() header is coloured: {:?}",
             styled[1].text
         );
-        assert!(styled[1].spans.iter().all(|&(s, _, _)| s >= 4));
+        assert!(styled[1].spans.iter().all(|&(s, _, _)| s >= 6));
         // The string literal's span slices exactly the
         // literal out of the row text, and no span reaches
-        // into the gutter prefix ("2 |   ", 6 chars).
+        // into the gutter prefix ("2 |     ", 8 chars).
         let row = &styled[2];
-        assert!(row.spans.iter().all(|&(s, _, _)| s >= 6));
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 8));
         let string_span = row
             .spans
             .iter()
@@ -1071,11 +1326,11 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "1 | pub fn greet() {");
-        // Description area starts after "1 | " (4 chars):
-        // the gutter is never spanned.
+        assert_eq!(row.text, "1 | ▶ pub fn greet() {");
+        // Description area starts after "1 | ▶ " (6 chars):
+        // the gutter and the fold marker are never spanned.
         assert!(!row.spans.is_empty());
-        assert!(row.spans.iter().all(|&(s, _, _)| s >= 4));
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 6));
         let kw = row
             .spans
             .iter()
@@ -1110,9 +1365,10 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &expanded, Some(&hl));
         let row = section_row(&rows, 2);
-        assert_eq!(row.text, "2 |   pub fn inner() {");
-        // Description area: width 1 + " | " + 2-space indent = 6.
-        assert!(row.spans.iter().all(|&(s, _, _)| s >= 6));
+        assert_eq!(row.text, "2 | ▶   pub fn inner() {");
+        // Description area: width 1 + " | " + 2-char marker
+        // field + 2-space indent = 8.
+        assert!(row.spans.iter().all(|&(s, _, _)| s >= 8));
         let kw = row
             .spans
             .iter()
@@ -1137,9 +1393,9 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        // Description area starts at char 4 ("1 | "); the
+        // Description area starts at char 6 ("1 | ▶ "); the
         // displayed fragment is SIG_LEN source chars + '…'.
-        let desc_start = 4;
+        let desc_start = 6;
         let ellipsis = desc_start + SIG_LEN;
         let chars: Vec<char> = row.text.chars().collect();
         assert_eq!(chars[ellipsis], '…');
@@ -1171,7 +1427,7 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "1 | if x { › fn inner() {");
+        assert_eq!(row.text, "1 | ▶ if x { › fn inner() {");
         // fragA coloured from the wrapper's line: `if` Keyword.
         let kw = row
             .spans
@@ -1215,10 +1471,10 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "1 | if x { › fn inner() {");
-        // fragA occupies chars 4..10 ("1 | " + "if x {").
+        assert_eq!(row.text, "1 | ▶ if x { › fn inner() {");
+        // fragA occupies chars 6..12 ("1 | ▶ " + "if x {").
         assert!(
-            row.spans.iter().all(|&(s, e, _)| e <= 4 || s >= 10),
+            row.spans.iter().all(|&(s, e, _)| e <= 6 || s >= 12),
             "fragA is plain: {:?}",
             row.spans
         );
@@ -1240,7 +1496,7 @@ mod tests {
         let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
         let rows = visible_rows_hl("a.rs", &tree, &nodes, &src, &HashSet::new(), Some(&hl));
         let row = section_row(&rows, 1);
-        assert_eq!(row.text, "1 | no such line anywhere");
+        assert_eq!(row.text, "1 | ▶ no such line anywhere");
         assert!(
             row.spans.is_empty(),
             "synthetic header is plain: {:?}",
@@ -1265,7 +1521,7 @@ mod tests {
         let row = section_row(&rows, 1);
         // Header text exactly as without members/highlighting:
         // members never appear; the comment suffix is present.
-        assert_eq!(row.text, "1 | fn greet() {   // Greets warmly.");
+        assert_eq!(row.text, "1 | ▶ fn greet() {   // Greets warmly.");
         // The description colours, and no span touches the
         // comment suffix.
         let suffix = row.text.find("   //").expect("comment suffix");
@@ -1293,7 +1549,7 @@ mod tests {
         let src = lines("class Item:\n    \"\"\"A line item.\"\"\"\n    id: int\n");
         let nodes = build_tree(&tree);
         let rows = visible_rows("x.py", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(rows[1].text, "1 | class Item:", "no docstring suffix: {:?}", rows[1].text);
+        assert_eq!(rows[1].text, "1 | ▶ class Item:", "no docstring suffix: {:?}", rows[1].text);
         let mut expanded = HashSet::new();
         expanded.insert(vec![0]);
         let rows = visible_rows("x.py", &tree, &nodes, &src, &expanded);
@@ -1308,7 +1564,7 @@ mod tests {
         let tree = vec![class];
         let nodes = build_tree(&tree);
         let rows = visible_rows("x.py", &tree, &nodes, &src, &HashSet::new());
-        assert_eq!(rows[1].text, "1 | class Item:   // A line item.");
+        assert_eq!(rows[1].text, "1 | ▶ class Item:   // A line item.");
     }
 
     #[test]
@@ -1319,9 +1575,11 @@ mod tests {
         let mut expanded = HashSet::new();
         expanded.insert(vec![0]);
         let rows = visible_rows("a.rs", &tree, &nodes, &src, &expanded);
-        // Prefix "2 |   " is 6 columns; a tab there goes to
-        // column 8, i.e. 2 spaces of expansion after the prefix.
-        let expected = format!("2 |   {}return;", " ".repeat(2));
+        // The prefix is 8 columns (number + ` | ` = 4, the
+        // blank marker field = 2, the depth indent = 2); a tab
+        // there goes to column 16, i.e. 8 spaces of expansion
+        // after the prefix.
+        let expected = format!("2 | {}{}{}return;", " ".repeat(2), " ".repeat(2), " ".repeat(8));
         assert_eq!(rows[2].text, expected);
     }
 }

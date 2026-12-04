@@ -6,6 +6,12 @@
 //!   rrg-view --dump <file>  print the collapsed view's rows as
 //!                           plain text and exit (the first frame,
 //!                           for parity checks against `rrg`)
+//!   rrg-view --compact <file>
+//!                           open (or dump, with `--dump`) in
+//!                           compact mode: the root line rows
+//!                           (lines belonging to no top-level
+//!                           section) are omitted; the `c` key
+//!                           toggles the mode live in the viewer
 //!   rrg-view --theme        print the effective highlight
 //!                           theme (and where it came from) and
 //!                           exit; see `docs/tui/THEME.md`
@@ -29,13 +35,23 @@ fn main() -> ExitCode {
         print!("{}", theme::format_listing(&loaded));
         return ExitCode::SUCCESS;
     }
-    let (dump, path) = match args.as_slice() {
-        [p] => (false, p.clone()),
-        [flag, p] if flag == "--dump" => (true, p.clone()),
-        _ => {
-            eprintln!("usage: rrg-view [--dump] <file>\n       rrg-view --theme");
-            return ExitCode::from(2);
+    let mut dump = false;
+    let mut compact = false;
+    let mut path: Option<String> = None;
+    for arg in &args {
+        match arg.as_str() {
+            "--dump" => dump = true,
+            "--compact" => compact = true,
+            _ if path.is_none() => path = Some(arg.clone()),
+            _ => {
+                eprintln!("usage: rrg-view [--dump] [--compact] <file>\n       rrg-view --theme");
+                return ExitCode::from(2);
+            }
         }
+    }
+    let Some(path) = path else {
+        eprintln!("usage: rrg-view [--dump] [--compact] <file>\n       rrg-view --theme");
+        return ExitCode::from(2);
     };
     // The theme is loaded once, here at startup, and
     // threaded into the viewer; `--dump` ignores it (its
@@ -53,7 +69,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let model = Model::with_theme(loaded, loaded_theme);
+    let model = Model::with_options(loaded, loaded_theme, compact);
     if dump {
         let mut out = String::new();
         for row in &model.rows {

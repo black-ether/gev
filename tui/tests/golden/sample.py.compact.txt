@@ -1,0 +1,12 @@
+../fixtures/python/sample.py
+ 1 | ▶ """Sample Python fixture for rrg tier-3 tests.
+ 4 | ▶ Covers imports, module constants, a class with methods, and a free
+ 8 | ▶ import os
+12 |   VERSION = "1.0.0"
+13 |   MAX_ITEMS = 100
+16 | ▶ class Parser:
+33 | ▶ def main():
+43 | ▶ if __name__ == "__main__":
+47 | ▶ def logged(fn):
+52 | ▶ def greet(name):
+58 | ▶ class Greeter:

@@ -170,26 +170,39 @@ the range format), and CLI byte-parity tests are retired in
 favour of TUI golden tests (`tui/tests/golden.rs`) that pin the
 TUI's own `--dump` format.
 
-A further TUI-only display rule (2026-12-04): root-level
-blank-gap separators. Body lines render only inside an expanded
-section, and the root level is not a section, so blank lines
-between top-level sections would otherwise never appear and
-the root view would jump straight from one section to the next.
-Instead, between two consecutive top-level sections, if the gap
-(the lines strictly between the previous section's end line and
-the next section's start line) contains at least one blank
-(empty or whitespace-only) line, the TUI shows exactly one blank
-separator row for the whole gap — compressed, never more than
-one per gap, and never before the first or after the last
-top-level section. Adjacent sections and gaps containing no
-blank line get no separator; non-blank gap lines are never shown
-at root level, with or without a separator. The separator row
-has no line number and no owner section: it is a normal
-navigable row for ↑/↓/selection, Enter/←/→ on it are no-ops,
-and it appears in `--dump` as a blank line, since `--dump`
-mirrors the view. Sub-level body lines (including blanks) are
-unchanged. This is TUI-only: the CLI's output, the library, and
-the section tree do not change.
+A further TUI-only display rule (2026-12-04, revised the same
+day): the root level is truthful to the source. Body lines
+render only inside an expanded section, and the root level is
+not a section, so lines outside every top-level section —
+blank or not, before the first section, between sections, or
+after the last one — would otherwise never appear. Instead the
+root behaves as a section that is always open: by default
+every such line is a root line row in the body-line format
+(`{num} | {text}`, numbered, with highlight spans like a body
+line). The root view therefore shows the whole file's line
+numbers with no gaps. The earlier design — one unnumbered
+blank separator row per root gap containing a blank line — was
+tried and superseded by Jojo's truthful-root design (an
+unnumbered blank reads as decoration, not as a line). The
+pre-separator compact root (sections only, no gap rows at all)
+remains available as the `--compact` startup flag and the live
+`c` key toggle; `--dump` respects the mode. Compact affects
+only root line rows; sub-level body lines are identical in both
+modes. Root line rows have no owner section: they are normal
+navigable rows for ↑/↓/selection, and Enter/←/→ on them are
+no-ops.
+
+Section header rows also carry a fold marker in a fixed
+two-character field immediately after the gutter (after
+`{num} | `, before the depth indent): `▶` when the section is
+foldable (expanding it would reveal child sections or body
+lines) and collapsed, `▼` when expanded; a section that
+expansion adds nothing for keeps plain spaces. Body rows and
+root line rows carry the blank field, so every row's text
+starts in the same column. The marker is display text (it
+appears in `--dump` and the goldens); header colour spans are
+offset past it. All of this is TUI-only: the CLI's output, the
+library, and the section tree do not change.
 
 ## Later steps (not this plan)
 

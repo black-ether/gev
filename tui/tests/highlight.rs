@@ -325,8 +325,10 @@ fn comment_section_title_is_coloured_comment() {
         .find(|r| matches!(r.kind, RowKind::Section { .. }) && r.text.contains("Floating"))
         .expect("comment section header row exists");
     // 8 source lines → line-number column width 1, so the
-    // description area starts at char 4 ("4 | ").
-    assert_eq!(row.text, "4 | // Floating comment line one.");
+    // description area starts at char 6 ("4 | ▶ ": the
+    // gutter plus the fold-marker field — the comment
+    // section spans two lines, so it is foldable).
+    assert_eq!(row.text, "4 | ▶ // Floating comment line one.");
     assert!(!row.spans.is_empty(), "comment title is coloured");
     assert!(
         row.spans.iter().all(|&(_, _, g)| g == Group::Comment),
@@ -335,7 +337,7 @@ fn comment_section_title_is_coloured_comment() {
     );
     // Every span lies inside the description area, and together
     // they cover the whole title text.
-    let desc_start = 4;
+    let desc_start = 6;
     let text_len = row.text.chars().count();
     assert!(row
         .spans

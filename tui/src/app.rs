@@ -63,6 +63,12 @@ pub struct Model {
     pub theme_invalid: bool,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
+    /// Compact mode: the root line rows (source lines that
+    /// belong to no top-level section) are omitted, so the
+    /// root level is sections only. Sub-level body lines are
+    /// unaffected. Set at startup by `--compact`, toggled
+    /// live by the `c` key.
+    pub compact: bool,
     /// The current visible rows (rebuilt whenever fold state
     /// changes — the single source of truth is tree + fold state).
     pub rows: Vec<Row>,
@@ -90,6 +96,16 @@ impl Model {
     }
 
     pub fn with_theme(loaded: outline::Loaded, loaded_theme: LoadedTheme) -> Model {
+        Model::with_options(loaded, loaded_theme, false)
+    }
+
+    /// `with_theme` plus the initial compact mode (the
+    /// `--compact` startup flag; the `c` key toggles it live).
+    pub fn with_options(
+        loaded: outline::Loaded,
+        loaded_theme: LoadedTheme,
+        compact: bool,
+    ) -> Model {
         let outline::Loaded {
             outline,
             lines,
@@ -113,12 +129,13 @@ impl Model {
         // row builder only reads the finished spans, so
         // scrolling and folding never re-highlight.
         let highlights = highlight::highlight(&outline.lang, &lines);
-        let rows = model::visible_rows_hl(
+        let rows = model::visible_rows_mode(
             &header,
             &outline.sections,
             &nodes,
             &lines,
             &expanded,
+            compact,
             highlights.as_ref(),
         );
         let selected = if rows.len() > 1 { 1 } else { 0 };
@@ -131,6 +148,7 @@ impl Model {
             theme,
             theme_invalid,
             expanded,
+            compact,
             rows,
             selected,
             scroll: 0,
@@ -151,12 +169,13 @@ impl Model {
     }
 
     fn rebuild(&mut self) {
-        self.rows = model::visible_rows_hl(
+        self.rows = model::visible_rows_mode(
             &self.header,
             &self.outline.sections,
             &self.nodes,
             &self.lines,
             &self.expanded,
+            self.compact,
             self.highlights.as_ref(),
         );
         if self.selected >= self.rows.len() {
@@ -238,6 +257,22 @@ impl Model {
         self.rebuild();
     }
 
+    /// `c`: flip compact mode (root line rows shown or
+    /// omitted). The selection stays on the same logical row
+    /// where possible — the same anchor-and-relocate the
+    /// fold rebuilds use; when the selected row itself is a
+    /// root line row that compact mode removes, the selection
+    /// stays at its (clamped) index.
+    fn toggle_compact(&mut self) {
+        let anchor = self.rows[self.selected].kind.clone();
+        self.compact = !self.compact;
+        self.rebuild();
+        if let Some(i) = self.rows.iter().position(|r| r.kind == anchor) {
+            self.selected = i;
+        }
+        self.ensure_selected_visible();
+    }
+
     fn expand_selected(&mut self) {
         if let RowKind::Section { head, .. } = &self.rows[self.selected].kind {
             let head = head.clone();
@@ -271,8 +306,8 @@ impl Model {
             // A body line's section is the section that
             // directly owns the line.
             RowKind::Body { owner, .. } => owner.clone(),
-            // A separator row has no owner section: → is a no-op.
-            RowKind::Separator => return,
+            // A root line row has no owner section: → is a no-op.
+            RowKind::RootLine { .. } => return,
             RowKind::FileHeader => return,
         };
         let Some(node) = find_node(&self.nodes, &target) else {
@@ -342,8 +377,8 @@ impl Model {
                     }
                 }
             }
-            // A separator row has no owner section: ← is a no-op.
-            RowKind::Separator => {}
+            // A root line row has no owner section: ← is a no-op.
+            RowKind::RootLine { .. } => {}
             RowKind::FileHeader => {}
         }
     }
@@ -359,6 +394,7 @@ impl Model {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return true
             }
+            KeyCode::Char('c') => self.toggle_compact(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.page(-1),
@@ -721,8 +757,8 @@ mod tests {
         assert!(model.rows[1..]
             .iter()
             .all(|r| matches!(r.kind, RowKind::Section { .. })));
-        assert_eq!(model.rows[1].text, "1 | fn a() {");
-        assert_eq!(model.rows[2].text, "1 | fn a() {");
+        assert_eq!(model.rows[1].text, "1 | ▶ fn a() {");
+        assert_eq!(model.rows[2].text, "1 | ▶ fn a() {");
     }
 
     // ----- arrow-key folding: ← / → from any row -----
@@ -935,8 +971,9 @@ mod tests {
     }
 
     /// Two top-level sections with a one-blank-line gap
-    /// (line 4) between them: the root view is header, a's
-    /// title, a separator row, b's title.
+    /// (line 4) between them: the truthful root view is
+    /// header, a's title, the numbered line-4 root row, b's
+    /// title.
     fn two_root_model() -> Model {
         let src = "fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n";
         let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
@@ -960,22 +997,22 @@ mod tests {
     }
 
     #[test]
-    fn separator_row_is_navigable_and_fold_keys_are_noops_on_it() {
+    fn root_line_row_is_navigable_and_fold_keys_are_noops_on_it() {
         let mut m = two_root_model();
-        let sep = m
+        let gap = m
             .rows
             .iter()
-            .position(|r| r.kind == RowKind::Separator)
-            .expect("root gap renders a separator row");
-        assert_eq!(m.rows[sep].text, "");
+            .position(|r| r.kind == (RowKind::RootLine { line_no: 4 }))
+            .expect("root gap renders a numbered root line row");
+        assert_eq!(m.rows[gap].text, "4 |   ");
         // ↑/↓ land on it like any other row.
-        m.selected = sep - 1;
+        m.selected = gap - 1;
         press(&mut m, KeyCode::Down);
-        assert_eq!(m.selected, sep);
+        assert_eq!(m.selected, gap);
         press(&mut m, KeyCode::Down);
-        assert_eq!(m.selected, sep + 1);
+        assert_eq!(m.selected, gap + 1);
         press(&mut m, KeyCode::Up);
-        assert_eq!(m.selected, sep);
+        assert_eq!(m.selected, gap);
         // Enter / → / ← on the owner-less row: no panic, no
         // fold change, selection stays put.
         let rows_before = m.rows.len();
@@ -983,9 +1020,51 @@ mod tests {
             press(&mut m, code);
             assert!(m.expanded.is_empty(), "{code:?} must not fold anything");
             assert_eq!(m.rows.len(), rows_before);
-            assert_eq!(m.selected, sep);
-            assert_eq!(m.rows[m.selected].kind, RowKind::Separator);
+            assert_eq!(m.selected, gap);
+            assert_eq!(m.rows[m.selected].kind, RowKind::RootLine { line_no: 4 });
         }
+    }
+
+    #[test]
+    fn c_toggles_compact_mode_and_keeps_selection_on_its_row() {
+        let mut m = two_root_model();
+        assert!(!m.compact);
+        // Rows: header, a, root line 4, b.
+        assert_eq!(m.rows.len(), 4);
+        // Select b's title, then toggle: the root line row
+        // vanishes and the selection follows b's row.
+        select_section(&mut m, &[1]);
+        press(&mut m, KeyCode::Char('c'));
+        assert!(m.compact);
+        assert_eq!(m.rows.len(), 3);
+        assert!(
+            m.rows
+                .iter()
+                .all(|r| !matches!(r.kind, RowKind::RootLine { .. }))
+        );
+        assert_eq!(selected_section_head(&m), Some(vec![1]));
+        // Toggling back restores the truthful root, selection
+        // still on b.
+        press(&mut m, KeyCode::Char('c'));
+        assert!(!m.compact);
+        assert_eq!(m.rows.len(), 4);
+        assert_eq!(selected_section_head(&m), Some(vec![1]));
+    }
+
+    #[test]
+    fn c_on_a_root_line_row_that_compact_removes_does_not_panic() {
+        let mut m = two_root_model();
+        m.selected = m
+            .rows
+            .iter()
+            .position(|r| matches!(r.kind, RowKind::RootLine { .. }))
+            .expect("root line row exists");
+        press(&mut m, KeyCode::Char('c'));
+        assert!(m.compact);
+        // The anchored row is gone; the selection stays in
+        // bounds on some other row.
+        assert!(m.selected < m.rows.len());
+        assert!(!matches!(m.rows[m.selected].kind, RowKind::RootLine { .. }));
     }
 
     #[test]
