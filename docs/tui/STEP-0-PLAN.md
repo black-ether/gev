@@ -603,3 +603,106 @@ lines, and an empty line is crossed, never a stop.
   comments 8, edit 14, edit-live 11, edit-renumber 13,
   create 25, edit-wrap 19, clip-marker 13, edit-select
   23).
+
+## Addendum — 2026-12-04: Editing fine-tuning, item 3 — mouse support as built
+
+Edit mode gains the mouse (Jojo's editing fine-tuning,
+item 3), lifting Step 1's "mouse ignored while editing"
+rule. View-mode mouse behaviour is unchanged, and the
+same handling serves a Step 2 create session (its
+whole-file buffer is the edit block). Crossterm mouse
+capture was already enabled app-wide; what is new is
+the edit-mode handling of press / drag / release.
+
+- **Cell→position mapping.** `EditState::
+  position_at_display` is the inverse of the render
+  mapping, in the same coordinates the cursor mapping
+  returns (prefix chars + segment offset): the
+  gutter/indent prefix is accounted for (a cell inside
+  it lands on the segment's start), tab expansion (a
+  cell inside a tab's expansion lands just past the
+  tab — the established `expanded_pos_to_char` rule),
+  and wrap segmentation (a continuation row maps into
+  the same logical line at its segment's offset). A
+  cell past a line's last character clamps to that
+  line's end; a row below the block's last display row
+  clamps to the buffer's end position. Every char
+  position round-trips through the mapping (pinned by
+  test).
+- **Press.** A left press inside the edit block places
+  the cursor at the mapped position, collapsing any
+  selection. Presses on the file-header row, the status
+  line, rows outside the block (the surrounding outline
+  stays inert — edit mode never folds), or outside the
+  viewport are ignored; a press in blank viewport space
+  below the last model row lands on the buffer's end.
+  While a discard/reload confirmation is pending, the
+  mouse is ignored entirely, as the keyboard is
+  swallowed by the prompt. Drag state is cleared by
+  anything that ends or refreshes the session (exit,
+  reload, save), so a stale drag can never act on a
+  buffer it did not start in.
+- **Drag.** The press position is the anchor; the
+  active end follows the pointer through item 1's
+  selection overlay, across lines and wrap boundaries.
+  A drag that strays over surrounding outline rows
+  clamps to the nearest block row. **Edge auto-scroll
+  is event-driven, one display row per drag event**:
+  an event reported above the viewport scrolls up one
+  row and targets the first visible row; one reported
+  below the viewport (including over the status line)
+  scrolls down one row and targets the last visible
+  row. There is no timer — a pointer held still at the
+  edge does not keep scrolling. The release ends the
+  drag; a drag event with no press behind it is a
+  no-op.
+- **Double-click.** A second press on the same cell
+  within ~350 ms (edit mode keeps its own cell-keyed
+  click record; view mode's row-keyed one is separate)
+  selects the maximal same-class run on the clicked
+  line — the item 2 classes (Word / Punct / Space)
+  applied line-locally, so a word, a punctuation run,
+  and a whitespace run each select as one run. (The
+  word *targets* walk across lines; a double-click
+  selects what is under the pointer on its line.)
+  Dragging after a double-click extends word-wise from
+  that run. Typing over a mouse-made selection replaces
+  it, as over any selection.
+- **Wheel.** Unchanged from Step 1: it scrolls the
+  viewport by three display rows in both modes, and in
+  edit mode it moves neither the cursor nor the
+  selection (now pinned by a test).
+- **Dirty/version.** Mouse gestures are selection
+  state, exactly like Shift+arrow movement: no dirty
+  flag, no version bump, no re-highlight.
+- **Found on the way (pre-existing, fixed here).** The
+  wrap segment renderer in `tui/src/model.rs` formed
+  its rebased span/selection tuples eagerly, so a span
+  lying entirely before a later wrap segment subtracted
+  past zero — a panic in debug builds, silently wrapped
+  arithmetic in release. The offsets are now computed
+  only for a non-empty clamped range. The new
+  wrap-drag test (a highlighted line whose first span
+  ends before the second segment) is its regression
+  cover.
+- **Bars.** TUI suite 188/188 (175 existing + 13 new:
+  the mapping on plain, tabbed and wrapped lines incl.
+  the round-trip over every char position; run
+  selection for word/punct/space; app-level click-place
+  + collapse + byte-exact save, off-block/status/below-
+  content presses, drag across lines and across a wrap
+  boundary, release ending the drag, double-click word
+  and punct-run selection, wheel scrolling without
+  cursor movement, edge auto-scroll in both directions,
+  and a create-session click). Main package 233/233,
+  golden fixtures byte-unchanged. New PTY smoke
+  `pty_edit_mouse_smoke.py`: 19/19 — real SGR mouse
+  sequences click into a line (pyte cursor on the exact
+  display column, typing lands there), drag-select
+  (reversed cells on exactly the range), double-click a
+  word (reversed cells on exactly the word), Ctrl+S
+  byte-exact. All pre-existing PTY smokes re-run green
+  at their established counts (truthful/compact 14,
+  arrow 13, comments 8, edit 14, edit-live 11,
+  edit-renumber 13, create 25, edit-wrap 19,
+  clip-marker 13, edit-select 23, edit-word 23).

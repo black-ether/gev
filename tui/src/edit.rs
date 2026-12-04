@@ -36,6 +36,17 @@
 //! to the word-left target (or the selection, when one is
 //! active). Word movement is selection movement: it never
 //! dirties the buffer or bumps the version.
+//!
+//! Item 3 adds mouse support in edit mode: a click places
+//! the cursor through the inverse of the render mapping
+//! (`position_at_display` — gutter, tab expansion and
+//! wrap segmentation accounted for), a drag extends the
+//! selection from the press anchor, and a double-click
+//! selects the maximal same-class run on the clicked line
+//! (`run_range_at` — the item 2 classes, applied
+//! line-locally). Mouse gestures are selection state,
+//! exactly like the Shift+arrow ones: they never dirty
+//! the buffer or bump the version.
 
 use std::time::{Duration, Instant};
 
@@ -223,6 +234,98 @@ impl EditState {
 
     pub fn has_selection(&self) -> bool {
         self.selection_range().is_some()
+    }
+
+    /// Clamp a (buffer line, CHAR column) position to the
+    /// buffer: the line into range, the column to that
+    /// line's char length.
+    fn clamp_pos(&self, pos: (usize, usize)) -> (usize, usize) {
+        if self.lines.is_empty() {
+            return (0, 0);
+        }
+        let line = pos.0.min(self.lines.len() - 1);
+        (line, pos.1.min(self.char_len(line)))
+    }
+
+    /// The buffer's end position: the last line's end.
+    pub fn buffer_end(&self) -> (usize, usize) {
+        if self.lines.is_empty() {
+            return (0, 0);
+        }
+        let last = self.lines.len() - 1;
+        (last, self.char_len(last))
+    }
+
+    /// Mouse press (item 3): place the cursor at `pos`,
+    /// collapsing any selection (the anchor clears). Pure
+    /// cursor movement — no dirty, no version bump.
+    pub fn mouse_place(&mut self, pos: (usize, usize)) {
+        self.anchor = None;
+        let pos = self.clamp_pos(pos);
+        self.cursor_line = pos.0;
+        self.cursor_col = pos.1;
+    }
+
+    /// Mouse drag (item 3): pin the selection's fixed end
+    /// at `anchor` and move the active end (the cursor) to
+    /// `pos`. Pure selection movement.
+    pub fn mouse_extend(&mut self, anchor: (usize, usize), pos: (usize, usize)) {
+        self.anchor = Some(self.clamp_pos(anchor));
+        let pos = self.clamp_pos(pos);
+        self.cursor_line = pos.0;
+        self.cursor_col = pos.1;
+    }
+
+    /// The maximal run of one character class (the item 2
+    /// classes: Word / Punct / Space) on the LINE of `pos`
+    /// that contains the character at `pos` — or, when
+    /// `pos` sits at the line's end, the character just
+    /// before it. Line-local by design: a double-click
+    /// selects what is under the pointer on that line,
+    /// even though the word *targets* walk across lines.
+    /// `None` on an empty line.
+    pub fn run_range_at(&self, pos: (usize, usize)) -> Option<((usize, usize), (usize, usize))> {
+        let (line, col) = self.clamp_pos(pos);
+        let chars: Vec<char> = self.lines[line].text.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let idx = if col < chars.len() {
+            col
+        } else {
+            chars.len() - 1
+        };
+        let class = char_class(chars[idx]);
+        let mut start = idx;
+        while start > 0 && char_class(chars[start - 1]) == class {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && char_class(chars[end]) == class {
+            end += 1;
+        }
+        Some(((line, start), (line, end)))
+    }
+
+    /// Double-click (item 3): select the run at `pos`
+    /// (see `run_range_at`) — the anchor lands on the
+    /// run's start, the cursor on its end. On an empty
+    /// line there is nothing to select: the cursor is
+    /// simply placed. Returns the selected range.
+    pub fn select_run_at(
+        &mut self,
+        pos: (usize, usize),
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let range = self.run_range_at(pos);
+        match range {
+            Some((start, end)) => {
+                self.anchor = Some(start);
+                self.cursor_line = end.0;
+                self.cursor_col = end.1;
+            }
+            None => self.mouse_place(pos),
+        }
+        range
     }
 
     /// Pin the anchor at the cursor if none is set (the
@@ -940,6 +1043,47 @@ impl EditState {
     /// the row renderer counts them).
     pub fn cursor_display_col(&self, width: usize) -> usize {
         self.cursor_display_pos(width).1
+    }
+
+    /// The inverse of the render mapping (item 3): the
+    /// buffer position a screen cell maps to.
+    /// `display_row` is the row's offset within the
+    /// rendered buffer block (wrap segments counted, as
+    /// `cursor_display_pos` counts them); `display_col` is
+    /// the cell's column within that row, in the same
+    /// coordinates `cursor_display_pos` returns (prefix
+    /// chars + segment offset). The mapping accounts for
+    /// the gutter/indent prefix (a cell inside it lands on
+    /// the segment's start), tab expansion (a cell inside
+    /// a tab's expansion lands just past the tab — the
+    /// `expanded_pos_to_char` rule), and wrap segmentation
+    /// (a continuation row maps into the same logical line
+    /// at its segment's offset). A cell past a line's last
+    /// character clamps to that line's end; a
+    /// `display_row` below the block's last display row
+    /// clamps to the buffer's end position.
+    pub fn position_at_display(
+        &self,
+        width: usize,
+        display_row: usize,
+        display_col: usize,
+    ) -> (usize, usize) {
+        let mut acc = 0usize;
+        for i in 0..self.lines.len() {
+            let segments = self.line_segments(i, width);
+            if display_row < acc + segments.len() {
+                let (start, end) = segments[display_row - acc];
+                let prefix = self.prefix_chars(i, width);
+                let within = display_col
+                    .saturating_sub(prefix)
+                    .min(end.saturating_sub(start));
+                let expanded = start + within;
+                let col = expanded_pos_to_char(&self.lines[i].text, prefix, expanded);
+                return (i, col);
+            }
+            acc += segments.len();
+        }
+        self.buffer_end()
     }
 }
 
@@ -1916,6 +2060,123 @@ mod tests {
         assert_eq!(rows[0].reversed, Some((6 + 5, 6 + 10)));
         assert_eq!(rows[1].reversed, Some((6, 6 + 10)));
         assert_eq!(rows[2].reversed, Some((6, 6 + 2)));
+    }
+
+    // ----- Editing fine-tuning, item 3: mouse support -----
+
+    #[test]
+    fn mouse_position_maps_a_plain_line_and_clamps_past_its_end() {
+        // No wrap layout: one segment per line; the prefix
+        // is 6 chars (gutter 1), so display col 6 + n is
+        // char n of the line.
+        let e = buf(&[("abc", Ending::Lf), ("de", Ending::Lf)], None);
+        assert_eq!(e.position_at_display(1, 0, 6), (0, 0));
+        assert_eq!(e.position_at_display(1, 0, 8), (0, 2));
+        // Past the last character: clamps to the line end.
+        assert_eq!(e.position_at_display(1, 0, 100), (0, 3));
+        // Inside the gutter: the line's start. (Line 1's
+        // prefix is 8 chars — the body indent adds two —
+        // so col 8 is its first text cell, col 9 the next.)
+        assert_eq!(e.position_at_display(1, 1, 2), (1, 0));
+        assert_eq!(e.position_at_display(1, 1, 8), (1, 0));
+        assert_eq!(e.position_at_display(1, 1, 9), (1, 1));
+        // Below the last display row: the buffer's end.
+        assert_eq!(e.position_at_display(1, 99, 6), (1, 2));
+        assert_eq!(e.buffer_end(), (1, 2));
+    }
+
+    #[test]
+    fn mouse_position_maps_through_tab_expansion() {
+        // The tab starts at display column 6, so it
+        // expands to 2 spaces (next 8-stop is 8): the
+        // expanded text is "  ab". A cell inside the tab's
+        // expansion lands just past the tab (char 1, the
+        // `expanded_pos_to_char` rule).
+        let e = buf(&[("\tab", Ending::Lf)], None);
+        assert_eq!(e.position_at_display(1, 0, 6), (0, 0));
+        assert_eq!(e.position_at_display(1, 0, 7), (0, 1));
+        assert_eq!(e.position_at_display(1, 0, 8), (0, 1)); // the 'a' cell: before it
+        assert_eq!(e.position_at_display(1, 0, 9), (0, 2));
+        assert_eq!(e.position_at_display(1, 0, 50), (0, 3)); // past the end clamps
+    }
+
+    #[test]
+    fn mouse_position_maps_wrapped_segments_into_the_same_line() {
+        // 25-char line, segments 10/10/5 (wrap_buf's
+        // layout), prefix 6: a cell on a continuation row
+        // maps into the same logical line at the segment's
+        // offset.
+        let e = wrap_buf(&["abcdefghijklmnopqrstuvwxy"], 16);
+        assert_eq!(e.position_at_display(1, 0, 6 + 7), (0, 7));
+        assert_eq!(e.position_at_display(1, 1, 6 + 3), (0, 13));
+        assert_eq!(e.position_at_display(1, 2, 6 + 5), (0, 25));
+        // The blank gutter of a continuation row maps to
+        // that segment's start.
+        assert_eq!(e.position_at_display(1, 1, 2), (0, 10));
+        assert_eq!(e.position_at_display(1, 2, 0), (0, 20));
+        // Past the last segment's end clamps to the line end.
+        assert_eq!(e.position_at_display(1, 2, 100), (0, 25));
+        // Below the block: the buffer's end.
+        assert_eq!(e.position_at_display(1, 9, 6), (0, 25));
+        // Round-trip: every char position's display cell
+        // maps back to that same position.
+        let mut e = e;
+        for col in 0..=25usize {
+            e.cursor_col = col;
+            let (row, display_col) = e.cursor_display_pos(1);
+            assert_eq!(
+                e.position_at_display(1, row, display_col),
+                (0, col),
+                "col {col} round-trips through the mouse mapping"
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_place_and_extend_drive_the_selection_without_dirtying() {
+        let mut e = buf(
+            &[("abc", Ending::Lf), ("def", Ending::Lf)],
+            None,
+        );
+        // A press places the cursor and collapses.
+        e.mouse_place((0, 1));
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 1));
+        assert!(!e.has_selection());
+        // A drag pins the anchor at the press position and
+        // follows with the active end, across lines.
+        e.mouse_extend((0, 1), (1, 2));
+        assert_eq!(e.selection_range(), Some(((0, 1), (1, 2))));
+        // Dragging back across the anchor flips the range.
+        e.mouse_extend((0, 1), (0, 0));
+        assert_eq!(e.selection_range(), Some(((0, 0), (0, 1))));
+        // Out-of-range positions clamp to the buffer.
+        e.mouse_place((9, 99));
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 3));
+        assert!(!e.has_selection());
+        assert!(!e.dirty, "mouse gestures are selection state");
+        assert_eq!(e.version, 0);
+    }
+
+    #[test]
+    fn double_click_run_selection_covers_word_punct_and_space_runs() {
+        let mut e = buf(&[("foo  bar.qux", Ending::Lf)], None);
+        // A word: any cell of `bar` selects exactly `bar`.
+        assert_eq!(e.select_run_at((0, 6)), Some(((0, 5), (0, 8))));
+        assert_eq!(e.selection_range(), Some(((0, 5), (0, 8))));
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 8));
+        // The punctuation run between the words.
+        assert_eq!(e.select_run_at((0, 8)), Some(((0, 8), (0, 9))));
+        // The whitespace run is a run too (the class rules).
+        assert_eq!(e.select_run_at((0, 4)), Some(((0, 3), (0, 5))));
+        // At the line's end, the run of the char before it.
+        assert_eq!(e.select_run_at((0, 12)), Some(((0, 9), (0, 12))));
+        // An empty line has no run: the cursor just lands.
+        let mut e = buf(&[("", Ending::Lf), ("x", Ending::Lf)], None);
+        assert_eq!(e.select_run_at((0, 0)), None);
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 0));
+        assert!(!e.has_selection());
+        assert!(!e.dirty);
+        assert_eq!(e.version, 0);
     }
 
     // ----- Editing fine-tuning, item 2: word operations -----

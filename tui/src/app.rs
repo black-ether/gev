@@ -43,6 +43,19 @@ use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
 use crate::theme::{LoadedTheme, Theme};
 
+/// An in-progress edit-mode mouse drag (item 3): the
+/// press position is the selection's fixed end, and the
+/// active end follows the pointer. When the gesture began
+/// as a double-click, `word` holds the run it selected:
+/// dragging then extends word-wise from that run (the
+/// fixed end flips to whichever edge of the run the
+/// pointer is extending away from).
+#[derive(Debug, Clone, Copy)]
+struct EditDrag {
+    anchor: (usize, usize),
+    word: Option<((usize, usize), (usize, usize))>,
+}
+
 /// The interactive state (the Elm "model").
 pub struct Model {
     /// The file's path (a clone of `outline.path`), kept
@@ -132,6 +145,20 @@ pub struct Model {
     /// double-click as a single click (Step 0 has no distinct
     /// double-click action).
     last_click: Option<(Instant, usize)>,
+    /// Last edit-mode left press (time, terminal column,
+    /// terminal row), for double-click detection in edit
+    /// mode (item 3: a second press on the SAME CELL within
+    /// ~350 ms selects the run under the pointer). Kept
+    /// separate from `last_click`: view mode keys its
+    /// debounce on the row index, edit mode on the cell.
+    last_edit_click: Option<(Instant, u16, u16)>,
+    /// The in-progress edit-mode drag, if any (item 3).
+    /// Set by a press inside the edit block, followed by
+    /// Drag events, cleared by the button's release — and
+    /// by anything that ends or refreshes the edit session
+    /// (exit, reload, save), so a stale drag can never act
+    /// on a buffer it did not start in.
+    edit_drag: Option<EditDrag>,
 }
 
 impl Model {
@@ -215,6 +242,8 @@ impl Model {
             area: Rect::default(),
             term_size: (0, 0),
             last_click: None,
+            last_edit_click: None,
+            edit_drag: None,
         }
     }
 
@@ -865,6 +894,8 @@ impl Model {
         let Some(edit) = self.edit.take() else {
             return self.create;
         };
+        self.edit_drag = None;
+        self.last_edit_click = None;
         self.live = None;
         let path = edit.path.clone();
         self.status = None;
@@ -930,6 +961,8 @@ impl Model {
                 self.refresh_header();
                 self.prune_expanded();
                 self.edit = None;
+                self.edit_drag = None;
+                self.last_edit_click = None;
                 self.live = None;
                 self.cursor_pos = None;
                 self.status = Some(if was_create {
@@ -1082,6 +1115,8 @@ impl Model {
         self.refresh_header();
         self.expanded.clear();
         self.edit = None;
+        self.edit_drag = None;
+        self.last_edit_click = None;
         self.live = None;
         self.cursor_pos = None;
         self.status = Some("created".to_string());
@@ -1219,6 +1254,10 @@ impl Model {
                 );
             }
         }
+        // The save refreshed (or closed) the buffer: no
+        // mouse gesture survives into it.
+        self.edit_drag = None;
+        self.last_edit_click = None;
         self.rebuild();
         self.ensure_selected_visible();
     }
@@ -1411,13 +1450,204 @@ impl Model {
         false
     }
 
+    /// The number of content rows in the viewport: the
+    /// area's height minus the status line (which renders
+    /// on the area's last row when present). Mouse
+    /// coordinates are checked against this, so the status
+    /// line is never mistaken for a content row.
+    fn content_height(&self) -> usize {
+        let status_h = if self.status.is_some() { 1 } else { 0 };
+        (self.area.height as usize).saturating_sub(status_h).max(1)
+    }
+
+    /// The edit block's first and last row indices in
+    /// `rows` (the buffer's display rows are contiguous),
+    /// when an edit session is rendering.
+    fn edit_block_bounds(&self) -> Option<(usize, usize)> {
+        let first = self
+            .rows
+            .iter()
+            .position(|r| matches!(r.kind, RowKind::Edit { .. }))?;
+        let last = self
+            .rows
+            .iter()
+            .rposition(|r| matches!(r.kind, RowKind::Edit { .. }))?;
+        Some((first, last))
+    }
+
+    /// Map a model row index + a column within that row to
+    /// a buffer position (item 3), or `None` when the row
+    /// is not the edit block's. A row index past the last
+    /// model row (blank viewport space below the content)
+    /// maps to the buffer's end position. With
+    /// `clamp_to_block` (drags), a row outside the block
+    /// clamps to the nearest block row instead of being
+    /// ignored — a drag that strays over the surrounding
+    /// outline rows still extends to the block's edge.
+    fn edit_position_at(
+        &self,
+        row_idx: usize,
+        col: usize,
+        clamp_to_block: bool,
+    ) -> Option<(usize, usize)> {
+        let edit = self.edit.as_ref()?;
+        let (first, last) = self.edit_block_bounds()?;
+        if row_idx >= self.rows.len() {
+            return Some(edit.buffer_end());
+        }
+        let idx = if matches!(self.rows[row_idx].kind, RowKind::Edit { .. }) {
+            row_idx
+        } else if clamp_to_block {
+            if row_idx < first {
+                first
+            } else {
+                last
+            }
+        } else {
+            return None;
+        };
+        let width = model::gutter_width(self.lines.len(), edit.delta());
+        Some(edit.position_at_display(width, idx - first, col))
+    }
+
+    /// Edit-mode left press (item 3): place the cursor in
+    /// the buffer — or, on a second press on the same cell
+    /// within ~350 ms, select the run under the pointer.
+    /// Presses on the file header, the status line, rows
+    /// outside the edit block, or anywhere outside the
+    /// viewport are ignored; a press in blank space below
+    /// the last model row lands on the buffer's end. While
+    /// a confirmation is pending (discard / reload), the
+    /// mouse is ignored entirely, exactly as the keyboard
+    /// is swallowed by the prompt.
+    fn handle_edit_mouse_down(&mut self, m: MouseEvent) {
+        if self.edit.as_ref().is_some_and(|e| e.pending.is_some()) {
+            self.edit_drag = None;
+            return;
+        }
+        let area = self.area;
+        if m.column < area.x || m.column >= area.right() {
+            return;
+        }
+        let content_h = self.content_height();
+        if m.row < area.y || m.row >= area.y + content_h as u16 {
+            return; // above the viewport, or on the status line
+        }
+        let row_idx = self.scroll + (m.row - area.y) as usize;
+        let col = (m.column - area.x) as usize;
+        let Some(pos) = self.edit_position_at(row_idx, col, false) else {
+            self.edit_drag = None;
+            return;
+        };
+        // Double-click: a second press on the same cell
+        // within the window selects the run there.
+        let now = Instant::now();
+        if let Some((t, c, r)) = self.last_edit_click {
+            if c == m.column && r == m.row && now.duration_since(t) < Duration::from_millis(350) {
+                self.last_edit_click = None;
+                let range = self.edit.as_mut().and_then(|e| e.select_run_at(pos));
+                self.edit_drag = Some(EditDrag {
+                    anchor: range.map_or(pos, |(start, _)| start),
+                    word: range,
+                });
+                self.rebuild();
+                return;
+            }
+        }
+        self.last_edit_click = Some((now, m.column, m.row));
+        if let Some(edit) = &mut self.edit {
+            edit.mouse_place(pos);
+        }
+        self.edit_drag = Some(EditDrag {
+            anchor: pos,
+            word: None,
+        });
+        self.rebuild();
+    }
+
+    /// Edit-mode drag (item 3): the selection's active end
+    /// follows the pointer, anchored at the press position
+    /// (or extending word-wise from a double-click's run).
+    /// Edge auto-scroll is event-driven and deliberately
+    /// simple: a drag event reported above the viewport
+    /// scrolls up one display row and targets the first
+    /// visible row; one reported below the viewport
+    /// (including over the status line) scrolls down one
+    /// row and targets the last visible row. There is no
+    /// timer — a pointer held still at the edge does not
+    /// keep scrolling.
+    fn handle_edit_mouse_drag(&mut self, m: MouseEvent) {
+        let Some(drag) = self.edit_drag else {
+            return;
+        };
+        if self.edit.as_ref().is_some_and(|e| e.pending.is_some()) {
+            return;
+        }
+        let area = self.area;
+        let content_h = self.content_height();
+        let col = m.column.saturating_sub(area.x) as usize;
+        let row_idx = if m.row < area.y {
+            self.scroll_by(-1);
+            self.scroll
+        } else if m.row >= area.y + content_h as u16 {
+            self.scroll_by(1);
+            self.scroll + content_h - 1
+        } else {
+            self.scroll + (m.row - area.y) as usize
+        };
+        let Some(pos) = self.edit_position_at(row_idx, col, true) else {
+            return;
+        };
+        match drag.word {
+            // Extending a double-click's run: word-wise —
+            // the active end jumps to the run boundary on
+            // the pointer's side, the run's other edge
+            // becomes the fixed end; back inside the run,
+            // the original selection is restored.
+            Some((start, end)) => {
+                let target = self.edit.as_ref().and_then(|e| e.run_range_at(pos));
+                if pos < start {
+                    let to = target.map_or(pos, |(s, _)| s);
+                    if let Some(edit) = &mut self.edit {
+                        edit.mouse_extend(end, to);
+                    }
+                } else if pos > end {
+                    let to = target.map_or(pos, |(_, e)| e);
+                    if let Some(edit) = &mut self.edit {
+                        edit.mouse_extend(start, to);
+                    }
+                } else if let Some(edit) = &mut self.edit {
+                    edit.mouse_extend(start, end);
+                }
+            }
+            None => {
+                if let Some(edit) = &mut self.edit {
+                    edit.mouse_extend(drag.anchor, pos);
+                }
+            }
+        }
+        self.rebuild();
+    }
+
     fn handle_mouse(&mut self, m: MouseEvent) {
         match m.kind {
+            // The wheel scrolls the viewport by display
+            // rows in both modes (in edit mode it has always
+            // done so): the cursor and any selection are
+            // untouched — only `scroll` moves.
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
-            // While editing, clicks are ignored (the wheel
-            // above still scrolls).
-            MouseEventKind::Down(MouseButton::Left) if self.edit.is_some() => {}
+            // Edit mode (item 3): press / drag / release
+            // drive the buffer's cursor and selection.
+            MouseEventKind::Down(MouseButton::Left) if self.edit.is_some() => {
+                self.handle_edit_mouse_down(m)
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.edit.is_some() => {
+                self.handle_edit_mouse_drag(m)
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.edit.is_some() => {
+                self.edit_drag = None;
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let area = self.area;
                 if m.column < area.x
@@ -3388,6 +3618,288 @@ mod tests {
             b"fn () {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
         );
         std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    // ----- Editing fine-tuning, item 3: mouse support -----
+
+    fn mouse(m: &mut Model, kind: MouseEventKind, column: u16, row: u16) {
+        m.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn mouse_down(m: &mut Model, column: u16, row: u16) {
+        mouse(m, MouseEventKind::Down(MouseButton::Left), column, row);
+    }
+
+    fn mouse_drag(m: &mut Model, column: u16, row: u16) {
+        mouse(m, MouseEventKind::Drag(MouseButton::Left), column, row);
+    }
+
+    fn mouse_up(m: &mut Model, column: u16, row: u16) {
+        mouse(m, MouseEventKind::Up(MouseButton::Left), column, row);
+    }
+
+    /// Give the model a real viewport (the mouse handlers
+    /// read `area` / `term_size`): `w` columns at (0, `y`),
+    /// `h` rows tall.
+    fn set_viewport(m: &mut Model, w: u16, h: u16, y: u16) {
+        m.term_size = (w, 42);
+        m.area = Rect::new(0, y, w, h);
+        m.rebuild();
+    }
+
+    fn edit_cursor(m: &Model) -> (usize, usize) {
+        let e = m.edit.as_ref().expect("in edit mode");
+        (e.cursor_line, e.cursor_col)
+    }
+
+    #[test]
+    fn mouse_click_places_the_cursor_collapses_and_typing_lands_there() {
+        let (mut m, path) = temp_model("mousetype", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        set_viewport(&mut m, 80, 24, 0);
+        // A keyboard selection first: the click must collapse it.
+        press_shift(&mut m, KeyCode::Right);
+        press_shift(&mut m, KeyCode::Right);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 0), (0, 2)))
+        );
+        // Buffer line 1 ("    x();") renders on row 2; its
+        // 'x' sits at display col 12 (prefix 8 + 4 spaces).
+        mouse_down(&mut m, 12, 2);
+        mouse_up(&mut m, 12, 2);
+        assert_eq!(edit_cursor(&m), (1, 4));
+        assert!(!m.edit.as_ref().unwrap().has_selection());
+        assert!(!m.edit.as_ref().unwrap().dirty, "a click is not a mutation");
+        // Typing lands at the clicked position, and the
+        // save is byte-exact.
+        press(&mut m, KeyCode::Char('y'));
+        assert_eq!(m.edit.as_ref().unwrap().lines[1].text, "    yx();");
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"fn a() {\n    yx();\n}\n\nfn b() {\n    y();\n}\n"
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn mouse_presses_off_the_block_are_ignored_and_below_the_content_clamps_to_the_end() {
+        let (mut m, path) = temp_model("mouseignore", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        set_viewport(&mut m, 80, 24, 0);
+        mouse_down(&mut m, 12, 2);
+        mouse_up(&mut m, 12, 2);
+        assert_eq!(edit_cursor(&m), (1, 4));
+        // The file header (row 0): ignored.
+        mouse_down(&mut m, 6, 0);
+        mouse_up(&mut m, 6, 0);
+        assert_eq!(edit_cursor(&m), (1, 4));
+        // The next section's title row: ignored — no fold
+        // toggle, no cursor move (edit mode never folds).
+        let b_row = m
+            .rows
+            .iter()
+            .position(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![1]))
+            .expect("section b's title row is visible below the buffer");
+        let rows_before = m.rows.len();
+        mouse_down(&mut m, 6, b_row as u16);
+        mouse_up(&mut m, 6, b_row as u16);
+        assert_eq!(edit_cursor(&m), (1, 4));
+        assert_eq!(m.rows.len(), rows_before);
+        // The status line (the viewport's last row): ignored.
+        mouse_down(&mut m, 6, 23);
+        mouse_up(&mut m, 6, 23);
+        assert_eq!(edit_cursor(&m), (1, 4));
+        // Blank space below the last model row, inside the
+        // viewport: clamps to the buffer's end (the
+        // trailing blank line, index 3).
+        mouse_down(&mut m, 6, 10);
+        mouse_up(&mut m, 6, 10);
+        assert_eq!(edit_cursor(&m), (3, 0));
+        assert!(!m.edit.as_ref().unwrap().dirty);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn mouse_drag_selects_across_lines_and_release_ends_the_drag() {
+        let (mut m, path) = temp_model("mousedrag", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        set_viewport(&mut m, 80, 24, 0);
+        // Press at line 0's first cell (row 1, col 6), drag
+        // into line 1 (row 2; col 10 is char 2 of it).
+        mouse_down(&mut m, 6, 1);
+        mouse_drag(&mut m, 10, 2);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 0), (1, 2)))
+        );
+        // Dragging back shrinks the selection to the pointer.
+        mouse_drag(&mut m, 7, 1);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 0), (0, 1)))
+        );
+        mouse_up(&mut m, 7, 1);
+        // A drag event with no press behind it does nothing.
+        mouse_drag(&mut m, 12, 2);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 0), (0, 1)))
+        );
+        let edit = m.edit.as_ref().unwrap();
+        assert!(!edit.dirty, "dragging is selection state");
+        assert_eq!(edit.version, 0);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn mouse_drag_across_a_wrap_boundary_selects_into_the_same_line() {
+        let src = "fn abcdefghij() {\n    x();\n}\n";
+        let (mut m, path) = temp_model("mousewrap", src);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // 16 columns: line 0 (18 chars, prefix 6) wraps
+        // into segments [0,10) and [10,18) on two rows.
+        set_viewport(&mut m, 16, 12, 0);
+        let block = m
+            .rows
+            .iter()
+            .position(|r| matches!(r.kind, RowKind::Edit { .. }))
+            .expect("the edit block renders");
+        mouse_down(&mut m, 6, block as u16);
+        // The continuation row, 5 cells into the segment:
+        // char 10 + 5 = 15 of the same logical line.
+        mouse_drag(&mut m, 11, (block + 1) as u16);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 0), (0, 15)))
+        );
+        mouse_up(&mut m, 11, (block + 1) as u16);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn mouse_double_click_selects_the_word_then_the_punct_run() {
+        let (mut m, path) = temp_model("mousedbl", TWO_ROOT_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        set_viewport(&mut m, 80, 24, 0);
+        // "fn a() {": 'a' is char 3 -> display col 9, row 1.
+        // Two presses on the same cell, back to back.
+        mouse_down(&mut m, 9, 1);
+        mouse_up(&mut m, 9, 1);
+        mouse_down(&mut m, 9, 1);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 3), (0, 4))),
+            "double-click selects exactly the word"
+        );
+        mouse_up(&mut m, 9, 1);
+        // Typing replaces the mouse-made selection.
+        press(&mut m, KeyCode::Char('z'));
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn z() {");
+        // The Punct run "()" (chars 4..6): double-click on
+        // its first cell (display col 10).
+        mouse_down(&mut m, 10, 1);
+        mouse_up(&mut m, 10, 1);
+        mouse_down(&mut m, 10, 1);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 4), (0, 6)))
+        );
+        mouse_up(&mut m, 10, 1);
+        press_ctrl_s(&mut m);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"fn z() {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_edit_viewport_without_moving_the_cursor() {
+        let src = format!("fn a() {{\n{}}}", "    x();\n".repeat(20));
+        let (mut m, path) = temp_model("mousewheel", &src);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        set_viewport(&mut m, 80, 5, 0);
+        m.scroll = 0; // edit entry left it at 1 (unit-height viewport then)
+        mouse(&mut m, MouseEventKind::ScrollDown, 10, 2);
+        assert_eq!(m.scroll, 3, "the wheel scrolls by display rows");
+        assert_eq!(
+            edit_cursor(&m),
+            (0, 0),
+            "the cursor does not follow the wheel"
+        );
+        assert!(!m.edit.as_ref().unwrap().has_selection());
+        mouse(&mut m, MouseEventKind::ScrollUp, 10, 2);
+        assert_eq!(m.scroll, 0);
+        assert!(!m.edit.as_ref().unwrap().dirty);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn mouse_drag_past_the_viewport_edge_auto_scrolls_one_row_per_event() {
+        let src = format!("fn a() {{\n{}}}", "    x();\n".repeat(20));
+        let (mut m, path) = temp_model("mouseedge", &src);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        // A 5-row viewport at y=5; the status line takes
+        // its last row, so 4 content rows are visible.
+        set_viewport(&mut m, 80, 5, 5);
+        // (Edit entry left the scroll at 1: its viewport
+        // was unit-height at that point.)
+        m.scroll = 0;
+        // Press on the first buffer row (row index 1,
+        // screen row 5 + 1).
+        mouse_down(&mut m, 6, 6);
+        assert_eq!(edit_cursor(&m), (0, 0));
+        // Drag below the viewport: one row of scroll, and
+        // the active end lands on the last visible buffer
+        // row (row index 4 = buffer line 3).
+        mouse_drag(&mut m, 6, 10);
+        assert_eq!(m.scroll, 1);
+        assert_eq!(
+            m.edit.as_ref().unwrap().selection_range(),
+            Some(((0, 0), (3, 0)))
+        );
+        // Drag above the viewport: scrolls back, and the
+        // active end returns to the first visible buffer
+        // row — the selection empties onto the anchor.
+        mouse_drag(&mut m, 6, 4);
+        assert_eq!(m.scroll, 0);
+        assert_eq!(edit_cursor(&m), (0, 0));
+        assert!(!m.edit.as_ref().unwrap().has_selection());
+        mouse_up(&mut m, 6, 4);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn mouse_click_works_in_a_create_session() {
+        let path =
+            std::env::temp_dir().join(format!("rrg-view-mouse-create-{}.rs", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let display = path.to_string_lossy().into_owned();
+        let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
+        set_viewport(&mut m, 80, 24, 0);
+        type_str(&mut m, "fn x() {}");
+        // Click before 'x' (char 3 -> display col 9, row 1)
+        // and type: the insertion lands at the click.
+        mouse_down(&mut m, 9, 1);
+        mouse_up(&mut m, 9, 1);
+        assert_eq!(edit_cursor(&m), (0, 3));
+        press(&mut m, KeyCode::Char('y'));
+        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn yx() {}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

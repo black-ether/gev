@@ -712,16 +712,18 @@ pub fn render_text_row_segments(
                 .iter()
                 .filter_map(|&(s, e, g)| {
                     let (s, e) = (s.max(start), e.min(end));
-                    (s < e).then_some((
-                        s - start + prefix_chars,
-                        e - start + prefix_chars,
-                        g,
-                    ))
+                    // NB: the rebased offsets are computed
+                    // only inside the non-empty branch — a
+                    // span lying entirely before this segment
+                    // has e < start, and forming the tuple
+                    // eagerly (as `then_some` would) subtracts
+                    // past zero.
+                    (s < e).then(|| (s - start + prefix_chars, e - start + prefix_chars, g))
                 })
                 .collect();
             let reversed = expanded_sel.and_then(|(ea, eb)| {
                 let (s, e) = (ea.max(start), eb.min(end));
-                (s < e).then_some((s - start + prefix_chars, e - start + prefix_chars))
+                (s < e).then(|| (s - start + prefix_chars, e - start + prefix_chars))
             });
             (format!("{row_prefix}{segment}"), spans, reversed)
         })
