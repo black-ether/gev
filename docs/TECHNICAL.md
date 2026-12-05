@@ -392,9 +392,15 @@ The ask panel (`a` in view mode) talks to an OpenAI-shaped
 chat-completions endpoint (OpenRouter by default) through
 `ureq` + rustls, streaming on a background thread into a
 bottom conversation panel. The provider config is
-`~/.config/gev/ai.toml` (`base_url`, `model`, `api_key_env`,
-`system_prompt_extra`); the API key is read from the named
-environment variable at send time and never stored. The
+`~/.config/gev/ai.toml`: a `[[providers]]` list (`name`,
+`base_url`, `api_key_env`, `model`) plus
+`system_prompt_extra` — the Phase-1 flat fields still
+parse as a single provider. Ctrl+P in the panel switches
+provider and model (the model list is fetched live from
+`GET /models`); choices persist as overrides in
+`state.toml`, never by rewriting `ai.toml`. The API key
+is read from the named environment variable at send time
+and never stored. The
 first message carries the folded outline with the cursor's
 section marked, a `Target:` breadcrumb line, and that
 section's source; a plain-text NEED protocol

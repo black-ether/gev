@@ -7,28 +7,67 @@ the panel, fetching more of the file itself when the
 section it was given is not enough. The AI is a guest in
 the viewer: **with no AI configured, gev behaves exactly
 as it did before the feature existed** — same rendering,
-same keys, and `a` simply shows a setup notice. Nothing
-about the outline, the editor, or any file on disk ever
-depends on it.
+same keys, and `a` opens a panel that explains what is
+missing. Nothing about the outline, the editor, or any
+file on disk ever depends on it.
 
 ## Configuration: `~/.config/gev/ai.toml`
 
 On its first interactive run gev creates
 `~/.config/gev/ai.toml` from a commented template (the
 same pattern as `theme.toml`; an existing file is never
-overwritten). The fields:
+overwritten). Providers are a list — each entry names
+an endpoint, the environment variable holding its key,
+and a default model:
 
-| Field | Default | Meaning |
-|---|---|---|
-| `base_url` | `https://openrouter.ai/api/v1` | The provider's API root. Any OpenAI-shaped chat-completions endpoint works. |
-| `model` | `google/gemma-4-31b-it:free` | The model slug, sent verbatim. The default is a current OpenRouter free-tier model. |
-| `api_key_env` | `OPENROUTER_API_KEY` | The **name of the environment variable** holding the API key. The key itself never goes in this file. Set it to `""` for a keyless endpoint (a local server, a stub). |
-| `system_prompt_extra` | *(empty)* | Your own instructions, layered on top of gev's fixed protocol core (see below). |
+```toml
+[[providers]]
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "google/gemma-4-31b-it:free"
+```
 
-If `api_key_env` names a variable that is not set when
-you press `a`, the panel does not open; a status line
-names the config file and the variable instead. Edits to
-`ai.toml` take effect the next time the panel opens.
+| Field | Meaning |
+|---|---|
+| `name` | Shown in the panel's provider switcher. Must be unique in the list. |
+| `base_url` | The provider's API root. Any OpenAI-shaped chat-completions endpoint works. |
+| `api_key_env` | The **name of the environment variable** holding the API key. The key itself never goes in this file. `""` means a keyless endpoint (a local server, a stub). |
+| `model` | The provider's default model slug, sent verbatim. May be left empty and picked later in the panel. |
+
+Two optional top-level fields sit outside the list:
+`provider = "<name>"` chooses which provider is active
+when no panel choice has been remembered, and
+`system_prompt_extra` is your own instructions, layered
+on top of gev's fixed protocol core (see below).
+
+**The Phase-1 flat shape still works.** An `ai.toml`
+with only the old top-level `base_url` / `model` /
+`api_key_env` fields is treated as a single provider —
+named `OpenRouter` when its endpoint is OpenRouter's,
+else `default` — with the same per-field defaults as
+before. Nothing needs migrating.
+
+**Panel choices live in `state.toml`, not here.**
+Switching provider or model in the panel never
+rewrites `ai.toml`: the active provider's name and a
+per-provider model override are remembered in
+`~/.config/gev/state.toml` and beat this file's values
+until you change them (delete those lines there to fall
+back). The one write gev ever makes to `ai.toml` is
+appending a new `[[providers]]` entry when you add a
+provider in the panel — append-only, and only when the
+file's shape makes it provably safe; otherwise the new
+provider is stored in `state.toml` instead and the
+panel says so.
+
+If the active provider's `api_key_env` names a variable
+that is not set, the panel still opens — the switcher
+must stay reachable — with a notice inside naming the
+variable and this file; the title shows `key not set`,
+and sending is refused until the key exists or you
+switch provider. Edits to `ai.toml` take effect the
+next time the panel opens.
 
 ## The panel
 
@@ -36,8 +75,38 @@ names the config file and the variable instead. Edits to
   closes it. The conversation is kept **in memory, per
   file, for the session only** — reopening with `a`
   restores it; quitting gev, or the file changing on
-  disk under a reload, ends it. Nothing is written to
-  disk.
+  disk under a reload, ends it. (Your provider/model
+  *choices* are remembered across runs — see
+  Configuration — but never the conversation itself.)
+- The panel title is a **provider · model chip**:
+  click it, or press **Ctrl+P**, to open the switcher —
+  a dropdown inside the panel listing the providers
+  (the active one marked, `key not set` flagged), a
+  `+ add provider…` row, and the active provider's
+  models fetched live from its `GET /models` — each
+  with its context length when reported and a `FREE`
+  tag for zero-priced or `:free` models. ↑/↓ + Enter
+  picks, Esc closes, typing filters the model list. A
+  failed fetch shows the error and the current model
+  only. While a request is streaming, switching is
+  disabled (finish or cancel first). Picking a model
+  remembers it per provider in `state.toml`.
+- The `+ add provider…` row opens a small form —
+  Name, Base URL, API key env var, Model (Tab cycles,
+  Enter advances/confirms, Esc cancels). The form
+  collects the env var's **name, never the key**; a
+  provider whose variable is unset saves fine and
+  shows `key not set` when selected.
+- **Selecting text:** gev captures the mouse, but a
+  drag (press, move, release) in the panel selects the
+  rendered transcript text, and **Ctrl+C** copies it
+  (via OSC 52) with a `copied N chars` status. The
+  same drag-select + Ctrl+C works in the outline in
+  view mode. A plain click keeps its old behaviour
+  exactly; Esc, scrolling, or any action clears the
+  selection. Your terminal's own selection also still
+  works — Shift+drag in Windows Terminal, for example —
+  since that happens outside gev entirely.
 - Type the question in the input line at the panel's
   bottom and press Enter. An empty question asks
   "Explain this section."
@@ -57,11 +126,14 @@ names the config file and the variable instead. Edits to
   transcript; scrolling back down to the bottom resumes
   following the stream.
 - The model's **thinking** (its reasoning channel, when
-  the provider returns one) renders dimmed under a
-  one-line `▾ thinking` header, expanded while it
-  streams and collapsed to `▸ thinking` when the answer
-  completes. Enter on an empty input, or a click on the
-  header, re-expands it.
+  the provider returns one) renders under a one-line
+  `▾ thinking` header, expanded while it streams and
+  collapsed to `▸ thinking` when the answer completes.
+  Enter on an empty input, or a click on the header,
+  re-expands it. Thinking text takes the theme's
+  `[ui] thinking` style (see `docs/tui/THEME.md`) — a
+  readable mid gray, italic, by default; restyle it
+  there if your terminal wants it brighter.
 - Answers render as wrapped plain text (code fences stay
   readable; there is no markdown rendering in v1). A
   muted **usage line** closes each answer: tokens in/out
@@ -147,9 +219,11 @@ is visible rather than silent.
   `api_key_env` names, at send time. It is never
   written to a config file, never logged, and never
   placed in a prompt.
-- Conversations live in memory only. gev writes
-  nothing about them to disk — no transcript files, no
-  state entries.
+- Conversations live in memory only — no transcript
+  files, ever. What *does* persist (in `state.toml`)
+  is your provider/model choice: provider names, model
+  ids, and the names of key environment variables.
+  Never a key, never a question, never an answer.
 - Requests run on a background thread; the viewer never
   blocks on the network, and any failure (no network, a
   401, a 429 from a free-tier limit) degrades to a
