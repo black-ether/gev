@@ -16,150 +16,150 @@
  117 ▶ | // ---------------------------------------------------------------------
  120   | 
  121 ▶ | pub fn language_for(lang: &str) -> Option<Language> {   // The tree-sitter [`Language`] for a language id, or `None` when no grammar is lin…
- 157   | 
- 158 ▶ | pub fn has_grammar(lang: &str) -> bool {   // True when a grammar is linked for this language id.
- 162   | 
- 163 ▶ | thread_local! {
- 168   | 
- 169 ▶ | pub fn parse_source(lang: &str, source: &str, timeout_micros: u64) -> Option<Tree> {   // Parse `source` with the grammar for `lang`.
- 203   | 
- 204 ▶ | pub fn parse_rust(source: &str) -> Option<Tree> {   // Parse Rust source with the tree-sitter Rust grammar.
- 211   | 
- 212 ▶ | // ---------------------------------------------------------------------
- 215   | 
- 216 ▶ | pub fn error_region_lines(tree: &Tree, total_lines: usize) -> usize {   // Number of distinct lines covered by ERROR or MISSING nodes in the tree (iterativ…
- 240   | 
- 241 ▶ | pub fn count_named_nodes(tree: &Tree) -> usize {   // Count named nodes in the whole tree (iterative walk).
- 257   | 
- 258 ▶ | pub fn contains_named_kind(tree: &Tree, kind: &str) -> bool {   // True if the tree contains at least one named node of the given kind.
- 272   | 
- 273 ▶ | // ---------------------------------------------------------------------
- 276   | 
- 277 ▶ | struct OverridesFile {
- 282   | 
- 283 ▶ | struct LanguageOverrides {
- 300   | 
- 301 ▶ | struct ExtraSection {
- 353   | 
- 354 ▶ | fn overrides() -> &'static OverridesFile {
- 360   | 
- 361 ▶ | fn overrides_for(lang: &str) -> Option<&'static LanguageOverrides> {
- 369   | 
- 370 ▶ | fn name_fields_for(lang: &str) -> Vec<&'static str> {
- 376   | 
- 377 ▶ | fn body_fields_for(lang: &str) -> Vec<&'static str> {
- 383   | 
- 384 ▶ | // ---------------------------------------------------------------------
- 387   | 
- 388 ▶ | fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {   // Source text of a node (lossy: tree-sitter nodes always sit on UTF-8 boundaries i…
- 393   | 
- 394 ▶ | fn node_end_line(node: &Node) -> usize {   // 1-based inclusive end line of a node.
- 407   | 
- 408 ▶ | fn is_identifier_like(kind: &str) -> bool {   // True for identifier-like node kinds (`identifier`, `type_identifier`, `property_…
- 413   | 
- 414 ▶ | fn find_name_node<'a>(node: &Node<'a>, fields: &[&str], source: &str) -> Option<Node<'a>> {   // Find the "name node" of a node: the node whose start line the description is tak…
- 450   | 
- 451 ▶ | fn first_identifier_in<'a>(node: Node<'a>) -> Option<Node<'a>> {   // First identifier-like descendant of `node` (iterative DFS), with the qualified-i…
- 480   | 
- 481 ▶ | /// Node kinds that count as a body when they appear as a direct
- 498   | 
- 499 ▶ | fn has_body_like(node: &Node, body_fields: &[&str]) -> bool {   // True when the node has a body-like field or contains a block: a `body` field (or…
- 520   | 
- 521 ▶ | fn is_excluded_kind(kind: &str) -> bool {   // Node kinds that are never sections, even with a name and a body: control-flow st…
- 545   | 
- 546 ▶ | fn is_wrapper_kind(kind: &str) -> bool {   // Wrapper kinds: a node of one of these kinds extends the range of the single sect…
- 567   | 
- 568 ▶ | fn is_structural_wrapper_kind(kind: &str) -> bool {   // Node kinds that become synthetic wrapper parents when they sit between a qualify…
- 609   | 
- 610 ▶ | fn wrapper_kind_label(kind: &str) -> String {   // Display kind for a structural wrapper: the short label used in outlines (`if_sta…
- 647   | 
- 648 ▶ | fn kind_label(kind: &str) -> String {   // Kind label for a section: strip a declaration suffix, then map the stem to the s…
- 691   | 
- 692 ▶ | fn is_comment_kind(kind: &str) -> bool {   // True for standalone comment node kinds across grammars: `comment` (most), `line_…
- 708   | 
- 709 ▶ | fn is_import_kind(kind: &str) -> bool {   // Node kinds that group into one synthetic `imports` section at top level.
- 715   | 
- 716 ▶ | // ---------------------------------------------------------------------
- 719   | 
- 720 ▶ | struct Candidate<'a> {   // A section found in the tree, before tree building.
- 736   | 
- 737 ▶ | fn extra_section_hit<'a>(   // Data for a node that qualifies as a section (generic policy or an override-table…
- 777   | 
- 778 ▶ | fn qualifies<'a>(
- 836   | 
- 837 ▶ | fn single_line_decl_kind(   // Kind label for a node that is a declaration rejected ONLY by the single-line pol…
- 885   | 
- 886 ▶ | fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str, ancestors: &[&str]) -> Option…   // Evaluate one override-table extra-section rule against a node.
- 984   | 
- 985 ▶ | fn extra_name_node<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option<Node<'a>> {   // Name node for an extra-section rule: explicit `name_field`, first direct child o…
-1023   | 
-1024 ▶ | fn plain_name_node<'a>(mut node: Node<'a>) -> Option<Node<'a>> {   // The plain name inside a name-field node, if its leftmost identifier is reached o…
-1066   | 
-1067 ▶ | struct CommentNode {   // A collected comment node (tree-sitter `comment` nodes are "extra" children, so t…
-1080   | 
-1081 ▶ | fn wrapper_child<'a>(   // The single section-bearing child of a wrapper node, if the node wraps exactly on…
-1130   | 
-1131 ▶ | struct SingleLineDecl {   // Walk the tree once (iterative DFS), collecting section candidates, comment nodes…
-1144   | 
-1145 ▶ | struct Walk<'a> {
-1158   | 
-1159 ▶ | fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
-1310   | 
-1311 ▶ | // ---------------------------------------------------------------------
-1314   | 
-1315 ▶ | fn clean_comment_text(raw: &str) -> String {   // Clean one raw comment text into plain words: strip `//` / `/*` `<!--` markers, p…
-1337   | 
-1338 ▶ | fn is_inner_doc(raw: &str) -> bool {   // True when the raw comment text is an inner doc comment (`//!`, `/*!`, `/**!`): i…
-1344   | 
-1345 ▶ | /// Attach a comment to a section: the maximal run of comment nodes
-1361 ▶ | fn attach_comment(
-1514   | 
-1515 ▶ | fn is_qualifier_only_line(trimmed: &str) -> bool {   // True when the trimmed line consists only of C/C++ qualifier tokens (`static`, `n…
-1534   | 
-1535 ▶ | fn docstring_of(node: Node, source: &str) -> Option<(String, (usize, usize))> {   // The docstring of a section, if the first statement of its body is a string liter…
-1560   | 
-1561 ▶ | fn strip_string_delims(raw: &str) -> String {   // Strip one layer of string delimiters (`"""`, `'''`, `"`, `'`) and trim.
-1573   | 
-1574 ▶ | // ---------------------------------------------------------------------
-1577   | 
-1578 ▶ | fn fix_shared_closing_lines(candidates: &mut [Candidate]) {   // Post-pass over the candidate list (document order, after `walk_tree`, before `bu…
-1613   | 
-1614 ▶ | fn has_descendant_ending_on(candidates: &[Candidate], anc: usize, line: usize) -> bool {   // True when some descendant of `anc` (via parent links) ends on `line`.
-1619   | 
-1620 ▶ | fn has_descendant_starting_on(candidates: &[Candidate], anc: usize, line: usize) -> bool {   // True when some descendant of `anc` starts on `line`.
-1624   | 
-1625 ▶ | fn has_descendant_matching(
-1634   | 
-1635 ▶ | fn is_descendant_of(candidates: &[Candidate], d: usize, anc: usize) -> bool {   // True when candidate `d` has `anc` in its parent chain.
-1646   | 
-1647 ▶ | fn build_tree(   // Build the nested section tree from the candidate list (which is in DFS pre-order…
-1750   | 
-1751 ▶ | /// Kind of a gap leaf from its lines: `header` for a top-of-file
-1755 ▶ | fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file: bool) -> (String, b…
-1814   | 
-1815 ▶ | fn fill_top_level(   // Fill top-level gaps: group consecutive import nodes into one synthetic `imports`…
-1986   | 
-1987 ▶ | fn gap_leaves(   // Gap leaves for an uncovered line span: maximal runs of consecutive non-blank lin…
-2154   | 
-2155 ▶ | fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode]) ->…   // True when the line span holds at least one code line (a non-blank line that is n…
-2163   | 
-2164 ▶ | fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode], show_c…   // One gap leaf for a line span: a maximal non-blank run, or one comment/code sub-r…
-2212   | 
-2213 ▶ | fn gap_comment_line(n: usize, lines: &[String], lang: &str, comments: &[CommentNode]) -> bool {   // True when line `n` (1-based) is entirely a comment: a line comment (or one-line …
-2249   | 
-2250 ▶ | fn merge_haskell_binds(sections: &mut Vec<Section>, lines: &[String]) {   // Merge adjacent sections of one Haskell binding into a single section (P4-6).
-2277   | 
-2278 ▶ | fn merge_haskell_binds_level(sections: &mut Vec<Section>, lines: &[String]) {
-2337   | 
-2338 ▶ | fn bind_name(section: &Section) -> Option<String> {   // The binding name of an `fn` section: the first whitespace-delimited token of its…
-2349   | 
-2350 ▶ | fn leaf_belongs_to(leaf: &Section, name: &str, lines: &[String]) -> bool {   // True when every declaration-like line of a gap leaf belongs to the binding `name…
-2367   | 
-2368 ▶ | // ---------------------------------------------------------------------
-2371   | 
-2372 ▶ | pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {   // Outline a file with the tree-sitter tier.
-2459   | 
-2460 ▶ | pub fn outline_rust(_source: &str) -> Vec<crate::model::Section> {   // Outline a Rust file.
-2465   | 
+ 158   | 
+ 159 ▶ | pub fn has_grammar(lang: &str) -> bool {   // True when a grammar is linked for this language id.
+ 163   | 
+ 164 ▶ | thread_local! {
+ 169   | 
+ 170 ▶ | pub fn parse_source(lang: &str, source: &str, timeout_micros: u64) -> Option<Tree> {   // Parse `source` with the grammar for `lang`.
+ 204   | 
+ 205 ▶ | pub fn parse_rust(source: &str) -> Option<Tree> {   // Parse Rust source with the tree-sitter Rust grammar.
+ 212   | 
+ 213 ▶ | // ---------------------------------------------------------------------
+ 216   | 
+ 217 ▶ | pub fn error_region_lines(tree: &Tree, total_lines: usize) -> usize {   // Number of distinct lines covered by ERROR or MISSING nodes in the tree (iterativ…
+ 241   | 
+ 242 ▶ | pub fn count_named_nodes(tree: &Tree) -> usize {   // Count named nodes in the whole tree (iterative walk).
+ 258   | 
+ 259 ▶ | pub fn contains_named_kind(tree: &Tree, kind: &str) -> bool {   // True if the tree contains at least one named node of the given kind.
+ 273   | 
+ 274 ▶ | // ---------------------------------------------------------------------
+ 277   | 
+ 278 ▶ | struct OverridesFile {
+ 283   | 
+ 284 ▶ | struct LanguageOverrides {
+ 301   | 
+ 302 ▶ | struct ExtraSection {
+ 354   | 
+ 355 ▶ | fn overrides() -> &'static OverridesFile {
+ 361   | 
+ 362 ▶ | fn overrides_for(lang: &str) -> Option<&'static LanguageOverrides> {
+ 370   | 
+ 371 ▶ | fn name_fields_for(lang: &str) -> Vec<&'static str> {
+ 377   | 
+ 378 ▶ | fn body_fields_for(lang: &str) -> Vec<&'static str> {
+ 384   | 
+ 385 ▶ | // ---------------------------------------------------------------------
+ 388   | 
+ 389 ▶ | fn node_text<'a>(node: &Node, source: &'a str) -> &'a str {   // Source text of a node (lossy: tree-sitter nodes always sit on UTF-8 boundaries i…
+ 394   | 
+ 395 ▶ | fn node_end_line(node: &Node) -> usize {   // 1-based inclusive end line of a node.
+ 408   | 
+ 409 ▶ | fn is_identifier_like(kind: &str) -> bool {   // True for identifier-like node kinds (`identifier`, `type_identifier`, `property_…
+ 414   | 
+ 415 ▶ | fn find_name_node<'a>(node: &Node<'a>, fields: &[&str], source: &str) -> Option<Node<'a>> {   // Find the "name node" of a node: the node whose start line the description is tak…
+ 451   | 
+ 452 ▶ | fn first_identifier_in<'a>(node: Node<'a>) -> Option<Node<'a>> {   // First identifier-like descendant of `node` (iterative DFS), with the qualified-i…
+ 481   | 
+ 482 ▶ | /// Node kinds that count as a body when they appear as a direct
+ 499   | 
+ 500 ▶ | fn has_body_like(node: &Node, body_fields: &[&str]) -> bool {   // True when the node has a body-like field or contains a block: a `body` field (or…
+ 521   | 
+ 522 ▶ | fn is_excluded_kind(kind: &str) -> bool {   // Node kinds that are never sections, even with a name and a body: control-flow st…
+ 546   | 
+ 547 ▶ | fn is_wrapper_kind(kind: &str) -> bool {   // Wrapper kinds: a node of one of these kinds extends the range of the single sect…
+ 568   | 
+ 569 ▶ | fn is_structural_wrapper_kind(kind: &str) -> bool {   // Node kinds that become synthetic wrapper parents when they sit between a qualify…
+ 610   | 
+ 611 ▶ | fn wrapper_kind_label(kind: &str) -> String {   // Display kind for a structural wrapper: the short label used in outlines (`if_sta…
+ 648   | 
+ 649 ▶ | fn kind_label(kind: &str) -> String {   // Kind label for a section: strip a declaration suffix, then map the stem to the s…
+ 692   | 
+ 693 ▶ | fn is_comment_kind(kind: &str) -> bool {   // True for standalone comment node kinds across grammars: `comment` (most), `line_…
+ 709   | 
+ 710 ▶ | fn is_import_kind(kind: &str) -> bool {   // Node kinds that group into one synthetic `imports` section at top level.
+ 716   | 
+ 717 ▶ | // ---------------------------------------------------------------------
+ 720   | 
+ 721 ▶ | struct Candidate<'a> {   // A section found in the tree, before tree building.
+ 737   | 
+ 738 ▶ | fn extra_section_hit<'a>(   // Data for a node that qualifies as a section (generic policy or an override-table…
+ 778   | 
+ 779 ▶ | fn qualifies<'a>(
+ 837   | 
+ 838 ▶ | fn single_line_decl_kind(   // Kind label for a node that is a declaration rejected ONLY by the single-line pol…
+ 886   | 
+ 887 ▶ | fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str, ancestors: &[&str]) -> Option…   // Evaluate one override-table extra-section rule against a node.
+ 985   | 
+ 986 ▶ | fn extra_name_node<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option<Node<'a>> {   // Name node for an extra-section rule: explicit `name_field`, first direct child o…
+1024   | 
+1025 ▶ | fn plain_name_node<'a>(mut node: Node<'a>) -> Option<Node<'a>> {   // The plain name inside a name-field node, if its leftmost identifier is reached o…
+1067   | 
+1068 ▶ | struct CommentNode {   // A collected comment node (tree-sitter `comment` nodes are "extra" children, so t…
+1081   | 
+1082 ▶ | fn wrapper_child<'a>(   // The single section-bearing child of a wrapper node, if the node wraps exactly on…
+1131   | 
+1132 ▶ | struct SingleLineDecl {   // Walk the tree once (iterative DFS), collecting section candidates, comment nodes…
+1145   | 
+1146 ▶ | struct Walk<'a> {
+1159   | 
+1160 ▶ | fn walk_tree<'a>(root: Node<'a>, lang: &str, source: &str) -> Walk<'a> {
+1311   | 
+1312 ▶ | // ---------------------------------------------------------------------
+1315   | 
+1316 ▶ | fn clean_comment_text(raw: &str) -> String {   // Clean one raw comment text into plain words: strip `//` / `/*` `<!--` markers, p…
+1338   | 
+1339 ▶ | fn is_inner_doc(raw: &str) -> bool {   // True when the raw comment text is an inner doc comment (`//!`, `/*!`, `/**!`): i…
+1345   | 
+1346 ▶ | /// Attach a comment to a section: the maximal run of comment nodes
+1362 ▶ | fn attach_comment(
+1515   | 
+1516 ▶ | fn is_qualifier_only_line(trimmed: &str) -> bool {   // True when the trimmed line consists only of C/C++ qualifier tokens (`static`, `n…
+1535   | 
+1536 ▶ | fn docstring_of(node: Node, source: &str) -> Option<(String, (usize, usize))> {   // The docstring of a section, if the first statement of its body is a string liter…
+1561   | 
+1562 ▶ | fn strip_string_delims(raw: &str) -> String {   // Strip one layer of string delimiters (`"""`, `'''`, `"`, `'`) and trim.
+1574   | 
+1575 ▶ | // ---------------------------------------------------------------------
+1578   | 
+1579 ▶ | fn fix_shared_closing_lines(candidates: &mut [Candidate]) {   // Post-pass over the candidate list (document order, after `walk_tree`, before `bu…
+1614   | 
+1615 ▶ | fn has_descendant_ending_on(candidates: &[Candidate], anc: usize, line: usize) -> bool {   // True when some descendant of `anc` (via parent links) ends on `line`.
+1620   | 
+1621 ▶ | fn has_descendant_starting_on(candidates: &[Candidate], anc: usize, line: usize) -> bool {   // True when some descendant of `anc` starts on `line`.
+1625   | 
+1626 ▶ | fn has_descendant_matching(
+1635   | 
+1636 ▶ | fn is_descendant_of(candidates: &[Candidate], d: usize, anc: usize) -> bool {   // True when candidate `d` has `anc` in its parent chain.
+1647   | 
+1648 ▶ | fn build_tree(   // Build the nested section tree from the candidate list (which is in DFS pre-order…
+1751   | 
+1752 ▶ | /// Kind of a gap leaf from its lines: `header` for a top-of-file
+1756 ▶ | fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file: bool) -> (String, b…
+1815   | 
+1816 ▶ | fn fill_top_level(   // Fill top-level gaps: group consecutive import nodes into one synthetic `imports`…
+1987   | 
+1988 ▶ | fn gap_leaves(   // Gap leaves for an uncovered line span: maximal runs of consecutive non-blank lin…
+2155   | 
+2156 ▶ | fn gap_has_code(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode]) ->…   // True when the line span holds at least one code line (a non-blank line that is n…
+2164   | 
+2165 ▶ | fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, comments: &[CommentNode], show_c…   // One gap leaf for a line span: a maximal non-blank run, or one comment/code sub-r…
+2213   | 
+2214 ▶ | fn gap_comment_line(n: usize, lines: &[String], lang: &str, comments: &[CommentNode]) -> bool {   // True when line `n` (1-based) is entirely a comment: a line comment (or one-line …
+2250   | 
+2251 ▶ | fn merge_haskell_binds(sections: &mut Vec<Section>, lines: &[String]) {   // Merge adjacent sections of one Haskell binding into a single section (P4-6).
+2278   | 
+2279 ▶ | fn merge_haskell_binds_level(sections: &mut Vec<Section>, lines: &[String]) {
+2338   | 
+2339 ▶ | fn bind_name(section: &Section) -> Option<String> {   // The binding name of an `fn` section: the first whitespace-delimited token of its…
+2350   | 
+2351 ▶ | fn leaf_belongs_to(leaf: &Section, name: &str, lines: &[String]) -> bool {   // True when every declaration-like line of a gap leaf belongs to the binding `name…
+2368   | 
+2369 ▶ | // ---------------------------------------------------------------------
+2372   | 
+2373 ▶ | pub fn outline_treesitter(source: &str, opts: &Tier1Options) -> Tier1Outcome {   // Outline a file with the tree-sitter tier.
+2460   | 
+2461 ▶ | pub fn outline_rust(_source: &str) -> Vec<crate::model::Section> {   // Outline a Rust file.
 2466   | 
-2467 ▶ | mod tests {
+2467   | 
+2468 ▶ | mod tests {

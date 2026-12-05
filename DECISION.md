@@ -447,3 +447,20 @@ their own ids and stay on the generic tier** (they previously
 detected as `css`; folding them into the new grammar would
 parse SCSS/LESS as plain CSS and error on `$variables`/`@mixin`).
 The ride-along decision is Jojo's and was not made.
+
+## HTML — tree-sitter-html grammar (plan option HTML-4)
+
+| Crate | Pinned version | Why |
+|---|---|---|
+| `tree-sitter-html` | 0.23.2 | HTML grammar for tier 1 + gev colour (`HIGHLIGHTS_QUERY`). Trial-built against the pinned core 0.27.2 first (builds clean, root kind `document`, zero ERROR nodes on a sample with an inline `<script>`); same dependency shape as tree-sitter-rust. Added to both Cargo.tomls. Size: +23,920 B (rrg) / +24,136 B (gev). |
+
+Extraction is override-table data again: an element's name is
+its `start_tag` child, whose presence also qualifies it as a
+container. `script_element`/`style_element` are labelled
+`script`/`style`; their contents are a single `raw_text` node,
+so embedded JS/CSS stays inside its element section (the old
+generic-tier leak of script functions to top level is gone) and
+renders as plain body lines — gev runs no injection queries,
+the accepted cost of this route (the plan noted the syntect
+route would have coloured more of the file). Detection flips
+html from ProfileOnly to Grammar.

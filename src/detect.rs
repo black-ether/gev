@@ -60,10 +60,10 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "rust" | "python" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp"
         | "java" | "csharp" | "ruby" | "php" | "swift" | "kotlin" | "scala" | "haskell"
         | "lua" | "perl" | "r" | "shell" | "zig" | "dart" | "elixir" | "erlang"
-        | "clojure" | "css" => {
+        | "clojure" | "css" | "html" => {
             LangKind::Grammar
         }
-        "json" | "yaml" | "toml" | "markdown" | "sql" | "html" | "make" | "xml"
+        "json" | "yaml" | "toml" | "markdown" | "sql" | "make" | "xml"
         | "ini" | "dockerfile" | "cmake" | "text" | "julia" | "hcl" | "terraform"
         | "protobuf" | "graphql" | "powershell" | "scss" | "less" => LangKind::ProfileOnly,
         _ => return None,
@@ -171,7 +171,7 @@ fn from_extension(ext: &str) -> Option<Detected> {
         "toml" => ("toml", LangKind::ProfileOnly),
         "md" | "markdown" => ("markdown", LangKind::ProfileOnly),
         "sql" => ("sql", LangKind::ProfileOnly),
-        "html" | "htm" => ("html", LangKind::ProfileOnly),
+        "html" | "htm" => ("html", LangKind::Grammar),
         "css" => ("css", LangKind::Grammar),
         // Deliberate (2026-12-05): `.scss`/`.less` keep their own
         // ids and stay on the generic tier. They used to detect as
@@ -252,7 +252,7 @@ fn sniff_content(content: &str) -> Detected {
         return detected("xml", LangKind::ProfileOnly);
     }
     if trimmed.starts_with("<!DOCTYPE html") || trimmed.starts_with("<html") {
-        return detected("html", LangKind::ProfileOnly);
+        return detected("html", LangKind::Grammar);
     }
     if serde_json::from_str::<serde_json::Value>(content.trim()).is_ok() {
         return detected("json", LangKind::ProfileOnly);
@@ -353,7 +353,7 @@ mod tests {
             ("a.toml", "toml", LangKind::ProfileOnly),
             ("a.md", "markdown", LangKind::ProfileOnly),
             ("a.sql", "sql", LangKind::ProfileOnly),
-            ("a.html", "html", LangKind::ProfileOnly),
+            ("a.html", "html", LangKind::Grammar),
             ("a.css", "css", LangKind::Grammar),
             ("a.scss", "scss", LangKind::ProfileOnly),
             ("a.less", "less", LangKind::ProfileOnly),
@@ -428,6 +428,7 @@ mod tests {
         assert_eq!(detect("a.rs").tier, Tier::Treesitter);
         assert_eq!(detect("a.tsx").tier, Tier::Treesitter);
         assert_eq!(detect("a.css").tier, Tier::Treesitter);
+        assert_eq!(detect("a.html").tier, Tier::Treesitter);
         // scss/less deliberately stay generic (see from_extension).
         assert_eq!(detect("a.scss").tier, Tier::Generic);
         assert_eq!(detect("a.less").tier, Tier::Generic);

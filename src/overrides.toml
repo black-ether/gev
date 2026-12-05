@@ -344,3 +344,29 @@ label = "at_rule"
 # @scope/@keyframes; this catches the rest, and only when a
 # block is present (a blockless at-rule is a single line or a
 # gap line, never a section).
+
+[[language]]
+id = "html"
+# HTML nodes carry no fields either: an element's name is its
+# `start_tag` child (the description line is the tag's line),
+# and the start tag's presence is also what qualifies the
+# element as a container (elements have no body field/child).
+# Single-line elements stay body lines by the usual policy.
+# `script_element`/`style_element` hold their contents as one
+# raw_text node, so embedded JS/CSS never leaks into the
+# outline as sections of its own.
+[[language.extra_section]]
+kind = "element"
+when_child_kind = ["start_tag"]
+name_child_kind = "start_tag"
+label = "element"
+[[language.extra_section]]
+kind = "script_element"
+when_child_kind = ["start_tag"]
+name_child_kind = "start_tag"
+label = "script"
+[[language.extra_section]]
+kind = "style_element"
+when_child_kind = ["start_tag"]
+name_child_kind = "start_tag"
+label = "style"

@@ -32,7 +32,7 @@ orphaned by a `#[derive]` attribute) and wrote the final report
 
 rust, python, javascript, typescript, tsx, go, c, cpp, css, java,
 csharp, ruby, php, swift, scala, haskell, lua, r, shell (bash),
-zig, dart, elixir, erlang — 23 language ids over 22 grammar crates, all pinned exactly (versions
+zig, dart, elixir, erlang, html — 24 language ids over 23 grammar crates, all pinned exactly (versions
 in `DECISION.md`). Dropped per the 15-minute rule (core never
 downgraded): clojure, kotlin, perl — those now have Tier 2 profiles.
 Languages with no grammar at all (markdown, yaml, toml, json, text,

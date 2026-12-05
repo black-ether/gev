@@ -261,6 +261,7 @@ fn query_source(lang: &str) -> Option<Cow<'static, str>> {
         "elixir" => Cow::Borrowed(tree_sitter_elixir::HIGHLIGHTS_QUERY),
         "erlang" => Cow::Borrowed(tree_sitter_erlang::HIGHLIGHTS_QUERY),
         "css" => Cow::Borrowed(tree_sitter_css::HIGHLIGHTS_QUERY),
+        "html" => Cow::Borrowed(tree_sitter_html::HIGHLIGHTS_QUERY),
         _ => return None,
     };
     Some(q)
@@ -447,6 +448,24 @@ mod tests {
         assert_eq!(h.line(1), vec![(0, 6, Group::Comment)]);
         assert_eq!(h.line(2), vec![(0, 6, Group::Comment)]);
         assert!(h.line(3).iter().any(|&(_, _, g)| g == Group::Keyword));
+    }
+
+    #[test]
+    fn html_query_paints_tags_and_attributes() {
+        let h = hl("html", "<article class=\"card\">\n  <p>hi</p>\n</article>");
+        let spans = h.line(1);
+        assert!(
+            spans.iter().any(|&(_, _, g)| g == Group::Tag),
+            "tag name painted: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|&(_, _, g)| g == Group::Property),
+            "attribute name painted: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|&(_, _, g)| g == Group::String),
+            "attribute value painted: {spans:?}"
+        );
     }
 
     #[test]

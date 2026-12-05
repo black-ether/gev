@@ -150,6 +150,7 @@ pub fn language_for(lang: &str) -> Option<Language> {
         "elixir" => tree_sitter_elixir::LANGUAGE,
         "erlang" => tree_sitter_erlang::LANGUAGE,
         "css" => tree_sitter_css::LANGUAGE,
+        "html" => tree_sitter_html::LANGUAGE,
         _ => return None,
     };
     Some(lang_fn.into())
@@ -2533,6 +2534,7 @@ mod tests {
         ("elixir", "sample.ex", "source", &["call"]),
         ("erlang", "sample.erl", "source_file", &["function_clause", "module_attribute"]),
         ("css", "sample.css", "stylesheet", &["rule_set", "media_statement", "keyframes_statement", "keyframe_block", "declaration"]),
+        ("html", "sample.html", "document", &["element", "script_element", "style_element", "start_tag", "raw_text"]),
     ];
 
     #[test]
@@ -2609,6 +2611,29 @@ mod tests {
             check_ok(&outcome, &src);
             assert_eq!(outcome.error_region_lines, 0, "{lang}: fixture must have no error lines");
         }
+    }
+
+    #[test]
+    fn html_fixture_nests_elements_and_contains_script() {
+        // HTML via tree-sitter-html: elements nest by tag
+        // structure; the <script> body is one raw_text node, so
+        // its function never leaks out as a top-level section.
+        let o = outline_fixture("html", "sample.html");
+        assert!(!o.fallback, "html fixture must not fall back (reason: {:?})", o.fallback_reason);
+        assert_eq!(o.tier, Tier::Treesitter);
+        let kinds = section_kinds(&o.sections);
+        for k in ["element", "script", "style"] {
+            assert!(kinds.contains(&k.to_string()), "html {k}: {kinds:?}");
+        }
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let html = flat.iter().find(|s| s.description.starts_with("<html")).expect("html element");
+        assert_eq!(html.children.len(), 2, "head + body: {:?}", html.children);
+        assert!(
+            !flat.iter().any(|s| s.description.contains("function total")),
+            "script contents must not surface as sections: {kinds:?}"
+        );
+        check_ok(&o, &fixture("html", "sample.html"));
     }
 
     #[test]
