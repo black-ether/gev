@@ -102,6 +102,7 @@ fn json_response(status: u16, body: &str) -> String {
 
 fn cfg(base_url: &str) -> AiConfig {
     AiConfig {
+        provider_name: "stub".to_string(),
         base_url: base_url.to_string(),
         model: "stub/model".to_string(),
         // An env var that is never set: keyless mode.
@@ -288,4 +289,49 @@ fn cancel_stops_the_stream_without_a_done() {
         extra.is_empty(),
         "no events after cancel (no Done, no Error), got {extra:?}"
     );
+}
+
+#[test]
+fn models_fetch_parses_the_list_and_asks_for_the_right_path() {
+    let body = r#"{"data": [
+        {"id": "vendor/big", "context_length": 262144,
+         "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+        {"id": "vendor/free-one:free", "context_length": 128000,
+         "pricing": {"prompt": "0", "completion": "0"}}
+    ]}"#;
+    let stub = start_stub(vec![json_response(200, body)]);
+    let (tx, rx) = mpsc::channel();
+    ai::spawn_models(stub.base_url.clone(), None, tx);
+    let models = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the fetch answers")
+        .expect("the list parses");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "vendor/big");
+    assert_eq!(models[0].context_length, Some(262144));
+    assert!(!models[0].free);
+    assert!(models[1].free, "the :free model is tagged");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("GET /v1/models"),
+        "the fetch hit the models endpoint: {}",
+        requests[0].lines().next().unwrap_or_default()
+    );
+}
+
+#[test]
+fn models_fetch_surfaces_an_http_error() {
+    let stub = start_stub(vec![json_response(
+        401,
+        r#"{"error": {"message": "bad key"}}"#,
+    )]);
+    let (tx, rx) = mpsc::channel();
+    ai::spawn_models(stub.base_url.clone(), None, tx);
+    let err = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the fetch answers")
+        .expect_err("a 401 is an error");
+    assert!(err.contains("HTTP 401"), "the error surfaces: {err}");
+    assert!(err.contains("bad key"), "the provider's message rides along: {err}");
 }

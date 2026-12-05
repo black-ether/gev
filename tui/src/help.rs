@@ -136,6 +136,9 @@ keys — view:
   ↑/↓ move    ←/→ fold / unfold one level    mouse click / wheel
   Enter edit section    c compact    m comments    t theme preset
   / find    n / N next / previous match    a ask AI    q / Esc quit
+  mouse drag selects rendered text; Ctrl+C copies the selection
+
+keys — AI panel:  Enter ask    Ctrl+P switch provider / model    Esc close
 
 keys — edit:
   Ctrl+S save and stay    Esc discard (asks first when dirty)
@@ -145,8 +148,8 @@ keys — edit:
 config:
   ~/.config/gev/theme.toml  the Custom theme preset — created
       on first run; see docs/tui/THEME.md
-  ~/.config/gev/state.toml  remembered preset, compact + comments
-      choices (written by gev; delete it to reset)
+  ~/.config/gev/state.toml  remembered preset, compact, comments
+      + AI provider/model choices (written by gev)
   ~/.config/gev/ai.toml  AI provider for the a key — created
       on first run; see docs/tui/AI.md
 

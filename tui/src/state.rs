@@ -51,7 +51,7 @@ use crate::theme::{self, PresetId};
 /// The remembered choices, each field optional: a field
 /// the file does not (validly) state falls back to the
 /// ordinary startup rules, independently of its sibling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedState {
     /// The last run's active preset.
     pub preset: Option<PresetId>,
@@ -64,17 +64,74 @@ pub struct PersistedState {
     /// comments view worth showing (see
     /// `app::Model::attach_state`).
     pub comments: Option<bool>,
+    /// The AI panel's remembered choices (provider and
+    /// model picks, panel-added providers). Only NAMES
+    /// live here — provider names, model ids, and the
+    /// NAMES of key environment variables; a key itself
+    /// is never state.
+    pub ai: AiSlice,
 }
 
-/// The state file's raw shape: both fields as untyped
-/// values, so one field's bad type cannot take the
-/// other down with it (the wholly-unparseable case is
-/// caught one level up, by the TOML parse itself).
+/// A provider the user added from the AI panel that
+/// could not be appended to `ai.toml` (or has not been
+/// yet): the same four fields an `ai.toml`
+/// `[[providers]]` entry carries.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AddedProvider {
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+}
+
+/// The AI slice of the state file: the active provider
+/// name, per-provider model overrides (provider name →
+/// model id), and any panel-added providers stored here
+/// instead of `ai.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AiSlice {
+    pub provider: Option<String>,
+    pub models: Vec<(String, String)>,
+    pub providers: Vec<AddedProvider>,
+}
+
+impl AiSlice {
+    /// Nothing remembered: the writer then emits
+    /// exactly the pre-AI three-line state file.
+    pub fn is_empty(&self) -> bool {
+        self.provider.is_none() && self.models.is_empty() && self.providers.is_empty()
+    }
+
+    /// The remembered model override for a provider.
+    pub fn model_for(&self, provider: &str) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|(name, _)| name == provider)
+            .map(|(_, model)| model.as_str())
+    }
+
+    /// Set (or replace) a provider's model override.
+    pub fn set_model(&mut self, provider: &str, model: &str) {
+        if let Some(entry) = self.models.iter_mut().find(|(name, _)| name == provider) {
+            entry.1 = model.to_string();
+        } else {
+            self.models.push((provider.to_string(), model.to_string()));
+        }
+    }
+}
+
+/// The state file's raw shape: every field as an
+/// untyped value, so one field's bad type cannot take
+/// the others down with it (the wholly-unparseable case
+/// is caught one level up, by the TOML parse itself).
 #[derive(Deserialize)]
 struct RawState {
     preset: Option<toml::Value>,
     compact: Option<toml::Value>,
     comments: Option<toml::Value>,
+    ai_provider: Option<toml::Value>,
+    ai_models: Option<toml::Value>,
+    ai_providers: Option<toml::Value>,
 }
 
 /// Load the persisted state from its default location
@@ -113,7 +170,73 @@ fn parse(text: &str) -> PersistedState {
             .and_then(PresetId::from_name),
         compact: raw.compact.as_ref().and_then(|v| v.as_bool()),
         comments: raw.comments.as_ref().and_then(|v| v.as_bool()),
+        ai: AiSlice {
+            provider: raw
+                .ai_provider
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            models: parse_ai_models(raw.ai_models.as_ref()),
+            providers: parse_ai_providers(raw.ai_providers.as_ref()),
+        },
     }
+}
+
+/// The `[ai_models]` table: string → string entries
+/// only, sorted by provider name so the in-memory
+/// shape is canonical (the writer sorts identically,
+/// which keeps write-then-compare stable).
+fn parse_ai_models(value: Option<&toml::Value>) -> Vec<(String, String)> {
+    let Some(table) = value.and_then(|v| v.as_table()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = table
+        .iter()
+        .filter_map(|(name, model)| {
+            model
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|m| (name.clone(), m.to_string()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The `[[ai_providers]]` array: entries with a usable
+/// name and endpoint only; the other two fields default
+/// to empty (unchosen model, keyless).
+fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
+    let Some(entries) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let table = entry.as_table()?;
+            let field = |key: &str| {
+                table
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let name = field("name");
+            let base_url = field("base_url");
+            if name.is_empty() || base_url.is_empty() {
+                return None;
+            }
+            Some(AddedProvider {
+                name,
+                base_url,
+                model: field("model"),
+                api_key_env: field("api_key_env"),
+            })
+        })
+        .collect()
 }
 
 /// Write the effective triple to the state file at its
@@ -131,16 +254,77 @@ pub fn save(preset: PresetId, compact: bool, comments: bool) {
 /// and every failure is swallowed: persistence must
 /// never interrupt viewing.
 pub fn save_to_path(path: &Path, preset: PresetId, compact: bool, comments: bool) {
+    save_full(path, preset, compact, comments, &AiSlice::default());
+}
+
+/// Write the whole state — the view triple plus the AI
+/// slice — to an explicit path. With an empty AI slice
+/// the output is exactly the historical three lines, so
+/// a run that never touches the AI panel leaves the
+/// file byte-identical to what it has always been.
+pub fn save_full(
+    path: &Path,
+    preset: PresetId,
+    compact: bool,
+    comments: bool,
+    ai: &AiSlice,
+) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let text = format!(
+    let mut text = format!(
         "preset = \"{}\"\ncompact = {}\ncomments = {}\n",
         preset.name(),
         compact,
         comments
     );
+    if !ai.is_empty() {
+        if let Some(provider) = &ai.provider {
+            text.push_str(&format!("ai_provider = {}\n", basic_string(provider)));
+        }
+        if !ai.models.is_empty() {
+            let mut models = ai.models.clone();
+            models.sort();
+            text.push_str("\n[ai_models]\n");
+            for (name, model) in models {
+                text.push_str(&format!(
+                    "{} = {}\n",
+                    basic_string(&name),
+                    basic_string(&model)
+                ));
+            }
+        }
+        for provider in &ai.providers {
+            text.push_str(&format!(
+                "\n[[ai_providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\nmodel = {}\n",
+                basic_string(&provider.name),
+                basic_string(&provider.base_url),
+                basic_string(&provider.api_key_env),
+                basic_string(&provider.model),
+            ));
+        }
+    }
     let _ = std::fs::write(path, text);
+}
+
+/// Escape a string as a TOML basic string (the subset
+/// the state writer emits).
+fn basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The state file's path for a run that persists (the
@@ -245,6 +429,7 @@ mod tests {
                 preset: Some(PresetId::Matrix),
                 compact: Some(true),
                 comments: Some(true),
+                ai: AiSlice::default(),
             }
         );
         // A second save overwrites wholesale.
@@ -255,8 +440,73 @@ mod tests {
                 preset: Some(PresetId::Default),
                 compact: Some(false),
                 comments: Some(false),
+                ai: AiSlice::default(),
             }
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_reads_the_ai_slice_per_field() {
+        let state = parse(
+            "preset = \"Matrix\"\nai_provider = \"Local\"\n\n[ai_models]\n\"OpenRouter\" = \"vendor/x\"\n\"Local\" = 3\n\n[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\n",
+        );
+        assert_eq!(state.preset, Some(PresetId::Matrix));
+        assert_eq!(state.ai.provider.as_deref(), Some("Local"));
+        assert_eq!(
+            state.ai.models,
+            vec![("OpenRouter".to_string(), "vendor/x".to_string())],
+            "the wrong-typed model entry drops, its sibling stays"
+        );
+        assert_eq!(state.ai.providers.len(), 1);
+        assert_eq!(state.ai.providers[0].name, "Local");
+        assert_eq!(state.ai.providers[0].model, "");
+        assert_eq!(state.ai.providers[0].api_key_env, "");
+        // A provider entry without an endpoint drops.
+        let state = parse("[[ai_providers]]\nname = \"NoUrl\"\n");
+        assert!(state.ai.providers.is_empty());
+        // Nothing AI-shaped at all: the empty slice.
+        let state = parse("compact = true\n");
+        assert_eq!(state.ai, AiSlice::default());
+    }
+
+    #[test]
+    fn save_full_with_an_empty_ai_slice_is_the_historical_format() {
+        let dir = std::env::temp_dir().join(format!("gev-state-ai0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.toml");
+        save_full(&path, PresetId::Default, false, false, &AiSlice::default());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "preset = \"Default\"\ncompact = false\ncomments = false\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_full_round_trips_the_ai_slice() {
+        let dir = std::env::temp_dir().join(format!("gev-state-ai1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.toml");
+        let mut ai = AiSlice {
+            provider: Some("Local".to_string()),
+            ..AiSlice::default()
+        };
+        ai.set_model("OpenRouter", "vendor/x");
+        ai.set_model("Local", "llama3.1");
+        ai.set_model("Local", "llama3.2");
+        ai.providers.push(AddedProvider {
+            name: "Local".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+        });
+        save_full(&path, PresetId::Bare, true, false, &ai);
+        let back = load_from_path(&path);
+        assert_eq!(back.preset, Some(PresetId::Bare));
+        ai.models.sort();
+        assert_eq!(back.ai, ai, "the slice round-trips (models canonicalised sorted)");
+        assert_eq!(back.ai.model_for("Local"), Some("llama3.2"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

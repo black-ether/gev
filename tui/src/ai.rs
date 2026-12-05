@@ -37,12 +37,54 @@ pub const SOFT_CAP_TOKENS: usize = 8_000;
 /// model is told to answer with what it has.
 pub const MAX_FETCH_ROUNDS: usize = 4;
 
-/// The resolved AI configuration: the flat `ai.toml`
-/// fields with their defaults applied per field, so a
-/// partial or malformed file still yields a usable
-/// config (the theme loader's per-entry discipline).
+/// One named provider: an OpenAI-shaped endpoint, the
+/// environment variable holding its key, and its
+/// default model. Providers come from `ai.toml`'s
+/// `[[providers]]` list (or the v1 flat fields, which
+/// synthesise one), plus any the user added from the
+/// panel that live in `state.toml` instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provider {
+    pub name: String,
+    /// Provider endpoint base; requests go to
+    /// `{base_url}/chat/completions`, the model list to
+    /// `{base_url}/models`.
+    pub base_url: String,
+    /// The provider's default model slug. May be empty:
+    /// no model chosen yet (the panel's switcher is how
+    /// one gets picked).
+    pub model: String,
+    /// The environment variable holding the API key.
+    /// Empty = no key is sent (keyless local providers).
+    pub api_key_env: String,
+}
+
+impl Provider {
+    /// The built-in default: OpenRouter with its free
+    /// starter model.
+    pub fn default_openrouter() -> Provider {
+        Provider {
+            name: "OpenRouter".to_string(),
+            base_url: DEFAULT_BASE_URL.to_string(),
+            model: DEFAULT_MODEL.to_string(),
+            api_key_env: DEFAULT_KEY_ENV.to_string(),
+        }
+    }
+
+    /// Whether this provider expects a key at all.
+    pub fn wants_key(&self) -> bool {
+        !self.api_key_env.is_empty()
+    }
+}
+
+/// The resolved AI configuration: one provider with
+/// its effective model (a per-provider `state.toml`
+/// override beats the provider's own default), plus
+/// the shared system-prompt layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiConfig {
+    /// The active provider's display name.
+    pub provider_name: String,
     /// Provider endpoint base; requests go to
     /// `{base_url}/chat/completions`.
     pub base_url: String,
@@ -59,6 +101,7 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         AiConfig {
+            provider_name: "OpenRouter".to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             api_key_env: DEFAULT_KEY_ENV.to_string(),
@@ -67,40 +110,205 @@ impl Default for AiConfig {
     }
 }
 
-/// The `ai.toml` deserialisation shape: every field
-/// optional, defaults filled by `AiConfig::default`.
+/// The `ai.toml` deserialisation shape: the v1 flat
+/// fields (all optional), the optional `provider`
+/// selector naming the default-active entry of the
+/// `[[providers]]` list, and the list itself.
 #[derive(Debug, Default, serde::Deserialize)]
 struct AiFile {
     base_url: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
     system_prompt_extra: Option<String>,
+    provider: Option<String>,
+    providers: Option<Vec<ProviderFile>>,
+}
+
+/// One `[[providers]]` entry as written in `ai.toml`.
+#[derive(Debug, serde::Deserialize)]
+struct ProviderFile {
+    name: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key_env: Option<String>,
+}
+
+/// The parsed provider set from one `ai.toml`: the
+/// list (never empty — the built-in default stands in
+/// when the file names none), the config-level
+/// preferred provider name, and the shared
+/// system-prompt layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiProviders {
+    pub list: Vec<Provider>,
+    pub preferred: Option<String>,
+    pub system_prompt_extra: String,
+}
+
+impl Default for AiProviders {
+    fn default() -> Self {
+        AiProviders {
+            list: vec![Provider::default_openrouter()],
+            preferred: None,
+            system_prompt_extra: String::new(),
+        }
+    }
+}
+
+impl AiProviders {
+    /// Parse config text. The v1 flat fields, when any
+    /// is present, synthesise the FIRST provider (named
+    /// "OpenRouter" when its endpoint is OpenRouter's,
+    /// else "default"), with per-field defaults exactly
+    /// as the flat format always applied them; the
+    /// `[[providers]]` entries follow. Entries without
+    /// a usable name or endpoint are skipped, duplicate
+    /// names keep the first, and an empty result falls
+    /// back to the built-in default — so a malformed or
+    /// partial file still yields a usable set.
+    pub fn from_toml_str(text: &str) -> AiProviders {
+        let Ok(file) = toml::from_str::<AiFile>(text) else {
+            return AiProviders::default();
+        };
+        let mut out = AiProviders {
+            list: Vec::new(),
+            preferred: file
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            system_prompt_extra: file
+                .system_prompt_extra
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+        };
+        // The v1 flat provider, synthesised from the
+        // flat resolution (defaults per missing field).
+        if file.base_url.is_some() || file.model.is_some() || file.api_key_env.is_some() {
+            let mut flat = AiConfig::default();
+            if let Some(v) = file.base_url.filter(|s| !s.trim().is_empty()) {
+                flat.base_url = v.trim().trim_end_matches('/').to_string();
+            }
+            if let Some(v) = file.model.filter(|s| !s.trim().is_empty()) {
+                flat.model = v.trim().to_string();
+            }
+            if let Some(v) = file.api_key_env {
+                flat.api_key_env = v.trim().to_string();
+            }
+            let name = if flat.base_url.contains("openrouter.ai") {
+                "OpenRouter"
+            } else {
+                "default"
+            };
+            out.list.push(Provider {
+                name: name.to_string(),
+                base_url: flat.base_url,
+                model: flat.model,
+                api_key_env: flat.api_key_env,
+            });
+        }
+        for entry in file.providers.unwrap_or_default() {
+            let (Some(name), Some(base_url)) = (
+                entry.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                entry
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            if out.list.iter().any(|p| p.name == name) {
+                continue;
+            }
+            out.list.push(Provider {
+                name: name.to_string(),
+                base_url: base_url.trim_end_matches('/').to_string(),
+                model: entry
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                api_key_env: entry
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+        if out.list.is_empty() {
+            out.list.push(Provider::default_openrouter());
+        }
+        out
+    }
+
+    /// Load the provider set from `ai.toml`'s default
+    /// location. A missing or unreadable file yields
+    /// the defaults.
+    pub fn load() -> AiProviders {
+        match ai_path() {
+            Some(path) => match std::fs::read_to_string(&path) {
+                Ok(text) => AiProviders::from_toml_str(&text),
+                Err(_) => AiProviders::default(),
+            },
+            None => AiProviders::default(),
+        }
+    }
+
+    /// The provider with this exact name, when present.
+    pub fn provider_named(&self, name: &str) -> Option<&Provider> {
+        self.list.iter().find(|p| p.name == name)
+    }
+
+    /// Resolve the effective config: the provider named
+    /// by `active` (the state override) when it exists,
+    /// else the config's `provider` selector, else the
+    /// first entry; the model is the per-provider
+    /// `model_override` when given, else the provider's
+    /// own default.
+    pub fn resolve(
+        &self,
+        active: Option<&str>,
+        model_override: Option<&str>,
+    ) -> AiConfig {
+        let provider = active
+            .and_then(|n| self.provider_named(n))
+            .or_else(|| {
+                self.preferred
+                    .as_deref()
+                    .and_then(|n| self.provider_named(n))
+            })
+            .or_else(|| self.list.first())
+            .cloned()
+            .unwrap_or_else(Provider::default_openrouter);
+        let model = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| provider.model.clone());
+        AiConfig {
+            provider_name: provider.name,
+            base_url: provider.base_url,
+            model,
+            api_key_env: provider.api_key_env,
+            system_prompt_extra: self.system_prompt_extra.clone(),
+        }
+    }
 }
 
 impl AiConfig {
-    /// Parse config text; a malformed file yields the
-    /// defaults wholesale, a partial file the defaults
-    /// per missing field. Blank strings for `base_url` /
-    /// `model` count as missing (a request cannot be
-    /// built on them); a blank `api_key_env` is
-    /// meaningful (no key) and is kept.
+    /// Parse config text into the single effective
+    /// config (no state overrides): the provider
+    /// resolution of `AiProviders::from_toml_str`. A
+    /// malformed file yields the defaults wholesale, a
+    /// partial file the defaults per missing field.
     pub fn from_toml_str(text: &str) -> AiConfig {
-        let mut cfg = AiConfig::default();
-        if let Ok(file) = toml::from_str::<AiFile>(text) {
-            if let Some(v) = file.base_url.filter(|s| !s.trim().is_empty()) {
-                cfg.base_url = v.trim().trim_end_matches('/').to_string();
-            }
-            if let Some(v) = file.model.filter(|s| !s.trim().is_empty()) {
-                cfg.model = v.trim().to_string();
-            }
-            if let Some(v) = file.api_key_env {
-                cfg.api_key_env = v.trim().to_string();
-            }
-            if let Some(v) = file.system_prompt_extra {
-                cfg.system_prompt_extra = v.trim().to_string();
-            }
-        }
-        cfg
+        AiProviders::from_toml_str(text).resolve(None, None)
     }
 
     /// The host the preview line names: the base URL
@@ -172,28 +380,52 @@ pub const AI_TEMPLATE: &str = r##"# gev AI — provider configuration for the `a
 # PRIVACY, plainly: when you ask a question, gev sends the
 # file's folded outline, the section (or block) your cursor
 # is on, your question, and the conversation so far to the
-# provider below — nothing else: no whole file, no other
-# files, no config, and never your API key inside a prompt.
-# The key itself is read from an environment variable
-# (api_key_env below), so it never sits in this file.
+# active provider below — nothing else: no whole file, no
+# other files, no config, and never your API key inside a
+# prompt. Keys are read from environment variables (each
+# provider's api_key_env), so they never sit in this file.
+#
+# Providers: each [[providers]] entry names an endpoint,
+# the environment variable holding its key, and a default
+# model. In the ask panel, Ctrl+P switches provider and
+# model; the switcher can also add a provider, which gev
+# APPENDS to this file as a new [[providers]] entry (it
+# never rewrites what is already here). Your panel choices
+# — the active provider and a per-provider model override —
+# are remembered in state.toml and beat this file's model
+# until you change them; delete those lines there to fall
+# back to the defaults below.
 
+[[providers]]
+# Shown in the panel's provider switcher.
+name = "OpenRouter"
 # The provider endpoint. OpenRouter is the default; any
 # OpenAI-compatible endpoint works (OpenAI, DeepSeek, a
 # local Ollama at http://localhost:11434/v1, ...).
 base_url = "https://openrouter.ai/api/v1"
-
-# The model to ask. OpenRouter slugs look like
-# "vendor/model"; ":free" variants are free-tier (with
-# their own rate limits). This default was a current free
-# model when gev shipped; if it has been retired, pick
-# another from https://openrouter.ai/models.
-model = "google/gemma-4-31b-it:free"
-
 # The environment variable holding your API key, e.g.
 #   export OPENROUTER_API_KEY="sk-or-..."
 # Set it in your shell, not here. An empty value ("")
 # means "send no key" — right for keyless local providers.
 api_key_env = "OPENROUTER_API_KEY"
+# The model to ask. OpenRouter slugs look like
+# "vendor/model"; ":free" variants are free-tier (with
+# their own rate limits). This default was a current free
+# model when gev shipped; if it has been retired, pick
+# another from https://openrouter.ai/models, or press
+# Ctrl+P in the panel and pick from the live list.
+model = "google/gemma-4-31b-it:free"
+
+# A second provider looks like this (uncomment to use):
+# [[providers]]
+# name = "Ollama (local)"
+# base_url = "http://localhost:11434/v1"
+# api_key_env = ""
+# model = "llama3.1"
+
+# Optional: which provider is active when no panel choice
+# has been remembered yet — a provider name from the list.
+# provider = "OpenRouter"
 
 # Optional extra system prompt: your style and domain
 # instructions ("answer tersely", "explain for a Rust
@@ -202,15 +434,198 @@ api_key_env = "OPENROUTER_API_KEY"
 # system_prompt_extra = ""
 "##;
 
+/// The outcome of trying to persist a panel-added
+/// provider into `ai.toml`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AppendOutcome {
+    /// The `[[providers]]` entry was appended to the
+    /// file, existing content untouched.
+    Appended,
+    /// The append was not safe (or not possible); the
+    /// caller keeps the provider in `state.toml`
+    /// instead.
+    FellBack,
+}
+
+/// Escape a string as a TOML basic string (the subset
+/// the appended entry needs).
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Append a provider to `ai.toml` as a new
+/// `[[providers]]` entry — append-only: the existing
+/// bytes are never rewritten or reformatted. The
+/// append is attempted only when it is provably safe:
+/// the file exists, parses as TOML, and contains no
+/// table header other than `[[providers]]` (a value
+/// written under a trailing table header would silently
+/// land in that table, not in the new entry; a `[` at a
+/// line start inside a multi-line string also trips
+/// this check, which simply falls back — the safe
+/// direction). Anything else returns `FellBack` and the
+/// caller stores the provider in `state.toml` instead.
+pub fn append_provider_to_config(path: &std::path::Path, provider: &Provider) -> AppendOutcome {
+    use std::io::Write as _;
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return AppendOutcome::FellBack;
+    };
+    if toml::from_str::<toml::Value>(&text).is_err() {
+        return AppendOutcome::FellBack;
+    }
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('[') && !t.starts_with("[[providers]]") {
+            return AppendOutcome::FellBack;
+        }
+    }
+    let block = format!(
+        "\n[[providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\nmodel = {}\n",
+        toml_basic_string(&provider.name),
+        toml_basic_string(&provider.base_url),
+        toml_basic_string(&provider.api_key_env),
+        toml_basic_string(&provider.model),
+    );
+    let appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(block.as_bytes()));
+    match appended {
+        Ok(()) => AppendOutcome::Appended,
+        Err(_) => AppendOutcome::FellBack,
+    }
+}
+
+/// Append a provider to the `ai.toml` at its default
+/// location (see `append_provider_to_config`).
+pub fn append_provider(provider: &Provider) -> AppendOutcome {
+    match ai_path() {
+        Some(path) => append_provider_to_config(&path, provider),
+        None => AppendOutcome::FellBack,
+    }
+}
+
+/// One entry of a provider's `GET /models` list, as the
+/// panel's switcher shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    /// The model's context length, when the provider
+    /// reports one.
+    pub context_length: Option<u64>,
+    /// Zero-priced, or a `:free` slug: shown with a
+    /// FREE tag in the switcher.
+    pub free: bool,
+}
+
+/// Parse an OpenAI-shaped `GET /models` response body.
+/// Per-entry tolerant: entries without a usable id are
+/// skipped; a body without a `data` array is an error.
+pub fn parse_models(body: &str) -> Result<Vec<ModelInfo>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("the model list was not valid JSON ({e})"))?;
+    let data = value
+        .get("data")
+        .and_then(|d| d.as_array())
+        .ok_or_else(|| "the model list had no data array".to_string())?;
+    let mut out = Vec::new();
+    for entry in data {
+        let Some(id) = entry
+            .get("id")
+            .and_then(|i| i.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let zero_priced = |key: &str| {
+            entry
+                .pointer(&format!("/pricing/{key}"))
+                .and_then(|p| p.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_some_and(|v| v == 0.0)
+        };
+        out.push(ModelInfo {
+            id: id.to_string(),
+            context_length: entry.get("context_length").and_then(|c| c.as_u64()),
+            free: id.ends_with(":free") || (zero_priced("prompt") && zero_priced("completion")),
+        });
+    }
+    Ok(out)
+}
+
+/// Fetch a provider's model list on a worker thread
+/// (`GET {base_url}/models`, OpenAI-shaped); the result
+/// arrives on `tx`. The viewer never blocks on it.
+pub fn spawn_models(
+    base_url: String,
+    key: Option<String>,
+    tx: Sender<Result<Vec<ModelInfo>, String>>,
+) {
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_models(&base_url, key.as_deref()));
+    });
+}
+
+fn fetch_models(base_url: &str, key: Option<&str>) -> Result<Vec<ModelInfo>, String> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut req = agent
+        .get(&url)
+        .header("HTTP-Referer", "https://github.com/black-ether/rrg")
+        .header("X-Title", "gev");
+    if let Some(key) = key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut resp = req
+        .call()
+        .map_err(|e| friendly_transport_error(&e))?;
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(http_error_message(status, &text));
+    }
+    parse_models(&text)
+}
+
 /// Read the API key from the environment variable the
 /// config names, at send time. `None` when the config
 /// wants no key, or when the variable is unset/empty —
 /// the caller turns the latter into the setup notice.
 pub fn resolve_key(cfg: &AiConfig) -> Option<String> {
-    if !cfg.wants_key() {
+    resolve_provider_key(&Provider {
+        name: cfg.provider_name.clone(),
+        base_url: cfg.base_url.clone(),
+        model: cfg.model.clone(),
+        api_key_env: cfg.api_key_env.clone(),
+    })
+}
+
+/// `resolve_key` for a bare provider (the model-list
+/// fetch resolves the key before any config exists).
+pub fn resolve_provider_key(provider: &Provider) -> Option<String> {
+    if !provider.wants_key() {
         return None;
     }
-    std::env::var(&cfg.api_key_env)
+    std::env::var(&provider.api_key_env)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -869,6 +1284,165 @@ mod tests {
         assert_eq!(parse_need("NEED: something else"), None);
         assert_eq!(parse_need("The answer is 42."), None);
         assert_eq!(parse_need(""), None);
+    }
+
+    #[test]
+    fn v1_flat_fields_synthesise_a_single_provider() {
+        // The Phase-1 shape: only flat fields. An
+        // OpenRouter endpoint names the provider
+        // "OpenRouter"; anything else is "default".
+        let p = AiProviders::from_toml_str(
+            "base_url = \"https://openrouter.ai/api/v1\"\nmodel = \"m/1\"\napi_key_env = \"K\"\n",
+        );
+        assert_eq!(p.list.len(), 1);
+        assert_eq!(p.list[0].name, "OpenRouter");
+        assert_eq!(p.list[0].model, "m/1");
+        assert_eq!(p.list[0].api_key_env, "K");
+        let p = AiProviders::from_toml_str(
+            "base_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\n",
+        );
+        assert_eq!(p.list.len(), 1);
+        assert_eq!(p.list[0].name, "default");
+        assert_eq!(p.list[0].model, DEFAULT_MODEL, "flat defaults still fill");
+        // No provider fields at all: the built-in
+        // default stands in.
+        let p = AiProviders::from_toml_str("system_prompt_extra = \"be terse\"\n");
+        assert_eq!(p.list, vec![Provider::default_openrouter()]);
+        assert_eq!(p.system_prompt_extra, "be terse");
+    }
+
+    #[test]
+    fn providers_list_parsing_skips_and_dedups() {
+        let text = r#"
+provider = "Second"
+
+[[providers]]
+name = "First"
+base_url = "https://one.example/v1"
+api_key_env = "K1"
+model = "m1"
+
+[[providers]]
+name = "Second"
+base_url = "https://two.example/v1"
+
+[[providers]]
+name = "First"
+base_url = "https://dupe.example/v1"
+
+[[providers]]
+name = ""
+base_url = "https://blank-name.example/v1"
+
+[[providers]]
+name = "NoEndpoint"
+"#;
+        let p = AiProviders::from_toml_str(text);
+        assert_eq!(p.list.len(), 2, "dupes and unusable entries drop: {:?}", p.list);
+        assert_eq!(p.list[0].name, "First");
+        assert_eq!(p.list[1].name, "Second");
+        assert_eq!(p.list[1].model, "", "an absent model stays unchosen");
+        assert_eq!(p.list[1].api_key_env, "", "an absent key env is keyless");
+        assert_eq!(p.preferred.as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn resolve_prefers_state_then_config_then_first_and_model_override_wins() {
+        let p = AiProviders::from_toml_str(
+            "provider = \"Second\"\n\
+             [[providers]]\nname = \"First\"\nbase_url = \"https://one/v1\"\nmodel = \"m1\"\n\
+             [[providers]]\nname = \"Second\"\nbase_url = \"https://two/v1\"\nmodel = \"m2\"\n",
+        );
+        // Config selector beats list order.
+        let cfg = p.resolve(None, None);
+        assert_eq!(cfg.provider_name, "Second");
+        assert_eq!(cfg.model, "m2");
+        // The state-active provider beats the selector.
+        let cfg = p.resolve(Some("First"), None);
+        assert_eq!(cfg.provider_name, "First");
+        assert_eq!(cfg.base_url, "https://one/v1");
+        // A stale state name falls back to the selector.
+        let cfg = p.resolve(Some("Gone"), None);
+        assert_eq!(cfg.provider_name, "Second");
+        // The per-provider model override beats the
+        // provider's own model; a blank one does not.
+        let cfg = p.resolve(Some("First"), Some("picked/model"));
+        assert_eq!(cfg.model, "picked/model");
+        let cfg = p.resolve(Some("First"), Some("  "));
+        assert_eq!(cfg.model, "m1");
+    }
+
+    #[test]
+    fn append_provider_appends_without_touching_existing_bytes() {
+        let dir = std::env::temp_dir().join(format!("gev-append-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ai.toml");
+        let original = "base_url = \"https://openrouter.ai/api/v1\"\nmodel = \"m/1\"\napi_key_env = \"K\"\n";
+        std::fs::write(&path, original).unwrap();
+        let new = Provider {
+            name: "Local \"quoted\"".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+        };
+        assert_eq!(append_provider_to_config(&path, &new), AppendOutcome::Appended);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(original), "existing bytes untouched");
+        // The merged file parses as BOTH providers: the
+        // flat synthesis first, the appended entry after.
+        let p = AiProviders::from_toml_str(&after);
+        assert_eq!(p.list.len(), 2);
+        assert_eq!(p.list[0].name, "OpenRouter");
+        assert_eq!(p.list[1].name, "Local \"quoted\"");
+        assert_eq!(p.list[1].base_url, "http://localhost:11434/v1");
+        // A missing file cannot be appended to.
+        assert_eq!(
+            append_provider_to_config(&dir.join("nope.toml"), &new),
+            AppendOutcome::FellBack
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_provider_refuses_when_a_table_header_would_capture_the_entry() {
+        let dir = std::env::temp_dir().join(format!("gev-append2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, "[other]\nx = 1\n").unwrap();
+        let new = Provider::default_openrouter();
+        assert_eq!(append_provider_to_config(&path, &new), AppendOutcome::FellBack);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[other]\nx = 1\n",
+            "a refused append writes nothing"
+        );
+        // Unparseable content refuses too.
+        std::fs::write(&path, "this is = not toml =\n").unwrap();
+        assert_eq!(append_provider_to_config(&path, &new), AppendOutcome::FellBack);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_models_reads_ids_context_and_free() {
+        let body = r#"{"data": [
+            {"id": "vendor/big", "context_length": 262144,
+             "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+            {"id": "vendor/free-one:free", "context_length": 128000,
+             "pricing": {"prompt": "0.5", "completion": "0.5"}},
+            {"id": "vendor/zero", "pricing": {"prompt": "0", "completion": "0.0"}},
+            {"name": "no id here"},
+            {"id": "vendor/plain"}
+        ]}"#;
+        let models = parse_models(body).expect("the list parses");
+        assert_eq!(models.len(), 4, "the id-less entry is skipped");
+        assert_eq!(models[0].context_length, Some(262144));
+        assert!(!models[0].free, "priced is not free");
+        assert!(models[1].free, "the :free suffix marks it");
+        assert!(models[2].free, "zero pricing marks it");
+        assert_eq!(models[2].context_length, None);
+        assert!(!models[3].free);
+        assert!(parse_models("{}").is_err(), "no data array is an error");
+        assert!(parse_models("not json").is_err());
     }
 
     #[test]

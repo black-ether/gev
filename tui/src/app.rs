@@ -187,6 +187,72 @@ pub struct AiPanel {
     /// last draw — the scroll arithmetic's inputs.
     last_total: usize,
     last_visible: usize,
+    /// The provider set the panel works with: the
+    /// `ai.toml` list (refreshed at every open) merged
+    /// with any providers the panel itself added that
+    /// live in state (the file's entries win name
+    /// clashes).
+    providers: Vec<ai::Provider>,
+    /// The shared system-prompt layer from `ai.toml`,
+    /// carried into every resolved config.
+    system_extra: String,
+    /// Index into `providers` of the active provider.
+    active_provider: usize,
+    /// The provider/model switcher dropdown, while open.
+    dropdown: Option<AiDropdown>,
+    /// The in-flight `GET /models` receiver, and the
+    /// provider name it was fetched for.
+    models_rx: Option<Receiver<Result<Vec<ai::ModelInfo>, String>>>,
+    models_for: Option<String>,
+    /// Model lists fetched this session, per provider
+    /// name (errors cached too: a failed provider is
+    /// not re-fetched on every dropdown open).
+    models_cache: Vec<(String, Result<Vec<ai::ModelInfo>, String>)>,
+    /// The add-provider form, while open.
+    form: Option<ProviderForm>,
+    /// The key-setup notice has been shown for the
+    /// current panel open (it is a notice inside the
+    /// panel now, once per open — the panel itself
+    /// always opens, so providers stay reachable).
+    setup_notice_shown: bool,
+}
+
+/// The provider/model switcher dropdown's state: a
+/// filter typed over the model list, and the selected
+/// row's index into the item list (see
+/// `Model::dropdown_items`).
+#[derive(Debug)]
+struct AiDropdown {
+    filter: String,
+    selected: usize,
+}
+
+/// One selectable row of the switcher dropdown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DropItem {
+    /// A provider (index into `AiPanel::providers`).
+    Provider(usize),
+    /// The "+ add provider…" row.
+    AddProvider,
+    /// A model (index into the active provider's
+    /// fetched list).
+    Model(usize),
+    /// The current effective model, shown alone when
+    /// the fetch failed.
+    CurrentModel,
+}
+
+/// The add-provider form's state: four text fields
+/// (Name, Base URL, API key env var, Model), the
+/// focused field, its cursor (a char index), and a
+/// validation error to show. The form collects the key
+/// env var's NAME only — never the key itself.
+#[derive(Debug)]
+struct ProviderForm {
+    fields: [String; 4],
+    field: usize,
+    cursor: usize,
+    error: Option<String>,
 }
 
 impl AiPanel {
@@ -194,6 +260,32 @@ impl AiPanel {
     fn streaming(&self) -> bool {
         self.rx.is_some()
     }
+}
+
+/// A context length as the switcher shows it:
+/// `262k ctx`, `1M ctx`, `128 ctx`.
+fn fmt_ctx(n: u64) -> String {
+    if n >= 1_000_000 && n % 1_000_000 == 0 {
+        format!("{}M ctx", n / 1_000_000)
+    } else if n >= 1_000 {
+        format!("{}k ctx", n / 1_000)
+    } else {
+        format!("{n} ctx")
+    }
+}
+
+/// The key-setup notice text for a config whose key
+/// env var is unset: names the variable and the config
+/// file, exactly as the Phase-1 status-line refusal
+/// did — it now lives inside the panel.
+fn ai_setup_notice(cfg: &ai::AiConfig) -> String {
+    let path = ai::ai_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.config/gev/ai.toml".to_string());
+    format!(
+        "AI isn't set up for {}: set {} in your shell (config: {path}) — or press Ctrl+P to switch provider",
+        cfg.provider_name, cfg.api_key_env
+    )
 }
 
 /// The interactive state (the Elm "model").
@@ -257,6 +349,13 @@ pub struct Model {
     /// alone, never this one.
     state_path: Option<PathBuf>,
     state_known: Option<(PresetId, bool, bool)>,
+    /// The AI slice of the persisted state: the panel's
+    /// remembered provider/model choices, in the same
+    /// write-through discipline as the triple above (a
+    /// write happens when either moves). Names only —
+    /// never a key.
+    state_ai: crate::state::AiSlice,
+    state_ai_known: Option<crate::state::AiSlice>,
     /// Which outline is on screen (see `ViewKind`).
     pub view: ViewKind,
     /// The comments view's data for the loaded file,
@@ -542,6 +641,8 @@ impl Model {
             theme_sig,
             state_path: None,
             state_known: None,
+            state_ai: crate::state::AiSlice::default(),
+            state_ai_known: None,
             view: ViewKind::Structure,
             comments: None,
             parked_expanded: HashSet::new(),
@@ -1780,6 +1881,11 @@ impl Model {
             (Some(preset), Some(compact), Some(comments)) => Some((preset, compact, comments)),
             _ => None,
         };
+        // The AI slice the file holds, as parsed: the
+        // panel's choices start from it, and it pins
+        // what the next write must actually change.
+        self.state_ai = stored.ai.clone();
+        self.state_ai_known = Some(stored.ai);
         if let Some(preset) = stored.preset {
             let before = self.theme_set.active();
             if self.theme_set.try_set_active(preset) && self.theme_set.active() != before {
@@ -1838,11 +1944,14 @@ impl Model {
             self.compact,
             self.view == ViewKind::Comments,
         );
-        if self.state_known == Some(triple) {
+        if self.state_known == Some(triple)
+            && self.state_ai_known.as_ref() == Some(&self.state_ai)
+        {
             return;
         }
-        crate::state::save_to_path(&path, triple.0, triple.1, triple.2);
+        crate::state::save_full(&path, triple.0, triple.1, triple.2, &self.state_ai);
         self.state_known = Some(triple);
+        self.state_ai_known = Some(self.state_ai.clone());
     }
 
     /// The `t` key (view mode): cycle the theme preset —
@@ -3643,10 +3752,19 @@ impl Model {
     }
 
     /// A plain click released inside the AI panel: a
-    /// click on a thinking header toggles that block.
-    /// (The title row's chip arrives with the model
-    /// switcher; it hooks in here.)
+    /// click on the title row is the provider/model
+    /// chip — it toggles the switcher dropdown; a click
+    /// on a thinking header toggles that block. While
+    /// the dropdown or the form is open, other panel
+    /// clicks do nothing.
     fn panel_click_release(&mut self, _column: u16, row: u16) {
+        if self.ai.outer_rect.is_some_and(|r| row == r.y) {
+            self.ai_toggle_dropdown();
+            return;
+        }
+        if self.ai.dropdown.is_some() || self.ai.form.is_some() {
+            return;
+        }
         if let Some(&(_, entry)) = self
             .ai
             .thinking_hits
@@ -4362,26 +4480,90 @@ impl Model {
     /// file and the variable instead of a broken panel.
     fn open_ai_panel(&mut self) {
         let _ = ai::ensure_template();
-        let cfg = ai::load_config();
-        if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
-            let path = ai::ai_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "~/.config/gev/ai.toml".to_string());
-            self.status = Some(format!(
-                "AI isn't set up: set {} in your shell (config: {path})",
-                cfg.api_key_env
-            ));
-            return;
-        }
         // A fresh load on every open: an ai.toml edit
-        // takes effect on the next open.
-        self.ai.config = Some(cfg);
+        // takes effect on the next open. Providers the
+        // panel itself added that live in state join the
+        // file's list (the file wins name clashes).
+        let parsed = ai::AiProviders::load();
+        let mut list = parsed.list.clone();
+        for added in &self.state_ai.providers {
+            if list.iter().any(|p| p.name == added.name) {
+                continue;
+            }
+            list.push(ai::Provider {
+                name: added.name.clone(),
+                base_url: added.base_url.clone(),
+                model: added.model.clone(),
+                api_key_env: added.api_key_env.clone(),
+            });
+        }
+        self.ai.providers = list;
+        self.ai.system_extra = parsed.system_prompt_extra.clone();
+        // The active provider: the remembered choice,
+        // else the config's `provider` selector, else
+        // the first entry.
+        let active = self
+            .state_ai
+            .provider
+            .as_deref()
+            .and_then(|n| self.ai.providers.iter().position(|p| p.name == n))
+            .or_else(|| {
+                parsed
+                    .preferred
+                    .as_deref()
+                    .and_then(|n| self.ai.providers.iter().position(|p| p.name == n))
+            })
+            .unwrap_or(0);
+        self.ai.active_provider = active;
+        self.ai_apply_provider();
         if self.ai.history.is_empty() {
             let (target, path) = self.ai_target();
             self.ai.target = Some(target);
             self.ai.target_path = path;
         }
         self.ai.open = true;
+        self.ai.follow = true;
+        self.ai.setup_notice_shown = false;
+        // The panel always opens — a missing key is a
+        // notice inside it (and sends refuse), never a
+        // locked door: the provider switcher must stay
+        // reachable precisely when the configured
+        // provider is unusable.
+        if let Some(cfg) = self.ai.config.clone() {
+            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+                self.ai_notice(ai_setup_notice(&cfg));
+                self.ai.setup_notice_shown = true;
+            }
+        }
+    }
+
+    /// Resolve the panel's effective config from the
+    /// active provider plus the remembered per-provider
+    /// model override.
+    fn ai_apply_provider(&mut self) {
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            return;
+        };
+        let provider = provider.clone();
+        let model = self
+            .state_ai
+            .model_for(&provider.name)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| provider.model.clone());
+        self.ai.config = Some(ai::AiConfig {
+            provider_name: provider.name.clone(),
+            base_url: provider.base_url.clone(),
+            model,
+            api_key_env: provider.api_key_env.clone(),
+            system_prompt_extra: self.ai.system_extra.clone(),
+        });
+    }
+
+    /// Push a panel-level notice and stick the
+    /// transcript to its bottom.
+    fn ai_notice(&mut self, text: String) {
+        self.ai.entries.push(AiEntry::Notice(text));
         self.ai.follow = true;
     }
 
@@ -4405,6 +4587,8 @@ impl Model {
         self.ai.cap_warned = false;
         self.ai.thinking_entry = None;
         self.ai.answer_entry = None;
+        self.ai.dropdown = None;
+        self.ai.form = None;
         if had && self.ai.open {
             self.ai.entries.push(AiEntry::Notice(
                 "the file changed on disk — conversation reset".to_string(),
@@ -4552,6 +4736,18 @@ impl Model {
         if self.ai.streaming() {
             return format!("asking {} @ {}…", cfg.model, cfg.host());
         }
+        if cfg.wants_key() && ai::resolve_key(cfg).is_none() {
+            return format!(
+                "{} · key not set — set {} in your shell, or Ctrl+P to switch provider",
+                cfg.provider_name, cfg.api_key_env
+            );
+        }
+        if cfg.model.trim().is_empty() {
+            return format!(
+                "{} · no model chosen — Ctrl+P to pick one",
+                cfg.provider_name
+            );
+        }
         let typed = self.ai.input.trim();
         let question = if typed.is_empty() {
             "Explain this section."
@@ -4601,6 +4797,20 @@ impl Model {
     /// warning the preview line shows; the second sends.
     fn ai_send(&mut self) {
         if self.ai.streaming() || self.ai.config.is_none() {
+            return;
+        }
+        // The panel opens even when the active provider
+        // is unusable; sending is where that refuses.
+        let cfg = self.ai.config.clone().unwrap_or_default();
+        if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+            self.ai_notice(ai_setup_notice(&cfg));
+            return;
+        }
+        if cfg.model.trim().is_empty() {
+            self.ai_notice(format!(
+                "no model chosen for {} — press Ctrl+P and pick one",
+                cfg.provider_name
+            ));
             return;
         }
         // A reset (reload) may have cleared the target
@@ -4654,9 +4864,445 @@ impl Model {
         self.ai.answer_entry = None;
     }
 
+    /// Start a `GET /models` fetch for the active
+    /// provider, unless this session already has its
+    /// list (or one is in flight).
+    fn ai_fetch_models(&mut self) {
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            return;
+        };
+        let provider = provider.clone();
+        if self.ai.models_cache.iter().any(|(n, _)| n == &provider.name) {
+            return;
+        }
+        if self.ai.models_for.as_deref() == Some(provider.name.as_str()) {
+            return;
+        }
+        let key = ai::resolve_provider_key(&provider);
+        let (tx, rx) = std::sync::mpsc::channel();
+        ai::spawn_models(provider.base_url.clone(), key, tx);
+        self.ai.models_rx = Some(rx);
+        self.ai.models_for = Some(provider.name);
+    }
+
+    /// Drain a finished model-list fetch into the
+    /// session cache (called on every event-loop
+    /// iteration, streaming or not).
+    fn poll_ai_models(&mut self) {
+        let Some(rx) = self.ai.models_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                if let Some(name) = self.ai.models_for.take() {
+                    self.ai.models_cache.push((name, result));
+                }
+                self.ai_dropdown_clamp();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.ai.models_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(name) = self.ai.models_for.take() {
+                    self.ai.models_cache.push((
+                        name,
+                        Err("the model list request ended unexpectedly".to_string()),
+                    ));
+                }
+                self.ai_dropdown_clamp();
+            }
+        }
+    }
+
+    /// The active provider's fetched model list, when
+    /// the fetch succeeded.
+    fn ai_models_ok(&self) -> Option<&Vec<ai::ModelInfo>> {
+        let provider = self.ai.providers.get(self.ai.active_provider)?;
+        match self.ai.models_cache.iter().find(|(n, _)| n == &provider.name) {
+            Some((_, Ok(list))) => Some(list),
+            _ => None,
+        }
+    }
+
+    /// The active provider's fetch error, when it
+    /// failed.
+    fn ai_models_err(&self) -> Option<&str> {
+        let provider = self.ai.providers.get(self.ai.active_provider)?;
+        match self.ai.models_cache.iter().find(|(n, _)| n == &provider.name) {
+            Some((_, Err(e))) => Some(e.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The dropdown's selectable rows, in display
+    /// order: every provider, the add-provider row,
+    /// then the active provider's models that match
+    /// the filter (the filter never hides a provider).
+    /// A failed fetch contributes the current model as
+    /// the only model row; a pending one contributes
+    /// none.
+    fn dropdown_items(&self) -> Vec<DropItem> {
+        let mut items: Vec<DropItem> = (0..self.ai.providers.len())
+            .map(DropItem::Provider)
+            .collect();
+        items.push(DropItem::AddProvider);
+        if let Some(models) = self.ai_models_ok() {
+            let filter = self
+                .ai
+                .dropdown
+                .as_ref()
+                .map(|d| d.filter.to_lowercase())
+                .unwrap_or_default();
+            for (i, m) in models.iter().enumerate() {
+                if filter.is_empty() || m.id.to_lowercase().contains(&filter) {
+                    items.push(DropItem::Model(i));
+                }
+            }
+        } else if self.ai_models_err().is_some() {
+            items.push(DropItem::CurrentModel);
+        }
+        items
+    }
+
+    /// Keep the dropdown's selection inside its item
+    /// list (the list moves under it: filters, fetches,
+    /// provider switches).
+    fn ai_dropdown_clamp(&mut self) {
+        let len = self.dropdown_items().len();
+        if let Some(d) = &mut self.ai.dropdown {
+            d.selected = if len == 0 {
+                0
+            } else {
+                d.selected.min(len - 1)
+            };
+        }
+    }
+
+    /// Open or close the switcher dropdown (the panel
+    /// chip's click and Ctrl+P both land here). While a
+    /// request streams, switching is disabled — the
+    /// status line says why.
+    fn ai_toggle_dropdown(&mut self) {
+        if self.ai.form.is_some() {
+            return;
+        }
+        if self.ai.dropdown.is_some() {
+            self.ai.dropdown = None;
+            return;
+        }
+        if self.ai.streaming() {
+            self.status = Some(
+                "model switching is disabled while a request is streaming — Esc cancels it"
+                    .to_string(),
+            );
+            return;
+        }
+        self.ai.dropdown = Some(AiDropdown {
+            filter: String::new(),
+            selected: self.ai.active_provider,
+        });
+        self.ai_fetch_models();
+    }
+
+    /// Switch the active provider: persist the choice,
+    /// re-resolve the config, and load its models (the
+    /// dropdown stays open on the provider's row).
+    fn ai_switch_provider(&mut self, idx: usize) {
+        if idx >= self.ai.providers.len() {
+            return;
+        }
+        self.ai.active_provider = idx;
+        let name = self.ai.providers[idx].name.clone();
+        self.state_ai.provider = Some(name.clone());
+        self.persist_state();
+        self.ai_apply_provider();
+        self.ai_fetch_models();
+        if let Some(d) = &mut self.ai.dropdown {
+            d.selected = idx;
+        }
+        if let Some(cfg) = self.ai.config.clone() {
+            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+                self.ai_notice(format!(
+                    "{name}: key not set — set {} in your shell",
+                    cfg.api_key_env
+                ));
+            } else if cfg.model.trim().is_empty() {
+                self.ai_notice(format!(
+                    "{name}: no model chosen yet — pick one below"
+                ));
+            }
+        }
+    }
+
+    /// Pick a model for the active provider: the choice
+    /// is remembered per provider in state (it beats
+    /// `ai.toml`'s model until changed) and the
+    /// dropdown closes.
+    fn ai_pick_model(&mut self, model_idx: usize) {
+        let Some(models) = self.ai_models_ok() else {
+            return;
+        };
+        let Some(info) = models.get(model_idx) else {
+            return;
+        };
+        let id = info.id.clone();
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            return;
+        };
+        let name = provider.name.clone();
+        self.state_ai.set_model(&name, &id);
+        self.persist_state();
+        self.ai_apply_provider();
+        self.ai.dropdown = None;
+        self.ai_notice(format!("model switched to {id} ({name})"));
+    }
+
+    /// Keys while the switcher dropdown is open: it
+    /// owns them all.
+    fn handle_dropdown_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.ai.dropdown = None,
+            KeyCode::Char('p' | 'P') if ctrl => self.ai.dropdown = None,
+            KeyCode::Up => {
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.selected = d.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                let len = self.dropdown_items().len();
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.selected = (d.selected + 1).min(len.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => {
+                let items = self.dropdown_items();
+                let selected = self.ai.dropdown.as_ref().map(|d| d.selected);
+                match selected.and_then(|s| items.get(s).copied()) {
+                    Some(DropItem::Provider(i)) => self.ai_switch_provider(i),
+                    Some(DropItem::AddProvider) => {
+                        self.ai.dropdown = None;
+                        self.ai.form = Some(ProviderForm {
+                            fields: [String::new(), String::new(), String::new(), String::new()],
+                            field: 0,
+                            cursor: 0,
+                            error: None,
+                        });
+                    }
+                    Some(DropItem::Model(i)) => self.ai_pick_model(i),
+                    Some(DropItem::CurrentModel) => self.ai.dropdown = None,
+                    None => {}
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.filter.pop();
+                }
+                self.ai_dropdown_refilter_select();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.filter.push(c);
+                }
+                self.ai_dropdown_refilter_select();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// After a filter edit, land the selection on the
+    /// first model row (or the first row at all): the
+    /// row it was on may have been filtered away.
+    fn ai_dropdown_refilter_select(&mut self) {
+        let items = self.dropdown_items();
+        let first_model = items
+            .iter()
+            .position(|i| matches!(i, DropItem::Model(_)))
+            .unwrap_or(0);
+        if let Some(d) = &mut self.ai.dropdown {
+            d.selected = first_model.min(items.len().saturating_sub(1));
+        }
+    }
+
+    /// Keys while the add-provider form is open: it
+    /// owns them all.
+    fn handle_form_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.ai.form = None,
+            KeyCode::Tab => self.ai_form_step(1),
+            KeyCode::BackTab => self.ai_form_step(-1),
+            KeyCode::Enter => {
+                let last = self
+                    .ai
+                    .form
+                    .as_ref()
+                    .is_some_and(|f| f.field == 3);
+                if last {
+                    self.ai_form_confirm();
+                } else {
+                    self.ai_form_step(1);
+                }
+            }
+            KeyCode::Backspace => self.ai_form_delete(-1),
+            KeyCode::Delete => self.ai_form_delete(1),
+            KeyCode::Left => {
+                if let Some(f) = &mut self.ai.form {
+                    f.cursor = f.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(f) = &mut self.ai.form {
+                    let n = f.fields[f.field].chars().count();
+                    f.cursor = (f.cursor + 1).min(n);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(f) = &mut self.ai.form {
+                    f.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(f) = &mut self.ai.form {
+                    f.cursor = f.fields[f.field].chars().count();
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(f) = &mut self.ai.form {
+                    f.error = None;
+                    let pos = f.cursor;
+                    let text = &mut f.fields[f.field];
+                    let byte = text
+                        .char_indices()
+                        .nth(pos)
+                        .map(|(b, _)| b)
+                        .unwrap_or(text.len());
+                    text.insert(byte, c);
+                    f.cursor = pos + 1;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Move the form's focus by one field (wrapping),
+    /// landing the cursor at the field's end.
+    fn ai_form_step(&mut self, delta: i32) {
+        if let Some(f) = &mut self.ai.form {
+            let next = (f.field as i32 + delta).rem_euclid(4);
+            f.field = next as usize;
+            f.cursor = f.fields[f.field].chars().count();
+        }
+    }
+
+    /// Delete one char before (`dir < 0`) or after the
+    /// form cursor in the focused field.
+    fn ai_form_delete(&mut self, dir: i32) {
+        if let Some(f) = &mut self.ai.form {
+            f.error = None;
+            let pos = if dir < 0 {
+                if f.cursor == 0 {
+                    return;
+                }
+                f.cursor - 1
+            } else {
+                f.cursor
+            };
+            let text = &mut f.fields[f.field];
+            let mut chars: Vec<char> = text.chars().collect();
+            if pos < chars.len() {
+                chars.remove(pos);
+                *text = chars.into_iter().collect();
+                if dir < 0 {
+                    f.cursor -= 1;
+                }
+            }
+        }
+    }
+
+    /// Confirm the add-provider form: validate, persist
+    /// (append to `ai.toml` when provably safe, else
+    /// state), activate the new provider, and reopen
+    /// the dropdown on it.
+    fn ai_form_confirm(&mut self) {
+        let Some(form) = self.ai.form.take() else {
+            return;
+        };
+        let name = form.fields[0].trim().to_string();
+        let base_url = form.fields[1].trim().trim_end_matches('/').to_string();
+        let api_key_env = form.fields[2].trim().to_string();
+        let model = form.fields[3].trim().to_string();
+        let fail = |form: ProviderForm, msg: String, m: &mut Model| {
+            m.ai.form = Some(ProviderForm {
+                error: Some(msg),
+                ..form
+            });
+        };
+        if name.is_empty() || base_url.is_empty() {
+            fail(form, "a provider needs a name and a base URL".to_string(), self);
+            return;
+        }
+        if self
+            .ai
+            .providers
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            fail(
+                form,
+                format!("a provider named {name} already exists"),
+                self,
+            );
+            return;
+        }
+        let provider = ai::Provider {
+            name: name.clone(),
+            base_url,
+            model,
+            api_key_env,
+        };
+        match ai::append_provider(&provider) {
+            ai::AppendOutcome::Appended => {
+                self.ai_notice(format!("provider {name} added (saved to ai.toml)"));
+            }
+            ai::AppendOutcome::FellBack => {
+                self.state_ai.providers.push(crate::state::AddedProvider {
+                    name: provider.name.clone(),
+                    base_url: provider.base_url.clone(),
+                    model: provider.model.clone(),
+                    api_key_env: provider.api_key_env.clone(),
+                });
+                self.ai_notice(format!(
+                    "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
+                ));
+            }
+        }
+        self.ai.providers.push(provider);
+        self.ai.active_provider = self.ai.providers.len() - 1;
+        self.state_ai.provider = Some(name);
+        self.persist_state();
+        self.ai_apply_provider();
+        self.ai.dropdown = Some(AiDropdown {
+            filter: String::new(),
+            selected: self.ai.active_provider,
+        });
+        self.ai_fetch_models();
+        if let Some(cfg) = self.ai.config.clone() {
+            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+                self.ai_notice(format!(
+                    "{}: key not set — set {} in your shell",
+                    cfg.provider_name, cfg.api_key_env
+                ));
+            }
+        }
+    }
+
     /// Drain the in-flight request's events (called on
     /// every event-loop iteration and poll timeout).
     pub fn poll_ai_events(&mut self) {
+        self.poll_ai_models();
         let Some(rx) = self.ai.rx.take() else {
             return;
         };
@@ -5057,7 +5703,16 @@ impl Model {
     fn handle_ai_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // The switcher dropdown and the add-provider
+        // form own the keys while either is open.
+        if self.ai.dropdown.is_some() {
+            return self.handle_dropdown_key(key);
+        }
+        if self.ai.form.is_some() {
+            return self.handle_form_key(key);
+        }
         match key.code {
+            KeyCode::Char('p' | 'P') if ctrl => self.ai_toggle_dropdown(),
             KeyCode::Esc => {
                 if self.ai.streaming() {
                     self.ai_cancel();
@@ -5287,18 +5942,209 @@ impl Model {
     /// preview line, input. Returns the input cursor's
     /// terminal position. Records the panel rect and
     /// the thinking-header rows for the mouse handler.
+    /// The switcher dropdown's display lines, windowed
+    /// so the selected row stays visible: a header, the
+    /// provider rows, the add row, a models status line
+    /// when the list is loading / failed / filtered
+    /// empty, then the model rows.
+    fn ai_dropdown_lines(&self, ui: &crate::theme::UiTheme) -> Vec<Line<'static>> {
+        let muted = Style::default().fg(Color::DarkGray);
+        let selected_style = Style::default().fg(Color::Black).bg(ui.accent);
+        let dropdown = self.ai.dropdown.as_ref();
+        let filter = dropdown.map(|d| d.filter.clone()).unwrap_or_default();
+        let selected = dropdown.map(|d| d.selected).unwrap_or(0);
+        let items = self.dropdown_items();
+        let active_name = self
+            .ai
+            .providers
+            .get(self.ai.active_provider)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let mut header = format!(" providers · models for {active_name}");
+        if !filter.is_empty() {
+            header.push_str(&format!(" · filter: {filter}"));
+        }
+        let mut rows: Vec<(Option<usize>, Line<'static>)> =
+            vec![(None, Line::from(Span::styled(header, muted)))];
+        let mut status_shown = false;
+        for (item_idx, item) in items.iter().enumerate() {
+            if matches!(item, DropItem::Model(_) | DropItem::CurrentModel) && !status_shown {
+                status_shown = true;
+                if let Some(err) = self.ai_models_err() {
+                    rows.push((
+                        None,
+                        Line::from(Span::styled(format!(" models: {err}"), muted)),
+                    ));
+                }
+            }
+            let style = if item_idx == selected {
+                selected_style
+            } else {
+                Style::default()
+            };
+            let text = match item {
+                DropItem::Provider(i) => {
+                    let p = &self.ai.providers[*i];
+                    let mut t = format!(" provider: {}", p.name);
+                    if *i == self.ai.active_provider {
+                        t.push_str(" (active)");
+                    }
+                    if p.wants_key() && ai::resolve_provider_key(p).is_none() {
+                        t.push_str(" · key not set");
+                    }
+                    t
+                }
+                DropItem::AddProvider => " + add provider…".to_string(),
+                DropItem::Model(i) => {
+                    let mut t = String::new();
+                    if let Some(m) = self.ai_models_ok().and_then(|list| list.get(*i)) {
+                        t = format!(" {}", m.id);
+                        if let Some(ctx) = m.context_length {
+                            t.push_str(&format!(" · {}", fmt_ctx(ctx)));
+                        }
+                        if m.free {
+                            t.push_str(" · FREE");
+                        }
+                    }
+                    t
+                }
+                DropItem::CurrentModel => {
+                    let cur = self
+                        .ai
+                        .config
+                        .as_ref()
+                        .map(|c| c.model.clone())
+                        .unwrap_or_default();
+                    format!(" {cur} (current)")
+                }
+            };
+            rows.push((Some(item_idx), Line::from(Span::styled(text, style))));
+        }
+        if !status_shown {
+            if self.ai_models_err().is_none() && self.ai_models_ok().is_none() {
+                rows.push((
+                    None,
+                    Line::from(Span::styled(" models: loading…".to_string(), muted)),
+                ));
+            } else if self.ai_models_ok().is_some()
+                && !items.iter().any(|i| matches!(i, DropItem::Model(_)))
+            {
+                rows.push((
+                    None,
+                    Line::from(Span::styled(
+                        format!(" models: no match for \"{filter}\""),
+                        muted,
+                    )),
+                ));
+            }
+        }
+        // Window around the selected row.
+        let total = rows.len();
+        let visible = self.ai.last_visible.max(1);
+        if total <= visible {
+            return rows.into_iter().map(|(_, line)| line).collect();
+        }
+        let sel_row = rows
+            .iter()
+            .position(|(idx, _)| *idx == Some(selected))
+            .unwrap_or(0);
+        let start = sel_row
+            .saturating_sub(visible - 1)
+            .min(total.saturating_sub(visible));
+        rows.into_iter()
+            .skip(start)
+            .take(visible)
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    /// Render the add-provider form into the panel's
+    /// inner rect; returns the text cursor position for
+    /// the focused field.
+    fn render_ai_form(
+        &self,
+        frame: &mut Frame,
+        inner: Rect,
+        ui: &crate::theme::UiTheme,
+    ) -> (u16, u16) {
+        use unicode_width::UnicodeWidthChar as _;
+        let form = self.ai.form.as_ref().expect("the form is open");
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        const LABELS: [&str; 4] = ["Name", "Base URL", "API key env", "Model"];
+        const HINTS: [&str; 4] = [
+            "e.g. Ollama (local)",
+            "e.g. http://localhost:11434/v1",
+            "the env var NAME — never the key itself",
+            "optional — or pick later with Ctrl+P",
+        ];
+        let mut lines: Vec<Line<'static>> =
+            vec![Line::from(Span::styled(" add provider", accent))];
+        let mut cursor = (inner.x, inner.y);
+        for (i, label) in LABELS.iter().enumerate() {
+            let value = &form.fields[i];
+            let active = i == form.field;
+            let label_style = if active { accent } else { muted };
+            let mut spans = vec![Span::styled(format!(" {label:<12}: "), label_style)];
+            if value.is_empty() {
+                spans.push(Span::styled(HINTS[i].to_string(), muted));
+            } else {
+                spans.push(Span::raw(value.clone()));
+            }
+            if active {
+                let before: usize = value
+                    .chars()
+                    .take(form.cursor)
+                    .map(|c| c.width().unwrap_or(0))
+                    .sum();
+                cursor = (
+                    inner.x + 15 + before as u16,
+                    inner.y + 1 + i as u16,
+                );
+            }
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Tab next field · Enter confirm · Esc cancel — only the env var NAME is stored; the key stays in your shell",
+            muted,
+        )));
+        if let Some(error) = &form.error {
+            lines.push(Line::from(Span::styled(format!(" ! {error}"), accent)));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+        (
+            cursor.0.min(inner.x + inner.width.saturating_sub(1)),
+            cursor.1.min(inner.y + inner.height.saturating_sub(1)),
+        )
+    }
+
     fn render_ai_panel(&mut self, frame: &mut Frame, rect: Rect) -> Option<(u16, u16)> {
         let ui = self.theme.ui().clone();
-        let model_name = self
-            .ai
-            .config
-            .as_ref()
-            .map(|c| c.model.clone())
-            .unwrap_or_default();
+        // The title is the provider/model chip: clicking
+        // it (or Ctrl+P) opens the switcher.
+        let (provider_name, model_name, key_missing) = match &self.ai.config {
+            Some(c) => (
+                c.provider_name.clone(),
+                if c.model.trim().is_empty() {
+                    "(no model)".to_string()
+                } else {
+                    c.model.clone()
+                },
+                c.wants_key() && ai::resolve_key(c).is_none(),
+            ),
+            None => (String::new(), String::new(), false),
+        };
         let title = if self.ai.streaming() {
-            format!(" ask · {model_name} · streaming — Esc cancels ")
+            format!(
+                " ask · {provider_name} · {model_name} · streaming — Esc cancels "
+            )
+        } else if key_missing {
+            format!(" ask · {provider_name} · {model_name} · key not set ")
         } else {
-            format!(" ask · {model_name} ")
+            format!(" ask · {provider_name} · {model_name} ")
         };
         let mut border_style = Style::default().fg(ui.accent);
         if let Some(bg) = ui.chrome_background {
@@ -5316,6 +6162,11 @@ impl Model {
             self.ai.thinking_hits.clear();
             return None;
         }
+        // The add-provider form takes the whole panel.
+        if self.ai.form.is_some() {
+            self.ai.thinking_hits.clear();
+            return Some(self.render_ai_form(frame, inner, &ui));
+        }
         let width = inner.width as usize;
         let (input_lines, cursor_line, cursor_col) = self.ai_input_render(width);
         let input_h = input_lines.len() as u16;
@@ -5329,6 +6180,36 @@ impl Model {
         }
         if self.ai.scroll > max_scroll {
             self.ai.scroll = max_scroll;
+        }
+        // The switcher dropdown replaces the transcript
+        // area while open (the preview and input lines
+        // below it stay live).
+        if self.ai.dropdown.is_some() {
+            self.ai.thinking_hits.clear();
+            let lines = self.ai_dropdown_lines(&ui);
+            frame.render_widget(
+                Paragraph::new(lines),
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
+            let preview = self.ai_preview();
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    preview,
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(input_lines),
+                Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+            );
+            let cx = inner.x.saturating_add(cursor_col as u16);
+            let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+            return if cx < inner.x + inner.width && cy < inner.y + inner.height {
+                Some((cx, cy))
+            } else {
+                None
+            };
         }
         let start = self.ai.scroll;
         let mut hits: Vec<(u16, usize)> = Vec::new();
@@ -5903,6 +6784,7 @@ mod tests {
                 preset: Some(PresetId::Custom),
                 compact: Some(true),
                 comments: None,
+                ai: crate::state::AiSlice::default(),
             },
             false,
         );
@@ -6041,7 +6923,7 @@ mod tests {
         // The next run over the same file restores the view.
         let stored = crate::state::load_from_path(&path);
         let mut m2 = Model::new(loaded_for("sample.py", COMMENT_RICH_PY));
-        m2.attach_state(Some(path.clone()), stored, false);
+        m2.attach_state(Some(path.clone()), stored.clone(), false);
         assert_eq!(m2.view, ViewKind::Comments);
         // Over a file where the gate cannot pass, the same
         // stored choice starts in structure view and the
@@ -8633,6 +9515,7 @@ mod tests {
     /// A keyless config pointed at the stub.
     fn ai_test_config(base_url: &str) -> ai::AiConfig {
         ai::AiConfig {
+            provider_name: "stub".to_string(),
             base_url: base_url.to_string(),
             model: "stub/model".to_string(),
             api_key_env: String::new(),
@@ -8645,6 +9528,13 @@ mod tests {
     /// successful setup check.
     fn open_ai(m: &mut Model, base_url: &str) {
         m.ai.config = Some(ai_test_config(base_url));
+        m.ai.providers = vec![ai::Provider {
+            name: "stub".to_string(),
+            base_url: base_url.to_string(),
+            model: "stub/model".to_string(),
+            api_key_env: String::new(),
+        }];
+        m.ai.active_provider = 0;
         let (target, path) = m.ai_target();
         m.ai.target = Some(target);
         m.ai.target_path = path;
@@ -8760,10 +9650,12 @@ mod tests {
     }
 
     #[test]
-    fn ai_open_without_a_key_shows_the_setup_notice() {
+    fn ai_open_without_a_key_opens_with_the_setup_notice() {
         // A temp HOME whose ai.toml names an env var
-        // that is not set: `a` must refuse with the
-        // setup notice, not open a broken panel.
+        // that is not set: `a` opens the panel anyway —
+        // the provider switcher must stay reachable —
+        // with the setup notice inside it, and sending
+        // is what refuses.
         let dir = std::env::temp_dir().join(format!("gev-ai-nokey-{}", std::process::id()));
         let cfg_dir = dir.join(".config").join("gev");
         std::fs::create_dir_all(&cfg_dir).unwrap();
@@ -8772,6 +9664,7 @@ mod tests {
             "api_key_env = \"GEV_TEST_KEY_NEVER_SET\"\n",
         )
         .unwrap();
+        let _home_guard = HOME_LOCK.lock().unwrap();
         let old_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &dir);
         let mut m = two_root_model();
@@ -8780,17 +9673,346 @@ mod tests {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
         }
-        assert!(!m.ai.open, "the panel must not open");
-        let status = m.status.clone().unwrap_or_default();
+        assert!(m.ai.open, "the panel opens");
+        let notices: Vec<&str> = m
+            .ai
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                AiEntry::Notice(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "one setup notice: {notices:?}");
         assert!(
-            status.contains("GEV_TEST_KEY_NEVER_SET"),
-            "the status names the env var: {status}"
+            notices[0].contains("GEV_TEST_KEY_NEVER_SET"),
+            "the notice names the env var: {}",
+            notices[0]
         );
         assert!(
-            status.contains("ai.toml"),
-            "the status names the config file: {status}"
+            notices[0].contains("ai.toml"),
+            "the notice names the config file: {}",
+            notices[0]
+        );
+        // Enter (a send attempt) refuses: nothing
+        // streams, no history is recorded, and the
+        // refusal lands as another notice.
+        press(&mut m, KeyCode::Enter);
+        assert!(!m.ai.streaming(), "nothing was sent");
+        assert!(m.ai.history.is_empty(), "no question recorded");
+        assert_eq!(
+            m.ai
+                .entries
+                .iter()
+                .filter(|e| matches!(e, AiEntry::Notice(_)))
+                .count(),
+            2,
+            "the send refusal is a second notice"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tests that point $HOME at a temp directory hold
+    /// this lock for their whole body: HOME is
+    /// process-global and the test threads run in
+    /// parallel, so two such tests must never overlap.
+    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn stub_models() -> Vec<ai::ModelInfo> {
+        vec![
+            ai::ModelInfo {
+                id: "vendor/alpha".to_string(),
+                context_length: Some(262_144),
+                free: false,
+            },
+            ai::ModelInfo {
+                id: "vendor/free-one:free".to_string(),
+                context_length: Some(128_000),
+                free: true,
+            },
+            ai::ModelInfo {
+                id: "other/beta".to_string(),
+                context_length: None,
+                free: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn dropdown_lists_providers_then_models_and_a_pick_persists_the_override() {
+        let mut m = two_root_model();
+        open_ai(&mut m, "http://127.0.0.1:9");
+        m.ai.models_cache
+            .push(("stub".to_string(), Ok(stub_models())));
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        assert!(m.ai.dropdown.is_some(), "Ctrl+P opens the switcher");
+        assert_eq!(
+            m.dropdown_items(),
+            vec![
+                DropItem::Provider(0),
+                DropItem::AddProvider,
+                DropItem::Model(0),
+                DropItem::Model(1),
+                DropItem::Model(2),
+            ]
+        );
+        // Typing filters the models (never the
+        // providers) and lands on the first match.
+        press(&mut m, KeyCode::Char('f'));
+        press(&mut m, KeyCode::Char('r'));
+        assert_eq!(
+            m.dropdown_items(),
+            vec![
+                DropItem::Provider(0),
+                DropItem::AddProvider,
+                DropItem::Model(1),
+            ]
+        );
+        // Enter picks it: the override is remembered in
+        // the state slice, the effective config follows,
+        // and the dropdown closes.
+        press(&mut m, KeyCode::Enter);
+        assert!(m.ai.dropdown.is_none());
+        assert_eq!(
+            m.state_ai.model_for("stub"),
+            Some("vendor/free-one:free")
+        );
+        assert_eq!(
+            m.ai.config.as_ref().map(|c| c.model.as_str()),
+            Some("vendor/free-one:free")
+        );
+        // Esc from a reopened dropdown just closes it.
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        assert!(m.ai.dropdown.is_some());
+        press(&mut m, KeyCode::Esc);
+        assert!(m.ai.dropdown.is_none());
+        assert!(m.ai.open, "the panel itself stayed open");
+    }
+
+    #[test]
+    fn dropdown_after_a_failed_fetch_shows_the_error_and_the_current_model() {
+        let mut m = two_root_model();
+        open_ai(&mut m, "http://127.0.0.1:9");
+        m.ai.models_cache.push((
+            "stub".to_string(),
+            Err("HTTP 500: boom".to_string()),
+        ));
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        assert_eq!(
+            m.dropdown_items(),
+            vec![
+                DropItem::Provider(0),
+                DropItem::AddProvider,
+                DropItem::CurrentModel,
+            ]
+        );
+        m.ai.last_visible = 10; // as a draw would have set it
+        let text: String = m
+            .ai_dropdown_lines(m.theme.ui())
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("HTTP 500: boom"), "the error shows: {text}");
+        assert!(
+            text.contains("stub/model (current)"),
+            "the current model shows: {text}"
+        );
+    }
+
+    #[test]
+    fn provider_switch_persists_the_choice_and_loads_its_models() {
+        let dir = std::env::temp_dir().join(format!("gev-ai-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        let mut m = two_root_model();
+        m.attach_state(
+            Some(path.clone()),
+            PersistedState::default(),
+            false,
+        );
+        open_ai(&mut m, "http://127.0.0.1:9");
+        m.ai.providers.push(ai::Provider {
+            name: "second".to_string(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            model: "second/model".to_string(),
+            api_key_env: String::new(),
+        });
+        m.ai.models_cache
+            .push(("second".to_string(), Ok(stub_models())));
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        press(&mut m, KeyCode::Down);
+        press(&mut m, KeyCode::Enter);
+        assert_eq!(m.ai.active_provider, 1);
+        assert_eq!(
+            m.ai.config.as_ref().map(|c| c.provider_name.as_str()),
+            Some("second")
+        );
+        assert_eq!(
+            m.ai.config.as_ref().map(|c| c.model.as_str()),
+            Some("second/model")
+        );
+        assert!(m.ai.dropdown.is_some(), "the dropdown stays open");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("ai_provider = \"second\""),
+            "the choice persisted: {text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn switching_is_disabled_while_a_request_streams() {
+        let mut m = two_root_model();
+        open_ai(&mut m, "http://127.0.0.1:9");
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.ai.rx = Some(rx);
+        m.ai.cancel = Some(Arc::new(AtomicBool::new(false)));
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        assert!(m.ai.dropdown.is_none(), "no dropdown mid-stream");
+        let status = m.status.clone().unwrap_or_default();
+        assert!(
+            status.contains("disabled while a request is streaming"),
+            "the status explains: {status}"
+        );
+        drop(tx);
+        m.ai.rx = None;
+        m.ai.cancel = None;
+    }
+
+    /// Drive the add-provider form: open the dropdown,
+    /// choose "+ add provider…", type the four fields.
+    fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str, model: &str) {
+        press_ctrl(m, KeyCode::Char('p'));
+        // The add row sits right after the providers.
+        let providers = m.ai.providers.len();
+        for _ in 0..providers {
+            press(m, KeyCode::Down);
+        }
+        press(m, KeyCode::Enter);
+        assert!(m.ai.form.is_some(), "the form opened");
+        let type_text = |m: &mut Model, text: &str| {
+            for c in text.chars() {
+                press(m, KeyCode::Char(c));
+            }
+        };
+        type_text(m, name);
+        press(m, KeyCode::Tab);
+        type_text(m, base_url);
+        press(m, KeyCode::Tab);
+        type_text(m, env);
+        press(m, KeyCode::Tab);
+        type_text(m, model);
+        press(m, KeyCode::Enter);
+    }
+
+    #[test]
+    fn form_add_provider_falls_back_to_state_when_ai_toml_cannot_be_appended() {
+        // A temp HOME whose ai.toml ends in a foreign
+        // table: appending a [[providers]] entry there
+        // would land inside that table, so the provider
+        // must be stored in state instead.
+        let dir = std::env::temp_dir().join(format!("gev-ai-form-{}", std::process::id()));
+        let cfg_dir = dir.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();
+        let state_path = dir.join("state.toml");
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let mut m = two_root_model();
+        m.attach_state(
+            Some(state_path.clone()),
+            PersistedState::default(),
+            false,
+        );
+        open_ai(&mut m, "http://127.0.0.1:9");
+        form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(m.ai.form.is_none(), "the form closed on confirm");
+        assert_eq!(m.state_ai.providers.len(), 1);
+        assert_eq!(m.state_ai.providers[0].name, "Local");
+        assert_eq!(
+            m.ai.config.as_ref().map(|c| c.provider_name.as_str()),
+            Some("Local"),
+            "the new provider is active"
+        );
+        let text = std::fs::read_to_string(&state_path).unwrap();
+        assert!(
+            text.contains("[[ai_providers]]") && text.contains("\"Local\""),
+            "the provider persisted to state: {text}"
+        );
+        // ai.toml was NOT touched.
+        assert_eq!(
+            std::fs::read_to_string(cfg_dir.join("ai.toml")).unwrap(),
+            "[other]\nx = 1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn form_add_provider_appends_to_a_plain_ai_toml() {
+        // A temp HOME whose ai.toml is the plain v1 flat
+        // shape: the new provider is appended, existing
+        // bytes untouched.
+        let dir = std::env::temp_dir().join(format!("gev-ai-form2-{}", std::process::id()));
+        let cfg_dir = dir.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let original = "base_url = \"https://openrouter.ai/api/v1\"\nmodel = \"m/1\"\napi_key_env = \"K\"\n";
+        std::fs::write(cfg_dir.join("ai.toml"), original).unwrap();
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let mut m = two_root_model();
+        open_ai(&mut m, "http://127.0.0.1:9");
+        form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(m.state_ai.providers.is_empty(), "nothing went to state");
+        let after = std::fs::read_to_string(cfg_dir.join("ai.toml")).unwrap();
+        assert!(after.starts_with(original), "existing bytes untouched");
+        assert!(after.contains("[[providers]]"), "the entry was appended");
+        assert!(after.contains("name = \"Local\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
+        let mut m = two_root_model();
+        open_ai(&mut m, "http://127.0.0.1:9");
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        press(&mut m, KeyCode::Down);
+        press(&mut m, KeyCode::Enter);
+        assert!(m.ai.form.is_some());
+        // Name duplicates the existing "stub" provider.
+        for c in "stub".chars() {
+            press(&mut m, KeyCode::Char(c));
+        }
+        press(&mut m, KeyCode::Tab);
+        for c in "http://x/v1".chars() {
+            press(&mut m, KeyCode::Char(c));
+        }
+        press(&mut m, KeyCode::Tab);
+        press(&mut m, KeyCode::Tab);
+        press(&mut m, KeyCode::Enter);
+        let form = m.ai.form.as_ref().expect("the form stayed open");
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|e| e.contains("already exists")),
+            "the duplicate is refused: {:?}",
+            form.error
+        );
+        // Esc cancels without adding anything.
+        press(&mut m, KeyCode::Esc);
+        assert!(m.ai.form.is_none());
+        assert_eq!(m.ai.providers.len(), 1);
     }
 
     // ------------------------------------------------

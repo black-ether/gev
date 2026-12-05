@@ -109,7 +109,7 @@ pub fn selection_text(buf: &Buffer, sel: &TextSelection, region: Rect) -> String
         let mut s = String::new();
         for col in from..=to {
             let cell = &buf[(col, row)];
-            if cell.skip {
+            if cell.diff_option == ratatui::buffer::CellDiffOption::Skip {
                 continue;
             }
             s.push_str(cell.symbol());
