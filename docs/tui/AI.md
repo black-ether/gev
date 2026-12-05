@@ -311,6 +311,16 @@ writes a session directory
     usage (input/output, cache-read/write and
     reasoning tokens when reported, cost), total
     duration, fetched lines/bytes.
+  - `turn_amend` — appended only when a request or
+    retrieval lands after its turn already ended
+    (possible when a conversation is cleared
+    mid-stream, so the in-flight record arrives after
+    `turn_end`): the turn's corrected cumulative
+    totals — the same aggregate fields as `turn_end`
+    — with `reason` (`late_request_end` or
+    `late_retrieval`). Earlier events are never
+    rewritten, and the session totals include the
+    correction.
   - `session_end` — turn/request totals and the
     count of log writes that failed (`log_errors`).
     Written on exit, best-effort.
@@ -327,6 +337,11 @@ all, and as a safety net the logger scrubs any
 occurrence of the key's value out of every event and
 payload before writing (a question that pastes the
 key is recorded with `[redacted]` in its place).
+The marking is explicit: an event whose own line was
+scrubbed carries a `redactions` count, and an event
+whose payload sidecar was altered by scrubbing
+carries `redacted: true`; when nothing was scrubbed,
+neither field appears.
 Log writes are best-effort: an I/O error is counted
 and swallowed, and never affects a request, the
 panel, or gev's exit.
