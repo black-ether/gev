@@ -11,6 +11,7 @@
 //! never blocks on the network. Nothing here can modify a
 //! file: Phase 1 is explain-only.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,49 @@ pub const DEFAULT_KEY_ENV: &str = "OPENROUTER_API_KEY";
 /// The whole-request soft cap, in estimated tokens: a
 /// first Enter over the cap only warns; a second sends.
 pub const SOFT_CAP_TOKENS: usize = 8_000;
+
+/// Which initial context a conversation starts with
+/// (the `context_policy` key in `ai.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextPolicy {
+    /// The folded view the user is looking at: every
+    /// row of the current folded document, the cursor
+    /// target as a reference only (no source attached),
+    /// and a selection's lines attached only where the
+    /// view does not already show them.
+    Folded,
+    /// The original assembly (the preserved baseline):
+    /// the complete outline hierarchy plus the target's
+    /// full source attached.
+    Full,
+}
+
+impl ContextPolicy {
+    /// Parse the `ai.toml` spelling. Anything that is
+    /// not a recognised value falls back to `Folded` —
+    /// silently, the way every other invalid `ai.toml`
+    /// value falls back to its default.
+    pub fn parse(value: &str) -> ContextPolicy {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "full" => ContextPolicy::Full,
+            _ => ContextPolicy::Folded,
+        }
+    }
+
+    /// The `ai.toml` / log spelling of the policy.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContextPolicy::Folded => "folded",
+            ContextPolicy::Full => "full",
+        }
+    }
+}
+
+impl Default for ContextPolicy {
+    fn default() -> Self {
+        ContextPolicy::Folded
+    }
+}
 /// Fetch rounds allowed per user question before the
 /// model is told to answer with what it has.
 pub const MAX_FETCH_ROUNDS: usize = 4;
@@ -96,6 +140,9 @@ pub struct AiConfig {
     /// The user's system-prompt layer, inserted before
     /// the fixed protocol core (see `system_content`).
     pub system_prompt_extra: String,
+    /// The initial-context policy (see `ContextPolicy`):
+    /// resolved from `ai.toml`'s `context_policy` key.
+    pub context_policy: ContextPolicy,
 }
 
 impl Default for AiConfig {
@@ -106,6 +153,7 @@ impl Default for AiConfig {
             model: DEFAULT_MODEL.to_string(),
             api_key_env: DEFAULT_KEY_ENV.to_string(),
             system_prompt_extra: String::new(),
+            context_policy: ContextPolicy::default(),
         }
     }
 }
@@ -120,6 +168,7 @@ struct AiFile {
     model: Option<String>,
     api_key_env: Option<String>,
     system_prompt_extra: Option<String>,
+    context_policy: Option<String>,
     provider: Option<String>,
     providers: Option<Vec<ProviderFile>>,
     /// Opt-in research logging directory (see
@@ -150,6 +199,10 @@ pub struct AiProviders {
     /// The `log_dir` from `ai.toml` (research logging,
     /// see `crate::ailog`), when configured.
     pub log_dir: Option<String>,
+    /// The initial-context policy from `ai.toml`'s
+    /// `context_policy` key (see `ContextPolicy`);
+    /// `Folded` when the key is absent or invalid.
+    pub context_policy: ContextPolicy,
 }
 
 impl Default for AiProviders {
@@ -159,6 +212,7 @@ impl Default for AiProviders {
             preferred: None,
             system_prompt_extra: String::new(),
             log_dir: None,
+            context_policy: ContextPolicy::default(),
         }
     }
 }
@@ -198,6 +252,11 @@ impl AiProviders {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            context_policy: file
+                .context_policy
+                .as_deref()
+                .map(ContextPolicy::parse)
+                .unwrap_or_default(),
         };
         // The v1 flat provider, synthesised from the
         // flat resolution (defaults per missing field).
@@ -311,6 +370,7 @@ impl AiProviders {
             model,
             api_key_env: provider.api_key_env,
             system_prompt_extra: self.system_prompt_extra.clone(),
+            context_policy: self.context_policy,
         }
     }
 }
@@ -391,13 +451,16 @@ pub const AI_TEMPLATE: &str = r##"# gev AI — provider configuration for the `a
 # recreates this template on the next run; editing it takes
 # effect the next time you open the ask panel.
 #
-# PRIVACY, plainly: when you ask a question, gev sends the
-# file's folded outline, the section (or block) your cursor
-# is on, your question, and the conversation so far to the
-# active provider below — nothing else: no whole file, no
-# other files, no config, and never your API key inside a
-# prompt. Keys are read from environment variables (each
-# provider's api_key_env), so they never sit in this file.
+# PRIVACY, plainly: when you ask a question, gev sends
+# your current folded view of the file (see
+# context_policy below), a reference to the section (or
+# lines) your cursor is on, your question, and the
+# conversation so far to the active provider below —
+# nothing else: no whole file beyond what the view
+# shows, no other files, no config, and never your API
+# key inside a prompt. Keys are read from environment
+# variables (each provider's api_key_env), so they
+# never sit in this file.
 #
 # Providers: each [[providers]] entry names an endpoint,
 # the environment variable holding its key, and a default
@@ -440,6 +503,20 @@ model = "google/gemma-4-31b-it:free"
 # Optional: which provider is active when no panel choice
 # has been remembered yet — a provider name from the list.
 # provider = "OpenRouter"
+
+# Optional: the context policy — what the first message
+# of a conversation contains:
+#   "folded" (the default): your current folded view of
+#     the file — every row as you see it folded — with
+#     the cursor's section named as a reference only:
+#     its source is NOT attached, and the model fetches
+#     what it needs through the fetch loop. Lines you
+#     select are attached only where the view does not
+#     already show them.
+#   "full": the original assembly, kept as a baseline —
+#     the complete outline hierarchy plus the target
+#     section's full source, attached up front.
+# context_policy = "folded"
 
 # Optional extra system prompt: your style and domain
 # instructions ("answer tersely", "explain for a Rust
@@ -735,13 +812,70 @@ gev will fetch that part of the current file and send it to you; then \
 answer. You get at most a few fetches per question; when told to answer \
 with what you have, do so and say what you could not verify.";
 
+/// The context-description paragraph of the protocol
+/// core under the `folded` policy: same slot as
+/// `PROTOCOL_CORE`'s first paragraph, describing the
+/// folded view instead of the outline-plus-source
+/// assembly. Everything after that paragraph — the
+/// answer instruction and the NEED protocol — is
+/// shared verbatim (see `protocol_core`).
+pub const PROTOCOL_CONTEXT_FOLDED: &str = "\
+You are an AI assistant inside gev, a terminal code-outline viewer. \
+The user is reading one source file. You are given the user's current \
+folded view of the file: one line per visible row — section headers \
+indented by depth, each with its line range and title, and the source \
+lines of expanded sections, each prefixed with its line number. \
+Collapsed sections appear as header lines only: their bodies are NOT \
+in your context, and neither is anything else the view does not show. \
+A \"Target:\" line names the section, block, or lines the user is \
+asking about. Unless source is attached under it in a fenced block, \
+the target is a reference only — its source is not attached, so fetch \
+it before answering about it. The target may instead be lines the \
+user selected in the viewer: the \"Target:\" line then reads \
+\"selection, lines ...\" and any selected lines that are not already \
+visible in the view arrive in one or more labeled fenced blocks, one \
+per contiguous range. Code gev fetched for you later is labeled \
+\"[gev fetched: ...]\".";
+
+/// The protocol core for a context policy: `Full`
+/// yields `PROTOCOL_CORE` itself; `Folded` swaps only
+/// its context-description paragraph for
+/// `PROTOCOL_CONTEXT_FOLDED`, keeping the separator
+/// and everything after it byte-identical — the NEED
+/// instructions do not change with the policy.
+pub fn protocol_core(policy: ContextPolicy) -> String {
+    match policy {
+        ContextPolicy::Full => PROTOCOL_CORE.to_string(),
+        ContextPolicy::Folded => {
+            let marker = "labeled \"[gev fetched: ...]\".";
+            let Some(m_end) = PROTOCOL_CORE
+                .find(marker)
+                .map(|i| i + marker.len())
+            else {
+                return PROTOCOL_CORE.to_string();
+            };
+            let Some(a_start) = PROTOCOL_CORE.find("Answer the user's question") else {
+                return PROTOCOL_CORE.to_string();
+            };
+            if a_start < m_end {
+                return PROTOCOL_CORE.to_string();
+            }
+            // `m_end..` carries the original paragraph
+            // separator and the whole shared tail.
+            format!("{}{}", PROTOCOL_CONTEXT_FOLDED, &PROTOCOL_CORE[m_end..])
+        }
+    }
+}
+
 /// The system message content: the user's extra layer
-/// (when any) followed by the protocol core.
+/// (when any) followed by the protocol core for the
+/// config's context policy.
 pub fn system_content(cfg: &AiConfig) -> String {
+    let core = protocol_core(cfg.context_policy);
     if cfg.system_prompt_extra.is_empty() {
-        PROTOCOL_CORE.to_string()
+        core
     } else {
-        format!("{}\n\n{}", cfg.system_prompt_extra, PROTOCOL_CORE)
+        format!("{}\n\n{}", cfg.system_prompt_extra, core)
     }
 }
 
@@ -934,6 +1068,86 @@ pub fn context_message(
     format!(
         "File: {file_path} ({lang})\n\nOutline:\n{outline}\nTarget: {target_desc}\n{source_part}\n\nQuestion: {question}"
     )
+}
+
+/// The parts of `ranges` whose lines are NOT in
+/// `visible` — the folded policy's line-level dedupe:
+/// a selection attaches only the lines the folded
+/// view does not already show. The input ranges are
+/// merged (sorted, disjoint); the output keeps that
+/// shape, splitting a range around visible lines.
+pub fn subtract_visible(
+    ranges: &[(usize, usize)],
+    visible: &HashSet<usize>,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for &(a, b) in ranges {
+        let mut start: Option<usize> = None;
+        for n in a..=b {
+            if visible.contains(&n) {
+                if let Some(s) = start.take() {
+                    out.push((s, n - 1));
+                }
+            } else if start.is_none() {
+                start = Some(n);
+            }
+        }
+        if let Some(s) = start {
+            out.push((s, b));
+        }
+    }
+    out
+}
+
+/// Render attached source blocks the way
+/// `context_message` renders a target's: a single
+/// block as one unlabeled fence, several as a
+/// `Lines a–b:` label over each fence.
+fn render_blocks(blocks: &[TargetBlock], lang: &str) -> String {
+    if blocks.len() > 1 {
+        blocks
+            .iter()
+            .map(|b| {
+                format!(
+                    "Lines {}–{}:\n```{lang}\n{}\n```",
+                    b.start_line, b.end_line, b.source
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        format!("```{lang}\n{}\n```", blocks[0].source)
+    }
+}
+
+/// The first user message of a conversation under the
+/// `folded` policy: the current folded view (built by
+/// the app from its row model), a `Target:` line whose
+/// description the caller composes (a reference for a
+/// cursor target; the selection's ranges for a
+/// selection target), the attached source blocks —
+/// only the selected lines the view does not already
+/// show, and empty for a cursor target — and the
+/// question. No separate outline is attached: the
+/// view replaces it.
+pub fn folded_context_message(
+    file_path: &str,
+    lang: &str,
+    view: &str,
+    target_desc: &str,
+    attached: &[TargetBlock],
+    question: &str,
+) -> String {
+    if attached.is_empty() {
+        format!(
+            "File: {file_path} ({lang})\n\nView:\n{view}\nTarget: {target_desc}\n\nQuestion: {question}"
+        )
+    } else {
+        let source_part = render_blocks(attached, lang);
+        format!(
+            "File: {file_path} ({lang})\n\nView:\n{view}\nTarget: {target_desc}\n{source_part}\n\nQuestion: {question}"
+        )
+    }
 }
 
 /// The send preview's target phrase: `section <path>`,
@@ -1546,12 +1760,133 @@ mod tests {
 
     #[test]
     fn system_content_layers_extra_before_core() {
-        let mut cfg = AiConfig::default();
+        // The layering pin is against the `full`
+        // policy's core (the default config is now
+        // `folded`; see the next test).
+        let mut cfg = AiConfig {
+            context_policy: ContextPolicy::Full,
+            ..AiConfig::default()
+        };
         assert_eq!(system_content(&cfg), PROTOCOL_CORE);
         cfg.system_prompt_extra = "Be terse.".to_string();
         let s = system_content(&cfg);
         assert!(s.starts_with("Be terse."));
         assert!(s.ends_with(PROTOCOL_CORE));
+    }
+
+    #[test]
+    fn context_policy_parses_with_folded_as_default() {
+        assert_eq!(ContextPolicy::parse("full"), ContextPolicy::Full);
+        assert_eq!(ContextPolicy::parse(" Full "), ContextPolicy::Full);
+        assert_eq!(ContextPolicy::parse("folded"), ContextPolicy::Folded);
+        // Unrecognised values fall back to the default,
+        // silently — the way other invalid ai.toml
+        // values fall back.
+        assert_eq!(ContextPolicy::parse("banana"), ContextPolicy::Folded);
+        assert_eq!(ContextPolicy::parse(""), ContextPolicy::Folded);
+        assert_eq!(ContextPolicy::default(), ContextPolicy::Folded);
+        // Absent key → folded; the key resolves through
+        // the provider set into the effective config.
+        assert_eq!(
+            AiConfig::from_toml_str("").context_policy,
+            ContextPolicy::Folded
+        );
+        assert_eq!(
+            AiConfig::from_toml_str("context_policy = \"full\"\n").context_policy,
+            ContextPolicy::Full
+        );
+        assert_eq!(
+            AiConfig::from_toml_str("context_policy = \"sideways\"\n").context_policy,
+            ContextPolicy::Folded
+        );
+        let p = AiProviders::from_toml_str("context_policy = \"full\"\n");
+        assert_eq!(p.resolve(None, None).context_policy, ContextPolicy::Full);
+    }
+
+    #[test]
+    fn folded_core_swaps_only_the_context_paragraph() {
+        assert_eq!(protocol_core(ContextPolicy::Full), PROTOCOL_CORE);
+        let folded = protocol_core(ContextPolicy::Folded);
+        assert!(folded.starts_with(PROTOCOL_CONTEXT_FOLDED), "{folded}");
+        // The folded paragraph says what the policy
+        // promises: a folded view, collapsed = header
+        // only, fetch before answering.
+        assert!(folded.contains("current folded view of the file"), "{folded}");
+        assert!(folded.contains("Collapsed sections appear as header lines only"), "{folded}");
+        assert!(folded.contains("their bodies are NOT"), "{folded}");
+        assert!(folded.contains("fetch it before answering about it"), "{folded}");
+        // The full policy's context description is gone.
+        assert!(!folded.contains("You are given: the file's folded outline"), "{folded}");
+        // Everything after the first paragraph — the
+        // answer instruction and the NEED protocol — is
+        // byte-identical to the full core's.
+        let tail = PROTOCOL_CORE
+            .split_once("Answer the user's question")
+            .map(|(_, t)| t)
+            .unwrap();
+        assert!(folded.contains(&format!("Answer the user's question{tail}")), "{folded}");
+        assert!(folded.contains("NEED: lines <start>-<end>"), "{folded}");
+        // And the default config's system content is
+        // the folded core.
+        assert_eq!(system_content(&AiConfig::default()), folded);
+    }
+
+    #[test]
+    fn subtract_visible_splits_ranges_around_visible_lines() {
+        let vis: HashSet<usize> = [2, 3, 7].into_iter().collect();
+        // A range fully visible leaves nothing.
+        assert_eq!(subtract_visible(&[(2, 3)], &vis), Vec::<(usize, usize)>::new());
+        // A range fully hidden stays whole.
+        assert_eq!(subtract_visible(&[(10, 12)], &vis), vec![(10, 12)]);
+        // Visible lines split a range into runs.
+        assert_eq!(
+            subtract_visible(&[(1, 9)], &vis),
+            vec![(1, 1), (4, 6), (8, 9)]
+        );
+        // The folded-header case: the header line is
+        // visible, its hidden body attaches.
+        assert_eq!(subtract_visible(&[(7, 9)], &vis), vec![(8, 9)]);
+        // Multiple ranges keep their order and shape.
+        assert_eq!(
+            subtract_visible(&[(2, 4), (6, 8)], &vis),
+            vec![(4, 4), (6, 6), (8, 8)]
+        );
+        assert_eq!(subtract_visible(&[], &vis), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn folded_context_message_formats_view_target_and_blocks() {
+        let view = "    1-3  fn a() {\n    5-7  fn b() {\n";
+        // No attached blocks: view + reference + question.
+        let msg = folded_context_message(
+            "src/two.rs",
+            "rust",
+            view,
+            "two.rs › fn a() { (lines 1-3) — reference only: its source is not attached",
+            &[],
+            "Why?",
+        );
+        assert!(msg.starts_with("File: src/two.rs (rust)\n\nView:\n"), "{msg}");
+        assert!(msg.contains("    1-3  fn a() {\n"), "{msg}");
+        assert!(msg.contains("\nTarget: two.rs › fn a() { (lines 1-3) — reference only"), "{msg}");
+        assert!(!msg.contains("```"), "no fence without blocks: {msg}");
+        assert!(msg.ends_with("\n\nQuestion: Why?"), "{msg}");
+        // One attached block: the single unlabeled fence.
+        let one = [TargetBlock {
+            start_line: 6,
+            end_line: 7,
+            source: "    y();\n}".into(),
+        }];
+        let msg = folded_context_message("src/two.rs", "rust", view, "selection, lines 5-7", &one, "Why?");
+        assert!(msg.contains("Target: selection, lines 5-7\n```rust\n    y();\n}\n```"), "{msg}");
+        // Several: each labeled, like the full policy's.
+        let two = [
+            TargetBlock { start_line: 6, end_line: 6, source: "    y();".into() },
+            TargetBlock { start_line: 9, end_line: 9, source: "    z();".into() },
+        ];
+        let msg = folded_context_message("src/two.rs", "rust", view, "selection, lines 5-9", &two, "Why?");
+        assert!(msg.contains("Lines 6–6:\n```rust\n    y();\n```"), "{msg}");
+        assert!(msg.contains("Lines 9–9:\n```rust\n    z();\n```"), "{msg}");
     }
 
     #[test]

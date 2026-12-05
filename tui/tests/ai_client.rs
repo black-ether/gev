@@ -108,6 +108,7 @@ fn cfg(base_url: &str) -> AiConfig {
         // An env var that is never set: keyless mode.
         api_key_env: "GEV_TEST_KEY_THAT_IS_UNSET".to_string(),
         system_prompt_extra: String::new(),
+        context_policy: gev::ai::ContextPolicy::Full,
     }
 }
 
