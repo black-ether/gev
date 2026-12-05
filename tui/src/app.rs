@@ -5104,16 +5104,33 @@ impl Model {
     /// never the scroll viewport, never width-clipped —
     /// in the outline context's style: a section row is
     /// its `{start}-{end}  {title}` line indented by
-    /// depth, a source row its line number and text (a
-    /// body row indented by its owner's depth, as the
-    /// viewer draws it). Returns the text
-    /// (newline-terminated, like `outline_context`) and
-    /// the set of source lines the rows make visible:
-    /// every body/root row's own line, and every
-    /// section header row's start line (the header
-    /// stands on that line).
+    /// depth, a source row its line number and text.
+    /// Indents follow the viewer's own: a header sits
+    /// at its display depth minus one (so a top-level
+    /// section's line is byte-identical to its
+    /// `outline_context` line), a body row one level
+    /// deeper than its owner's header. Returns the
+    /// text (newline-terminated, like
+    /// `outline_context`) and the set of source lines
+    /// the rows make visible: every body/root row's own
+    /// line, and every section header row's start line
+    /// (the header stands on that line).
     fn ai_view_text(&self) -> (String, std::collections::HashSet<usize>) {
         let sections = self.active_sections();
+        // Each section's display depth (1-based, as the
+        // row model carries it), keyed by head path: a
+        // body row's owner header is always in the same
+        // row list, and the path alone cannot recover
+        // the display depth (chain links consume a path
+        // element but no display level).
+        let depths: std::collections::HashMap<&Path, usize> = self
+            .rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RowKind::Section { head, depth } => Some((head, *depth)),
+                _ => None,
+            })
+            .collect();
         let mut out = String::new();
         let mut visible = std::collections::HashSet::new();
         for row in &self.rows {
@@ -5126,7 +5143,7 @@ impl Model {
                     if let Some(s) = section_at(sections, head) {
                         visible.insert(s.start_line);
                         out.push_str("    ");
-                        for _ in 0..*depth {
+                        for _ in 1..*depth {
                             out.push_str("  ");
                         }
                         out.push_str(&format!(
@@ -5142,7 +5159,11 @@ impl Model {
                     out.push_str("    ");
                     out.push_str(&line_no.to_string());
                     out.push_str("  ");
-                    for _ in 1..owner.len() {
+                    let owner_depth = depths
+                        .get(owner)
+                        .copied()
+                        .unwrap_or(owner.len());
+                    for _ in 0..owner_depth {
                         out.push_str("  ");
                     }
                     out.push_str(
@@ -11834,8 +11855,15 @@ mod tests {
             first.starts_with("File: fold.rs (rust)\n\nView:\nfold.rs\n"),
             "{first}"
         );
-        assert!(first.contains("    1-3  fn alpha() {\n"), "{first}");
-        assert!(first.contains("    5-7  fn beta() {\n"), "{first}");
+        // The whole view block, byte for byte: header
+        // row, both section lines at outline depth, the
+        // numbered blank root line.
+        assert!(
+            first.contains(
+                "View:\nfold.rs\n    1-3  fn alpha() {\n    4  \n    5-7  fn beta() {\n\nTarget:"
+            ),
+            "{first}"
+        );
         assert!(!first.contains("alpha_body"), "collapsed body stays out: {first}");
         assert!(!first.contains("beta_body"), "collapsed body stays out: {first}");
         // No separate outline block, no attached source.
@@ -11877,8 +11905,8 @@ mod tests {
         let first = &m.ai.history[0].content;
         // Alpha's body lines ride along as numbered
         // view rows; beta stays collapsed and hidden.
-        assert!(first.contains("    2      alpha_body();"), "{first}");
-        assert!(first.contains("    3  }"), "{first}");
+        assert!(first.contains("    2        alpha_body();"), "{first}");
+        assert!(first.contains("    3    }"), "{first}");
         assert!(!first.contains("beta_body"), "{first}");
         assert!(!first.contains("```"), "nothing is attached: {first}");
         // The target note says the section is visible
