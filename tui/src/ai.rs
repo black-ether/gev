@@ -122,6 +122,10 @@ struct AiFile {
     system_prompt_extra: Option<String>,
     provider: Option<String>,
     providers: Option<Vec<ProviderFile>>,
+    /// Opt-in research logging directory (see
+    /// `crate::ailog`); the `GEV_AI_LOG_DIR` env var
+    /// beats it when both are set.
+    log_dir: Option<String>,
 }
 
 /// One `[[providers]]` entry as written in `ai.toml`.
@@ -143,6 +147,9 @@ pub struct AiProviders {
     pub list: Vec<Provider>,
     pub preferred: Option<String>,
     pub system_prompt_extra: String,
+    /// The `log_dir` from `ai.toml` (research logging,
+    /// see `crate::ailog`), when configured.
+    pub log_dir: Option<String>,
 }
 
 impl Default for AiProviders {
@@ -151,6 +158,7 @@ impl Default for AiProviders {
             list: vec![Provider::default_openrouter()],
             preferred: None,
             system_prompt_extra: String::new(),
+            log_dir: None,
         }
     }
 }
@@ -184,6 +192,12 @@ impl AiProviders {
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_string(),
+            log_dir: file
+                .log_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         };
         // The v1 flat provider, synthesised from the
         // flat resolution (defaults per missing field).
@@ -432,6 +446,16 @@ model = "google/gemma-4-31b-it:free"
 # beginner", ...). It is inserted before gev's fixed
 # protocol instructions, which always apply.
 # system_prompt_extra = ""
+
+# Optional research logging (off unless set): when a
+# log directory is configured here — or via the
+# GEV_AI_LOG_DIR environment variable, which wins —
+# each run records its AI sessions (questions, request
+# bodies, responses, usage, fetches) as JSONL plus
+# payload files under <dir>/<session>/. API keys are
+# never recorded. See docs/tui/AI.md, "Research
+# logging".
+# log_dir = ""
 "##;
 
 /// The outcome of trying to persist a panel-added
@@ -1019,6 +1043,12 @@ pub struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub cost: Option<f64>,
+    /// The provider's usage object verbatim, as
+    /// received (cache/reasoning token details and
+    /// all); the research logger records and sums
+    /// from this. `None` when the provider sent no
+    /// usage (or in hand-built values, e.g. tests).
+    pub raw: Option<serde_json::Value>,
 }
 
 impl Usage {
@@ -1072,6 +1102,32 @@ pub enum AiEvent {
     Error(String),
 }
 
+/// The exact request body a chat request sends, as a
+/// JSON value: the model, the messages, and gev's
+/// fixed streaming/usage asks. One builder for the
+/// wire and the research logger, so both see the same
+/// request (see `request_body_bytes`).
+pub fn build_request_body(cfg: &AiConfig, messages: &[ChatMessage]) -> serde_json::Value {
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+        .collect();
+    serde_json::json!({
+        "model": cfg.model,
+        "messages": msgs,
+        "stream": true,
+        "usage": { "include": true },
+        "stream_options": { "include_usage": true },
+    })
+}
+
+/// The request body's exact bytes. The client sends
+/// these very bytes (never a re-serialisation), so a
+/// recorded copy is byte-identical to the wire.
+pub fn request_body_bytes(cfg: &AiConfig, messages: &[ChatMessage]) -> Vec<u8> {
+    serde_json::to_vec(&build_request_body(cfg, messages)).unwrap_or_default()
+}
+
 /// Spawn the streaming request on a worker thread.
 /// Events arrive on `tx`; setting `cancel` makes the
 /// worker stop at the next chunk boundary and exit
@@ -1083,30 +1139,166 @@ pub fn spawn_request(
     tx: Sender<AiEvent>,
     cancel: Arc<AtomicBool>,
 ) {
+    let body = request_body_bytes(&cfg, &messages);
+    spawn_request_traced(cfg, key, body, tx, cancel, None);
+}
+
+/// `spawn_request` with the body already built (see
+/// `request_body_bytes`) and an optional research-log
+/// trace: when present, the worker records the
+/// request's end (timings, verbatim usage, the
+/// assembled response) before its terminal event is
+/// sent, so the log's order matches the panel's.
+pub fn spawn_request_traced(
+    cfg: AiConfig,
+    key: Option<String>,
+    body: Vec<u8>,
+    tx: Sender<AiEvent>,
+    cancel: Arc<AtomicBool>,
+    trace: Option<crate::ailog::RequestTrace>,
+) {
     std::thread::spawn(move || {
-        run_request(&cfg, key.as_deref(), &messages, &tx, &cancel);
+        run_request(&cfg, key.as_deref(), &body, &tx, &cancel, trace.as_ref());
     });
+}
+
+/// How one request ended, as the worker observed it:
+/// the facts the terminal `AiEvent` is built from and
+/// the research logger records.
+struct ReqOutcome {
+    /// The HTTP status, when a response arrived.
+    status: Option<u16>,
+    /// Send → stream end (or error).
+    duration_ms: u64,
+    /// Send → first delta carrying reasoning or
+    /// content, when one arrived.
+    ttft_ms: Option<u64>,
+    usage: Option<Usage>,
+    /// The assembled answer text — or, for a non-2xx
+    /// response, the provider's error body.
+    content: String,
+    /// The assembled reasoning text.
+    reasoning: String,
+    /// The user-facing error, when the request failed.
+    error: Option<String>,
+    /// The user cancelled (or the receiver went
+    /// away): no terminal event is sent.
+    cancelled: bool,
+    /// The stream ended early: `content`/`reasoning`
+    /// are what arrived before the end.
+    partial: bool,
+}
+
+impl ReqOutcome {
+    fn failed(
+        started: std::time::Instant,
+        status: Option<u16>,
+        error: String,
+        content: String,
+    ) -> ReqOutcome {
+        ReqOutcome {
+            status,
+            duration_ms: started.elapsed().as_millis() as u64,
+            ttft_ms: None,
+            usage: None,
+            content,
+            reasoning: String::new(),
+            error: Some(error),
+            cancelled: false,
+            partial: false,
+        }
+    }
+
+    fn cancelled(started: std::time::Instant, partial: ReqPartial) -> ReqOutcome {
+        ReqOutcome {
+            status: partial.status,
+            duration_ms: started.elapsed().as_millis() as u64,
+            ttft_ms: partial.ttft_ms,
+            usage: partial.usage,
+            content: partial.content,
+            reasoning: partial.reasoning,
+            error: None,
+            cancelled: true,
+            partial: true,
+        }
+    }
+}
+
+/// The stream state a cancellation interrupts.
+struct ReqPartial {
+    status: Option<u16>,
+    ttft_ms: Option<u64>,
+    usage: Option<Usage>,
+    content: String,
+    reasoning: String,
 }
 
 fn run_request(
     cfg: &AiConfig,
     key: Option<&str>,
-    messages: &[ChatMessage],
+    body: &[u8],
     tx: &Sender<AiEvent>,
     cancel: &AtomicBool,
+    trace: Option<&crate::ailog::RequestTrace>,
 ) {
+    let outcome = run_stream(cfg, key, body, tx, cancel);
+    if let Some(t) = trace {
+        let need_line = if outcome.error.is_none() && parse_need(&outcome.content).is_some() {
+            outcome
+                .content
+                .lines()
+                .find(|l| l.trim_start().starts_with("NEED:"))
+                .map(|l| l.trim().to_string())
+        } else {
+            None
+        };
+        t.logger.request_end(crate::ailog::RequestEnd {
+            turn_id: t.turn_id,
+            request_id: t.request_id,
+            outcome: if outcome.cancelled {
+                "cancelled"
+            } else if outcome.error.is_some() {
+                "error"
+            } else {
+                "completed"
+            },
+            status: outcome.status,
+            duration_ms: outcome.duration_ms,
+            time_to_first_token_ms: outcome.ttft_ms,
+            usage: outcome.usage.as_ref().and_then(|u| u.raw.clone()),
+            error: outcome.error.clone(),
+            response: Some(crate::ailog::ResponseData {
+                content: outcome.content.clone(),
+                reasoning: outcome.reasoning.clone(),
+                need_line,
+                partial: outcome.partial,
+            }),
+        });
+    }
+    if outcome.cancelled {
+        return;
+    }
+    match outcome.error {
+        Some(e) => {
+            let _ = tx.send(AiEvent::Error(e));
+        }
+        None => {
+            let _ = tx.send(AiEvent::Done {
+                usage: outcome.usage,
+            });
+        }
+    }
+}
+
+fn run_stream(
+    cfg: &AiConfig,
+    key: Option<&str>,
+    body: &[u8],
+    tx: &Sender<AiEvent>,
+    cancel: &AtomicBool,
+) -> ReqOutcome {
+    let started = std::time::Instant::now();
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let msgs: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
-        .collect();
-    let body = serde_json::json!({
-        "model": cfg.model,
-        "messages": msgs,
-        "stream": true,
-        "usage": { "include": true },
-        "stream_options": { "include_usage": true },
-    });
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(600)))
@@ -1115,37 +1307,56 @@ fn run_request(
         .new_agent();
     let mut req = agent
         .post(&url)
+        .header("Content-Type", "application/json")
         .header("HTTP-Referer", "https://github.com/black-ether/rrg")
         .header("X-Title", "gev");
     if let Some(key) = key {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
-    let resp = req.send_json(&body);
+    let resp = req.send(body);
     let mut resp = match resp {
         Ok(r) => r,
         Err(e) => {
-            let _ = tx.send(AiEvent::Error(friendly_transport_error(&e)));
-            return;
+            return ReqOutcome::failed(started, None, friendly_transport_error(&e), String::new());
         }
     };
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let text = resp.body_mut().read_to_string().unwrap_or_default();
-        let _ = tx.send(AiEvent::Error(http_error_message(status, &text)));
-        return;
+        return ReqOutcome::failed(
+            started,
+            Some(status),
+            http_error_message(status, &text),
+            text,
+        );
     }
+    let mut partial = ReqPartial {
+        status: Some(status),
+        ttft_ms: None,
+        usage: None,
+        content: String::new(),
+        reasoning: String::new(),
+    };
     let reader = resp.into_body().into_reader();
     let mut lines = BufReader::new(reader).lines();
-    let mut usage: Option<Usage> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return ReqOutcome::cancelled(started, partial);
         }
         let line = match lines.next() {
             Some(Ok(l)) => l,
             Some(Err(e)) => {
-                let _ = tx.send(AiEvent::Error(format!("stream broke: {e}")));
-                return;
+                let mut out = ReqOutcome::failed(
+                    started,
+                    Some(status),
+                    format!("stream broke: {e}"),
+                    std::mem::take(&mut partial.content),
+                );
+                out.reasoning = partial.reasoning;
+                out.ttft_ms = partial.ttft_ms;
+                out.usage = partial.usage;
+                out.partial = true;
+                return out;
             }
             None => break,
         };
@@ -1153,7 +1364,7 @@ fn run_request(
         // landed while the read was blocked must not be
         // delivered once the user has cancelled.
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return ReqOutcome::cancelled(started, partial);
         }
         let Some(data) = line.strip_prefix("data:") else {
             continue; // SSE comments / keepalives (": OPENROUTER PROCESSING", ...)
@@ -1173,14 +1384,24 @@ fn run_request(
                 .get("message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("provider error");
-            let _ = tx.send(AiEvent::Error(msg.to_string()));
-            return;
+            let mut out = ReqOutcome::failed(
+                started,
+                Some(status),
+                msg.to_string(),
+                std::mem::take(&mut partial.content),
+            );
+            out.reasoning = partial.reasoning;
+            out.ttft_ms = partial.ttft_ms;
+            out.usage = partial.usage;
+            out.partial = true;
+            return out;
         }
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-            usage = Some(Usage {
+            partial.usage = Some(Usage {
                 prompt_tokens: u.get("prompt_tokens").and_then(|t| t.as_u64()),
                 completion_tokens: u.get("completion_tokens").and_then(|t| t.as_u64()),
                 cost: u.get("cost").and_then(|c| c.as_f64()),
+                raw: Some(u.clone()),
             });
         }
         let Some(delta) = v
@@ -1196,8 +1417,12 @@ fn run_request(
             .and_then(|r| r.as_str())
             .filter(|s| !s.is_empty())
         {
+            if partial.ttft_ms.is_none() {
+                partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            partial.reasoning.push_str(r);
             if tx.send(AiEvent::Reasoning(r.to_string())).is_err() {
-                return;
+                return ReqOutcome::cancelled(started, partial);
             }
         }
         if let Some(c) = delta
@@ -1205,13 +1430,28 @@ fn run_request(
             .and_then(|c| c.as_str())
             .filter(|s| !s.is_empty())
         {
+            if partial.ttft_ms.is_none() {
+                partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            partial.content.push_str(c);
             if tx.send(AiEvent::Token(c.to_string())).is_err() {
-                return;
+                return ReqOutcome::cancelled(started, partial);
             }
         }
     }
-    if !cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(AiEvent::Done { usage });
+    if cancel.load(Ordering::Relaxed) {
+        return ReqOutcome::cancelled(started, partial);
+    }
+    ReqOutcome {
+        status: Some(status),
+        duration_ms: started.elapsed().as_millis() as u64,
+        ttft_ms: partial.ttft_ms,
+        usage: partial.usage,
+        content: partial.content,
+        reasoning: partial.reasoning,
+        error: None,
+        cancelled: false,
+        partial: false,
     }
 }
 
@@ -1627,12 +1867,14 @@ name = "NoEndpoint"
             prompt_tokens: Some(1234),
             completion_tokens: Some(567),
             cost: Some(0.004),
+            raw: None,
         };
         assert_eq!(u.line(), "· 1,234 in / 567 out · $0.0040");
         let u = Usage {
             prompt_tokens: None,
             completion_tokens: None,
             cost: None,
+            raw: None,
         };
         assert_eq!(u.line(), "");
     }
