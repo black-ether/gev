@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod comments;
 pub mod edit;
 pub mod fallback;
+pub mod find;
 pub mod help;
 pub mod highlight;
 pub mod model;
