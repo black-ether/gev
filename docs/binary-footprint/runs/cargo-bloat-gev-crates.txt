@@ -1,0 +1,35 @@
+ File  .text     Size Crate
+ 3.0%  27.2%   1.5MiB [Unknown]
+ 1.1%  10.0% 583.3KiB gev
+ 1.0%   9.0% 525.6KiB std
+ 0.9%   8.4% 486.9KiB rrg
+ 0.9%   8.2% 478.2KiB rustls
+ 0.6%   5.6% 328.2KiB regex_automata
+ 0.5%   4.9% 288.1KiB ring
+ 0.4%   4.1% 236.1KiB regex_syntax
+ 0.3%   3.0% 177.2KiB ureq
+ 0.3%   3.0% 176.1KiB aho_corasick
+ 0.1%   1.3%  78.4KiB toml
+ 0.1%   1.2%  70.9KiB tree_sitter
+ 0.1%   1.1%  64.4KiB syntect
+ 0.1%   1.1%  62.6KiB ureq_proto
+ 0.1%   1.0%  60.5KiB webpki
+ 0.1%   1.0%  56.5KiB serde_json
+ 0.1%   0.8%  47.1KiB cc
+ 0.1%   0.8%  44.4KiB toml_parser
+ 0.1%   0.7%  43.2KiB ratatui_core
+ 0.1%   0.6%  34.4KiB http
+ 0.1%   0.5%  31.3KiB onig_sys
+ 0.1%   0.5%  28.3KiB crossterm
+ 0.0%   0.5%  26.2KiB miniz_oxide
+ 0.0%   0.4%  25.7KiB pkg_config
+ 0.0%   0.4%  23.6KiB ratatui_widgets
+ 0.0%   0.3%  18.2KiB memchr
+ 0.0%   0.3%  14.6KiB tree_sitter_scala
+ 0.0%   0.1%   8.6KiB heck
+ 0.0%   0.1%   8.5KiB rustls_pki_types
+ 0.0%   0.1%   8.3KiB tree_sitter_bash
+ 0.3%   2.4% 140.7KiB And 70 more crates. Use -n N to show more.
+11.0% 100.0%   5.7MiB .text section size, the file size is 51.8MiB
+
+Note: numbers above are a result of guesswork. They are not 100% correct and never will be.

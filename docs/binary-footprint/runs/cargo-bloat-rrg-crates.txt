@@ -1,0 +1,35 @@
+File  .text     Size Crate
+2.7%  31.7%   1.3MiB [Unknown]
+1.5%  17.7% 724.3KiB rrg
+0.9%  10.6% 432.4KiB std
+0.7%   8.4% 343.7KiB regex_automata
+0.6%   7.2% 293.3KiB clap_builder
+0.5%   6.0% 245.8KiB regex_syntax
+0.4%   4.4% 180.3KiB aho_corasick
+0.2%   2.2%  91.1KiB ignore
+0.2%   2.1%  86.7KiB globset
+0.1%   1.2%  49.8KiB toml
+0.1%   1.1%  43.2KiB toml_parser
+0.1%   0.9%  36.2KiB tree_sitter
+0.1%   0.8%  34.4KiB serde_json
+0.1%   0.7%  30.0KiB cc
+0.1%   0.6%  23.9KiB rayon_core
+0.0%   0.5%  19.9KiB walkdir
+0.0%   0.4%  16.7KiB memchr
+0.0%   0.3%  11.4KiB tree_sitter_scala
+0.0%   0.2%   9.6KiB shlex
+0.0%   0.2%   8.2KiB tree_sitter_bash
+0.0%   0.2%   7.4KiB tree_sitter_ruby
+0.0%   0.1%   5.4KiB toml_datetime
+0.0%   0.1%   5.4KiB hashbrown
+0.0%   0.1%   4.5KiB crossbeam_epoch
+0.0%   0.1%   3.6KiB regex
+0.0%   0.1%   3.5KiB tree_sitter_c_sharp
+0.0%   0.1%   3.4KiB tree_sitter_haskell
+0.0%   0.1%   3.2KiB tree_sitter_python
+0.0%   0.1%   2.9KiB find_msvc_tools
+0.0%   0.1%   2.9KiB tree_sitter_typescript
+0.1%   0.8%  31.4KiB And 34 more crates. Use -n N to show more.
+8.6% 100.0%   4.0MiB .text section size, the file size is 46.5MiB
+
+Note: numbers above are a result of guesswork. They are not 100% correct and never will be.

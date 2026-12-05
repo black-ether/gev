@@ -1,0 +1,33 @@
+File  .text     Size        Crate Name
+0.6%   7.1% 290.1KiB    [Unknown] ts_lex
+0.3%   3.5% 145.1KiB    [Unknown] ts_lex
+0.2%   2.8% 115.5KiB    [Unknown] ts_lex
+0.2%   1.8%  72.0KiB    [Unknown] ts_lex
+0.1%   1.7%  69.0KiB    [Unknown] ts_lex
+0.1%   1.6%  64.9KiB    [Unknown] ts_lex
+0.1%   1.3%  52.8KiB    [Unknown] ts_lex
+0.1%   1.0%  39.6KiB    [Unknown] ts_lex
+0.1%   0.9%  38.7KiB    [Unknown] ts_lex
+0.1%   0.7%  30.6KiB          rrg rrg::tier2::outline_profile
+0.1%   0.7%  29.8KiB    [Unknown] ts_lex
+0.1%   0.7%  27.6KiB          rrg <toml::de::deserializer::value::ValueDeserializer as serde_core::de::Deserializer>::deserialize_struct::<<rrg::tier2::Profile as serde_core::de::Deserialize>::deserialize::__Visitor>
+0.0%   0.6%  23.3KiB    [Unknown] ts_lex
+0.0%   0.5%  21.9KiB          rrg <rrg::cli::OutlineOpts as clap_builder::derive::Args>::augment_args
+0.0%   0.5%  20.5KiB          rrg rrg::cli::run
+0.0%   0.5%  20.3KiB clap_builder <clap_builder::parser::parser::Parser>::get_matches_with
+0.0%   0.5%  18.8KiB    [Unknown] ts_lex
+0.0%   0.5%  18.8KiB    [Unknown] ts_lex_keywords
+0.0%   0.5%  18.5KiB    [Unknown] ts_lex_keywords
+0.0%   0.5%  18.5KiB    [Unknown] ts_lex
+0.0%   0.4%  18.1KiB          rrg <<rrg::tier2::Profile as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_map::<toml::de::deserializer::table::TableMapAccess>
+0.0%   0.4%  16.7KiB    [Unknown] ts_lex
+0.0%   0.4%  15.9KiB    [Unknown] ts_lex_keywords
+0.0%   0.4%  15.4KiB          std <std::backtrace_rs::symbolize::gimli::Cache>::with_global::<std::backtrace_rs::symbolize::gimli::resolve::{closure#1}>
+0.0%   0.4%  15.0KiB clap_builder <clap_builder::builder::command::Command>::_build_self
+0.0%   0.4%  14.8KiB          rrg rrg::tree::render_tree_at_depth
+0.0%   0.3%  14.1KiB    [Unknown] ts_lex
+0.0%   0.3%  13.6KiB    [Unknown] ts_lex
+0.0%   0.3%  13.5KiB    [Unknown] ts_lex
+0.0%   0.3%  12.8KiB          rrg rrg::tree::simplify_condition
+5.8%  67.5%   2.7MiB              And 6139 smaller methods. Use -n N to show more.
+8.6% 100.0%   4.0MiB              .text section size, the file size is 46.5MiB

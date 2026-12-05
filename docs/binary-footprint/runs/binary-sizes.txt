@@ -1,0 +1,4 @@
+-rwxrwx--- 2 root nogroup 48724000 Dec  5 17:52 /home/hatch/workspace/rrg-binary-footprint/target/release/rrg
+-rwxrwx--- 2 root nogroup 54310456 Dec  5 17:59 /home/hatch/workspace/rrg-binary-footprint/tui/target/release/gev
+-rwxrwx--- 1 root root    46142440 Dec  5 17:54 /tmp/gev-stripped
+-rwxrwx--- 1 root root    43024688 Dec  5 17:46 /tmp/rrg-stripped
