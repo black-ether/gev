@@ -135,7 +135,7 @@ pub fn help_text() -> String {
 keys — view:
   ↑/↓ move    ←/→ fold / unfold one level    mouse click / wheel
   Enter edit section    c compact    m comments    t theme preset
-  / find    n / N next / previous match    q / Esc quit
+  / find    n / N next / previous match    a ask AI    q / Esc quit
 
 keys — edit:
   Ctrl+S save and stay    Esc discard (asks first when dirty)
@@ -147,6 +147,8 @@ config:
       on first run; see docs/tui/THEME.md
   ~/.config/gev/state.toml  remembered preset, compact + comments
       choices (written by gev; delete it to reset)
+  ~/.config/gev/ai.toml  AI provider for the a key — created
+      on first run; see docs/tui/AI.md
 
 languages:
   tree-sitter outline + colour:

@@ -16,6 +16,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::cursor::MoveTo;
@@ -33,10 +36,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use rrg::model::FileOutline;
+use rrg::model::{FileOutline, Section};
 
 use rrg::tier2::LazyProfiles;
 
+use crate::ai;
 use crate::clipboard;
 use crate::comments::CommentsData;
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
@@ -59,6 +63,107 @@ use crate::theme::{BorderStyle, LoadedTheme, PresetId, Theme, ThemeSet};
 struct EditDrag {
     anchor: (usize, usize),
     word: Option<((usize, usize), (usize, usize))>,
+}
+
+/// One entry of the AI panel's transcript (see
+/// `crate::ai` for the protocol and client). The
+/// transcript is the panel's display record; the API
+/// history in `AiPanel` is the wire record — the two
+/// are kept in step by the send/finalize paths, not by
+/// construction.
+#[derive(Debug, Clone)]
+enum AiEntry {
+    /// A question the user sent (the typed text, or the
+    /// default "Explain this section.").
+    Question(String),
+    /// The model's thinking: rendered dimmed under a
+    /// one-line header, expanded while it streams,
+    /// collapsed when the answer completes, and
+    /// re-expandable (Enter on an empty input, or a
+    /// click on the header).
+    Thinking { text: String, expanded: bool },
+    /// An answer (possibly partial, when cancelled).
+    Answer {
+        text: String,
+        usage: Option<ai::Usage>,
+        cancelled: bool,
+    },
+    /// A fetch notice, an error, or another panel-level
+    /// fact, rendered muted.
+    Notice(String),
+}
+
+/// The AI ask panel's state (Phase 1, explain only).
+/// Per-file and in-memory only: nothing here is ever
+/// persisted, and a reload from disk resets the
+/// conversation (its context describes the old text).
+#[derive(Default)]
+pub struct AiPanel {
+    /// The panel is rendered and owns the keys.
+    open: bool,
+    /// The config resolved at the last panel open (a
+    /// fresh load each open, so an `ai.toml` edit takes
+    /// effect on the next open).
+    config: Option<ai::AiConfig>,
+    /// The API history (user/assistant messages; the
+    /// system message is rebuilt per send). The first
+    /// user message carries the context block.
+    history: Vec<ai::ChatMessage>,
+    /// The transcript the panel renders.
+    entries: Vec<AiEntry>,
+    /// The follow-up input's text (one logical line;
+    /// rendered wrapped to at most three lines).
+    input: String,
+    /// The input cursor, as a char index into `input`.
+    input_cursor: usize,
+    /// Transcript scroll: lines above the visible
+    /// window. Clamped at draw time against the last
+    /// rendered line count.
+    scroll: usize,
+    /// Stick to the transcript's bottom (streaming and
+    /// sending set it; scrolling up clears it).
+    follow: bool,
+    /// The ask target captured when the conversation
+    /// started (the section at the cursor, or the gap
+    /// block), with its index path for the outline
+    /// marker. Fixed for the conversation's life.
+    target: Option<ai::Target>,
+    target_path: Option<Path>,
+    /// The in-flight request's event receiver and
+    /// cancel flag, while one runs.
+    rx: Option<Receiver<ai::AiEvent>>,
+    cancel: Option<Arc<AtomicBool>>,
+    /// Transcript entry indices of the in-flight turn's
+    /// thinking / answer, while streaming.
+    thinking_entry: Option<usize>,
+    answer_entry: Option<usize>,
+    /// NEED fetch rounds spent on the current question.
+    fetch_rounds: usize,
+    /// The model has used its fetches and been told to
+    /// answer with what it has: the next completed reply
+    /// is final even if it contains a NEED line.
+    must_answer: bool,
+    /// The current input already drew the over-cap
+    /// warning; a second Enter sends anyway. Any input
+    /// edit clears it.
+    cap_warned: bool,
+    /// The panel's inner rect from the last draw (the
+    /// mouse hit test's ground truth).
+    rect: Option<Rect>,
+    /// Thinking-header rows from the last draw:
+    /// (terminal row, entry index).
+    thinking_hits: Vec<(u16, usize)>,
+    /// Transcript line count / visible lines at the
+    /// last draw — the scroll arithmetic's inputs.
+    last_total: usize,
+    last_visible: usize,
+}
+
+impl AiPanel {
+    /// A request is streaming in.
+    fn streaming(&self) -> bool {
+        self.rx.is_some()
+    }
 }
 
 /// The interactive state (the Elm "model").
@@ -167,6 +272,10 @@ pub struct Model {
     /// Per-session only — it is never written to the
     /// state file (see `attach_state` for what is).
     pub search: SearchState,
+    /// The AI ask panel's state (see `crate::ai`):
+    /// config, conversation, transcript, in-flight
+    /// request. Per-file, in-memory only.
+    pub ai: AiPanel,
     /// The file was found non-writable at edit entry: the
     /// header carries the `[read-only]` badge and edit mode
     /// is refused.
@@ -279,6 +388,7 @@ const VIEW_HINTS: &[(&str, &str, &str)] = &[
     ("fold", "←/→", "fold"),
     ("edit", "Enter", "edit"),
     ("find", "/", "find"),
+    ("ask", "a", "ask"),
     ("save", "Ctrl+S", "save"),
     ("compact", "c", "compact"),
     ("comments", "m", "comments"),
@@ -397,6 +507,7 @@ impl Model {
             live: None,
             status: None,
             search: SearchState::default(),
+            ai: AiPanel::default(),
             read_only: false,
             create: false,
             tree_warning: stored_tree_warning,
@@ -608,7 +719,8 @@ impl Model {
         let total = content_rows
             + if self.framed() { 2 } else { 0 }
             + if self.has_footer_row() { 1 } else { 0 }
-            + if self.search.bar_open { 1 } else { 0 };
+            + if self.search.bar_open { 1 } else { 0 }
+            + if self.ai.open { self.panel_rows() } else { 0 };
         (total.min(self.cap() as usize) as u16).max(1)
     }
 
@@ -1710,6 +1822,11 @@ impl Model {
     /// stat per tick plus a no-diff redraw.
     pub fn poll_wait(&self) -> Duration {
         const THEME_POLL_TICK: Duration = Duration::from_millis(500);
+        // While an AI request streams, wake often enough
+        // that tokens render as they land.
+        if self.ai.streaming() {
+            return Duration::from_millis(50);
+        }
         match self.rehighlight_wait() {
             Some(wait) => wait.min(THEME_POLL_TICK),
             None => THEME_POLL_TICK,
@@ -2258,6 +2375,15 @@ impl Model {
     /// does. Paste is ignored outside edit mode and while
     /// a confirmation is pending, mirroring key handling.
     pub fn handle_paste(&mut self, text: &str) {
+        // With the AI panel open, the paste goes to its
+        // input (newlines become spaces — the input is
+        // one logical line).
+        if self.ai.open {
+            for c in text.chars() {
+                self.ai_insert(if c == '\r' || c == '\n' { ' ' } else { c });
+            }
+            return;
+        }
         // With the find bar open, the paste goes to the
         // query instead (newlines stripped — the query is
         // one line).
@@ -2342,6 +2468,10 @@ impl Model {
                 self.comments = None;
                 self.parked_expanded.clear();
                 self.comments_force = false;
+                // The AI conversation's context describes
+                // the old text too: reset it (the panel,
+                // if open, keeps a notice that it happened).
+                self.reset_ai_conversation();
                 self.nodes = model::build_tree(&self.outline.sections);
                 self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
                 self.refresh_header();
@@ -2877,6 +3007,11 @@ impl Model {
         if self.search.bar_open {
             return self.handle_bar_key(key);
         }
+        // The AI panel owns the keys while it is open
+        // (it only opens in view mode).
+        if self.ai.open {
+            return self.handle_ai_key(key);
+        }
         if self.edit.is_some() {
             return self.handle_edit_key(key);
         }
@@ -2893,6 +3028,10 @@ impl Model {
             KeyCode::Char('c') => self.toggle_compact(),
             KeyCode::Char('m') => self.toggle_comments(),
             KeyCode::Char('t') => self.cycle_theme(),
+            // AI ask (Phase 1, explain only): opens the
+            // conversation panel — or the setup notice
+            // when no key is configured.
+            KeyCode::Char('a') => self.open_ai_panel(),
             // Find: `/` or Ctrl+F opens the bar; with a
             // live search and the bar closed, `n` / `N`
             // cycle (wrapping) and announce on the status
@@ -2932,7 +3071,20 @@ impl Model {
             .saturating_sub(if self.framed() { 2 } else { 0 })
             .saturating_sub(if self.has_footer_row() { 1 } else { 0 })
             .saturating_sub(if self.search.bar_open { 1 } else { 0 })
+            .saturating_sub(if self.ai.open { self.panel_rows() } else { 0 })
             .max(1)
+    }
+
+    /// The AI panel's height in rows: ~40% of the
+    /// terminal height, floored so the transcript,
+    /// preview and input always fit, and capped so a
+    /// tall terminal does not give the panel the run of
+    /// the frame. One definition shared by
+    /// `desired_height`, `content_height` and the draw,
+    /// so they cannot drift.
+    fn panel_rows(&self) -> usize {
+        ((self.term_size.1 as usize * 2 / 5).clamp(5, 16))
+            .min(self.term_size.1.saturating_sub(4).max(5) as usize)
     }
 
     /// The footer's position indicator: `line X / Y`,
@@ -3232,6 +3384,28 @@ impl Model {
     }
 
     fn handle_mouse(&mut self, m: MouseEvent) {
+        // The AI panel owns the mouse while it is open:
+        // the wheel scrolls the transcript, a click on a
+        // thinking header toggles it, and nothing reaches
+        // the rows behind it.
+        if self.ai.open {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.ai_scroll(3),
+                MouseEventKind::ScrollUp => self.ai_scroll(-3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(_, entry)) = self
+                        .ai
+                        .thinking_hits
+                        .iter()
+                        .find(|(row, _)| *row == m.row)
+                    {
+                        self.ai_toggle_thinking(entry);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // The find bar owns the mouse while it is open:
         // its buttons act, the wheel still scrolls, and
         // nothing else reaches the rows or the buffer.
@@ -3681,6 +3855,28 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     } else {
         (inner, None)
     };
+    // The AI panel, when open, takes the content area's
+    // bottom rows (still above the footer); the outline
+    // keeps what is above it.
+    let (content_rect, panel_rect) = if model.ai.open && content_rect.height > 2 {
+        let ph = (model.panel_rows() as u16).min(content_rect.height - 1);
+        (
+            Rect::new(
+                content_rect.x,
+                content_rect.y,
+                content_rect.width,
+                content_rect.height - ph,
+            ),
+            Some(Rect::new(
+                content_rect.x,
+                content_rect.y + content_rect.height - ph,
+                content_rect.width,
+                ph,
+            )),
+        )
+    } else {
+        (content_rect, None)
+    };
     let first = model.first_rendered_index();
     let end = (first + content_rect.height as usize).min(model.rows.len());
     let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(first));
@@ -3728,11 +3924,17 @@ fn draw(frame: &mut Frame, model: &mut Model) {
     if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
         frame.render_widget(Paragraph::new(layout.line.clone()), rect);
     }
-    // The terminal cursor: while the find bar is open it
-    // sits in the bar at the query cursor; otherwise,
-    // while editing, it shows at the buffer cursor when
-    // that is inside the content rect.
-    if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
+    // The AI panel renders last among the regions; it
+    // reports the input cursor's position for the
+    // terminal cursor below.
+    let ai_cursor = panel_rect.and_then(|rect| model.render_ai_panel(frame, rect));
+    // The terminal cursor: in the AI panel's input while
+    // the panel is open; in the find bar while that is
+    // open; otherwise, while editing, at the buffer
+    // cursor when that is inside the content rect.
+    if let Some(pos) = ai_cursor {
+        frame.set_cursor_position(pos);
+    } else if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
         if let Some(col) = layout.cursor_col {
             frame.set_cursor_position((rect.x.saturating_add(col as u16), rect.y));
         }
@@ -3742,6 +3944,1093 @@ fn draw(frame: &mut Frame, model: &mut Model) {
                 content_rect.x.saturating_add(col),
                 content_rect.y + (row - first) as u16,
             ));
+        }
+    }
+}
+
+/// What the event drain does after an assistant stream
+/// event: keep going, finish, fetch (the NEED loop), or
+/// dispatch again (the model was told to answer with
+/// what it has).
+enum AiFlow {
+    Streaming,
+    Finished,
+    Fetch(ai::Need),
+    Again,
+}
+
+/// The section at an index path into a section tree.
+fn section_at<'a>(sections: &'a [Section], path: &[usize]) -> Option<&'a Section> {
+    let mut level = sections;
+    let mut current: Option<&Section> = None;
+    for &i in path {
+        let s = level.get(i)?;
+        current = Some(s);
+        level = &s.children;
+    }
+    current
+}
+
+/// Word-wrap one source line to `width` cells, preserving
+/// it verbatim when it fits (answer code stays readable);
+/// an overlong line breaks at its last in-width space, or
+/// hard-breaks when there is none.
+fn wrap_line(line: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut rest = line.to_string();
+    loop {
+        if UnicodeWidthStr::width(rest.as_str()) <= width {
+            out.push(rest);
+            break;
+        }
+        let mut acc = 0usize;
+        let mut last_space: Option<usize> = None;
+        let mut cut = rest.len();
+        for (i, ch) in rest.char_indices() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if acc + w > width {
+                cut = i;
+                break;
+            }
+            acc += w;
+            if ch == ' ' {
+                last_space = Some(i);
+            }
+        }
+        let (head, tail) = match last_space.filter(|&sp| sp > 0) {
+            Some(sp) => (rest[..sp].to_string(), rest[sp + 1..].to_string()),
+            None => (rest[..cut].to_string(), rest[cut..].to_string()),
+        };
+        out.push(head);
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// Word-wrap a whole text, source line by source line.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        out.extend(wrap_line(line, width));
+    }
+    out
+}
+
+impl Model {
+    /// The `a` key: open the ask panel — or, when the
+    /// config expects a key the environment does not
+    /// have, show the setup notice naming the config
+    /// file and the variable instead of a broken panel.
+    fn open_ai_panel(&mut self) {
+        let _ = ai::ensure_template();
+        let cfg = ai::load_config();
+        if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+            let path = ai::ai_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.config/gev/ai.toml".to_string());
+            self.status = Some(format!(
+                "AI isn't set up: set {} in your shell (config: {path})",
+                cfg.api_key_env
+            ));
+            return;
+        }
+        // A fresh load on every open: an ai.toml edit
+        // takes effect on the next open.
+        self.ai.config = Some(cfg);
+        if self.ai.history.is_empty() {
+            let (target, path) = self.ai_target();
+            self.ai.target = Some(target);
+            self.ai.target_path = path;
+        }
+        self.ai.open = true;
+        self.ai.follow = true;
+    }
+
+    /// Reset the AI conversation (a reload adopted a
+    /// changed file: the conversation's context
+    /// describes the old text). An in-flight request is
+    /// cancelled; the panel, if open, keeps a notice.
+    fn reset_ai_conversation(&mut self) {
+        if let Some(c) = &self.ai.cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        let had = !self.ai.history.is_empty() || !self.ai.entries.is_empty();
+        self.ai.rx = None;
+        self.ai.cancel = None;
+        self.ai.history.clear();
+        self.ai.entries.clear();
+        self.ai.target = None;
+        self.ai.target_path = None;
+        self.ai.fetch_rounds = 0;
+        self.ai.must_answer = false;
+        self.ai.cap_warned = false;
+        self.ai.thinking_entry = None;
+        self.ai.answer_entry = None;
+        if had && self.ai.open {
+            self.ai.entries.push(AiEntry::Notice(
+                "the file changed on disk — conversation reset".to_string(),
+            ));
+        }
+    }
+
+    /// The section at an index path in the active view's
+    /// tree, as a breadcrumb (`file › parent › title`).
+    fn breadcrumb(&self, path: &[usize]) -> String {
+        let file = std::path::Path::new(&self.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone());
+        let mut parts = vec![file];
+        let mut level = self.active_sections();
+        for &i in path {
+            match level.get(i) {
+                Some(s) => {
+                    parts.push(ai::section_title(s));
+                    level = &s.children;
+                }
+                None => break,
+            }
+        }
+        parts.join(" › ")
+    }
+
+    /// The contiguous root-level block of uncovered
+    /// lines containing `line_no` (1-based): bounded by
+    /// the neighbouring top-level sections and the
+    /// file's ends.
+    fn gap_block(&self, line_no: usize) -> (usize, usize) {
+        let mut start = 1usize;
+        for s in self.active_sections() {
+            if line_no < s.start_line {
+                return (start, s.start_line.saturating_sub(1).max(start));
+            }
+            if line_no <= s.end_line {
+                return (s.start_line, s.end_line);
+            }
+            start = s.end_line + 1;
+        }
+        (start, self.lines.len().max(1))
+    }
+
+    /// Source lines `a..=b` (1-based, clamped) joined.
+    fn source_lines(&self, a: usize, b: usize) -> String {
+        let a = a.max(1);
+        let b = b.min(self.lines.len());
+        if a > b || self.lines.is_empty() {
+            return String::new();
+        }
+        self.lines[a - 1..b].join("\n")
+    }
+
+    /// The ask target at the cursor: the section whose
+    /// header or body row is selected, or the gap block
+    /// when a root line is selected. The file header (or
+    /// anything else) targets the first top-level
+    /// section, or the whole file as a gap when the
+    /// outline is empty.
+    fn ai_target(&self) -> (ai::Target, Option<Path>) {
+        let sections = self.active_sections();
+        let kind = self.rows.get(self.selected).map(|r| &r.kind);
+        let path: Option<Path> = match kind {
+            Some(RowKind::Section { head, .. }) => Some(head.clone()),
+            Some(RowKind::Body { owner, .. }) => Some(owner.clone()),
+            Some(RowKind::RootLine { .. }) => None,
+            _ if !sections.is_empty() => Some(vec![0]),
+            _ => None,
+        };
+        if let Some(p) = &path {
+            if let Some(s) = section_at(sections, p) {
+                let (a, b) = (s.start_line, s.end_line.max(s.start_line));
+                return (
+                    ai::Target {
+                        title: ai::section_title(s),
+                        breadcrumb: self.breadcrumb(p),
+                        start_line: a,
+                        end_line: b,
+                        source: self.source_lines(a, b),
+                        gap: false,
+                    },
+                    Some(p.clone()),
+                );
+            }
+        }
+        let line_no = match kind {
+            Some(RowKind::RootLine { line_no }) => *line_no,
+            _ => 1,
+        };
+        let (a, b) = self.gap_block(line_no);
+        let file = std::path::Path::new(&self.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone());
+        (
+            ai::Target {
+                title: "gap block".to_string(),
+                breadcrumb: file,
+                start_line: a,
+                end_line: b,
+                source: self.source_lines(a, b),
+                gap: true,
+            },
+            None,
+        )
+    }
+
+    /// The full message list a send of `question` would
+    /// produce: system + history + the new user message
+    /// (the context block on the first turn, the bare
+    /// question afterwards).
+    fn ai_pending_messages(&self, question: &str) -> Vec<ai::ChatMessage> {
+        let Some(cfg) = &self.ai.config else {
+            return Vec::new();
+        };
+        let mut messages = vec![ai::ChatMessage::system(ai::system_content(cfg))];
+        messages.extend(self.ai.history.iter().cloned());
+        if self.ai.history.is_empty() {
+            if let Some(t) = &self.ai.target {
+                let outline =
+                    ai::outline_context(self.active_sections(), self.ai.target_path.as_deref());
+                messages.push(ai::ChatMessage::user(ai::context_message(
+                    &self.path,
+                    &self.outline.lang,
+                    &outline,
+                    t,
+                    question,
+                )));
+            }
+        } else {
+            messages.push(ai::ChatMessage::user(question.to_string()));
+        }
+        messages
+    }
+
+    /// The muted preview line above the panel input:
+    /// the target and the send, or the streaming state.
+    fn ai_preview(&self) -> String {
+        let Some(cfg) = &self.ai.config else {
+            return String::new();
+        };
+        if self.ai.streaming() {
+            return format!("asking {} @ {}…", cfg.model, cfg.host());
+        }
+        let typed = self.ai.input.trim();
+        let question = if typed.is_empty() {
+            "Explain this section."
+        } else {
+            typed
+        };
+        let est = ai::est_messages_tokens(&self.ai_pending_messages(question));
+        let base = if self.ai.history.is_empty() {
+            match &self.ai.target {
+                Some(t) => format!(
+                    "{} · lines {}–{} · {} tokens → {} @ {}",
+                    ai::preview_target(t),
+                    t.start_line,
+                    t.end_line,
+                    ai::fmt_tokens(est),
+                    cfg.model,
+                    cfg.host()
+                ),
+                None => format!(
+                    "{} tokens → {} @ {}",
+                    ai::fmt_tokens(est),
+                    cfg.model,
+                    cfg.host()
+                ),
+            }
+        } else {
+            format!(
+                "follow-up · {} tokens → {} @ {}",
+                ai::fmt_tokens(est),
+                cfg.model,
+                cfg.host()
+            )
+        };
+        if est > ai::SOFT_CAP_TOKENS {
+            if self.ai.cap_warned {
+                format!("{base} · over the ~8k soft cap — Enter again to send anyway")
+            } else {
+                format!("{base} · over the ~8k soft cap")
+            }
+        } else {
+            base
+        }
+    }
+
+    /// Send the input's question (Enter in the panel).
+    /// Over the soft cap, the first Enter only arms the
+    /// warning the preview line shows; the second sends.
+    fn ai_send(&mut self) {
+        if self.ai.streaming() || self.ai.config.is_none() {
+            return;
+        }
+        // A reset (reload) may have cleared the target
+        // while the panel stayed open: recapture it for
+        // the fresh conversation.
+        if self.ai.history.is_empty() && self.ai.target.is_none() {
+            let (target, path) = self.ai_target();
+            self.ai.target = Some(target);
+            self.ai.target_path = path;
+        }
+        let typed = self.ai.input.trim().to_string();
+        let question = if typed.is_empty() {
+            "Explain this section.".to_string()
+        } else {
+            typed
+        };
+        let messages = self.ai_pending_messages(&question);
+        let est = ai::est_messages_tokens(&messages);
+        if est > ai::SOFT_CAP_TOKENS && !self.ai.cap_warned {
+            self.ai.cap_warned = true;
+            return;
+        }
+        self.ai.cap_warned = false;
+        if let Some(last) = messages.last() {
+            self.ai.history.push(last.clone());
+        }
+        self.ai.entries.push(AiEntry::Question(question));
+        self.ai.input.clear();
+        self.ai.input_cursor = 0;
+        self.ai.fetch_rounds = 0;
+        self.ai.must_answer = false;
+        self.ai.follow = true;
+        self.ai_dispatch();
+    }
+
+    /// Dispatch the request for the current history on
+    /// a worker thread (see `crate::ai::spawn_request`).
+    fn ai_dispatch(&mut self) {
+        let Some(cfg) = self.ai.config.clone() else {
+            return;
+        };
+        let key = ai::resolve_key(&cfg);
+        let mut messages = vec![ai::ChatMessage::system(ai::system_content(&cfg))];
+        messages.extend(self.ai.history.iter().cloned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        ai::spawn_request(cfg, key, messages, tx, cancel.clone());
+        self.ai.rx = Some(rx);
+        self.ai.cancel = Some(cancel);
+        self.ai.thinking_entry = None;
+        self.ai.answer_entry = None;
+    }
+
+    /// Drain the in-flight request's events (called on
+    /// every event-loop iteration and poll timeout).
+    pub fn poll_ai_events(&mut self) {
+        let Some(rx) = self.ai.rx.take() else {
+            return;
+        };
+        let mut flow = AiFlow::Streaming;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    let f = self.ai_on_event(ev);
+                    if !matches!(f, AiFlow::Streaming) {
+                        flow = f;
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker vanished without a Done
+                    // (a panic): surface it, never hang.
+                    self.ai_collapse_thinking();
+                    self.ai.entries.push(AiEntry::Notice(
+                        "error — the request ended unexpectedly".to_string(),
+                    ));
+                    flow = AiFlow::Finished;
+                    break;
+                }
+            }
+        }
+        match flow {
+            AiFlow::Streaming => self.ai.rx = Some(rx),
+            AiFlow::Finished => self.ai.cancel = None,
+            AiFlow::Again => self.ai_dispatch(),
+            AiFlow::Fetch(need) => self.ai_do_fetch(need),
+        }
+    }
+
+    /// Apply one stream event to the transcript.
+    fn ai_on_event(&mut self, ev: ai::AiEvent) -> AiFlow {
+        match ev {
+            ai::AiEvent::Reasoning(s) => {
+                let idx = match self.ai.thinking_entry {
+                    Some(i) => i,
+                    None => {
+                        self.ai.entries.push(AiEntry::Thinking {
+                            text: String::new(),
+                            expanded: true,
+                        });
+                        let i = self.ai.entries.len() - 1;
+                        self.ai.thinking_entry = Some(i);
+                        i
+                    }
+                };
+                if let Some(AiEntry::Thinking { text, .. }) = self.ai.entries.get_mut(idx) {
+                    text.push_str(&s);
+                }
+                AiFlow::Streaming
+            }
+            ai::AiEvent::Token(s) => {
+                let idx = match self.ai.answer_entry {
+                    Some(i) => i,
+                    None => {
+                        self.ai.entries.push(AiEntry::Answer {
+                            text: String::new(),
+                            usage: None,
+                            cancelled: false,
+                        });
+                        let i = self.ai.entries.len() - 1;
+                        self.ai.answer_entry = Some(i);
+                        i
+                    }
+                };
+                if let Some(AiEntry::Answer { text, .. }) = self.ai.entries.get_mut(idx) {
+                    text.push_str(&s);
+                }
+                AiFlow::Streaming
+            }
+            ai::AiEvent::Error(msg) => {
+                self.ai_collapse_thinking();
+                self.ai.entries
+                    .push(AiEntry::Notice(format!("error — {msg}")));
+                self.ai.thinking_entry = None;
+                self.ai.answer_entry = None;
+                AiFlow::Finished
+            }
+            ai::AiEvent::Done { usage } => self.ai_finish_done(usage),
+        }
+    }
+
+    /// A completed reply: attach usage, record it in
+    /// history, and run the NEED check — a reply
+    /// containing a NEED line is a fetch request, not a
+    /// final answer (unless the model has been told to
+    /// answer with what it has).
+    fn ai_finish_done(&mut self, usage: Option<ai::Usage>) -> AiFlow {
+        self.ai_collapse_thinking();
+        self.ai.thinking_entry = None;
+        let aidx = self.ai.answer_entry.take();
+        let text = match aidx {
+            Some(i) => {
+                if let Some(AiEntry::Answer { usage: u, .. }) = self.ai.entries.get_mut(i) {
+                    *u = usage;
+                }
+                match self.ai.entries.get(i) {
+                    Some(AiEntry::Answer { text, .. }) => text.clone(),
+                    _ => String::new(),
+                }
+            }
+            None => String::new(),
+        };
+        if text.is_empty() {
+            self.ai.entries.push(AiEntry::Notice(
+                "the model returned an empty answer".to_string(),
+            ));
+            return AiFlow::Finished;
+        }
+        self.ai.history.push(ai::ChatMessage::assistant(text.clone()));
+        if !self.ai.must_answer {
+            if let Some(need) = ai::parse_need(&text) {
+                if self.ai.fetch_rounds < ai::MAX_FETCH_ROUNDS {
+                    // Drop the NEED reply's entry: it was
+                    // a request, not an answer.
+                    if let Some(i) = aidx {
+                        self.ai.entries.remove(i);
+                    }
+                    return AiFlow::Fetch(need);
+                }
+                self.ai.must_answer = true;
+                self.ai.history.push(ai::ChatMessage::user(
+                    "You have used all your fetches for this question. \
+                     Answer with what you have, and say what you could not verify."
+                        .to_string(),
+                ));
+                return AiFlow::Again;
+            }
+        }
+        self.ai.must_answer = false;
+        AiFlow::Finished
+    }
+
+    /// Run one NEED fetch locally and dispatch the
+    /// follow-up request with the chunk in history.
+    fn ai_do_fetch(&mut self, need: ai::Need) {
+        self.ai.fetch_rounds += 1;
+        let fetched = self.ai_fetch(&need);
+        let notice = if fetched.line_count > 0 {
+            format!(
+                "fetching {} · +{} lines",
+                fetched.label, fetched.line_count
+            )
+        } else {
+            format!("fetching {} · nothing found", fetched.label)
+        };
+        self.ai.entries.push(AiEntry::Notice(notice));
+        self.ai.history.push(ai::ChatMessage::user(fetched.content));
+        self.ai.follow = true;
+        self.ai_dispatch();
+    }
+
+    /// Resolve a NEED request against the current file:
+    /// exact local text, labeled for the conversation.
+    fn ai_fetch(&self, need: &ai::Need) -> ai::Fetched {
+        match need {
+            ai::Need::Lines(a, b) => {
+                let (lo, hi) = (*a.min(b), *a.max(b));
+                let lo = lo.max(1);
+                let hi = hi.min(self.lines.len());
+                if lo > hi {
+                    return ai::Fetched {
+                        label: format!("lines {a}–{b}"),
+                        line_count: 0,
+                        content: format!(
+                            "[gev fetched: lines {a}–{b}]\nThat range is outside the file ({} lines).",
+                            self.lines.len()
+                        ),
+                    };
+                }
+                let chunk: Vec<String> = (lo..=hi)
+                    .map(|n| format!("{n}: {}", self.lines[n - 1]))
+                    .collect();
+                ai::Fetched {
+                    label: format!("lines {lo}–{hi}"),
+                    line_count: hi - lo + 1,
+                    content: format!("[gev fetched: lines {lo}–{hi}]\n{}", chunk.join("\n")),
+                }
+            }
+            ai::Need::Section(path) => {
+                // All sections, by their breadcrumb path
+                // (without the file name — the protocol's
+                // spelling).
+                fn collect<'a>(
+                    sections: &'a [Section],
+                    trail: &mut Vec<String>,
+                    out: &mut Vec<(String, &'a Section)>,
+                ) {
+                    for s in sections {
+                        trail.push(ai::section_title(s));
+                        out.push((trail.join(" > "), s));
+                        collect(&s.children, trail, out);
+                        trail.pop();
+                    }
+                }
+                let mut all: Vec<(String, &Section)> = Vec::new();
+                collect(self.active_sections(), &mut Vec::new(), &mut all);
+                let found = all
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, s)| *s)
+                    .or_else(|| {
+                        let named: Vec<&Section> = all
+                            .iter()
+                            .filter(|(p, _)| p.rsplit(" > ").next() == Some(path.as_str()))
+                            .map(|(_, s)| *s)
+                            .collect();
+                        if named.len() == 1 {
+                            Some(named[0])
+                        } else {
+                            None
+                        }
+                    });
+                match found {
+                    Some(s) => {
+                        let (a, b) = (s.start_line, s.end_line.max(s.start_line));
+                        let chunk: Vec<String> = (a..=b.min(self.lines.len()))
+                            .map(|n| format!("{n}: {}", self.lines[n - 1]))
+                            .collect();
+                        ai::Fetched {
+                            label: format!("section \"{path}\""),
+                            line_count: chunk.len(),
+                            content: format!(
+                                "[gev fetched: section \"{path}\" (lines {a}–{b})]\n{}",
+                                chunk.join("\n")
+                            ),
+                        }
+                    }
+                    None => {
+                        let mut listing: Vec<&str> =
+                            all.iter().map(|(p, _)| p.as_str()).collect();
+                        listing.truncate(20);
+                        ai::Fetched {
+                            label: format!("section \"{path}\""),
+                            line_count: 0,
+                            content: format!(
+                                "[gev fetched: section \"{path}\"]\nNo section matches that path. Sections include:\n{}",
+                                listing.join("\n")
+                            ),
+                        }
+                    }
+                }
+            }
+            ai::Need::Find(term) => {
+                let line_refs: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+                let matches = crate::find::find_all(&line_refs, term);
+                let mut seen: Vec<usize> = Vec::new();
+                for m in &matches {
+                    if !seen.contains(&m.line) {
+                        seen.push(m.line);
+                    }
+                }
+                if seen.is_empty() {
+                    return ai::Fetched {
+                        label: format!("find \"{term}\""),
+                        line_count: 0,
+                        content: format!("[gev fetched: find \"{term}\"]\nNo matches in this file."),
+                    };
+                }
+                let total = seen.len();
+                let shown = &seen[..total.min(50)];
+                let mut chunk: Vec<String> = shown
+                    .iter()
+                    .map(|&l| format!("{}: {}", l + 1, self.lines[l]))
+                    .collect();
+                if total > shown.len() {
+                    chunk.push(format!("… and {} more matching lines", total - shown.len()));
+                }
+                ai::Fetched {
+                    label: format!("find \"{term}\""),
+                    line_count: shown.len(),
+                    content: format!("[gev fetched: find \"{term}\"]\n{}", chunk.join("\n")),
+                }
+            }
+        }
+    }
+
+    /// Cancel the in-flight request (Esc while
+    /// streaming): the partial answer stays, marked
+    /// cancelled, and enters history; with no answer
+    /// text yet, the pending question leaves history
+    /// instead, so the wire record stays well-formed.
+    fn ai_cancel(&mut self) {
+        if let Some(c) = &self.ai.cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.ai.rx = None;
+        self.ai.cancel = None;
+        self.ai_collapse_thinking();
+        self.ai.thinking_entry = None;
+        match self.ai.answer_entry.take() {
+            Some(i) => {
+                let mut text = String::new();
+                if let Some(AiEntry::Answer {
+                    text: t, cancelled, ..
+                }) = self.ai.entries.get_mut(i)
+                {
+                    *cancelled = true;
+                    text = t.clone();
+                }
+                if !text.is_empty() {
+                    self.ai.history.push(ai::ChatMessage::assistant(text));
+                } else if matches!(self.ai.history.last(), Some(m) if m.role == "user") {
+                    self.ai.history.pop();
+                }
+            }
+            None => {
+                if matches!(self.ai.history.last(), Some(m) if m.role == "user") {
+                    self.ai.history.pop();
+                }
+                self.ai.entries
+                    .push(AiEntry::Notice("cancelled".to_string()));
+            }
+        }
+    }
+
+    /// Collapse every thinking block (an answer
+    /// completing — or a stream ending — folds the
+    /// reasoning back to its header).
+    fn ai_collapse_thinking(&mut self) {
+        for e in self.ai.entries.iter_mut() {
+            if let AiEntry::Thinking { expanded, .. } = e {
+                *expanded = false;
+            }
+        }
+    }
+
+    /// Toggle one thinking block's expansion (Enter on
+    /// an empty input, or a click on its header).
+    fn ai_toggle_thinking(&mut self, entry: usize) {
+        if let Some(AiEntry::Thinking { expanded, .. }) = self.ai.entries.get_mut(entry) {
+            *expanded = !*expanded;
+        }
+    }
+
+    /// Scroll the transcript by `delta` lines (keys and
+    /// wheel share it): scrolling up sticks where it
+    /// lands; reaching the bottom re-arms follow mode.
+    fn ai_scroll(&mut self, delta: i32) {
+        let max = self.ai.last_total.saturating_sub(self.ai.last_visible);
+        if delta < 0 {
+            if self.ai.follow {
+                self.ai.scroll = max;
+            }
+            self.ai.follow = false;
+            self.ai.scroll = self.ai.scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.ai.scroll = (self.ai.scroll + delta as usize).min(max);
+            if self.ai.scroll >= max {
+                self.ai.follow = true;
+            }
+        }
+    }
+
+    /// Insert a character at the input cursor.
+    fn ai_insert(&mut self, c: char) {
+        let mut chars: Vec<char> = self.ai.input.chars().collect();
+        let at = self.ai.input_cursor.min(chars.len());
+        chars.insert(at, c);
+        self.ai.input = chars.into_iter().collect();
+        self.ai.input_cursor = at + 1;
+        self.ai.cap_warned = false;
+    }
+
+    /// Delete from the input: `dir < 0` erases before
+    /// the cursor (Backspace), `dir > 0` at it (Delete).
+    fn ai_delete(&mut self, dir: i32) -> bool {
+        let chars: Vec<char> = self.ai.input.chars().collect();
+        let cursor = self.ai.input_cursor.min(chars.len());
+        let at = if dir < 0 {
+            if cursor == 0 {
+                return false;
+            }
+            cursor - 1
+        } else {
+            if cursor >= chars.len() {
+                return false;
+            }
+            cursor
+        };
+        let mut next: Vec<char> = chars[..at].to_vec();
+        next.extend_from_slice(&chars[at + 1..]);
+        self.ai.input = next.into_iter().collect();
+        self.ai.input_cursor = at;
+        self.ai.cap_warned = false;
+        true
+    }
+
+    /// The panel owns the keys while it is open: text
+    /// edits the input, ↑/↓ and PgUp/PgDn scroll the
+    /// transcript, Enter sends (or, on an empty input,
+    /// toggles the last thinking block), Esc cancels a
+    /// stream or closes the panel.
+    fn handle_ai_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                if self.ai.streaming() {
+                    self.ai_cancel();
+                } else {
+                    self.ai.open = false;
+                }
+            }
+            KeyCode::Enter => {
+                if self.ai.streaming() {
+                    // Enter is inert mid-stream.
+                } else if self.ai.input.trim().is_empty()
+                    && self
+                        .ai
+                        .entries
+                        .iter()
+                        .any(|e| matches!(e, AiEntry::Thinking { .. }))
+                {
+                    if let Some(i) = self
+                        .ai
+                        .entries
+                        .iter()
+                        .rposition(|e| matches!(e, AiEntry::Thinking { .. }))
+                    {
+                        self.ai_toggle_thinking(i);
+                    }
+                } else {
+                    self.ai_send();
+                }
+            }
+            KeyCode::Up => self.ai_scroll(-1),
+            KeyCode::Down => self.ai_scroll(1),
+            KeyCode::PageUp => self.ai_scroll(-(self.panel_rows() as i32)),
+            KeyCode::PageDown => self.ai_scroll(self.panel_rows() as i32),
+            KeyCode::Backspace => {
+                self.ai_delete(-1);
+            }
+            KeyCode::Delete => {
+                self.ai_delete(1);
+            }
+            KeyCode::Left => {
+                self.ai.input_cursor = self.ai.input_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let n = self.ai.input.chars().count();
+                self.ai.input_cursor = (self.ai.input_cursor + 1).min(n);
+            }
+            KeyCode::Home => self.ai.input_cursor = 0,
+            KeyCode::End => {
+                self.ai.input_cursor = self.ai.input.chars().count();
+            }
+            KeyCode::Char(c) if !ctrl && !alt => self.ai_insert(c),
+            _ => {}
+        }
+        false
+    }
+
+    /// The transcript as display lines at `width`: each
+    /// line carries the thinking-entry index when it is
+    /// a thinking header (the mouse hit test's input).
+    fn ai_transcript_lines(&self, width: usize) -> Vec<(Option<usize>, Line<'static>)> {
+        let ui = self.theme.ui();
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        let thinking_head = muted.add_modifier(Modifier::ITALIC);
+        let thinking_body = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::DIM | Modifier::ITALIC);
+        let text_w = width.saturating_sub(2).max(1);
+        let mut out: Vec<(Option<usize>, Line<'static>)> = Vec::new();
+        for (idx, entry) in self.ai.entries.iter().enumerate() {
+            if !out.is_empty() {
+                out.push((None, Line::from("")));
+            }
+            match entry {
+                AiEntry::Question(q) => {
+                    for (i, seg) in wrap_text(q, text_w).into_iter().enumerate() {
+                        let prefix = if i == 0 { "› " } else { "  " };
+                        out.push((
+                            None,
+                            Line::from(vec![Span::styled(prefix, accent), Span::raw(seg)]),
+                        ));
+                    }
+                }
+                AiEntry::Thinking { text, expanded } => {
+                    let header = if *expanded {
+                        "▾ thinking"
+                    } else {
+                        "▸ thinking"
+                    };
+                    out.push((
+                        Some(idx),
+                        Line::from(Span::styled(header.to_string(), thinking_head)),
+                    ));
+                    if *expanded {
+                        for seg in wrap_text(text, text_w) {
+                            out.push((
+                                None,
+                                Line::from(Span::styled(format!("  {seg}"), thinking_body)),
+                            ));
+                        }
+                    }
+                }
+                AiEntry::Answer {
+                    text,
+                    usage,
+                    cancelled,
+                } => {
+                    for seg in wrap_text(text, width.max(1)) {
+                        out.push((None, Line::from(Span::raw(seg))));
+                    }
+                    if *cancelled {
+                        out.push((
+                            None,
+                            Line::from(Span::styled("(cancelled)".to_string(), muted)),
+                        ));
+                    }
+                    let usage_line = match usage {
+                        Some(u) => u.line(),
+                        None => String::new(),
+                    };
+                    let usage_line = if !usage_line.is_empty() {
+                        usage_line
+                    } else if usage.is_none() && !text.is_empty() {
+                        format!(
+                            "· {} tokens out (estimate)",
+                            ai::fmt_tokens(ai::est_tokens(text))
+                        )
+                    } else {
+                        String::new()
+                    };
+                    if !usage_line.is_empty() {
+                        out.push((
+                            None,
+                            Line::from(Span::styled(usage_line, muted)),
+                        ));
+                    }
+                }
+                AiEntry::Notice(s) => {
+                    for seg in wrap_text(s, text_w) {
+                        out.push((
+                            None,
+                            Line::from(Span::styled(format!("  {seg}"), muted)),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The input's rendered lines (at most three) plus
+    /// the cursor's (line, column) within them: the
+    /// input is one logical line, wrapped; when it
+    /// wraps past three lines the window follows the
+    /// cursor.
+    fn ai_input_render(&self, width: usize) -> (Vec<Line<'static>>, usize, usize) {
+        let ui = self.theme.ui();
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let text_w = width.saturating_sub(2).max(1);
+        // Wrap with char offsets, so the cursor maps to
+        // a rendered cell.
+        let chars: Vec<char> = self.ai.input.chars().collect();
+        let mut segments: Vec<(usize, String)> = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let remaining: String = chars[start..].iter().collect();
+            if remaining.is_empty() {
+                if segments.is_empty() {
+                    segments.push((0, String::new()));
+                }
+                break;
+            }
+            let wrapped = wrap_line(&remaining, text_w);
+            let head = wrapped[0].clone();
+            let head_chars = head.chars().count();
+            // A space consumed by the wrap does not
+            // render; account for it in the next offset.
+            let consumed = if head_chars < remaining.chars().count()
+                && remaining.chars().nth(head_chars) == Some(' ')
+            {
+                head_chars + 1
+            } else {
+                head_chars
+            };
+            segments.push((start, head));
+            start += consumed;
+            if start >= chars.len() {
+                break;
+            }
+        }
+        let cursor = self.ai.input_cursor.min(chars.len());
+        let cur_seg = segments
+            .iter()
+            .rposition(|(s, _)| *s <= cursor)
+            .unwrap_or(0);
+        let (win_start, win) = if segments.len() <= 3 {
+            (0, &segments[..])
+        } else {
+            let ws = cur_seg.saturating_sub(1).min(segments.len() - 3);
+            (ws, &segments[ws..ws + 3])
+        };
+        let mut lines = Vec::new();
+        for (i, (_, seg)) in win.iter().enumerate() {
+            let prefix = if win_start + i == 0 { "› " } else { "  " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, accent),
+                Span::raw(seg.clone()),
+            ]));
+        }
+        let (seg_start, seg_text) = &segments[cur_seg];
+        let col = 2 + seg_text
+            .chars()
+            .take(cursor - seg_start)
+            .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum::<usize>();
+        (lines, cur_seg - win_start, col)
+    }
+
+    /// Render the AI panel into `rect` (a top-bordered
+    /// block at the content area's bottom): transcript,
+    /// preview line, input. Returns the input cursor's
+    /// terminal position. Records the panel rect and
+    /// the thinking-header rows for the mouse handler.
+    fn render_ai_panel(&mut self, frame: &mut Frame, rect: Rect) -> Option<(u16, u16)> {
+        let ui = self.theme.ui().clone();
+        let model_name = self
+            .ai
+            .config
+            .as_ref()
+            .map(|c| c.model.clone())
+            .unwrap_or_default();
+        let title = if self.ai.streaming() {
+            format!(" ask · {model_name} · streaming — Esc cancels ")
+        } else {
+            format!(" ask · {model_name} ")
+        };
+        let mut border_style = Style::default().fg(ui.accent);
+        if let Some(bg) = ui.chrome_background {
+            border_style = border_style.bg(bg);
+        }
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(border_style)
+            .title(title);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        self.ai.rect = Some(inner);
+        if inner.width == 0 || inner.height == 0 {
+            self.ai.thinking_hits.clear();
+            return None;
+        }
+        let width = inner.width as usize;
+        let (input_lines, cursor_line, cursor_col) = self.ai_input_render(width);
+        let input_h = input_lines.len() as u16;
+        let transcript_h = inner.height.saturating_sub(1 + input_h);
+        let all = self.ai_transcript_lines(width);
+        self.ai.last_total = all.len();
+        self.ai.last_visible = transcript_h as usize;
+        let max_scroll = all.len().saturating_sub(transcript_h as usize);
+        if self.ai.follow {
+            self.ai.scroll = max_scroll;
+        }
+        if self.ai.scroll > max_scroll {
+            self.ai.scroll = max_scroll;
+        }
+        let start = self.ai.scroll;
+        let mut hits: Vec<(u16, usize)> = Vec::new();
+        let mut rendered: Vec<Line> = Vec::new();
+        for (i, (think, line)) in all
+            .iter()
+            .skip(start)
+            .take(transcript_h as usize)
+            .enumerate()
+        {
+            if let Some(entry) = think {
+                hits.push((inner.y + i as u16, *entry));
+            }
+            rendered.push(line.clone());
+        }
+        self.ai.thinking_hits = hits;
+        frame.render_widget(
+            Paragraph::new(rendered),
+            Rect::new(inner.x, inner.y, inner.width, transcript_h),
+        );
+        let preview = self.ai_preview();
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                preview,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+        );
+        frame.render_widget(
+            Paragraph::new(input_lines),
+            Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+        );
+        let cx = inner.x.saturating_add(cursor_col as u16);
+        let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+        if cx < inner.x + inner.width && cy < inner.y + inner.height {
+            Some((cx, cy))
+        } else {
+            None
         }
     }
 }
@@ -3868,6 +5157,10 @@ fn event_loop(
     model: &mut Model,
 ) -> io::Result<()> {
     loop {
+        // AI stream events are drained every iteration,
+        // so tokens land even while the user is typing
+        // in the panel.
+        model.poll_ai_events();
         adapt_height(terminal, model)?;
         terminal.draw(|f| draw(f, model))?;
         // OSC 52 clipboard output (item 4) is emitted only
@@ -3894,6 +5187,7 @@ fn event_loop(
         if !event::poll(model.poll_wait())? {
             model.refresh_rehighlight_if_due();
             model.poll_theme_file();
+            model.poll_ai_events();
             continue;
         }
         match event::read()? {
@@ -6611,21 +7905,22 @@ mod tests {
     fn footer_view_badges_carry_the_position_indicator_right_aligned() {
         use ratatui::style::Color;
         let mut m = two_root_model();
-        // Width 100: with the `m comments` and `/ find`
-        // badges added, the eight view badges total 83
-        // cells, and at narrower widths the position
-        // indicator no longer fits beside them — it
-        // yields, by the footer's designed overflow rule.
-        // The indicator's right-alignment is what this
-        // test pins, so it runs at a width where it fits.
-        let line = m.footer_line(100);
+        // Width 110: with the `m comments`, `/ find` and
+        // `a ask` badges added, the nine view badges
+        // total 90 cells, and at narrower widths the
+        // position indicator no longer fits beside
+        // them — it yields, by the footer's designed
+        // overflow rule. The indicator's right-alignment
+        // is what this test pins, so it runs at a width
+        // where it fits.
+        let line = m.footer_line(110);
         let text = line_text(&line);
         assert!(text.starts_with(" ←/→ fold "), "badges first: {text:?}");
-        for badge in [" Enter edit ", " / find ", " Ctrl+S save ", " c compact ", " m comments ", " q quit "] {
+        for badge in [" Enter edit ", " / find ", " a ask ", " Ctrl+S save ", " c compact ", " m comments ", " q quit "] {
             assert!(text.contains(badge), "badge {badge:?} in {text:?}");
         }
         assert!(text.ends_with("line 1 / 7"), "indicator last: {text:?}");
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 100);
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 110);
         // Badge styling: black on the accent colour. The
         // badge is three spans now (pad, key, label); with
         // no segment overrides all three carry that style.
@@ -6638,7 +7933,7 @@ mod tests {
         // After navigating to b's title (source line 5) the
         // indicator follows the selection.
         select_section(&mut m, &[1]);
-        let text = line_text(&m.footer_line(100));
+        let text = line_text(&m.footer_line(110));
         assert!(text.ends_with("line 5 / 7"), "indicator follows: {text:?}");
     }
 
@@ -6689,20 +7984,20 @@ mod tests {
         // the theme, the segmented badges produce the same
         // text as the old single-string badges, and every
         // badge cell carries the one badge style.
-        let mut m = two_root_model();
-        // Width 100, as in the indicator test above: the
-        // eight badges leave no room for the indicator
-        // at 80.
-        let line = m.footer_line(100);
+        let m = two_root_model();
+        // Width 110, as in the indicator test above: the
+        // nine badges leave no room for the indicator
+        // at 80 (or at 100, since the `a ask` badge).
+        let line = m.footer_line(110);
         let text = line_text(&line);
-        let old_badges = " ←/→ fold  Enter edit  / find  Ctrl+S save  c compact  m comments  t theme  q quit ";
+        let old_badges = " ←/→ fold  Enter edit  / find  a ask  Ctrl+S save  c compact  m comments  t theme  q quit ";
         assert!(text.starts_with(old_badges), "badge text: {text:?}");
         assert!(text.ends_with("line 1 / 7"));
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 100);
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 110);
         let badge_style = ratatui::style::Style::default()
             .fg(ratatui::style::Color::Black)
             .bg(ratatui::style::Color::LightBlue);
-        // Eight badges × three spans (pad, key, label), all
+        // Nine badges × three spans (pad, key, label), all
         // in the badge style; only the alignment pad and
         // the indicator are unstyled.
         let styled: Vec<_> = line
@@ -6710,14 +8005,14 @@ mod tests {
             .iter()
             .filter(|s| s.style.bg == Some(ratatui::style::Color::LightBlue))
             .collect();
-        assert_eq!(styled.len(), 24);
+        assert_eq!(styled.len(), 27);
         assert!(styled.iter().all(|s| s.style == badge_style));
         // A model whose theme came from an empty file
         // (no overrides anywhere) renders the identical
         // line, spans included.
         let mut m2 = two_root_model();
         m2.theme = crate::theme::load_from_str("", None).theme;
-        assert_eq!(m2.footer_line(100), line);
+        assert_eq!(m2.footer_line(110), line);
     }
 
     #[test]
@@ -6908,10 +8203,11 @@ mod tests {
     #[test]
     fn framed_draw_puts_the_header_in_the_title_and_badges_in_the_footer() {
         let mut m = two_root_model();
-        // Width 100 (was 80): the `m comments` badge leaves
-        // no room for the footer position indicator at 80
-        // framed columns — it yields by design there.
-        let lines = draw_text(&mut m, 100, 6);
+        // Width 110 (was 100, was 80): the `m comments`
+        // and `a ask` badges leave no room for the footer
+        // position indicator at narrower framed widths —
+        // it yields by design there.
+        let lines = draw_text(&mut m, 110, 6);
         assert!(lines[0].starts_with('╭'), "rounded top border: {:?}", lines[0]);
         assert!(lines[0].contains("two.rs"), "header is the title: {:?}", lines[0]);
         assert!(lines[1].contains("1 ▶ | fn a() {"), "first content row: {:?}", lines[1]);
@@ -6922,6 +8218,243 @@ mod tests {
         assert!(lines[4].contains("←/→ fold"), "footer badges: {:?}", lines[4]);
         assert!(lines[4].contains("line 1 / 7"), "footer position: {:?}", lines[4]);
         assert!(lines[5].starts_with('╰'), "bottom border: {:?}", lines[5]);
+    }
+
+    // ------------------------------------------------
+    // AI ask panel (see `crate::ai`, docs/tui/AI.md).
+    // ------------------------------------------------
+
+    /// A scripted stub chat server: one canned
+    /// response per connection, in order. Returns the
+    /// base URL to configure the panel with.
+    fn ai_stub(responses: Vec<String>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for resp in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // Read the request: headers, then the
+                // body per Content-Length.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut body_at = None;
+                while body_at.is_none() {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) =
+                                buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                body_at = Some(p + 4);
+                            }
+                        }
+                    }
+                }
+                if let Some(at) = body_at {
+                    let head = String::from_utf8_lossy(&buf[..at]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < at + len {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                }
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// An SSE response carrying the given content
+    /// chunks, then [DONE].
+    fn ai_sse(contents: &[&str]) -> String {
+        let mut body = String::new();
+        for c in contents {
+            let event = serde_json::json!({"choices": [{"delta": {"content": c}}]});
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// A keyless config pointed at the stub.
+    fn ai_test_config(base_url: &str) -> ai::AiConfig {
+        ai::AiConfig {
+            base_url: base_url.to_string(),
+            model: "stub/model".to_string(),
+            api_key_env: String::new(),
+            system_prompt_extra: String::new(),
+        }
+    }
+
+    /// Open the panel on `m` with the stub config and
+    /// the cursor's target, as `a` would after a
+    /// successful setup check.
+    fn open_ai(m: &mut Model, base_url: &str) {
+        m.ai.config = Some(ai_test_config(base_url));
+        let (target, path) = m.ai_target();
+        m.ai.target = Some(target);
+        m.ai.target_path = path;
+        m.ai.open = true;
+    }
+
+    /// Pump the event drain until the in-flight
+    /// request (and any NEED follow-ups) settles.
+    fn ai_wait_idle(m: &mut Model) {
+        for _ in 0..500 {
+            m.poll_ai_events();
+            if !m.ai.streaming() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the AI request never finished");
+    }
+
+    fn ai_notices(m: &Model) -> Vec<String> {
+        m.ai.entries
+            .iter()
+            .filter_map(|e| match e {
+                AiEntry::Notice(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ai_answers(m: &Model) -> Vec<String> {
+        m.ai.entries
+            .iter()
+            .filter_map(|e| match e {
+                AiEntry::Answer { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ai_ask_runs_the_need_fetch_loop() {
+        let url = ai_stub(vec![
+            ai_sse(&["NEED: lines 1-2"]),
+            ai_sse(&["Fetched answer."]),
+        ]);
+        let mut m = two_root_model();
+        open_ai(&mut m, &url);
+        m.ai.input = "What does a do?".to_string();
+        m.ai.input_cursor = m.ai.input.chars().count();
+        press(&mut m, KeyCode::Enter);
+        assert!(m.ai.streaming(), "the send dispatched a request");
+        ai_wait_idle(&mut m);
+        // The fetch shows as a notice; the NEED reply
+        // itself is not rendered as an answer.
+        assert_eq!(
+            ai_notices(&m),
+            vec!["fetching lines 1–2 · +2 lines".to_string()]
+        );
+        assert_eq!(ai_answers(&m), vec!["Fetched answer.".to_string()]);
+        // History: context question, the NEED reply,
+        // the fetched chunk, the final answer.
+        assert_eq!(m.ai.history.len(), 4);
+        assert!(
+            m.ai.history[2]
+                .content
+                .starts_with("[gev fetched: lines 1–2]"),
+            "fetched chunk in history: {}",
+            m.ai.history[2].content
+        );
+        assert_eq!(m.ai.history[3].content, "Fetched answer.");
+    }
+
+    #[test]
+    fn ai_send_over_the_cap_warns_once_then_sends() {
+        let url = ai_stub(vec![ai_sse(&["Big answer."])]);
+        // A ~40k-char section: the assembled request
+        // estimates well over the ~8k soft cap.
+        let big = "x".repeat(40_000);
+        let src = format!("fn a() {{\n    {big}\n}}\n");
+        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+        let sections = vec![Section::new("fn", "fn a() {", 1, 3)];
+        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
+        let outline = FileOutline {
+            path: "big.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: String::new(),
+            sections,
+            stats,
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        let mut m = Model::new(finish(outline, lines));
+        open_ai(&mut m, &url);
+        // First Enter (empty input = the default
+        // question) only warns: nothing is sent, no
+        // question is recorded, the preview shows why.
+        press(&mut m, KeyCode::Enter);
+        assert!(m.ai.cap_warned, "the cap warning is armed");
+        assert!(!m.ai.streaming(), "nothing was sent");
+        assert!(m.ai.entries.is_empty(), "no question recorded yet");
+        let preview = m.ai_preview();
+        assert!(
+            preview.contains("over the ~8k soft cap"),
+            "preview shows the overage: {preview}"
+        );
+        // Second Enter sends anyway.
+        press(&mut m, KeyCode::Enter);
+        assert!(m.ai.streaming(), "the second Enter sent");
+        ai_wait_idle(&mut m);
+        assert_eq!(ai_answers(&m), vec!["Big answer.".to_string()]);
+    }
+
+    #[test]
+    fn ai_open_without_a_key_shows_the_setup_notice() {
+        // A temp HOME whose ai.toml names an env var
+        // that is not set: `a` must refuse with the
+        // setup notice, not open a broken panel.
+        let dir = std::env::temp_dir().join(format!("gev-ai-nokey-{}", std::process::id()));
+        let cfg_dir = dir.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("ai.toml"),
+            "api_key_env = \"GEV_TEST_KEY_NEVER_SET\"\n",
+        )
+        .unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let mut m = two_root_model();
+        press(&mut m, KeyCode::Char('a'));
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(!m.ai.open, "the panel must not open");
+        let status = m.status.clone().unwrap_or_default();
+        assert!(
+            status.contains("GEV_TEST_KEY_NEVER_SET"),
+            "the status names the env var: {status}"
+        );
+        assert!(
+            status.contains("ai.toml"),
+            "the status names the config file: {status}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ------------------------------------------------

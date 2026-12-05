@@ -187,6 +187,12 @@ fn main() -> ExitCode {
     // and persist changes to them as they happen (see
     // `gev::state`). Dump output stays purely a function
     // of its flags: it neither reads nor writes state.
+    // The AI config template joins the theme file as a
+    // startup creation: interactive runs only (this
+    // point is past both early returns), best-effort,
+    // never overwriting an existing ai.toml. The config
+    // itself is only read when the `a` key is pressed.
+    let _ = gev::ai::ensure_template();
     let stored = state::load();
     model.attach_state(state::path(), stored, compact);
     match app::run(model) {
