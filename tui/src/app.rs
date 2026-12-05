@@ -13,7 +13,7 @@
 //! the plan's inline viewport; only the mechanism differs.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -40,6 +40,7 @@ use rrg::tier2::LazyProfiles;
 use crate::clipboard;
 use crate::comments::CommentsData;
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
+use crate::find::SearchState;
 use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
@@ -161,6 +162,11 @@ pub struct Model {
     /// A status line rendered below the rows (the edit-mode
     /// hint, a discard prompt, an entry refusal notice).
     pub status: Option<String>,
+    /// The find feature's state (see `crate::find`): the
+    /// query, the search bar, and each scope's matches.
+    /// Per-session only — it is never written to the
+    /// state file (see `attach_state` for what is).
+    pub search: SearchState,
     /// The file was found non-writable at edit entry: the
     /// header carries the `[read-only]` badge and edit mode
     /// is refused.
@@ -250,9 +256,29 @@ fn make_live(
 /// the segments and rename or hide the label, never the
 /// key. Concatenated as `" {key} {label} "` a hint is
 /// exactly the badge text the chrome pass introduced.
+/// A clickable button in the find bar (see
+/// `Model::bar_layout`): ▲ previous match, ▼ next match,
+/// ✕ close-and-clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarButton {
+    Prev,
+    Next,
+    Close,
+}
+
+/// The find bar rendered for one width: the line to draw,
+/// the query cursor's cell column (when it fits), and the
+/// buttons' hit regions as bar-local cell ranges.
+struct BarLayout {
+    line: Line<'static>,
+    cursor_col: Option<usize>,
+    hits: Vec<(BarButton, usize, usize)>,
+}
+
 const VIEW_HINTS: &[(&str, &str, &str)] = &[
     ("fold", "←/→", "fold"),
     ("edit", "Enter", "edit"),
+    ("find", "/", "find"),
     ("save", "Ctrl+S", "save"),
     ("compact", "c", "compact"),
     ("comments", "m", "comments"),
@@ -370,6 +396,7 @@ impl Model {
             clipboard_payload: None,
             live: None,
             status: None,
+            search: SearchState::default(),
             read_only: false,
             create: false,
             tree_warning: stored_tree_warning,
@@ -534,7 +561,10 @@ impl Model {
         let inset = if self.framed() { 1 } else { 0 };
         (
             self.area.x.saturating_add(inset),
-            self.area.y.saturating_add(inset),
+            self.area
+                .y
+                .saturating_add(inset)
+                .saturating_add(if self.search.bar_open { 1 } else { 0 }),
         )
     }
 
@@ -577,7 +607,8 @@ impl Model {
             .saturating_sub(if self.framed() { 1 } else { 0 });
         let total = content_rows
             + if self.framed() { 2 } else { 0 }
-            + if self.has_footer_row() { 1 } else { 0 };
+            + if self.has_footer_row() { 1 } else { 0 }
+            + if self.search.bar_open { 1 } else { 0 };
         (total.min(self.cap() as usize) as u16).max(1)
     }
 
@@ -629,6 +660,8 @@ impl Model {
     }
 
     fn rebuild(&mut self) {
+        self.note_find_staleness();
+        let edit_search = self.edit_search_lines();
         // Create session (Step 2): there is no outline to
         // splice the buffer into — the rows are the header
         // plus the whole-file buffer's rows, rendered by the
@@ -665,7 +698,7 @@ impl Model {
                         Some(live) => SpanProvider::live(live),
                         None => SpanProvider::new(None, edit.start_line, edit.orig_line_count()),
                     };
-                    rows.extend(edit.render_block(width, &provider, &[]));
+                    rows.extend(edit.render_block(width, &provider, &edit_search));
                     // Selection and the terminal cursor follow
                     // the buffer cursor's DISPLAY row (row 0 is
                     // the header, the buffer's display rows —
@@ -718,20 +751,42 @@ impl Model {
             EditRows {
                 path: edit.path.clone(),
                 range: edit.orig_range,
-                rows: edit.render_block(width, &provider, &[]),
+                rows: edit.render_block(width, &provider, &edit_search),
                 delta: edit.delta(),
             }
         });
-        self.rows = model::visible_rows_full(
-            &self.header,
-            self.active_sections(),
-            self.active_nodes(),
-            &self.lines,
-            &self.expanded,
-            self.compact,
-            self.highlights.as_ref(),
-            edit_rows.as_ref(),
-        );
+        // The find overlay (view mode only: while editing,
+        // matches render inside the buffer rows instead).
+        // No overlay — the common, searchless case — keeps
+        // the plain full build, byte-identical to before.
+        let overlay_map = self.view_search_map();
+        let overlay = overlay_map.as_ref().map(|map| model::SearchOverlay {
+            by_line: map,
+            reveal_line: self.compact_reveal_line(),
+        });
+        self.rows = match &overlay {
+            Some(overlay) => model::visible_rows_search(
+                &self.header,
+                self.active_sections(),
+                self.active_nodes(),
+                &self.lines,
+                &self.expanded,
+                self.compact,
+                self.highlights.as_ref(),
+                edit_rows.as_ref(),
+                Some(overlay),
+            ),
+            None => model::visible_rows_full(
+                &self.header,
+                self.active_sections(),
+                self.active_nodes(),
+                &self.lines,
+                &self.expanded,
+                self.compact,
+                self.highlights.as_ref(),
+                edit_rows.as_ref(),
+            ),
+        };
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
@@ -762,7 +817,17 @@ impl Model {
     /// editing with unrefreshed edits — view mode and clean
     /// buffers never pay a poll timeout.
     pub fn rehighlight_wait(&self) -> Option<Duration> {
-        self.live.as_ref().and_then(|live| live.wait(Instant::now()))
+        let live_wait = self.live.as_ref().and_then(|live| live.wait(Instant::now()));
+        // The find refresh rides the same debounce: while
+        // edit matches are stale, the loop wakes for them
+        // too (whichever wait is shorter wins).
+        let find_wait = self.search.edit_stale_since.map(|since| {
+            crate::edit::REHIGHLIGHT_DEBOUNCE.saturating_sub(since.elapsed())
+        });
+        match (live_wait, find_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Run the debounced re-highlight, if one is due: the
@@ -791,6 +856,629 @@ impl Model {
             live.refresh(&texts, version);
         }
         self.rebuild();
+        self.refresh_find_if_due();
+    }
+
+    /// The find half of the debounced refresh: buffer
+    /// edits leave the edit-scope matches stale (marked
+    /// in `rebuild`); once the same 125 ms debounce has
+    /// elapsed, recompute them against the live buffer.
+    /// The current match is clamped to the same position
+    /// when it survives — the cursor and selection are
+    /// NOT moved (the user may be mid-edit elsewhere in
+    /// the buffer; the next cycle keypress re-selects).
+    fn refresh_find_if_due(&mut self) {
+        let due = self
+            .search
+            .edit_stale_since
+            .is_some_and(|t| t.elapsed() >= crate::edit::REHIGHLIGHT_DEBOUNCE);
+        if !due {
+            return;
+        }
+        self.search.edit_stale_since = None;
+        if self.edit.is_none() || self.search.query.is_empty() {
+            self.search.edit_matches.clear();
+            self.search.edit_current = None;
+            return;
+        }
+        let old = self
+            .search
+            .edit_current
+            .and_then(|i| self.search.edit_matches.get(i).copied());
+        self.search.edit_matches = self.compute_edit_matches();
+        self.search.edit_current = crate::find::clamp_current(&self.search.edit_matches, old);
+        if let Some(edit) = &self.edit {
+            self.search.edit_version = edit.version;
+        }
+        self.rebuild();
+    }
+
+    // ------------------------------------------------
+    // Find (see `crate::find` for the matching engine).
+    // Two scopes: the whole file in view mode, the edit
+    // buffer in edit mode. The search bar owns the keys
+    // while it is open; in view mode `n`/`N` keep cycling
+    // after it closes with Esc (the ✕ button is the only
+    // close that clears the search).
+    // ------------------------------------------------
+
+    /// Mark the edit-scope matches stale when the buffer
+    /// has moved past the version they were computed
+    /// from; `refresh_find_if_due` recomputes them on
+    /// the re-highlight debounce.
+    fn note_find_staleness(&mut self) {
+        if self.search.query.is_empty() {
+            return;
+        }
+        if let Some(edit) = &self.edit {
+            if edit.version != self.search.edit_version
+                && self.search.edit_stale_since.is_none()
+            {
+                self.search.edit_stale_since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// The edit-scope overlay for `EditState::render_block`:
+    /// one (start, end, is-current) list per buffer line.
+    fn edit_search_lines(&self) -> Vec<Vec<(usize, usize, bool)>> {
+        let Some(edit) = &self.edit else {
+            return Vec::new();
+        };
+        let mut out: Vec<Vec<(usize, usize, bool)>> =
+            (0..edit.lines.len()).map(|_| Vec::new()).collect();
+        for (i, m) in self.search.edit_matches.iter().enumerate() {
+            if let Some(slot) = out.get_mut(m.line) {
+                slot.push((m.start, m.end, Some(i) == self.search.edit_current));
+            }
+        }
+        out
+    }
+
+    /// The view-scope overlay map (1-based line → raw
+    /// ranges), or None when there is nothing to overlay:
+    /// no query, or an edit session is up (the buffer
+    /// scope owns highlighting then).
+    fn view_search_map(&self) -> Option<HashMap<usize, Vec<(usize, usize, bool)>>> {
+        if self.edit.is_some() || self.search.query.is_empty() {
+            return None;
+        }
+        let mut map: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
+        for (i, m) in self.search.matches.iter().enumerate() {
+            map.entry(m.line + 1)
+                .or_default()
+                .push((m.start, m.end, Some(i) == self.search.current));
+        }
+        Some(map)
+    }
+
+    /// The compact reveal exception: in compact mode the
+    /// current match's line renders despite compact when
+    /// it is a root gap line (no top-level section of the
+    /// active tree covers it).
+    fn compact_reveal_line(&self) -> Option<usize> {
+        if !self.compact || self.edit.is_some() {
+            return None;
+        }
+        let cur = self.search.current?;
+        let line_no = self.search.matches.get(cur)?.line + 1;
+        let covered = self.active_nodes().iter().any(|node| {
+            let s = model::section_at(self.active_sections(), &node.head);
+            s.start_line <= line_no && line_no <= s.end_line
+        });
+        if covered {
+            None
+        } else {
+            Some(line_no)
+        }
+    }
+
+    fn compute_view_matches(&self) -> Vec<crate::find::Match> {
+        let texts: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+        crate::find::find_all(&texts, &self.search.query)
+    }
+
+    fn compute_edit_matches(&self) -> Vec<crate::find::Match> {
+        let Some(edit) = &self.edit else {
+            return Vec::new();
+        };
+        let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
+        crate::find::find_all(&texts, &self.search.query)
+    }
+
+    /// Recompute the view scope; the current match
+    /// becomes the first at or after `anchor`.
+    fn recompute_view_matches(&mut self, anchor: (usize, usize)) {
+        self.search.matches = self.compute_view_matches();
+        self.search.current =
+            crate::find::at_or_after(&self.search.matches, anchor.0, anchor.1);
+    }
+
+    /// Recompute the edit scope (and stamp the buffer
+    /// version it was computed from).
+    fn recompute_edit_matches(&mut self, anchor: (usize, usize)) {
+        self.search.edit_matches = self.compute_edit_matches();
+        self.search.edit_current =
+            crate::find::at_or_after(&self.search.edit_matches, anchor.0, anchor.1);
+        if let Some(edit) = &self.edit {
+            self.search.edit_version = edit.version;
+        }
+        self.search.edit_stale_since = None;
+    }
+
+    /// The 1-based source line the current selection sits
+    /// on (the view-mode anchor when the bar opens).
+    fn selected_line(&self) -> usize {
+        match &self.rows[self.selected].kind {
+            RowKind::Body { line_no, .. } | RowKind::RootLine { line_no } => *line_no,
+            RowKind::Section { head, .. } => {
+                model::section_at(self.active_sections(), head).start_line
+            }
+            RowKind::Edit { index } => {
+                self.edit.as_ref().map_or(1, |e| e.start_line + index)
+            }
+            RowKind::FileHeader => 1,
+        }
+    }
+
+    /// The chain of section paths (outermost first) of
+    /// the active tree containing `line_no` — the match's
+    /// owner chain. Empty for a root gap line.
+    fn containing_chain(&self, line_no: usize) -> Vec<Path> {
+        let sections = self.active_sections();
+        let mut chain = Vec::new();
+        let mut level: &[Node] = self.active_nodes();
+        loop {
+            let Some(node) = level.iter().find(|n| {
+                let s = model::section_at(sections, &n.head);
+                s.start_line <= line_no && line_no <= s.end_line
+            }) else {
+                break;
+            };
+            chain.push(node.head.clone());
+            level = &node.children;
+        }
+        chain
+    }
+
+    /// Jump to view-scope match `idx`: expand its whole
+    /// owner chain (ancestors AND the containing section
+    /// itself), rebuild, land the selection on the
+    /// match's line — its body/root row when one renders,
+    /// else the containing section's header row — and
+    /// scroll it into view.
+    fn goto_match(&mut self, idx: usize) {
+        let Some(m) = self.search.matches.get(idx).copied() else {
+            return;
+        };
+        self.search.current = Some(idx);
+        let line_no = m.line + 1;
+        let chain = self.containing_chain(line_no);
+        for head in &chain {
+            self.expanded.insert(head.clone());
+        }
+        self.rebuild();
+        let on_line = self.rows.iter().position(|r| match &r.kind {
+            RowKind::Body { line_no: n, .. } | RowKind::RootLine { line_no: n } => {
+                *n == line_no
+            }
+            _ => false,
+        });
+        let target = on_line.or_else(|| {
+            chain.last().and_then(|head| {
+                self.rows.iter().position(|r| {
+                    matches!(&r.kind, RowKind::Section { head: h, .. } if h == head)
+                })
+            })
+        });
+        if let Some(i) = target {
+            self.selected = i;
+        }
+        self.ensure_selected_visible();
+    }
+
+    /// Move the edit cursor onto edit-scope match `idx`
+    /// and select the matched span, so typing replaces
+    /// it (the editor's ordinary selection machinery).
+    fn select_edit_match(&mut self, idx: usize) {
+        let Some(m) = self.search.edit_matches.get(idx).copied() else {
+            return;
+        };
+        self.search.edit_current = Some(idx);
+        if let Some(edit) = &mut self.edit {
+            edit.mouse_extend((m.line, m.start), (m.line, m.end));
+        }
+    }
+
+    /// Cycle the active scope by `dir` (+1 / −1),
+    /// wrapping around. With the bar closed in view mode
+    /// each jump announces `find: k/N` on the status line
+    /// (the house style); with no matches it announces
+    /// `find: no matches` instead.
+    fn cycle_match(&mut self, dir: isize) {
+        if self.search.query.is_empty() {
+            return;
+        }
+        if self.edit.is_some() {
+            let n = self.search.edit_matches.len();
+            if n == 0 {
+                return;
+            }
+            let next = match self.search.edit_current {
+                Some(c) => (c as isize + dir).rem_euclid(n as isize) as usize,
+                None => {
+                    if dir > 0 {
+                        0
+                    } else {
+                        n - 1
+                    }
+                }
+            };
+            self.select_edit_match(next);
+            self.rebuild();
+            self.ensure_selected_visible();
+            return;
+        }
+        let n = self.search.matches.len();
+        if n == 0 {
+            if !self.search.bar_open {
+                self.status = Some("find: no matches".to_string());
+            }
+            return;
+        }
+        let next = match self.search.current {
+            Some(c) => (c as isize + dir).rem_euclid(n as isize) as usize,
+            None => {
+                if dir > 0 {
+                    0
+                } else {
+                    n - 1
+                }
+            }
+        };
+        self.goto_match(next);
+        if !self.search.bar_open {
+            self.status = Some(format!("find: {}", self.search.counter(false)));
+        }
+    }
+
+    /// Open the search bar. The anchor is the current
+    /// match when a search is already live (continuity),
+    /// else the position the bar opens from (the selected
+    /// row's line in view mode, the edit cursor in edit
+    /// mode); a live query recomputes from the anchor and
+    /// jumps, exactly as if it had just been typed.
+    fn open_find_bar(&mut self) {
+        self.edit_drag = None;
+        if self.edit.is_some() {
+            self.search.anchor = self
+                .search
+                .edit_current
+                .and_then(|i| self.search.edit_matches.get(i).copied())
+                .map(|m| (m.line, m.start))
+                .unwrap_or_else(|| {
+                    self.edit
+                        .as_ref()
+                        .map_or((0, 0), |e| (e.cursor_line, e.cursor_col))
+                });
+            if !self.search.query.is_empty() {
+                let anchor = self.search.anchor;
+                self.recompute_edit_matches(anchor);
+                if let Some(cur) = self.search.edit_current {
+                    self.select_edit_match(cur);
+                }
+            }
+        } else {
+            self.search.anchor = self
+                .search
+                .current
+                .and_then(|i| self.search.matches.get(i).copied())
+                .map(|m| (m.line, m.start))
+                .unwrap_or_else(|| (self.selected_line().saturating_sub(1), 0));
+            if !self.search.query.is_empty() {
+                let anchor = self.search.anchor;
+                self.recompute_view_matches(anchor);
+                if let Some(cur) = self.search.current {
+                    self.goto_match(cur);
+                }
+            }
+        }
+        self.search.bar_open = true;
+        self.search.bar_cursor = self.search.query.chars().count();
+        self.rebuild();
+        self.ensure_selected_visible();
+    }
+
+    /// Close the search bar. `clear` is the ✕ button:
+    /// the search goes away entirely. A plain close (Esc)
+    /// keeps a view-mode search live for `n`/`N` and
+    /// announces where it stands; in edit mode the cursor
+    /// simply stays on the current match.
+    fn close_find_bar(&mut self, clear: bool) {
+        if clear {
+            self.search.clear();
+        } else {
+            self.search.bar_open = false;
+            if self.edit.is_none() && !self.search.query.is_empty() {
+                self.status = Some(format!("find: {}", self.search.counter(false)));
+            }
+        }
+        self.rebuild();
+        self.ensure_selected_visible();
+    }
+
+    /// After the file's lines were re-adopted (a save):
+    /// recompute both find scopes against the new state —
+    /// the view scope clamped to the old current match's
+    /// position, the edit scope (when a fresh buffer
+    /// continues the session) re-anchored at its cursor.
+    fn recompute_search_after_adoption(&mut self) {
+        if self.search.query.is_empty() {
+            return;
+        }
+        let old = self
+            .search
+            .current
+            .and_then(|i| self.search.matches.get(i).copied());
+        self.search.matches = self.compute_view_matches();
+        self.search.current = crate::find::clamp_current(&self.search.matches, old);
+        let edit_anchor = self
+            .edit
+            .as_ref()
+            .map(|e| (e.cursor_line, e.cursor_col, e.version));
+        match edit_anchor {
+            Some((line, col, version)) => {
+                self.search.edit_matches = self.compute_edit_matches();
+                self.search.edit_current =
+                    crate::find::at_or_after(&self.search.edit_matches, line, col);
+                self.search.edit_version = version;
+            }
+            None => {
+                self.search.edit_matches.clear();
+                self.search.edit_current = None;
+            }
+        }
+        self.search.edit_stale_since = None;
+    }
+
+    /// A query edit (typing, deletion, paste): recompute
+    /// the active scope from the anchor — the current
+    /// match's position when one is live, so editing the
+    /// query keeps the reader where they are — and jump
+    /// to the first match at or after it.
+    fn search_query_changed(&mut self) {
+        if self.edit.is_some() {
+            let anchor = self
+                .search
+                .edit_current
+                .and_then(|i| self.search.edit_matches.get(i).copied())
+                .map(|m| (m.line, m.start))
+                .unwrap_or(self.search.anchor);
+            self.recompute_edit_matches(anchor);
+            if let Some(cur) = self.search.edit_current {
+                self.select_edit_match(cur);
+            }
+        } else {
+            let anchor = self
+                .search
+                .current
+                .and_then(|i| self.search.matches.get(i).copied())
+                .map(|m| (m.line, m.start))
+                .unwrap_or(self.search.anchor);
+            self.recompute_view_matches(anchor);
+            if let Some(cur) = self.search.current {
+                self.goto_match(cur);
+            }
+        }
+        self.rebuild();
+        self.ensure_selected_visible();
+    }
+
+    /// Insert one character into the query at the bar
+    /// cursor (char indices throughout, like the editor).
+    fn bar_insert(&mut self, c: char) {
+        let chars: Vec<char> = self.search.query.chars().collect();
+        let at = self.search.bar_cursor.min(chars.len());
+        let mut next: Vec<char> = chars[..at].to_vec();
+        next.push(c);
+        next.extend_from_slice(&chars[at..]);
+        self.search.query = next.into_iter().collect();
+        self.search.bar_cursor = at + 1;
+    }
+
+    /// Delete from the query: `dir` −1 is Backspace (the
+    /// char before the cursor), +1 is Delete (the char at
+    /// it). True when the query changed.
+    fn bar_delete(&mut self, dir: isize) -> bool {
+        let chars: Vec<char> = self.search.query.chars().collect();
+        let cursor = self.search.bar_cursor.min(chars.len());
+        let at = if dir < 0 {
+            if cursor == 0 {
+                return false;
+            }
+            cursor - 1
+        } else {
+            if cursor >= chars.len() {
+                return false;
+            }
+            cursor
+        };
+        let mut next: Vec<char> = chars[..at].to_vec();
+        next.extend_from_slice(&chars[at + 1..]);
+        self.search.query = next.into_iter().collect();
+        self.search.bar_cursor = at;
+        true
+    }
+
+    /// The bar owns the keys while it is open: printable
+    /// characters edit the query, the editing keys move
+    /// within it, ↑/↓ and Enter/Shift+Enter cycle, Esc
+    /// closes (keeping a view-mode search). Everything
+    /// else is inert.
+    fn handle_bar_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => self.close_find_bar(false),
+            KeyCode::Enter => self.cycle_match(if shift { -1 } else { 1 }),
+            KeyCode::Down => self.cycle_match(1),
+            KeyCode::Up => self.cycle_match(-1),
+            KeyCode::Backspace => {
+                if self.bar_delete(-1) {
+                    self.search_query_changed();
+                }
+            }
+            KeyCode::Delete => {
+                if self.bar_delete(1) {
+                    self.search_query_changed();
+                }
+            }
+            KeyCode::Left => {
+                self.search.bar_cursor = self.search.bar_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let n = self.search.query.chars().count();
+                self.search.bar_cursor = (self.search.bar_cursor + 1).min(n);
+            }
+            KeyCode::Home => self.search.bar_cursor = 0,
+            KeyCode::End => {
+                self.search.bar_cursor = self.search.query.chars().count();
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.bar_insert(c);
+                self.search_query_changed();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// The search bar's layout at `width` cells: the
+    /// `find:` label, the query (windowed around the text
+    /// cursor when it overflows, with `…` clips), the
+    /// counter, and the ▲ ▼ ✕ buttons. One pure layout
+    /// shared by the draw and the mouse hit test, so the
+    /// buttons' hit regions are exactly what renders.
+    fn bar_layout(&self, width: usize) -> BarLayout {
+        let ui = self.theme.ui();
+        let badge_style = Style::default().fg(Color::Black).bg(ui.accent);
+        let label_style = Style::default().fg(ui.accent).add_modifier(Modifier::BOLD);
+        let counter = self.search.counter(self.edit.is_some());
+        let badges: [(BarButton, &str); 3] = [
+            (BarButton::Prev, "▲"),
+            (BarButton::Next, "▼"),
+            (BarButton::Close, "✕"),
+        ];
+        let badge_text = |glyph: &str| format!(" {glyph} ");
+        let badges_w: usize =
+            badges.iter().map(|(_, g)| badge_text(g).width()).sum::<usize>()
+                + (badges.len() - 1);
+        let counter_part = if counter.is_empty() {
+            String::new()
+        } else {
+            format!("{counter}  ")
+        };
+        let label = "find: ";
+        // One cell always separates the query from what
+        // follows it (the counter, or the buttons).
+        let avail = width
+            .saturating_sub(label.width() + counter_part.width() + badges_w + 1);
+        let chars: Vec<char> = self.search.query.chars().collect();
+        let widths: Vec<usize> = chars
+            .iter()
+            .map(|c| UnicodeWidthChar::width(*c).unwrap_or(0))
+            .collect();
+        let total: usize = widths.iter().sum();
+        let cursor = self.search.bar_cursor.min(chars.len());
+        let (ws, we) = if total <= avail {
+            (0, chars.len())
+        } else {
+            // Window around the cursor, grown outward;
+            // two cells stay reserved for the `…` clips.
+            let budget = avail.saturating_sub(2);
+            let (mut ws, mut we) = (cursor, cursor);
+            let mut used = 0usize;
+            loop {
+                let mut grew = false;
+                if ws > 0 && used + widths[ws - 1] <= budget {
+                    ws -= 1;
+                    used += widths[ws];
+                    grew = true;
+                }
+                if we < chars.len() && used + widths[we] <= budget {
+                    used += widths[we];
+                    we += 1;
+                    grew = true;
+                }
+                if !grew {
+                    break;
+                }
+            }
+            (ws, we)
+        };
+        let mut spans: Vec<Span> = Vec::new();
+        let mut col = 0usize;
+        spans.push(Span::styled(label.to_string(), label_style));
+        col += label.width();
+        if ws > 0 {
+            spans.push(Span::raw("…"));
+            col += 1;
+        }
+        let cursor_col = col + widths[ws..cursor.min(we)].iter().sum::<usize>();
+        spans.push(Span::raw(chars[ws..we].iter().collect::<String>()));
+        col += widths[ws..we].iter().sum::<usize>();
+        if we < chars.len() {
+            spans.push(Span::raw("…"));
+            col += 1;
+        }
+        if counter_part.is_empty() {
+            spans.push(Span::raw(" "));
+            col += 1;
+        } else {
+            col += counter_part.width();
+            spans.push(Span::styled(
+                counter_part,
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let mut hits = Vec::new();
+        for (i, (button, glyph)) in badges.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" "));
+                col += 1;
+            }
+            let text = badge_text(glyph);
+            let w = text.width();
+            hits.push((*button, col, col + w));
+            spans.push(Span::styled(text, badge_style));
+            col += w;
+        }
+        BarLayout {
+            line: Line::from(spans),
+            cursor_col: (cursor_col < width).then_some(cursor_col),
+            hits,
+        }
+    }
+
+    /// The bar button under a terminal cell, if any (the
+    /// bar is the first row inside the frame).
+    fn bar_button_at(&self, column: u16, row: u16) -> Option<BarButton> {
+        if !self.search.bar_open {
+            return None;
+        }
+        let inset = if self.framed() { 1u16 } else { 0 };
+        if row != self.area.y + inset {
+            return None;
+        }
+        let width = self.area.width.saturating_sub(inset * 2) as usize;
+        let layout = self.bar_layout(width);
+        let col = (column as usize).checked_sub((self.area.x + inset) as usize)?;
+        layout
+            .hits
+            .iter()
+            .find(|(_, s, e)| col >= *s && col < *e)
+            .map(|(b, _, _)| *b)
     }
 
     fn max_scroll(&self) -> usize {
@@ -1091,6 +1779,16 @@ impl Model {
         self.refresh_header();
         self.rebuild();
         self.ensure_selected_visible();
+        // Find: the query survives a view switch — the
+        // matches are line-based and unchanged, but their
+        // section mapping belongs to the new tree, so the
+        // current match is re-landed (expanded into view)
+        // there.
+        if self.edit.is_none() {
+            if let Some(cur) = self.search.current {
+                self.goto_match(cur);
+            }
+        }
     }
 
     /// The `m` key (view mode): toggle the comments view,
@@ -1446,6 +2144,12 @@ impl Model {
             state.orig_range,
         );
         self.edit = Some(state);
+        // A fresh buffer starts with an empty edit-scope
+        // search, stamped at the buffer's own version.
+        self.search.edit_matches.clear();
+        self.search.edit_current = None;
+        self.search.edit_stale_since = None;
+        self.search.edit_version = 0;
         self.status = Some(EDIT_HINT.to_string());
         self.rebuild();
         self.ensure_selected_visible();
@@ -1464,6 +2168,13 @@ impl Model {
         self.edit_drag = None;
         self.last_edit_click = None;
         self.live = None;
+        // The edit-scope search lapses with the session
+        // (the view scope, computed from the file's
+        // lines, is untouched — the buffer was dropped).
+        self.search.edit_matches.clear();
+        self.search.edit_current = None;
+        self.search.edit_stale_since = None;
+        self.search.bar_open = false;
         let path = edit.path.clone();
         self.status = None;
         self.cursor_pos = None;
@@ -1547,6 +2258,23 @@ impl Model {
     /// does. Paste is ignored outside edit mode and while
     /// a confirmation is pending, mirroring key handling.
     pub fn handle_paste(&mut self, text: &str) {
+        // With the find bar open, the paste goes to the
+        // query instead (newlines stripped — the query is
+        // one line).
+        if self.search.bar_open {
+            let mut changed = false;
+            for c in text.chars() {
+                if c == '\r' || c == '\n' {
+                    continue;
+                }
+                self.bar_insert(c);
+                changed = true;
+            }
+            if changed {
+                self.search_query_changed();
+            }
+            return;
+        }
         if self.edit.as_ref().is_none_or(|edit| edit.pending.is_some()) {
             return;
         }
@@ -1628,6 +2356,23 @@ impl Model {
                 } else {
                     "reloaded from disk — edits discarded".to_string()
                 });
+                // Find: the file changed under the search —
+                // recompute against the new text, clamping
+                // the current match to its old position
+                // when it survives. The edit scope lapses
+                // with the session.
+                self.search.edit_matches.clear();
+                self.search.edit_current = None;
+                self.search.edit_stale_since = None;
+                if !self.search.query.is_empty() {
+                    let old = self
+                        .search
+                        .current
+                        .and_then(|i| self.search.matches.get(i).copied());
+                    self.search.matches = self.compute_view_matches();
+                    self.search.current =
+                        crate::find::clamp_current(&self.search.matches, old);
+                }
                 self.rebuild();
                 self.ensure_selected_visible();
             }
@@ -1781,6 +2526,7 @@ impl Model {
         self.live = None;
         self.cursor_pos = None;
         self.status = Some("created".to_string());
+        self.recompute_search_after_adoption();
         self.rebuild();
         // Land where a normal open lands: the first row
         // below the header.
@@ -1931,6 +2677,7 @@ impl Model {
         // mouse gesture survives into it.
         self.edit_drag = None;
         self.last_edit_click = None;
+        self.recompute_search_after_adoption();
         self.rebuild();
         self.ensure_selected_visible();
     }
@@ -1990,6 +2737,9 @@ impl Model {
             KeyCode::Char('c' | 'C') if ctrl => self.copy_or_cut_selection(false),
             KeyCode::Char('x' | 'X') if ctrl => self.copy_or_cut_selection(true),
             KeyCode::Char('s') if ctrl => self.save_edit(),
+            // Find in this section (Ctrl+F; `/` types
+            // text here, so it cannot open the bar).
+            KeyCode::Char('f' | 'F') if ctrl => self.open_find_bar(),
             KeyCode::Enter => {
                 if let Some(edit) = &mut self.edit {
                     edit.split();
@@ -2115,15 +2865,20 @@ impl Model {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if self.edit.is_some() {
-            return self.handle_edit_key(key);
-        }
         // Any key other than `m` itself disarms an armed
         // comments force press (see `toggle_comments`):
         // the "press m again" offer only survives until
         // the next keypress.
         if key.code != KeyCode::Char('m') {
             self.comments_force = false;
+        }
+        // The find bar owns the keys while it is open, in
+        // either mode.
+        if self.search.bar_open {
+            return self.handle_bar_key(key);
+        }
+        if self.edit.is_some() {
+            return self.handle_edit_key(key);
         }
         match key.code {
             // Esc backs out of the viewer, exactly like q
@@ -2138,6 +2893,20 @@ impl Model {
             KeyCode::Char('c') => self.toggle_compact(),
             KeyCode::Char('m') => self.toggle_comments(),
             KeyCode::Char('t') => self.cycle_theme(),
+            // Find: `/` or Ctrl+F opens the bar; with a
+            // live search and the bar closed, `n` / `N`
+            // cycle (wrapping) and announce on the status
+            // line.
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_find_bar()
+            }
+            KeyCode::Char('/') => self.open_find_bar(),
+            KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cycle_match(1)
+            }
+            KeyCode::Char('N') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cycle_match(-1)
+            }
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.page(-1),
@@ -2162,6 +2931,7 @@ impl Model {
         (self.area.height as usize)
             .saturating_sub(if self.framed() { 2 } else { 0 })
             .saturating_sub(if self.has_footer_row() { 1 } else { 0 })
+            .saturating_sub(if self.search.bar_open { 1 } else { 0 })
             .max(1)
     }
 
@@ -2462,6 +3232,26 @@ impl Model {
     }
 
     fn handle_mouse(&mut self, m: MouseEvent) {
+        // The find bar owns the mouse while it is open:
+        // its buttons act, the wheel still scrolls, and
+        // nothing else reaches the rows or the buffer.
+        if self.search.bar_open {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.scroll_by(3),
+                MouseEventKind::ScrollUp => self.scroll_by(-3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(button) = self.bar_button_at(m.column, m.row) {
+                        match button {
+                            BarButton::Prev => self.cycle_match(-1),
+                            BarButton::Next => self.cycle_match(1),
+                            BarButton::Close => self.close_find_bar(true),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match m.kind {
             // The wheel scrolls the viewport by display
             // rows in both modes (in edit mode it has always
@@ -2744,6 +3534,16 @@ fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
             *cell = true;
         }
     }
+    // Per-cell find overlay (see `Row::search`): a match
+    // cell, flagged when it is the current match. Empty
+    // on every searchless row, which therefore renders
+    // exactly as before find existed.
+    let mut searches: Vec<Option<bool>> = vec![None; n];
+    for &(s, e, current) in &row.search {
+        for cell in searches.iter_mut().take(e.min(n)).skip(s) {
+            *cell = Some(current);
+        }
+    }
     // Per-cell fold-marker flag (chrome pass): a `▶`/`▼`
     // before the row's first `|` is the fold marker in the
     // gutter; it takes the theme's accent foreground.
@@ -2761,15 +3561,31 @@ fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
     let mut spans: Vec<Span> = Vec::new();
     let mut i = 0;
     while i < n {
-        let (g, r, mk) = (groups[i], reversed[i], marker[i]);
+        let (g, r, mk, srch) = (groups[i], reversed[i], marker[i], searches[i]);
         let mut j = i + 1;
-        while j < n && groups[j] == g && reversed[j] == r && marker[j] == mk {
+        while j < n
+            && groups[j] == g
+            && reversed[j] == r
+            && marker[j] == mk
+            && searches[j] == srch
+        {
             j += 1;
         }
         let mut style = match g {
             Some(g) => theme.style(g),
             None => Style::default(),
         };
+        if let Some(current) = srch {
+            // A match patches its style over the syntax
+            // group (the [ui] entries set both colors, so
+            // the match reads as a solid block); the
+            // current match takes the stronger entry.
+            style = style.patch(if current {
+                theme.ui().search_current
+            } else {
+                theme.ui().search_match
+            });
+        }
         if mk {
             // Accent foreground only: the run's background
             // and other style aspects are preserved.
@@ -2823,6 +3639,27 @@ fn draw(frame: &mut Frame, model: &mut Model) {
         inner
     } else {
         area
+    };
+    // The find bar, when open, takes the inner area's
+    // first row; the content and footer split what is
+    // below it.
+    let bar_layout = if model.search.bar_open && inner.height > 0 {
+        Some(model.bar_layout(inner.width as usize))
+    } else {
+        None
+    };
+    let (bar_rect, inner) = if bar_layout.is_some() {
+        (
+            Some(Rect::new(inner.x, inner.y, inner.width, 1)),
+            Rect::new(
+                inner.x,
+                inner.y + 1,
+                inner.width,
+                inner.height.saturating_sub(1),
+            ),
+        )
+    } else {
+        (None, inner)
     };
     // Split the inner area: the footer row is its last row
     // when a footer renders; the content gets the rest.
@@ -2888,9 +3725,18 @@ fn draw(frame: &mut Frame, model: &mut Model) {
         let line = model.footer_line(footer.width as usize);
         frame.render_widget(Paragraph::new(line).style(footer_style), footer);
     }
-    // While editing, show the terminal cursor at the buffer
-    // cursor when it is inside the content rect.
-    if let Some((row, col)) = model.cursor_pos {
+    if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
+        frame.render_widget(Paragraph::new(layout.line.clone()), rect);
+    }
+    // The terminal cursor: while the find bar is open it
+    // sits in the bar at the query cursor; otherwise,
+    // while editing, it shows at the buffer cursor when
+    // that is inside the content rect.
+    if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
+        if let Some(col) = layout.cursor_col {
+            frame.set_cursor_position((rect.x.saturating_add(col as u16), rect.y));
+        }
+    } else if let Some((row, col)) = model.cursor_pos {
         if row >= first && row < end && col < content_rect.width {
             frame.set_cursor_position((
                 content_rect.x.saturating_add(col),
@@ -5765,21 +6611,21 @@ mod tests {
     fn footer_view_badges_carry_the_position_indicator_right_aligned() {
         use ratatui::style::Color;
         let mut m = two_root_model();
-        // Width 92: with the `m comments` badge added, the
-        // seven view badges total 75 cells, and at the old
-        // width of 80 the position indicator no longer
-        // fits beside them — it yields, by the footer's
-        // designed overflow rule. The indicator's
-        // right-alignment is what this test pins, so it
-        // runs at a width where it fits.
-        let line = m.footer_line(92);
+        // Width 100: with the `m comments` and `/ find`
+        // badges added, the eight view badges total 83
+        // cells, and at narrower widths the position
+        // indicator no longer fits beside them — it
+        // yields, by the footer's designed overflow rule.
+        // The indicator's right-alignment is what this
+        // test pins, so it runs at a width where it fits.
+        let line = m.footer_line(100);
         let text = line_text(&line);
         assert!(text.starts_with(" ←/→ fold "), "badges first: {text:?}");
-        for badge in [" Enter edit ", " Ctrl+S save ", " c compact ", " m comments ", " q quit "] {
+        for badge in [" Enter edit ", " / find ", " Ctrl+S save ", " c compact ", " m comments ", " q quit "] {
             assert!(text.contains(badge), "badge {badge:?} in {text:?}");
         }
         assert!(text.ends_with("line 1 / 7"), "indicator last: {text:?}");
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 92);
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 100);
         // Badge styling: black on the accent colour. The
         // badge is three spans now (pad, key, label); with
         // no segment overrides all three carry that style.
@@ -5792,7 +6638,7 @@ mod tests {
         // After navigating to b's title (source line 5) the
         // indicator follows the selection.
         select_section(&mut m, &[1]);
-        let text = line_text(&m.footer_line(92));
+        let text = line_text(&m.footer_line(100));
         assert!(text.ends_with("line 5 / 7"), "indicator follows: {text:?}");
     }
 
@@ -5844,19 +6690,19 @@ mod tests {
         // text as the old single-string badges, and every
         // badge cell carries the one badge style.
         let mut m = two_root_model();
-        // Width 92, as in the indicator test above: the
-        // `m comments` badge leaves no room for the
-        // indicator at 80.
-        let line = m.footer_line(92);
+        // Width 100, as in the indicator test above: the
+        // eight badges leave no room for the indicator
+        // at 80.
+        let line = m.footer_line(100);
         let text = line_text(&line);
-        let old_badges = " ←/→ fold  Enter edit  Ctrl+S save  c compact  m comments  t theme  q quit ";
+        let old_badges = " ←/→ fold  Enter edit  / find  Ctrl+S save  c compact  m comments  t theme  q quit ";
         assert!(text.starts_with(old_badges), "badge text: {text:?}");
         assert!(text.ends_with("line 1 / 7"));
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 92);
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 100);
         let badge_style = ratatui::style::Style::default()
             .fg(ratatui::style::Color::Black)
             .bg(ratatui::style::Color::LightBlue);
-        // Seven badges × three spans (pad, key, label), all
+        // Eight badges × three spans (pad, key, label), all
         // in the badge style; only the alignment pad and
         // the indicator are unstyled.
         let styled: Vec<_> = line
@@ -5864,14 +6710,14 @@ mod tests {
             .iter()
             .filter(|s| s.style.bg == Some(ratatui::style::Color::LightBlue))
             .collect();
-        assert_eq!(styled.len(), 21);
+        assert_eq!(styled.len(), 24);
         assert!(styled.iter().all(|s| s.style == badge_style));
         // A model whose theme came from an empty file
         // (no overrides anywhere) renders the identical
         // line, spans included.
         let mut m2 = two_root_model();
         m2.theme = crate::theme::load_from_str("", None).theme;
-        assert_eq!(m2.footer_line(92), line);
+        assert_eq!(m2.footer_line(100), line);
     }
 
     #[test]
@@ -5883,10 +6729,10 @@ mod tests {
             None,
         )
         .theme;
-        // Width 92, as in the indicator test above: the
-        // `m comments` badge leaves no room for the
-        // indicator at 80.
-        let line = m.footer_line(92);
+        // Width 100, as in the indicator test above: the
+        // eight badges leave no room for the indicator
+        // at 80.
+        let line = m.footer_line(100);
         let text = line_text(&line);
         // The renamed label shows; the hidden one is gone
         // (its key and padding remain).
@@ -6076,5 +6922,283 @@ mod tests {
         assert!(lines[4].contains("←/→ fold"), "footer badges: {:?}", lines[4]);
         assert!(lines[4].contains("line 1 / 7"), "footer position: {:?}", lines[4]);
         assert!(lines[5].starts_with('╰'), "bottom border: {:?}", lines[5]);
+    }
+
+    // ------------------------------------------------
+    // Find (see `crate::find`).
+    // ------------------------------------------------
+
+    const FIND_SRC: &str = "fn alpha() {\n    needle_one();\n    if true {\n        needle_two();\n    }\n}\n\nfn beta() {\n    needle_three();\n    NeedleCase();\n}\n";
+
+    /// Type a query into the open bar, key by key.
+    fn bar_type(m: &mut Model, query: &str) {
+        for c in query.chars() {
+            press(m, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn find_bar_opens_types_and_lands_on_the_first_match() {
+        let (mut m, path) = temp_model("findopen", FIND_SRC);
+        press(&mut m, KeyCode::Char('/'));
+        assert!(m.search.bar_open, "the bar opens on /");
+        bar_type(&mut m, "needle");
+        // Smart-case: the all-lowercase query also matches
+        // `NeedleCase` — four matches, in source order.
+        assert_eq!(m.search.matches.len(), 4);
+        assert_eq!(m.search.current, Some(0));
+        assert_eq!(m.search.counter(false), "1/4");
+        // The first match (line 2) is landed on: alpha was
+        // expanded and the selection is its body row.
+        assert!(m.expanded.contains(&vec![0]), "alpha expanded");
+        let row = &m.rows[m.selected];
+        assert!(
+            matches!(&row.kind, RowKind::Body { line_no: 2, .. }),
+            "landed on line 2: {:?}",
+            row.kind
+        );
+        // The landed row carries the current-match span.
+        assert!(
+            row.search.iter().any(|&(_, _, current)| current),
+            "current span on the row: {:?}",
+            row.search
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_smart_case_uppercase_query_is_case_sensitive() {
+        let (mut m, path) = temp_model("findcase", FIND_SRC);
+        press(&mut m, KeyCode::Char('/'));
+        bar_type(&mut m, "Needle");
+        // Only `NeedleCase();` (line 10) matches exactly.
+        assert_eq!(m.search.matches.len(), 1);
+        assert_eq!(m.search.matches[0].line, 9);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_esc_keeps_the_search_and_n_and_n_cycle_with_wrap() {
+        let (mut m, path) = temp_model("findcycle", FIND_SRC);
+        press(&mut m, KeyCode::Char('/'));
+        bar_type(&mut m, "needle");
+        press(&mut m, KeyCode::Esc);
+        assert!(!m.search.bar_open, "Esc closes the bar");
+        assert_eq!(m.search.matches.len(), 4, "the search survives Esc");
+        assert_eq!(m.status.as_deref(), Some("find: 1/4"));
+        press(&mut m, KeyCode::Char('n'));
+        assert_eq!(m.search.current, Some(1));
+        assert_eq!(m.status.as_deref(), Some("find: 2/4"));
+        assert!(
+            matches!(&m.rows[m.selected].kind, RowKind::Body { line_no: 4, .. }),
+            "second match is line 4"
+        );
+        press(&mut m, KeyCode::Char('n'));
+        press(&mut m, KeyCode::Char('n'));
+        assert_eq!(m.search.current, Some(3), "fourth match");
+        press(&mut m, KeyCode::Char('n'));
+        assert_eq!(m.search.current, Some(0), "n wraps to the first");
+        press(&mut m, KeyCode::Char('N'));
+        assert_eq!(m.search.current, Some(3), "N wraps back to the last");
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_jump_expands_ancestors_and_the_containing_section() {
+        let (mut m, path) = temp_model("findexpand", FIND_SRC);
+        press(&mut m, KeyCode::Char('/'));
+        bar_type(&mut m, "needle_two");
+        assert_eq!(m.search.matches.len(), 1);
+        // Line 4 lives in the `if` inside `alpha`: both
+        // are expanded, and the selection is the body row.
+        assert!(m.expanded.contains(&vec![0]), "alpha expanded: {:?}", m.expanded);
+        assert!(
+            m.expanded.iter().any(|p| p.len() == 2),
+            "the if section expanded too: {:?}",
+            m.expanded
+        );
+        assert!(
+            matches!(&m.rows[m.selected].kind, RowKind::Body { line_no: 4, .. }),
+            "landed on line 4: {:?}",
+            m.rows[m.selected].kind
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_folded_sections_tally_their_hidden_matches() {
+        let (mut m, path) = temp_model("findtally", FIND_SRC);
+        // A live search, nothing expanded, no jump: the
+        // collapsed sections tally their hidden matches.
+        m.search.query = "needle".to_string();
+        m.recompute_view_matches((0, 0));
+        m.rebuild();
+        let header_of = |m: &Model, head: &[usize]| {
+            m.rows
+                .iter()
+                .find(|r| matches!(&r.kind, RowKind::Section { head: h, .. } if h.as_slice() == head))
+                .map(|r| r.text.clone())
+                .expect("section row exists")
+        };
+        assert!(
+            header_of(&m, &[0]).contains("·2"),
+            "alpha hides the matches on lines 2 and 4: {:?}",
+            header_of(&m, &[0])
+        );
+        assert!(
+            header_of(&m, &[1]).contains("·2"),
+            "beta hides lines 9 and 10: {:?}",
+            header_of(&m, &[1])
+        );
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_compact_reveal_lands_a_root_gap_match_visibly() {
+        // A hand-built model whose line 4 is a root gap
+        // line carrying the needle.
+        let src = "fn a() {\n    x();\n}\n// needle at root\nfn b() {\n    y();\n}\n";
+        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+        let sections = vec![
+            Section::new("fn", "fn a() {", 1, 3),
+            Section::new("fn", "fn b() {", 5, 7),
+        ];
+        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
+        let outline = FileOutline {
+            path: "gap.rs".to_string(),
+            lang: "rust".to_string(),
+            total_lines: lines.len(),
+            tier: Tier::Generic,
+            hash: String::new(),
+            sections,
+            stats,
+            fallback_reason: None,
+            lang_unknown: false,
+        };
+        let mut m = Model::new(finish(outline, lines));
+        m.compact = true;
+        m.rebuild();
+        assert!(
+            !m.rows
+                .iter()
+                .any(|r| r.kind == (RowKind::RootLine { line_no: 4 })),
+            "compact hides the gap line before the search"
+        );
+        press(&mut m, KeyCode::Char('/'));
+        bar_type(&mut m, "needle");
+        assert_eq!(m.search.matches.len(), 1);
+        // The reveal exception: the gap line renders
+        // despite compact, and the selection lands on it.
+        let row = &m.rows[m.selected];
+        assert_eq!(row.kind, RowKind::RootLine { line_no: 4 });
+        assert!(
+            row.search.iter().any(|&(_, _, current)| current),
+            "the revealed row carries the current span"
+        );
+    }
+
+    #[test]
+    fn find_no_matches_counter_and_status() {
+        let (mut m, path) = temp_model("findnone", FIND_SRC);
+        press(&mut m, KeyCode::Char('/'));
+        bar_type(&mut m, "zzz");
+        assert!(m.search.matches.is_empty());
+        assert_eq!(m.search.counter(false), "no matches");
+        press(&mut m, KeyCode::Esc);
+        assert_eq!(m.status.as_deref(), Some("find: no matches"));
+        press(&mut m, KeyCode::Char('n'));
+        assert_eq!(m.status.as_deref(), Some("find: no matches"));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_clear_button_semantics_close_find_bar_clear() {
+        let (mut m, path) = temp_model("findclear", FIND_SRC);
+        press(&mut m, KeyCode::Char('/'));
+        bar_type(&mut m, "needle");
+        assert_eq!(m.search.matches.len(), 4);
+        // The ✕ path (close_find_bar with clear): the
+        // search is gone entirely — no query, no matches,
+        // no overlay spans on any row.
+        m.close_find_bar(true);
+        assert!(!m.search.bar_open);
+        assert!(m.search.query.is_empty());
+        assert!(m.search.matches.is_empty());
+        assert!(m.rows.iter().all(|r| r.search.is_empty()));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_bar_buttons_have_hit_regions() {
+        let (mut m, path) = temp_model("findhits", FIND_SRC);
+        set_viewport_framed(&mut m, 80, 24, 0);
+        press(&mut m, KeyCode::Char('/'));
+        bar_type(&mut m, "needle");
+        let layout = m.bar_layout(78);
+        assert_eq!(layout.hits.len(), 3, "three buttons");
+        // Every hit range's midpoint maps back to its
+        // button through the terminal geometry.
+        for (button, start, end) in &layout.hits {
+            let col = (start + end - 1) / 2;
+            let got = m.bar_button_at(1 + col as u16, 1);
+            assert_eq!(got, Some(*button), "button at bar col {col}");
+        }
+        // The content rows below are not buttons.
+        assert_eq!(m.bar_button_at(10, 5), None);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_in_edit_mode_searches_only_the_section_and_selects() {
+        let (mut m, path) = temp_model("findedit", FIND_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_some(), "editing alpha");
+        press_ctrl(&mut m, KeyCode::Char('f'));
+        assert!(m.search.bar_open, "Ctrl+F opens the bar in edit mode");
+        bar_type(&mut m, "needle");
+        // The buffer is alpha only: beta's two matches are
+        // out of scope.
+        assert_eq!(m.search.edit_matches.len(), 2);
+        assert_eq!(m.search.edit_current, Some(0));
+        assert_eq!(m.search.counter(true), "1/2");
+        // The match is selected: the cursor sits at its
+        // end, the selection spans exactly `needle`.
+        let edit = m.edit.as_ref().expect("still editing");
+        assert_eq!(
+            (edit.cursor_line, edit.cursor_col),
+            (1, 10),
+            "cursor at the match end"
+        );
+        assert_eq!(edit.selection_range(), Some(((1, 4), (1, 10))));
+        // ↓ cycles within the section; Esc then leaves the
+        // cursor on the current match, still editing.
+        press(&mut m, KeyCode::Down);
+        assert_eq!(m.search.edit_current, Some(1));
+        press(&mut m, KeyCode::Esc);
+        assert!(!m.search.bar_open);
+        let edit = m.edit.as_ref().expect("Esc in the bar stays in edit mode");
+        assert_eq!(
+            (edit.cursor_line, edit.cursor_col),
+            (3, 14),
+            "cursor left on the second match"
+        );
+        // Typing replaces the selected match.
+        press(&mut m, KeyCode::Char('z'));
+        let edit = m.edit.as_ref().expect("still editing");
+        assert_eq!(edit.lines[3].text, "        z_two();");
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn find_slash_types_text_in_edit_mode() {
+        let (mut m, path) = temp_model("findslash", FIND_SRC);
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::Char('/'));
+        assert!(!m.search.bar_open, "/ never opens the bar in edit mode");
+        let edit = m.edit.as_ref().expect("still editing");
+        assert!(edit.lines[0].text.contains('/'), "/ was typed: {:?}", edit.lines[0].text);
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
     }
 }

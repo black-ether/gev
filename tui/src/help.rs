@@ -135,11 +135,12 @@ pub fn help_text() -> String {
 keys — view:
   ↑/↓ move    ←/→ fold / unfold one level    mouse click / wheel
   Enter edit section    c compact    m comments    t theme preset
-  q / Esc quit
+  / find    n / N next / previous match    q / Esc quit
 
 keys — edit:
   Ctrl+S save and stay    Esc discard (asks first when dirty)
   Ctrl+C copy    Ctrl+X cut    Shift+arrows extend the selection
+  Ctrl+F find in this section
 
 config:
   ~/.config/gev/theme.toml  the Custom theme preset — created
