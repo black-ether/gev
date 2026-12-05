@@ -64,7 +64,7 @@
 //!
 //! Themes are switchable at runtime: `PresetId` names a
 //! small set of complete looks (highlight styles and
-//! `[ui]` chrome together) — four built in, plus `Custom`,
+//! `[ui]` chrome together) — five built in, plus `Custom`,
 //! which is whatever this file resolves to. `ThemeSet`
 //! holds the set and the active preset; the viewer's `t`
 //! key cycles it and the look updates in real time. At
@@ -219,7 +219,7 @@ impl LoadedTheme {
 
 /// A named, complete look the viewer can switch between
 /// at runtime: highlight styles and `[ui]` chrome as one
-/// value. Four presets are built in; `Custom` is whatever
+/// value. Five presets are built in; `Custom` is whatever
 /// the user's theme file resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetId {
@@ -227,6 +227,7 @@ pub enum PresetId {
     Midnight,
     Contrast,
     Bare,
+    Matrix,
     Custom,
 }
 
@@ -239,16 +240,18 @@ impl PresetId {
             PresetId::Midnight => "Midnight",
             PresetId::Contrast => "Contrast",
             PresetId::Bare => "Bare",
+            PresetId::Matrix => "Matrix",
             PresetId::Custom => "Custom",
         }
     }
 
     /// The `t` key's cycle order.
-    pub const ORDER: [PresetId; 5] = [
+    pub const ORDER: [PresetId; 6] = [
         PresetId::Default,
         PresetId::Midnight,
         PresetId::Contrast,
         PresetId::Bare,
+        PresetId::Matrix,
         PresetId::Custom,
     ];
 
@@ -260,6 +263,7 @@ impl PresetId {
             PresetId::Midnight => Some(midnight_theme()),
             PresetId::Contrast => Some(contrast_theme()),
             PresetId::Bare => Some(bare_theme()),
+            PresetId::Matrix => Some(matrix_theme()),
             PresetId::Custom => None,
         }
     }
@@ -325,6 +329,43 @@ fn contrast_theme() -> Theme {
     theme
 }
 
+/// Matrix: Jojo's own theme, promoted to a built-in —
+/// green-on-dark terminal flavour: white bold keywords
+/// and variables, green bold functions, a green accent,
+/// and no frame (border `none`), hints on. The values
+/// are exactly the ones from his theme file.
+fn matrix_theme() -> Theme {
+    let mut theme = Theme::built_in();
+    theme.styles[Group::Keyword.index()] = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    theme.styles[Group::String.index()] = Style::default().fg(Color::Gray);
+    theme.styles[Group::Comment.index()] = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::ITALIC);
+    theme.styles[Group::Function.index()] = Style::default()
+        .fg(Color::Green)
+        .add_modifier(Modifier::BOLD);
+    theme.styles[Group::Type.index()] = Style::default().fg(Color::LightGreen);
+    theme.styles[Group::Constant.index()] = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    theme.styles[Group::Property.index()] = Style::default().fg(Color::LightBlue);
+    theme.styles[Group::Variable.index()] = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    theme.styles[Group::Operator.index()] = Style::default();
+    theme.styles[Group::Tag.index()] = Style::default().fg(Color::Red);
+    theme.ui = UiTheme {
+        border: BorderStyle::None,
+        accent: Color::Green,
+        background: None,
+        chrome_background: None,
+        footer_hints: true,
+    };
+    theme
+}
+
 /// Bare: the pre-chrome look — the default syntax colours
 /// with no frame and no footer hints, so a footer row
 /// renders only when a status message does, exactly as
@@ -339,7 +380,7 @@ fn bare_theme() -> Theme {
     theme
 }
 
-/// The switchable theme set the viewer holds: the four
+/// The switchable theme set the viewer holds: the five
 /// built-in presets plus the `Custom` slot (the theme
 /// file's latest resolution), and which preset is active.
 ///
@@ -1549,6 +1590,64 @@ mod tests {
     }
 
     #[test]
+    fn matrix_preset_is_jojos_theme_exactly() {
+        // The values are Jojo's own theme file, promoted
+        // to a built-in; they are pinned so the preset
+        // cannot drift from what he specified.
+        assert_eq!(
+            PresetId::ORDER,
+            [
+                PresetId::Default,
+                PresetId::Midnight,
+                PresetId::Contrast,
+                PresetId::Bare,
+                PresetId::Matrix,
+                PresetId::Custom
+            ]
+        );
+        assert_eq!(PresetId::Matrix.name(), "Matrix");
+        let matrix = PresetId::Matrix.builtin_theme().unwrap();
+        let bold = |c: Color| {
+            Style::default()
+                .fg(c)
+                .add_modifier(Modifier::BOLD)
+        };
+        assert_eq!(matrix.style(Group::Keyword), bold(Color::White));
+        assert_eq!(
+            matrix.style(Group::String),
+            Style::default().fg(Color::Gray)
+        );
+        assert_eq!(
+            matrix.style(Group::Comment),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC)
+        );
+        assert_eq!(matrix.style(Group::Function), bold(Color::Green));
+        assert_eq!(
+            matrix.style(Group::Type),
+            Style::default().fg(Color::LightGreen)
+        );
+        assert_eq!(matrix.style(Group::Constant), bold(Color::Yellow));
+        assert_eq!(
+            matrix.style(Group::Property),
+            Style::default().fg(Color::LightBlue)
+        );
+        assert_eq!(matrix.style(Group::Variable), bold(Color::White));
+        assert_eq!(matrix.style(Group::Operator), Style::default());
+        assert_eq!(
+            matrix.style(Group::Tag),
+            Style::default().fg(Color::Red)
+        );
+        let ui = matrix.ui();
+        assert_eq!(ui.border, BorderStyle::None);
+        assert_eq!(ui.accent, Color::Green);
+        assert_eq!(ui.background, None);
+        assert_eq!(ui.chrome_background, None);
+        assert!(ui.footer_hints);
+    }
+
+    #[test]
     fn contrast_preset_bolds_keywords_and_stays_tint_free() {
         let contrast = PresetId::Contrast.builtin_theme().unwrap();
         let keyword = contrast.style(Group::Keyword);
@@ -1572,13 +1671,14 @@ mod tests {
         assert!(!set.active_invalid());
         assert_eq!(set.active_theme(), Theme::built_in());
         // The full cycle, Custom skipped throughout.
-        let landed: Vec<PresetId> = (0..4).map(|_| set.cycle_next()).collect();
+        let landed: Vec<PresetId> = (0..5).map(|_| set.cycle_next()).collect();
         assert_eq!(
             landed,
             vec![
                 PresetId::Midnight,
                 PresetId::Contrast,
                 PresetId::Bare,
+                PresetId::Matrix,
                 PresetId::Default
             ]
         );
@@ -1597,12 +1697,13 @@ mod tests {
             Some(Path::new("/tmp/theme.toml"))
         );
         // Custom is last in the order: from Custom the
-        // cycle wraps to Default, and Bare leads back
+        // cycle wraps to Default, and Matrix leads back
         // into Custom.
         assert_eq!(set.cycle_next(), PresetId::Default);
         assert_eq!(set.cycle_next(), PresetId::Midnight);
         assert_eq!(set.cycle_next(), PresetId::Contrast);
         assert_eq!(set.cycle_next(), PresetId::Bare);
+        assert_eq!(set.cycle_next(), PresetId::Matrix);
         assert_eq!(set.cycle_next(), PresetId::Custom);
         assert_eq!(set.active_theme(), loaded.theme);
     }
@@ -1627,13 +1728,13 @@ mod tests {
         let set = ThemeSet::from_loaded(&LoadedTheme::built_in());
         assert_eq!(
             format_presets_section(&set),
-            "presets:\n  Default (active)\n  Midnight\n  Contrast\n  Bare\n  Custom — absent\n"
+            "presets:\n  Default (active)\n  Midnight\n  Contrast\n  Bare\n  Matrix\n  Custom — absent\n"
         );
         // A file: Custom active, named by its path.
         let set = ThemeSet::from_loaded(&load("[highlight]\nkeyword = \"green\"\n"));
         assert_eq!(
             format_presets_section(&set),
-            "presets:\n  Default\n  Midnight\n  Contrast\n  Bare\n  Custom — /tmp/theme.toml (active)\n"
+            "presets:\n  Default\n  Midnight\n  Contrast\n  Bare\n  Matrix\n  Custom — /tmp/theme.toml (active)\n"
         );
         // An invalid file: the (invalid) note rides along.
         let set = ThemeSet::from_loaded(&load("not [valid toml"));
@@ -1676,13 +1777,14 @@ mod tests {
         // Still on Default — the appearance is silent —
         // but the cycle now reaches Custom.
         assert_eq!(set.active(), PresetId::Default);
-        let landed: Vec<PresetId> = (0..5).map(|_| set.cycle_next()).collect();
+        let landed: Vec<PresetId> = (0..6).map(|_| set.cycle_next()).collect();
         assert_eq!(
             landed,
             vec![
                 PresetId::Midnight,
                 PresetId::Contrast,
                 PresetId::Bare,
+                PresetId::Matrix,
                 PresetId::Custom,
                 PresetId::Default
             ]

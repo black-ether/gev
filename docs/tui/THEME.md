@@ -220,7 +220,7 @@ letter — there is no switching while editing. Nothing is
 persisted: each run starts fresh on the startup preset.
 
 The cycle order is **Default → Midnight → Contrast →
-Bare → Custom** (and back to Default):
+Bare → Matrix → Custom** (and back to Default):
 
 | Preset | The look |
 | --- | --- |
@@ -228,6 +228,7 @@ Bare → Custom** (and back to Default):
 | **Midnight** | A tinted dark look. `[ui]`: accent `#7aa2f7`, content background `#0f111a` (deep ink), chrome background `#171a2b`. Highlights lightened to read on the ink: keyword `light-magenta`, string `light-green`, comment `gray` + italic, function `#7aa2f7`, type `light-yellow`, constant `light-cyan`, property `light-blue`, tag `light-red`; variable/operator stay plain. |
 | **Contrast** | High-contrast legibility: the vivid light variant of every colour, keyword `light-magenta` + **bold**, comment `gray` + italic, property/variable/operator `white`; accent `yellow`, rounded border, no background tints. |
 | **Bare** | The default highlight colours with the chrome off: `border = "none"`, `footer_hints = false`, no tints — the pre-chrome shape, where a footer row appears only for a status message. |
+| **Matrix** | Jojo's own theme as a built-in: keyword `white` + bold, string `gray`, comment `dark-gray` + italic, function `green` + bold, type `light-green`, constant `yellow` + bold, property `light-blue`, variable `white` + bold, operator plain, tag `red`; `[ui]`: `border = "none"`, accent `green`, no tints, footer hints on. |
 | **Custom** | Whatever your `theme.toml` resolves to — the file described by the rest of this document. |
 
 **Startup rule.** If a theme file exists at startup

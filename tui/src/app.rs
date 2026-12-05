@@ -90,7 +90,7 @@ pub struct Model {
     /// The theme file existed but did not parse, so `theme`
     /// is entirely the defaults; the header line badges it.
     pub theme_invalid: bool,
-    /// The theme switcher: the preset set (four built-in
+    /// The theme switcher: the preset set (five built-in
     /// looks plus the `Custom` slot the startup theme file
     /// resolved into) and which preset is active. `theme`
     /// and `theme_invalid` above are the active preset's
@@ -2782,11 +2782,13 @@ mod tests {
         assert_eq!(m.theme_set.active(), PresetId::Default);
         assert_eq!(m.theme, crate::theme::Theme::built_in());
         // No theme file: Custom is skipped, the cycle is
-        // Default -> Midnight -> Contrast -> Bare -> Default.
+        // Default -> Midnight -> Contrast -> Bare -> Matrix
+        // -> Default.
         for (name, preset) in [
             ("Midnight", PresetId::Midnight),
             ("Contrast", PresetId::Contrast),
             ("Bare", PresetId::Bare),
+            ("Matrix", PresetId::Matrix),
             ("Default", PresetId::Default),
         ] {
             press(&mut m, KeyCode::Char('t'));
@@ -2822,7 +2824,7 @@ mod tests {
         assert_eq!(m.theme, crate::theme::Theme::built_in());
         assert_eq!(m.status.as_deref(), Some("theme: Default"));
         // All the way around, Custom lands on the file again.
-        for _ in 0..4 {
+        for _ in 0..5 {
             press(&mut m, KeyCode::Char('t'));
         }
         assert_eq!(m.theme_set.active(), PresetId::Custom);
@@ -2947,7 +2949,7 @@ mod tests {
         assert_eq!(m.theme, crate::theme::Theme::built_in());
         // …but cycling around to Custom lands on the
         // fresh file.
-        for _ in 0..4 {
+        for _ in 0..5 {
             press(&mut m, KeyCode::Char('t'));
         }
         assert_eq!(m.theme_set.active(), PresetId::Custom);
@@ -2971,7 +2973,7 @@ mod tests {
         assert!(m.theme_set.custom_available());
         assert_eq!(m.theme_set.active(), PresetId::Default);
         assert_eq!(m.theme, crate::theme::Theme::built_in());
-        for _ in 0..4 {
+        for _ in 0..5 {
             press(&mut m, KeyCode::Char('t'));
         }
         assert_eq!(m.theme_set.active(), PresetId::Custom);
