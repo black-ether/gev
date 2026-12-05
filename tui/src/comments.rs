@@ -17,7 +17,11 @@
 //!   sections and gap leaves are transparent — neither is
 //!   code structure — so a candidate's container is its
 //!   nearest containing *code* section chain, and root
-//!   level code is the empty path. A stack frame whose
+//!   level code is the empty path. (A section that starts
+//!   *at* the header line is the candidate's subject, not
+//!   its container — the tiers fold leading comments into
+//!   the following declaration's range; see
+//!   `container_path`.) A stack frame whose
 //!   path is a strict prefix of the incoming candidate's
 //!   path always stays: a comment inside a nested function
 //!   nests under a comment in the enclosing function
@@ -111,13 +115,28 @@ fn transparent(section: &Section) -> bool {
     section.gap || section.kind == "comment"
 }
 
-/// The container path of a source line: the chain of
-/// code sections containing it, as index paths into the
-/// transparent-filtered physical tree (an index counts
-/// only non-transparent siblings, with a transparent
-/// section's children spliced in at its position). Root
-/// level code — and any line no code section contains —
-/// is the empty path.
+/// The container path of a candidate's header line: the
+/// chain of code sections containing it, as index paths
+/// into the transparent-filtered physical tree (an index
+/// counts only non-transparent siblings, with a
+/// transparent section's children spliced in at its
+/// position). Root level code — and any line no code
+/// section contains — is the empty path.
+///
+/// One refinement over literal containment: a section
+/// that *starts* at the header line is the candidate's
+/// subject, not its container, and the descent stops
+/// above it. The tiers fold a leading comment into the
+/// following declaration's range, so the section a
+/// section comment titles begins on the comment's own
+/// first line; counting it as a container would give
+/// every titled declaration a private container, fragment
+/// siblings into unrelated branches, and leave nothing
+/// for the comment to nest *under* but its own subject.
+/// With the refinement, a title comment sits in its
+/// subject's parent chain — and the subject's interior
+/// comments, whose paths extend that chain, nest under
+/// the title comment as intended.
 fn container_path(roots: &[Section], line: usize) -> Vec<usize> {
     let mut path: Vec<usize> = Vec::new();
     let mut level: &[Section] = roots;
@@ -137,7 +156,7 @@ fn container_path(roots: &[Section], line: usize) -> Vec<usize> {
         }
         let Some(index) = effective
             .iter()
-            .position(|s| s.start_line <= line && line <= s.end_line)
+            .position(|s| s.start_line < line && line <= s.end_line)
         else {
             return path;
         };
@@ -419,6 +438,31 @@ mod tests {
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].description, "in outer");
         assert_eq!(titles(&sections[0].children), ["in inner"]);
+    }
+
+    #[test]
+    fn a_section_starting_at_the_header_is_the_subject_not_the_container() {
+        // Tier ranges include the leading comment: the
+        // inner function's section below starts on its
+        // title comment's own line (10). The title comment
+        // therefore sits in the *outer* container, and the
+        // interior comment — whose path extends the
+        // title's by the inner section — nests under it,
+        // despite both being at indent 0. Literal
+        // containment would put both in [0, 0] and leave
+        // them flat siblings.
+        let physical = vec![phys("fn", 1, 40, vec![phys("fn", 10, 30, vec![])])];
+        let ext = extraction(
+            vec![
+                cand("inner title", 10, 11, 0), // container [0]
+                cand("inside inner", 15, 20, 0), // container [0, 0]
+            ],
+            40,
+        );
+        let sections = nest(&ext, &physical);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].description, "inner title");
+        assert_eq!(titles(&sections[0].children), ["inside inner"]);
     }
 
     #[test]
