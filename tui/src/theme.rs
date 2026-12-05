@@ -1,7 +1,7 @@
 //! The user-editable highlight theme for `gev`.
 //!
-//! At startup the viewer looks for `theme.toml` in the
-//! `rrg` config directory: `<home>/.config/rrg/theme.toml`.
+//! At startup the viewer looks for `theme.toml` in gev's
+//! own config directory: `<home>/.config/gev/theme.toml`.
 //! The home directory is the first of these variables that
 //! is set and non-empty: `HOME`, then `%USERPROFILE%`,
 //! then `%HOMEDRIVE%` + `%HOMEPATH%`. `HOME` is the usual
@@ -10,13 +10,26 @@
 //! environment variable (the `$HOME` PowerShell shows is
 //! a shell variable, not an exported one), so a `HOME`-only
 //! lookup silently finds no home there. `%APPDATA%` is not
-//! used. When no home directory resolves, or the file is
-//! absent, the built-in defaults — exactly `Group::style()`
-//! — apply; the viewer itself says nothing about that, but
-//! `gev --theme` reports which path it checked (or
-//! that no home directory could be resolved). When the file
-//! is present, its `[highlight]` table overrides the
-//! defaults entry by entry:
+//! used.
+//!
+//! When the file is absent at startup it is created —
+//! directory included — with a template that spells the
+//! built-in defaults out in full and documents every
+//! setting's possible values in a trailing comment block
+//! (see `TEMPLATE`). Creation is best-effort and happens
+//! only when the file is absent: an existing file is
+//! never overwritten, and a failed creation (permissions,
+//! an unusable home) just leaves the defaults in effect.
+//! A file created this way does not count as the user's
+//! theme for that run: the startup preset rule keys on
+//! whether the file was *already there* (see `ThemeSet`),
+//! so a first run still starts on `Default`. When no home
+//! directory resolves, the built-in defaults — exactly
+//! `Group::style()` — apply; the viewer itself says
+//! nothing about that, but `gev --theme` reports which
+//! path it checked (or that no home directory could be
+//! resolved). When the file is present, its `[highlight]`
+//! table overrides the defaults entry by entry:
 //!
 //! ```toml
 //! [highlight]
@@ -530,14 +543,14 @@ fn home_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 }
 
 /// The theme file's path under a given environment lookup:
-/// `<home>/.config/rrg/theme.toml`, or `None` when no home
+/// `<home>/.config/gev/theme.toml`, or `None` when no home
 /// directory resolves (then there is nowhere to look, and
 /// the defaults apply).
 fn theme_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    home_dir_with(get).map(|home| home.join(".config").join("rrg").join("theme.toml"))
+    home_dir_with(get).map(|home| home.join(".config").join("gev").join("theme.toml"))
 }
 
-/// The theme file's path: `<home>/.config/rrg/theme.toml`
+/// The theme file's path: `<home>/.config/gev/theme.toml`
 /// with the home directory resolved as `home_dir_with`
 /// describes. This deliberately does NOT derive from
 /// `rrg::tier2::user_profile_dir()`: that library helper is
@@ -549,7 +562,9 @@ pub fn theme_path() -> Option<PathBuf> {
 }
 
 /// Load the theme from its default location. A missing
-/// file is the ordinary no-theme case, not an error.
+/// file is the ordinary no-theme case, not an error —
+/// and at startup it is created from `TEMPLATE` (see
+/// `load_startup`).
 pub fn load() -> LoadedTheme {
     load_with(&|name| std::env::var_os(name))
 }
@@ -557,10 +572,157 @@ pub fn load() -> LoadedTheme {
 /// `load` over an injectable environment lookup.
 fn load_with(get: &dyn Fn(&str) -> Option<OsString>) -> LoadedTheme {
     match theme_path_with(get) {
-        Some(path) => load_from_path(&path),
+        Some(path) => load_startup(&path),
         None => LoadedTheme::built_in(),
     }
 }
+
+/// The startup load from the resolved path. An existing
+/// file loads exactly as `load_from_path` loads it. A
+/// missing file is created from the template first
+/// (best-effort), but the run still proceeds on the
+/// built-in defaults with no source: the file was not
+/// there when the user arrived, so it does not count as
+/// their theme — the startup preset stays `Default`, and
+/// `Custom` joins the cycle only through the live-reload
+/// poll once the file is edited, like any file that
+/// appears mid-run. (Loading the just-created file here
+/// instead would mislabel the template as `Custom`.)
+fn load_startup(path: &Path) -> LoadedTheme {
+    if path.exists() {
+        return load_from_path(path);
+    }
+    create_template_file(path);
+    LoadedTheme {
+        theme: Theme::built_in(),
+        source: None,
+        invalid: false,
+        checked_path: Some(path.to_path_buf()),
+    }
+}
+
+/// Write the template theme file (and its directory) at
+/// `path`. Best-effort by construction: every step's
+/// failure is swallowed, because a theme file must never
+/// block or crash startup. `create_new` guarantees an
+/// existing file is never overwritten, even if one
+/// appears concurrently — creation happens only into
+/// absence.
+fn create_template_file(path: &Path) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        let _ = file.write_all(TEMPLATE.as_bytes());
+    }
+}
+
+/// The template written when no theme file exists: the
+/// built-in defaults spelled out in full — every
+/// `[highlight]` group and the whole `[ui]` table, in
+/// forms the loader accepts, so the file parses back to
+/// exactly `Theme::built_in()` (a test pins this) —
+/// followed by a comment block documenting every
+/// setting's possible values. The `hint_key` /
+/// `hint_label` / `hint_labels` entries are present but
+/// commented out: uncommenting them is how a user opts
+/// into styling the footer hint badges.
+const TEMPLATE: &str = r##"# gev theme — the built-in defaults, spelled out.
+#
+# This file was created automatically because no theme
+# file existed. Edit any entry and the viewer picks the
+# change up live while it runs; delete the file and it
+# is recreated, again with these defaults, on the next
+# run. A value that does not parse keeps its default
+# while its valid siblings still apply — nothing here
+# can break the viewer. Every setting's possible values
+# are listed in the comment block at the end of this
+# file.
+
+[highlight]
+keyword = "magenta"
+string = "green"
+comment = { color = "dark-gray", italic = true }
+function = "blue"
+type = "yellow"
+constant = "cyan"
+property = "light-blue"
+variable = "default"
+operator = "default"
+tag = "red"
+
+[ui]
+border = "rounded"
+accent = "light-blue"
+background = "default"
+chrome_background = "default"
+footer_hints = true
+# hint_key = { color = "black", bold = true }
+# hint_label = "black"
+# [ui.hint_labels]
+# quit = "exit"
+
+# ── Possible values ────────────────────────────────────
+#
+# Colours (anywhere a colour is accepted):
+#   a name: black, red, green, yellow, blue, magenta,
+#     cyan, gray, dark-gray, light-red, light-green,
+#     light-yellow, light-blue, light-magenta,
+#     light-cyan, white — or "default", the terminal's
+#     own colour (no colour of ours);
+#   an integer 0–255: an indexed (256-colour palette)
+#     colour, e.g. keyword = 196;
+#   a "#rrggbb" string: an RGB colour, e.g. "#ff8800".
+#   Names are case-insensitive.
+#
+# A [highlight] entry is either a colour on its own
+# (keyword = "red") or a table:
+#   { color = <colour>, bold = true/false,
+#     italic = true/false, background = <colour> }
+# A bare colour carries no modifiers and no background;
+# a table's missing flags are false and its missing
+# background is unset. "background" exists only in the
+# table form.
+#
+# [ui] settings:
+#   border = "rounded" | "plain" | "none"
+#   accent = a colour (but not "default")
+#   background, chrome_background = a colour, or
+#     "default" for the terminal's own background
+#   footer_hints = true | false — show the hint badges
+#     in the footer row
+#   hint_key, hint_label = a style for the two segments
+#     of every footer hint badge: the key segment
+#     (e.g. "Ctrl+S") and the label segment (e.g.
+#     "save"). Each takes the same forms as a
+#     [highlight] entry — a colour on its own, or a
+#     { color, bold, italic, background } table — and
+#     is painted over the badge's own style (black on
+#     the accent colour), overriding only the fields it
+#     sets. Examples:
+#       hint_key = { color = "black", bold = true }
+#       hint_label = "dark-gray"
+#   [ui.hint_labels] — a table renaming the badges'
+#     label text, one entry per hint:
+#       [ui.hint_labels]
+#       quit = "exit"
+#     Hint ids: fold, edit, save, compact, theme, quit
+#     (view mode); save, discard, copy, cut (edit
+#     mode). An empty string ("") hides that hint's
+#     label — the key still shows. The keys themselves
+#     always name the real bindings; only the label
+#     text changes.
+#
+# Presets: the viewer ships complete named looks —
+# Default, Midnight, Contrast, Bare, Matrix, Custom —
+# and the `t` key cycles them in view mode. This file
+# is the Custom preset.
+"##;
 
 /// Load the theme from an explicit path (the injectable
 /// core the tests use, so no test ever touches the real
@@ -1240,7 +1402,7 @@ mod tests {
         assert_eq!(home_dir_with(&env), Some(PathBuf::from("/home/jo")));
         assert_eq!(
             theme_path_with(&env),
-            Some(PathBuf::from("/home/jo/.config/rrg/theme.toml"))
+            Some(PathBuf::from("/home/jo/.config/gev/theme.toml"))
         );
     }
 
@@ -1258,7 +1420,7 @@ mod tests {
         );
         assert_eq!(
             theme_path_with(&unset),
-            Some(PathBuf::from("C:\\Users\\ncode/.config/rrg/theme.toml"))
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/theme.toml"))
         );
     }
 
@@ -1301,10 +1463,10 @@ mod tests {
     /// keyword to green; returns (home, theme file).
     fn write_theme_home(tag: &str) -> (PathBuf, PathBuf) {
         let home =
-            std::env::temp_dir().join(format!("rrg-theme-home-{}-{tag}", std::process::id()));
-        let rrg_dir = home.join(".config").join("rrg");
-        std::fs::create_dir_all(&rrg_dir).unwrap();
-        let theme_file = rrg_dir.join("theme.toml");
+            std::env::temp_dir().join(format!("gev-theme-home-{}-{tag}", std::process::id()));
+        let gev_dir = home.join(".config").join("gev");
+        std::fs::create_dir_all(&gev_dir).unwrap();
+        let theme_file = gev_dir.join("theme.toml");
         std::fs::write(&theme_file, "[highlight]\nkeyword = \"green\"\n").unwrap();
         (home, theme_file)
     }
@@ -1526,5 +1688,98 @@ mod tests {
             ]
         );
         assert_eq!(set.active_theme(), Theme::built_in());
+    }
+
+    #[test]
+    fn template_parses_to_exactly_the_built_in_defaults() {
+        let loaded = load_from_str(TEMPLATE, Some(PathBuf::from("/tmp/theme.toml")));
+        assert!(!loaded.invalid);
+        assert_eq!(loaded.theme, Theme::built_in());
+        // The template ends with its documentation: every
+        // line after the last TOML line is a comment, and
+        // the block covers the format's moving parts.
+        let lines: Vec<&str> = TEMPLATE.lines().collect();
+        let tail_start = lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .expect("the template has TOML content");
+        let tail = &lines[tail_start + 1..];
+        assert!(
+            tail.iter().all(|l| l.is_empty() || l.starts_with('#')),
+            "everything after the TOML is comment: {tail:?}"
+        );
+        for needle in [
+            "hint_key",
+            "hint_labels",
+            "\"rounded\"",
+            "#rrggbb",
+            "Matrix",
+            "footer_hints",
+        ] {
+            assert!(TEMPLATE.contains(needle), "the docs mention {needle}");
+        }
+    }
+
+    #[test]
+    fn fresh_home_creates_the_template_and_starts_on_default() {
+        let home =
+            std::env::temp_dir().join(format!("gev-theme-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let env = fake_env(&[("HOME", home.to_str().unwrap())]);
+        let loaded = load_with(&env);
+        // The file (and its directory) now exist, holding
+        // exactly the template.
+        let theme_file = home.join(".config").join("gev").join("theme.toml");
+        assert_eq!(
+            std::fs::read_to_string(&theme_file).expect("the template was written"),
+            TEMPLATE
+        );
+        // But the run itself is the no-file outcome: the
+        // template was not there when the user arrived, so
+        // it must not be mislabelled Custom.
+        assert!(!loaded.invalid);
+        assert_eq!(loaded.source, None);
+        assert_eq!(loaded.checked_path, Some(theme_file));
+        assert_eq!(loaded.theme, Theme::built_in());
+        let set = ThemeSet::from_loaded(&loaded);
+        assert_eq!(set.active(), PresetId::Default);
+        assert!(!set.custom_available());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn preexisting_file_is_never_overwritten_and_starts_custom() {
+        let (home, theme_file) = write_theme_home("preexisting");
+        let before = std::fs::read_to_string(&theme_file).unwrap();
+        let env = fake_env(&[("HOME", home.to_str().unwrap())]);
+        let loaded = load_with(&env);
+        // Untouched on disk, loaded as the user's theme.
+        assert_eq!(std::fs::read_to_string(&theme_file).unwrap(), before);
+        assert_eq!(loaded.source, Some(theme_file));
+        assert_eq!(
+            loaded.theme.style(Group::Keyword),
+            Style::default().fg(Color::Green)
+        );
+        let set = ThemeSet::from_loaded(&loaded);
+        assert_eq!(set.active(), PresetId::Custom);
+        assert!(set.custom_available());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn uncreatable_theme_location_still_yields_defaults() {
+        // HOME points at a regular file: the .config/gev
+        // directory can never be created under it. Creation
+        // is best-effort — the load must not panic or flag
+        // the theme invalid, just proceed on the defaults.
+        let file_home =
+            std::env::temp_dir().join(format!("gev-theme-filehome-{}", std::process::id()));
+        std::fs::write(&file_home, "not a directory").unwrap();
+        let env = fake_env(&[("HOME", file_home.to_str().unwrap())]);
+        let loaded = load_with(&env);
+        assert!(!loaded.invalid);
+        assert_eq!(loaded.source, None);
+        assert_eq!(loaded.theme, Theme::built_in());
+        std::fs::remove_file(&file_home).ok();
     }
 }

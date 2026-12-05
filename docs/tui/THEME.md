@@ -8,11 +8,11 @@ theme is shown anywhere.
 
 ## File location and resolution
 
-The theme file is `theme.toml` in the `rrg` config
+The theme file is `theme.toml` in gev's own config
 directory:
 
 ```
-<home>/.config/rrg/theme.toml
+<home>/.config/gev/theme.toml
 ```
 
 `<home>` is the first of these environment variables
@@ -29,6 +29,22 @@ variable, not an exported one), which is why the
 Windows fallbacks exist; `%APPDATA%` is not used. If
 none of the variables resolves, no file is looked for
 and the defaults apply.
+
+**First run creates the file.** If no `theme.toml`
+exists at startup, the viewer creates it — directory
+included — with a template that spells the built-in
+defaults out in full (the same TOML as "The default
+theme" below, plus the `[ui]` defaults) and documents
+every setting's possible values in a comment block at
+the end of the file. Creation happens only into
+absence: an existing file is never overwritten, and if
+creation fails (permissions, an unusable home) the
+viewer quietly proceeds on the built-in defaults. A
+file the viewer itself just created does not count as
+your theme for that run — the run starts on the
+`Default` preset (see "Presets" below); from the next
+run on, the file is simply there, and editing it makes
+it yours.
 
 The file is read at startup, and the viewer keeps
 watching it while it runs: edits are picked up live
@@ -47,7 +63,7 @@ marking the active one.
 When no file was loaded, `--theme`'s first line says
 why: it names the path that was checked and held no
 `theme.toml` (e.g. `theme: built-in defaults
-(no theme.toml at C:\Users\ncode\.config\rrg\theme.toml)`),
+(no theme.toml at C:\Users\ncode\.config\gev\theme.toml)`),
 or reports that no home directory could be resolved.
 
 ## Format
@@ -216,9 +232,14 @@ Bare → Custom** (and back to Default):
 
 **Startup rule.** If a theme file exists at startup
 (valid or not), the run starts on **Custom**; otherwise
-it starts on **Default**. `Custom` is only in the cycle
-when a file exists (or has existed — see below); with
-no file, `t` cycles the four built-ins only.
+it starts on **Default**. A file the viewer itself
+just created from the template does not count as
+existing for this rule — that first run starts on
+**Default**, and the template joins the cycle through
+the ordinary live-reload path once it is edited.
+`Custom` is only in the cycle when a file exists (or
+has existed — see below); with no file, `t` cycles the
+built-in presets only.
 
 **Live reload.** While the viewer runs it polls the
 theme file (one stat every 500 ms — no watcher threads)
@@ -246,7 +267,9 @@ and re-resolves it into the Custom slot when it changes:
 Nothing in the theme file can make the viewer fail or
 panic; every problem degrades to defaults:
 
-- **No file** → built-in defaults. Nothing is shown in
+- **No file** → built-in defaults, and a template file
+  is created at the checked path for next time (see
+  "File location and resolution"). Nothing is shown in
   the viewer, but `gev --theme` names the path it
   checked (or reports that no home directory could be
   resolved) — a theme file is never silently ignored.
