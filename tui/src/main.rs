@@ -22,10 +22,6 @@
 //!                           (lines belonging to no top-level
 //!                           section) are omitted; the `c` key
 //!                           toggles the mode live in the viewer
-//!   gev --theme        print the effective highlight
-//!                           theme (and where it came from),
-//!                           plus the theme preset list, and
-//!                           exit; see `docs/tui/THEME.md`
 //!   gev --help         print the full help page (usage,
 //!                           key bindings, config files,
 //!                           supported languages) and exit
@@ -46,8 +42,6 @@ use gev::theme;
 enum Parsed {
     /// `--help` (or `-h`) alone: print the help page and exit.
     Help,
-    /// `--theme` alone: print the effective theme and exit.
-    Theme,
     /// Open an existing file (view, or `--dump`).
     Open {
         path: String,
@@ -64,27 +58,27 @@ enum Parsed {
 /// `Err(())` is a usage error; the caller prints `USAGE`
 /// and exits 2.
 ///
-/// The pre-Step-2 grammar is preserved exactly for the open
+/// The pre-Step-2 grammar is preserved for the open
 /// route: `--dump` / `--compact` flags may appear in any
 /// position, the first non-flag token is the path, and any
-/// further token is a usage error. The `new` verb may also
-/// appear in any position among the flags, but it takes
-/// exactly one path, and combining it with `--dump` (there
-/// is no outline to dump for a file that does not exist
-/// yet) or `--theme` is a usage error rather than a guess.
+/// further token is a usage error. An unrecognised `--`
+/// flag is a usage error too (it used to fall into the
+/// path slot and fail as a missing file; erroring here is
+/// clearer and is what retired flags such as `--theme`
+/// now get). The `new` verb may also appear in any
+/// position among the flags, but it takes exactly one
+/// path, and combining it with `--dump` (there is no
+/// outline to dump for a file that does not exist yet)
+/// is a usage error rather than a guess.
 fn parse_args(args: &[String]) -> Result<Parsed, ()> {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         // Print the full help page and exit, without
-        // opening a file. Like `--theme`, the help route
-        // is the sole-argument form only: combined with
-        // anything else the token is just an extra token
-        // and the invocation is a usage error, as before.
+        // opening a file. The help route is the
+        // sole-argument form only: combined with anything
+        // else the token is an unrecognised flag or an
+        // extra token, and the invocation is a usage
+        // error, as before.
         return Ok(Parsed::Help);
-    }
-    if args.len() == 1 && args[0] == "--theme" {
-        // Print the effective theme and exit, without
-        // opening a file.
-        return Ok(Parsed::Theme);
     }
     let mut dump = false;
     let mut compact = false;
@@ -95,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, ()> {
             "--dump" => dump = true,
             "--compact" => compact = true,
             "new" if !create => create = true,
+            _ if arg.starts_with("--") => return Err(()),
             _ if path.is_none() => path = Some(arg.clone()),
             _ => return Err(()),
         }
@@ -103,7 +98,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, ()> {
         return Err(());
     };
     if create {
-        if dump || args.iter().any(|a| a == "--theme") {
+        if dump {
             return Err(());
         }
         Ok(Parsed::New { path, compact })
@@ -146,16 +141,6 @@ fn main() -> ExitCode {
         print!("{}", help::help_text());
         return ExitCode::SUCCESS;
     }
-    if parsed == Parsed::Theme {
-        let loaded = theme::load();
-        let set = theme::ThemeSet::from_loaded(&loaded);
-        print!(
-            "{}{}",
-            theme::format_listing(&loaded),
-            theme::format_presets_section(&set)
-        );
-        return ExitCode::SUCCESS;
-    }
     // The theme is loaded once, here at startup, and
     // threaded into the viewer; `--dump` ignores it (its
     // output is plain text, byte-identical either way).
@@ -163,7 +148,7 @@ fn main() -> ExitCode {
     let (path, dump, compact) = match &parsed {
         Parsed::Open { path, dump, compact } => (path.clone(), *dump, *compact),
         Parsed::New { path, compact } => (path.clone(), false, *compact),
-        Parsed::Theme | Parsed::Help => unreachable!("handled above"),
+        Parsed::Help => unreachable!("handled above"),
     };
     let mut model = if route(&parsed) == Route::Create {
         // Step 2: an absent path under `new` starts a create
@@ -195,7 +180,7 @@ fn main() -> ExitCode {
         }
         model
     };
-    // Only interactive runs reach this point — `--theme`
+    // Only interactive runs reach this point — `--help`
     // returned above and `--dump` returned inside the
     // construction — so only they restore the last run's
     // theme preset and compact choice from the state file
@@ -265,8 +250,16 @@ mod tests {
     }
 
     #[test]
-    fn theme_alone_is_the_theme_route() {
-        assert_eq!(parse_args(&args(&["--theme"])), Ok(Parsed::Theme));
+    fn retired_theme_flag_is_a_usage_error() {
+        // `--theme` was removed (the presets announce
+        // themselves on `t` and persist; the template
+        // documents itself): like any unrecognised `--`
+        // flag it is now a usage error, alone or combined.
+        assert_eq!(parse_args(&args(&["--theme"])), Err(()));
+        assert_eq!(parse_args(&args(&["--theme", "a.rs"])), Err(()));
+        assert_eq!(parse_args(&args(&["--bogus"])), Err(()));
+        assert_eq!(parse_args(&args(&["a.rs", "--bogus"])), Err(()));
+        assert_eq!(parse_args(&args(&["--bogus", "a.rs"])), Err(()));
     }
 
     #[test]
@@ -309,10 +302,12 @@ mod tests {
     }
 
     #[test]
-    fn new_with_dump_or_theme_is_a_usage_error() {
-        // Neither makes sense for a file that does not exist
-        // yet: error cleanly (exit 2 via the caller) rather
-        // than panicking or guessing.
+    fn new_with_dump_is_a_usage_error() {
+        // `--dump` makes no sense for a file that does not
+        // exist yet: error cleanly (exit 2 via the caller)
+        // rather than panicking or guessing. (The retired
+        // `--theme` combination errors too, now via the
+        // unrecognised-flag rule pinned above.)
         assert_eq!(parse_args(&args(&["new", "--dump", "a.rs"])), Err(()));
         assert_eq!(parse_args(&args(&["--dump", "new", "a.rs"])), Err(()));
         assert_eq!(parse_args(&args(&["new", "--theme", "a.rs"])), Err(()));

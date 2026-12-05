@@ -1244,3 +1244,28 @@ backronym: **G**lance, **E**dit, **V**iew. The rename is total: package,
 `[[bin]]` and `[lib]` names, user-visible strings, and doc comments.
 The `rrg` CLI and library are unchanged and keep their name; the theme
 file stays at `~/.config/rrg/theme.toml`.
+
+## Addendum — 2026-12-05: `--help` arrives, `--theme` retires
+
+Two CLI-surface changes at Jojo's direction. `gev --help`
+(or `-h`), as the sole argument, now prints a real help
+page — usage, the view/edit key bindings, the config
+files, and the supported-language lists — to stdout and
+exits 0; a usage error appends a `try gev --help` hint
+to the terse usage on stderr. The language lists are
+built by classifying a candidate id list against the
+live registries (grammar table × highlight queries,
+embedded profiles, the syntect fallback set), with tests
+pinning the classification, so the page cannot drift
+from the behaviour it describes.
+
+`--theme` is removed: the presets announce themselves
+on the `t` key, the choice persists in `state.toml`,
+and the auto-created theme template documents itself,
+so the static listing no longer earns its place.
+Passing `--theme` — like any unrecognised `--` flag —
+is now a usage error (exit 2); the listing machinery
+(`format_listing`, `format_presets_section`) is gone,
+and THEME.md is rewritten around the badge/startup
+behaviour instead. The historical addenda above still
+describe `--theme` as it was when they were written.

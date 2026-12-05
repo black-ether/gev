@@ -38,9 +38,8 @@
 //! startup precedence that consumes this state — stored
 //! values first, the ordinary rules as fallback, an
 //! explicit `--compact` flag above both — lives in
-//! `app::Model::attach_state`; `--dump` and `--theme`
-//! runs never reach it and neither read nor write this
-//! file.
+//! `app::Model::attach_state`; `--dump` runs never
+//! reach it and neither read nor write this file.
 
 use std::path::{Path, PathBuf};
 

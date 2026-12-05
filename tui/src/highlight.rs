@@ -89,7 +89,7 @@ pub enum Group {
 
 impl Group {
     /// All ten groups, in declaration order — the stable
-    /// order the theme file and the `--theme` listing use.
+    /// order the theme file's `[highlight]` table uses.
     pub const ALL: [Group; 10] = [
         Group::Keyword,
         Group::String,

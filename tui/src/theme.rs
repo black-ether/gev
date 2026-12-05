@@ -25,10 +25,8 @@
 //! whether the file was *already there* (see `ThemeSet`),
 //! so a first run still starts on `Default`. When no home
 //! directory resolves, the built-in defaults — exactly
-//! `Group::style()` — apply; the viewer itself says
-//! nothing about that, but `gev --theme` reports which
-//! path it checked (or that no home directory could be
-//! resolved). When the file is present, its `[highlight]`
+//! `Group::style()` — apply and the viewer itself says
+//! nothing about that. When the file is present, its `[highlight]`
 //! table overrides the defaults entry by entry:
 //!
 //! ```toml
@@ -53,7 +51,7 @@
 //! file that does not parse as TOML at all (or whose
 //! `[highlight]` is not a table) falls back wholesale — and
 //! that case is flagged, so the viewer can badge it in the
-//! header line and `--theme` can say so.
+//! header line.
 //!
 //! The same file may carry a `[ui]` table with the chrome
 //! settings (`UiTheme`): `border`, `accent`, `background`,
@@ -102,7 +100,7 @@ pub enum BorderStyle {
 }
 
 impl BorderStyle {
-    /// The TOML / `--theme` listing spelling of this value.
+    /// The TOML spelling of this value.
     pub fn name(&self) -> &'static str {
         match self {
             BorderStyle::Rounded => "rounded",
@@ -216,8 +214,9 @@ impl Theme {
         self.styles[group.index()]
     }
 
-    /// A one-line description of one group's style, in the
-    /// `--theme` listing's vocabulary: `magenta`,
+    /// A one-line description of one group's style, in
+    /// the textual vocabulary `docs/tui/THEME.md`
+    /// documents for an entry: `magenta`,
     /// `dark-gray + italic`, `default`, `indexed(196)`,
     /// `#ff0000 + bold`, …
     pub fn describe(&self, group: Group) -> String {
@@ -243,11 +242,11 @@ pub struct LoadedTheme {
     /// this once in its header line.
     pub invalid: bool,
     /// When no file was loaded (`source` is `None`): the
-    /// path that was checked and held no theme file, so the
-    /// `--theme` listing can say where it looked. `None`
-    /// here means no home directory could be resolved at
-    /// all, so there was nowhere to look. Meaningless when
-    /// `source` is `Some`.
+    /// path that was checked and held no theme file, so
+    /// `ThemeSet` can still name it as the Custom source.
+    /// `None` here means no home directory could be
+    /// resolved at all, so there was nowhere to look.
+    /// Meaningless when `source` is `Some`.
     pub checked_path: Option<PathBuf>,
 }
 
@@ -279,8 +278,8 @@ pub enum PresetId {
 }
 
 impl PresetId {
-    /// The preset's name, as the status line and the
-    /// `--theme` listing spell it.
+    /// The preset's name, as the status line spells it
+    /// (and as `state.toml` stores it).
     pub fn name(self) -> &'static str {
         match self {
             PresetId::Default => "Default",
@@ -605,36 +604,6 @@ impl ThemeSet {
     }
 }
 
-/// The `--theme` listing's `presets:` section: one line
-/// per preset in cycle order, the active one marked, and
-/// `Custom` annotated with its source — the file path,
-/// `(invalid)` when the current file does not parse, or
-/// `absent` when there is no file.
-pub fn format_presets_section(set: &ThemeSet) -> String {
-    let mut out = String::from("presets:\n");
-    for preset in PresetId::ORDER {
-        let mut line = format!("  {}", preset.name());
-        if preset == PresetId::Custom {
-            if set.custom_available {
-                if let Some(path) = &set.custom_path {
-                    line.push_str(&format!(" — {}", path.display()));
-                }
-                if set.custom_invalid {
-                    line.push_str(" (invalid)");
-                }
-            } else {
-                line.push_str(" — absent");
-            }
-        }
-        if preset == set.active {
-            line.push_str(" (active)");
-        }
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
-}
-
 /// The user's home directory, resolved from an environment
 /// lookup (a parameter, so the tests can drive the whole
 /// chain without touching the real environment). The first
@@ -930,69 +899,6 @@ pub fn load_from_str(text: &str, source: Option<PathBuf>) -> LoadedTheme {
     loaded
 }
 
-/// The `--theme` listing: a source line, then one line per
-/// group in `Group::ALL` order. When the defaults are in
-/// use because no file was loaded, the source line says
-/// why: the path that was checked, or that no home
-/// directory could be resolved — a theme file must never
-/// be silently ignored again.
-pub fn format_listing(loaded: &LoadedTheme) -> String {
-    let mut out = String::new();
-    match (&loaded.source, loaded.invalid, &loaded.checked_path) {
-        (Some(path), false, _) => {
-            out.push_str(&format!("theme: {}\n", path.display()));
-        }
-        (Some(path), true, _) => {
-            out.push_str(&format!(
-                "theme: {} (invalid, using defaults)\n",
-                path.display()
-            ));
-        }
-        (None, _, Some(path)) => {
-            out.push_str(&format!(
-                "theme: built-in defaults (no theme.toml at {})\n",
-                path.display()
-            ));
-        }
-        (None, _, None) => {
-            out.push_str("theme: built-in defaults (no home directory could be resolved)\n");
-        }
-    }
-    for group in Group::ALL {
-        out.push_str(&format!(
-            "{} = {}\n",
-            group.name(),
-            loaded.theme.describe(group)
-        ));
-    }
-    let ui = loaded.theme.ui();
-    out.push_str("ui:\n");
-    out.push_str(&format!("border = {}\n", ui.border.name()));
-    out.push_str(&format!("accent = {}\n", describe_colour(Some(ui.accent))));
-    out.push_str(&format!(
-        "background = {}\n",
-        describe_colour(ui.background)
-    ));
-    out.push_str(&format!(
-        "chrome_background = {}\n",
-        describe_colour(ui.chrome_background)
-    ));
-    out.push_str(&format!("footer_hints = {}\n", ui.footer_hints));
-    out.push_str(&format!("hint_key = {}\n", describe_style(ui.hint_key)));
-    out.push_str(&format!("hint_label = {}\n", describe_style(ui.hint_label)));
-    if ui.hint_labels.is_empty() {
-        out.push_str("hint_labels = (none)\n");
-    } else {
-        let pairs: Vec<String> = ui
-            .hint_labels
-            .iter()
-            .map(|(id, label)| format!("{id} = \"{label}\""))
-            .collect();
-        out.push_str(&format!("hint_labels = {}\n", pairs.join(", ")));
-    }
-    out
-}
-
 /// The raw file shape: only `[highlight]` and `[ui]` are
 /// read, and both are kept as generic values so one bad
 /// entry cannot fail the whole file's deserialization.
@@ -1201,8 +1107,9 @@ fn style_of(colour: Colour, background: Option<Colour>, italic: bool, bold: bool
     style
 }
 
-/// Describe one colour slot in the `--theme` vocabulary;
-/// an unset (or reset) slot is `default`.
+/// Describe one colour slot in the textual vocabulary
+/// of `Theme::describe`; an unset (or reset) slot is
+/// `default`.
 fn describe_colour(colour: Option<Color>) -> String {
     match colour {
         None => "default".to_string(),
@@ -1228,10 +1135,10 @@ fn describe_colour(colour: Option<Color>) -> String {
     }
 }
 
-/// Describe a style in the `--theme` vocabulary: the
-/// foreground, then `on <background>` when a background is
-/// set, then the modifiers — `dark-gray on #1a1a2e +
-/// italic`, `red`, …
+/// Describe a style in the textual vocabulary of
+/// `Theme::describe`: the foreground, then
+/// `on <background>` when a background is set, then the
+/// modifiers — `dark-gray on #1a1a2e + italic`, `red`, …
 fn describe_style(style: Style) -> String {
     let mut out = describe_colour(style.fg);
     if let Some(bg) = style.bg {
@@ -1352,42 +1259,38 @@ mod tests {
         let loaded = load_from_path(&path);
         assert!(!loaded.invalid);
         assert_eq!(loaded.source, None);
-        // The checked path is remembered, so `--theme` can
-        // say where it looked instead of staying silent.
+        // The checked path is remembered, so `ThemeSet`
+        // can still name it as the Custom source.
         assert_eq!(loaded.checked_path, Some(path));
         assert_eq!(loaded.theme, Theme::built_in());
     }
 
     #[test]
-    fn listing_with_no_file_lists_all_ten_groups_at_defaults() {
-        // `built_in()` is the no-home-directory outcome, and
-        // its header line says so.
-        let listing = format_listing(&LoadedTheme::built_in());
-        let lines: Vec<&str> = listing.lines().collect();
-        assert_eq!(lines.len(), 20);
-        assert_eq!(
-            lines[0],
-            "theme: built-in defaults (no home directory could be resolved)"
-        );
-        assert_eq!(lines[1], "keyword = magenta");
-        assert_eq!(lines[2], "string = green");
-        assert_eq!(lines[3], "comment = dark-gray + italic");
-        assert_eq!(lines[4], "function = blue");
-        assert_eq!(lines[5], "type = yellow");
-        assert_eq!(lines[6], "constant = cyan");
-        assert_eq!(lines[7], "property = light-blue");
-        assert_eq!(lines[8], "variable = default");
-        assert_eq!(lines[9], "operator = default");
-        assert_eq!(lines[10], "tag = red");
-        assert_eq!(lines[11], "ui:");
-        assert_eq!(lines[12], "border = rounded");
-        assert_eq!(lines[13], "accent = light-blue");
-        assert_eq!(lines[14], "background = default");
-        assert_eq!(lines[15], "chrome_background = default");
-        assert_eq!(lines[16], "footer_hints = true");
-        assert_eq!(lines[17], "hint_key = default");
-        assert_eq!(lines[18], "hint_label = default");
-        assert_eq!(lines[19], "hint_labels = (none)");
+    fn built_in_theme_describes_all_ten_groups_at_defaults() {
+        // The built-in defaults, group by group and chrome
+        // field by chrome field (this test carried the
+        // removed `--theme` listing's expectations; the
+        // values are now asserted on the theme itself).
+        let theme = Theme::built_in();
+        assert_eq!(theme.describe(Group::Keyword), "magenta");
+        assert_eq!(theme.describe(Group::String), "green");
+        assert_eq!(theme.describe(Group::Comment), "dark-gray + italic");
+        assert_eq!(theme.describe(Group::Function), "blue");
+        assert_eq!(theme.describe(Group::Type), "yellow");
+        assert_eq!(theme.describe(Group::Constant), "cyan");
+        assert_eq!(theme.describe(Group::Property), "light-blue");
+        assert_eq!(theme.describe(Group::Variable), "default");
+        assert_eq!(theme.describe(Group::Operator), "default");
+        assert_eq!(theme.describe(Group::Tag), "red");
+        let ui = theme.ui();
+        assert_eq!(ui.border, BorderStyle::Rounded);
+        assert_eq!(ui.accent, Color::LightBlue);
+        assert_eq!(ui.background, None);
+        assert_eq!(ui.chrome_background, None);
+        assert!(ui.footer_hints);
+        assert_eq!(ui.hint_key, Style::default());
+        assert_eq!(ui.hint_label, Style::default());
+        assert!(ui.hint_labels.is_empty());
     }
 
     #[test]
@@ -1404,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn background_listing_format_is_fg_on_bg_then_modifiers() {
+    fn background_describe_format_is_fg_on_bg_then_modifiers() {
         let loaded = load(
             "[highlight]\ncomment = { color = \"dark-gray\", background = \"#1a1a2e\", italic = true }\n",
         );
@@ -1412,8 +1315,6 @@ mod tests {
             loaded.theme.describe(Group::Comment),
             "dark-gray on #1a1a2e + italic"
         );
-        let listing = format_listing(&loaded);
-        assert!(listing.contains("comment = dark-gray on #1a1a2e + italic\n"));
     }
 
     #[test]
@@ -1552,10 +1453,6 @@ mod tests {
             loaded.theme.ui().hint_label,
             Style::default().fg(Color::Red)
         );
-        // And the listing describes them.
-        let listing = format_listing(&loaded);
-        assert!(listing.contains("hint_key = default\n"));
-        assert!(listing.contains("hint_label = red\n"));
     }
 
     #[test]
@@ -1576,9 +1473,6 @@ mod tests {
         let loaded = load("[ui]\nhint_labels = \"quit\"\n");
         assert!(!loaded.invalid);
         assert!(loaded.theme.ui().hint_labels.is_empty());
-        // The listing names the overrides.
-        let loaded = load("[ui.hint_labels]\nquit = \"exit\"\n");
-        assert!(format_listing(&loaded).contains("hint_labels = quit = \"exit\"\n"));
     }
 
     #[test]
@@ -1587,15 +1481,6 @@ mod tests {
         assert!(!loaded.invalid);
         assert_eq!(loaded.theme.ui().border, BorderStyle::Plain);
         assert_eq!(loaded.theme.ui().accent, Color::LightBlue);
-    }
-
-    #[test]
-    fn ui_listing_lines_follow_the_highlight_listing() {
-        let loaded = load("[ui]\nborder = \"none\"\naccent = \"cyan\"\nfooter_hints = false\n");
-        let listing = format_listing(&loaded);
-        assert!(listing.contains(
-            "ui:\nborder = none\naccent = cyan\nbackground = default\nchrome_background = default\nfooter_hints = false\nhint_key = default\nhint_label = default\nhint_labels = (none)\n"
-        ));
     }
 
     #[test]
@@ -1616,12 +1501,12 @@ mod tests {
     }
 
     #[test]
-    fn listing_notes_an_invalid_file() {
+    fn invalid_file_loads_as_flagged_defaults() {
         let loaded = load("not [valid toml");
-        let listing = format_listing(&loaded);
-        assert!(listing.starts_with("theme: /tmp/theme.toml (invalid, using defaults)\n"));
-        // And the groups listed are the defaults.
-        assert!(listing.contains("keyword = magenta\n"));
+        assert!(loaded.invalid);
+        assert_eq!(loaded.source, Some(PathBuf::from("/tmp/theme.toml")));
+        // And the theme itself is entirely the defaults.
+        assert_eq!(loaded.theme, Theme::built_in());
     }
 
     /// An environment lookup backed by a fixed set of
@@ -1738,15 +1623,13 @@ mod tests {
     }
 
     #[test]
-    fn listing_names_the_checked_path_when_no_file_was_there() {
+    fn checked_path_is_recorded_when_no_file_was_there() {
         let dir = std::env::temp_dir().join(format!("rrg-theme-test-{}", std::process::id()));
         let path = dir.join("no-such-theme.toml");
-        let expected = format!(
-            "theme: built-in defaults (no theme.toml at {})",
-            path.display()
-        );
-        let listing = format_listing(&load_from_path(&path));
-        assert_eq!(listing.lines().next(), Some(expected.as_str()));
+        let loaded = load_from_path(&path);
+        assert_eq!(loaded.source, None);
+        assert_eq!(loaded.checked_path, Some(path));
+        assert_eq!(loaded.theme, Theme::built_in());
     }
 
     /// A temp home directory holding a theme.toml that sets
@@ -1768,9 +1651,7 @@ mod tests {
         let loaded = load_with(&env);
         assert!(!loaded.invalid);
         assert_eq!(loaded.source, Some(theme_file.clone()));
-        let listing = format_listing(&loaded);
-        assert!(listing.starts_with(&format!("theme: {}\n", theme_file.display())));
-        assert!(listing.contains("keyword = green\n"));
+        assert_eq!(loaded.theme.describe(Group::Keyword), "green");
         std::fs::remove_dir_all(&home).ok();
     }
 
@@ -1784,7 +1665,7 @@ mod tests {
         let loaded = load_with(&env);
         assert!(!loaded.invalid);
         assert_eq!(loaded.source, Some(theme_file.clone()));
-        assert!(format_listing(&loaded).contains("keyword = green\n"));
+        assert_eq!(loaded.theme.describe(Group::Keyword), "green");
         std::fs::remove_dir_all(&home).ok();
     }
 
@@ -1972,23 +1853,25 @@ mod tests {
     }
 
     #[test]
-    fn presets_section_marks_active_and_custom_source() {
-        // No file: Default active, Custom absent.
+    fn theme_set_starting_active_and_custom_source() {
+        // No file: Default active, Custom unavailable.
         let set = ThemeSet::from_loaded(&LoadedTheme::built_in());
-        assert_eq!(
-            format_presets_section(&set),
-            "presets:\n  Default (active)\n  Midnight\n  Contrast\n  Bare\n  Matrix\n  Custom — absent\n"
-        );
+        assert_eq!(set.active(), PresetId::Default);
+        assert!(!set.custom_available());
+        assert_eq!(set.custom_path(), None);
         // A file: Custom active, named by its path.
         let set = ThemeSet::from_loaded(&load("[highlight]\nkeyword = \"green\"\n"));
+        assert_eq!(set.active(), PresetId::Custom);
+        assert!(set.custom_available());
         assert_eq!(
-            format_presets_section(&set),
-            "presets:\n  Default\n  Midnight\n  Contrast\n  Bare\n  Matrix\n  Custom — /tmp/theme.toml (active)\n"
+            set.custom_path(),
+            Some(std::path::Path::new("/tmp/theme.toml"))
         );
-        // An invalid file: the (invalid) note rides along.
+        assert!(!set.active_invalid());
+        // An invalid file: Custom still active, flagged.
         let set = ThemeSet::from_loaded(&load("not [valid toml"));
-        assert!(format_presets_section(&set)
-            .contains("  Custom — /tmp/theme.toml (invalid) (active)\n"));
+        assert_eq!(set.active(), PresetId::Custom);
+        assert!(set.active_invalid());
     }
 
     #[test]

@@ -49,22 +49,14 @@ it yours.
 The file is read at startup, and the viewer keeps
 watching it while it runs: edits are picked up live
 (see "Presets" below — the file is the `Custom` preset).
-To see the theme currently in effect (and where it came
-from), run:
-
-```
-gev --theme
-```
-
-`--theme` prints the effective theme listing followed
-by a `presets:` section naming the switchable looks and
-marking the active one.
-
-When no file was loaded, `--theme`'s first line says
-why: it names the path that was checked and held no
-`theme.toml` (e.g. `theme: built-in defaults
-(no theme.toml at C:\Users\ncode\.config\gev\theme.toml)`),
-or reports that no home directory could be resolved.
+Which preset is in effect announces itself in the
+footer status line whenever you switch it with the `t`
+key, and the choice is remembered across runs (see
+"Remembered choices" below). The one theme problem the
+viewer does announce is a file that does not parse at
+all: the header line gains the badge
+`  [theme: invalid, using defaults]` (see "Fallback
+rules" below).
 
 ## Format
 
@@ -153,8 +145,9 @@ group's style is painted. Two disciplines:
   group keeps its full default style, while valid
   sibling entries still apply.
 
-`gev --theme` describes a group with a background
-as `<fg> on <bg>` (followed by any modifiers).
+In the terms this document uses for an entry, a group
+with a background reads as `<fg> on <bg>` (followed by
+any modifiers).
 
 ## The `[ui]` section — viewer chrome
 
@@ -191,8 +184,7 @@ non-boolean `footer_hints`, `"default"` for `accent`)
 keeps its default while its valid siblings apply. A
 `[ui]` that is not a table at all falls back to the UI
 defaults alone — it does *not* invalidate the highlight
-theme. `gev --theme` lists the resolved `[ui]`
-values under a `ui:` heading.
+theme.
 
 ## Styling and renaming the footer hints
 
@@ -344,7 +336,7 @@ stored values win where they can:
   — and the run then persists the value it actually
   used.
 
-`--dump` and `--theme` runs neither read nor write
+`--dump` runs neither read nor write
 the state file. Deleting `state.toml` resets both
 choices to the defaults; a corrupt one is ignored
 entirely, with no badge and no fuss.
@@ -357,9 +349,7 @@ panic; every problem degrades to defaults:
 - **No file** → built-in defaults, and a template file
   is created at the checked path for next time (see
   "File location and resolution"). Nothing is shown in
-  the viewer, but `gev --theme` names the path it
-  checked (or reports that no home directory could be
-  resolved) — a theme file is never silently ignored.
+  the viewer for this case.
 - **Per-entry problems stay per-entry**: an unknown group
   name is ignored; an entry with an unknown colour name, a
   wrong-typed value (e.g. a boolean, or an integer outside
@@ -370,6 +360,4 @@ panic; every problem degrades to defaults:
   `[highlight]` is not a table) → all groups fall back to
   the defaults, and this one case *is* announced: the
   viewer's header line gains the badge
-  `  [theme: invalid, using defaults]`, and
-  `gev --theme` says so on its source line instead of
-  hiding it.
+  `  [theme: invalid, using defaults]`.

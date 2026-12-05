@@ -25,7 +25,7 @@ use crate::{fallback, highlight};
 /// pointer at `--help`) on a usage error, and embedded
 /// verbatim at the top of the help page.
 pub const USAGE: &str =
-    "usage: gev [--dump] [--compact] <file>\n       gev new [--compact] <path>\n       gev --theme";
+    "usage: gev [--dump] [--compact] <file>\n       gev new [--compact] <path>";
 
 /// Every canonical language id `rrg::detect` knows, in
 /// display order: the tree-sitter ids first (in
