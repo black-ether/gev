@@ -41,6 +41,7 @@ use rrg::model::{FileOutline, Section};
 use rrg::tier2::LazyProfiles;
 
 use crate::ai;
+use crate::ailog;
 use crate::clipboard;
 use crate::comments::CommentsData;
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
@@ -217,6 +218,34 @@ pub struct AiPanel {
     /// panel now, once per open — the panel itself
     /// always opens, so providers stay reachable).
     setup_notice_shown: bool,
+    /// Research logging (opt-in; see `crate::ailog`):
+    /// the session logger, created at the first panel
+    /// open that finds a log directory configured.
+    /// `None` — the default — changes nothing at all.
+    log: Option<Arc<ailog::AiLogger>>,
+    /// The `log_dir` from the most recent `ai.toml`
+    /// load (the `GEV_AI_LOG_DIR` env var beats it
+    /// when the logger is created).
+    log_dir_cfg: Option<String>,
+    /// The active turn's log id, while a turn runs,
+    /// and the per-turn id sequence.
+    log_turn: Option<u64>,
+    log_turn_seq: u64,
+    /// Request / retrieval counters within the
+    /// active turn.
+    log_req_seq: u64,
+    log_ret_seq: u64,
+    /// The in-flight request's dispatch instant, and
+    /// when its first streamed event reached the
+    /// panel — the app-side timings a cancellation
+    /// claim reports (the worker's own are exact; a
+    /// cancellation usually pre-empts them).
+    log_req_started: Option<Instant>,
+    log_first_event: Option<Instant>,
+    /// The active turn saw a request error / hit the
+    /// fetch cap: `turn_end` outcome inputs.
+    log_turn_error: bool,
+    log_turn_cap: bool,
 }
 
 /// The provider/model switcher dropdown's state: a
@@ -4434,7 +4463,9 @@ fn draw(frame: &mut Frame, model: &mut Model) {
 enum AiFlow {
     Streaming,
     Finished,
-    Fetch(ai::Need),
+    /// A NEED fetch, with the reply's raw NEED line
+    /// (for the research log's verbatim record).
+    Fetch(ai::Need, Option<String>),
     Again,
 }
 
@@ -4573,6 +4604,7 @@ impl Model {
             .unwrap_or(0);
         self.ai.active_provider = active;
         self.ai_apply_provider();
+        self.ai.log_dir_cfg = parsed.log_dir.clone();
         // The selection snapshot, taken once at the
         // open: it is both a fresh conversation's
         // target and the yardstick a selection-
@@ -4616,6 +4648,14 @@ impl Model {
         self.ai.open = true;
         self.ai.follow = true;
         self.ai.setup_notice_shown = false;
+        // Research logging, when configured, starts
+        // (once) here and announces itself with one
+        // transcript line per open.
+        self.ai_log_ensure();
+        if let Some(log) = &self.ai.log {
+            let dir = log.session_dir().display().to_string();
+            self.ai_notice(format!("research logging on → {dir}"));
+        }
         // The panel always opens — a missing key is a
         // notice inside it (and sends refuse), never a
         // locked door: the provider switcher must stay
@@ -4652,6 +4692,76 @@ impl Model {
         });
     }
 
+    /// Create the research logger when a log
+    /// directory is configured (the env var beats
+    /// `ai.toml`; see `crate::ailog`) and record the
+    /// session's start. Runs at panel open; once a
+    /// logger exists it is kept for the whole gev
+    /// session. With nothing configured — the default
+    /// — this is a no-op and no file is ever created.
+    fn ai_log_ensure(&mut self) {
+        if self.ai.log.is_some() {
+            return;
+        }
+        let Some(dir) = ailog::resolve_log_dir(self.ai.log_dir_cfg.as_deref()) else {
+            return;
+        };
+        let Some(logger) = ailog::AiLogger::create(&dir) else {
+            return;
+        };
+        // The keys, handed over only so the logger can
+        // scrub them out of anything it records.
+        for p in &self.ai.providers {
+            logger.add_secret(ai::resolve_provider_key(p).as_deref());
+        }
+        let cfg = self.ai.config.clone().unwrap_or_default();
+        logger.add_secret(ai::resolve_key(&cfg).as_deref());
+        logger.session_start(serde_json::json!({
+            "gev_version": env!("CARGO_PKG_VERSION"),
+            "file": {
+                "path": self.path,
+                "language": self.outline.lang,
+            },
+            "provider": cfg.provider_name,
+            "base_url": cfg.base_url,
+            "model": cfg.model,
+            "api_key_env": cfg.api_key_env,
+            "key_present": ai::resolve_key(&cfg).is_some(),
+            "system_prompt_extra": cfg.system_prompt_extra,
+            "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
+            "request_params": {
+                "stream": true,
+                "usage": { "include": true },
+                "stream_options": { "include_usage": true },
+            },
+            "soft_cap_tokens": ai::SOFT_CAP_TOKENS,
+            "max_fetch_rounds": ai::MAX_FETCH_ROUNDS,
+            "log_dir": dir.display().to_string(),
+        }));
+        self.ai.log = Some(logger);
+    }
+
+    /// Close out the active log turn (a request flow
+    /// reached its end): the outcome is the turn's
+    /// error when one was seen, else `cap_stopped`
+    /// when the fetch cap forced the final answer,
+    /// else `answered`.
+    fn ai_log_turn_finish(&mut self) {
+        let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) else {
+            return;
+        };
+        let outcome = if self.ai.log_turn_error {
+            "error"
+        } else if self.ai.log_turn_cap {
+            "cap_stopped"
+        } else {
+            "answered"
+        };
+        self.ai.log_turn_error = false;
+        self.ai.log_turn_cap = false;
+        log.turn_end(tid, outcome);
+    }
+
     /// Push a panel-level notice and stick the
     /// transcript to its bottom.
     fn ai_notice(&mut self, text: String) {
@@ -4664,6 +4774,13 @@ impl Model {
     /// without a word. The panel's config and provider
     /// state stay; only the conversation goes.
     fn clear_ai_conversation(&mut self) {
+        // A conversation dropped mid-turn closes its
+        // log turn as cancelled; the in-flight
+        // request's own end is claimed by its worker
+        // when it notices the cancellation.
+        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) {
+            log.turn_end(tid, "cancelled");
+        }
         if let Some(c) = &self.ai.cancel {
             c.store(true, Ordering::Relaxed);
         }
@@ -5118,6 +5235,36 @@ impl Model {
             return;
         }
         self.ai.cap_warned = false;
+        // The send is committed: the log turn starts
+        // here, before the first request goes out.
+        if let Some(log) = &self.ai.log {
+            self.ai.log_turn_seq += 1;
+            let tid = self.ai.log_turn_seq;
+            self.ai.log_turn = Some(tid);
+            self.ai.log_req_seq = 0;
+            self.ai.log_ret_seq = 0;
+            self.ai.log_turn_error = false;
+            self.ai.log_turn_cap = false;
+            let info = match &self.ai.target {
+                Some(t) => ailog::TargetInfo {
+                    kind: if t.selection {
+                        "selection"
+                    } else if t.gap {
+                        "gap"
+                    } else {
+                        "section"
+                    },
+                    ranges: t.ranges(),
+                    breadcrumb: t.breadcrumb.clone(),
+                },
+                None => ailog::TargetInfo {
+                    kind: "section",
+                    ranges: Vec::new(),
+                    breadcrumb: String::new(),
+                },
+            };
+            log.turn_start(tid, &question, &info);
+        }
         if let Some(last) = messages.last() {
             self.ai.history.push(last.clone());
         }
@@ -5139,9 +5286,30 @@ impl Model {
         let key = ai::resolve_key(&cfg);
         let mut messages = vec![ai::ChatMessage::system(ai::system_content(&cfg))];
         messages.extend(self.ai.history.iter().cloned());
+        // The body is built once, here: the research
+        // logger records these exact bytes and the
+        // worker sends them verbatim, so the record
+        // and the wire cannot drift apart.
+        let body = ai::request_body_bytes(&cfg, &messages);
+        let trace = match (self.ai.log.clone(), self.ai.log_turn) {
+            (Some(log), Some(tid)) => {
+                self.ai.log_req_seq += 1;
+                let rid = self.ai.log_req_seq;
+                log.add_secret(key.as_deref());
+                log.request_start(tid, rid, &body, &cfg.provider_name, &cfg.model, &cfg.base_url);
+                Some(ailog::RequestTrace {
+                    logger: log,
+                    turn_id: tid,
+                    request_id: rid,
+                })
+            }
+            _ => None,
+        };
+        self.ai.log_req_started = Some(Instant::now());
+        self.ai.log_first_event = None;
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        ai::spawn_request(cfg, key, messages, tx, cancel.clone());
+        ai::spawn_request_traced(cfg, key, body, tx, cancel.clone(), trace);
         self.ai.rx = Some(rx);
         self.ai.cancel = Some(cancel);
         self.ai.thinking_entry = None;
@@ -5608,6 +5776,7 @@ impl Model {
                     self.ai.entries.push(AiEntry::Notice(
                         "error — the request ended unexpectedly".to_string(),
                     ));
+                    self.ai.log_turn_error = true;
                     flow = AiFlow::Finished;
                     break;
                 }
@@ -5615,9 +5784,12 @@ impl Model {
         }
         match flow {
             AiFlow::Streaming => self.ai.rx = Some(rx),
-            AiFlow::Finished => self.ai.cancel = None,
+            AiFlow::Finished => {
+                self.ai.cancel = None;
+                self.ai_log_turn_finish();
+            }
             AiFlow::Again => self.ai_dispatch(),
-            AiFlow::Fetch(need) => self.ai_do_fetch(need),
+            AiFlow::Fetch(need, raw) => self.ai_do_fetch(need, raw),
         }
     }
 
@@ -5625,6 +5797,9 @@ impl Model {
     fn ai_on_event(&mut self, ev: ai::AiEvent) -> AiFlow {
         match ev {
             ai::AiEvent::Reasoning(s) => {
+                if self.ai.log_first_event.is_none() {
+                    self.ai.log_first_event = Some(Instant::now());
+                }
                 let idx = match self.ai.thinking_entry {
                     Some(i) => i,
                     None => {
@@ -5643,6 +5818,9 @@ impl Model {
                 AiFlow::Streaming
             }
             ai::AiEvent::Token(s) => {
+                if self.ai.log_first_event.is_none() {
+                    self.ai.log_first_event = Some(Instant::now());
+                }
                 let idx = match self.ai.answer_entry {
                     Some(i) => i,
                     None => {
@@ -5667,6 +5845,7 @@ impl Model {
                     .push(AiEntry::Notice(format!("error — {msg}")));
                 self.ai.thinking_entry = None;
                 self.ai.answer_entry = None;
+                self.ai.log_turn_error = true;
                 AiFlow::Finished
             }
             ai::AiEvent::Done { usage } => self.ai_finish_done(usage),
@@ -5709,9 +5888,14 @@ impl Model {
                     if let Some(i) = aidx {
                         self.ai.entries.remove(i);
                     }
-                    return AiFlow::Fetch(need);
+                    let raw = text
+                        .lines()
+                        .find(|l| l.trim_start().starts_with("NEED:"))
+                        .map(|l| l.trim().to_string());
+                    return AiFlow::Fetch(need, raw);
                 }
                 self.ai.must_answer = true;
+                self.ai.log_turn_cap = true;
                 self.ai.history.push(ai::ChatMessage::user(
                     "You have used all your fetches for this question. \
                      Answer with what you have, and say what you could not verify."
@@ -5726,9 +5910,32 @@ impl Model {
 
     /// Run one NEED fetch locally and dispatch the
     /// follow-up request with the chunk in history.
-    fn ai_do_fetch(&mut self, need: ai::Need) {
+    fn ai_do_fetch(&mut self, need: ai::Need, raw_line: Option<String>) {
         self.ai.fetch_rounds += 1;
+        let fetch_started = Instant::now();
         let fetched = self.ai_fetch(&need);
+        // The retrieval is a research-log event: the
+        // request that triggered it is the request
+        // just finished (the current per-turn count).
+        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn) {
+            self.ai.log_ret_seq += 1;
+            let (kind, argument) = match &need {
+                ai::Need::Lines(a, b) => ("lines", format!("{a}-{b}")),
+                ai::Need::Section(p) => ("section", p.clone()),
+                ai::Need::Find(t) => ("find", t.clone()),
+            };
+            log.retrieval(
+                tid,
+                self.ai.log_ret_seq,
+                self.ai.log_req_seq,
+                kind,
+                &argument,
+                raw_line.as_deref(),
+                &fetched.content,
+                fetched.line_count,
+                fetch_started.elapsed().as_millis() as u64,
+            );
+        }
         let notice = if fetched.line_count > 0 {
             format!(
                 "fetching {} · +{} lines",
@@ -5874,6 +6081,57 @@ impl Model {
     /// text yet, the pending question leaves history
     /// instead, so the wire record stays well-formed.
     fn ai_cancel(&mut self) {
+        // Research logging: the panel claims the
+        // in-flight request's end with whatever partial
+        // response has arrived (the worker, still
+        // blocked on the stream, would otherwise claim
+        // it later and less completely), and the turn
+        // closes as cancelled.
+        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) {
+            let content = self
+                .ai
+                .answer_entry
+                .and_then(|i| match self.ai.entries.get(i) {
+                    Some(AiEntry::Answer { text, .. }) => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let reasoning = self
+                .ai
+                .thinking_entry
+                .and_then(|i| match self.ai.entries.get(i) {
+                    Some(AiEntry::Thinking { text, .. }) => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let duration_ms = self
+                .ai
+                .log_req_started
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let ttft_ms = self
+                .ai
+                .log_req_started
+                .zip(self.ai.log_first_event)
+                .map(|(a, b)| b.duration_since(a).as_millis() as u64);
+            log.request_end(ailog::RequestEnd {
+                turn_id: tid,
+                request_id: self.ai.log_req_seq,
+                outcome: "cancelled",
+                status: None,
+                duration_ms,
+                time_to_first_token_ms: ttft_ms,
+                usage: None,
+                error: None,
+                response: Some(ailog::ResponseData {
+                    content,
+                    reasoning,
+                    need_line: None,
+                    partial: true,
+                }),
+            });
+            log.turn_end(tid, "cancelled");
+        }
         if let Some(c) = &self.ai.cancel {
             c.store(true, Ordering::Relaxed);
         }
@@ -9931,6 +10189,367 @@ mod tests {
         assert!(m.ai.streaming(), "the second Enter sent");
         ai_wait_idle(&mut m);
         assert_eq!(ai_answers(&m), vec!["Big answer.".to_string()]);
+    }
+
+    /// `ai_stub`, but every request body the stub
+    /// receives is recorded (in order) for the
+    /// observability tests to compare against the
+    /// logged payload sidecars.
+    fn ai_stub_recording(
+        responses: Vec<String>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+        use std::io::{Read, Write};
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for resp in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut body_at = None;
+                while body_at.is_none() {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                body_at = Some(p + 4);
+                            }
+                        }
+                    }
+                }
+                if let Some(at) = body_at {
+                    let head = String::from_utf8_lossy(&buf[..at]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < at + len {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    seen.lock().unwrap().push(buf[at..at + len].to_vec());
+                }
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), bodies)
+    }
+
+    /// An SSE response from raw `data:` payloads (for
+    /// responses carrying reasoning and usage chunks,
+    /// which `ai_sse` does not build).
+    fn ai_sse_events(events: &[&str]) -> String {
+        let mut body = String::new();
+        for e in events {
+            body.push_str(&format!("data: {e}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// A temp HOME whose ai.toml points at `base_url`
+    /// (keyless), for the logging tests: the panel is
+    /// opened through the real `a` path so the config
+    /// (and the logger) resolve exactly as in use.
+    /// Returns (home, log_dir); the caller holds
+    /// HOME_LOCK and restores the env.
+    fn ai_log_home(base_url: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "gev-ailog-{}-{}",
+            std::process::id(),
+            ailog::new_session_id()
+        ));
+        let cfg_dir = dir.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("ai.toml"),
+            format!("base_url = \"{base_url}\"\napi_key_env = \"\"\nmodel = \"stub/model\"\n"),
+        )
+        .unwrap();
+        let log_dir = dir.join("logs");
+        (dir, log_dir)
+    }
+
+    fn read_log_events(session_dir: &std::path::Path) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn only_session_dir(log_dir: &std::path::Path) -> PathBuf {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(log_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "one session directory: {entries:?}");
+        entries.remove(0)
+    }
+
+    #[test]
+    fn ai_logging_records_a_need_round_verbatim() {
+        let usage1 = serde_json::json!({
+            "prompt_tokens": 100, "completion_tokens": 5, "cost": 0.001,
+            "prompt_tokens_details": {"cached_tokens": 40},
+            "completion_tokens_details": {"reasoning_tokens": 3}
+        });
+        let usage2 = serde_json::json!({
+            "prompt_tokens": 150, "completion_tokens": 10, "cost": 0.002,
+            "prompt_tokens_details": {"cached_tokens": 50}
+        });
+        let (url, bodies) = ai_stub_recording(vec![
+            ai_sse_events(&[
+                r#"{"choices":[{"delta":{"reasoning":"checking"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"NEED: lines 1-2"}}]}"#,
+                &format!(r#"{{"choices":[],"usage":{usage1}}}"#),
+            ]),
+            ai_sse_events(&[
+                r#"{"choices":[{"delta":{"content":"Fetched answer."}}]}"#,
+                &format!(r#"{{"choices":[],"usage":{usage2}}}"#),
+            ]),
+        ]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let (home, log_dir) = ai_log_home(&url);
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("GEV_AI_LOG_DIR", &log_dir);
+        let mut m = two_root_model();
+        press(&mut m, KeyCode::Char('a'));
+        // The logger exists now; the env has done its
+        // job (restoring early keeps a panicking test
+        // from leaking it into others).
+        match &old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("GEV_AI_LOG_DIR");
+        assert!(m.ai.log.is_some(), "logging configured → logger created");
+        assert!(
+            ai_notices(&m)
+                .iter()
+                .any(|n| n.starts_with("research logging on → ")),
+            "the open announced logging: {:?}",
+            ai_notices(&m)
+        );
+        m.ai.input = "What does a do?".to_string();
+        m.ai.input_cursor = m.ai.input.chars().count();
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(ai_answers(&m), vec!["Fetched answer.".to_string()]);
+
+        let session = only_session_dir(&log_dir);
+        let events = read_log_events(&session);
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "session_start",
+                "turn_start",
+                "request_start",
+                "request_end",
+                "retrieval",
+                "request_start",
+                "request_end",
+                "turn_end"
+            ],
+            "the NEED round is fully recorded, in order"
+        );
+        // session_start: effective config, no key.
+        let start = &events[0];
+        assert_eq!(start["provider"], "default");
+        assert_eq!(start["model"], "stub/model");
+        assert_eq!(start["key_present"], false);
+        assert_eq!(start["file"]["language"], "rust");
+        // turn_start: the original question, the target.
+        assert_eq!(events[1]["question"], "What does a do?");
+        assert_eq!(events[1]["target"]["kind"], "section");
+        // The logged request bodies are byte-identical
+        // to what the stub received.
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "two API requests");
+        for (i, rid) in [(0, 1), (1, 2)] {
+            let sidecar =
+                std::fs::read(session.join(format!("payloads/t1-r{rid}-request.json"))).unwrap();
+            assert_eq!(sidecar, bodies[i], "request {rid} sidecar == wire bytes");
+            let ev = &events[2 + i * 3];
+            assert_eq!(ev["bytes"], bodies[i].len());
+            assert_eq!(ev["sha256"], ailog::sha256_hex(&bodies[i]));
+        }
+        // request_end: status, timings, verbatim usage.
+        let end1 = &events[3];
+        assert_eq!(end1["outcome"], "completed");
+        assert_eq!(end1["status"], 200);
+        assert!(end1["duration_ms"].is_number());
+        assert!(end1["time_to_first_token_ms"].is_number());
+        assert_eq!(end1["usage"], usage1, "usage recorded verbatim");
+        // The NEED response sidecar: full reply +
+        // reasoning + the raw NEED line.
+        let resp1: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(session.join("payloads/t1-r1-response.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp1["content"], "NEED: lines 1-2");
+        assert_eq!(resp1["reasoning"], "checking");
+        assert_eq!(resp1["need"], "NEED: lines 1-2");
+        // The retrieval: the sidecar is exactly the
+        // text appended to the conversation.
+        let ret = &events[4];
+        assert_eq!(ret["need"]["kind"], "lines");
+        assert_eq!(ret["need"]["argument"], "1-2");
+        assert_eq!(ret["need"]["raw"], "NEED: lines 1-2");
+        assert_eq!(ret["request_id"], 1);
+        assert_eq!(ret["lines"], 2);
+        let fetched = std::fs::read_to_string(session.join("payloads/t1-ret1-result.txt")).unwrap();
+        assert_eq!(fetched, m.ai.history[2].content, "retrieval sidecar == appended text");
+        // turn_end aggregates equal the sums of the
+        // two requests' usage.
+        let turn = &events[7];
+        assert_eq!(turn["outcome"], "answered");
+        assert_eq!(turn["requests"], 2);
+        assert_eq!(turn["need_rounds"], 1);
+        assert_eq!(turn["usage"]["input_tokens"], 250);
+        assert_eq!(turn["usage"]["output_tokens"], 15);
+        assert_eq!(turn["usage"]["cache_read_tokens"], 90);
+        assert_eq!(turn["usage"]["reasoning_tokens"], 3);
+        assert!((turn["usage"]["cost"].as_f64().unwrap() - 0.003).abs() < 1e-9);
+        assert_eq!(turn["fetched_lines"], 2);
+        // session_end lands when the model (and its
+        // logger) is dropped.
+        drop(m);
+        let events = read_log_events(&session);
+        let last = events.last().unwrap();
+        assert_eq!(last["kind"], "session_end");
+        assert_eq!(last["turns"], 1);
+        assert_eq!(last["requests"], 2);
+        assert_eq!(last["log_errors"], 0);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn ai_logging_off_by_default_creates_nothing() {
+        let url = ai_stub(vec![ai_sse(&["Plain answer."])]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let (home, _log_dir) = ai_log_home(&url);
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("GEV_AI_LOG_DIR");
+        let mut m = two_root_model();
+        press(&mut m, KeyCode::Char('a'));
+        match &old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(m.ai.log.is_none(), "no log config → no logger");
+        assert!(
+            !ai_notices(&m).iter().any(|n| n.contains("research logging")),
+            "no logging notice: {:?}",
+            ai_notices(&m)
+        );
+        m.ai.input = "What does a do?".to_string();
+        m.ai.input_cursor = m.ai.input.chars().count();
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(ai_answers(&m), vec!["Plain answer.".to_string()]);
+        // Nothing but the config directory exists in
+        // the temp HOME: no session dirs anywhere.
+        let names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [".config".to_string()]);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn ai_logging_records_a_cancelled_turn() {
+        use std::io::{Read, Write};
+        // A slow drip: one token, a long pause, then
+        // the rest — cancelling mid-stream is the
+        // point.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            stream
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n")
+                .unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let _ = stream.write_all(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\ndata: [DONE]\n\n",
+            );
+            let _ = stream.flush();
+        });
+        let url = format!("http://{addr}/v1");
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let (home, log_dir) = ai_log_home(&url);
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("GEV_AI_LOG_DIR", &log_dir);
+        let mut m = two_root_model();
+        press(&mut m, KeyCode::Char('a'));
+        match &old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("GEV_AI_LOG_DIR");
+        assert!(m.ai.log.is_some());
+        m.ai.input = "Slow question?".to_string();
+        m.ai.input_cursor = m.ai.input.chars().count();
+        press(&mut m, KeyCode::Enter);
+        // Wait for the first token to land in the
+        // transcript, then cancel with Esc.
+        for _ in 0..500 {
+            m.poll_ai_events();
+            if ai_answers(&m).iter().any(|a| a.contains("one")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(m.ai.streaming(), "the drip is still streaming");
+        press(&mut m, KeyCode::Esc);
+        assert!(!m.ai.streaming(), "Esc cancelled the request");
+        let session = only_session_dir(&log_dir);
+        let events = read_log_events(&session);
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            ["session_start", "turn_start", "request_start", "request_end", "turn_end"],
+            "a cancelled turn still closes its records"
+        );
+        assert_eq!(events[3]["outcome"], "cancelled");
+        assert!(events[3]["time_to_first_token_ms"].is_number());
+        assert_eq!(events[4]["outcome"], "cancelled");
+        let resp: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(session.join("payloads/t1-r1-response.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp["partial"], true, "the partial response is marked");
+        assert_eq!(resp["content"], "one", "what arrived is what is recorded");
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]
