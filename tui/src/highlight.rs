@@ -267,6 +267,15 @@ fn query_source(lang: &str) -> Option<Cow<'static, str>> {
     Some(q)
 }
 
+/// True when a highlights query exists for this language
+/// id — the colour-side companion to
+/// `rrg::tier1::has_grammar` (the two currently name the
+/// same 24 ids; the help page's language list intersects
+/// them, and its tests pin that they agree).
+pub fn supports(lang: &str) -> bool {
+    query_source(lang).is_some()
+}
+
 /// Highlight one file: parse `lines` (the viewer's normalized
 /// source lines, joined with `\n`) with the grammar for
 /// `lang` and run its highlights query. `None` when the

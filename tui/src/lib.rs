@@ -11,6 +11,7 @@ pub mod app;
 pub mod clipboard;
 pub mod edit;
 pub mod fallback;
+pub mod help;
 pub mod highlight;
 pub mod model;
 pub mod outline;

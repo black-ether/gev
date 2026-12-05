@@ -26,6 +26,9 @@
 //!                           theme (and where it came from),
 //!                           plus the theme preset list, and
 //!                           exit; see `docs/tui/THEME.md`
+//!   gev --help         print the full help page (usage,
+//!                           key bindings, config files,
+//!                           supported languages) and exit
 
 use std::io;
 use std::process::ExitCode;
@@ -33,15 +36,16 @@ use std::process::ExitCode;
 use crossterm::ExecutableCommand as _;
 
 use gev::app::{self, Model};
+use gev::help;
 use gev::outline::{self, LoadError};
 use gev::state;
 use gev::theme;
 
-const USAGE: &str = "usage: gev [--dump] [--compact] <file>\n       gev new [--compact] <path>\n       gev --theme";
-
 /// What the command line asked for, after parsing.
 #[derive(Debug, PartialEq)]
 enum Parsed {
+    /// `--help` (or `-h`) alone: print the help page and exit.
+    Help,
     /// `--theme` alone: print the effective theme and exit.
     Theme,
     /// Open an existing file (view, or `--dump`).
@@ -69,6 +73,14 @@ enum Parsed {
 /// is no outline to dump for a file that does not exist
 /// yet) or `--theme` is a usage error rather than a guess.
 fn parse_args(args: &[String]) -> Result<Parsed, ()> {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        // Print the full help page and exit, without
+        // opening a file. Like `--theme`, the help route
+        // is the sole-argument form only: combined with
+        // anything else the token is just an extra token
+        // and the invocation is a usage error, as before.
+        return Ok(Parsed::Help);
+    }
     if args.len() == 1 && args[0] == "--theme" {
         // Print the effective theme and exit, without
         // opening a file.
@@ -123,10 +135,17 @@ fn main() -> ExitCode {
     let parsed = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(()) => {
-            eprintln!("{USAGE}");
+            eprintln!(
+                "{}\ntry gev --help for the full help page",
+                help::USAGE
+            );
             return ExitCode::from(2);
         }
     };
+    if parsed == Parsed::Help {
+        print!("{}", help::help_text());
+        return ExitCode::SUCCESS;
+    }
     if parsed == Parsed::Theme {
         let loaded = theme::load();
         let set = theme::ThemeSet::from_loaded(&loaded);
@@ -144,7 +163,7 @@ fn main() -> ExitCode {
     let (path, dump, compact) = match &parsed {
         Parsed::Open { path, dump, compact } => (path.clone(), *dump, *compact),
         Parsed::New { path, compact } => (path.clone(), false, *compact),
-        Parsed::Theme => unreachable!("handled above"),
+        Parsed::Theme | Parsed::Help => unreachable!("handled above"),
     };
     let mut model = if route(&parsed) == Route::Create {
         // Step 2: an absent path under `new` starts a create
@@ -248,6 +267,18 @@ mod tests {
     #[test]
     fn theme_alone_is_the_theme_route() {
         assert_eq!(parse_args(&args(&["--theme"])), Ok(Parsed::Theme));
+    }
+
+    #[test]
+    fn help_alone_is_the_help_route() {
+        assert_eq!(parse_args(&args(&["--help"])), Ok(Parsed::Help));
+        assert_eq!(parse_args(&args(&["-h"])), Ok(Parsed::Help));
+        // Only alone: combined with anything else, the
+        // token is an extra token and the invocation is a
+        // usage error, exactly like a second path.
+        assert_eq!(parse_args(&args(&["--help", "a.rs"])), Err(()));
+        assert_eq!(parse_args(&args(&["a.rs", "--help"])), Err(()));
+        assert_eq!(parse_args(&args(&["-h", "a.rs"])), Err(()));
     }
 
     #[test]
