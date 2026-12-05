@@ -343,6 +343,33 @@ an incremental rebuild after a small change takes ~18 s. Outlining
 the whole eval corpus (2,794 files) takes ~6 s (5.7–7.0 s over
 three runs, P6); a single 8,829-line C file takes ~100 ms.
 
+## gev — the viewer
+
+`gev` (in `tui/`) is the companion terminal viewer for the same
+outlines: `gev <file>` renders the folded outline inline, `gev new
+<path>` starts a new file, and `gev --help` prints the full key
+reference. View-mode keys: arrows move and fold, Enter edits the
+section in place (Ctrl+S saves, byte-preserving outside the
+section), `c` toggles compact mode, `t` cycles theme presets,
+`m` switches to the comments view, `q` quits.
+
+The comments view shows the file's logical structure instead of
+its physical one: comment section candidates extracted by the
+library's comment module (`src/extract/`), gated by its
+statistics — a language with no comment profile, or a file with
+fewer than three comment sections, gets a notice instead of a
+view (pressing `m` again forces it). Sections are nested by a
+combined rule: the physical section containing a comment is the
+primary key, indentation decides within one container (a
+one-column difference is alignment noise, not a level), and
+numbered title labels (`1.`, `1.2`, …) override indentation.
+The view is read-only; editing stays in the structure view.
+
+Configuration lives in `~/.config/gev/`: `theme.toml` (themes,
+footer hints, presets) and `state.toml` (the viewer's remembered
+preset, compact and comments-view choices). Both are documented
+in `docs/tui/THEME.md`.
+
 ## Project history
 
 P4 made the generic tier fully iterative (10,000-level indentation

@@ -214,8 +214,8 @@ fold = ""
   default, per the usual per-entry fallback.
 - `[ui.hint_labels]` maps a hint id to its replacement
   label text. The ids are `fold`, `edit`, `save`,
-  `compact`, `theme`, `quit` (view mode) and `save`,
-  `discard`, `copy`, `cut` (edit mode). An empty string
+  `compact`, `theme`, `comments`, `quit` (view mode) and
+  `save`, `discard`, `copy`, `cut` (edit mode). An empty string
   hides that hint's label — the key still shows.
   Unknown ids and non-string values are ignored.
 - Only the label is adjustable. The key segment always
@@ -311,11 +311,12 @@ and editing it is harmless):
 ```toml
 preset = "Matrix"
 compact = true
+comments = true
 ```
 
-It records the two choices you make while viewing:
-the active theme preset (the `t` key) and compact mode
-(the `c` key). The write is immediate — every change
+It records the three choices you make while viewing:
+the active theme preset (the `t` key), compact mode
+(the `c` key) and the comments view (the `m` key). The write is immediate — every change
 is saved as it happens, so even a killed terminal
 leaves the file current — and best-effort: a state
 file that cannot be written never interrupts viewing,
@@ -329,16 +330,22 @@ stored values win where they can:
   counts only when a theme file exists. Otherwise the
   ordinary startup rule above applies (file → Custom,
   no file → Default). An unknown name in the file is
-  ignored, and a file stating only one of the two
-  fields applies that field and defaults the other.
+  ignored, and a file stating only some of the fields
+  applies those fields and defaults the others.
 - *Compact:* the stored value applies, except that an
   explicit `--compact` flag overrides it for that run
   — and the run then persists the value it actually
   used.
+- *Comments:* the stored value applies only when the
+  opened file can actually show a comments view — its
+  language has a comment profile and it has at least
+  three comment sections. Otherwise the run starts in
+  the structure view and the stored value is left as it
+  is, so it can still apply to the next file.
 
 `--dump` runs neither read nor write
-the state file. Deleting `state.toml` resets both
-choices to the defaults; a corrupt one is ignored
+the state file. Deleting `state.toml` resets every
+choice to the defaults; a corrupt one is ignored
 entirely, with no badge and no fuss.
 
 ## Fallback rules

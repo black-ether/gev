@@ -49,10 +49,15 @@ final frame stays in your scrollback when you quit.
   Ctrl+S saves in place, byte-preserving outside the section.
   `gev new <path>` starts a new file the same way (it is created on
   disk at the first save).
+- **Comments** — press `m` to flip the same file to its comment
+  structure: section banners and doc comments as a foldable
+  outline of their own, nested by the code they sit in. If a
+  file has barely any comments, gev says so instead of showing
+  an empty view.
 - **View** — themes: six presets (Default, Midnight, Contrast,
   Bare, Matrix, Custom) cycled live with the `t` key, or your own
   theme file at `~/.config/gev/theme.toml`. gev remembers your
-  preset and compact-mode choice between runs.
+  preset, compact-mode and comments-view choices between runs.
 
 ![gev showing a folded outline in the Midnight theme preset](docs/images/gev-midnight.png)
 
