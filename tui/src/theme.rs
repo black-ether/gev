@@ -292,6 +292,16 @@ impl PresetId {
         }
     }
 
+    /// The preset named `name` (the inverse of `name`),
+    /// or `None` when the name is not a preset. Used by
+    /// the persisted state file (see `crate::state`),
+    /// whose `preset` field is written with `name`'s
+    /// spelling — an unknown name there is ignored, never
+    /// an error.
+    pub fn from_name(name: &str) -> Option<PresetId> {
+        PresetId::ORDER.iter().copied().find(|p| p.name() == name)
+    }
+
     /// The `t` key's cycle order.
     pub const ORDER: [PresetId; 6] = [
         PresetId::Default,
@@ -437,7 +447,9 @@ fn bare_theme() -> Theme {
 /// Startup selection (from `from_loaded`): `Custom` when
 /// a theme file was there at startup — valid or not, so
 /// the invalid-file badge behaviour is unchanged — and
-/// `Default` otherwise.
+/// `Default` otherwise. A preset remembered from the
+/// last run (see `crate::state`) may then replace that
+/// selection through `try_set_active`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeSet {
     active: PresetId,
@@ -511,6 +523,21 @@ impl ThemeSet {
     /// invalid, and only while it is active.
     pub fn active_invalid(&self) -> bool {
         self.active == PresetId::Custom && self.custom_invalid
+    }
+
+    /// Set the active preset directly — the persisted
+    /// state restore at startup (see `crate::state`).
+    /// `Custom` applies only when a theme file is
+    /// available: without one it is not in the cycle, so
+    /// a stored `Custom` falls back to whatever startup
+    /// selected. Returns whether the preset is the active
+    /// one after the call.
+    pub fn try_set_active(&mut self, preset: PresetId) -> bool {
+        if preset == PresetId::Custom && !self.custom_available {
+            return false;
+        }
+        self.active = preset;
+        true
     }
 
     /// Advance to the next preset in `PresetId::ORDER`,
@@ -650,6 +677,22 @@ fn theme_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// theme file invisible.
 pub fn theme_path() -> Option<PathBuf> {
     theme_path_with(&|name| std::env::var_os(name))
+}
+
+/// The persisted viewer-state file's path under a given
+/// environment lookup: `<home>/.config/gev/state.toml` —
+/// beside the theme file, under the same home resolution.
+fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    home_dir_with(get).map(|home| home.join(".config").join("gev").join("state.toml"))
+}
+
+/// The persisted viewer-state file's path (see
+/// `crate::state`): `<home>/.config/gev/state.toml`, or
+/// `None` when no home directory resolves (then nothing
+/// is persisted and every run starts by the ordinary
+/// rules).
+pub fn state_path() -> Option<PathBuf> {
+    state_path_with(&|name| std::env::var_os(name))
 }
 
 /// Load the theme from its default location. A missing
@@ -1641,6 +1684,57 @@ mod tests {
         // Half of the HOMEDRIVE/HOMEPATH pair is not enough.
         let env = fake_env(&[("HOMEDRIVE", "C:")]);
         assert_eq!(home_dir_with(&env), None);
+    }
+
+    #[test]
+    fn state_path_resolves_beside_the_theme_file() {
+        // Same home resolution as the theme file, same
+        // directory — only the file name differs.
+        let env = fake_env(&[("HOME", "/home/jo")]);
+        assert_eq!(
+            state_path_with(&env),
+            Some(PathBuf::from("/home/jo/.config/gev/state.toml"))
+        );
+        let env = fake_env(&[("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(
+            state_path_with(&env),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/state.toml"))
+        );
+        let env = fake_env(&[]);
+        assert_eq!(state_path_with(&env), None);
+    }
+
+    #[test]
+    fn preset_from_name_round_trips_every_preset() {
+        for preset in PresetId::ORDER {
+            assert_eq!(PresetId::from_name(preset.name()), Some(preset));
+        }
+        assert_eq!(PresetId::from_name("Nope"), None);
+        assert_eq!(PresetId::from_name("matrix"), None);
+        assert_eq!(PresetId::from_name(""), None);
+    }
+
+    #[test]
+    fn try_set_active_respects_custom_availability() {
+        // No theme file: Custom is not in the cycle, so a
+        // stored Custom cannot apply — the startup
+        // selection (Default) stands. Built-ins apply.
+        let mut set = ThemeSet::from_loaded(&LoadedTheme::built_in());
+        assert!(!set.custom_available());
+        assert!(!set.try_set_active(PresetId::Custom));
+        assert_eq!(set.active(), PresetId::Default);
+        assert!(set.try_set_active(PresetId::Matrix));
+        assert_eq!(set.active(), PresetId::Matrix);
+        // With a file, Custom applies like any preset.
+        let loaded = load_from_str(
+            "[highlight]\nkeyword = \"green\"\n",
+            Some(PathBuf::from("/tmp/theme.toml")),
+        );
+        let mut set = ThemeSet::from_loaded(&loaded);
+        assert!(set.custom_available());
+        assert!(set.try_set_active(PresetId::Default));
+        assert!(set.try_set_active(PresetId::Custom));
+        assert_eq!(set.active(), PresetId::Custom);
     }
 
     #[test]

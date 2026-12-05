@@ -34,6 +34,7 @@ use crossterm::ExecutableCommand as _;
 
 use gev::app::{self, Model};
 use gev::outline::{self, LoadError};
+use gev::state;
 use gev::theme;
 
 const USAGE: &str = "usage: gev [--dump] [--compact] <file>\n       gev new [--compact] <path>\n       gev --theme";
@@ -145,7 +146,7 @@ fn main() -> ExitCode {
         Parsed::New { path, compact } => (path.clone(), false, *compact),
         Parsed::Theme => unreachable!("handled above"),
     };
-    let model = if route(&parsed) == Route::Create {
+    let mut model = if route(&parsed) == Route::Create {
         // Step 2: an absent path under `new` starts a create
         // session — edit mode on an empty buffer, nothing
         // written to disk until a save exists (Stage 2).
@@ -175,6 +176,15 @@ fn main() -> ExitCode {
         }
         model
     };
+    // Only interactive runs reach this point — `--theme`
+    // returned above and `--dump` returned inside the
+    // construction — so only they restore the last run's
+    // theme preset and compact choice from the state file
+    // and persist changes to them as they happen (see
+    // `gev::state`). Dump output stays purely a function
+    // of its flags: it neither reads nor writes state.
+    let stored = state::load();
+    model.attach_state(state::path(), stored, compact);
     match app::run(model) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

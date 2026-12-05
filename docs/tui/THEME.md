@@ -258,8 +258,10 @@ switches between them live: press **`t`** in view mode
 to cycle to the next preset. The look swaps and redraws
 immediately, and the status line names the preset landed
 on (`theme: Midnight`). In edit mode `t` just types the
-letter — there is no switching while editing. Nothing is
-persisted: each run starts fresh on the startup preset.
+letter — there is no switching while editing. The
+preset you land on is remembered across runs (see
+"Remembered choices — `state.toml`" below); switching
+itself never touches the theme file.
 
 The cycle order is **Default → Midnight → Contrast →
 Bare → Matrix → Custom** (and back to Default):
@@ -275,7 +277,9 @@ Bare → Matrix → Custom** (and back to Default):
 
 **Startup rule.** If a theme file exists at startup
 (valid or not), the run starts on **Custom**; otherwise
-it starts on **Default**. A file the viewer itself
+it starts on **Default**. (A preset remembered in
+`state.toml` takes precedence over this rule — see the
+next section.) A file the viewer itself
 just created from the template does not count as
 existing for this rule — that first run starts on
 **Default**, and the template joins the cycle through
@@ -304,6 +308,46 @@ and re-resolves it into the Custom slot when it changes:
 - A file **appearing** where none existed at startup
   joins the cycle from then on (silently, until you
   cycle to it).
+
+## Remembered choices — `state.toml`
+
+Alongside `theme.toml`, the config directory holds a
+second file, `state.toml`, that the viewer writes
+itself — you never need to edit it (it is plain TOML,
+and editing it is harmless):
+
+```toml
+preset = "Matrix"
+compact = true
+```
+
+It records the two choices you make while viewing:
+the active theme preset (the `t` key) and compact mode
+(the `c` key). The write is immediate — every change
+is saved as it happens, so even a killed terminal
+leaves the file current — and best-effort: a state
+file that cannot be written never interrupts viewing,
+and one that cannot be read is simply ignored.
+
+**Startup precedence.** On an interactive run the
+stored values win where they can:
+
+- *Preset:* the stored preset starts the run when it
+  names a known preset that is available — `Custom`
+  counts only when a theme file exists. Otherwise the
+  ordinary startup rule above applies (file → Custom,
+  no file → Default). An unknown name in the file is
+  ignored, and a file stating only one of the two
+  fields applies that field and defaults the other.
+- *Compact:* the stored value applies, except that an
+  explicit `--compact` flag overrides it for that run
+  — and the run then persists the value it actually
+  used.
+
+`--dump` and `--theme` runs neither read nor write
+the state file. Deleting `state.toml` resets both
+choices to the defaults; a corrupt one is ignored
+entirely, with no badge and no fuss.
 
 ## Fallback rules
 

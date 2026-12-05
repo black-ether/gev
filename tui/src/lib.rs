@@ -15,4 +15,5 @@ pub mod highlight;
 pub mod model;
 pub mod outline;
 pub mod rawfile;
+pub mod state;
 pub mod theme;

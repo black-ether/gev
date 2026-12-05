@@ -43,6 +43,7 @@ use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
+use crate::state::PersistedState;
 use crate::theme::{BorderStyle, LoadedTheme, PresetId, Theme, ThemeSet};
 
 /// An in-progress edit-mode mouse drag (item 3): the
@@ -107,6 +108,17 @@ pub struct Model {
     /// `poll_theme_file`.
     theme_path: Option<PathBuf>,
     theme_sig: Option<(SystemTime, u64)>,
+    /// Persisted viewer state (see `crate::state`): the
+    /// state file's path when this run persists its
+    /// choices, and the `(preset, compact)` pair the file
+    /// is known to hold, so a write happens only when the
+    /// effective pair actually moves. `main` attaches
+    /// both for interactive runs only — `--dump` runs and
+    /// tests never attach, so they neither read nor write
+    /// state. The watcher above is unaffected: it keys on
+    /// the theme file alone, never this one.
+    state_path: Option<PathBuf>,
+    state_known: Option<(PresetId, bool)>,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// Compact mode: the root line rows (source lines that
@@ -316,6 +328,8 @@ impl Model {
             theme_set,
             theme_path,
             theme_sig,
+            state_path: None,
+            state_known: None,
             edit: None,
             clipboard_payload: None,
             live: None,
@@ -819,6 +833,80 @@ impl Model {
         self.refresh_header();
     }
 
+    /// Attach the persisted viewer state (see
+    /// `crate::state`): apply the stored choices over the
+    /// startup ones and arm write-through persistence to
+    /// `path`. `main` calls this for interactive runs
+    /// only, after construction — `--dump` runs never
+    /// reach it, so their output stays purely a function
+    /// of their flags.
+    ///
+    /// Precedence: a stored preset wins when it is
+    /// usable (a stored `Custom` with no theme file this
+    /// run falls back to the startup selection — see
+    /// `ThemeSet::try_set_active`); the stored compact
+    /// value applies unless `compact_flag` (an explicit
+    /// `--compact`) was passed, which overrides it for
+    /// this run — and a flag that displaces a stored
+    /// `false` persists the effective pair at once, like
+    /// any other change. Attaching alone writes nothing:
+    /// a run that changes nothing leaves no state file.
+    pub fn attach_state(
+        &mut self,
+        path: Option<PathBuf>,
+        stored: PersistedState,
+        compact_flag: bool,
+    ) {
+        self.state_path = path;
+        // The pair the file is known to hold — only a
+        // fully-stated file pins it; a partial file means
+        // the next change writes the whole effective pair.
+        self.state_known = match (stored.preset, stored.compact) {
+            (Some(preset), Some(compact)) => Some((preset, compact)),
+            _ => None,
+        };
+        if let Some(preset) = stored.preset {
+            let before = self.theme_set.active();
+            if self.theme_set.try_set_active(preset) && self.theme_set.active() != before {
+                self.sync_theme_from_set();
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
+        }
+        if !compact_flag {
+            if let Some(stored_compact) = stored.compact {
+                if stored_compact != self.compact {
+                    self.compact = stored_compact;
+                    self.rebuild();
+                    self.ensure_selected_visible();
+                }
+            }
+        }
+        if compact_flag && stored.compact == Some(false) {
+            self.persist_state();
+        }
+    }
+
+    /// Write the effective `(preset, compact)` pair to
+    /// the state file — when this run persists (see
+    /// `attach_state`) and the pair actually moved since
+    /// the file's known contents. Best-effort by
+    /// construction (see `crate::state`): a failed write
+    /// is swallowed and the pair still counts as known,
+    /// so a broken state path costs at most one attempt
+    /// per change, never a retry loop or a message.
+    fn persist_state(&mut self) {
+        let Some(path) = self.state_path.clone() else {
+            return;
+        };
+        let pair = (self.theme_set.active(), self.compact);
+        if self.state_known == Some(pair) {
+            return;
+        }
+        crate::state::save_to_path(&path, pair.0, pair.1);
+        self.state_known = Some(pair);
+    }
+
     /// The `t` key (view mode): cycle the theme preset —
     /// the look swaps and redraws immediately — and name
     /// the preset landed on in the status line, through
@@ -832,6 +920,7 @@ impl Model {
         self.sync_theme_from_set();
         self.rebuild();
         self.ensure_selected_visible();
+        self.persist_state();
     }
 
     /// How long the event loop may block before it must
@@ -893,6 +982,7 @@ impl Model {
             self.selected = i;
         }
         self.ensure_selected_visible();
+        self.persist_state();
     }
 
     fn expand_selected(&mut self) {
@@ -3016,6 +3106,138 @@ mod tests {
             ratatui::style::Style::default().fg(ratatui::style::Color::Green)
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A temp dir holding (once written) a state file
+    /// for the persistence tests; returns (dir, state
+    /// path).
+    fn state_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "gev-state-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        (dir, path)
+    }
+
+    #[test]
+    fn attach_with_no_stored_state_changes_and_writes_nothing() {
+        let (dir, path) = state_home("fresh");
+        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        m.attach_state(Some(path.clone()), PersistedState::default(), false);
+        // The startup rules stand, and a no-change run
+        // leaves no state file behind.
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        assert!(!m.compact);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compact_toggle_persists_and_the_next_run_restores_it() {
+        let (dir, path) = state_home("compact");
+        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        m.attach_state(Some(path.clone()), PersistedState::default(), false);
+        assert!(!path.exists(), "attaching alone writes nothing");
+        press(&mut m, KeyCode::Char('c'));
+        assert!(m.compact);
+        // Write-through: the file already holds the new
+        // pair, before any exit.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "preset = \"Default\"\ncompact = true\n"
+        );
+        // The next startup restores the stored choice.
+        let stored = crate::state::load_from_path(&path);
+        let mut m2 = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        m2.attach_state(Some(path.clone()), stored, false);
+        assert!(m2.compact);
+        assert_eq!(m2.theme_set.active(), PresetId::Default);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cycling_to_a_preset_persists_and_the_next_run_restores_it() {
+        use crate::theme::PresetId;
+        let (dir, path) = state_home("preset");
+        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        m.attach_state(Some(path.clone()), PersistedState::default(), false);
+        // Default -> Midnight -> Contrast -> Bare -> Matrix.
+        for _ in 0..4 {
+            press(&mut m, KeyCode::Char('t'));
+        }
+        assert_eq!(m.theme_set.active(), PresetId::Matrix);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "preset = \"Matrix\"\ncompact = false\n"
+        );
+        let stored = crate::state::load_from_path(&path);
+        let mut m2 = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        m2.attach_state(Some(path.clone()), stored, false);
+        assert_eq!(m2.theme_set.active(), PresetId::Matrix);
+        assert_eq!(m2.theme, PresetId::Matrix.builtin_theme().unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stored_custom_without_a_theme_file_falls_back_to_default() {
+        let (dir, path) = state_home("custom-gone");
+        // Model::new has no theme file, so Custom is not
+        // available this run: the stored Custom cannot
+        // apply and the startup selection stands. The
+        // stored compact still applies — the fields are
+        // independent.
+        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        m.attach_state(
+            Some(path.clone()),
+            PersistedState {
+                preset: Some(PresetId::Custom),
+                compact: Some(true),
+            },
+            false,
+        );
+        assert_eq!(m.theme_set.active(), PresetId::Default);
+        assert!(m.compact);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compact_flag_overrides_a_stored_false_and_persists_the_true() {
+        let (dir, path) = state_home("flag");
+        std::fs::write(&path, "preset = \"Bare\"\ncompact = false\n").unwrap();
+        // Startup as main builds it for `--compact`: the
+        // flag value is the model's initial compact.
+        let mut m = Model::with_options(
+            loaded_for("sample.rs", "fn main() {\n}\n"),
+            LoadedTheme::built_in(),
+            true,
+        );
+        let stored = crate::state::load_from_path(&path);
+        m.attach_state(Some(path.clone()), stored, true);
+        assert!(m.compact, "the flag wins over the stored false");
+        assert_eq!(m.theme_set.active(), PresetId::Bare);
+        // The effective pair was persisted at once.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "preset = \"Bare\"\ncompact = true\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_run_without_attach_never_writes_state() {
+        // Models main never attaches (dumps, tests) hold
+        // no state path: the same key presses write
+        // nothing anywhere.
+        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+        press(&mut m, KeyCode::Char('c'));
+        press(&mut m, KeyCode::Char('t'));
+        assert!(m.compact);
+        assert_eq!(m.theme_set.active(), PresetId::Midnight);
+        assert!(m.state_path.is_none());
     }
 
     #[test]
