@@ -165,6 +165,7 @@ viewer's frame and footer (the "chrome pass"):
 | `hint_label` | a style (see below) | no override | Style of the badges' label segment (the `save` part), painted over the badge style. |
 | `search_match` | a style (see below) | black on yellow | Style of find matches (the `/` search) painted over a row's syntax colours. A present entry *replaces* the default entry wholesale rather than merging with it; painted over a row, the fields it sets win and the rest of the row's style shows through. |
 | `search_current` | a style (see below) | black on orange (`#ffa500`) | Style of the *current* find match — the one the selection sits on — deliberately stronger than `search_match`. Same wholesale-entry rule. |
+| `thinking` | a style (see below) | `#9a9a9a` + italic | Style of the AI panel's thinking text (the model's reasoning, under its `▸ thinking` header). A readable mid gray by default — deliberately not the deepest dim, which proved too dark to read on real terminals; italic keeps it distinct from answer text. Same wholesale-entry rule. |
 | `hint_labels` | a `[ui.hint_labels]` table | no overrides | Replacement label text per hint id — see "Styling and renaming the footer hints" below. |
 
 With `footer_hints = false` and no status message there

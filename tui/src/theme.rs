@@ -164,6 +164,17 @@ pub struct UiTheme {
     /// orange by default), so the match the viewer last
     /// jumped to stands out from the rest.
     pub search_current: Style,
+    /// Style for the AI panel's thinking text (the
+    /// model's reasoning, under its `▸ thinking`
+    /// header): the same wholesale-entry rule as the
+    /// find styles. The built-in default is a readable
+    /// mid gray (`#9a9a9a`) with italic — deliberately
+    /// NOT the deepest dim (the first cut painted it
+    /// dark gray with the DIM modifier and it was too
+    /// dark to read on a real terminal). It stays
+    /// distinct from answer text, which is unstyled,
+    /// by colour and italic both.
+    pub thinking: Style,
 }
 
 impl UiTheme {
@@ -196,6 +207,9 @@ impl Default for UiTheme {
             search_current: Style::default()
                 .fg(Color::Black)
                 .bg(Color::Rgb(0xff, 0xa5, 0x00)),
+            thinking: Style::default()
+                .fg(Color::Rgb(0x9a, 0x9a, 0x9a))
+                .add_modifier(Modifier::ITALIC),
         }
     }
 }
@@ -796,6 +810,7 @@ chrome_background = "default"
 footer_hints = true
 search_match = { color = "black", background = "yellow" }
 search_current = { color = "black", background = "#ffa500" }
+thinking = { color = "#9a9a9a", italic = true }
 # hint_key = { color = "black", bold = true }
 # hint_label = "black"
 # [ui.hint_labels]
@@ -840,6 +855,12 @@ search_current = { color = "black", background = "#ffa500" }
 #     the fields it sets. Examples:
 #       search_match = { color = "black", background = "yellow" }
 #       search_current = { color = "black", background = "#ffa500" }
+#   thinking = a style for the AI panel's thinking
+#     text (the model's reasoning): the same entry
+#     forms, painted over the panel's plain text. The
+#     default is a readable mid gray with italic —
+#     restyle it like any other entry:
+#       thinking = { color = "#9a9a9a", italic = true }
 #   hint_key, hint_label = a style for the two segments
 #     of every footer hint badge: the key segment
 #     (e.g. "Ctrl+S") and the label segment (e.g.
@@ -1017,6 +1038,13 @@ fn parse_ui(table: &toml::value::Table) -> UiTheme {
             "search_current" => {
                 if let Some(style) = parse_entry(value) {
                     ui.search_current = style;
+                }
+            }
+            // The AI thinking style takes the same entry
+            // grammar and the same wholesale rule.
+            "thinking" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.thinking = style;
                 }
             }
             // The label renames: a table of hint id ->
@@ -2019,6 +2047,30 @@ mod tests {
         // `find` is a renameable hint id now.
         let loaded = load("[ui.hint_labels]\nfind = \"search\"\n");
         assert_eq!(loaded.theme.ui().hint_label_text("find"), Some("search"));
+    }
+
+    #[test]
+    fn thinking_style_default_is_a_readable_mid_gray() {
+        // The shipped default: #9a9a9a + italic — NOT
+        // the dark-gray + DIM painting that proved too
+        // dark to read (Jojo's hands-on report).
+        let ui = UiTheme::default();
+        assert_eq!(
+            ui.thinking,
+            Style::default()
+                .fg(Color::Rgb(0x9a, 0x9a, 0x9a))
+                .add_modifier(Modifier::ITALIC)
+        );
+        assert!(!ui.thinking.add_modifier.contains(Modifier::DIM));
+        // The entry parses like the find styles (both
+        // forms; a malformed one keeps the default).
+        let loaded = load("[ui]\nthinking = \"gray\"\n");
+        assert_eq!(
+            loaded.theme.ui().thinking,
+            Style::default().fg(Color::Gray)
+        );
+        let loaded = load("[ui]\nthinking = \"not-a-colour\"\n");
+        assert_eq!(loaded.theme.ui().thinking, UiTheme::default().thinking);
     }
 
     #[test]

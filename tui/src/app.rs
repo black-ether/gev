@@ -4790,10 +4790,12 @@ impl Model {
             .fg(ui.accent)
             .add_modifier(Modifier::BOLD);
         let muted = Style::default().fg(Color::DarkGray);
-        let thinking_head = muted.add_modifier(Modifier::ITALIC);
-        let thinking_body = Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::DIM | Modifier::ITALIC);
+        // The thinking text takes the theme's [ui]
+        // `thinking` style (its header one step bolder):
+        // a readable mid gray by default — the original
+        // dark-gray + DIM painting was too dark to read.
+        let thinking_head = ui.thinking.add_modifier(Modifier::BOLD);
+        let thinking_body = ui.thinking;
         let text_w = width.saturating_sub(2).max(1);
         let mut out: Vec<(Option<usize>, Line<'static>)> = Vec::new();
         for (idx, entry) in self.ai.entries.iter().enumerate() {
