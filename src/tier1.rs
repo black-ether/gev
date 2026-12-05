@@ -149,6 +149,7 @@ pub fn language_for(lang: &str) -> Option<Language> {
         "dart" => tree_sitter_dart::LANGUAGE,
         "elixir" => tree_sitter_elixir::LANGUAGE,
         "erlang" => tree_sitter_erlang::LANGUAGE,
+        "css" => tree_sitter_css::LANGUAGE,
         _ => return None,
     };
     Some(lang_fn.into())
@@ -312,6 +313,12 @@ struct ExtraSection {
     name_field: Option<String>,
     #[serde(default)]
     name_child_kind: Option<String>,
+    /// The node itself is the name node (its first line is the
+    /// description line). For container kinds that carry no name
+    /// child at all — CSS at-rule statements (`@media ... {`),
+    /// whose header line is the natural description.
+    #[serde(default)]
+    name_self: bool,
     #[serde(default)]
     name_arg: Option<usize>,
     #[serde(default)]
@@ -517,6 +524,17 @@ fn has_body_like(node: &Node, body_fields: &[&str]) -> bool {
 /// tree roots (which never have a name field anyway).
 fn is_excluded_kind(kind: &str) -> bool {
     if kind == "local_function_statement" {
+        return false;
+    }
+    // CSS at-rule statements are containers, not control flow:
+    // @media/@supports/@scope/@keyframes are sections in their
+    // own right (via the css override table), unlike the
+    // control-flow statements the suffix rule below exists for.
+    // These kind names occur only in the CSS grammar.
+    if matches!(
+        kind,
+        "media_statement" | "supports_statement" | "scope_statement" | "keyframes_statement"
+    ) {
         return false;
     }
     if kind.ends_with("_statement") {
@@ -965,9 +983,13 @@ fn extra_match<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str, ancestors
 }
 
 /// Name node for an extra-section rule: explicit `name_field`,
-/// first direct child of `name_child_kind`, `name_arg`-th argument,
-/// else the generic name fields.
+/// first direct child of `name_child_kind`, the node itself
+/// (`name_self`), `name_arg`-th argument, else the generic name
+/// fields.
 fn extra_name_node<'a>(node: &Node<'a>, rule: &ExtraSection, source: &str) -> Option<Node<'a>> {
+    if rule.name_self {
+        return Some(*node);
+    }
     if let Some(field) = &rule.name_field {
         if let Some(n) = node.child_by_field_name(field) {
             // Guard (decision 9): only fire when the leftmost
@@ -2510,6 +2532,7 @@ mod tests {
         ("dart", "sample.dart", "source_file", &["class_declaration", "method_declaration", "function_declaration"]),
         ("elixir", "sample.ex", "source", &["call"]),
         ("erlang", "sample.erl", "source_file", &["function_clause", "module_attribute"]),
+        ("css", "sample.css", "stylesheet", &["rule_set", "media_statement", "keyframes_statement", "keyframe_block", "declaration"]),
     ];
 
     #[test]
@@ -2586,6 +2609,33 @@ mod tests {
             check_ok(&outcome, &src);
             assert_eq!(outcome.error_region_lines, 0, "{lang}: fixture must have no error lines");
         }
+    }
+
+    #[test]
+    fn css_fixture_nests_media_keyframes_and_nested_rules() {
+        // CSS via tree-sitter-css: rules are sections, @media
+        // children nest under it (not flat siblings), @keyframes
+        // holds its from/to blocks, a nested rule nests under its
+        // parent rule, and @font-face is an at_rule section.
+        let o = outline_fixture("css", "sample.css");
+        assert!(!o.fallback, "css fixture must not fall back (reason: {:?})", o.fallback_reason);
+        assert_eq!(o.tier, Tier::Treesitter);
+        let kinds = section_kinds(&o.sections);
+        for k in ["rule", "media", "keyframes", "keyframe", "at_rule"] {
+            assert!(kinds.contains(&k.to_string()), "css {k}: {kinds:?}");
+        }
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let media = flat.iter().find(|s| s.kind == "media").expect("media section");
+        assert_eq!(media.children.len(), 1, "media holds its rule: {:?}", media.children);
+        let keyframes = flat.iter().find(|s| s.kind == "keyframes").expect("keyframes section");
+        assert_eq!(keyframes.children.len(), 2, "from + to blocks: {:?}", keyframes.children);
+        let card = flat
+            .iter()
+            .find(|s| s.kind == "rule" && s.description == ".card {")
+            .expect("card rule");
+        assert_eq!(card.children.len(), 1, "nested .title rule: {:?}", card.children);
+        check_ok(&o, &fixture("css", "sample.css"));
     }
 
     #[test]

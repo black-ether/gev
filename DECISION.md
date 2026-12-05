@@ -428,3 +428,22 @@ verified by test to compile against the TSX grammar and to paint
 JSX tags. JSX elements are not sections; they are body lines of
 the component section. Binary size delta measured at the stage
 commit (the crate already compiled both parsers).
+
+## CSS — tree-sitter-css grammar (plan option CSS-2)
+
+| Crate | Pinned version | Why |
+|---|---|---|
+| `tree-sitter-css` | 0.25.0 | CSS grammar for tier 1 + gev colour (`HIGHLIGHTS_QUERY`). Trial-built against the pinned core 0.27.2 first (scratch crate: builds clean, root kind `stylesheet`, zero ERROR nodes on an @media sample) — its dependency shape matches tree-sitter-rust's (`tree-sitter` dev-only, `tree-sitter-language ^0.1` normal). Added to both Cargo.tomls. Size: +118,064 B (rrg) / +120,696 B (gev). |
+
+Extraction is override-table data (`src/overrides.toml`): the
+grammar exposes no fields, so a rule's name is its `selectors`
+child and the at-rule statements name themselves — one new
+override field, `name_self`, covers the latter. The CSS at-rule
+kinds (`media_statement` etc.) are carved out of the
+`_statement` exclusion in `is_excluded_kind`: they are
+containers, not control flow. `.css` detection flips from
+ProfileOnly to Grammar. **`.scss`/`.less` deliberately keep
+their own ids and stay on the generic tier** (they previously
+detected as `css`; folding them into the new grammar would
+parse SCSS/LESS as plain CSS and error on `$variables`/`@mixin`).
+The ride-along decision is Jojo's and was not made.

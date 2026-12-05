@@ -260,6 +260,7 @@ fn query_source(lang: &str) -> Option<Cow<'static, str>> {
         "dart" => Cow::Borrowed(tree_sitter_dart::HIGHLIGHTS_QUERY),
         "elixir" => Cow::Borrowed(tree_sitter_elixir::HIGHLIGHTS_QUERY),
         "erlang" => Cow::Borrowed(tree_sitter_erlang::HIGHLIGHTS_QUERY),
+        "css" => Cow::Borrowed(tree_sitter_css::HIGHLIGHTS_QUERY),
         _ => return None,
     };
     Some(q)
@@ -446,6 +447,21 @@ mod tests {
         assert_eq!(h.line(1), vec![(0, 6, Group::Comment)]);
         assert_eq!(h.line(2), vec![(0, 6, Group::Comment)]);
         assert!(h.line(3).iter().any(|&(_, _, g)| g == Group::Keyword));
+    }
+
+    #[test]
+    fn css_query_paints_properties_and_tags() {
+        let h = hl("css", ".card {\n  color: red;\n}\n");
+        let spans = h.line(2);
+        assert!(
+            spans.iter().any(|&(_, _, g)| g == Group::Property),
+            "property name painted: {spans:?}"
+        );
+        let spans = h.line(1);
+        assert!(
+            spans.iter().any(|&(_, _, g)| g == Group::Property),
+            "class selector painted: {spans:?}"
+        );
     }
 
     #[test]

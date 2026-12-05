@@ -28,6 +28,9 @@
 #                     (Elixir `def`/`defmodule` calls)
 #     name_field      field holding the name node (default "name")
 #     name_child_kind first direct child of this kind is the name node
+#     name_self       the node itself is the name node (container
+#                     kinds with no name child: CSS at-rules, whose
+#                     header line is the description)
 #     name_arg        index into the `arguments` child (Elixir: the
 #                     defined name is the call's first argument)
 #     label           fixed kind label for the section
@@ -290,3 +293,54 @@ handler = "generic"
 id = "toml"
 handler = "generic"
 # `[section]` brackets are headings in the generic tier (tier 3).
+
+[[language]]
+id = "css"
+# CSS nodes carry no fields at all: a rule's name is its
+# `selectors` child, and the at-rule statements have no name
+# child — their header line names them (`name_self`). The
+# at-rule kinds are carved out of the `_statement` exclusion in
+# tier1.rs (is_excluded_kind): they are containers, not control
+# flow. Declarations are never sections (no name, no body).
+[[language.extra_section]]
+kind = "rule_set"
+name_child_kind = "selectors"
+label = "rule"
+[[language.extra_section]]
+kind = "media_statement"
+name_self = true
+label = "media"
+[[language.extra_section]]
+kind = "supports_statement"
+name_self = true
+label = "supports"
+[[language.extra_section]]
+kind = "scope_statement"
+name_self = true
+label = "scope"
+[[language.extra_section]]
+kind = "keyframes_statement"
+name_child_kind = "keyframes_name"
+label = "keyframes"
+[[language.extra_section]]
+kind = "keyframe_block"
+name_child_kind = "from"
+label = "keyframe"
+[[language.extra_section]]
+kind = "keyframe_block"
+name_child_kind = "to"
+label = "keyframe"
+[[language.extra_section]]
+kind = "keyframe_block"
+name_child_kind = "integer_value"
+label = "keyframe"
+[[language.extra_section]]
+kind = "at_rule"
+when_child_kind = ["block"]
+name_self = true
+label = "at_rule"
+# Other block-bearing at-rules (@font-face, @page, ...): the
+# specific statement kinds above win for @media/@supports/
+# @scope/@keyframes; this catches the rest, and only when a
+# block is present (a blockless at-rule is a single line or a
+# gap line, never a section).

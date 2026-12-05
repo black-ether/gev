@@ -60,12 +60,12 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "rust" | "python" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp"
         | "java" | "csharp" | "ruby" | "php" | "swift" | "kotlin" | "scala" | "haskell"
         | "lua" | "perl" | "r" | "shell" | "zig" | "dart" | "elixir" | "erlang"
-        | "clojure" => {
+        | "clojure" | "css" => {
             LangKind::Grammar
         }
-        "json" | "yaml" | "toml" | "markdown" | "sql" | "html" | "css" | "make" | "xml"
+        "json" | "yaml" | "toml" | "markdown" | "sql" | "html" | "make" | "xml"
         | "ini" | "dockerfile" | "cmake" | "text" | "julia" | "hcl" | "terraform"
-        | "protobuf" | "graphql" | "powershell" => LangKind::ProfileOnly,
+        | "protobuf" | "graphql" | "powershell" | "scss" | "less" => LangKind::ProfileOnly,
         _ => return None,
     };
     // Canonical id is the input itself (already lowercased, matches the
@@ -103,6 +103,8 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "sql" => "sql",
         "html" => "html",
         "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
         "make" => "make",
         "xml" => "xml",
         "ini" => "ini",
@@ -170,7 +172,15 @@ fn from_extension(ext: &str) -> Option<Detected> {
         "md" | "markdown" => ("markdown", LangKind::ProfileOnly),
         "sql" => ("sql", LangKind::ProfileOnly),
         "html" | "htm" => ("html", LangKind::ProfileOnly),
-        "css" | "scss" | "less" => ("css", LangKind::ProfileOnly),
+        "css" => ("css", LangKind::Grammar),
+        // Deliberate (2026-12-05): `.scss`/`.less` keep their own
+        // ids and stay on the generic tier. They used to detect as
+        // `css`; now that `css` links a grammar, folding them into
+        // it would silently parse SCSS/LESS with a plain-CSS
+        // grammar (error regions on `$variables`/`@mixin`). The
+        // ride-along is Jojo's decision, not made yet.
+        "scss" => ("scss", LangKind::ProfileOnly),
+        "less" => ("less", LangKind::ProfileOnly),
         "mk" | "mak" => ("make", LangKind::ProfileOnly),
         "xml" => ("xml", LangKind::ProfileOnly),
         "ini" | "cfg" | "conf" => ("ini", LangKind::ProfileOnly),
@@ -344,7 +354,9 @@ mod tests {
             ("a.md", "markdown", LangKind::ProfileOnly),
             ("a.sql", "sql", LangKind::ProfileOnly),
             ("a.html", "html", LangKind::ProfileOnly),
-            ("a.css", "css", LangKind::ProfileOnly),
+            ("a.css", "css", LangKind::Grammar),
+            ("a.scss", "scss", LangKind::ProfileOnly),
+            ("a.less", "less", LangKind::ProfileOnly),
             ("a.txt", "text", LangKind::ProfileOnly),
             ("a.jl", "julia", LangKind::ProfileOnly),
             ("a.tf", "hcl", LangKind::ProfileOnly),
@@ -415,6 +427,10 @@ mod tests {
         // resolve to the profile tier; unknown stays generic.
         assert_eq!(detect("a.rs").tier, Tier::Treesitter);
         assert_eq!(detect("a.tsx").tier, Tier::Treesitter);
+        assert_eq!(detect("a.css").tier, Tier::Treesitter);
+        // scss/less deliberately stay generic (see from_extension).
+        assert_eq!(detect("a.scss").tier, Tier::Generic);
+        assert_eq!(detect("a.less").tier, Tier::Generic);
         assert_eq!(from_name("tsx").lang, "tsx");
         assert_eq!(from_name("tsx").kind, LangKind::Grammar);
         assert_eq!(detect("a.pl").tier, Tier::Profile);
