@@ -29,6 +29,21 @@ unicode-width = "=0.2.3"
 # crate pins them (see ../Cargo.toml).
 serde = { version = "=1.0.229", features = ["derive"] }
 toml = "=1.2.3"
+# AI feature (Phase 1, see docs/tui/AI.md): the HTTP
+# client for the OpenAI-compatible chat-completions call.
+# ureq is the smallest sane HTTPS route (blocking, no
+# async runtime — requests run on a worker thread); the
+# rustls feature keeps the TLS stack in Rust (ring
+# provider). Stage 0 measured the cost before this was
+# committed: +20 crates in the tree (207 → 227 unique)
+# and +2,990,800 bytes on the release binary
+# (44,895,400 → 47,886,200, ~+2.9 MB) — inside the
+# ~3 MB budget the trial set.
+# serde_json builds the request bodies and parses the
+# SSE chunks; it is pinned to the same version the `rrg`
+# crate pins.
+ureq = { version = "=3.1.4", features = ["rustls", "json"] }
+serde_json = "=1.0.154"
 # Fallback highlighting for the languages with no tree-sitter
 # grammar (PowerShell / Julia / HCL): syntect, trimmed — no
 # bundled syntaxes, no bundled themes (the grammars are

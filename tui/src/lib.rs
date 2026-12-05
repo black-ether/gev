@@ -7,6 +7,7 @@
 //! formats so the collapsed view is byte-identical to the CLI's
 //! output. It modifies no `rrg` code.
 
+pub mod ai;
 pub mod app;
 pub mod clipboard;
 pub mod comments;

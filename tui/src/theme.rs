@@ -113,14 +113,14 @@ impl BorderStyle {
 /// The footer hints' ids, the names a `[ui.hint_labels]`
 /// table renames labels by. View mode shows `fold`,
 /// `edit`, `save`, `compact`, `comments`, `theme`,
-/// `find`, `quit`; edit mode shows `save`, `discard`,
-/// `copy`, `cut` (`save` is the same hint in both). The
-/// footer builds its badges from these ids (see `app`);
-/// an id not in this list is not a hint, and a
-/// `hint_labels` entry naming one is ignored.
-pub const HINT_IDS: [&str; 11] = [
-    "fold", "edit", "save", "compact", "comments", "theme", "find", "quit", "discard", "copy",
-    "cut",
+/// `find`, `ask`, `quit`; edit mode shows `save`,
+/// `discard`, `copy`, `cut` (`save` is the same hint in
+/// both). The footer builds its badges from these ids
+/// (see `app`); an id not in this list is not a hint,
+/// and a `hint_labels` entry naming one is ignored.
+pub const HINT_IDS: [&str; 12] = [
+    "fold", "edit", "save", "compact", "comments", "theme", "find", "ask", "quit", "discard",
+    "copy", "cut",
 ];
 
 /// The resolved `[ui]` chrome settings.
@@ -681,6 +681,16 @@ fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// rules).
 pub fn state_path() -> Option<PathBuf> {
     state_path_with(&|name| std::env::var_os(name))
+}
+
+/// The path of a named file in gev's config directory
+/// (`<home>/.config/gev/<name>`) under the real
+/// environment — the shared resolution the AI config
+/// (`crate::ai`) uses for `ai.toml`, so every config
+/// file follows the same home chain.
+pub fn config_file_path(name: &str) -> Option<PathBuf> {
+    home_dir_with(&|n| std::env::var_os(n))
+        .map(|home| home.join(".config").join("gev").join(name))
 }
 
 /// Load the theme from its default location. A missing
