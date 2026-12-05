@@ -32,9 +32,9 @@ use std::process::ExitCode;
 
 use crossterm::ExecutableCommand as _;
 
-use rrg_view::app::{self, Model};
-use rrg_view::outline::{self, LoadError};
-use rrg_view::theme;
+use gev::app::{self, Model};
+use gev::outline::{self, LoadError};
+use gev::theme;
 
 const USAGE: &str = "usage: rrg-view [--dump] [--compact] <file>\n       rrg-view new [--compact] <path>\n       rrg-view --theme";
 

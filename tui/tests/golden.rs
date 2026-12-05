@@ -24,9 +24,9 @@
 
 use std::path::PathBuf;
 
-use rrg_view::app::Model;
-use rrg_view::outline::process_file;
-use rrg_view::theme::LoadedTheme;
+use gev::app::Model;
+use gev::outline::process_file;
+use gev::theme::LoadedTheme;
 
 /// (display path passed to `process_file`, golden file name).
 /// The display paths are relative to the crate dir (`tui/`),

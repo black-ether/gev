@@ -25,7 +25,7 @@
 //! `#is-not? local` gate is a property predicate the engine
 //! does not evaluate).
 
-use rrg_view::highlight::highlight;
+use gev::highlight::highlight;
 
 /// Render a source's spans in the snapshot format.
 fn dump(lang: &str, src: &str) -> String {
@@ -290,9 +290,9 @@ fn all_grammar_languages_produce_captures() {
 fn comment_section_title_is_coloured_comment() {
     use std::collections::HashSet;
 
-    use rrg_view::highlight::Group;
-    use rrg_view::model::{build_tree, visible_rows_hl, RowKind};
-    use rrg_view::outline::outline_loaded;
+    use gev::highlight::Group;
+    use gev::model::{build_tree, visible_rows_hl, RowKind};
+    use gev::outline::outline_loaded;
 
     let src = "fn a() {\n}\n\n// Floating comment line one.\n// Floating comment line two.\n\nfn b() {\n}\n";
     let profiles = rrg::tier2::LazyProfiles::new(None);
