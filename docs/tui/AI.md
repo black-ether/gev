@@ -107,14 +107,26 @@ next time the panel opens.
   selection. Your terminal's own selection also still
   works — Shift+drag in Windows Terminal, for example —
   since that happens outside gev entirely.
+- **Asking about a selection:** with a selection
+  active in the outline, pressing `a` — or
+  **right-clicking inside the selection** — opens
+  this panel with the selected lines as the context
+  instead of the cursor's section (see *What the
+  model is given*). `a` is the one key that does not
+  clear the selection first; the highlight stays in
+  the outline while the panel is open, marking what
+  was sent. A right-click anywhere else does nothing.
 - Type the question in the input line at the panel's
   bottom and press Enter. An empty question asks
-  "Explain this section."
+  "Explain this section." — or "Explain these lines."
+  when the target is a selection.
 - Above the input, a muted **preview line** names
   exactly what a send would carry: the target, its line
   range, the estimated token count (a chars/4 estimate,
   always an estimate), and the destination —
   `section impl App › handle_key · lines 412–489 · ~1.2k tokens → <model> @ openrouter.ai`.
+  A selection target reads
+  `selection · lines 559–601 · 43 lines · ~1.2k tokens → <model> @ openrouter.ai`.
 - **Soft cap:** a request estimated over ~8,000 tokens
   is not sent on the first Enter — the preview line
   shows the overage and a second Enter sends anyway.
@@ -148,6 +160,30 @@ at the cursor — or, when the cursor sits on uncovered
 root lines, the contiguous gap block around them; in
 the comments view it is the comment section at the
 cursor.
+
+A **text selection in the outline overrides the
+cursor**: asking with one active (press `a`, or
+right-click inside the selection) makes the selected
+lines the target. The selection is over rendered
+rows, so it is first expanded to **whole source
+lines** — each selected row contributes its line; a
+*folded* section header contributes the section's
+**full range** (the header stands for the whole
+section), an expanded header only its own line.
+Overlapping or touching ranges merge; if disjoint
+ranges remain, each is sent as its own fenced block
+under a `Lines a–b:` label. The target is
+**snapshotted when the panel opens** — changing or
+clearing the selection afterwards never reaches into
+the open conversation, and a fresh conversation
+re-snapshots. The outline still rides along: when
+the whole selection sits inside one section, that
+section's header takes the `>>> ` marker, and the
+`Target:` line reads e.g.
+`Target: selection, lines 559–601 (in impl App > handle_key)`;
+a selection spanning sections gets no marker and no
+container. This works the same in the comments view,
+where the rows are comment sections.
 
 The first message of a conversation contains:
 
