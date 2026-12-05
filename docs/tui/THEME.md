@@ -168,6 +168,9 @@ viewer's frame and footer (the "chrome pass"):
 | `background` | any colour, or `"default"` | unset | Background painted over the whole content area, including padded/empty cells past a line's text. `"default"` (or omitting it) leaves the terminal's own background. |
 | `chrome_background` | any colour, or `"default"` | unset | Background for the chrome itself: the border block and the footer row. Independent of `background`. |
 | `footer_hints` | `true` / `false` | `true` | Show the hint badges in the footer row (view mode: fold / edit / save / compact / theme / quit; edit mode: save / discard / copy / cut), with the `line X / Y` position indicator right-aligned on the same row. A status message (e.g. `saved`, a discard prompt, or a toggle report such as `theme: Midnight` / `compact: on`) takes the footer's left side, with the indicator still right-aligned when it fits. The toggles always report themselves this way — `c` included, whose only other visible effect is root line rows appearing or disappearing, so on a file with no root lines the status is the only sign the keypress landed. |
+| `hint_key` | a style (see below) | no override | Style of the badges' key segment (the `Ctrl+S` part), painted over the badge style. |
+| `hint_label` | a style (see below) | no override | Style of the badges' label segment (the `save` part), painted over the badge style. |
+| `hint_labels` | a `[ui.hint_labels]` table | no overrides | Replacement label text per hint id — see "Styling and renaming the footer hints" below. |
 
 With `footer_hints = false` and no status message there
 is no footer row at all — except in edit mode, where the
@@ -190,6 +193,45 @@ keeps its default while its valid siblings apply. A
 defaults alone — it does *not* invalidate the highlight
 theme. `gev --theme` lists the resolved `[ui]`
 values under a `ui:` heading.
+
+## Styling and renaming the footer hints
+
+Each footer hint badge is two segments over the badge
+base style (black on the accent colour): the **key**
+(`Ctrl+S`) and the **label** (`save`). The two segments
+can be styled separately, and the label text itself can
+be renamed, all from `[ui]`:
+
+```toml
+[ui]
+hint_key = { color = "white", bold = true }
+hint_label = "dark-gray"
+
+[ui.hint_labels]
+quit = "exit"
+fold = ""
+```
+
+- `hint_key` and `hint_label` each take the same style
+  grammar as a `[highlight]` entry — a colour on its
+  own, or a `{ color, bold, italic, background }`
+  table. The style is painted *over* the badge base:
+  only the fields it sets are overridden (a `hint_key`
+  that sets only `bold` keeps the badge's black on the
+  accent). A malformed entry keeps the no-override
+  default, per the usual per-entry fallback.
+- `[ui.hint_labels]` maps a hint id to its replacement
+  label text. The ids are `fold`, `edit`, `save`,
+  `compact`, `theme`, `quit` (view mode) and `save`,
+  `discard`, `copy`, `cut` (edit mode). An empty string
+  hides that hint's label — the key still shows.
+  Unknown ids and non-string values are ignored.
+- Only the label is adjustable. The key segment always
+  names the real binding — these settings change how
+  the hints look and read, never what the keys do.
+- With none of the three present, the badges render
+  exactly as they did before the settings existed
+  (pinned by a unit test).
 
 ## An example theme
 

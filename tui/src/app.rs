@@ -214,6 +214,30 @@ fn make_live(
     }
 }
 
+/// The view-mode footer hints: `(id, key, label)`. The
+/// id is the name a theme's `[ui.hint_labels]` table
+/// renames a label by (see `theme::HINT_IDS`); the key
+/// always names the real binding — a theme can restyle
+/// the segments and rename or hide the label, never the
+/// key. Concatenated as `" {key} {label} "` a hint is
+/// exactly the badge text the chrome pass introduced.
+const VIEW_HINTS: &[(&str, &str, &str)] = &[
+    ("fold", "←/→", "fold"),
+    ("edit", "Enter", "edit"),
+    ("save", "Ctrl+S", "save"),
+    ("compact", "c", "compact"),
+    ("theme", "t", "theme"),
+    ("quit", "q", "quit"),
+];
+
+/// The edit-mode footer hints, same shape as `VIEW_HINTS`.
+const EDIT_HINTS: &[(&str, &str, &str)] = &[
+    ("save", "Ctrl+S", "save"),
+    ("discard", "Esc", "discard"),
+    ("copy", "Ctrl+C", "copy"),
+    ("cut", "Ctrl+X", "cut"),
+];
+
 impl Model {
     pub fn new(loaded: outline::Loaded) -> Model {
         // No theme file is consulted here: the defaults
@@ -1903,24 +1927,21 @@ impl Model {
             return Line::from(spans);
         }
         if ui.footer_hints {
-            let badges: &[&str] = if self.edit.is_some() {
-                &[
-                    " Ctrl+S save ",
-                    " Esc discard ",
-                    " Ctrl+C copy ",
-                    " Ctrl+X cut ",
-                ]
+            let hints: &[(&str, &str, &str)] = if self.edit.is_some() {
+                EDIT_HINTS
             } else {
-                &[
-                    " ←/→ fold ",
-                    " Enter edit ",
-                    " Ctrl+S save ",
-                    " c compact ",
-                    " t theme ",
-                    " q quit ",
-                ]
+                VIEW_HINTS
             };
+            // Each badge is segments over one base style:
+            // the padding and the key, then the label. The
+            // theme's `hint_key` / `hint_label` styles are
+            // patched over the base for their segment —
+            // with no overrides both patches are the empty
+            // style, so every cell renders exactly as the
+            // single-span badges did.
             let badge_style = Style::default().fg(Color::Black).bg(ui.accent);
+            let key_style = badge_style.patch(ui.hint_key);
+            let label_style = badge_style.patch(ui.hint_label);
             let mut spans: Vec<Span> = Vec::new();
             let mut used = 0usize;
             // No separator spans between badges: each
@@ -1932,9 +1953,22 @@ impl Model {
             // when it cannot fit) stopped fitting at the
             // commonest width. Two spaces of the badges'
             // own padding still separate them visually.
-            for badge in badges.iter() {
-                spans.push(Span::styled(badge.to_string(), badge_style));
-                used += UnicodeWidthStr::width(*badge);
+            for &(id, key, default_label) in hints {
+                // A theme may rename the label, or hide it
+                // with an empty string; the key is never
+                // touched — it names the real binding.
+                let label = ui.hint_label_text(id).unwrap_or(default_label);
+                spans.push(Span::styled(" ", badge_style));
+                spans.push(Span::styled(key.to_string(), key_style));
+                used += 1 + UnicodeWidthStr::width(key);
+                if label.is_empty() {
+                    spans.push(Span::styled(" ", badge_style));
+                    used += 1;
+                } else {
+                    let segment = format!(" {label} ");
+                    used += UnicodeWidthStr::width(segment.as_str());
+                    spans.push(Span::styled(segment, label_style));
+                }
             }
             let indicator = self.position_indicator();
             if let Some(pad) = right_align_pad_width(used, &indicator, width) {
@@ -5165,11 +5199,15 @@ mod tests {
         }
         assert!(text.ends_with("line 1 / 7"), "indicator last: {text:?}");
         assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
-        // Badge styling: black on the accent colour.
-        let badge = &line.spans[0];
-        assert_eq!(badge.content.as_ref(), " ←/→ fold ");
-        assert_eq!(badge.style.fg, Some(Color::Black));
-        assert_eq!(badge.style.bg, Some(Color::LightBlue));
+        // Badge styling: black on the accent colour. The
+        // badge is three spans now (pad, key, label); with
+        // no segment overrides all three carry that style.
+        for (i, segment) in [" ", "←/→", " fold "].iter().enumerate() {
+            let span = &line.spans[i];
+            assert_eq!(span.content.as_ref(), *segment);
+            assert_eq!(span.style.fg, Some(Color::Black));
+            assert_eq!(span.style.bg, Some(Color::LightBlue));
+        }
         // After navigating to b's title (source line 5) the
         // indicator follows the selection.
         select_section(&mut m, &[1]);
@@ -5215,6 +5253,111 @@ mod tests {
         assert!(text.ends_with("line 2 / 2"), "create total: {text:?}");
         assert!(!target.exists());
         std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
+    }
+
+    #[test]
+    fn footer_badges_with_no_hint_overrides_render_exactly_as_before() {
+        // The chrome-pass equivalence, one level down:
+        // with no hint_key / hint_label / hint_labels in
+        // the theme, the segmented badges produce the same
+        // text as the old single-string badges, and every
+        // badge cell carries the one badge style.
+        let mut m = two_root_model();
+        let line = m.footer_line(80);
+        let text = line_text(&line);
+        let old_badges = " ←/→ fold  Enter edit  Ctrl+S save  c compact  t theme  q quit ";
+        assert!(text.starts_with(old_badges), "badge text: {text:?}");
+        assert!(text.ends_with("line 1 / 7"));
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
+        let badge_style = ratatui::style::Style::default()
+            .fg(ratatui::style::Color::Black)
+            .bg(ratatui::style::Color::LightBlue);
+        // Six badges × three spans (pad, key, label), all
+        // in the badge style; only the alignment pad and
+        // the indicator are unstyled.
+        let styled: Vec<_> = line
+            .spans
+            .iter()
+            .filter(|s| s.style.bg == Some(ratatui::style::Color::LightBlue))
+            .collect();
+        assert_eq!(styled.len(), 18);
+        assert!(styled.iter().all(|s| s.style == badge_style));
+        // A model whose theme came from an empty file
+        // (no overrides anywhere) renders the identical
+        // line, spans included.
+        let mut m2 = two_root_model();
+        m2.theme = crate::theme::load_from_str("", None).theme;
+        assert_eq!(m2.footer_line(80), line);
+    }
+
+    #[test]
+    fn footer_hint_segments_take_theme_styles_and_renamed_labels() {
+        use ratatui::style::{Color, Modifier};
+        let mut m = two_root_model();
+        m.theme = crate::theme::load_from_str(
+            "[ui]\nhint_key = { color = \"white\", bold = true }\nhint_label = \"red\"\n[ui.hint_labels]\nquit = \"exit\"\nfold = \"\"\n",
+            None,
+        )
+        .theme;
+        let line = m.footer_line(80);
+        let text = line_text(&line);
+        // The renamed label shows; the hidden one is gone
+        // (its key and padding remain).
+        assert!(text.contains(" q exit "), "renamed quit: {text:?}");
+        assert!(!text.contains("fold"), "fold label hidden: {text:?}");
+        assert!(text.contains(" ←/→ "), "fold key stays: {text:?}");
+        assert!(text.ends_with("line 1 / 7"));
+        // The key segment: white + bold over the badge's
+        // black-on-accent base (the bg survives the patch).
+        let key = line
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "Ctrl+S")
+            .expect("the save key is its own span");
+        assert_eq!(key.style.fg, Some(Color::White));
+        assert_eq!(key.style.bg, Some(Color::LightBlue));
+        assert!(key.style.add_modifier.contains(Modifier::BOLD));
+        // The label segment: red, no bold.
+        let label = line
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == " save ")
+            .expect("the save label is its own span");
+        assert_eq!(label.style.fg, Some(Color::Red));
+        assert_eq!(label.style.bg, Some(Color::LightBlue));
+        assert!(!label.style.add_modifier.contains(Modifier::BOLD));
+        // The padding keeps the unpatched badge style.
+        let pad = &line.spans[0];
+        assert_eq!(pad.content.as_ref(), " ");
+        assert_eq!(pad.style.fg, Some(Color::Black));
+    }
+
+    #[test]
+    fn footer_edit_hints_rename_by_the_same_ids() {
+        let (mut m, path) = temp_model("hintrename", TWO_ROOT_SRC);
+        m.theme = crate::theme::load_from_str(
+            "[ui.hint_labels]\ndiscard = \"drop\"\n",
+            None,
+        )
+        .theme;
+        select_section(&mut m, &[0]);
+        press(&mut m, KeyCode::Enter);
+        let text = line_text(&m.footer_line(80));
+        assert!(text.contains(" Esc drop "), "renamed discard: {text:?}");
+        assert!(!text.contains("discard"));
+        // Untouched hints keep their built-in labels.
+        assert!(text.contains(" Ctrl+C copy "));
+        std::fs::remove_file(&path).expect("temp file is cleaned up");
+    }
+
+    #[test]
+    fn footer_hint_ids_are_the_themes_known_ids() {
+        // Every id the footer can render is one the theme
+        // parser accepts in [ui.hint_labels] — the two
+        // lists cannot drift apart silently.
+        for &(id, _, _) in VIEW_HINTS.iter().chain(EDIT_HINTS.iter()) {
+            assert!(crate::theme::HINT_IDS.contains(&id), "hint id {id}");
+        }
     }
 
     #[test]

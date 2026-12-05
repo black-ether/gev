@@ -57,7 +57,11 @@
 //!
 //! The same file may carry a `[ui]` table with the chrome
 //! settings (`UiTheme`): `border`, `accent`, `background`,
-//! `chrome_background` and `footer_hints`. Its fallback is
+//! `chrome_background`, `footer_hints`, and the footer
+//! hint styling — `hint_key` / `hint_label` (styles for
+//! the two segments of every hint badge, in the
+//! `[highlight]` entry grammar) and the `[ui.hint_labels]`
+//! table (replacement label text per hint id). Its fallback is
 //! per entry like `[highlight]`'s, except that a `[ui]`
 //! that is not a table falls back to the UI defaults alone
 //! — it does not invalidate the highlight theme.
@@ -108,6 +112,17 @@ impl BorderStyle {
     }
 }
 
+/// The footer hints' ids, the names a `[ui.hint_labels]`
+/// table renames labels by. View mode shows `fold`,
+/// `edit`, `save`, `compact`, `theme`, `quit`; edit mode
+/// shows `save`, `discard`, `copy`, `cut` (`save` is the
+/// same hint in both). The footer builds its badges from
+/// these ids (see `app`); an id not in this list is not a
+/// hint, and a `hint_labels` entry naming one is ignored.
+pub const HINT_IDS: [&str; 9] = [
+    "fold", "edit", "save", "compact", "theme", "quit", "discard", "copy", "cut",
+];
+
 /// The resolved `[ui]` chrome settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiTheme {
@@ -122,6 +137,35 @@ pub struct UiTheme {
     /// terminal default.
     pub chrome_background: Option<Color>,
     pub footer_hints: bool,
+    /// Style override for the KEY segment of every footer
+    /// hint badge (the `Ctrl+S` part), painted over the
+    /// badge's own style: only the fields it sets are
+    /// overridden. `Style::default()` = no override, the
+    /// pre-existing badge look.
+    pub hint_key: Style,
+    /// Style override for the LABEL segment of every
+    /// footer hint badge (the `save` part), composed the
+    /// same way as `hint_key`.
+    pub hint_label: Style,
+    /// Replacement label text per hint id, from
+    /// `[ui.hint_labels]`: `(id, label)` pairs. An empty
+    /// label hides that hint's label segment (the key
+    /// still shows). No pairs = every hint keeps its
+    /// built-in label.
+    pub hint_labels: Vec<(String, String)>,
+}
+
+impl UiTheme {
+    /// The replacement label for a hint id, when the
+    /// theme renames one. `Some("")` means the label is
+    /// hidden; `None` means the hint keeps its built-in
+    /// label.
+    pub fn hint_label_text(&self, id: &str) -> Option<&str> {
+        self.hint_labels
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 impl Default for UiTheme {
@@ -132,6 +176,9 @@ impl Default for UiTheme {
             background: None,
             chrome_background: None,
             footer_hints: true,
+            hint_key: Style::default(),
+            hint_label: Style::default(),
+            hint_labels: Vec::new(),
         }
     }
 }
@@ -295,6 +342,7 @@ fn midnight_theme() -> Theme {
         background: Some(ink),
         chrome_background: Some(panel),
         footer_hints: true,
+        ..UiTheme::default()
     };
     theme
 }
@@ -325,6 +373,7 @@ fn contrast_theme() -> Theme {
         background: None,
         chrome_background: None,
         footer_hints: true,
+        ..UiTheme::default()
     };
     theme
 }
@@ -362,6 +411,7 @@ fn matrix_theme() -> Theme {
         background: None,
         chrome_background: None,
         footer_hints: true,
+        ..UiTheme::default()
     };
     theme
 }
@@ -885,6 +935,18 @@ pub fn format_listing(loaded: &LoadedTheme) -> String {
         describe_colour(ui.chrome_background)
     ));
     out.push_str(&format!("footer_hints = {}\n", ui.footer_hints));
+    out.push_str(&format!("hint_key = {}\n", describe_style(ui.hint_key)));
+    out.push_str(&format!("hint_label = {}\n", describe_style(ui.hint_label)));
+    if ui.hint_labels.is_empty() {
+        out.push_str("hint_labels = (none)\n");
+    } else {
+        let pairs: Vec<String> = ui
+            .hint_labels
+            .iter()
+            .map(|(id, label)| format!("{id} = \"{label}\""))
+            .collect();
+        out.push_str(&format!("hint_labels = {}\n", pairs.join(", ")));
+    }
     out
 }
 
@@ -932,6 +994,38 @@ fn parse_ui(table: &toml::value::Table) -> UiTheme {
             "footer_hints" => {
                 if let toml::Value::Boolean(b) = value {
                     ui.footer_hints = *b;
+                }
+            }
+            // The badge segment styles take exactly the
+            // [highlight] entry grammar (a colour on its
+            // own, or a { color, bold, italic, background }
+            // table): `parse_entry` is shared, and a
+            // malformed entry keeps the no-override default
+            // like any other bad [ui] value.
+            "hint_key" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.hint_key = style;
+                }
+            }
+            "hint_label" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.hint_label = style;
+                }
+            }
+            // The label renames: a table of hint id ->
+            // replacement text. Unknown ids and non-string
+            // labels are ignored per entry; a non-table
+            // value leaves the overrides empty.
+            "hint_labels" => {
+                if let Some(table) = value.as_table() {
+                    for (id, label) in table {
+                        if !HINT_IDS.contains(&id.as_str()) {
+                            continue;
+                        }
+                        if let toml::Value::String(s) = label {
+                            ui.hint_labels.push((id.clone(), s.clone()));
+                        }
+                    }
                 }
             }
             _ => {} // Unknown key: ignore it.
@@ -1227,7 +1321,7 @@ mod tests {
         // its header line says so.
         let listing = format_listing(&LoadedTheme::built_in());
         let lines: Vec<&str> = listing.lines().collect();
-        assert_eq!(lines.len(), 17);
+        assert_eq!(lines.len(), 20);
         assert_eq!(
             lines[0],
             "theme: built-in defaults (no home directory could be resolved)"
@@ -1248,6 +1342,9 @@ mod tests {
         assert_eq!(lines[14], "background = default");
         assert_eq!(lines[15], "chrome_background = default");
         assert_eq!(lines[16], "footer_hints = true");
+        assert_eq!(lines[17], "hint_key = default");
+        assert_eq!(lines[18], "hint_label = default");
+        assert_eq!(lines[19], "hint_labels = (none)");
     }
 
     #[test]
@@ -1332,6 +1429,9 @@ mod tests {
         assert_eq!(ui.background, None);
         assert_eq!(ui.chrome_background, None);
         assert!(ui.footer_hints);
+        assert_eq!(ui.hint_key, Style::default());
+        assert_eq!(ui.hint_label, Style::default());
+        assert!(ui.hint_labels.is_empty());
         // A file with no [ui] table keeps them too.
         let loaded = load("[highlight]\nkeyword = \"red\"\n");
         assert_eq!(loaded.theme.ui(), &UiTheme::default());
@@ -1384,6 +1484,61 @@ mod tests {
     }
 
     #[test]
+    fn ui_hint_styles_parse_with_the_highlight_grammar() {
+        // Table form for the key segment, bare colour for
+        // the label segment — the same two forms a
+        // [highlight] entry takes.
+        let loaded = load(
+            "[ui]\nhint_key = { color = \"white\", bold = true }\nhint_label = \"dark-gray\"\n",
+        );
+        assert!(!loaded.invalid);
+        let ui = loaded.theme.ui();
+        assert_eq!(
+            ui.hint_key,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(ui.hint_label, Style::default().fg(Color::DarkGray));
+        // A malformed segment style keeps the no-override
+        // default while its valid sibling still applies.
+        let loaded = load("[ui]\nhint_key = \"not-a-colour\"\nhint_label = \"red\"\n");
+        assert!(!loaded.invalid);
+        assert_eq!(loaded.theme.ui().hint_key, Style::default());
+        assert_eq!(
+            loaded.theme.ui().hint_label,
+            Style::default().fg(Color::Red)
+        );
+        // And the listing describes them.
+        let listing = format_listing(&loaded);
+        assert!(listing.contains("hint_key = default\n"));
+        assert!(listing.contains("hint_label = red\n"));
+    }
+
+    #[test]
+    fn ui_hint_labels_rename_hide_and_ignore_unknowns() {
+        let loaded = load(
+            "[ui.hint_labels]\nquit = \"exit\"\nfold = \"\"\nbogus = \"nope\"\nsave = 3\n",
+        );
+        assert!(!loaded.invalid);
+        let ui = loaded.theme.ui();
+        assert_eq!(ui.hint_label_text("quit"), Some("exit"));
+        // An empty label is a real override: hide it.
+        assert_eq!(ui.hint_label_text("fold"), Some(""));
+        // Unknown ids and non-string labels never land.
+        assert_eq!(ui.hint_label_text("bogus"), None);
+        assert_eq!(ui.hint_label_text("save"), None);
+        assert_eq!(ui.hint_label_text("edit"), None);
+        // A non-table hint_labels falls back to no overrides.
+        let loaded = load("[ui]\nhint_labels = \"quit\"\n");
+        assert!(!loaded.invalid);
+        assert!(loaded.theme.ui().hint_labels.is_empty());
+        // The listing names the overrides.
+        let loaded = load("[ui.hint_labels]\nquit = \"exit\"\n");
+        assert!(format_listing(&loaded).contains("hint_labels = quit = \"exit\"\n"));
+    }
+
+    #[test]
     fn ui_unknown_keys_are_ignored() {
         let loaded = load("[ui]\nbogus = \"plain\"\nborder = \"plain\"\n");
         assert!(!loaded.invalid);
@@ -1396,7 +1551,7 @@ mod tests {
         let loaded = load("[ui]\nborder = \"none\"\naccent = \"cyan\"\nfooter_hints = false\n");
         let listing = format_listing(&loaded);
         assert!(listing.contains(
-            "ui:\nborder = none\naccent = cyan\nbackground = default\nchrome_background = default\nfooter_hints = false\n"
+            "ui:\nborder = none\naccent = cyan\nbackground = default\nchrome_background = default\nfooter_hints = false\nhint_key = default\nhint_label = default\nhint_labels = (none)\n"
         ));
     }
 
