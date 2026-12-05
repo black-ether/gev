@@ -4573,15 +4573,43 @@ impl Model {
             .unwrap_or(0);
         self.ai.active_provider = active;
         self.ai_apply_provider();
+        // The selection snapshot, taken once at the
+        // open: it is both a fresh conversation's
+        // target and the yardstick a selection-
+        // triggered reopen is measured against.
+        let sel_snapshot = self.selection_target();
+        if let Some((new_target, _)) = &sel_snapshot {
+            // A selection-triggered open against an
+            // existing conversation: the selection
+            // reopens the conversation only when it is
+            // the SAME selection the conversation was
+            // started with (the same merged ranges). A
+            // different selection starts a fresh
+            // conversation on the new selection — and a
+            // stored section or gap target never matches
+            // a selection, so it always restarts. (A
+            // plain open with no selection never lands
+            // here and reopens exactly as before.)
+            if !self.ai.history.is_empty() {
+                let same = match &self.ai.target {
+                    Some(old) if old.selection => {
+                        old.ranges() == new_target.ranges()
+                    }
+                    _ => false,
+                };
+                if !same {
+                    self.clear_ai_conversation();
+                }
+            }
+        }
         if self.ai.history.is_empty() {
             // An active outline selection is the ask
             // target when there is one (snapshotted
             // here, at the open: later selection changes
             // never reach into the conversation); else
             // the cursor's section or gap block.
-            let (target, path) = self
-                .selection_target()
-                .unwrap_or_else(|| self.ai_target());
+            let (target, path) =
+                sel_snapshot.unwrap_or_else(|| self.ai_target());
             self.ai.target = Some(target);
             self.ai.target_path = path;
         }
@@ -4631,15 +4659,14 @@ impl Model {
         self.ai.follow = true;
     }
 
-    /// Reset the AI conversation (a reload adopted a
-    /// changed file: the conversation's context
-    /// describes the old text). An in-flight request is
-    /// cancelled; the panel, if open, keeps a notice.
-    fn reset_ai_conversation(&mut self) {
+    /// Drop the conversation's contents — history,
+    /// transcript, target, any in-flight request —
+    /// without a word. The panel's config and provider
+    /// state stay; only the conversation goes.
+    fn clear_ai_conversation(&mut self) {
         if let Some(c) = &self.ai.cancel {
             c.store(true, Ordering::Relaxed);
         }
-        let had = !self.ai.history.is_empty() || !self.ai.entries.is_empty();
         self.ai.rx = None;
         self.ai.cancel = None;
         self.ai.history.clear();
@@ -4653,6 +4680,15 @@ impl Model {
         self.ai.answer_entry = None;
         self.ai.dropdown = None;
         self.ai.form = None;
+    }
+
+    /// Reset the AI conversation (a reload adopted a
+    /// changed file: the conversation's context
+    /// describes the old text). An in-flight request is
+    /// cancelled; the panel, if open, keeps a notice.
+    fn reset_ai_conversation(&mut self) {
+        let had = !self.ai.history.is_empty() || !self.ai.entries.is_empty();
+        self.clear_ai_conversation();
         if had && self.ai.open {
             self.ai.entries.push(AiEntry::Notice(
                 "the file changed on disk — conversation reset".to_string(),
@@ -10661,6 +10697,167 @@ mod tests {
         // line under it.
         assert_eq!((target.start_line, target.end_line), (2, 3));
         assert_eq!(target.blocks[0].source, "# Alpha section\nx = 1");
+    }
+
+    // ------------------------------------------------
+    // Reopening the panel against an existing
+    // conversation: a selection trigger restarts the
+    // conversation unless the selection is the very
+    // one the conversation was started with.
+    // ------------------------------------------------
+
+    #[test]
+    fn selection_reopen_with_a_different_selection_starts_fresh() {
+        let url = ai_stub(vec![
+            ai_sse(&["First answer."]),
+            ai_sse(&["Second answer."]),
+        ]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::new(&url);
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        // Rows: 0 header, 1 a header, 2 body 2, 3 body 3,
+        // 4 root 4, 5 b header. Ask about lines 2–3.
+        drag_rows(&mut m, 2, 3);
+        press(&mut m, KeyCode::Char('a'));
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(ai_answers(&m), vec!["First answer."]);
+        assert_eq!(m.ai.history.len(), 2);
+        // Close, select a different range (fn b's
+        // folded header: lines 5–7), and reopen with
+        // `a`: the old conversation must NOT come back.
+        press(&mut m, KeyCode::Esc);
+        assert!(!m.ai.open);
+        drag_rows(&mut m, 5, 5);
+        press(&mut m, KeyCode::Char('a'));
+        assert!(m.ai.open);
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection);
+        assert_eq!((target.start_line, target.end_line), (5, 7));
+        assert!(m.ai.history.is_empty(), "the old history is gone");
+        assert!(ai_answers(&m).is_empty(), "the old transcript is gone");
+        let preview = m.ai_preview();
+        assert!(
+            preview.starts_with("selection · lines 5–7 · 3 lines · "),
+            "{preview}"
+        );
+        // The fresh conversation's first send carries
+        // the new selection, not the old one's context.
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(m.ai.history.len(), 2);
+        let first = &m.ai.history[0].content;
+        assert!(
+            first.contains("Target: selection, lines 5-7 (in fn b() {)"),
+            "{first}"
+        );
+        assert!(!first.contains("lines 2-3"), "{first}");
+        assert_eq!(ai_answers(&m), vec!["Second answer."]);
+    }
+
+    #[test]
+    fn selection_reopen_with_the_same_selection_restores_the_conversation() {
+        let url = ai_stub(vec![ai_sse(&["First answer."])]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::new(&url);
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        drag_rows(&mut m, 2, 3);
+        press(&mut m, KeyCode::Char('a'));
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(m.ai.history.len(), 2);
+        // Close and re-select the SAME lines (a fresh
+        // drag over the same rows): the ranges match
+        // the stored target's, so the conversation
+        // reopens unchanged.
+        press(&mut m, KeyCode::Esc);
+        drag_rows(&mut m, 2, 3);
+        press(&mut m, KeyCode::Char('a'));
+        assert!(m.ai.open);
+        assert_eq!(m.ai.history.len(), 2, "the history is kept");
+        assert_eq!(ai_answers(&m), vec!["First answer."]);
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection);
+        assert_eq!((target.start_line, target.end_line), (2, 3));
+    }
+
+    #[test]
+    fn plain_reopen_without_a_selection_restores_the_conversation() {
+        let url = ai_stub(vec![ai_sse(&["First answer."])]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::new(&url);
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        drag_rows(&mut m, 2, 3);
+        press(&mut m, KeyCode::Char('a'));
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(m.ai.history.len(), 2);
+        // Close, clear the selection entirely, and
+        // reopen with a plain `a`: no comparison is
+        // made — the conversation (and its selection
+        // target) comes back exactly as it was.
+        press(&mut m, KeyCode::Esc);
+        m.clear_selection();
+        press(&mut m, KeyCode::Char('a'));
+        assert!(m.ai.open);
+        assert_eq!(m.ai.history.len(), 2, "the history is kept");
+        assert_eq!(ai_answers(&m), vec!["First answer."]);
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection);
+        assert_eq!((target.start_line, target.end_line), (2, 3));
+    }
+
+    #[test]
+    fn selection_reopen_against_a_section_conversation_starts_fresh() {
+        let url = ai_stub(vec![
+            ai_sse(&["Section answer."]),
+            ai_sse(&["Selection answer."]),
+        ]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::new(&url);
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        // No selection: plain `a` starts a conversation
+        // on the cursor's section (fn a, lines 1–3).
+        press(&mut m, KeyCode::Char('a'));
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(!target.selection, "a section target");
+        assert_eq!((target.start_line, target.end_line), (1, 3));
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(ai_answers(&m), vec!["Section answer."]);
+        assert_eq!(m.ai.history.len(), 2);
+        // Close and select fn a's folded header — the
+        // SAME lines 1–3 as the section target. A
+        // section target never matches a selection, so
+        // even this restarts the conversation.
+        press(&mut m, KeyCode::Esc);
+        drag_rows(&mut m, 1, 1);
+        press(&mut m, KeyCode::Char('a'));
+        assert!(m.ai.open);
+        assert!(m.ai.history.is_empty(), "the old history is gone");
+        assert!(ai_answers(&m).is_empty(), "the old transcript is gone");
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection, "the new target is the selection");
+        assert_eq!((target.start_line, target.end_line), (1, 3));
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(m.ai.history.len(), 2);
+        let first = &m.ai.history[0].content;
+        assert!(
+            first.contains("Target: selection, lines 1-3"),
+            "{first}"
+        );
+        assert_eq!(ai_answers(&m), vec!["Selection answer."]);
     }
 
     // ------------------------------------------------

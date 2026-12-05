@@ -769,6 +769,17 @@ pub struct Target {
 }
 
 impl Target {
+    /// The target's merged source ranges, in order —
+    /// one per block. Two targets covering the same
+    /// lines have the same ranges, whatever kind of
+    /// target each is.
+    pub fn ranges(&self) -> Vec<(usize, usize)> {
+        self.blocks
+            .iter()
+            .map(|b| (b.start_line, b.end_line))
+            .collect()
+    }
+
     /// Total source lines across all blocks.
     pub fn total_lines(&self) -> usize {
         self.blocks

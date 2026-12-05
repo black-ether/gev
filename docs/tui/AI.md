@@ -74,8 +74,12 @@ next time the panel opens.
 - `a` opens it (about 40% of the frame height); Esc
   closes it. The conversation is kept **in memory, per
   file, for the session only** — reopening with `a`
-  restores it; quitting gev, or the file changing on
-  disk under a reload, ends it. (Your provider/model
+  restores it, with one exception: reopening *through
+  a selection* whose lines differ from the ones the
+  conversation was started with starts a fresh
+  conversation on the new selection (see *What the
+  model is given*). Quitting gev, or the file changing
+  on disk under a reload, ends it. (Your provider/model
   *choices* are remembered across runs — see
   Configuration — but never the conversation itself.)
 - The panel title is a **provider · model chip**:
@@ -176,7 +180,15 @@ under a `Lines a–b:` label. The target is
 **snapshotted when the panel opens** — changing or
 clearing the selection afterwards never reaches into
 the open conversation, and a fresh conversation
-re-snapshots. The outline still rides along: when
+re-snapshots. The snapshot also decides what a
+selection-triggered reopen does to a kept
+conversation: the *same* selection (the same merged
+line ranges) reopens it untouched, a *different*
+selection discards it and starts fresh on the new
+lines, and a conversation whose target is a section
+or gap block always counts as different. A plain `a`
+with no selection never compares — it simply
+reopens what is there. The outline still rides along: when
 the whole selection sits inside one section, that
 section's header takes the `>>> ` marker, and the
 `Target:` line reads e.g.
