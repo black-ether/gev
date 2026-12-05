@@ -65,6 +65,32 @@ struct EditDrag {
     word: Option<((usize, usize), (usize, usize))>,
 }
 
+/// An in-progress left-press in view mode or the AI
+/// panel (see `crate::textsel`): the press is recorded
+/// on the way down, and what it *does* is decided on
+/// the way up — a drag past the threshold becomes a
+/// text selection and the click never happens, while
+/// a plain release performs the click the press would
+/// have performed on the way down before selections
+/// existed (an outline section toggle, a thinking
+/// header toggle). Row *selection* is not deferred:
+/// it still lands on the press, exactly as before.
+#[derive(Debug, Clone, Copy)]
+struct PendingPress {
+    region: crate::textsel::SelRegion,
+    column: u16,
+    row: u16,
+    /// The outline row index a release-click would act
+    /// on (outline presses only).
+    outline_idx: Option<usize>,
+    /// The press is the second half of a double-click:
+    /// its release must not re-act (the first click
+    /// already did) — the old press-time suppression,
+    /// carried to the release.
+    suppressed: bool,
+    down_at: Instant,
+}
+
 /// One entry of the AI panel's transcript (see
 /// `crate::ai` for the protocol and client). The
 /// transcript is the panel's display record; the API
@@ -150,6 +176,10 @@ pub struct AiPanel {
     /// The panel's inner rect from the last draw (the
     /// mouse hit test's ground truth).
     rect: Option<Rect>,
+    /// The panel's outer rect from the last draw (the
+    /// title row included): the text selection's panel
+    /// region and the chip click's frame.
+    outer_rect: Option<Rect>,
     /// Thinking-header rows from the last draw:
     /// (terminal row, entry index).
     thinking_hits: Vec<(u16, usize)>,
@@ -276,6 +306,20 @@ pub struct Model {
     /// config, conversation, transcript, in-flight
     /// request. Per-file, in-memory only.
     pub ai: AiPanel,
+    /// The rendered-text selection (see
+    /// `crate::textsel`): a mouse drag in view mode or
+    /// in the AI panel, copied with Ctrl+C. Never set
+    /// in edit mode (the buffer has its own selection).
+    pub selection: Option<crate::textsel::TextSelection>,
+    /// The selection's text, re-extracted from the
+    /// frame buffer at every draw while a selection
+    /// exists — the buffer is the ground truth of what
+    /// is on screen, so the copy can never drift from
+    /// the highlight.
+    selection_text: String,
+    /// An in-progress left-press whose click is
+    /// deferred to the release (see `PendingPress`).
+    press: Option<PendingPress>,
     /// The file was found non-writable at edit entry: the
     /// header carries the `[read-only]` badge and edit mode
     /// is refused.
@@ -508,6 +552,9 @@ impl Model {
             status: None,
             search: SearchState::default(),
             ai: AiPanel::default(),
+            selection: None,
+            selection_text: String::new(),
+            press: None,
             read_only: false,
             create: false,
             tree_warning: stored_tree_warning,
@@ -3002,6 +3049,28 @@ impl Model {
         if key.code != KeyCode::Char('m') {
             self.comments_force = false;
         }
+        // A rendered-text selection (view mode / AI
+        // panel) intercepts two keys before anything
+        // else: Esc clears it — instead of quitting the
+        // viewer or closing the panel — and Ctrl+C
+        // copies it (in view mode Ctrl+C is otherwise
+        // the established no-op; in the panel it was
+        // inert). Any other key clears the selection as
+        // a side effect of acting, so no stale highlight
+        // survives the action it precedes.
+        if self.edit.is_none() && self.selection.is_some() {
+            if key.code == KeyCode::Esc {
+                self.clear_selection();
+                return false;
+            }
+            if matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                self.copy_rendered_selection();
+                return false;
+            }
+            self.clear_selection();
+        }
         // The find bar owns the keys while it is open, in
         // either mode.
         if self.search.bar_open {
@@ -3383,7 +3452,255 @@ impl Model {
         self.rebuild();
     }
 
+    /// Forget any rendered-text selection (and the
+    /// text extracted for it). Clicking elsewhere,
+    /// scrolling, a keypress, or a mode/view switch all
+    /// land here — the selection is a transient
+    /// reading aid, not a state the viewer keeps.
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selection_text.clear();
+    }
+
+    /// The screen rect a selection region is clamped
+    /// to: the outline's content rect, or the AI
+    /// panel's outer rect from the last draw.
+    fn selection_region_rect(
+        &self,
+        region: crate::textsel::SelRegion,
+    ) -> Option<Rect> {
+        match region {
+            crate::textsel::SelRegion::Outline => {
+                let (x, y) = self.content_origin();
+                Some(Rect::new(
+                    x,
+                    y,
+                    self.content_width(),
+                    self.content_height() as u16,
+                ))
+            }
+            crate::textsel::SelRegion::Panel => self.ai.outer_rect,
+        }
+    }
+
+    /// Clamp a pointer position into a region's rect.
+    fn clamp_to_region(
+        &self,
+        region: crate::textsel::SelRegion,
+        column: u16,
+        row: u16,
+    ) -> (u16, u16) {
+        let Some(r) = self.selection_region_rect(region) else {
+            return (column, row);
+        };
+        if r.width == 0 || r.height == 0 {
+            return (column, row);
+        }
+        (
+            column.clamp(r.x, r.x + r.width - 1),
+            row.clamp(r.y, r.y + r.height - 1),
+        )
+    }
+
+    /// A left-press in view mode or the AI panel:
+    /// record it as a `PendingPress` when it lands in a
+    /// selectable region (the outline content, or the
+    /// open panel). Returns true when the press was
+    /// recorded (and so consumed). A press anywhere
+    /// else falls through to the ordinary dispatch —
+    /// and, like any click elsewhere, clears an
+    /// existing selection (the caller does that).
+    fn press_begin(&mut self, column: u16, row: u16) -> bool {
+        use crate::textsel::SelRegion;
+        if self.search.bar_open {
+            // The find bar owns the mouse while it is
+            // open, exactly as before selections existed.
+            return false;
+        }
+        if self.ai.open {
+            if let Some(r) = self.ai.outer_rect {
+                if column >= r.x
+                    && column < r.x + r.width
+                    && row >= r.y
+                    && row < r.y + r.height
+                {
+                    self.press = Some(PendingPress {
+                        region: SelRegion::Panel,
+                        column,
+                        row,
+                        outline_idx: None,
+                        suppressed: false,
+                        down_at: Instant::now(),
+                    });
+                    self.clear_selection();
+                    return true;
+                }
+            }
+        }
+        let (ox, oy) = self.content_origin();
+        let ow = self.content_width();
+        let oh = self.content_height() as u16;
+        if column < ox || column >= ox + ow || row < oy || row >= oy + oh {
+            return false;
+        }
+        let idx = self.first_rendered_index() + (row - oy) as usize;
+        if idx >= self.rows.len()
+            || matches!(self.rows[idx].kind, RowKind::FileHeader)
+        {
+            return false;
+        }
+        // The double-click bookkeeping, as the old
+        // press-time handler ran it: a second press on
+        // the same row within 350 ms belongs to the
+        // same click, and its release must not re-act.
+        let now = Instant::now();
+        let mut suppressed = false;
+        if let Some((t, r)) = self.last_click {
+            if r == idx && now.duration_since(t) < Duration::from_millis(350) {
+                suppressed = true;
+                self.last_click = None;
+            }
+        }
+        // Row selection still lands on the press,
+        // exactly as before; only the section toggle is
+        // deferred to the release, so a drag can
+        // supersede the click entirely.
+        self.selected = idx;
+        self.press = Some(PendingPress {
+            region: SelRegion::Outline,
+            column,
+            row,
+            outline_idx: Some(idx),
+            suppressed,
+            down_at: now,
+        });
+        self.clear_selection();
+        true
+    }
+
+    /// A left-drag: once the pointer crosses the drag
+    /// threshold from the recorded press, the press
+    /// becomes a text selection and its click is
+    /// forgotten. Consumed whenever a press is live.
+    fn press_drag(&mut self, column: u16, row: u16) -> bool {
+        let Some(p) = self.press else {
+            return false;
+        };
+        let at = self.clamp_to_region(p.region, column, row);
+        if let Some(sel) = &mut self.selection {
+            sel.end = at;
+            return true;
+        }
+        if !crate::textsel::drag_crossed((p.column, p.row), at) {
+            return true; // still just a press, so far
+        }
+        self.selection = Some(crate::textsel::TextSelection {
+            region: p.region,
+            anchor: (p.column, p.row),
+            end: at,
+        });
+        true
+    }
+
+    /// A left-release: finalise a drag selection (it
+    /// stays, for Ctrl+C), or perform the deferred
+    /// click the press recorded. Consumed whenever a
+    /// press was live.
+    fn press_end(&mut self, column: u16, row: u16) -> bool {
+        let Some(p) = self.press.take() else {
+            return false;
+        };
+        if self.selection.is_some_and(|s| s.region == p.region) {
+            let at = self.clamp_to_region(p.region, column, row);
+            if let Some(sel) = &mut self.selection {
+                sel.end = at;
+            }
+            return true;
+        }
+        match p.region {
+            crate::textsel::SelRegion::Outline => {
+                // While the AI panel is open it owns the
+                // clicks: an outline press there only
+                // ever served a possible drag.
+                if !self.ai.open && !p.suppressed {
+                    if let Some(idx) = p.outline_idx {
+                        self.last_click = Some((p.down_at, idx));
+                        if let Some(RowKind::Section { head, .. }) =
+                            self.rows.get(idx).map(|r| &r.kind)
+                        {
+                            let head = head.clone();
+                            self.toggle(&head);
+                            self.ensure_selected_visible();
+                        }
+                    }
+                }
+            }
+            crate::textsel::SelRegion::Panel => {
+                self.panel_click_release(column, row)
+            }
+        }
+        true
+    }
+
+    /// A plain click released inside the AI panel: a
+    /// click on a thinking header toggles that block.
+    /// (The title row's chip arrives with the model
+    /// switcher; it hooks in here.)
+    fn panel_click_release(&mut self, _column: u16, row: u16) {
+        if let Some(&(_, entry)) = self
+            .ai
+            .thinking_hits
+            .iter()
+            .find(|(rw, _)| *rw == row)
+        {
+            self.ai_toggle_thinking(entry);
+        }
+    }
+
+    /// Ctrl+C with a rendered-text selection: hand the
+    /// extracted text to the terminal as OSC 52 (via
+    /// `clipboard_payload`, like the edit-mode copy)
+    /// and report the count on the status line.
+    fn copy_rendered_selection(&mut self) {
+        if self.selection_text.is_empty() {
+            return;
+        }
+        let n = self.selection_text.chars().count();
+        self.clipboard_payload = Some(self.selection_text.clone());
+        self.status = Some(format!("copied {n} chars"));
+    }
+
     fn handle_mouse(&mut self, m: MouseEvent) {
+        // Rendered-text selection (view mode and the AI
+        // panel; edit mode keeps its own mouse path
+        // untouched below): a press is recorded, a drag
+        // past the threshold selects, a release either
+        // finalises the selection or performs the
+        // deferred click. Scrolling clears a selection.
+        if self.edit.is_none() {
+            match m.kind {
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                    self.clear_selection();
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if self.press_begin(m.column, m.row) {
+                        return;
+                    }
+                    self.clear_selection();
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if self.press_drag(m.column, m.row) {
+                        return;
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if self.press_end(m.column, m.row) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         // The AI panel owns the mouse while it is open:
         // the wheel scrolls the transcript, a click on a
         // thinking header toggles it, and nothing reaches
@@ -3944,6 +4261,22 @@ fn draw(frame: &mut Frame, model: &mut Model) {
                 content_rect.x.saturating_add(col),
                 content_rect.y + (row - first) as u16,
             ));
+        }
+    }
+    // A rendered-text selection is painted over the
+    // finished frame, and its text re-extracted from
+    // the same buffer: the buffer is the ground truth
+    // of what is on screen, so the highlight and the
+    // Ctrl+C copy can never drift apart.
+    if let Some(sel) = model.selection {
+        let region = match sel.region {
+            crate::textsel::SelRegion::Outline => Some(content_rect),
+            crate::textsel::SelRegion::Panel => panel_rect,
+        };
+        if let Some(rect) = region {
+            model.selection_text =
+                crate::textsel::selection_text(frame.buffer_mut(), &sel, rect);
+            crate::textsel::paint_selection(frame.buffer_mut(), &sel, rect);
         }
     }
 }
@@ -4978,6 +5311,7 @@ impl Model {
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         self.ai.rect = Some(inner);
+        self.ai.outer_rect = Some(rect);
         if inner.width == 0 || inner.height == 0 {
             self.ai.thinking_hits.clear();
             return None;
@@ -8457,6 +8791,138 @@ mod tests {
             "the status names the config file: {status}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------
+    // Rendered-text selection (view mode + AI panel;
+    // see `crate::textsel`).
+    // ------------------------------------------------
+
+    fn scroll_down(m: &mut Model, col: u16, row: u16) {
+        m.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn view_click_toggles_on_release_and_a_drag_selects_instead() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        let expanded = m.expanded.clone();
+        // Rows: 0 file header, 1 `fn a` header, 2 the
+        // blank gap line, 3 `fn b` header (both sections
+        // start collapsed in this synthetic model).
+        // A press alone no longer toggles: the click
+        // completes on release, so a drag can supersede
+        // it. The row selection still lands on the press.
+        mouse_down(&mut m, 4, 3);
+        assert_eq!(m.expanded, expanded, "no toggle on press");
+        assert_eq!(m.selected, 3, "the press selects the row");
+        mouse_up(&mut m, 4, 3);
+        assert_ne!(m.expanded, expanded, "the click toggles");
+        assert!(m.selection.is_none(), "a plain click selects no text");
+        // A drag across the first header selects rendered
+        // text and toggles nothing.
+        let expanded0 = m.expanded.clone();
+        mouse_down(&mut m, 0, 1);
+        mouse_drag(&mut m, 16, 1);
+        mouse_up(&mut m, 16, 1);
+        assert_eq!(m.expanded, expanded0, "a drag never toggles");
+        let sel = m.selection.expect("the drag left a selection");
+        assert_eq!(sel.region, crate::textsel::SelRegion::Outline);
+        let _ = draw_text(&mut m, 80, 24);
+        assert!(
+            m.selection_text.contains("fn a"),
+            "the copy text is the rendered row: {:?}",
+            m.selection_text
+        );
+    }
+
+    #[test]
+    fn view_ctrl_c_copies_only_with_a_selection() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        // No selection: Ctrl+C stays the established
+        // no-op — nothing reaches the clipboard path.
+        press_ctrl(&mut m, KeyCode::Char('c'));
+        assert!(m.take_clipboard_osc52().is_none());
+        assert!(m.status.is_none());
+        // With a selection it copies and says so.
+        mouse_down(&mut m, 0, 1);
+        mouse_drag(&mut m, 8, 1);
+        mouse_up(&mut m, 8, 1);
+        let _ = draw_text(&mut m, 80, 24);
+        press_ctrl(&mut m, KeyCode::Char('c'));
+        let status = m.status.clone().unwrap_or_default();
+        assert!(status.starts_with("copied "), "status: {status}");
+        assert!(status.ends_with(" chars"), "status: {status}");
+        assert!(
+            m.take_clipboard_osc52().is_some(),
+            "the OSC 52 payload was queued"
+        );
+    }
+
+    #[test]
+    fn selection_clears_on_esc_scroll_and_other_keys() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        let drag = |m: &mut Model| {
+            mouse_down(m, 0, 1);
+            mouse_drag(m, 8, 1);
+            mouse_up(m, 8, 1);
+            assert!(m.selection.is_some());
+        };
+        // Esc clears the selection instead of quitting.
+        drag(&mut m);
+        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!quit, "Esc with a selection does not quit");
+        assert!(m.selection.is_none());
+        // A scroll clears it too.
+        drag(&mut m);
+        scroll_down(&mut m, 4, 4);
+        assert!(m.selection.is_none(), "scrolling clears the selection");
+        // Any other key clears it as a side effect.
+        drag(&mut m);
+        press(&mut m, KeyCode::Down);
+        assert!(m.selection.is_none(), "acting clears the selection");
+    }
+
+    #[test]
+    fn panel_drag_selects_transcript_text_and_ctrl_c_copies() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        open_ai(&mut m, "http://127.0.0.1:9");
+        let _ = draw_text(&mut m, 80, 24);
+        let outer = m.ai.outer_rect.expect("the panel was drawn");
+        // Drag across the send-preview row: it sits
+        // directly under the transcript area.
+        let inner = m.ai.rect.expect("the panel inner rect");
+        let row = inner.y + m.ai.last_visible as u16;
+        assert!(row > outer.y && row < outer.y + outer.height);
+        mouse_down(&mut m, outer.x + 1, row);
+        mouse_drag(&mut m, outer.x + 12, row);
+        mouse_up(&mut m, outer.x + 12, row);
+        let sel = m.selection.expect("the panel drag selected");
+        assert_eq!(sel.region, crate::textsel::SelRegion::Panel);
+        let _ = draw_text(&mut m, 80, 24);
+        assert!(
+            !m.selection_text.trim().is_empty(),
+            "the transcript text was captured: {:?}",
+            m.selection_text
+        );
+        press_ctrl(&mut m, KeyCode::Char('c'));
+        assert!(m.take_clipboard_osc52().is_some(), "the copy was queued");
+        // Esc clears the selection, not the panel.
+        mouse_down(&mut m, outer.x + 1, row);
+        mouse_drag(&mut m, outer.x + 12, row);
+        mouse_up(&mut m, outer.x + 12, row);
+        assert!(m.selection.is_some());
+        press(&mut m, KeyCode::Esc);
+        assert!(m.selection.is_none());
+        assert!(m.ai.open, "the panel stayed open");
     }
 
     // ------------------------------------------------
