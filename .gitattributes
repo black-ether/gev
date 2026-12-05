@@ -1,0 +1,16 @@
+# Line-ending rules for rrg.
+#
+# Golden snapshot files are generated LF output (rrg always emits
+# LF). Pin them to LF on every checkout so a Windows checkout with
+# core.autocrlf=true does not convert them to CRLF and break the
+# comparison in tests/snapshots.rs. (The comparator also normalizes
+# CRLF to LF; this rule is the checkout-side backstop.)
+fixtures/**/expected.txt text eol=lf
+fixtures/**/expected-tree.txt text eol=lf
+#
+# Input fixture files are intentionally NOT pinned here: rrg
+# normalizes line endings on input, so their checkout bytes do not
+# affect golden output, and CRLF input coverage lives in inline
+# test sources (see crlf_and_bom_outline_cleanly in src/tier3.rs
+# and crlf_bom_and_invalid_utf8_outline in tests/cli.rs), which
+# must not be converted.

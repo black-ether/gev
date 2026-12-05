@@ -11,3 +11,8 @@ fuzz/artifacts/
 .tmp/
 eval/corpus/
 eval/models/
+# Generated Python bytecode (eval helpers) — never commit.
+# (The two .pyc files already in local history stay as they are;
+# this only stops new bytecode from being added.)
+__pycache__/
+*.py[cod]

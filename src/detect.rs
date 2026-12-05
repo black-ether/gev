@@ -57,14 +57,15 @@ fn detected(lang: &str, kind: LangKind) -> Detected {
 pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
     let n = name.trim().to_lowercase();
     let kind = match n.as_str() {
-        "rust" | "python" | "javascript" | "typescript" | "go" | "c" | "cpp" | "java"
-        | "csharp" | "ruby" | "php" | "swift" | "kotlin" | "scala" | "haskell" | "lua"
-        | "perl" | "r" | "shell" | "zig" | "dart" | "elixir" | "erlang" | "clojure" => {
+        "rust" | "python" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp"
+        | "java" | "csharp" | "ruby" | "php" | "swift" | "kotlin" | "scala" | "haskell"
+        | "lua" | "perl" | "r" | "shell" | "zig" | "dart" | "elixir" | "erlang"
+        | "clojure" | "css" | "html" => {
             LangKind::Grammar
         }
-        "json" | "yaml" | "toml" | "markdown" | "sql" | "html" | "css" | "make" | "xml"
+        "json" | "yaml" | "toml" | "markdown" | "sql" | "make" | "xml"
         | "ini" | "dockerfile" | "cmake" | "text" | "julia" | "hcl" | "terraform"
-        | "protobuf" | "graphql" | "powershell" => LangKind::ProfileOnly,
+        | "protobuf" | "graphql" | "powershell" | "scss" | "less" => LangKind::ProfileOnly,
         _ => return None,
     };
     // Canonical id is the input itself (already lowercased, matches the
@@ -74,6 +75,7 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "python" => "python",
         "javascript" => "javascript",
         "typescript" => "typescript",
+        "tsx" => "tsx",
         "go" => "go",
         "c" => "c",
         "cpp" => "cpp",
@@ -101,6 +103,8 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "sql" => "sql",
         "html" => "html",
         "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
         "make" => "make",
         "xml" => "xml",
         "ini" => "ini",
@@ -135,7 +139,8 @@ fn from_extension(ext: &str) -> Option<Detected> {
         "rs" => ("rust", LangKind::Grammar),
         "py" | "pyi" | "pyw" => ("python", LangKind::Grammar),
         "js" | "mjs" | "cjs" | "jsx" => ("javascript", LangKind::Grammar),
-        "ts" | "mts" | "cts" | "tsx" => ("typescript", LangKind::Grammar),
+        "ts" | "mts" | "cts" => ("typescript", LangKind::Grammar),
+        "tsx" => ("tsx", LangKind::Grammar),
         "go" => ("go", LangKind::Grammar),
         "c" | "h" => ("c", LangKind::Grammar),
         "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => ("cpp", LangKind::Grammar),
@@ -166,8 +171,16 @@ fn from_extension(ext: &str) -> Option<Detected> {
         "toml" => ("toml", LangKind::ProfileOnly),
         "md" | "markdown" => ("markdown", LangKind::ProfileOnly),
         "sql" => ("sql", LangKind::ProfileOnly),
-        "html" | "htm" => ("html", LangKind::ProfileOnly),
-        "css" | "scss" | "less" => ("css", LangKind::ProfileOnly),
+        "html" | "htm" => ("html", LangKind::Grammar),
+        "css" => ("css", LangKind::Grammar),
+        // Deliberate (2026-12-05): `.scss`/`.less` keep their own
+        // ids and stay on the generic tier. They used to detect as
+        // `css`; now that `css` links a grammar, folding them into
+        // it would silently parse SCSS/LESS with a plain-CSS
+        // grammar (error regions on `$variables`/`@mixin`). The
+        // ride-along is Jojo's decision, not made yet.
+        "scss" => ("scss", LangKind::ProfileOnly),
+        "less" => ("less", LangKind::ProfileOnly),
         "mk" | "mak" => ("make", LangKind::ProfileOnly),
         "xml" => ("xml", LangKind::ProfileOnly),
         "ini" | "cfg" | "conf" => ("ini", LangKind::ProfileOnly),
@@ -239,7 +252,7 @@ fn sniff_content(content: &str) -> Detected {
         return detected("xml", LangKind::ProfileOnly);
     }
     if trimmed.starts_with("<!DOCTYPE html") || trimmed.starts_with("<html") {
-        return detected("html", LangKind::ProfileOnly);
+        return detected("html", LangKind::Grammar);
     }
     if serde_json::from_str::<serde_json::Value>(content.trim()).is_ok() {
         return detected("json", LangKind::ProfileOnly);
@@ -319,6 +332,7 @@ mod tests {
             ("a.py", "python", LangKind::Grammar),
             ("a.js", "javascript", LangKind::Grammar),
             ("a.ts", "typescript", LangKind::Grammar),
+            ("a.tsx", "tsx", LangKind::Grammar),
             ("a.go", "go", LangKind::Grammar),
             ("a.c", "c", LangKind::Grammar),
             ("a.cpp", "cpp", LangKind::Grammar),
@@ -339,8 +353,10 @@ mod tests {
             ("a.toml", "toml", LangKind::ProfileOnly),
             ("a.md", "markdown", LangKind::ProfileOnly),
             ("a.sql", "sql", LangKind::ProfileOnly),
-            ("a.html", "html", LangKind::ProfileOnly),
-            ("a.css", "css", LangKind::ProfileOnly),
+            ("a.html", "html", LangKind::Grammar),
+            ("a.css", "css", LangKind::Grammar),
+            ("a.scss", "scss", LangKind::ProfileOnly),
+            ("a.less", "less", LangKind::ProfileOnly),
             ("a.txt", "text", LangKind::ProfileOnly),
             ("a.jl", "julia", LangKind::ProfileOnly),
             ("a.tf", "hcl", LangKind::ProfileOnly),
@@ -410,6 +426,14 @@ mod tests {
         // Grammar languages stay treesitter; profile-only languages
         // resolve to the profile tier; unknown stays generic.
         assert_eq!(detect("a.rs").tier, Tier::Treesitter);
+        assert_eq!(detect("a.tsx").tier, Tier::Treesitter);
+        assert_eq!(detect("a.css").tier, Tier::Treesitter);
+        assert_eq!(detect("a.html").tier, Tier::Treesitter);
+        // scss/less deliberately stay generic (see from_extension).
+        assert_eq!(detect("a.scss").tier, Tier::Generic);
+        assert_eq!(detect("a.less").tier, Tier::Generic);
+        assert_eq!(from_name("tsx").lang, "tsx");
+        assert_eq!(from_name("tsx").kind, LangKind::Grammar);
         assert_eq!(detect("a.pl").tier, Tier::Profile);
         assert_eq!(detect("a.jl").tier, Tier::Profile);
         assert_eq!(detect("a.tf").tier, Tier::Profile);

@@ -28,6 +28,9 @@
 #                     (Elixir `def`/`defmodule` calls)
 #     name_field      field holding the name node (default "name")
 #     name_child_kind first direct child of this kind is the name node
+#     name_self       the node itself is the name node (container
+#                     kinds with no name child: CSS at-rules, whose
+#                     header line is the description)
 #     name_arg        index into the `arguments` child (Elixir: the
 #                     defined name is the call's first argument)
 #     label           fixed kind label for the section
@@ -37,6 +40,17 @@
 #                     methods, enum variants); for these the rule
 #                     match alone qualifies, since the member has
 #                     no body by nature (see tier1.rs qualifies)
+#     when_not_inside_kind
+#                     the rule never fires when any ancestor of
+#                     the node has one of these kinds (parent
+#                     context: module/class-only assignments, file
+#                     scope-only declarations)
+#     when_no_body    the node must have no `body` field, or a body
+#                     whose kind is not `block` (bodiless methods)
+#     require_semicolon
+#                     the node's source text must end with `;`
+#                     (C/C++ declarations: error-recovery nodes for
+#                     qualifier-only lines have no `;`)
 
 [[language]]
 id = "go"
@@ -79,6 +93,24 @@ kind = "field_declaration"
 name_field = "declarator"
 allow_single_line = true
 # Struct/union fields: the name lives in `declarator`.
+[[language.extra_section]]
+kind = "declaration"
+name_field = "declarator"
+when_not_inside_kind = ["function_definition", "lambda_expression"]
+require_semicolon = true
+label = "decl"
+allow_single_line = true
+# File-scope variables and prototypes are sections: named, no body
+# by nature. PROTOTYPES INCLUDED (decision 8 — Jo can veto: a
+# one-line rule change excludes them). Locals never match (parent
+# context); a stray error-recovery declaration for a
+# qualifier-only line has no `;`; a struct/union/enum definition
+# with a trailing variable is the type's section, not a variable
+# section (tier1.rs guard).
+[[language.extra_section]]
+kind = "enumerator"
+allow_single_line = true
+# Enum members: named, no body by nature.
 
 [[language]]
 id = "cpp"
@@ -90,6 +122,19 @@ kind = "field_declaration"
 name_field = "declarator"
 allow_single_line = true
 # Struct/class fields: the name lives in `declarator`.
+[[language.extra_section]]
+kind = "declaration"
+name_field = "declarator"
+when_not_inside_kind = ["function_definition", "lambda_expression"]
+require_semicolon = true
+label = "decl"
+allow_single_line = true
+# As C: namespace-scope variables and prototypes are sections.
+# PROTOTYPES INCLUDED (decision 8).
+[[language.extra_section]]
+kind = "enumerator"
+allow_single_line = true
+# Enum members: named, no body by nature.
 
 [[language]]
 id = "java"
@@ -98,6 +143,17 @@ kind = "field_declaration"
 name_field = "declarator"
 allow_single_line = true
 # Class fields: the name lives in `declarator`.
+[[language.extra_section]]
+kind = "enum_constant"
+allow_single_line = true
+# Enum constants: named, no body by nature.
+[[language.extra_section]]
+kind = "method_declaration"
+when_no_body = true
+allow_single_line = true
+# Bodiless (interface / abstract) methods: named, no body by
+# nature. A single-line method WITH a block body does not match
+# (when_no_body) and stays a `code` leaf per item 33.
 
 [[language]]
 id = "csharp"
@@ -107,6 +163,30 @@ name_child_kind = "variable_declaration"
 allow_single_line = true
 # Class/struct fields: the name lives in the `variable_declaration`
 # child (which holds the `variable_declarator`s).
+[[language.extra_section]]
+kind = "property_declaration"
+allow_single_line = true
+# Properties: named; the accessor list is not a body by nature.
+[[language.extra_section]]
+kind = "method_declaration"
+when_no_body = true
+allow_single_line = true
+# Bodiless methods, and arrow-bodied methods (body kind is not
+# `block`): named, no body by nature. A single-line method WITH a
+# block body does not match (when_no_body) and stays a `code` leaf
+# per item 33.
+
+[[language]]
+id = "python"
+[[language.extra_section]]
+kind = "assignment"
+name_field = "left"
+when_not_inside_kind = ["function_definition", "lambda"]
+allow_single_line = true
+# Module constants and class attributes are sections: named, no
+# body by nature. Never inside a function/lambda body (locals are
+# not declarations). The plain-name guard in tier1.rs rejects
+# subscript / attribute / tuple-pattern left-hand sides.
 
 [[language]]
 id = "dart"
@@ -213,3 +293,80 @@ handler = "generic"
 id = "toml"
 handler = "generic"
 # `[section]` brackets are headings in the generic tier (tier 3).
+
+[[language]]
+id = "css"
+# CSS nodes carry no fields at all: a rule's name is its
+# `selectors` child, and the at-rule statements have no name
+# child — their header line names them (`name_self`). The
+# at-rule kinds are carved out of the `_statement` exclusion in
+# tier1.rs (is_excluded_kind): they are containers, not control
+# flow. Declarations are never sections (no name, no body).
+[[language.extra_section]]
+kind = "rule_set"
+name_child_kind = "selectors"
+label = "rule"
+[[language.extra_section]]
+kind = "media_statement"
+name_self = true
+label = "media"
+[[language.extra_section]]
+kind = "supports_statement"
+name_self = true
+label = "supports"
+[[language.extra_section]]
+kind = "scope_statement"
+name_self = true
+label = "scope"
+[[language.extra_section]]
+kind = "keyframes_statement"
+name_child_kind = "keyframes_name"
+label = "keyframes"
+[[language.extra_section]]
+kind = "keyframe_block"
+name_child_kind = "from"
+label = "keyframe"
+[[language.extra_section]]
+kind = "keyframe_block"
+name_child_kind = "to"
+label = "keyframe"
+[[language.extra_section]]
+kind = "keyframe_block"
+name_child_kind = "integer_value"
+label = "keyframe"
+[[language.extra_section]]
+kind = "at_rule"
+when_child_kind = ["block"]
+name_self = true
+label = "at_rule"
+# Other block-bearing at-rules (@font-face, @page, ...): the
+# specific statement kinds above win for @media/@supports/
+# @scope/@keyframes; this catches the rest, and only when a
+# block is present (a blockless at-rule is a single line or a
+# gap line, never a section).
+
+[[language]]
+id = "html"
+# HTML nodes carry no fields either: an element's name is its
+# `start_tag` child (the description line is the tag's line),
+# and the start tag's presence is also what qualifies the
+# element as a container (elements have no body field/child).
+# Single-line elements stay body lines by the usual policy.
+# `script_element`/`style_element` hold their contents as one
+# raw_text node, so embedded JS/CSS never leaks into the
+# outline as sections of its own.
+[[language.extra_section]]
+kind = "element"
+when_child_kind = ["start_tag"]
+name_child_kind = "start_tag"
+label = "element"
+[[language.extra_section]]
+kind = "script_element"
+when_child_kind = ["start_tag"]
+name_child_kind = "start_tag"
+label = "script"
+[[language.extra_section]]
+kind = "style_element"
+when_child_kind = ["start_tag"]
+name_child_kind = "start_tag"
+label = "style"

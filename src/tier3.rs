@@ -26,7 +26,7 @@
 //!   they fit on one line; multi-line block comments are treated as
 //!   ordinary text lines.
 
-use crate::model::Section;
+use crate::model::{Member, Section};
 use crate::rules::{
     comment_block_sentence, indent_of, is_blank, is_closer_line, is_comment_line,
     line_comment_markers, looks_like_code_line, looks_like_license, normalize_lines,
@@ -77,9 +77,9 @@ pub fn outline_generic(source: &str, opts: &Tier3Options) -> Tier3Outcome {
         return Tier3Outcome { sections: Vec::new(), splits: 0, merges: 0 };
     }
     let headings = crate::timing::span("t3-headings", || detect_headings(&lines, &opts.lang));
-    let indents = crate::timing::span("t3-indents", || effective_indents(&lines));
+    let (indents, blocks) = crate::timing::span("t3-indents", || effective_indents(&lines, &opts.lang));
     let mut sections = crate::timing::span("t3-build", || {
-        build_top_level(&lines, &indents, &headings, &opts.lang)
+        build_top_level(&lines, &indents, &blocks, &headings, &opts.lang)
     });
     crate::timing::span("t3-finalize", || finalize_tree(&mut sections, &lines, &opts.lang, opts.show_comments));
     let PostCounts { splits, merges } = crate::timing::span("t3-postprocess", || {
@@ -100,14 +100,38 @@ pub fn outline_generic(source: &str, opts: &Tier3Options) -> Tier3Outcome {
 /// ` * ` continuation lines. Only block comments whose opener starts
 /// a line (after whitespace) are tracked; a blank line inside a
 /// block comment still splits paragraphs (P1 limitation).
-fn effective_indents(lines: &[String]) -> Vec<usize> {
+///
+/// Which languages carry indent context across blank lines within
+/// one indent tree (Round D): indent-structured data formats, where
+/// a blank line is a visual separator, not a paragraph boundary.
+/// NOT Markdown/text prose — blank-line paragraphing is
+/// load-bearing there, and a merge would join separate paragraphs.
+fn carries_indent_across_blanks(lang: &str) -> bool {
+    matches!(lang, "yaml")
+}
+
+/// Effective indent per line, plus the spans of multi-line block
+/// comments (0-based inclusive). Block-comment continuation lines
+/// take the opener's indent, so a ` * ` line does not split its
+/// block. The spans let `indent_step`'s header walk treat
+/// in-block lines as comment lines (a KDoc block folds into the
+/// declaration below it). A blank line outside a block comment
+/// takes the indent of the following non-blank line (0 at EOF)
+/// when the language carries indent across blanks; otherwise it
+/// is 0, as before. A blank line inside a block comment keeps the
+/// block's base indent.
+fn effective_indents(lines: &[String], lang: &str) -> (Vec<usize>, Vec<(usize, usize)>) {
     let mut out = Vec::with_capacity(lines.len());
-    let mut in_block: Option<usize> = None;
-    for line in lines {
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut in_block: Option<(usize, usize)> = None; // (start line, base indent)
+    let mut in_block_flag = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
         let raw = indent_of(line);
-        if let Some(base) = in_block {
+        if let Some((start, base)) = in_block {
             out.push(base);
+            in_block_flag[i] = true;
             if line.contains("*/") || line.contains("-->") {
+                blocks.push((start, i));
                 in_block = None;
             }
         } else {
@@ -116,11 +140,37 @@ fn effective_indents(lines: &[String]) -> Vec<usize> {
             if (t.starts_with("/*") && !t.contains("*/"))
                 || (t.starts_with("<!--") && !t.contains("-->"))
             {
-                in_block = Some(raw);
+                in_block = Some((i, raw));
             }
         }
     }
-    out
+    if let Some((start, _)) = in_block {
+        if !lines.is_empty() {
+            blocks.push((start, lines.len() - 1));
+        }
+    }
+    // Gated: blank lines outside a block comment inherit the
+    // following non-blank line's indent, so the indent tree does
+    // not break at a visual blank line.
+    if carries_indent_across_blanks(lang) {
+        let mut next = 0usize;
+        for i in (0..lines.len()).rev() {
+            if is_blank(&lines[i]) {
+                if !in_block_flag[i] {
+                    out[i] = next;
+                }
+            } else {
+                next = out[i];
+            }
+        }
+    }
+    (out, blocks)
+}
+
+/// True when 0-based line `i` lies inside a multi-line block
+/// comment span.
+fn is_in_block(i: usize, blocks: &[(usize, usize)]) -> bool {
+    blocks.iter().any(|&(s, e)| i >= s && i <= e)
 }
 
 // ---------------------------------------------------------------------
@@ -282,6 +332,7 @@ fn build_heading(
     idx: usize,
     lines: &[String],
     indents: &[usize],
+    blocks: &[(usize, usize)],
     lang: &str,
 ) -> Section {
     let h = &headings[idx];
@@ -296,13 +347,13 @@ fn build_heading(
     for c in child_idxs {
         let ch = &headings[c];
         if ch.start > cursor {
-            children.extend(build_content(lines, indents, cursor, ch.start - 1, lang));
+            children.extend(build_content(lines, indents, blocks, cursor, ch.start - 1, lang));
         }
-        children.push(build_heading(headings, c, lines, indents, lang));
+        children.push(build_heading(headings, c, lines, indents, blocks, lang));
         cursor = span_end(headings, c, last_line) + 1;
     }
     if cursor <= content_end {
-        children.extend(build_content(lines, indents, cursor, content_end, lang));
+        children.extend(build_content(lines, indents, blocks, cursor, content_end, lang));
     }
     let start = h.start + 1;
     let end = last_non_blank(lines, h.start, content_end).map(|i| i + 1).unwrap_or(h.end + 1);
@@ -315,21 +366,22 @@ fn build_heading(
 fn build_top_level(
     lines: &[String],
     indents: &[usize],
+    blocks: &[(usize, usize)],
     headings: &[Heading],
     lang: &str,
 ) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
     if headings.is_empty() {
-        sections.extend(build_content(lines, indents, 0, lines.len() - 1, lang));
+        sections.extend(build_content(lines, indents, blocks, 0, lines.len() - 1, lang));
         return sections;
     }
     let first = &headings[0];
     if first.start > 0 {
-        sections.extend(build_content(lines, indents, 0, first.start - 1, lang));
+        sections.extend(build_content(lines, indents, blocks, 0, first.start - 1, lang));
     }
     for (idx, _) in headings.iter().enumerate() {
         if parent_of(headings, idx).is_none() {
-            sections.push(build_heading(headings, idx, lines, indents, lang));
+            sections.push(build_heading(headings, idx, lines, indents, blocks, lang));
         }
     }
     sections
@@ -340,10 +392,16 @@ fn build_top_level(
 // ---------------------------------------------------------------------
 
 /// Build sections for a content range (0-based inclusive): trim blank
-/// edges, split into blank-separated paragraphs.
+/// edges, split into blank-separated paragraphs. For languages that
+/// carry indent across blanks, a paragraph merges with the following
+/// one when the following paragraph's first line is more indented
+/// than this paragraph's first line, so the indent tree does not
+/// break at a visual blank line (YAML `steps:` severed from its
+/// parent by one blank line).
 fn build_content(
     lines: &[String],
     indents: &[usize],
+    blocks: &[(usize, usize)],
     start: usize,
     end: usize,
     lang: &str,
@@ -354,7 +412,7 @@ fn build_content(
     let Some(last) = last_non_blank(lines, start, end) else {
         return Vec::new();
     };
-    let mut sections = Vec::new();
+    let mut paras: Vec<(usize, usize)> = Vec::new();
     let mut p = first;
     while p <= last {
         // Paragraph = maximal run of non-blank lines.
@@ -362,12 +420,30 @@ fn build_content(
         while q <= last && !is_blank(&lines[q]) {
             q += 1;
         }
-        sections.extend(build_paragraph(lines, indents, p, q - 1, lang));
+        paras.push((p, q - 1));
         p = q + 1;
         // Skip blank lines between paragraphs.
         while p <= last && is_blank(&lines[p]) {
             p += 1;
         }
+    }
+    if carries_indent_across_blanks(lang) {
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (ps, pe) in paras {
+            if let Some(last_m) = merged.last_mut() {
+                let (ms, _) = *last_m;
+                if indents[ps] > indents[ms] {
+                    last_m.1 = pe;
+                    continue;
+                }
+            }
+            merged.push((ps, pe));
+        }
+        paras = merged;
+    }
+    let mut sections = Vec::new();
+    for (ps, pe) in paras {
+        sections.extend(build_paragraph(lines, indents, blocks, ps, pe, lang));
     }
     sections
 }
@@ -378,6 +454,7 @@ fn build_content(
 fn build_paragraph(
     lines: &[String],
     indents: &[usize],
+    blocks: &[(usize, usize)],
     start: usize,
     end: usize,
     lang: &str,
@@ -389,11 +466,19 @@ fn build_paragraph(
         let desc = normalize_ws(&lines[start]);
         return vec![Section::new("minified", &desc, start + 1, end + 1)];
     }
-    build_indent(lines, indents, start, end, lang)
+    build_indent(lines, indents, blocks, start, end, lang)
 }
 
+/// One leaf of the indentation tree: a statement run with no
+/// indented body. Leaves are gap content (no declaration of their
+/// own), so they are synthetic gaps — the tier3 analogue of a
+/// `gap_leaf` in tiers 1/2. Header nodes (with a body) and headings
+/// are real structure and are built elsewhere, not here.
 fn leaf(start0: usize, end0: usize) -> Section {
-    Section::new("", "", start0 + 1, end0 + 1)
+    let mut s = Section::new("", "", start0 + 1, end0 + 1);
+    s.synthetic = true;
+    s.gap = true;
+    s
 }
 
 /// One step of the indentation-tree scan at line `i` of level
@@ -423,6 +508,7 @@ enum IndentStep {
 fn indent_step(
     lines: &[String],
     indents: &[usize],
+    blocks: &[(usize, usize)],
     e: usize,
     i: usize,
     lang: &str,
@@ -438,7 +524,9 @@ fn indent_step(
         // any immediately preceding decorators, continuations,
         // and comment lines (a comment block directly above a
         // declaration belongs to it); earlier base lines are
-        // their own statement leaf.
+        // their own statement leaf. Lines inside a block comment
+        // count as comment lines here, so a KDoc block folds into
+        // the declaration below it; a blank line stops the walk.
         let mut hs = j - 1;
         while hs > i {
             let pt = lines[hs - 1].trim();
@@ -448,18 +536,29 @@ fn indent_step(
                 || pt.ends_with('\\')
                 || pt.ends_with('[')
                 || is_comment_line(&lines[hs - 1], lang)
+                || is_in_block(hs - 1, blocks)
             {
                 hs -= 1;
             } else {
                 break;
             }
         }
-        let prefix = if hs > i { Some((i, hs - 1)) } else { None };
+        // Prefix / leaf / body ends are trimmed to the last
+        // non-blank line: a blank line inside a merged paragraph
+        // belongs to no section (verify_tree allows a blank to be
+        // covered 0 times).
+        let prefix = if hs > i {
+            let pe = last_non_blank(lines, i, hs - 1).unwrap_or(hs - 1);
+            Some((i, pe))
+        } else {
+            None
+        };
         // Body run: lines more indented than base.
         let mut b = j;
         while b <= e && indents[b] > base {
             b += 1;
         }
+        let body_e = last_non_blank(lines, j, b - 1).unwrap_or(b - 1);
         // Trailer: closer lines at indent <= base — but only when
         // the line after the closer is not more indented than the
         // closer itself (so `else:` with a body stays a sibling
@@ -473,16 +572,20 @@ fn indent_step(
             t += 1;
         }
         let end = if t > b { t - 1 } else { b - 1 };
+        let end = last_non_blank(lines, hs, end).unwrap_or(end);
         IndentStep::Body {
             prefix,
             node: Section::new("", "", hs + 1, end + 1),
             body_s: j,
-            body_e: b - 1,
+            body_e,
             resume: end + 1,
         }
     } else {
-        // No body: the whole base run is one leaf.
-        IndentStep::Leaf((j - 1).min(e))
+        // No body: the whole base run is one leaf, trimmed to its
+        // last non-blank line.
+        let le = (j - 1).min(e);
+        let le = last_non_blank(lines, i, le).unwrap_or(le);
+        IndentStep::Leaf(le)
     }
 }
 
@@ -512,10 +615,16 @@ struct IndentFrame {
 /// back to tier 3 could overflow the stack. A frame is completed
 /// before its parent resumes, which is exactly the old call/return
 /// order, so the produced tree is identical.
-fn build_indent(lines: &[String], indents: &[usize], s: usize, e: usize, lang: &str) -> Vec<Section> {
+fn build_indent(lines: &[String], indents: &[usize], blocks: &[(usize, usize)], s: usize, e: usize, lang: &str) -> Vec<Section> {
     let mut stack = vec![IndentFrame { e, i: s, nodes: Vec::new(), pending: None }];
     loop {
         let top = stack.len() - 1;
+        // Skip blank lines: they belong to no section (verify_tree
+        // allows a blank line to be covered 0 times), so a step
+        // never starts on one.
+        while stack[top].i <= stack[top].e && is_blank(&lines[stack[top].i]) {
+            stack[top].i += 1;
+        }
         if stack[top].i > stack[top].e {
             // Level finished: attach its nodes as the children of
             // the parent's pending node (or return them at the top).
@@ -543,7 +652,7 @@ fn build_indent(lines: &[String], indents: &[usize], s: usize, e: usize, lang: &
         // ends before a new frame is pushed below.
         let step = {
             let frame = &stack[top];
-            indent_step(lines, indents, frame.e, frame.i, lang)
+            indent_step(lines, indents, blocks, frame.e, frame.i, lang)
         };
         match step {
             IndentStep::Leaf(end) => {
@@ -719,6 +828,12 @@ fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: boo
         } else {
             s.kind = "comment".to_string();
         }
+        // Members for gap leaves (Round C): one entry per
+        // declaration-like own line (see `gap_members`).
+        if s.synthetic && s.gap {
+            let kind = s.kind.clone();
+            s.members = gap_members(&kind, &own, lines, markers, block_end, show_comments);
+        }
         return;
     }
     // Kind by content sniff over own non-comment lines.
@@ -727,11 +842,64 @@ fn finalize_one(s: &mut Section, lines: &[String], lang: &str, is_first_top: boo
         !is_blank(line) && strip_comment(line, markers).is_none() && looks_like_code_line(line)
     });
     s.kind = if code_like { "code".to_string() } else { "text".to_string() };
+    // Members for gap leaves (Round C): one entry per
+    // declaration-like own line (see `gap_members`).
+    if s.synthetic && s.gap {
+        let kind = s.kind.clone();
+        s.members = gap_members(&kind, &own, lines, markers, block_end, show_comments);
+    }
     // A license block attached above a real declaration is not a
     // description: drop the comment, keep the range.
     if !comment_texts.is_empty() && looks_like_license(&comment_texts.join(" ")) {
         s.comment = None;
     }
+}
+
+/// Members for a tier-3 gap leaf (Round C): one entry per
+/// declaration-like own line, so the grouped lines are
+/// recoverable. A line counts when it is non-blank and (in
+/// comments-dropped mode) not a comment line; in show-comments
+/// mode comment lines are members too, with kind "comment".
+/// Shebang lines never count. The comment predicate mirrors the
+/// description search above (leading block-comment span plus line
+/// markers); block-comment interior lines away from the leading
+/// block read as code, as they do there.
+fn gap_members(
+    kind: &str,
+    own: &[usize],
+    lines: &[String],
+    markers: &[&str],
+    block_end: Option<usize>,
+    show_comments: bool,
+) -> Vec<Member> {
+    own.iter()
+        .filter(|&&n| {
+            let line = &lines[n - 1];
+            if is_blank(line) || line.trim_start().starts_with("#!") {
+                return false;
+            }
+            show_comments || !is_comment_like(n, line, markers, block_end)
+        })
+        .map(|&n| {
+            let line = &lines[n - 1];
+            Member {
+                line: n,
+                text: normalize_ws(line),
+                kind: if is_comment_like(n, line, markers, block_end) {
+                    "comment".to_string()
+                } else {
+                    kind.to_string()
+                },
+            }
+        })
+        .collect()
+}
+
+/// True when line `n` (1-based) is a comment line for the member
+/// predicate: inside the leading block-comment span, or a line
+/// comment for the language.
+fn is_comment_like(n: usize, line: &str, markers: &[&str], block_end: Option<usize>) -> bool {
+    block_end.map(|e| n <= e).unwrap_or(false) || strip_comment(line, markers).is_some()
 }
 
 #[cfg(test)]
@@ -816,6 +984,57 @@ mod tests {
         assert!(o.sections[0].synthetic);
         assert_eq!(o.sections[1].description, "fn main() {}");
         assert_eq!(o.sections[1].comment, None);
+    }
+
+    #[test]
+    fn gap_leaves_are_marked_gap_and_synthetic() {
+        // Every leaf produced by the generic tier's indent tree is
+        // gap content: `gap=true` and `synthetic=true`, not just
+        // license headers. Header nodes (with an indented body)
+        // and headings are real structure and stay `gap=false`
+        // (Round A model fix).
+        let src = "import os\n\ndef foo():\n    x = 1\n    return x\n";
+        let o = outline_generic(src, &opts("python"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let leaf = flat.iter().find(|s| s.description == "import os").expect("import leaf");
+        assert!(leaf.is_leaf());
+        assert!(leaf.gap, "generic leaf must have gap=true");
+        assert!(leaf.synthetic, "generic leaf must have synthetic=true");
+        let body = flat.iter().find(|s| s.description == "def foo():").expect("def node");
+        assert!(!body.is_leaf());
+        assert!(!body.gap, "header node with a body must have gap=false");
+        let inner = flat.iter().find(|s| s.description == "x = 1").expect("body leaf");
+        assert!(inner.gap, "body leaf must have gap=true");
+        assert!(inner.synthetic, "body leaf must have synthetic=true");
+        // Headings are real structure, not gaps.
+        let md = "# Title\n\nsome body\n";
+        let o = outline_generic(md, &opts("markdown"));
+        check_ok(&o, md);
+        let heading = o.sections.iter().find(|s| s.kind == "heading").expect("heading");
+        assert!(!heading.gap, "heading must have gap=false");
+    }
+
+    #[test]
+    fn gap_leaf_lists_one_member_per_line() {
+        // Round C: a gap leaf records one member per
+        // declaration-like line in its run, so the grouped lines
+        // are recoverable.
+        let src = "import os\n\ndef foo():\n    x = 1\n    return x\n";
+        let o = outline_generic(src, &opts("python"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let inner = flat.iter().find(|s| s.description == "x = 1").expect("body leaf");
+        assert!(inner.gap);
+        assert_eq!((inner.start_line, inner.end_line), (4, 5));
+        assert_eq!(inner.members.len(), 2);
+        assert_eq!(inner.members[0].line, 4);
+        assert_eq!(inner.members[0].text, "x = 1");
+        assert_eq!(inner.members[0].kind, "code");
+        assert_eq!(inner.members[1].line, 5);
+        assert_eq!(inner.members[1].text, "return x");
     }
 
     #[test]
@@ -962,7 +1181,7 @@ mod tests {
         let n = 10_000;
         let lines: Vec<String> = (0..n).map(|i| format!("level{i}")).collect();
         let indents: Vec<usize> = (0..n).collect();
-        let mut sections = build_indent(&lines, &indents, 0, n - 1, "text");
+        let mut sections = build_indent(&lines, &indents, &[], 0, n - 1, "text");
         finalize_tree(&mut sections, &lines, "text", true);
         assert_eq!(count_all(&sections), n);
         assert_eq!(sections.len(), 1);
@@ -970,6 +1189,39 @@ mod tests {
         let mut flat = Vec::new();
         flatten(&sections, &mut flat);
         assert_eq!(flat.last().unwrap().description, "level9999");
+    }
+
+    #[test]
+    fn ten_thousand_level_indentation_drops_on_a_small_stack() {
+        // Regression test for the Windows stack overflow (tier-3
+        // 10,000-level test): construction, finalization, counting
+        // and flattening are all iterative and complete on a 1 MiB
+        // stack, but dropping the 10,000-deep tree used to recurse
+        // once per level through the derived `Drop` and overflow.
+        // The drop must stay iterative (see `Section`'s `Drop`
+        // impl in model.rs), so the whole body — including the
+        // drop — runs on a 1 MiB thread.
+        let child = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let n = 10_000;
+                let lines: Vec<String> = (0..n).map(|i| format!("level{i}")).collect();
+                let indents: Vec<usize> = (0..n).collect();
+                let mut sections = build_indent(&lines, &indents, &[], 0, n - 1, "text");
+                finalize_tree(&mut sections, &lines, "text", true);
+                assert_eq!(count_all(&sections), n);
+                assert_eq!(sections.len(), 1);
+                let mut flat = Vec::new();
+                flatten(&sections, &mut flat);
+                assert_eq!(flat.last().unwrap().description, "level9999");
+                drop(flat);
+                drop(sections);
+            })
+            .unwrap();
+        assert!(
+            child.join().is_ok(),
+            "10,000-deep tier-3 tree must drop on a 1 MiB stack"
+        );
     }
 
     #[test]
@@ -1041,5 +1293,72 @@ mod tests {
         let o = outline_generic(&src, &opts("markdown"));
         check_ok(&o, &src);
         assert_eq!(o.sections.len(), 200);
+    }
+
+    // ---- Round D: indent context across blank lines (gated) ----
+
+    #[test]
+    fn yaml_steps_nest_across_blank_line() {
+        // docs.yml shape: the named steps are severed from
+        // jobs/docs/steps by the blank line before `steps:`.
+        // The gated blank-line merge must carry the indent
+        // context across it, so the steps nest under `steps:`.
+        let src = "on:\n  pull_request:\n    types: [closed]\n\njobs:\n  docs:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n      - name: Generate docs\n        run: npm run docs\n      - name: Commit docs\n        run: git commit -m \"docs\"\n";
+        let o = outline_generic(src, &opts("yaml"));
+        check_ok(&o, src);
+        // Two top-level keys: `on:` and `jobs:` (no merging
+        // across same-indent paragraphs).
+        assert_eq!(o.sections.len(), 2, "on: and jobs: stay separate top-level keys");
+        let jobs = o.sections.iter().find(|s| s.description == "jobs:").expect("jobs:");
+        let docs = jobs.children.iter().find(|s| s.description == "docs:").expect("docs:");
+        let steps = docs.children.iter().find(|s| s.description == "steps:").expect("steps:");
+        // The two `- uses:` lines are one leaf (a same-indent run
+        // with no body), then the two named steps are headers.
+        assert_eq!(steps.children.len(), 3, "uses leaf + 2 named steps under steps:");
+        let uses = &steps.children[0];
+        assert!(uses.is_leaf(), "uses run is one leaf");
+        assert!(uses.description.contains("actions/checkout"), "uses leaf: {:?}", uses.description);
+        assert_eq!(uses.members.len(), 2, "both uses lines are members of the leaf");
+        assert!(uses.members[1].text.contains("actions/setup-node"), "second uses line");
+        let descs: Vec<&str> = steps.children.iter().map(|s| s.description.as_str()).collect();
+        assert!(descs.iter().any(|d| d.contains("Generate docs")), "Generate docs step: {descs:?}");
+        assert!(descs.iter().any(|d| d.contains("Commit docs")), "Commit docs step: {descs:?}");
+    }
+
+    #[test]
+    fn yaml_top_level_keys_stay_separate() {
+        // Same-indent paragraphs never merge, even for a gated
+        // language: top-level keys stay siblings.
+        let src = "name: CI\non:\n  push:\n    branches: [main]\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n";
+        let o = outline_generic(src, &opts("yaml"));
+        check_ok(&o, src);
+        assert_eq!(o.sections.len(), 3, "name:, on:, jobs: stay separate");
+        assert_eq!(o.sections[0].description, "name: CI");
+        assert_eq!(o.sections[1].description, "on:");
+        assert_eq!(o.sections[2].description, "jobs:");
+    }
+
+    #[test]
+    fn markdown_paragraphs_stay_separate_across_blank_lines() {
+        // The blank-line merge is gated to indent-structured
+        // languages: in prose, blank-line paragraphing is
+        // load-bearing and paragraphs stay separate.
+        let src = "First paragraph of prose.\n\nSecond paragraph of prose.\n\nThird paragraph.\n";
+        let o = outline_generic(src, &opts("markdown"));
+        check_ok(&o, src);
+        assert_eq!(o.sections.len(), 3, "markdown paragraphs stay separate");
+    }
+
+    #[test]
+    fn kdoc_block_folds_into_declaration() {
+        // A KDoc block directly above a declaration belongs to it:
+        // the header walk treats in-block-comment lines as comment
+        // lines, so the fun section starts at the `/**` line.
+        let src = "/**\n * Sorts the array.\n *\n * @param arr the array\n */\nfun sort(arr: IntArray) {\n    val n = arr.size\n}\n";
+        let o = outline_generic(src, &opts("kotlin"));
+        check_ok(&o, src);
+        assert_eq!(o.sections.len(), 1, "KDoc + fun is one section");
+        assert_eq!((o.sections[0].start_line, o.sections[0].end_line), (1, 8));
+        assert_eq!(o.sections[0].description, "fun sort(arr: IntArray) {");
     }
 }

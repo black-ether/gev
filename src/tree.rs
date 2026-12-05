@@ -732,7 +732,7 @@ fn build_member(
             return merged;
         }
     }
-    (vec![build_section_node(s, lines, depth, cur_depth, opts, inline)], 1)
+    (vec![build_section_node(s, lines, depth, cur_depth, opts, inline, "", None)], 1)
 }
 
 /// A section's inline lines, if `rrg line --tree` asked for any.
@@ -807,6 +807,16 @@ fn mark_inline_details(details: &mut [TNode], lines: &[InlineLine]) {
 }
 
 /// Render one section as a display node (container or leaf line).
+/// `prefix` is the compressed-path prefix built from wrapper links
+/// above this section (empty when there are none); `head` is the
+/// chain head's range, whose span the compressed row displays.
+/// A wrapper link collapses into its single child at the same
+/// display depth, extending the prefix with this wrapper's tree
+/// title (condition paraphrase for `if` kinds, via
+/// `section_title`) and keeping the outermost head's range — the
+/// tree's half of the ONE shared promotion rule (Round D); the
+/// text renderer resolves chains the same way. Children of a
+/// rendered section start a fresh chain (empty prefix, no head).
 fn build_section_node(
     s: &Section,
     lines: &[String],
@@ -814,12 +824,45 @@ fn build_section_node(
     cur_depth: usize,
     opts: &RenderOpts,
     inline: Option<&InlineMap>,
+    prefix: &str,
+    head: Option<(usize, usize)>,
 ) -> TNode {
+    if s.is_wrapper_link() {
+        let child = &s.children[0];
+        let mut prefix = prefix.to_string();
+        // Same-line dedupe (same `start_line` proxy as the text
+        // renderer): the child's description already carries that
+        // line, so the wrapper's part is skipped.
+        if s.start_line != child.start_line {
+            let part = section_title(s, lines, opts);
+            if prefix.is_empty() {
+                prefix = part;
+            } else {
+                prefix = format!("{prefix} › {part}");
+            }
+        }
+        let head = Some(head.unwrap_or((s.start_line, s.end_line)));
+        return build_section_node(child, lines, depth, cur_depth, opts, inline, &prefix, head);
+    }
+    // Displayed range: the chain head's range when reached through
+    // wrappers, else the section's own range.
+    let (rstart, rend) = head.unwrap_or((s.start_line, s.end_line));
+    let cend = extend_end(lines, rend);
+    // A title formed from the section carries the compressed-path
+    // prefix; titles formed from a comment do not get it twice
+    // (the prefix is already on the container title).
+    let title = |base: String| -> String {
+        if prefix.is_empty() {
+            base
+        } else {
+            format!("{prefix} › {base}")
+        }
+    };
     // A member-title comment makes the section a container titled by
     // the comment; the section itself is the first child (its own
     // declaration line, with no suffix of its own — the container
     // carries the collapse count), followed by its children when shown.
-    if let Some(title) = member_title(s) {
+    if let Some(comment_title) = member_title(s) {
         let mut self_leaf = self_leaf_line(s, lines);
         self_leaf.suffix = String::new();
         let mut children: Vec<(usize, TNode)> = vec![(own_start(s, lines), self_leaf)];
@@ -827,12 +870,12 @@ fn build_section_node(
             for c in &s.children {
                 children.push((
                     own_start(c, lines),
-                    build_section_node(c, lines, depth, cur_depth + 1, opts, inline),
+                    build_section_node(c, lines, depth, cur_depth + 1, opts, inline, "", None),
                 ));
             }
         }
         let children = merge_inline(children, inline_detail_nodes(s, inline));
-        let node = TNode::container(&title, s.start_line, extend_end(lines, s.end_line), children);
+        let node = TNode::container(&title(comment_title), rstart, cend, children);
             return node;
     }
     // A childless code/imports section headed by a comment becomes a
@@ -844,14 +887,19 @@ fn build_section_node(
         // the section a container titled by that comment — it falls
         // through to the bare leaf, whose title comes from code.
         if opts.show_comments {
-            if let Some(head) = heading_comment(s, lines) {
-                let title = clean_title(&lines[head - 1]);
-                let mut details = expand_lines_as_details(lines, head + 1, s.end_line, opts.show_comments);
+            if let Some(head_line) = heading_comment(s, lines) {
+                let comment_title = clean_title(&lines[head_line - 1]);
+                let mut details = expand_lines_as_details(lines, head_line + 1, s.end_line, opts.show_comments);
                 mark_inline_details(&mut details, inline_lines_for(s, inline));
-                return TNode::container(&title, s.start_line, extend_end(lines, s.end_line), details);
+                return TNode::container(&title(comment_title), rstart, cend, details);
             }
         }
-        let bare = build_bare_leaf(s, lines, opts.show_comments);
+        let mut bare = build_bare_leaf(s, lines, opts.show_comments);
+        if head.is_some() {
+            bare.label = title(bare.label);
+            bare.start = rstart;
+            bare.end = rend;
+        }
         let inline_nodes = inline_detail_nodes(s, inline);
         if inline_nodes.is_empty() {
             return bare;
@@ -860,34 +908,40 @@ fn build_section_node(
         // lines are its children. (Keeping the bare leaf too would
         // show the first statement twice.)
         let children: Vec<TNode> = inline_nodes.into_iter().map(|(_, n)| n).collect();
-        return TNode::container(&s.description, s.start_line, extend_end(lines, s.end_line), children);
+        return TNode::container(&title(s.description.clone()), rstart, cend, children);
     }
     // Ordinary section: a container when its children are shown,
     // else a leaf line.
     if !s.children.is_empty() && cur_depth < depth {
-        let label = section_title(s, lines, opts);
+        let label = title(section_title(s, lines, opts));
         let children: Vec<(usize, TNode)> = s
             .children
             .iter()
             .map(|c| {
                 (
                     own_start(c, lines),
-                    build_section_node(c, lines, depth, cur_depth + 1, opts, inline),
+                    build_section_node(c, lines, depth, cur_depth + 1, opts, inline, "", None),
                 )
             })
             .collect();
         let children = merge_inline(children, inline_detail_nodes(s, inline));
-        return TNode::container(&label, s.start_line, extend_end(lines, s.end_line), children);
+        return TNode::container(&label, rstart, cend, children);
     }
     let inline_nodes = inline_detail_nodes(s, inline);
     if inline_nodes.is_empty() {
-        return self_leaf_line(s, lines);
+        let mut leaf = self_leaf_line(s, lines);
+        if head.is_some() {
+            leaf.label = title(leaf.label);
+            leaf.start = rstart;
+            leaf.end = rend;
+        }
+        return leaf;
     }
     // The container title is the section itself; the inline lines
     // are its children. (Keeping the self-leaf too would show the
     // declaration twice, once summarized and once verbatim.)
     let children: Vec<TNode> = inline_nodes.into_iter().map(|(_, n)| n).collect();
-    TNode::container(&section_title(s, lines, opts), s.start_line, extend_end(lines, s.end_line), children)
+    TNode::container(&title(section_title(s, lines, opts)), rstart, cend, children)
 }
 
 /// The heading comment of a childless section, if any: the

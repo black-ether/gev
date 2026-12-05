@@ -1,15 +1,17 @@
 fixtures/powershell/sample.ps1
 L1-8   | [CmdletBinding()]
 L9-15  | param(
-L16-26 | function Get-Greeting {
+L10-11 |   [string]$Name,
+L13-14 |   [switch]$Loud
+L17-26 | function Get-Greeting {
 L18    |   param([string]$Who)
-L19-20 |   if ($Loud) {
-L21-22 |   } elseif ($Who -eq "World") {
-L23-25 |   } else {
+L19-25 |   if ($Loud) {
+L21-22 |     } elseif ($Who -eq "World") {
+L23-25 |     } else {
 L28-30 | $text = @"
 L32-42 | switch ($Name) {
 L33-35 |   'add' {
 L36-38 |   'list' {
 L39-41 |   default {
-L43-45 | try {
-L46-48 | } catch {
+L44-48 | try {
+L46-48 |   } catch {

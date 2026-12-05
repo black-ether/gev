@@ -406,3 +406,61 @@ model download. Both runs are reported in `bench/bench-p5.md`;
 the contaminated run is not hidden. Dir/RSS/get/binary numbers
 reproduce P4 within noise. Consolidated `results/benchmark.csv`
 is the file P6 should quote.
+
+# Language support — TSX / CSS / HTML (2026-12-05)
+
+Jojo's decisions on the language-support plan
+(`~/workspace/rrg-lang-support-plan.md`): TSX gets a new language
+id; CSS and HTML get tree-sitter grammars (plan options CSS-2 /
+HTML-4). Implemented by Ether (Hana unavailable; Jojo assigned
+the rrg side for this work too).
+
+## TSX — new language id `tsx` (no new dependency)
+
+Detection maps `.tsx` → `tsx` (Grammar); `language_for("tsx")`
+returns `LANGUAGE_TSX` from the already-pinned
+tree-sitter-typescript 0.23.2. The TSX node kinds are a superset
+of TypeScript's, so `tsx` shares the typescript override table
+(alias in `overrides_for`) and the typescript TOML profile (the
+tier-2 fallback finds it by extension). gev composes the TSX
+highlight query as JavaScript + TypeScript + the JSX layer —
+verified by test to compile against the TSX grammar and to paint
+JSX tags. JSX elements are not sections; they are body lines of
+the component section. Binary size delta measured at the stage
+commit (the crate already compiled both parsers).
+
+## CSS — tree-sitter-css grammar (plan option CSS-2)
+
+| Crate | Pinned version | Why |
+|---|---|---|
+| `tree-sitter-css` | 0.25.0 | CSS grammar for tier 1 + gev colour (`HIGHLIGHTS_QUERY`). Trial-built against the pinned core 0.27.2 first (scratch crate: builds clean, root kind `stylesheet`, zero ERROR nodes on an @media sample) — its dependency shape matches tree-sitter-rust's (`tree-sitter` dev-only, `tree-sitter-language ^0.1` normal). Added to both Cargo.tomls. Size: +118,064 B (rrg) / +120,696 B (gev). |
+
+Extraction is override-table data (`src/overrides.toml`): the
+grammar exposes no fields, so a rule's name is its `selectors`
+child and the at-rule statements name themselves — one new
+override field, `name_self`, covers the latter. The CSS at-rule
+kinds (`media_statement` etc.) are carved out of the
+`_statement` exclusion in `is_excluded_kind`: they are
+containers, not control flow. `.css` detection flips from
+ProfileOnly to Grammar. **`.scss`/`.less` deliberately keep
+their own ids and stay on the generic tier** (they previously
+detected as `css`; folding them into the new grammar would
+parse SCSS/LESS as plain CSS and error on `$variables`/`@mixin`).
+The ride-along decision is Jojo's and was not made.
+
+## HTML — tree-sitter-html grammar (plan option HTML-4)
+
+| Crate | Pinned version | Why |
+|---|---|---|
+| `tree-sitter-html` | 0.23.2 | HTML grammar for tier 1 + gev colour (`HIGHLIGHTS_QUERY`). Trial-built against the pinned core 0.27.2 first (builds clean, root kind `document`, zero ERROR nodes on a sample with an inline `<script>`); same dependency shape as tree-sitter-rust. Added to both Cargo.tomls. Size: +23,920 B (rrg) / +24,136 B (gev). |
+
+Extraction is override-table data again: an element's name is
+its `start_tag` child, whose presence also qualifies it as a
+container. `script_element`/`style_element` are labelled
+`script`/`style`; their contents are a single `raw_text` node,
+so embedded JS/CSS stays inside its element section (the old
+generic-tier leak of script functions to top level is gone) and
+renders as plain body lines — gev runs no injection queries,
+the accepted cost of this route (the plan noted the syntect
+route would have coloured more of the file). Detection flips
+html from ProfileOnly to Grammar.

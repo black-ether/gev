@@ -46,6 +46,40 @@ impl Tier {
     }
 }
 
+/// Where a section's attached [`Section::comment`] came from.
+/// Renderers show a comment as a trailing `   // …` header suffix
+/// only when it came from *above* the declaration: a docstring or
+/// an inner-doc block lives *inside* the section's own body, so
+/// repeating it on the header line duplicates body content the
+/// viewer can already show (the TUI shows the docstring line
+/// itself when the section is expanded). The comment text stays
+/// in the model and in JSON either way; only the header suffix
+/// is suppressed for `Body`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentOrigin {
+    /// A comment block above the declaration (the tier-2 and
+    /// tier-3 attachment paths only ever produce this).
+    #[default]
+    Leading,
+    /// Inside the body: a leading docstring (first string
+    /// statement) or leading inner-doc (`//!`) comments.
+    Body,
+}
+
+/// One grouped item inside a section: a member of an `imports`
+/// group or of a merged `kind (N items)` group. The count that used
+/// to live in the kind string (`code (4 items)`) now lives in
+/// `Section.members.len()`; the JSON kind is the plain kind.
+#[derive(Debug, Clone, Serialize)]
+pub struct Member {
+    /// 1-based line of the item.
+    pub line: usize,
+    /// The item's source text (whitespace-normalized description).
+    pub text: String,
+    /// The item's own kind (e.g. `code`, `import`).
+    pub kind: String,
+}
+
 /// One section of a file outline.
 #[derive(Debug, Clone, Serialize)]
 pub struct Section {
@@ -58,11 +92,44 @@ pub struct Section {
     /// 1-based inclusive line range.
     pub start_line: usize,
     pub end_line: usize,
+    /// Precise source span in byte offsets into the file
+    /// (`start_byte` inclusive, `end_byte` exclusive), when the
+    /// producing tier knows it (tree-sitter tier only, from the
+    /// node's span). Line ranges are display coordinates: two
+    /// sections can legitimately share a boundary line (e.g. a
+    /// closing brace and the next item on one line, `}impl S {`),
+    /// and their line ranges then cannot both be complete without
+    /// overlapping — the byte span is the authoritative span, and
+    /// it never overlaps between siblings. `None` when unknown
+    /// (profile/generic tiers, gap leaves, imports). Omitted
+    /// from JSON when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_byte: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_byte: Option<usize>,
     /// Attached comment: first sentence, rendered with a `//` marker
     /// regardless of language. `None` when no comment attaches.
     pub comment: Option<String>,
+    /// Origin of `comment` (see [`CommentOrigin`]). Render-time
+    /// bookkeeping only: never serialized, so the JSON shape is
+    /// unchanged.
+    #[serde(skip)]
+    pub comment_origin: CommentOrigin,
+    /// 1-based inclusive line span of a `Body`-origin comment
+    /// (the docstring / inner-doc lines themselves, inside this
+    /// section's range), when the producing tier knows it
+    /// (tier 1 only). The numbered text renderer uses it to show
+    /// the docstring as the section's first body lines instead
+    /// of the suppressed header suffix. Never serialized.
+    #[serde(skip)]
+    pub comment_lines: Option<(usize, usize)>,
     /// Child sections.
     pub children: Vec<Section>,
+    /// Grouped items this section stands for (members of an
+    /// `imports` group or of a merged `kind (N items)` group).
+    /// Empty for ordinary sections; omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Member>,
     /// True when the section does not correspond to a single
     /// declaration/heading in the source: gap sections, `part k/n`
     /// splits, and merged `kind (N items)` groups.
@@ -73,10 +140,41 @@ pub struct Section {
     /// synthetic but not gaps.
     #[serde(skip)]
     pub gap: bool,
+    /// Kind labels of the synthetic-wrapper ancestors between this
+    /// section and its nearest non-wrapper ancestor, outermost
+    /// first (e.g. `["if", "else"]` for a function in the `else`
+    /// branch of a top-level `if`). Empty for ordinary sections.
+    /// The wrapper ancestors themselves are real nodes in the
+    /// tree (see `is_wrapper_link`); this records the promotion
+    /// so JSON consumers see it without walking the tree.
+    /// Omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
     /// Number of descendants hidden when this section is folded at the
     /// requested depth. Computed at render time, not stored by producers.
     #[serde(skip)]
     pub hidden_descendants: usize,
+}
+
+impl Drop for Section {
+    /// Iterative destruction: a deeply nested tree (10,000 levels)
+    /// must not overflow the stack when dropped. The derived `Drop`
+    /// recurses once per nesting level through `children` — the
+    /// 10,000-level tier-1/tier-3 tests overflowed a 1 MiB thread
+    /// (Windows `STATUS_STACK_OVERFLOW`) at destruction time, after
+    /// construction, traversal and validation had all completed on
+    /// the same stack. Draining each node's children onto an
+    /// explicit heap stack keeps destruction O(1) in stack: a node
+    /// whose children were drained drops shallowly (its own `Drop`
+    /// then runs on an empty `children` vec and returns at once).
+    /// The other fields (`members`, `skipped`) are flat vecs of
+    /// leaves and never recurse.
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(node.children.drain(..));
+        }
+    }
 }
 
 impl Section {
@@ -86,11 +184,54 @@ impl Section {
             description: description.to_string(),
             start_line,
             end_line,
+            start_byte: None,
+            end_byte: None,
             comment: None,
+            comment_origin: CommentOrigin::Leading,
+            comment_lines: None,
             children: Vec::new(),
+            members: Vec::new(),
             synthetic: false,
             gap: false,
+            skipped: Vec::new(),
             hidden_descendants: 0,
+        }
+    }
+
+    /// True when this section is a collapsible wrapper link: a
+    /// synthetic wrapper, or a tier-3 structural grouping header
+    /// (`code`/`text`), with exactly one child. Renderers fold
+    /// such a node into its child — the child's displayed
+    /// description is prefixed with the wrapper chain joined by
+    /// ` › ` — instead of showing it as its own line. A real
+    /// declaration (`fn`, `class`, …) never collapses, however
+    /// few children it has: it always keeps its own line, so a
+    /// function body gaining wrapper children does not change
+    /// `-d1` output. See ASSUMPTIONS.md (Round D).
+    pub fn is_wrapper_link(&self) -> bool {
+        if self.children.len() != 1 {
+            return false;
+        }
+        // Tier-1 synthetic wrappers (`if`/`object`/`call`/…)
+        // and tier-3 grouping headers are structural scaffolding;
+        // a single-child chain of them carries no branching
+        // information, so joining it loses nothing. Gap leaves,
+        // split parts and merged groups are childless, so they
+        // never match; a `code`/`text` section with a child is a
+        // tier-3 header (no tier-1/2 declaration uses those kinds).
+        self.synthetic || matches!(self.kind.as_str(), "code" | "text")
+    }
+
+    /// The comment to render as this section's trailing
+    /// `   // …` header suffix: the attached comment when it came
+    /// from above the declaration, `None` for a docstring /
+    /// inner-doc comment (that text is body content, shown as
+    /// body lines where a renderer shows body lines — never
+    /// duplicated on the header).
+    pub fn header_comment(&self) -> Option<&str> {
+        match self.comment_origin {
+            CommentOrigin::Leading => self.comment.as_deref(),
+            CommentOrigin::Body => None,
         }
     }
 
@@ -350,6 +491,23 @@ pub struct FileOutline {
     pub sections: Vec<Section>,
     /// Coverage statistics for this file.
     pub stats: Stats,
+    /// Why the outline fell back to a lower tier (`None` when the
+    /// tier in `tier` is the intended one for the language).
+    /// Values: tier-1 health-check reasons (`"error-share"`,
+    /// `"no-sections"`, `"parse-timeout-or-no-grammar"`),
+    /// `"no-grammar"` / `"no-profile"` (an explicit `--tier`
+    /// request could not be satisfied), `"tier-panic"`. A
+    /// downstream consumer (PREX) must treat a present reason as
+    /// a degraded outline, not a complete structural
+    /// representation. Omitted from JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// True when the requested/detected language is not a
+    /// recognized language (no grammar, no profile, no known
+    /// generic handling): the outline is generic line structure
+    /// for an unsupported language. Omitted from JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lang_unknown: bool,
 }
 
 /// Split/merge thresholds from the spec (P1 makes them configurable via
@@ -372,6 +530,25 @@ pub mod defaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_comment_only_for_leading_origin() {
+        let mut s = Section::new("class", "class Item:", 11, 22);
+        s.comment = Some("A line item on an order.".to_string());
+        // Default origin is Leading: the suffix shows.
+        assert_eq!(s.header_comment(), Some("A line item on an order."));
+        // A docstring-sourced comment stays in the model but
+        // never becomes a header suffix.
+        s.comment_origin = CommentOrigin::Body;
+        assert_eq!(s.header_comment(), None);
+        assert_eq!(s.comment.as_deref(), Some("A line item on an order."));
+        // Neither origin field is serialized: the JSON shape is
+        // exactly the pre-origin shape.
+        let v = serde_json::to_value(&s).expect("section serializes");
+        assert_eq!(v["comment"], "A line item on an order.");
+        assert!(v.get("comment_origin").is_none());
+        assert!(v.get("comment_lines").is_none());
+    }
 
     #[test]
     fn aggregate_tier_is_common_tier_or_mixed() {

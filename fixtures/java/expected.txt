@@ -1,9 +1,10 @@
 fixtures/java/sample.java
 L1-2   | package sample;
 L4     | import java.util.List;
-L5-31  | public class Parser {
+L6-31  | public class Parser {
 L10    |   private final String src;
 L11    |   private int pos;
 L13-15 |   public Parser(String src) {
 L17-25 |   public String nextToken() {
+L21-23 |     if (pos >= src.length()) {
 L27-30 |   public static void main(String[] args) {

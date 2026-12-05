@@ -228,10 +228,43 @@ fn json_output_is_valid_and_carries_tier() {
     assert_eq!(v["tier"], "treesitter");
     assert_eq!(v["lang"], "python");
     assert!(v["sections"][0].get("id").is_none());
-    assert!(v["sections"][0].get("kind").is_none());
+    // Kind is in JSON (Round A: restored); the first section is the
+    // `import os` imports group, kind `imports`.
+    assert_eq!(v["sections"][0]["kind"], "imports");
     assert_eq!(v["sections"][0]["description"], "import os");
     assert!(v["hash"].as_str().unwrap().len() == 6);
     assert!(v["stats"]["total_sections"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn json_carries_fallback_and_unknown_language() {
+    // Check 3: degraded parsing is visible programmatically.
+    // A normal file carries no fallback/lang_unknown/degraded keys.
+    let d = TempDir::new("degraded");
+    let f = d.write("a.py", PY);
+    let o = run(&["--json", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert!(v.get("fallback_reason").is_none());
+    assert!(v.get("lang_unknown").is_none());
+    assert!(v.get("degraded").is_none());
+    // An explicitly requested unknown language is flagged, and
+    // noted on stderr — but still outlines (exit 0).
+    let o = run(&["--json", "--lang", "klingon", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert_eq!(v["lang_unknown"], true);
+    assert_eq!(v["lang"], "klingon");
+    assert!(stderr(&o).contains("language 'klingon' is not recognized"));
+    // An explicit --tier request that cannot be satisfied is a
+    // fallback with a machine-readable reason and degraded=true.
+    let y = d.write("b.yml", "name: x\njobs:\n  build:\n    steps:\n      - run: echo hi\n");
+    let o = run(&["--json", "--tier", "treesitter", y.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(stdout(&o).trim()).expect("valid JSON");
+    assert_eq!(v["tier"], "generic");
+    assert_eq!(v["fallback_reason"], "no-grammar");
+    assert_eq!(v["degraded"], true);
 }
 
 #[test]
@@ -682,7 +715,7 @@ fn line_single_shows_only_the_target_line() {
     // the target shows.
     assert!(out.lines().next().unwrap().ends_with("a.rs"), "{out}");
     assert!(out.contains("L1-5 | fn alpha()"), "{out}");
-    assert!(out.contains("L6-9 | fn beta()"), "{out}");
+    assert!(out.contains("L7-9 | fn beta()"), "{out}");
     assert!(out.contains("3 >       let a = 1;"), "{out}");
     assert!(!out.contains("  1 |"), "{out}");
     assert!(!out.contains("  2 |"), "{out}");
@@ -748,12 +781,19 @@ fn find_regex_literal_folder_and_no_match() {
     let o = run(&["find", "def \\w+", d.path.join("sub").to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("sub/a.py"), "{out}");
+    // The header prints each file's path with the platform's
+    // separator, so the expected tail is built with
+    // `MAIN_SEPARATOR` rather than a hardcoded `/`.
+    let sep = std::path::MAIN_SEPARATOR;
+    assert!(out.contains(&format!("sub{sep}a.py")), "{out}");
     assert!(out.contains("L1-2 | def foo():"), "{out}");
     assert!(out.contains("1 >   def foo():"), "{out}");
-    assert!(out.contains("L3-5 | def bar():"), "{out}");
+    // `def bar()` starts on its own line (L4), not the blank line
+    // above it (Round B fold fix: blank-only gaps do not extend a
+    // section's start).
+    assert!(out.contains("L4-5 | def bar():"), "{out}");
     assert!(out.contains("4 >   def bar():"), "{out}");
-    assert!(out.contains("sub/b.py"), "{out}");
+    assert!(out.contains(&format!("sub{sep}b.py")), "{out}");
     assert!(out.contains("L1-2 | x = 1"), "{out}");
     assert!(out.contains("2 >   # def not-a-def"), "{out}");
     // `--tree` renders the matches as detail lines under their section.
@@ -830,7 +870,7 @@ fn line_outline_flags_work_after_subcommand() {
     // `beta` child folded at depth 1 as its own line).
     let o = run(&["line", "1", f.to_str().unwrap(), "-d", "2"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(stdout(&o).contains("L6-9 | fn beta()"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("L7-9 | fn beta()"), "{}", stdout(&o));
 }
 
 #[test]
@@ -899,7 +939,11 @@ fn line_depth_two_interleaves_code_with_children() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("3 >             self.src = src"), "{out}");
-    assert!(out.contains("5 >       marker = 1"), "{out}");
+    // `marker = 1` is a class attribute, so since Round C it is
+    // its own `assignment` section at depth 2 — its inlined line
+    // sits one level deeper than when it was bare code under the
+    // class.
+    assert!(out.contains("5 >         marker = 1"), "{out}");
     assert!(out.contains("7 >         def next_token(self):"), "{out}");
     let init = out.find("def __init__").unwrap();
     let marker = out.find("5 >").unwrap();

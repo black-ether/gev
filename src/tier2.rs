@@ -510,6 +510,11 @@ struct LexedLine {
     /// True when the line holds no code at all (only a string,
     /// comment, or whitespace) — never a declaration start.
     comment_only: bool,
+    /// True when the line starts inside a multi-line string (or is
+    /// a heredoc content line): gap filling uses it to derive
+    /// string spans, so runs inside one string merge into a single
+    /// leaf instead of one per paragraph.
+    in_string: bool,
     /// Visual indent width (spaces count 1, tabs advance to a
     /// multiple of 4).
     indent: usize,
@@ -608,6 +613,14 @@ fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
 
     for (i, raw_line) in source_lines.iter().enumerate() {
         multiline_at_start.push(!stack.is_empty() || heredoc.is_some() || !heredoc_queue.is_empty());
+        // A line starts inside a multi-line string when a
+        // multi-line string frame is open above it (a non-multiline
+        // string frame is popped at the previous line end, so it
+        // can never span lines; block comments and heredocs are
+        // tracked separately and do not count).
+        let starts_in_string = stack
+            .iter()
+            .any(|f| matches!(f, Frame::Str { multiline: true, .. }));
         let bytes = raw_line.as_bytes();
         let mut clean: Vec<u8> = bytes.to_vec();
 
@@ -628,6 +641,7 @@ fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
                 logical_start: false, // filled in below
                 decl_start: false, // filled in below
                 comment_only: !raw_line.trim().is_empty(),
+                in_string: true, // heredoc content is string content
                 indent: indent_of(raw_line),
             });
             continue;
@@ -783,6 +797,7 @@ fn lex_source(source_lines: &[String], profile: &CompiledProfile) -> Lexed {
             logical_start: false, // filled in below
             decl_start: false, // filled in below
             comment_only,
+            in_string: starts_in_string,
             indent: indent_of(raw_line),
         });
     }
@@ -1008,6 +1023,163 @@ fn find_decls(profile: &CompiledProfile, lexed: &Lexed) -> Vec<RawDecl> {
     out
 }
 
+/// PowerShell-only prototype: turn each parameter inside a `param(...)`
+/// block into a proper `parameter` section (a child of the `param`
+/// section), titled by its `[type]$Name` line, spanning its attribute
+/// lines. A parameter is multi-line (attributes + type/name), so it
+/// cannot be a profile pattern — tier2's declaration model is one
+/// line per section, and a bare regex would also claim `$var = ...`
+/// assignments outside any param block. This scans only inside a
+/// `param` block's span, so it cannot misfire elsewhere. Runs after
+/// `compute_end` (the param block's span must be known — this is why
+/// the `brace_end` fix is a prerequisite: without it the param section
+/// is cut short at the first `{` inside its paren group and the
+/// parameters after it are not inside it) and before nesting. Gated
+/// to the PowerShell profile id, so no other language is affected.
+fn add_param_decls(
+    decls: &mut Vec<RawDecl>,
+    lexed: &Lexed,
+    profile: &CompiledProfile,
+) {
+    if profile.profile.id != "powershell" {
+        return;
+    }
+    let Ok(param_re) = regex::Regex::new(
+        // A bracket group may nest one level (`[string[]]`,
+        // `[object[]]` array types), so the group content is
+        // non-bracket chars or a nested `[...]` group — a plain
+        // `[^\]]*` stops at the first `]` inside `[string[]]` and
+        // the parameter is missed entirely.
+        r"^\s*(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*\$(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|,|\)|$)",
+    ) else {
+        return;
+    };
+    let param_spans: Vec<(usize, usize)> = decls
+        .iter()
+        .filter(|d| d.kind == "param")
+        .map(|d| (d.line, d.end))
+        .collect();
+    if param_spans.is_empty() {
+        return;
+    }
+    let mut new_decls: Vec<RawDecl> = Vec::new();
+    // Decls to drop: control-flow declarations inside a parameter's
+    // attribute lines (e.g. the `if`/`else` of a `[ValidateScript({
+    // ... })]`) would overlap the parameter section as siblings and
+    // fail `verify_tree`'s sibling-overlap check. They sit inside an
+    // attribute value, not outline structure.
+    let mut drop_lines: Vec<usize> = Vec::new();
+    for (pstart, pend) in &param_spans {
+        let mut li = pstart + 1;
+        while li <= *pend {
+            if lexed.lines[li].comment_only {
+                li += 1;
+                continue;
+            }
+            let Some(caps) = param_re.captures(&lexed.lines[li].clean) else {
+                li += 1;
+                continue;
+            };
+            let name = caps.name("name").map(|m| m.as_str().to_string());
+            let decl_line = li;
+            let start = param_attr_start(decl_line, *pstart, lexed, &param_re);
+            // End via `blockless_end`, not `logical_end`: inside the
+            // `param(...)` paren group (and inside function bodies)
+            // `logical_start` is false for every line, so
+            // `logical_end` runs to the end of the enclosing block
+            // and the parameter would swallow the rest of the block
+            // as children. `blockless_end` returns the decl line
+            // (or the bracket-group close for a multi-line default).
+            // One exception: a bracketless decl line (a typeless
+            // `$Name,`) — `blockless_end` returns `logical_end` for
+            // it, which is the enclosing block's end here, so a
+            // typeless parameter must end at its own line.
+            let has_bracket = lexed.lines[decl_line]
+                .clean
+                .chars()
+                .any(|c| matches!(c, '(' | '[' | '{' | ')' | ']' | '}'));
+            let mut param_decl = RawDecl {
+                line: decl_line,
+                kind: "parameter".to_string(),
+                name,
+                level: 0,
+                eof_scope: false,
+                match_end: caps.get(0).map(|m| m.end()).unwrap_or(0),
+                end: decl_line,
+                start,
+                comment: None,
+            };
+            if has_bracket {
+                param_decl.end = blockless_end(lexed, &param_decl);
+            }
+            let end = param_decl.end;
+            for d in decls.iter() {
+                if d.line >= start && d.line < decl_line {
+                    drop_lines.push(d.line);
+                }
+            }
+            new_decls.push(param_decl);
+            li = end + 1;
+        }
+    }
+    if !drop_lines.is_empty() {
+        decls.retain(|d| !drop_lines.contains(&d.line));
+    }
+    decls.extend(new_decls);
+    decls.sort_by_key(|d| d.line);
+}
+
+/// Extend a parameter declaration's start backward over its attribute
+/// lines. Attribute lines start with `[`; a multi-line attribute
+/// (e.g. `[ValidateScript({ ... })]`, `[ValidateSet(...)]`) spans
+/// lines, so the scan tracks bracket depth going up: a closer seen
+/// below means a group opened above, and the scan continues while
+/// inside such a group. Stops at a blank line, at the previous
+/// parameter's declaration line, or at a line that is neither an
+/// attribute line nor inside a bracket group. Never goes above the
+/// `param(` line.
+fn param_attr_start(
+    decl_line: usize,
+    param_line: usize,
+    lexed: &Lexed,
+    param_re: &regex::Regex,
+) -> usize {
+    let mut start = decl_line;
+    let mut need: i64 = 0;
+    while start > param_line + 1 {
+        let above = start - 1;
+        let clean = lexed.lines[above].clean.trim();
+        if clean.is_empty() {
+            break;
+        }
+        if param_re.is_match(&lexed.lines[above].clean) {
+            break;
+        }
+        let (openers, closers) = bracket_counts(&lexed.lines[above].clean);
+        need = (need + closers).saturating_sub(openers);
+        if clean.starts_with('[') || need > 0 {
+            start = above;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+/// Count bracket openers and closers on a clean line.
+fn bracket_counts(clean: &str) -> (i64, i64) {
+    let mut openers = 0i64;
+    let mut closers = 0i64;
+    for c in clean.chars() {
+        match c {
+            '(' | '[' | '{' => openers += 1,
+            ')' | ']' | '}' => closers += 1,
+            _ => {}
+        }
+    }
+    (openers, closers)
+}
+
 /// Last non-blank line at or before `end` (0-based), or `None`.
 fn last_non_blank(lines: &[String], end: usize) -> Option<usize> {
     (0..=end.min(lines.len().saturating_sub(1)))
@@ -1161,7 +1333,16 @@ fn brace_end(
         let mut zeroed = false;
         let mut opener_after_zero = false;
         for c in lexed.lines[li].clean.chars() {
-            if c == open {
+            if c == open && (seen || all_depth <= 0) {
+                // Before the block opens, a `{` nested inside a bracket
+                // group the declaration opened (e.g. a `[ValidateScript({
+                // ... })]` scriptblock inside PowerShell's `param(...)`)
+                // is not this declaration's block opener — it belongs to
+                // the nested group. Only a `{` at the declaration's own
+                // bracket level opens its block. Once the block is open,
+                // every `{` counts toward depth so the matching close is
+                // found (a nested `if {` must not end the enclosing
+                // function at its own `}`).
                 depth += 1;
                 seen = true;
                 if zeroed {
@@ -1529,7 +1710,8 @@ fn attach_comment(
 
 /// Kind of a gap leaf from its lines: `header` for a top-of-file
 /// license block, `comment` for all-comment runs (or a leading
-/// triple-quoted docstring), else `code`.
+/// triple-quoted docstring), else `code`. Every gap leaf is a
+/// synthetic gap (`synthetic=true, gap=true`) — not just headers.
 fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file: bool, lexed: &Lexed) -> (String, bool, bool) {
     let first = lines[start - 1].trim();
     for (open, close) in [("/*", "*/"), ("<!--", "-->")] {
@@ -1556,7 +1738,7 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
                 if top_of_file && looks_like_license(&texts.join(" ")) {
                     return ("header".to_string(), true, true);
                 }
-                return ("comment".to_string(), false, false);
+                return ("comment".to_string(), true, true);
             }
             break;
         }
@@ -1586,9 +1768,33 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
         return ("header".to_string(), true, true);
     }
     if all_comment || docstring_start {
-        return ("comment".to_string(), false, false);
+        return ("comment".to_string(), true, true);
     }
-    ("code".to_string(), false, false)
+    ("code".to_string(), true, true)
+}
+
+/// Multi-line string spans (1-based inclusive) derived from the
+/// lexer's per-line `in_string` state: a maximal run of lines
+/// starting inside a multi-line string, extended one line back to
+/// the opener line (which starts outside the string). A single-line
+/// string opens and closes on one line, so it never forms a span.
+fn string_spans(lexed: &Lexed) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < lexed.lines.len() {
+        if !lexed.lines[i].in_string {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < lexed.lines.len() && lexed.lines[j].in_string {
+            j += 1;
+        }
+        // Run is lines i+1..=j (1-based); the opener is line i.
+        spans.push((i, j));
+        i = j;
+    }
+    spans
 }
 
 /// Gap leaves for an uncovered line span: maximal runs of
@@ -1599,6 +1805,19 @@ fn gap_kind(lines: &[String], start: usize, end: usize, lang: &str, top_of_file:
 /// leaf (e.g. a `#0.3| ...` comment line directly below a
 /// hashtable and directly above its `if`, with no blank line
 /// anywhere in the run).
+///
+/// Two run-level rules apply before that split, in both modes
+/// (mirroring tier1's `gap_leaves`):
+/// * a run starting inside a multi-line string span merges every
+///   run inside that span into one leaf (a module docstring is
+///   one leaf, not one per paragraph);
+/// * a delimiter-only run (bare closers: `}`, `});`, `} else {`,
+///   …) folds into the previous leaf in this gap as a trailer
+///   line, or is held to fold into the next leaf as a header
+///   line. When the whole gap is delimiter-only runs, no leaf is
+///   produced here: the span is returned so the caller can fold it
+///   into a neighbouring section (or keep one leaf when there is
+///   no neighbour at all).
 fn gap_leaves(
     lines: &[String],
     start: usize,
@@ -1608,12 +1827,15 @@ fn gap_leaves(
     standalone: bool,
     show_comments: bool,
     profile: &CompiledProfile,
-) -> Vec<Section> {
+) -> (Vec<Section>, Option<(usize, usize)>) {
+    let spans = string_spans(lexed);
     let mut out = Vec::new();
     let mut i = start;
     // A comment-only run held for the next code leaf (leading
     // comments before the first code line of the gap).
     let mut pending: Option<(usize, usize)> = None;
+    // A leading delimiter-only run held for the next leaf.
+    let mut pending_delim: Option<(usize, usize)> = None;
     while i <= end {
         while i <= end && is_blank(&lines[i - 1]) {
             i += 1;
@@ -1625,6 +1847,47 @@ fn gap_leaves(
         while j <= end && !is_blank(&lines[j - 1]) {
             j += 1;
         }
+        // 1. String-span merge: the run starts inside one
+        // multi-line string span — merge every run inside that span
+        // (across blank lines) into a single leaf.
+        if let Some((_, se)) = crate::rules::span_containing(&spans, i) {
+            let span_end = se.min(end);
+            let mut m = span_end;
+            while m > i && is_blank(&lines[m - 1]) {
+                m -= 1;
+            }
+            let leaf_end = m;
+            let mut leaf_start = i;
+            if let Some((ps, _)) = pending_delim {
+                leaf_start = leaf_start.min(ps);
+            }
+            if let Some((ps, _)) = pending {
+                leaf_start = leaf_start.min(ps);
+            }
+            pending = None;
+            pending_delim = None;
+            out.push(gap_leaf(lines, leaf_start, leaf_end, lang, lexed, profile, show_comments));
+            i = leaf_end + 1;
+            continue;
+        }
+        // 2. Delimiter-only run: fold into the previous leaf as a
+        // trailer line, or hold it for the next leaf.
+        if (i..j).all(|n| crate::rules::is_delimiter_only_line(&lines[n - 1])) {
+            if let Some(last) = out.last_mut() {
+                last.end_line = j - 1;
+            } else {
+                pending_delim = Some(match pending_delim {
+                    Some((ps, _)) => (ps, j - 1),
+                    None => (i, j - 1),
+                });
+            }
+            i = j;
+            continue;
+        }
+        // 3. Ordinary run: the existing comment/code split. A held
+        // delimiter run folds into the first leaf this run creates
+        // (its start extends back over the delimiter lines).
+        let out_len_before = out.len();
         if standalone {
             // Split the run into maximal sub-runs of equal
             // comment-ness.
@@ -1676,6 +1939,13 @@ fn gap_leaves(
         } else {
             out.push(gap_leaf(lines, i, j - 1, lang, lexed, profile, true));
         }
+        if out.len() > out_len_before {
+            if let Some((ps, _)) = pending_delim.take() {
+                if let Some(leaf) = out.get_mut(out_len_before) {
+                    leaf.start_line = leaf.start_line.min(ps);
+                }
+            }
+        }
         i = j;
     }
     // A trailing comment run with no following code in this gap:
@@ -1686,7 +1956,12 @@ fn gap_leaves(
             last.end_line = pe;
         }
     }
-    out
+    // A held delimiter span with no leaf at all: the gap held only
+    // delimiter runs. The caller folds it into a neighbour (or
+    // keeps one leaf). A held span alongside leaves cannot happen:
+    // the first leaf created consumes it (see step 3 above).
+    let delim = if out.is_empty() { pending_delim } else { None };
+    (out, delim)
 }
 
 /// True when the line span holds at least one code line (a
@@ -1716,6 +1991,29 @@ fn gap_leaf(lines: &[String], start: usize, end: usize, lang: &str, lexed: &Lexe
     let mut section = Section::new(&kind, &desc, start, end);
     section.synthetic = synthetic;
     section.gap = gap;
+    // Members: one entry per declaration-like line in the run, so
+    // the grouped lines are recoverable (Round C): every non-blank
+    // line that is not a folded-in comment line (in
+    // comments-dropped mode a comment line never describes the
+    // leaf, per the description search above) and not a shebang
+    // line. A comment line kept in show-comments mode is a member
+    // with kind "comment".
+    section.members = (start..=end)
+        .filter(|&n| {
+            !is_blank(&lines[n - 1])
+                && !lines[n - 1].trim_start().starts_with("#!")
+                && (show_comments || !gap_comment_line(n, lines, lang, lexed, profile))
+        })
+        .map(|n| crate::model::Member {
+            line: n,
+            text: normalize_ws(&lines[n - 1]),
+            kind: if gap_comment_line(n, lines, lang, lexed, profile) {
+                "comment".to_string()
+            } else {
+                kind.clone()
+            },
+        })
+        .collect();
     section
 }
 
@@ -1732,6 +2030,12 @@ fn gap_comment_line(
     lexed: &Lexed,
     profile: &CompiledProfile,
 ) -> bool {
+    // A shebang line is code, not a comment (same convention as
+    // `gap_leaf`'s description search, which never describes a
+    // section with a `#!` line).
+    if lines[n - 1].trim_start().starts_with("#!") {
+        return false;
+    }
     if crate::rules::is_comment_line(&lines[n - 1], lang) {
         return true;
     }
@@ -1748,6 +2052,78 @@ fn gap_comment_line(
 // ---------------------------------------------------------------------
 // Entry point.
 // ---------------------------------------------------------------------
+
+/// Merge an `if`/`elseif`/`else` chain (and a `try`/`catch`/`finally`
+/// chain) into a single section: extend the head's `end` to the last
+/// branch's `end`, so the branches nest under it via the normal
+/// nesting stack (their spans fall inside the extended head span).
+/// Runs after `compute_end` (ends are assigned) and before nesting.
+///
+/// Only contiguous chains merge: every line between the previous
+/// decl's end and the next branch's line must be blank, so a branch
+/// separated from its head by code or a comment stays a sibling.
+/// `switch`/`case`/`default` are untouched (cases already nest
+/// inside the switch's braces). The head keeps its kind (`if` /
+/// `try`); the branches keep theirs (`elseif` / `else` / `catch` /
+/// `finally`).
+///
+/// Partition-safe: the extended head span exactly covers what the
+/// branches covered, and `verify_tree` counts a parent's lines
+/// outside its children as the parent's own lines, so the head's
+/// own body lines stay covered once.
+fn merge_control_chains(decls: &mut [RawDecl], lines: &[String]) {
+    let mut i = 0;
+    while i < decls.len() {
+        // Branch kinds that may follow this head. `try` may go
+        // directly to `finally`, or to `catch` (possibly several)
+        // then optionally `finally`.
+        let (branches, allow_finally): (&[&str], bool) = match decls[i].kind.as_str() {
+            "if" => (&["elseif", "else"], false),
+            "try" => (&["catch"], true),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut end = decls[i].end;
+        let mut j = i + 1;
+        while j < decls.len() {
+            // Skip decls nested inside the current span (their line
+            // is within the chain's end so far); the first decl
+            // starting after `end` is the candidate branch. A plain
+            // `decls[i + 1]` check is wrong here: nested decls
+            // inside the head's body sit between the head and its
+            // branch in the flat list.
+            while j < decls.len() && decls[j].line <= end {
+                j += 1;
+            }
+            if j >= decls.len() {
+                break;
+            }
+            let k = decls[j].kind.as_str();
+            let is_branch = branches.contains(&k) || (allow_finally && k == "finally");
+            if !is_branch {
+                break;
+            }
+            // Contiguous: the branch starts after the previous
+            // decl's end, with only blank lines between.
+            let contiguous =
+                decls[j].line > end && (end + 1..decls[j].line).all(|n| is_blank(&lines[n]));
+            if !contiguous {
+                break;
+            }
+            end = decls[j].end;
+            // After an `else` or a `finally` the chain is closed.
+            if k == "else" || k == "finally" {
+                break;
+            }
+        }
+        if end != decls[i].end {
+            decls[i].end = end;
+        }
+        i += 1;
+    }
+}
 
 /// Outline a file with a compiled profile. Falls back to the
 /// generic tier when the profile matches no declarations — never an
@@ -1793,6 +2169,12 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
         d.end = compute_end(&d, &decls, &lexed, &lines, profile);
         decls[idx] = d;
     }
+    // PowerShell prototype: parameters as child sections of `param(...)`.
+    add_param_decls(&mut decls, &lexed, profile);
+    // Control-flow chains: an `if`/`elseif`/`else` (or
+    // `try`/`catch`/`finally`) chain is one section, the branches
+    // nesting under the head.
+    merge_control_chains(&mut decls, &lines);
     // Nesting: parents precede children (decls are in line order).
     let mut parent: Vec<Option<usize>> = vec![None; decls.len()];
     let mut stack: Vec<usize> = Vec::new();
@@ -1851,16 +2233,51 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     for mut s in sections {
         if s.start_line > cursor {
             if !opts.show_comments && !gap_has_code(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, profile) {
-                // Comment-only gap: fold it into this section as
-                // header lines instead of a `comment` section, so
-                // the lines stay covered (partition rule) without
-                // appearing in the outline.
-                let first = (cursor..s.start_line)
-                    .find(|&n| !is_blank(&lines[n - 1]))
-                    .unwrap_or(cursor);
-                s.start_line = first;
+                // Comment-only (or blank-only) gap: fold it into a
+                // neighbouring section instead of a `comment`
+                // section, so the lines stay covered (partition
+                // rule) without appearing in the outline. A
+                // blank-only gap folds nowhere: the section keeps
+                // its own start line (a blank line is not a header
+                // line). A comment run adjacent to the previous
+                // section's end and separated by a blank from this
+                // section folds into the previous section as
+                // trailer lines; every other comment-only gap folds
+                // into this section (the separator case stays folded
+                // forward).
+                if let Some(first) =
+                    (cursor..s.start_line).find(|&n| !is_blank(&lines[n - 1]))
+                {
+                    let last = (cursor..s.start_line)
+                        .rev()
+                        .find(|&n| !is_blank(&lines[n - 1]))
+                        .unwrap();
+                    let adj_prev =
+                        out.last().map(|p| p.end_line + 1 == first).unwrap_or(false);
+                    let adj_next = last + 1 == s.start_line;
+                    if adj_prev && !adj_next {
+                        if let Some(prev) = out.last_mut() {
+                            prev.end_line = last;
+                        }
+                    } else {
+                        s.start_line = first;
+                    }
+                }
+                // else: blank-only gap — leave the start alone.
             } else {
-                out.extend(gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile));
+                let (leaves, delim) = gap_leaves(&lines, cursor, s.start_line - 1, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile);
+                if let Some((ds, de)) = delim {
+                    // The gap held only delimiter lines: fold them
+                    // into the previous section as trailer lines,
+                    // or into this section as header lines when
+                    // there is no previous section.
+                    if let Some(prev) = out.last_mut() {
+                        prev.end_line = de;
+                    } else {
+                        s.start_line = s.start_line.min(ds);
+                    }
+                }
+                out.extend(leaves);
             }
         }
         cursor = s.end_line + 1;
@@ -1869,16 +2286,56 @@ pub fn outline_profile(source: &str, profile: &CompiledProfile, opts: &Tier2Opti
     if cursor <= total {
         if !opts.show_comments && !gap_has_code(&lines, cursor, total, &opts.lang, &lexed, profile) {
             // Trailing comment-only gap: fold it into the last
-            // section as trailer lines. (If the file has no sections
-            // at all — only comments — there is nothing to fold into
-            // and the outline is empty.)
-            if let Some(last) = out.last_mut() {
-                if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
-                    last.end_line = n;
+            // section as trailer lines ONLY when it is contiguous
+            // with the section (no blank line between the section
+            // end and the first comment line). A separated trailing
+            // comment is its own `comment` leaf instead (gap leaves
+            // with comments shown, so the lines stay covered).
+            // (If the file has no sections at all — only comments —
+            // there is nothing to fold into, and the gap leaves are
+            // the outline.)
+            let first = (cursor..=total).find(|&n| !is_blank(&lines[n - 1]));
+            let contiguous = match (first, out.last()) {
+                (Some(f), Some(last)) => f == last.end_line + 1,
+                _ => false,
+            };
+            if contiguous {
+                if let Some(last) = out.last_mut() {
+                    if let Some(n) = (cursor..=total).rev().find(|&n| !is_blank(&lines[n - 1])) {
+                        last.end_line = n;
+                    }
                 }
+            } else {
+                // The gap held only comment lines but is separated
+                // from the last section: its own `comment` leaves
+                // (gap leaves with comments shown, so the lines
+                // stay covered).
+                let (leaves, delim) = gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, true, profile);
+                if let Some((ds, de)) = delim {
+                    // A delimiter-only gap cannot reach this branch
+                    // (a delimiter line is a code line), but stay
+                    // total anyway: keep one leaf for the span (see
+                    // the trailing-gap note below — a trailing
+                    // delimiter is never the last section's trailer).
+                    out.push(gap_leaf(&lines, ds, de, &opts.lang, &lexed, profile, true));
+                }
+                out.extend(leaves);
             }
         } else {
-            out.extend(gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile));
+            let (leaves, delim) = gap_leaves(&lines, cursor, total, &opts.lang, &lexed, opts.standalone_comments, opts.show_comments, profile);
+            if let Some((ds, de)) = delim {
+                // The trailing gap held only delimiter lines: keep
+                // one leaf for them instead of folding them into the
+                // last section. The last section already ends at its
+                // own closer (by construction, in both tiers), so a
+                // trailing delimiter closes an enclosing construct
+                // or is stray noise — folding it in would extend the
+                // section past its own closer (the range bug the
+                // paren-group test pins). One leaf also means the
+                // outline is never empty for a non-empty gap.
+                out.push(gap_leaf(&lines, ds, de, &opts.lang, &lexed, profile, true));
+            }
+            out.extend(leaves);
         }
     }
     let counts = postprocess(&mut out, &lines, opts.max_section_lines, opts.merge_run_min, opts.standalone_comments);
@@ -2259,7 +2716,9 @@ pattern = '^\s*if\s*\(.*\{'
 
     /// A `} elseif {` / `} else {` line closes the previous block
     /// and opens the next one: the shared line belongs to the next
-    /// node, and each node contains its own body.
+    /// node, and each node contains its own body. The chain is one
+    /// section: the head `if` spans the whole chain and the branches
+    /// nest under it (parent/children, not siblings).
     #[test]
     fn else_chain_shared_lines_belong_to_next_node() {
         let toml = r##"
@@ -2285,20 +2744,16 @@ pattern = '^\s*\}\s*else\s*\{'
         let src = "if ($a) {\n    one\n} elseif ($b) {\n    two\n} else {\n    three\n}\n";
         let o = outline_profile(src, &profile, &opts("ps-test"));
         check_ok(&o, src);
-        let flat: Vec<&Section> = {
-            let mut f = Vec::new();
-            flatten(&o.sections, &mut f);
-            f
-        };
-        let ifs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "if").collect();
-        assert_eq!(ifs.len(), 1);
-        assert_eq!((ifs[0].start_line, ifs[0].end_line), (1, 2));
-        let eifs: Vec<&&Section> = flat.iter().filter(|s| s.kind == "elseif").collect();
-        assert_eq!(eifs.len(), 1);
-        assert_eq!((eifs[0].start_line, eifs[0].end_line), (3, 4));
-        let elses: Vec<&&Section> = flat.iter().filter(|s| s.kind == "else").collect();
-        assert_eq!(elses.len(), 1);
-        assert_eq!((elses[0].start_line, elses[0].end_line), (5, 7));
+        // One root: the `if` spanning the whole chain.
+        assert_eq!(o.sections.len(), 1);
+        let head = &o.sections[0];
+        assert_eq!(head.kind, "if");
+        assert_eq!((head.start_line, head.end_line), (1, 7));
+        assert_eq!(head.children.len(), 2);
+        assert_eq!(head.children[0].kind, "elseif");
+        assert_eq!((head.children[0].start_line, head.children[0].end_line), (3, 4));
+        assert_eq!(head.children[1].kind, "else");
+        assert_eq!((head.children[1].start_line, head.children[1].end_line), (5, 7));
     }
 
     #[test]
@@ -2406,6 +2861,209 @@ pattern = '^\s*\}\s*else\s*\{'
         assert_eq!(code.description, "[CmdletBinding()]");
     }
 
+    // -----------------------------------------------------------------
+    // Round B: gap/fill overhaul — fold fixes (ASSUMPTIONS item 107).
+    // Mirrors of the tier1 fold tests, on the PowerShell profile.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn blank_gap_does_not_extend_section_start() {
+        // P1-6 / R16 (tier2 mirror): blank lines between two
+        // functions must not extend the second function's start
+        // onto the preceding blank line.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n\n\nfunction B {\n    Write-Host b\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let b = flat.iter().find(|s| s.description == "function B {").expect("function B");
+        assert_eq!(b.start_line, 6, "function B must start on its own line");
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 3));
+    }
+
+    #[test]
+    fn trailing_comments_do_not_extend_section_end() {
+        // P1-3 (tier2 mirror): trailing comments separated from the
+        // last section by a blank line are their own `comment` leaf.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n\n# trailing note\n# more notes\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 3), "trailing comments must not extend the fn");
+        let comment = flat.iter().find(|s| s.kind == "comment").expect("trailing comment leaf");
+        assert_eq!((comment.start_line, comment.end_line), (5, 6));
+    }
+
+    #[test]
+    fn contiguous_trailing_comment_still_folds_into_section() {
+        // Mirror: no blank line, so the trailing comment still
+        // folds into the section as trailer lines.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n# trailing note\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 4));
+        assert!(flat.iter().all(|s| s.kind != "comment"), "no comment section when contiguous");
+    }
+
+    #[test]
+    fn shebang_counts_as_code_not_comment() {
+        // A shebang line is code, not a comment: it must not be
+        // folded into the following section as a header line.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "#!/usr/bin/env pwsh\n\nfunction A {\n    Write-Host a\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!(a.start_line, 3, "function A must not absorb the shebang as a header line");
+        assert!(
+            flat.iter().any(|s| s.start_line == 1 && s.end_line == 1),
+            "shebang leaf must exist: {:?}",
+            flat.iter().map(|s| (s.kind.as_str(), s.start_line, s.end_line)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn comment_gap_adjacent_to_previous_folds_into_previous() {
+        // P4-6 (tier2 mirror): a comment adjacent to the previous
+        // section's end and separated by a blank from the next
+        // folds into the previous as trailer lines.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n# trailing note\n\nfunction B {\n    Write-Host b\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 4), "trailing comment folds into function A");
+        let b = flat.iter().find(|s| s.description == "function B {").expect("function B");
+        assert_eq!(b.start_line, 6, "function B must not absorb the comment above the blank");
+    }
+
+    #[test]
+    fn comment_gap_adjacent_to_next_folds_into_next() {
+        // Mirror: separated from the previous by a blank, adjacent
+        // to the next — the comment folds into the next section.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n\n# doc for B\nfunction B {\n    Write-Host b\n}\n";
+        let o = outline_profile(
+            src,
+            &profile,
+            &Tier2Options { show_comments: false, ..opts("powershell") },
+        );
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 3));
+        let b = flat.iter().find(|s| s.description == "function B {").expect("function B");
+        assert_eq!(b.start_line, 5, "doc comment folds into function B");
+    }
+
+    // -----------------------------------------------------------------
+    // Round B: gap/fill overhaul — docstring spans + delimiter
+    // folds (ASSUMPTIONS items 108-109). Mirrors of the tier1 tests.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn module_docstring_is_one_leaf() {
+        // P4-1 (tier2 mirror): a module docstring is one leaf, not
+        // one section per paragraph (runs inside one multi-line
+        // string span merge, keyed off the lexer's string state).
+        let profile = embedded_profiles().for_lang("python").expect("python profile");
+        let src = "\"\"\"\nPara one.\n\nPara two.\n\nPara three.\n\"\"\"\n\ndef f():\n    pass\n";
+        for show in [true, false] {
+            let o = outline_profile(
+                src,
+                &profile,
+                &Tier2Options { show_comments: show, ..opts("python") },
+            );
+            check_ok(&o, src);
+            let flat: Vec<&Section> = {
+                let mut f = Vec::new();
+                flatten(&o.sections, &mut f);
+                f
+            };
+            assert_eq!(flat.len(), 2, "one docstring leaf + fn (show={show}): {flat:?}");
+            let doc = &flat[0];
+            assert_eq!((doc.start_line, doc.end_line), (1, 7), "docstring is one leaf (show={show})");
+            assert_eq!(doc.kind, "comment");
+            assert_eq!(flat[1].description, "def f():");
+        }
+    }
+
+    #[test]
+    fn bare_closers_fold_into_neighbours() {
+        // P4-3 (tier2 mirror): a blank-separated bare closer
+        // (`});`) is not a section of its own — it folds into the
+        // neighbouring section as a trailer line.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "function A {\n    Write-Host a\n}\n\n});\n\nfunction B {\n    Write-Host b\n}\n";
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let flat: Vec<&Section> = {
+            let mut f = Vec::new();
+            flatten(&o.sections, &mut f);
+            f
+        };
+        assert!(
+            flat.iter().all(|s| s.description != "});"),
+            "no bare-closer section: {flat:?}"
+        );
+        let a = flat.iter().find(|s| s.description == "function A {").expect("function A");
+        assert_eq!((a.start_line, a.end_line), (1, 5), "closer folds into function A as a trailer line");
+        let b = flat.iter().find(|s| s.description == "function B {").expect("function B");
+        assert_eq!(b.start_line, 7);
+    }
+
     #[test]
     fn no_declarations_falls_back_to_generic() {
         let o = outline_source("just some prose\nwith no declarations\n", "rust");
@@ -2441,6 +3099,177 @@ pattern = '^\s*\}\s*else\s*\{'
         assert!(k.contains(&"namespace".to_string()), "{k:?}");
         assert!(k.contains(&"fn".to_string()), "{k:?}");
         assert!(k.contains(&"macro".to_string()), "{k:?}");
+    }
+
+    #[test]
+    fn gap_leaves_are_marked_gap_and_synthetic() {
+        // Every leaf produced by `gap_leaf` is a gap: `gap=true`
+        // and `synthetic=true`, not just license headers. Real
+        // sections stay `gap=false` (Round A model fix).
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "$x = 1\n$y = 2\n\nfunction Get-Thing {\n    return $x\n}\n";
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let code = flat.iter().find(|s| s.kind == "code" && s.start_line == 1).expect("code gap leaf");
+        assert_eq!((code.start_line, code.end_line), (1, 2));
+        assert!(code.gap, "code gap leaf must have gap=true");
+        assert!(code.synthetic, "code gap leaf must have synthetic=true");
+        let f = flat.iter().find(|s| s.kind == "fn").expect("fn section");
+        assert!(!f.gap, "real fn must have gap=false");
+        assert!(!f.synthetic, "real fn must have synthetic=false");
+    }
+
+    #[test]
+    fn gap_leaf_lists_one_member_per_line() {
+        // Round C: a gap leaf records one member per
+        // declaration-like line in its run, so the grouped lines
+        // are recoverable.
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        let src = "$x = 1\n$y = 2\n\nfunction Get-Thing {\n    return $x\n}\n";
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let code = flat.iter().find(|s| s.kind == "code" && s.start_line == 1).expect("code gap leaf");
+        assert_eq!((code.start_line, code.end_line), (1, 2));
+        assert_eq!(code.members.len(), 2);
+        assert_eq!(code.members[0].line, 1);
+        assert_eq!(code.members[0].text, "$x = 1");
+        assert_eq!(code.members[0].kind, "code");
+        assert_eq!(code.members[1].line, 2);
+        assert_eq!(code.members[1].text, "$y = 2");
+    }
+
+    #[test]
+    fn kotlin_fun_with_nested_generics_is_section() {
+        // A `fun` whose type-parameter list itself contains a
+        // generic (`Comparable<T>` — one level of nesting) must
+        // still match the profile instead of falling back to the
+        // generic tier (Round A: nested-generics regex).
+        let src = "fun <T : Comparable<T>> maxOf(a: T, b: T): T {\n    return if (a > b) a else b\n}\n";
+        let o = outline_source(src, "kotlin");
+        check_ok(&o, src);
+        assert!(!o.fallback, "kotlin must not fall back to generic");
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let f = flat.iter().find(|s| s.kind == "fn").expect("fn section");
+        assert!(f.description.contains("maxOf"), "fn name: {:?}", f.description);
+        assert_eq!((f.start_line, f.end_line), (1, 3));
+    }
+
+    #[test]
+    fn rust_impl_with_nested_generics_is_section() {
+        // An `impl` whose type-parameter list itself contains a
+        // generic (`Iterator<Item = String>` — one level of
+        // nesting) must still match the profile (Round A:
+        // nested-generics regex).
+        let src = "impl<I: Iterator<Item = String>> Processor<I> {\n    fn run(&mut self) {}\n}\n";
+        let o = outline_source(src, "rust");
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        let imp = flat.iter().find(|s| s.kind == "impl").expect("impl section");
+        assert!(imp.description.contains("Processor"), "impl name: {:?}", imp.description);
+        assert_eq!((imp.start_line, imp.end_line), (1, 3));
+    }
+
+    #[test]
+    fn clojure_ns_does_not_swallow_defns() {
+        // Without `eof_scope`, the `ns` form ends at its own
+        // closing paren and the `defn`s are top-level siblings,
+        // not children swallowed by a whole-file `ns` range
+        // (Round A: clojure namespace fix).
+        let src = fixture("clojure", "sample.clj");
+        let o = outline_source(&src, "clojure");
+        check_ok(&o, &src);
+        let ns = o.sections.iter().find(|s| s.kind == "namespace").expect("ns section");
+        // Starts at L1: the two `;;` header comments fold into the
+        // section (standard comment attachment); ends at L4, its own
+        // closing paren — not at end of file.
+        assert_eq!((ns.start_line, ns.end_line), (1, 4), "ns ends at its closing paren");
+        assert!(
+            !ns.children.iter().any(|c| c.kind == "fn"),
+            "defns must not be children of ns: {:?}",
+            ns.children.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()
+        );
+        let top_fns: Vec<&Section> = o.sections.iter().filter(|s| s.kind == "fn").collect();
+        assert_eq!(top_fns.len(), 2, "both defns are top-level");
+        assert!(top_fns.iter().all(|s| s.start_line > ns.end_line));
+    }
+
+    #[test]
+    fn powershell_foreach_object_scriptblock_is_section() {
+        // A pipeline into `ForEach-Object { … }` (and its `%`
+        // alias, plus the same-shaped `Where-Object` / `?`) is a
+        // scriptblock section; a bare command name with no block
+        // is not (Round A: powershell scriptblock declaration).
+        let profile = embedded_profiles().for_lang("powershell").expect("powershell profile");
+        for (src, want_kind) in [
+            ("Get-ChildItem -Path . | ForEach-Object {\n    Write-Host $_.Name\n}\n", "foreach-object"),
+            ("Get-ChildItem | % {\n    Write-Host $_.Name\n}\n", "foreach-object"),
+            ("Get-ChildItem | Where-Object {\n    $_.Length -gt 0\n}\n", "where-object"),
+            ("Get-ChildItem | ? {\n    $_.Length -gt 0\n}\n", "where-object"),
+        ] {
+            let o = outline_profile(src, &profile, &opts("powershell"));
+            check_ok(&o, src);
+            let mut flat = Vec::new();
+            flatten(&o.sections, &mut flat);
+            let sb = flat
+                .iter()
+                .find(|s| s.kind == want_kind)
+                .unwrap_or_else(|| panic!("{want_kind} section missing for {src:?}: {:?}", flat.iter().map(|s| s.kind.clone()).collect::<Vec<_>>()));
+            assert_eq!((sb.start_line, sb.end_line), (1, 3), "{src:?}");
+        }
+        // Bare command name with no block: no scriptblock section.
+        let src = "Get-ChildItem | ForEach-Object -Process $handler\n";
+        let o = outline_profile(src, &profile, &opts("powershell"));
+        check_ok(&o, src);
+        let mut flat = Vec::new();
+        flatten(&o.sections, &mut flat);
+        assert!(
+            flat.iter().all(|s| s.kind != "foreach-object"),
+            "bare ForEach-Object without a block must not be a section"
+        );
+    }
+
+    #[test]
+    fn powershell_scriptblock_if_nests_at_depth_three() {
+        // Round D task 5 (verify-holds): the asd.ps1 L296 `if`
+        // is depth 3 — under its ForEach-Object scriptblock,
+        // itself under the outer `if`. Tier-2 nesting is
+        // range-containment, so the chain must hold.
+        let src = "if ($targetPath) {\n    Get-ChildItem -Path $targetPath | ForEach-Object {\n        if ($_.Name -eq \"x\") {\n            Write-Host $_.Name\n        }\n    }\n}\n";
+        let o = outline_source(src, "powershell");
+        check_ok(&o, src);
+        assert_eq!(o.sections.len(), 1, "one top-level if");
+        let outer = &o.sections[0];
+        assert_eq!(outer.kind, "if");
+        assert_eq!((outer.start_line, outer.end_line), (1, 7));
+        let sb = outer.children.iter().find(|s| s.kind == "foreach-object").expect("scriptblock child");
+        assert_eq!((sb.start_line, sb.end_line), (2, 6));
+        let inner = sb.children.iter().find(|s| s.kind == "if").expect("inner if at depth 3");
+        assert_eq!((inner.start_line, inner.end_line), (3, 5));
+    }
+
+    #[test]
+    fn kotlin_partition_body_under_partition() {
+        // Round D (verify-holds): the QuickSort.kt `partition`
+        // body (while/if with a blank line inside) stays inside
+        // the `partition` fn — no body section leaks to top
+        // level. The KDoc case is fixed via the Round A regex;
+        // tier 3 does not own this path.
+        let src = "fun partition(arr: IntArray, low: Int, high: Int): Int {\n    val pivot = arr[high]\n    var i = low - 1\n\n    var j = low\n    while (j < high) {\n        if (arr[j] < pivot) {\n            i++\n            swap(arr, i, j)\n        }\n        j++\n    }\n    swap(arr, i + 1, high)\n    return i + 1\n}\n";
+        let o = outline_source(src, "kotlin");
+        check_ok(&o, src);
+        assert!(!o.fallback, "kotlin must not fall back to generic");
+        assert_eq!(o.sections.len(), 1, "partition is the only top-level section");
+        let f = &o.sections[0];
+        assert_eq!(f.kind, "fn");
+        assert!(f.description.contains("partition"), "fn name: {:?}", f.description);
+        assert_eq!((f.start_line, f.end_line), (1, 15), "partition spans its whole body");
+        assert!(f.children.is_empty(), "no control-flow child sections in the profile");
     }
 
     // -----------------------------------------------------------------
