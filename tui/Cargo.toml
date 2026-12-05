@@ -2,8 +2,11 @@
 name = "gev"
 version = "0.1.0"
 edition = "2021"
-description = "Inline, clickable outline viewer for rrg (TUI Step 0 prototype)"
+description = "Inline terminal viewer and section editor for rrg code outlines — Glance, Edit, View"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/black-ether/rrg"
+keywords = ["tui", "terminal", "editor", "outline", "viewer"]
+categories = ["command-line-utilities", "text-editors"]
 
 [[bin]]
 name = "gev"
@@ -15,7 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # Pinned exactly (=x.y.z), following the repo's DECISION.md convention.
-rrg = { path = ".." }
+rrg = { version = "0.1.0", path = ".." }
 ratatui = { version = "=0.30.2", features = ["crossterm_0_29"] }
 crossterm = "=0.29.0"
 # Display-width measurement for the view-mode clip marker:
