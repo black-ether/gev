@@ -39,11 +39,16 @@ pub const SOFT_CAP_TOKENS: usize = 8_000;
 /// (the `context_policy` key in `ai.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextPolicy {
-    /// The folded view the user is looking at: every
-    /// row of the current folded document, the cursor
-    /// target as a reference only (no source attached),
-    /// and a selection's lines attached only where the
-    /// view does not already show them.
+    /// The folded view the user is looking at, and
+    /// nothing else: every row of the current folded
+    /// document, no cursor target at all (no reference,
+    /// no source — the question concerns the document
+    /// as a whole), and a selection's lines attached
+    /// only where the view does not already show them.
+    View,
+    /// The folded view plus the cursor target as a
+    /// reference only (no source attached); a
+    /// selection's lines attach as under `View`.
     Folded,
     /// The original assembly (the preserved baseline):
     /// the complete outline hierarchy plus the target's
@@ -53,19 +58,21 @@ pub enum ContextPolicy {
 
 impl ContextPolicy {
     /// Parse the `ai.toml` spelling. Anything that is
-    /// not a recognised value falls back to `Folded` —
+    /// not a recognised value falls back to `View` —
     /// silently, the way every other invalid `ai.toml`
     /// value falls back to its default.
     pub fn parse(value: &str) -> ContextPolicy {
         match value.trim().to_ascii_lowercase().as_str() {
+            "folded" => ContextPolicy::Folded,
             "full" => ContextPolicy::Full,
-            _ => ContextPolicy::Folded,
+            _ => ContextPolicy::View,
         }
     }
 
     /// The `ai.toml` / log spelling of the policy.
     pub fn as_str(&self) -> &'static str {
         match self {
+            ContextPolicy::View => "view",
             ContextPolicy::Folded => "folded",
             ContextPolicy::Full => "full",
         }
@@ -74,7 +81,7 @@ impl ContextPolicy {
 
 impl Default for ContextPolicy {
     fn default() -> Self {
-        ContextPolicy::Folded
+        ContextPolicy::View
     }
 }
 /// Fetch rounds allowed per user question before the
@@ -453,9 +460,10 @@ pub const AI_TEMPLATE: &str = r##"# gev AI — provider configuration for the `a
 #
 # PRIVACY, plainly: when you ask a question, gev sends
 # your current folded view of the file (see
-# context_policy below), a reference to the section (or
-# lines) your cursor is on, your question, and the
-# conversation so far to the active provider below —
+# context_policy below), any lines you explicitly
+# selected that the view does not already show, your
+# question, and the conversation so far to the active
+# provider below —
 # nothing else: no whole file beyond what the view
 # shows, no other files, no config, and never your API
 # key inside a prompt. Keys are read from environment
@@ -506,17 +514,20 @@ model = "google/gemma-4-31b-it:free"
 
 # Optional: the context policy — what the first message
 # of a conversation contains:
-#   "folded" (the default): your current folded view of
-#     the file — every row as you see it folded — with
-#     the cursor's section named as a reference only:
-#     its source is NOT attached, and the model fetches
-#     what it needs through the fetch loop. Lines you
-#     select are attached only where the view does not
-#     already show them.
+#   "view" (the default): your current folded view of
+#     the file — every row as you see it folded — and
+#     nothing else. The cursor plays no part: no target
+#     is named and no source is attached, so the model
+#     fetches what it needs through the fetch loop.
+#     Lines you select are attached only where the view
+#     does not already show them.
+#   "folded": the view, plus the cursor's section named
+#     as a reference only — its source is still NOT
+#     attached.
 #   "full": the original assembly, kept as a baseline —
 #     the complete outline hierarchy plus the target
 #     section's full source, attached up front.
-# context_policy = "folded"
+# context_policy = "view"
 
 # Optional extra system prompt: your style and domain
 # instructions ("answer tersely", "explain for a Rust
@@ -837,33 +848,62 @@ visible in the view arrive in one or more labeled fenced blocks, one \
 per contiguous range. Code gev fetched for you later is labeled \
 \"[gev fetched: ...]\".";
 
+/// The context-description paragraph of the protocol
+/// core under the `view` policy: same slot as
+/// `PROTOCOL_CORE`'s first paragraph, describing the
+/// folded view with no target marked — the question
+/// concerns the document as a whole unless a selection
+/// is attached. Everything after that paragraph is
+/// shared verbatim (see `protocol_core`).
+pub const PROTOCOL_CONTEXT_VIEW: &str = "\
+You are an AI assistant inside gev, a terminal code-outline viewer. \
+The user is reading one source file. You are given the user's current \
+folded view of the whole file: one line per visible row — section \
+headers indented by depth, each with its line range and title, and \
+the source lines of expanded sections, each prefixed with its line \
+number. Collapsed sections appear as header lines only: their bodies \
+are NOT in your context, and neither is anything else the view does \
+not show. No target is marked and no source is attached: the user's \
+question concerns the document as a whole, so fetch anything you \
+need before answering about it. The one exception is lines the user \
+selected in the viewer: a \"Target:\" line then reads \"selection, \
+lines ...\" and any selected lines that are not already visible in \
+the view arrive in one or more labeled fenced blocks, one per \
+contiguous range. Code gev fetched for you later is labeled \
+\"[gev fetched: ...]\".";
+
+/// `PROTOCOL_CORE` with its first (context-description)
+/// paragraph replaced by `paragraph`: the separator
+/// and everything after the original paragraph — the
+/// answer instruction and the NEED protocol — stay
+/// byte-identical.
+fn core_with_context_paragraph(paragraph: &str) -> String {
+    let marker = "labeled \"[gev fetched: ...]\".";
+    let Some(m_end) = PROTOCOL_CORE.find(marker).map(|i| i + marker.len()) else {
+        return PROTOCOL_CORE.to_string();
+    };
+    let Some(a_start) = PROTOCOL_CORE.find("Answer the user's question") else {
+        return PROTOCOL_CORE.to_string();
+    };
+    if a_start < m_end {
+        return PROTOCOL_CORE.to_string();
+    }
+    // `m_end..` carries the original paragraph
+    // separator and the whole shared tail.
+    format!("{}{}", paragraph, &PROTOCOL_CORE[m_end..])
+}
+
 /// The protocol core for a context policy: `Full`
-/// yields `PROTOCOL_CORE` itself; `Folded` swaps only
-/// its context-description paragraph for
-/// `PROTOCOL_CONTEXT_FOLDED`, keeping the separator
-/// and everything after it byte-identical — the NEED
-/// instructions do not change with the policy.
+/// yields `PROTOCOL_CORE` itself; `Folded` and `View`
+/// swap only its context-description paragraph,
+/// keeping the separator and everything after it
+/// byte-identical — the NEED instructions do not
+/// change with the policy.
 pub fn protocol_core(policy: ContextPolicy) -> String {
     match policy {
         ContextPolicy::Full => PROTOCOL_CORE.to_string(),
-        ContextPolicy::Folded => {
-            let marker = "labeled \"[gev fetched: ...]\".";
-            let Some(m_end) = PROTOCOL_CORE
-                .find(marker)
-                .map(|i| i + marker.len())
-            else {
-                return PROTOCOL_CORE.to_string();
-            };
-            let Some(a_start) = PROTOCOL_CORE.find("Answer the user's question") else {
-                return PROTOCOL_CORE.to_string();
-            };
-            if a_start < m_end {
-                return PROTOCOL_CORE.to_string();
-            }
-            // `m_end..` carries the original paragraph
-            // separator and the whole shared tail.
-            format!("{}{}", PROTOCOL_CONTEXT_FOLDED, &PROTOCOL_CORE[m_end..])
-        }
+        ContextPolicy::Folded => core_with_context_paragraph(PROTOCOL_CONTEXT_FOLDED),
+        ContextPolicy::View => core_with_context_paragraph(PROTOCOL_CONTEXT_VIEW),
     }
 }
 
@@ -1148,6 +1188,23 @@ pub fn folded_context_message(
             "File: {file_path} ({lang})\n\nView:\n{view}\nTarget: {target_desc}\n{source_part}\n\nQuestion: {question}"
         )
     }
+}
+
+/// The first user message of a conversation under the
+/// `view` policy when the ask carries no selection:
+/// the current folded view and the question, nothing
+/// else — no `Target:` line, no attached source; the
+/// question concerns the document as a whole. (A
+/// selection ask under `view` renders through
+/// `folded_context_message`, exactly as under
+/// `folded`.)
+pub fn view_context_message(
+    file_path: &str,
+    lang: &str,
+    view: &str,
+    question: &str,
+) -> String {
+    format!("File: {file_path} ({lang})\n\nView:\n{view}\nQuestion: {question}")
 }
 
 /// The send preview's target phrase: `section <path>`,
@@ -1762,7 +1819,7 @@ mod tests {
     fn system_content_layers_extra_before_core() {
         // The layering pin is against the `full`
         // policy's core (the default config is now
-        // `folded`; see the next test).
+        // `view`; see the next tests).
         let mut cfg = AiConfig {
             context_policy: ContextPolicy::Full,
             ..AiConfig::default()
@@ -1775,29 +1832,35 @@ mod tests {
     }
 
     #[test]
-    fn context_policy_parses_with_folded_as_default() {
+    fn context_policy_parses_with_view_as_default() {
         assert_eq!(ContextPolicy::parse("full"), ContextPolicy::Full);
         assert_eq!(ContextPolicy::parse(" Full "), ContextPolicy::Full);
         assert_eq!(ContextPolicy::parse("folded"), ContextPolicy::Folded);
+        assert_eq!(ContextPolicy::parse("view"), ContextPolicy::View);
+        assert_eq!(ContextPolicy::parse(" View "), ContextPolicy::View);
         // Unrecognised values fall back to the default,
         // silently — the way other invalid ai.toml
         // values fall back.
-        assert_eq!(ContextPolicy::parse("banana"), ContextPolicy::Folded);
-        assert_eq!(ContextPolicy::parse(""), ContextPolicy::Folded);
-        assert_eq!(ContextPolicy::default(), ContextPolicy::Folded);
-        // Absent key → folded; the key resolves through
+        assert_eq!(ContextPolicy::parse("banana"), ContextPolicy::View);
+        assert_eq!(ContextPolicy::parse(""), ContextPolicy::View);
+        assert_eq!(ContextPolicy::default(), ContextPolicy::View);
+        // Absent key → view; the key resolves through
         // the provider set into the effective config.
         assert_eq!(
             AiConfig::from_toml_str("").context_policy,
-            ContextPolicy::Folded
+            ContextPolicy::View
         );
         assert_eq!(
             AiConfig::from_toml_str("context_policy = \"full\"\n").context_policy,
             ContextPolicy::Full
         );
         assert_eq!(
-            AiConfig::from_toml_str("context_policy = \"sideways\"\n").context_policy,
+            AiConfig::from_toml_str("context_policy = \"folded\"\n").context_policy,
             ContextPolicy::Folded
+        );
+        assert_eq!(
+            AiConfig::from_toml_str("context_policy = \"sideways\"\n").context_policy,
+            ContextPolicy::View
         );
         let p = AiProviders::from_toml_str("context_policy = \"full\"\n");
         assert_eq!(p.resolve(None, None).context_policy, ContextPolicy::Full);
@@ -1826,9 +1889,47 @@ mod tests {
             .unwrap();
         assert!(folded.contains(&format!("Answer the user's question{tail}")), "{folded}");
         assert!(folded.contains("NEED: lines <start>-<end>"), "{folded}");
+    }
+
+    #[test]
+    fn view_core_swaps_only_the_context_paragraph() {
+        let view = protocol_core(ContextPolicy::View);
+        assert!(view.starts_with(PROTOCOL_CONTEXT_VIEW), "{view}");
+        // The view paragraph says what the policy
+        // promises: the whole document's folded view,
+        // no target marked, collapsed = header only.
+        assert!(view.contains("current folded view of the whole file"), "{view}");
+        assert!(view.contains("No target is marked"), "{view}");
+        assert!(view.contains("concerns the document as a whole"), "{view}");
+        assert!(view.contains("Collapsed sections appear as header lines only"), "{view}");
+        // Neither the full nor the folded context
+        // description survives.
+        assert!(!view.contains("You are given: the file's folded outline"), "{view}");
+        assert!(!view.contains("A \"Target:\" line names the section, block, or lines"), "{view}");
+        // Everything after the first paragraph — the
+        // answer instruction and the NEED protocol — is
+        // byte-identical to the full core's.
+        let tail = PROTOCOL_CORE
+            .split_once("Answer the user's question")
+            .map(|(_, t)| t)
+            .unwrap();
+        assert!(view.contains(&format!("Answer the user's question{tail}")), "{view}");
+        assert!(view.contains("NEED: lines <start>-<end>"), "{view}");
         // And the default config's system content is
-        // the folded core.
-        assert_eq!(system_content(&AiConfig::default()), folded);
+        // the view core.
+        assert_eq!(system_content(&AiConfig::default()), view);
+    }
+
+    #[test]
+    fn view_context_message_is_view_and_question_only() {
+        let view = "    1-3  fn a() {\n    5-7  fn b() {\n";
+        let msg = view_context_message("src/two.rs", "rust", view, "Why?");
+        assert_eq!(
+            msg,
+            "File: src/two.rs (rust)\n\nView:\n    1-3  fn a() {\n    5-7  fn b() {\n\nQuestion: Why?"
+        );
+        assert!(!msg.contains("Target:"), "{msg}");
+        assert!(!msg.contains("```"), "{msg}");
     }
 
     #[test]

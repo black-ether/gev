@@ -420,7 +420,9 @@ struct Inner {
 /// The ask target as `turn_start` records it.
 #[derive(Debug, Clone)]
 pub struct TargetInfo {
-    /// `section`, `selection`, or `gap`.
+    /// `section`, `selection`, `gap`, or `document`
+    /// (a `view`-policy ask with no target: no ranges,
+    /// no breadcrumb).
     pub kind: &'static str,
     /// The target's merged 1-based inclusive ranges.
     pub ranges: Vec<(usize, usize)>,
