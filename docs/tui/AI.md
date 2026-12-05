@@ -39,7 +39,9 @@ Two optional top-level fields sit outside the list:
 `provider = "<name>"` chooses which provider is active
 when no panel choice has been remembered, and
 `system_prompt_extra` is your own instructions, layered
-on top of gev's fixed protocol core (see below).
+on top of gev's fixed protocol core (see below). A
+third, `log_dir = "<path>"`, opts into research
+logging (see *Research logging* below).
 
 **The Phase-1 flat shape still works.** An `ai.toml`
 with only the old top-level `base_url` / `model` /
@@ -256,6 +258,79 @@ quoting and spacing, the round cap bounds the cost, and
 the transcript shows every fetch, so a misbehaving loop
 is visible rather than silent.
 
+## Research logging (opt-in, off by default)
+
+For research on how the ask loop behaves, gev can
+record each AI session to disk. It is **off unless a
+log directory is configured** — `log_dir = "<path>"`
+in `ai.toml`, or the `GEV_AI_LOG_DIR` environment
+variable (which wins when both are set; relative
+paths resolve against the current directory). With
+nothing configured, no logger exists and nothing in
+this section happens. When it is on, opening the
+panel adds one transcript line —
+`research logging on → <session dir>` — and each run
+writes a session directory
+`<log_dir>/<YYYYMMDD-HHMMSS>-<session-id>/`:
+
+- `events.jsonl` — one JSON object per event, each
+  carrying `ts` (UTC, millisecond precision),
+  `session_id`, and `kind`:
+  - `session_start` — the gev version, the file under
+    view (path + language), and the effective
+    configuration: provider, `base_url`, model, the
+    key env var's **name** and whether it is set, the
+    `system_prompt_extra` text, the fixed request
+    parameters, the token soft cap, the NEED round
+    cap.
+  - `turn_start` — the original question, verbatim,
+    and the target descriptor (kind — section,
+    selection, or gap — line ranges, breadcrumb).
+  - `request_start` — provider, model, and a payload
+    reference for the complete outbound request body,
+    with its byte length and SHA-256.
+  - `request_end` — the outcome (`completed`,
+    `error`, `cancelled`), HTTP status, duration and
+    time to first token, the provider's usage object
+    **verbatim** (cache and reasoning token fields
+    included when the provider reports them), the
+    error text when failed, and a reference to the
+    response sidecar: the complete assembled response
+    — content, reasoning, the raw `NEED:` line when
+    the reply was one — marked `partial` when the
+    stream ended early.
+  - `retrieval` — one per NEED fetch: the request
+    (kind + argument, plus the raw reply line), a
+    reference to a sidecar holding the complete
+    fetched text exactly as appended to the
+    conversation, the line count, and the fetch
+    duration.
+  - `turn_end` — the outcome (`answered`, `error`,
+    `cancelled`, `cap_stopped`) and the turn's
+    aggregates: request and NEED-round counts, summed
+    usage (input/output, cache-read/write and
+    reasoning tokens when reported, cost), total
+    duration, fetched lines/bytes.
+  - `session_end` — turn/request totals and the
+    count of log writes that failed (`log_errors`).
+    Written on exit, best-effort.
+- `payloads/` — the sidecar files the events
+  reference (`t<turn>-r<request>-request.json`,
+  `…-response.json`, `t<turn>-ret<n>-result.txt`).
+  Request bodies are the exact bytes sent, never a
+  re-serialisation.
+
+The log is a research record, separate from the
+conversation: the panel never reads it. **The API
+key is never recorded** — headers are not stored at
+all, and as a safety net the logger scrubs any
+occurrence of the key's value out of every event and
+payload before writing (a question that pastes the
+key is recorded with `[redacted]` in its place).
+Log writes are best-effort: an I/O error is counted
+and swallowed, and never affects a request, the
+panel, or gev's exit.
+
 ## Privacy, plainly
 
 - What is sent, per conversation: the system prompt,
@@ -268,10 +343,13 @@ is visible rather than silent.
   written to a config file, never logged, and never
   placed in a prompt.
 - Conversations live in memory only — no transcript
-  files, ever. What *does* persist (in `state.toml`)
-  is your provider/model choice: provider names, model
-  ids, and the names of key environment variables.
-  Never a key, never a question, never an answer.
+  files, ever, unless you opt into research logging
+  (above), which is off by default and writes only
+  where you point it. What *does* persist (in
+  `state.toml`) is your provider/model choice:
+  provider names, model ids, and the names of key
+  environment variables. Never a key, never a
+  question, never an answer.
 - Requests run on a background thread; the viewer never
   blocks on the network, and any failure (no network, a
   401, a 429 from a free-tier limit) degrades to a
