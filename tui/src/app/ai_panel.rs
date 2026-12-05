@@ -1,0 +1,2936 @@
+//! The AI ask panel's app-side behaviour: the panel
+//! state and transcript, the ask-target snapshot,
+//! context assembly for the three policies, the
+//! send/fetch (NEED) loop as the panel drives it,
+//! the provider/model switcher and the add-provider
+//! form, and the panel's rendering. The wire
+//! protocol and client live in `crate::ai`; the
+//! research logger is `crate::ailog`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+use unicode_width::UnicodeWidthChar;
+
+use rrg::model::Section;
+
+use crate::ai;
+use crate::ailog;
+use crate::model::{Path, RowKind};
+
+use super::{render, Model};
+
+/// One entry of the AI panel's transcript (see
+/// `crate::ai` for the protocol and client). The
+/// transcript is the panel's display record; the API
+/// history in `AiPanel` is the wire record — the two
+/// are kept in step by the send/finalize paths, not by
+/// construction.
+#[derive(Debug, Clone)]
+pub(super) enum AiEntry {
+    /// A question the user sent (the typed text, or the
+    /// default "Explain this section.").
+    Question(String),
+    /// The model's thinking: rendered dimmed under a
+    /// one-line header, expanded while it streams,
+    /// collapsed when the answer completes, and
+    /// re-expandable (Enter on an empty input, or a
+    /// click on the header).
+    Thinking { text: String, expanded: bool },
+    /// An answer (possibly partial, when cancelled).
+    Answer {
+        text: String,
+        usage: Option<ai::Usage>,
+        cancelled: bool,
+    },
+    /// A fetch notice, an error, or another panel-level
+    /// fact, rendered muted.
+    Notice(String),
+}
+
+/// The AI ask panel's state (Phase 1, explain only).
+/// Per-file and in-memory only: nothing here is ever
+/// persisted, and a reload from disk resets the
+/// conversation (its context describes the old text).
+#[derive(Default)]
+pub struct AiPanel {
+    /// The panel is rendered and owns the keys.
+    pub(super) open: bool,
+    /// The config resolved at the last panel open (a
+    /// fresh load each open, so an `ai.toml` edit takes
+    /// effect on the next open).
+    pub(super) config: Option<ai::AiConfig>,
+    /// The API history (user/assistant messages; the
+    /// system message is rebuilt per send). The first
+    /// user message carries the context block.
+    pub(super) history: Vec<ai::ChatMessage>,
+    /// The transcript the panel renders.
+    pub(super) entries: Vec<AiEntry>,
+    /// The follow-up input's text (one logical line;
+    /// rendered wrapped to at most three lines).
+    pub(super) input: String,
+    /// The input cursor, as a char index into `input`.
+    pub(super) input_cursor: usize,
+    /// Transcript scroll: lines above the visible
+    /// window. Clamped at draw time against the last
+    /// rendered line count.
+    scroll: usize,
+    /// Stick to the transcript's bottom (streaming and
+    /// sending set it; scrolling up clears it).
+    follow: bool,
+    /// The ask target captured when the conversation
+    /// started (the section at the cursor, the gap
+    /// block, or the outline text selection the ask
+    /// was triggered with — snapshotted at the open),
+    /// with its index path for the outline marker.
+    /// Fixed for the conversation's life.
+    pub(super) target: Option<ai::Target>,
+    pub(super) target_path: Option<Path>,
+    /// The in-flight request's event receiver and
+    /// cancel flag, while one runs.
+    pub(super) rx: Option<Receiver<ai::AiEvent>>,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
+    /// Transcript entry indices of the in-flight turn's
+    /// thinking / answer, while streaming.
+    thinking_entry: Option<usize>,
+    answer_entry: Option<usize>,
+    /// NEED fetch rounds spent on the current question.
+    fetch_rounds: usize,
+    /// The model has used its fetches and been told to
+    /// answer with what it has: the next completed reply
+    /// is final even if it contains a NEED line.
+    must_answer: bool,
+    /// The current input already drew the over-cap
+    /// warning; a second Enter sends anyway. Any input
+    /// edit clears it.
+    pub(super) cap_warned: bool,
+    /// The panel's inner rect from the last draw (the
+    /// mouse hit test's ground truth).
+    pub(super) rect: Option<Rect>,
+    /// The panel's outer rect from the last draw (the
+    /// title row included): the text selection's panel
+    /// region and the chip click's frame.
+    pub(super) outer_rect: Option<Rect>,
+    /// Thinking-header rows from the last draw:
+    /// (terminal row, entry index).
+    pub(super) thinking_hits: Vec<(u16, usize)>,
+    /// Transcript line count / visible lines at the
+    /// last draw — the scroll arithmetic's inputs.
+    last_total: usize,
+    pub(super) last_visible: usize,
+    /// The provider set the panel works with: the
+    /// `ai.toml` list (refreshed at every open) merged
+    /// with any providers the panel itself added that
+    /// live in state (the file's entries win name
+    /// clashes).
+    pub(super) providers: Vec<ai::Provider>,
+    /// The shared system-prompt layer from `ai.toml`,
+    /// carried into every resolved config.
+    system_extra: String,
+    /// The initial-context policy from `ai.toml`'s
+    /// `context_policy` key, refreshed at every open
+    /// and carried into every resolved config (see
+    /// `ai::ContextPolicy`).
+    context_policy: ai::ContextPolicy,
+    /// Index into `providers` of the active provider.
+    pub(super) active_provider: usize,
+    /// The provider/model switcher dropdown, while open.
+    pub(super) dropdown: Option<AiDropdown>,
+    /// The in-flight `GET /models` receiver, and the
+    /// provider name it was fetched for.
+    models_rx: Option<Receiver<Result<Vec<ai::ModelInfo>, String>>>,
+    models_for: Option<String>,
+    /// Model lists fetched this session, per provider
+    /// name (errors cached too: a failed provider is
+    /// not re-fetched on every dropdown open).
+    pub(super) models_cache: Vec<(String, Result<Vec<ai::ModelInfo>, String>)>,
+    /// The add-provider form, while open.
+    pub(super) form: Option<ProviderForm>,
+    /// The key-setup notice has been shown for the
+    /// current panel open (it is a notice inside the
+    /// panel now, once per open — the panel itself
+    /// always opens, so providers stay reachable).
+    setup_notice_shown: bool,
+    /// Research logging (opt-in; see `crate::ailog`):
+    /// the session logger, created at the first panel
+    /// open that finds a log directory configured.
+    /// `None` — the default — changes nothing at all.
+    pub(super) log: Option<Arc<ailog::AiLogger>>,
+    /// The `log_dir` from the most recent `ai.toml`
+    /// load (the `GEV_AI_LOG_DIR` env var beats it
+    /// when the logger is created).
+    log_dir_cfg: Option<String>,
+    /// The active turn's log id, while a turn runs,
+    /// and the per-turn id sequence.
+    log_turn: Option<u64>,
+    log_turn_seq: u64,
+    /// Request / retrieval counters within the
+    /// active turn.
+    log_req_seq: u64,
+    log_ret_seq: u64,
+    /// The in-flight request's dispatch instant, and
+    /// when its first streamed event reached the
+    /// panel — the app-side timings a cancellation
+    /// claim reports (the worker's own are exact; a
+    /// cancellation usually pre-empts them).
+    log_req_started: Option<Instant>,
+    log_first_event: Option<Instant>,
+    /// The active turn saw a request error / hit the
+    /// fetch cap: `turn_end` outcome inputs.
+    log_turn_error: bool,
+    log_turn_cap: bool,
+}
+
+/// The provider/model switcher dropdown's state: a
+/// filter typed over the model list, and the selected
+/// row's index into the item list (see
+/// `Model::dropdown_items`).
+#[derive(Debug)]
+pub(super) struct AiDropdown {
+    filter: String,
+    selected: usize,
+}
+
+/// One selectable row of the switcher dropdown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum DropItem {
+    /// A provider (index into `AiPanel::providers`).
+    Provider(usize),
+    /// The "+ add provider…" row.
+    AddProvider,
+    /// A model (index into the active provider's
+    /// fetched list).
+    Model(usize),
+    /// The current effective model, shown alone when
+    /// the fetch failed.
+    CurrentModel,
+}
+
+/// The add-provider form's state: four text fields
+/// (Name, Base URL, API key env var, Model), the
+/// focused field, its cursor (a char index), and a
+/// validation error to show. The form collects the key
+/// env var's NAME only — never the key itself.
+#[derive(Debug)]
+pub(super) struct ProviderForm {
+    fields: [String; 4],
+    field: usize,
+    cursor: usize,
+    pub(super) error: Option<String>,
+}
+
+impl AiPanel {
+    /// A request is streaming in.
+    pub(super) fn streaming(&self) -> bool {
+        self.rx.is_some()
+    }
+}
+
+/// A context length as the switcher shows it:
+/// `262k ctx`, `1M ctx`, `128 ctx`.
+fn fmt_ctx(n: u64) -> String {
+    if n >= 1_000_000 && n % 1_000_000 == 0 {
+        format!("{}M ctx", n / 1_000_000)
+    } else if n >= 1_000 {
+        format!("{}k ctx", n / 1_000)
+    } else {
+        format!("{n} ctx")
+    }
+}
+
+/// The key-setup notice text for a config whose key
+/// env var is unset: names the variable and the config
+/// file, exactly as the Phase-1 status-line refusal
+/// did — it now lives inside the panel.
+fn ai_setup_notice(cfg: &ai::AiConfig) -> String {
+    let path = ai::ai_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.config/gev/ai.toml".to_string());
+    format!(
+        "AI isn't set up for {}: set {} in your shell (config: {path}) — or press Ctrl+P to switch provider",
+        cfg.provider_name, cfg.api_key_env
+    )
+}
+
+/// What the event drain does after an assistant stream
+/// event: keep going, finish, fetch (the NEED loop), or
+/// dispatch again (the model was told to answer with
+/// what it has).
+enum AiFlow {
+    Streaming,
+    Finished,
+    /// A NEED fetch, with the reply's raw NEED line
+    /// (for the research log's verbatim record).
+    Fetch(ai::Need, Option<String>),
+    Again,
+}
+
+/// The section at an index path into a section tree.
+fn section_at<'a>(sections: &'a [Section], path: &[usize]) -> Option<&'a Section> {
+    let mut level = sections;
+    let mut current: Option<&Section> = None;
+    for &i in path {
+        let s = level.get(i)?;
+        current = Some(s);
+        level = &s.children;
+    }
+    current
+}
+
+impl Model {
+    /// A right-click at `(column, row)`: when it lands
+    /// inside an active outline text selection (and
+    /// the panel is closed and the find bar is shut),
+    /// ask about the selection — `open_ai_panel`
+    /// snapshots it as the target, exactly as pressing
+    /// `a` with a selection does. Returns true when it
+    /// fired; a right-click anywhere else, or with no
+    /// selection, does nothing at all.
+    pub(super) fn ai_ask_from_selection_at(&mut self, column: u16, row: u16) -> bool {
+        if self.ai.open || self.search.bar_open {
+            return false;
+        }
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        if sel.region != crate::textsel::SelRegion::Outline {
+            return false;
+        }
+        let Some(rect) = self.selection_region_rect(crate::textsel::SelRegion::Outline)
+        else {
+            return false;
+        };
+        if !crate::textsel::contains(&sel, rect, column, row) {
+            return false;
+        }
+        self.open_ai_panel();
+        true
+    }
+
+    /// The `a` key: open the ask panel — or, when the
+    /// config expects a key the environment does not
+    /// have, show the setup notice naming the config
+    /// file and the variable instead of a broken panel.
+    pub(super) fn open_ai_panel(&mut self) {
+        let _ = ai::ensure_template();
+        // A fresh load on every open: an ai.toml edit
+        // takes effect on the next open. Providers the
+        // panel itself added that live in state join the
+        // file's list (the file wins name clashes).
+        let parsed = ai::AiProviders::load();
+        let mut list = parsed.list.clone();
+        for added in &self.state_ai.providers {
+            if list.iter().any(|p| p.name == added.name) {
+                continue;
+            }
+            list.push(ai::Provider {
+                name: added.name.clone(),
+                base_url: added.base_url.clone(),
+                model: added.model.clone(),
+                api_key_env: added.api_key_env.clone(),
+            });
+        }
+        self.ai.providers = list;
+        self.ai.system_extra = parsed.system_prompt_extra.clone();
+        self.ai.context_policy = parsed.context_policy;
+        // The active provider: the remembered choice,
+        // else the config's `provider` selector, else
+        // the first entry.
+        let active = self
+            .state_ai
+            .provider
+            .as_deref()
+            .and_then(|n| self.ai.providers.iter().position(|p| p.name == n))
+            .or_else(|| {
+                parsed
+                    .preferred
+                    .as_deref()
+                    .and_then(|n| self.ai.providers.iter().position(|p| p.name == n))
+            })
+            .unwrap_or(0);
+        self.ai.active_provider = active;
+        self.ai_apply_provider();
+        self.ai.log_dir_cfg = parsed.log_dir.clone();
+        // The selection snapshot, taken once at the
+        // open: it is both a fresh conversation's
+        // target and the yardstick a selection-
+        // triggered reopen is measured against.
+        let sel_snapshot = self.selection_target();
+        if let Some((new_target, _)) = &sel_snapshot {
+            // A selection-triggered open against an
+            // existing conversation: the selection
+            // reopens the conversation only when it is
+            // the SAME selection the conversation was
+            // started with (the same merged ranges). A
+            // different selection starts a fresh
+            // conversation on the new selection — and a
+            // stored section or gap target never matches
+            // a selection, so it always restarts. (A
+            // plain open with no selection never lands
+            // here and reopens exactly as before.)
+            if !self.ai.history.is_empty() {
+                let same = match &self.ai.target {
+                    Some(old) if old.selection => {
+                        old.ranges() == new_target.ranges()
+                    }
+                    _ => false,
+                };
+                if !same {
+                    self.clear_ai_conversation();
+                }
+            }
+        }
+        if self.ai.history.is_empty() {
+            // An active outline selection is the ask
+            // target when there is one (snapshotted
+            // here, at the open: later selection changes
+            // never reach into the conversation); else
+            // the cursor's section or gap block.
+            let (target, path) =
+                sel_snapshot.unwrap_or_else(|| self.ai_target());
+            self.ai.target = Some(target);
+            self.ai.target_path = path;
+        }
+        self.ai.open = true;
+        self.ai.follow = true;
+        self.ai.setup_notice_shown = false;
+        // Research logging, when configured, starts
+        // (once) here and announces itself with one
+        // transcript line per open.
+        self.ai_log_ensure();
+        if let Some(log) = &self.ai.log {
+            let dir = log.session_dir().display().to_string();
+            self.ai_notice(format!("research logging on → {dir}"));
+        }
+        // The panel always opens — a missing key is a
+        // notice inside it (and sends refuse), never a
+        // locked door: the provider switcher must stay
+        // reachable precisely when the configured
+        // provider is unusable.
+        if let Some(cfg) = self.ai.config.clone() {
+            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+                self.ai_notice(ai_setup_notice(&cfg));
+                self.ai.setup_notice_shown = true;
+            }
+        }
+    }
+
+    /// Resolve the panel's effective config from the
+    /// active provider plus the remembered per-provider
+    /// model override.
+    fn ai_apply_provider(&mut self) {
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            return;
+        };
+        let provider = provider.clone();
+        let model = self
+            .state_ai
+            .model_for(&provider.name)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| provider.model.clone());
+        self.ai.config = Some(ai::AiConfig {
+            provider_name: provider.name.clone(),
+            base_url: provider.base_url.clone(),
+            model,
+            api_key_env: provider.api_key_env.clone(),
+            system_prompt_extra: self.ai.system_extra.clone(),
+            context_policy: self.ai.context_policy,
+        });
+    }
+
+    /// Create the research logger when a log
+    /// directory is configured (the env var beats
+    /// `ai.toml`; see `crate::ailog`) and record the
+    /// session's start. Runs at panel open; once a
+    /// logger exists it is kept for the whole gev
+    /// session. With nothing configured — the default
+    /// — this is a no-op and no file is ever created.
+    fn ai_log_ensure(&mut self) {
+        if self.ai.log.is_some() {
+            return;
+        }
+        let Some(dir) = ailog::resolve_log_dir(self.ai.log_dir_cfg.as_deref()) else {
+            return;
+        };
+        let Some(logger) = ailog::AiLogger::create(&dir) else {
+            return;
+        };
+        // The keys, handed over only so the logger can
+        // scrub them out of anything it records.
+        for p in &self.ai.providers {
+            logger.add_secret(ai::resolve_provider_key(p).as_deref());
+        }
+        let cfg = self.ai.config.clone().unwrap_or_default();
+        logger.add_secret(ai::resolve_key(&cfg).as_deref());
+        logger.session_start(serde_json::json!({
+            "gev_version": env!("CARGO_PKG_VERSION"),
+            "file": {
+                "path": self.path,
+                "language": self.outline.lang,
+            },
+            "provider": cfg.provider_name,
+            "base_url": cfg.base_url,
+            "model": cfg.model,
+            "api_key_env": cfg.api_key_env,
+            "key_present": ai::resolve_key(&cfg).is_some(),
+            "system_prompt_extra": cfg.system_prompt_extra,
+            "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
+            "context_policy": cfg.context_policy.as_str(),
+            "request_params": {
+                "stream": true,
+                "usage": { "include": true },
+                "stream_options": { "include_usage": true },
+            },
+            "soft_cap_tokens": ai::SOFT_CAP_TOKENS,
+            "max_fetch_rounds": ai::MAX_FETCH_ROUNDS,
+            "log_dir": dir.display().to_string(),
+        }));
+        self.ai.log = Some(logger);
+    }
+
+    /// Close out the active log turn (a request flow
+    /// reached its end): the outcome is the turn's
+    /// error when one was seen, else `cap_stopped`
+    /// when the fetch cap forced the final answer,
+    /// else `answered`.
+    fn ai_log_turn_finish(&mut self) {
+        let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) else {
+            return;
+        };
+        let outcome = if self.ai.log_turn_error {
+            "error"
+        } else if self.ai.log_turn_cap {
+            "cap_stopped"
+        } else {
+            "answered"
+        };
+        self.ai.log_turn_error = false;
+        self.ai.log_turn_cap = false;
+        log.turn_end(tid, outcome);
+    }
+
+    /// Push a panel-level notice and stick the
+    /// transcript to its bottom.
+    fn ai_notice(&mut self, text: String) {
+        self.ai.entries.push(AiEntry::Notice(text));
+        self.ai.follow = true;
+    }
+
+    /// Drop the conversation's contents — history,
+    /// transcript, target, any in-flight request —
+    /// without a word. The panel's config and provider
+    /// state stay; only the conversation goes.
+    fn clear_ai_conversation(&mut self) {
+        // A conversation dropped mid-turn closes its
+        // log turn as cancelled; the in-flight
+        // request's own end is claimed by its worker
+        // when it notices the cancellation.
+        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) {
+            log.turn_end(tid, "cancelled");
+        }
+        if let Some(c) = &self.ai.cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.ai.rx = None;
+        self.ai.cancel = None;
+        self.ai.history.clear();
+        self.ai.entries.clear();
+        self.ai.target = None;
+        self.ai.target_path = None;
+        self.ai.fetch_rounds = 0;
+        self.ai.must_answer = false;
+        self.ai.cap_warned = false;
+        self.ai.thinking_entry = None;
+        self.ai.answer_entry = None;
+        self.ai.dropdown = None;
+        self.ai.form = None;
+    }
+
+    /// Reset the AI conversation (a reload adopted a
+    /// changed file: the conversation's context
+    /// describes the old text). An in-flight request is
+    /// cancelled; the panel, if open, keeps a notice.
+    pub(super) fn reset_ai_conversation(&mut self) {
+        let had = !self.ai.history.is_empty() || !self.ai.entries.is_empty();
+        self.clear_ai_conversation();
+        if had && self.ai.open {
+            self.ai.entries.push(AiEntry::Notice(
+                "the file changed on disk — conversation reset".to_string(),
+            ));
+        }
+    }
+
+    /// The section at an index path in the active view's
+    /// tree, as a breadcrumb (`file › parent › title`).
+    fn breadcrumb(&self, path: &[usize]) -> String {
+        let file = std::path::Path::new(&self.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone());
+        let mut parts = vec![file];
+        let mut level = self.active_sections();
+        for &i in path {
+            match level.get(i) {
+                Some(s) => {
+                    parts.push(ai::section_title(s));
+                    level = &s.children;
+                }
+                None => break,
+            }
+        }
+        parts.join(" › ")
+    }
+
+    /// The contiguous root-level block of uncovered
+    /// lines containing `line_no` (1-based): bounded by
+    /// the neighbouring top-level sections and the
+    /// file's ends.
+    fn gap_block(&self, line_no: usize) -> (usize, usize) {
+        let mut start = 1usize;
+        for s in self.active_sections() {
+            if line_no < s.start_line {
+                return (start, s.start_line.saturating_sub(1).max(start));
+            }
+            if line_no <= s.end_line {
+                return (s.start_line, s.end_line);
+            }
+            start = s.end_line + 1;
+        }
+        (start, self.lines.len().max(1))
+    }
+
+    /// Source lines `a..=b` (1-based, clamped) joined.
+    fn source_lines(&self, a: usize, b: usize) -> String {
+        let a = a.max(1);
+        let b = b.min(self.lines.len());
+        if a > b || self.lines.is_empty() {
+            return String::new();
+        }
+        self.lines[a - 1..b].join("\n")
+    }
+
+    /// The ask target at the cursor: the section whose
+    /// header or body row is selected, or the gap block
+    /// when a root line is selected. The file header (or
+    /// anything else) targets the first top-level
+    /// section, or the whole file as a gap when the
+    /// outline is empty.
+    pub(super) fn ai_target(&self) -> (ai::Target, Option<Path>) {
+        let sections = self.active_sections();
+        let kind = self.rows.get(self.selected).map(|r| &r.kind);
+        let path: Option<Path> = match kind {
+            Some(RowKind::Section { head, .. }) => Some(head.clone()),
+            Some(RowKind::Body { owner, .. }) => Some(owner.clone()),
+            Some(RowKind::RootLine { .. }) => None,
+            _ if !sections.is_empty() => Some(vec![0]),
+            _ => None,
+        };
+        if let Some(p) = &path {
+            if let Some(s) = section_at(sections, p) {
+                let (a, b) = (s.start_line, s.end_line.max(s.start_line));
+                let source = self.source_lines(a, b);
+                return (
+                    ai::Target {
+                        title: ai::section_title(s),
+                        breadcrumb: self.breadcrumb(p),
+                        start_line: a,
+                        end_line: b,
+                        blocks: vec![ai::TargetBlock {
+                            start_line: a,
+                            end_line: b,
+                            source: source.clone(),
+                        }],
+                        source,
+                        gap: false,
+                        selection: false,
+                        container: None,
+                    },
+                    Some(p.clone()),
+                );
+            }
+        }
+        let line_no = match kind {
+            Some(RowKind::RootLine { line_no }) => *line_no,
+            _ => 1,
+        };
+        let (a, b) = self.gap_block(line_no);
+        let file = std::path::Path::new(&self.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone());
+        let source = self.source_lines(a, b);
+        (
+            ai::Target {
+                title: "gap block".to_string(),
+                breadcrumb: file,
+                start_line: a,
+                end_line: b,
+                blocks: vec![ai::TargetBlock {
+                    start_line: a,
+                    end_line: b,
+                    source: source.clone(),
+                }],
+                source,
+                gap: true,
+                selection: false,
+                container: None,
+            },
+            None,
+        )
+    }
+
+    /// Expand the active outline text selection to
+    /// whole source lines: each covered rendered row
+    /// contributes its source line(s) — a body or root
+    /// row its own line; a section header its own line
+    /// when the section is expanded, and the section's
+    /// FULL range when folded (the header stands for
+    /// the whole section then — selecting it asks about
+    /// the section). The per-row ranges merge into one
+    /// block per contiguous run of source (see
+    /// `ai::merge_ranges`); rows with no source line
+    /// (the file header) contribute nothing.
+    fn selection_ranges(
+        &self,
+        sel: &crate::textsel::TextSelection,
+    ) -> Vec<(usize, usize)> {
+        let Some(rect) = self.selection_region_rect(crate::textsel::SelRegion::Outline)
+        else {
+            return Vec::new();
+        };
+        let first = self.first_rendered_index();
+        let sections = self.active_sections();
+        let mut raw = Vec::new();
+        for screen_row in crate::textsel::covered_rows(sel, rect) {
+            let idx = first + (screen_row - rect.y) as usize;
+            let Some(row) = self.rows.get(idx) else {
+                continue;
+            };
+            match &row.kind {
+                RowKind::Body { line_no, .. } | RowKind::RootLine { line_no } => {
+                    raw.push((*line_no, *line_no));
+                }
+                RowKind::Section { head, .. } => {
+                    if let Some(s) = section_at(sections, head) {
+                        if self.expanded.contains(head) {
+                            raw.push((s.start_line, s.start_line));
+                        } else {
+                            raw.push((s.start_line, s.end_line.max(s.start_line)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ai::merge_ranges(raw)
+    }
+
+    /// The deepest section of the active tree whose
+    /// range covers the whole span `start..=end`, as an
+    /// index path — the selection's container, when the
+    /// selection sits inside one section.
+    fn containing_section_path(&self, start: usize, end: usize) -> Option<Path> {
+        fn walk(
+            sections: &[Section],
+            start: usize,
+            end: usize,
+            path: &mut Vec<usize>,
+            best: &mut Option<Vec<usize>>,
+        ) {
+            for (i, s) in sections.iter().enumerate() {
+                if s.start_line <= start && end <= s.end_line.max(s.start_line) {
+                    path.push(i);
+                    *best = Some(path.clone());
+                    walk(&s.children, start, end, path, best);
+                    path.pop();
+                }
+            }
+        }
+        let mut best = None;
+        walk(
+            self.active_sections(),
+            start,
+            end,
+            &mut Vec::new(),
+            &mut best,
+        );
+        best
+    }
+
+    /// The ask target for the active outline text
+    /// selection, when there is one: the selection
+    /// snapshotted as source ranges (see
+    /// `selection_ranges`), with the containing
+    /// section — when the whole span sits inside one —
+    /// as its outline marker and its `(in …)` name.
+    /// `None` when no outline selection is active or it
+    /// covers no source lines.
+    pub(super) fn selection_target(&self) -> Option<(ai::Target, Option<Path>)> {
+        let sel = self.selection?;
+        if sel.region != crate::textsel::SelRegion::Outline {
+            return None;
+        }
+        let ranges = self.selection_ranges(&sel);
+        if ranges.is_empty() {
+            return None;
+        }
+        let blocks: Vec<ai::TargetBlock> = ranges
+            .iter()
+            .map(|&(a, b)| ai::TargetBlock {
+                start_line: a,
+                end_line: b,
+                source: self.source_lines(a, b),
+            })
+            .collect();
+        let source = blocks
+            .iter()
+            .map(|b| b.source.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = ranges.first().unwrap().0;
+        let end = ranges.last().unwrap().1;
+        let container_path = self.containing_section_path(start, end);
+        let container = container_path.as_ref().and_then(|p| {
+            let display = self
+                .breadcrumb(p)
+                .split(" › ")
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" > ");
+            if display.is_empty() {
+                None
+            } else {
+                Some(display)
+            }
+        });
+        let breadcrumb = match &container_path {
+            Some(p) => self.breadcrumb(p),
+            None => std::path::Path::new(&self.path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.clone()),
+        };
+        Some((
+            ai::Target {
+                title: "selection".to_string(),
+                breadcrumb,
+                start_line: start,
+                end_line: end,
+                blocks,
+                source,
+                gap: false,
+                selection: true,
+                container,
+            },
+            container_path,
+        ))
+    }
+
+    /// The default question an empty input asks: a
+    /// selection asks about its lines; under the
+    /// `view` policy — no target at all — it asks
+    /// about the file; any other target asks about
+    /// its section.
+    fn ai_default_question(&self) -> &'static str {
+        match &self.ai.target {
+            Some(t) if t.selection => "Explain these lines.",
+            _ => match self.ai.config.as_ref().map(|c| c.context_policy) {
+                Some(ai::ContextPolicy::View) => "Explain this file.",
+                _ => "Explain this section.",
+            },
+        }
+    }
+
+    /// The folded policy's view of the file, built from
+    /// the ACTIVE view's row model (the structure view
+    /// or the comments view — whichever is on screen):
+    /// one line per row of the whole folded document —
+    /// never the scroll viewport, never width-clipped —
+    /// in the outline context's style: a section row is
+    /// its `{start}-{end}  {title}` line indented by
+    /// depth, a source row its line number and text.
+    /// Indents follow the viewer's own: a header sits
+    /// at its display depth minus one (so a top-level
+    /// section's line is byte-identical to its
+    /// `outline_context` line), a body row one level
+    /// deeper than its owner's header. Returns the
+    /// text (newline-terminated, like
+    /// `outline_context`) and the set of source lines
+    /// the rows make visible: every body/root row's own
+    /// line, and every section header row's start line
+    /// (the header stands on that line).
+    fn ai_view_text(&self) -> (String, std::collections::HashSet<usize>) {
+        let sections = self.active_sections();
+        // Each section's display depth (1-based, as the
+        // row model carries it), keyed by head path: a
+        // body row's owner header is always in the same
+        // row list, and the path alone cannot recover
+        // the display depth (chain links consume a path
+        // element but no display level).
+        let depths: std::collections::HashMap<&Path, usize> = self
+            .rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RowKind::Section { head, depth } => Some((head, *depth)),
+                _ => None,
+            })
+            .collect();
+        let mut out = String::new();
+        let mut visible = std::collections::HashSet::new();
+        for row in &self.rows {
+            match &row.kind {
+                RowKind::FileHeader => {
+                    out.push_str(&row.text);
+                    out.push('\n');
+                }
+                RowKind::Section { head, depth } => {
+                    if let Some(s) = section_at(sections, head) {
+                        visible.insert(s.start_line);
+                        out.push_str("    ");
+                        for _ in 1..*depth {
+                            out.push_str("  ");
+                        }
+                        out.push_str(&format!(
+                            "{}-{}  {}\n",
+                            s.start_line,
+                            s.end_line,
+                            ai::section_title(s)
+                        ));
+                    }
+                }
+                RowKind::Body { line_no, owner } => {
+                    visible.insert(*line_no);
+                    out.push_str("    ");
+                    out.push_str(&line_no.to_string());
+                    out.push_str("  ");
+                    let owner_depth = depths
+                        .get(owner)
+                        .copied()
+                        .unwrap_or(owner.len());
+                    for _ in 0..owner_depth {
+                        out.push_str("  ");
+                    }
+                    out.push_str(
+                        self.lines
+                            .get(line_no.saturating_sub(1))
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                    );
+                    out.push('\n');
+                }
+                RowKind::RootLine { line_no } => {
+                    visible.insert(*line_no);
+                    out.push_str(&format!(
+                        "    {}  {}\n",
+                        line_no,
+                        self.lines
+                            .get(line_no.saturating_sub(1))
+                            .map(String::as_str)
+                            .unwrap_or("")
+                    ));
+                }
+                RowKind::Edit { .. } => {
+                    // The ask panel is a view-mode
+                    // surface; an edit row carries no
+                    // source line of its own — pass its
+                    // text through bare.
+                    out.push_str(&row.text);
+                    out.push('\n');
+                }
+            }
+        }
+        (out, visible)
+    }
+
+    /// Whether the cursor sits on the file-header row:
+    /// under the folded policy that row's target is the
+    /// file itself, not the first section (the header
+    /// is not reachable by ordinary navigation — the
+    /// case is defensive, and `ai_target` maps it to
+    /// the first section for the `full` policy).
+    fn ai_cursor_on_file_header(&self) -> bool {
+        matches!(
+            self.rows.get(self.selected).map(|r| &r.kind),
+            Some(RowKind::FileHeader)
+        )
+    }
+
+    /// The file's base name, as the breadcrumb builds
+    /// it.
+    fn ai_file_name(&self) -> String {
+        std::path::Path::new(&self.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone())
+    }
+
+    /// The first user message under the `folded`
+    /// policy (see `ai::folded_context_message`): the
+    /// current folded view, the target named as a
+    /// reference, and — for a selection target only —
+    /// the selected lines the view does not already
+    /// show. A cursor target never attaches source:
+    /// not when its section is collapsed, and not when
+    /// it is expanded either (its lines are the view's
+    /// already). A cursor on the file-header row
+    /// targets the file itself.
+    /// A selection target's `Target:` description and
+    /// attached blocks under the view-based policies
+    /// (`folded` and `view` render a selection ask
+    /// identically): the description names the
+    /// selection's ranges with the dedupe note, and the
+    /// blocks are the selected lines the view does not
+    /// already show.
+    fn ai_selection_desc_attached(
+        &self,
+        target: &ai::Target,
+        visible: &std::collections::HashSet<usize>,
+    ) -> (String, Vec<ai::TargetBlock>) {
+        let kept = ai::subtract_visible(&target.ranges(), visible);
+        let attached: Vec<ai::TargetBlock> = kept
+            .iter()
+            .map(|&(a, b)| ai::TargetBlock {
+                start_line: a,
+                end_line: b,
+                source: self.source_lines(a, b),
+            })
+            .collect();
+        let attached_lines: usize = kept.iter().map(|&(a, b)| b - a + 1).sum();
+        let total = target.total_lines();
+        let base = match &target.container {
+            Some(c) => format!(
+                "selection, lines {}-{} (in {})",
+                target.start_line, target.end_line, c
+            ),
+            None => format!(
+                "selection, lines {}-{}",
+                target.start_line, target.end_line
+            ),
+        };
+        let desc = if attached.is_empty() {
+            format!(
+                "{base} — every selected line is visible in the view above; no source is attached"
+            )
+        } else if attached_lines < total {
+            format!(
+                "{base} — {attached_lines} of {total} selected lines are attached below; the rest are visible in the view above"
+            )
+        } else {
+            base
+        };
+        (desc, attached)
+    }
+
+    fn ai_folded_first_message(&self, target: &ai::Target, question: &str) -> String {
+        let (view, visible) = self.ai_view_text();
+        let (desc, attached): (String, Vec<ai::TargetBlock>) = if target.selection {
+            self.ai_selection_desc_attached(target, &visible)
+        } else if self.ai_cursor_on_file_header() {
+            (
+                format!(
+                    "{} (the whole file, {} lines) — reference only: no source is attached",
+                    self.ai_file_name(),
+                    self.lines.len()
+                ),
+                Vec::new(),
+            )
+        } else {
+            let base = if target.gap {
+                format!(
+                    "lines {}-{} (code outside any section)",
+                    target.start_line, target.end_line
+                )
+            } else {
+                format!(
+                    "{} (lines {}-{})",
+                    target.breadcrumb, target.start_line, target.end_line
+                )
+            };
+            let all_visible = target.start_line <= target.end_line
+                && (target.start_line..=target.end_line).all(|n| visible.contains(&n));
+            let desc = if all_visible {
+                format!(
+                    "{base} — reference only: its source is not attached. It is visible in the view above"
+                )
+            } else {
+                format!("{base} — reference only: its source is not attached")
+            };
+            (desc, Vec::new())
+        };
+        ai::folded_context_message(
+            &self.path,
+            &self.outline.lang,
+            &view,
+            &desc,
+            &attached,
+            question,
+        )
+    }
+
+    /// The first user message under the `view` policy:
+    /// the current folded view and the question — the
+    /// cursor has no say in it. Without a selection
+    /// there is no `Target:` line, no cursor reference
+    /// and no attached source: the question concerns
+    /// the document as a whole, wherever the cursor
+    /// happens to sit. A selection target renders
+    /// exactly as under the `folded` policy (its
+    /// `Target:` line plus the selected lines the view
+    /// does not already show).
+    fn ai_view_first_message(
+        &self,
+        target: Option<&ai::Target>,
+        question: &str,
+    ) -> String {
+        let (view, visible) = self.ai_view_text();
+        match target {
+            Some(t) if t.selection => {
+                let (desc, attached) = self.ai_selection_desc_attached(t, &visible);
+                ai::folded_context_message(
+                    &self.path,
+                    &self.outline.lang,
+                    &view,
+                    &desc,
+                    &attached,
+                    question,
+                )
+            }
+            _ => ai::view_context_message(&self.path, &self.outline.lang, &view, question),
+        }
+    }
+
+    /// The folded policy's first-turn preview line: the
+    /// policy, the view's row count, the target as a
+    /// reference (or the selection with its post-dedupe
+    /// attach count), and the send.
+    /// The view-based policies' selection preview
+    /// segment (`folded` and `view` phrase a selection
+    /// ask identically): the view's row count, the
+    /// selection's span, and its post-dedupe attach
+    /// count.
+    fn ai_selection_preview(
+        &self,
+        rows: usize,
+        t: &ai::Target,
+        est: usize,
+        cfg: &ai::AiConfig,
+    ) -> String {
+        let (_, visible) = self.ai_view_text();
+        let kept = ai::subtract_visible(&t.ranges(), &visible);
+        let attached: usize = kept.iter().map(|&(a, b)| b - a + 1).sum();
+        format!(
+            "folded view · {} rows · selection · lines {}–{} · {} of {} lines attached · {} tokens → {} @ {}",
+            rows,
+            t.start_line,
+            t.end_line,
+            attached,
+            t.total_lines(),
+            ai::fmt_tokens(est),
+            cfg.model,
+            cfg.host()
+        )
+    }
+
+    fn ai_folded_preview(&self, est: usize, cfg: &ai::AiConfig) -> String {
+        let rows = self.rows.len();
+        match &self.ai.target {
+            Some(t) if t.selection => self.ai_selection_preview(rows, t, est, cfg),
+            Some(t) => {
+                let phrase = if self.ai_cursor_on_file_header() {
+                    format!("file {}", self.ai_file_name())
+                } else {
+                    ai::preview_target(t)
+                };
+                format!(
+                    "folded view · {} rows · target: {} (reference only) · {} tokens → {} @ {}",
+                    rows,
+                    phrase,
+                    ai::fmt_tokens(est),
+                    cfg.model,
+                    cfg.host()
+                )
+            }
+            None => format!(
+                "folded view · {} rows · {} tokens → {} @ {}",
+                rows,
+                ai::fmt_tokens(est),
+                cfg.model,
+                cfg.host()
+            ),
+        }
+    }
+
+    /// The view policy's first-turn preview line: the
+    /// view and the send, with no target segment — the
+    /// cursor does not figure in it. A selection target
+    /// carries the same selection segment as the
+    /// folded policy's preview.
+    fn ai_view_preview(&self, est: usize, cfg: &ai::AiConfig) -> String {
+        let rows = self.rows.len();
+        match &self.ai.target {
+            Some(t) if t.selection => self.ai_selection_preview(rows, t, est, cfg),
+            _ => format!(
+                "folded view · {} rows · {} tokens → {} @ {}",
+                rows,
+                ai::fmt_tokens(est),
+                cfg.model,
+                cfg.host()
+            ),
+        }
+    }
+
+    /// The full message list a send of `question` would
+    /// produce: system + history + the new user message
+    /// (the context block on the first turn, the bare
+    /// question afterwards). The first turn's context
+    /// follows the effective config's context policy:
+    /// `full` is the original outline-plus-source
+    /// assembly; `folded` sends the current folded
+    /// view with the cursor target as a reference (see
+    /// `ai_folded_first_message`); `view` sends the
+    /// folded view alone, with no cursor target at all
+    /// (see `ai_view_first_message`).
+    pub(super) fn ai_pending_messages(&self, question: &str) -> Vec<ai::ChatMessage> {
+        let Some(cfg) = &self.ai.config else {
+            return Vec::new();
+        };
+        let mut messages = vec![ai::ChatMessage::system(ai::system_content(cfg))];
+        messages.extend(self.ai.history.iter().cloned());
+        if self.ai.history.is_empty() {
+            if let Some(t) = &self.ai.target {
+                let first = match cfg.context_policy {
+                    ai::ContextPolicy::Full => {
+                        let outline = ai::outline_context(
+                            self.active_sections(),
+                            self.ai.target_path.as_deref(),
+                        );
+                        ai::context_message(
+                            &self.path,
+                            &self.outline.lang,
+                            &outline,
+                            t,
+                            question,
+                        )
+                    }
+                    ai::ContextPolicy::Folded => self.ai_folded_first_message(t, question),
+                    ai::ContextPolicy::View => self.ai_view_first_message(Some(t), question),
+                };
+                messages.push(ai::ChatMessage::user(first));
+            } else if cfg.context_policy == ai::ContextPolicy::View {
+                // No target at all: under the view
+                // policy the question still goes out,
+                // with the view alone.
+                messages.push(ai::ChatMessage::user(
+                    self.ai_view_first_message(None, question),
+                ));
+            }
+        } else {
+            messages.push(ai::ChatMessage::user(question.to_string()));
+        }
+        messages
+    }
+
+    /// The muted preview line above the panel input:
+    /// the target and the send, or the streaming state.
+    pub(super) fn ai_preview(&self) -> String {
+        let Some(cfg) = &self.ai.config else {
+            return String::new();
+        };
+        if self.ai.streaming() {
+            return format!("asking {} @ {}…", cfg.model, cfg.host());
+        }
+        if cfg.wants_key() && ai::resolve_key(cfg).is_none() {
+            return format!(
+                "{} · key not set — set {} in your shell, or Ctrl+P to switch provider",
+                cfg.provider_name, cfg.api_key_env
+            );
+        }
+        if cfg.model.trim().is_empty() {
+            return format!(
+                "{} · no model chosen — Ctrl+P to pick one",
+                cfg.provider_name
+            );
+        }
+        let typed = self.ai.input.trim();
+        let question = if typed.is_empty() {
+            self.ai_default_question()
+        } else {
+            typed
+        };
+        let est = ai::est_messages_tokens(&self.ai_pending_messages(question));
+        let base = if self.ai.history.is_empty() {
+            match cfg.context_policy {
+                ai::ContextPolicy::View => self.ai_view_preview(est, cfg),
+                ai::ContextPolicy::Folded => self.ai_folded_preview(est, cfg),
+                ai::ContextPolicy::Full => match &self.ai.target {
+                    Some(t) if t.selection => format!(
+                        "selection · lines {}–{} · {} lines · {} tokens → {} @ {}",
+                        t.start_line,
+                        t.end_line,
+                        t.total_lines(),
+                        ai::fmt_tokens(est),
+                        cfg.model,
+                        cfg.host()
+                    ),
+                    Some(t) => format!(
+                        "{} · lines {}–{} · {} tokens → {} @ {}",
+                        ai::preview_target(t),
+                        t.start_line,
+                        t.end_line,
+                        ai::fmt_tokens(est),
+                        cfg.model,
+                        cfg.host()
+                    ),
+                    None => format!(
+                        "{} tokens → {} @ {}",
+                        ai::fmt_tokens(est),
+                        cfg.model,
+                        cfg.host()
+                    ),
+                },
+            }
+        } else {
+            format!(
+                "follow-up · {} tokens → {} @ {}",
+                ai::fmt_tokens(est),
+                cfg.model,
+                cfg.host()
+            )
+        };
+        if est > ai::SOFT_CAP_TOKENS {
+            if self.ai.cap_warned {
+                format!("{base} · over the ~8k soft cap — Enter again to send anyway")
+            } else {
+                format!("{base} · over the ~8k soft cap")
+            }
+        } else {
+            base
+        }
+    }
+
+    /// Send the input's question (Enter in the panel).
+    /// Over the soft cap, the first Enter only arms the
+    /// warning the preview line shows; the second sends.
+    fn ai_send(&mut self) {
+        if self.ai.streaming() || self.ai.config.is_none() {
+            return;
+        }
+        // The panel opens even when the active provider
+        // is unusable; sending is where that refuses.
+        let cfg = self.ai.config.clone().unwrap_or_default();
+        if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+            self.ai_notice(ai_setup_notice(&cfg));
+            return;
+        }
+        if cfg.model.trim().is_empty() {
+            self.ai_notice(format!(
+                "no model chosen for {} — press Ctrl+P and pick one",
+                cfg.provider_name
+            ));
+            return;
+        }
+        // A reset (reload) may have cleared the target
+        // while the panel stayed open: recapture it for
+        // the fresh conversation.
+        if self.ai.history.is_empty() && self.ai.target.is_none() {
+            let (target, path) = self
+                .selection_target()
+                .unwrap_or_else(|| self.ai_target());
+            self.ai.target = Some(target);
+            self.ai.target_path = path;
+        }
+        let typed = self.ai.input.trim().to_string();
+        let question = if typed.is_empty() {
+            self.ai_default_question().to_string()
+        } else {
+            typed
+        };
+        let messages = self.ai_pending_messages(&question);
+        let est = ai::est_messages_tokens(&messages);
+        if est > ai::SOFT_CAP_TOKENS && !self.ai.cap_warned {
+            self.ai.cap_warned = true;
+            return;
+        }
+        self.ai.cap_warned = false;
+        // The send is committed: the log turn starts
+        // here, before the first request goes out.
+        if let Some(log) = &self.ai.log {
+            self.ai.log_turn_seq += 1;
+            let tid = self.ai.log_turn_seq;
+            self.ai.log_turn = Some(tid);
+            self.ai.log_req_seq = 0;
+            self.ai.log_ret_seq = 0;
+            self.ai.log_turn_error = false;
+            self.ai.log_turn_cap = false;
+            // Under the view policy a non-selection ask
+            // has no target at all: the log records it
+            // as a document ask (no ranges, no
+            // breadcrumb), whatever the cursor snapshot
+            // holds.
+            let untargeted = cfg.context_policy == ai::ContextPolicy::View
+                && !matches!(&self.ai.target, Some(t) if t.selection);
+            let info = if untargeted {
+                ailog::TargetInfo {
+                    kind: "document",
+                    ranges: Vec::new(),
+                    breadcrumb: String::new(),
+                }
+            } else {
+                match &self.ai.target {
+                    Some(t) => ailog::TargetInfo {
+                        kind: if t.selection {
+                            "selection"
+                        } else if t.gap {
+                            "gap"
+                        } else {
+                            "section"
+                        },
+                        ranges: t.ranges(),
+                        breadcrumb: t.breadcrumb.clone(),
+                    },
+                    None => ailog::TargetInfo {
+                        kind: "section",
+                        ranges: Vec::new(),
+                        breadcrumb: String::new(),
+                    },
+                }
+            };
+            log.turn_start(tid, &question, &info);
+        }
+        if let Some(last) = messages.last() {
+            self.ai.history.push(last.clone());
+        }
+        self.ai.entries.push(AiEntry::Question(question));
+        self.ai.input.clear();
+        self.ai.input_cursor = 0;
+        self.ai.fetch_rounds = 0;
+        self.ai.must_answer = false;
+        self.ai.follow = true;
+        self.ai_dispatch();
+    }
+
+    /// Dispatch the request for the current history on
+    /// a worker thread (see `crate::ai::spawn_request`).
+    fn ai_dispatch(&mut self) {
+        let Some(cfg) = self.ai.config.clone() else {
+            return;
+        };
+        let key = ai::resolve_key(&cfg);
+        let mut messages = vec![ai::ChatMessage::system(ai::system_content(&cfg))];
+        messages.extend(self.ai.history.iter().cloned());
+        // The body is built once, here: the research
+        // logger records these exact bytes and the
+        // worker sends them verbatim, so the record
+        // and the wire cannot drift apart.
+        let body = ai::request_body_bytes(&cfg, &messages);
+        let trace = match (self.ai.log.clone(), self.ai.log_turn) {
+            (Some(log), Some(tid)) => {
+                self.ai.log_req_seq += 1;
+                let rid = self.ai.log_req_seq;
+                log.add_secret(key.as_deref());
+                log.request_start(tid, rid, &body, &cfg.provider_name, &cfg.model, &cfg.base_url);
+                Some(ailog::RequestTrace {
+                    logger: log,
+                    turn_id: tid,
+                    request_id: rid,
+                })
+            }
+            _ => None,
+        };
+        self.ai.log_req_started = Some(Instant::now());
+        self.ai.log_first_event = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        ai::spawn_request_traced(cfg, key, body, tx, cancel.clone(), trace);
+        self.ai.rx = Some(rx);
+        self.ai.cancel = Some(cancel);
+        self.ai.thinking_entry = None;
+        self.ai.answer_entry = None;
+    }
+
+    /// Start a `GET /models` fetch for the active
+    /// provider, unless this session already has its
+    /// list (or one is in flight).
+    fn ai_fetch_models(&mut self) {
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            return;
+        };
+        let provider = provider.clone();
+        if self.ai.models_cache.iter().any(|(n, _)| n == &provider.name) {
+            return;
+        }
+        if self.ai.models_for.as_deref() == Some(provider.name.as_str()) {
+            return;
+        }
+        let key = ai::resolve_provider_key(&provider);
+        let (tx, rx) = std::sync::mpsc::channel();
+        ai::spawn_models(provider.base_url.clone(), key, tx);
+        self.ai.models_rx = Some(rx);
+        self.ai.models_for = Some(provider.name);
+    }
+
+    /// Drain a finished model-list fetch into the
+    /// session cache (called on every event-loop
+    /// iteration, streaming or not).
+    fn poll_ai_models(&mut self) {
+        let Some(rx) = self.ai.models_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                if let Some(name) = self.ai.models_for.take() {
+                    self.ai.models_cache.push((name, result));
+                }
+                self.ai_dropdown_clamp();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.ai.models_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(name) = self.ai.models_for.take() {
+                    self.ai.models_cache.push((
+                        name,
+                        Err("the model list request ended unexpectedly".to_string()),
+                    ));
+                }
+                self.ai_dropdown_clamp();
+            }
+        }
+    }
+
+    /// The active provider's fetched model list, when
+    /// the fetch succeeded.
+    fn ai_models_ok(&self) -> Option<&Vec<ai::ModelInfo>> {
+        let provider = self.ai.providers.get(self.ai.active_provider)?;
+        match self.ai.models_cache.iter().find(|(n, _)| n == &provider.name) {
+            Some((_, Ok(list))) => Some(list),
+            _ => None,
+        }
+    }
+
+    /// The active provider's fetch error, when it
+    /// failed.
+    fn ai_models_err(&self) -> Option<&str> {
+        let provider = self.ai.providers.get(self.ai.active_provider)?;
+        match self.ai.models_cache.iter().find(|(n, _)| n == &provider.name) {
+            Some((_, Err(e))) => Some(e.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The dropdown's selectable rows, in display
+    /// order: every provider, the add-provider row,
+    /// then the active provider's models that match
+    /// the filter (the filter never hides a provider).
+    /// A failed fetch contributes the current model as
+    /// the only model row; a pending one contributes
+    /// none.
+    pub(super) fn dropdown_items(&self) -> Vec<DropItem> {
+        let mut items: Vec<DropItem> = (0..self.ai.providers.len())
+            .map(DropItem::Provider)
+            .collect();
+        items.push(DropItem::AddProvider);
+        if let Some(models) = self.ai_models_ok() {
+            let filter = self
+                .ai
+                .dropdown
+                .as_ref()
+                .map(|d| d.filter.to_lowercase())
+                .unwrap_or_default();
+            for (i, m) in models.iter().enumerate() {
+                if filter.is_empty() || m.id.to_lowercase().contains(&filter) {
+                    items.push(DropItem::Model(i));
+                }
+            }
+        } else if self.ai_models_err().is_some() {
+            items.push(DropItem::CurrentModel);
+        }
+        items
+    }
+
+    /// Keep the dropdown's selection inside its item
+    /// list (the list moves under it: filters, fetches,
+    /// provider switches).
+    fn ai_dropdown_clamp(&mut self) {
+        let len = self.dropdown_items().len();
+        if let Some(d) = &mut self.ai.dropdown {
+            d.selected = if len == 0 {
+                0
+            } else {
+                d.selected.min(len - 1)
+            };
+        }
+    }
+
+    /// Open or close the switcher dropdown (the panel
+    /// chip's click and Ctrl+P both land here). While a
+    /// request streams, switching is disabled — the
+    /// status line says why.
+    pub(super) fn ai_toggle_dropdown(&mut self) {
+        if self.ai.form.is_some() {
+            return;
+        }
+        if self.ai.dropdown.is_some() {
+            self.ai.dropdown = None;
+            return;
+        }
+        if self.ai.streaming() {
+            self.status = Some(
+                "model switching is disabled while a request is streaming — Esc cancels it"
+                    .to_string(),
+            );
+            return;
+        }
+        self.ai.dropdown = Some(AiDropdown {
+            filter: String::new(),
+            selected: self.ai.active_provider,
+        });
+        self.ai_fetch_models();
+    }
+
+    /// Switch the active provider: persist the choice,
+    /// re-resolve the config, and load its models (the
+    /// dropdown stays open on the provider's row).
+    fn ai_switch_provider(&mut self, idx: usize) {
+        if idx >= self.ai.providers.len() {
+            return;
+        }
+        self.ai.active_provider = idx;
+        let name = self.ai.providers[idx].name.clone();
+        self.state_ai.provider = Some(name.clone());
+        self.persist_state();
+        self.ai_apply_provider();
+        self.ai_fetch_models();
+        if let Some(d) = &mut self.ai.dropdown {
+            d.selected = idx;
+        }
+        if let Some(cfg) = self.ai.config.clone() {
+            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+                self.ai_notice(format!(
+                    "{name}: key not set — set {} in your shell",
+                    cfg.api_key_env
+                ));
+            } else if cfg.model.trim().is_empty() {
+                self.ai_notice(format!(
+                    "{name}: no model chosen yet — pick one below"
+                ));
+            }
+        }
+    }
+
+    /// Pick a model for the active provider: the choice
+    /// is remembered per provider in state (it beats
+    /// `ai.toml`'s model until changed) and the
+    /// dropdown closes.
+    fn ai_pick_model(&mut self, model_idx: usize) {
+        let Some(models) = self.ai_models_ok() else {
+            return;
+        };
+        let Some(info) = models.get(model_idx) else {
+            return;
+        };
+        let id = info.id.clone();
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            return;
+        };
+        let name = provider.name.clone();
+        self.state_ai.set_model(&name, &id);
+        self.persist_state();
+        self.ai_apply_provider();
+        self.ai.dropdown = None;
+        self.ai_notice(format!("model switched to {id} ({name})"));
+    }
+
+    /// Keys while the switcher dropdown is open: it
+    /// owns them all.
+    fn handle_dropdown_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.ai.dropdown = None,
+            KeyCode::Char('p' | 'P') if ctrl => self.ai.dropdown = None,
+            KeyCode::Up => {
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.selected = d.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                let len = self.dropdown_items().len();
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.selected = (d.selected + 1).min(len.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => {
+                let items = self.dropdown_items();
+                let selected = self.ai.dropdown.as_ref().map(|d| d.selected);
+                match selected.and_then(|s| items.get(s).copied()) {
+                    Some(DropItem::Provider(i)) => self.ai_switch_provider(i),
+                    Some(DropItem::AddProvider) => {
+                        self.ai.dropdown = None;
+                        self.ai.form = Some(ProviderForm {
+                            fields: [String::new(), String::new(), String::new(), String::new()],
+                            field: 0,
+                            cursor: 0,
+                            error: None,
+                        });
+                    }
+                    Some(DropItem::Model(i)) => self.ai_pick_model(i),
+                    Some(DropItem::CurrentModel) => self.ai.dropdown = None,
+                    None => {}
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.filter.pop();
+                }
+                self.ai_dropdown_refilter_select();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(d) = &mut self.ai.dropdown {
+                    d.filter.push(c);
+                }
+                self.ai_dropdown_refilter_select();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// After a filter edit, land the selection on the
+    /// first model row (or the first row at all): the
+    /// row it was on may have been filtered away.
+    fn ai_dropdown_refilter_select(&mut self) {
+        let items = self.dropdown_items();
+        let first_model = items
+            .iter()
+            .position(|i| matches!(i, DropItem::Model(_)))
+            .unwrap_or(0);
+        if let Some(d) = &mut self.ai.dropdown {
+            d.selected = first_model.min(items.len().saturating_sub(1));
+        }
+    }
+
+    /// Keys while the add-provider form is open: it
+    /// owns them all.
+    fn handle_form_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.ai.form = None,
+            KeyCode::Tab => self.ai_form_step(1),
+            KeyCode::BackTab => self.ai_form_step(-1),
+            KeyCode::Enter => {
+                let last = self
+                    .ai
+                    .form
+                    .as_ref()
+                    .is_some_and(|f| f.field == 3);
+                if last {
+                    self.ai_form_confirm();
+                } else {
+                    self.ai_form_step(1);
+                }
+            }
+            KeyCode::Backspace => self.ai_form_delete(-1),
+            KeyCode::Delete => self.ai_form_delete(1),
+            KeyCode::Left => {
+                if let Some(f) = &mut self.ai.form {
+                    f.cursor = f.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(f) = &mut self.ai.form {
+                    let n = f.fields[f.field].chars().count();
+                    f.cursor = (f.cursor + 1).min(n);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(f) = &mut self.ai.form {
+                    f.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(f) = &mut self.ai.form {
+                    f.cursor = f.fields[f.field].chars().count();
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(f) = &mut self.ai.form {
+                    f.error = None;
+                    let pos = f.cursor;
+                    let text = &mut f.fields[f.field];
+                    let byte = text
+                        .char_indices()
+                        .nth(pos)
+                        .map(|(b, _)| b)
+                        .unwrap_or(text.len());
+                    text.insert(byte, c);
+                    f.cursor = pos + 1;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Move the form's focus by one field (wrapping),
+    /// landing the cursor at the field's end.
+    fn ai_form_step(&mut self, delta: i32) {
+        if let Some(f) = &mut self.ai.form {
+            let next = (f.field as i32 + delta).rem_euclid(4);
+            f.field = next as usize;
+            f.cursor = f.fields[f.field].chars().count();
+        }
+    }
+
+    /// Delete one char before (`dir < 0`) or after the
+    /// form cursor in the focused field.
+    fn ai_form_delete(&mut self, dir: i32) {
+        if let Some(f) = &mut self.ai.form {
+            f.error = None;
+            let pos = if dir < 0 {
+                if f.cursor == 0 {
+                    return;
+                }
+                f.cursor - 1
+            } else {
+                f.cursor
+            };
+            let text = &mut f.fields[f.field];
+            let mut chars: Vec<char> = text.chars().collect();
+            if pos < chars.len() {
+                chars.remove(pos);
+                *text = chars.into_iter().collect();
+                if dir < 0 {
+                    f.cursor -= 1;
+                }
+            }
+        }
+    }
+
+    /// Confirm the add-provider form: validate, persist
+    /// (append to `ai.toml` when provably safe, else
+    /// state), activate the new provider, and reopen
+    /// the dropdown on it.
+    fn ai_form_confirm(&mut self) {
+        let Some(form) = self.ai.form.take() else {
+            return;
+        };
+        let name = form.fields[0].trim().to_string();
+        let base_url = form.fields[1].trim().trim_end_matches('/').to_string();
+        let api_key_env = form.fields[2].trim().to_string();
+        let model = form.fields[3].trim().to_string();
+        let fail = |form: ProviderForm, msg: String, m: &mut Model| {
+            m.ai.form = Some(ProviderForm {
+                error: Some(msg),
+                ..form
+            });
+        };
+        if name.is_empty() || base_url.is_empty() {
+            fail(form, "a provider needs a name and a base URL".to_string(), self);
+            return;
+        }
+        if self
+            .ai
+            .providers
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            fail(
+                form,
+                format!("a provider named {name} already exists"),
+                self,
+            );
+            return;
+        }
+        let provider = ai::Provider {
+            name: name.clone(),
+            base_url,
+            model,
+            api_key_env,
+        };
+        match ai::append_provider(&provider) {
+            ai::AppendOutcome::Appended => {
+                self.ai_notice(format!("provider {name} added (saved to ai.toml)"));
+            }
+            ai::AppendOutcome::FellBack => {
+                self.state_ai.providers.push(crate::state::AddedProvider {
+                    name: provider.name.clone(),
+                    base_url: provider.base_url.clone(),
+                    model: provider.model.clone(),
+                    api_key_env: provider.api_key_env.clone(),
+                });
+                self.ai_notice(format!(
+                    "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
+                ));
+            }
+        }
+        self.ai.providers.push(provider);
+        self.ai.active_provider = self.ai.providers.len() - 1;
+        self.state_ai.provider = Some(name);
+        self.persist_state();
+        self.ai_apply_provider();
+        self.ai.dropdown = Some(AiDropdown {
+            filter: String::new(),
+            selected: self.ai.active_provider,
+        });
+        self.ai_fetch_models();
+        if let Some(cfg) = self.ai.config.clone() {
+            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+                self.ai_notice(format!(
+                    "{}: key not set — set {} in your shell",
+                    cfg.provider_name, cfg.api_key_env
+                ));
+            }
+        }
+    }
+
+    /// Drain the in-flight request's events (called on
+    /// every event-loop iteration and poll timeout).
+    pub fn poll_ai_events(&mut self) {
+        self.poll_ai_models();
+        let Some(rx) = self.ai.rx.take() else {
+            return;
+        };
+        let mut flow = AiFlow::Streaming;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    let f = self.ai_on_event(ev);
+                    if !matches!(f, AiFlow::Streaming) {
+                        flow = f;
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker vanished without a Done
+                    // (a panic): surface it, never hang.
+                    self.ai_collapse_thinking();
+                    self.ai.entries.push(AiEntry::Notice(
+                        "error — the request ended unexpectedly".to_string(),
+                    ));
+                    self.ai.log_turn_error = true;
+                    flow = AiFlow::Finished;
+                    break;
+                }
+            }
+        }
+        match flow {
+            AiFlow::Streaming => self.ai.rx = Some(rx),
+            AiFlow::Finished => {
+                self.ai.cancel = None;
+                self.ai_log_turn_finish();
+            }
+            AiFlow::Again => self.ai_dispatch(),
+            AiFlow::Fetch(need, raw) => self.ai_do_fetch(need, raw),
+        }
+    }
+
+    /// Apply one stream event to the transcript.
+    fn ai_on_event(&mut self, ev: ai::AiEvent) -> AiFlow {
+        match ev {
+            ai::AiEvent::Reasoning(s) => {
+                if self.ai.log_first_event.is_none() {
+                    self.ai.log_first_event = Some(Instant::now());
+                }
+                let idx = match self.ai.thinking_entry {
+                    Some(i) => i,
+                    None => {
+                        self.ai.entries.push(AiEntry::Thinking {
+                            text: String::new(),
+                            expanded: true,
+                        });
+                        let i = self.ai.entries.len() - 1;
+                        self.ai.thinking_entry = Some(i);
+                        i
+                    }
+                };
+                if let Some(AiEntry::Thinking { text, .. }) = self.ai.entries.get_mut(idx) {
+                    text.push_str(&s);
+                }
+                AiFlow::Streaming
+            }
+            ai::AiEvent::Token(s) => {
+                if self.ai.log_first_event.is_none() {
+                    self.ai.log_first_event = Some(Instant::now());
+                }
+                let idx = match self.ai.answer_entry {
+                    Some(i) => i,
+                    None => {
+                        self.ai.entries.push(AiEntry::Answer {
+                            text: String::new(),
+                            usage: None,
+                            cancelled: false,
+                        });
+                        let i = self.ai.entries.len() - 1;
+                        self.ai.answer_entry = Some(i);
+                        i
+                    }
+                };
+                if let Some(AiEntry::Answer { text, .. }) = self.ai.entries.get_mut(idx) {
+                    text.push_str(&s);
+                }
+                AiFlow::Streaming
+            }
+            ai::AiEvent::Error(msg) => {
+                self.ai_collapse_thinking();
+                self.ai.entries
+                    .push(AiEntry::Notice(format!("error — {msg}")));
+                self.ai.thinking_entry = None;
+                self.ai.answer_entry = None;
+                self.ai.log_turn_error = true;
+                AiFlow::Finished
+            }
+            ai::AiEvent::Done { usage } => self.ai_finish_done(usage),
+        }
+    }
+
+    /// A completed reply: attach usage, record it in
+    /// history, and run the NEED check — a reply
+    /// containing a NEED line is a fetch request, not a
+    /// final answer (unless the model has been told to
+    /// answer with what it has).
+    fn ai_finish_done(&mut self, usage: Option<ai::Usage>) -> AiFlow {
+        self.ai_collapse_thinking();
+        self.ai.thinking_entry = None;
+        let aidx = self.ai.answer_entry.take();
+        let text = match aidx {
+            Some(i) => {
+                if let Some(AiEntry::Answer { usage: u, .. }) = self.ai.entries.get_mut(i) {
+                    *u = usage;
+                }
+                match self.ai.entries.get(i) {
+                    Some(AiEntry::Answer { text, .. }) => text.clone(),
+                    _ => String::new(),
+                }
+            }
+            None => String::new(),
+        };
+        if text.is_empty() {
+            self.ai.entries.push(AiEntry::Notice(
+                "the model returned an empty answer".to_string(),
+            ));
+            return AiFlow::Finished;
+        }
+        self.ai.history.push(ai::ChatMessage::assistant(text.clone()));
+        if !self.ai.must_answer {
+            if let Some(need) = ai::parse_need(&text) {
+                if self.ai.fetch_rounds < ai::MAX_FETCH_ROUNDS {
+                    // Drop the NEED reply's entry: it was
+                    // a request, not an answer.
+                    if let Some(i) = aidx {
+                        self.ai.entries.remove(i);
+                    }
+                    let raw = text
+                        .lines()
+                        .find(|l| l.trim_start().starts_with("NEED:"))
+                        .map(|l| l.trim().to_string());
+                    return AiFlow::Fetch(need, raw);
+                }
+                self.ai.must_answer = true;
+                self.ai.log_turn_cap = true;
+                self.ai.history.push(ai::ChatMessage::user(
+                    "You have used all your fetches for this question. \
+                     Answer with what you have, and say what you could not verify."
+                        .to_string(),
+                ));
+                return AiFlow::Again;
+            }
+        }
+        self.ai.must_answer = false;
+        AiFlow::Finished
+    }
+
+    /// Run one NEED fetch locally and dispatch the
+    /// follow-up request with the chunk in history.
+    fn ai_do_fetch(&mut self, need: ai::Need, raw_line: Option<String>) {
+        self.ai.fetch_rounds += 1;
+        let fetch_started = Instant::now();
+        let fetched = self.ai_fetch(&need);
+        // The retrieval is a research-log event: the
+        // request that triggered it is the request
+        // just finished (the current per-turn count).
+        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn) {
+            self.ai.log_ret_seq += 1;
+            let (kind, argument) = match &need {
+                ai::Need::Lines(a, b) => ("lines", format!("{a}-{b}")),
+                ai::Need::Section(p) => ("section", p.clone()),
+                ai::Need::Find(t) => ("find", t.clone()),
+            };
+            log.retrieval(
+                tid,
+                self.ai.log_ret_seq,
+                self.ai.log_req_seq,
+                kind,
+                &argument,
+                raw_line.as_deref(),
+                &fetched.content,
+                fetched.line_count,
+                fetch_started.elapsed().as_millis() as u64,
+            );
+        }
+        let notice = if fetched.line_count > 0 {
+            format!(
+                "fetching {} · +{} lines",
+                fetched.label, fetched.line_count
+            )
+        } else {
+            format!("fetching {} · nothing found", fetched.label)
+        };
+        self.ai.entries.push(AiEntry::Notice(notice));
+        self.ai.history.push(ai::ChatMessage::user(fetched.content));
+        self.ai.follow = true;
+        self.ai_dispatch();
+    }
+
+    /// Resolve a NEED request against the current file:
+    /// exact local text, labeled for the conversation.
+    fn ai_fetch(&self, need: &ai::Need) -> ai::Fetched {
+        match need {
+            ai::Need::Lines(a, b) => {
+                let (lo, hi) = (*a.min(b), *a.max(b));
+                let lo = lo.max(1);
+                let hi = hi.min(self.lines.len());
+                if lo > hi {
+                    return ai::Fetched {
+                        label: format!("lines {a}–{b}"),
+                        line_count: 0,
+                        content: format!(
+                            "[gev fetched: lines {a}–{b}]\nThat range is outside the file ({} lines).",
+                            self.lines.len()
+                        ),
+                    };
+                }
+                let chunk: Vec<String> = (lo..=hi)
+                    .map(|n| format!("{n}: {}", self.lines[n - 1]))
+                    .collect();
+                ai::Fetched {
+                    label: format!("lines {lo}–{hi}"),
+                    line_count: hi - lo + 1,
+                    content: format!("[gev fetched: lines {lo}–{hi}]\n{}", chunk.join("\n")),
+                }
+            }
+            ai::Need::Section(path) => {
+                // All sections, by their breadcrumb path
+                // (without the file name — the protocol's
+                // spelling).
+                fn collect<'a>(
+                    sections: &'a [Section],
+                    trail: &mut Vec<String>,
+                    out: &mut Vec<(String, &'a Section)>,
+                ) {
+                    for s in sections {
+                        trail.push(ai::section_title(s));
+                        out.push((trail.join(" > "), s));
+                        collect(&s.children, trail, out);
+                        trail.pop();
+                    }
+                }
+                let mut all: Vec<(String, &Section)> = Vec::new();
+                collect(self.active_sections(), &mut Vec::new(), &mut all);
+                let found = all
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, s)| *s)
+                    .or_else(|| {
+                        let named: Vec<&Section> = all
+                            .iter()
+                            .filter(|(p, _)| p.rsplit(" > ").next() == Some(path.as_str()))
+                            .map(|(_, s)| *s)
+                            .collect();
+                        if named.len() == 1 {
+                            Some(named[0])
+                        } else {
+                            None
+                        }
+                    });
+                match found {
+                    Some(s) => {
+                        let (a, b) = (s.start_line, s.end_line.max(s.start_line));
+                        let chunk: Vec<String> = (a..=b.min(self.lines.len()))
+                            .map(|n| format!("{n}: {}", self.lines[n - 1]))
+                            .collect();
+                        ai::Fetched {
+                            label: format!("section \"{path}\""),
+                            line_count: chunk.len(),
+                            content: format!(
+                                "[gev fetched: section \"{path}\" (lines {a}–{b})]\n{}",
+                                chunk.join("\n")
+                            ),
+                        }
+                    }
+                    None => {
+                        let mut listing: Vec<&str> =
+                            all.iter().map(|(p, _)| p.as_str()).collect();
+                        listing.truncate(20);
+                        ai::Fetched {
+                            label: format!("section \"{path}\""),
+                            line_count: 0,
+                            content: format!(
+                                "[gev fetched: section \"{path}\"]\nNo section matches that path. Sections include:\n{}",
+                                listing.join("\n")
+                            ),
+                        }
+                    }
+                }
+            }
+            ai::Need::Find(term) => {
+                let line_refs: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+                let matches = crate::find::find_all(&line_refs, term);
+                let mut seen: Vec<usize> = Vec::new();
+                for m in &matches {
+                    if !seen.contains(&m.line) {
+                        seen.push(m.line);
+                    }
+                }
+                if seen.is_empty() {
+                    return ai::Fetched {
+                        label: format!("find \"{term}\""),
+                        line_count: 0,
+                        content: format!("[gev fetched: find \"{term}\"]\nNo matches in this file."),
+                    };
+                }
+                let total = seen.len();
+                let shown = &seen[..total.min(50)];
+                let mut chunk: Vec<String> = shown
+                    .iter()
+                    .map(|&l| format!("{}: {}", l + 1, self.lines[l]))
+                    .collect();
+                if total > shown.len() {
+                    chunk.push(format!("… and {} more matching lines", total - shown.len()));
+                }
+                ai::Fetched {
+                    label: format!("find \"{term}\""),
+                    line_count: shown.len(),
+                    content: format!("[gev fetched: find \"{term}\"]\n{}", chunk.join("\n")),
+                }
+            }
+        }
+    }
+
+    /// Cancel the in-flight request (Esc while
+    /// streaming): the partial answer stays, marked
+    /// cancelled, and enters history; with no answer
+    /// text yet, the pending question leaves history
+    /// instead, so the wire record stays well-formed.
+    fn ai_cancel(&mut self) {
+        // Research logging: the panel claims the
+        // in-flight request's end with whatever partial
+        // response has arrived (the worker, still
+        // blocked on the stream, would otherwise claim
+        // it later and less completely), and the turn
+        // closes as cancelled.
+        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) {
+            let content = self
+                .ai
+                .answer_entry
+                .and_then(|i| match self.ai.entries.get(i) {
+                    Some(AiEntry::Answer { text, .. }) => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let reasoning = self
+                .ai
+                .thinking_entry
+                .and_then(|i| match self.ai.entries.get(i) {
+                    Some(AiEntry::Thinking { text, .. }) => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let duration_ms = self
+                .ai
+                .log_req_started
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let ttft_ms = self
+                .ai
+                .log_req_started
+                .zip(self.ai.log_first_event)
+                .map(|(a, b)| b.duration_since(a).as_millis() as u64);
+            log.request_end(ailog::RequestEnd {
+                turn_id: tid,
+                request_id: self.ai.log_req_seq,
+                outcome: "cancelled",
+                status: None,
+                duration_ms,
+                time_to_first_token_ms: ttft_ms,
+                usage: None,
+                error: None,
+                response: Some(ailog::ResponseData {
+                    content,
+                    reasoning,
+                    need_line: None,
+                    partial: true,
+                }),
+            });
+            log.turn_end(tid, "cancelled");
+        }
+        if let Some(c) = &self.ai.cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.ai.rx = None;
+        self.ai.cancel = None;
+        self.ai_collapse_thinking();
+        self.ai.thinking_entry = None;
+        match self.ai.answer_entry.take() {
+            Some(i) => {
+                let mut text = String::new();
+                if let Some(AiEntry::Answer {
+                    text: t, cancelled, ..
+                }) = self.ai.entries.get_mut(i)
+                {
+                    *cancelled = true;
+                    text = t.clone();
+                }
+                if !text.is_empty() {
+                    self.ai.history.push(ai::ChatMessage::assistant(text));
+                } else if matches!(self.ai.history.last(), Some(m) if m.role == "user") {
+                    self.ai.history.pop();
+                }
+            }
+            None => {
+                if matches!(self.ai.history.last(), Some(m) if m.role == "user") {
+                    self.ai.history.pop();
+                }
+                self.ai.entries
+                    .push(AiEntry::Notice("cancelled".to_string()));
+            }
+        }
+    }
+
+    /// Collapse every thinking block (an answer
+    /// completing — or a stream ending — folds the
+    /// reasoning back to its header).
+    fn ai_collapse_thinking(&mut self) {
+        for e in self.ai.entries.iter_mut() {
+            if let AiEntry::Thinking { expanded, .. } = e {
+                *expanded = false;
+            }
+        }
+    }
+
+    /// Toggle one thinking block's expansion (Enter on
+    /// an empty input, or a click on its header).
+    pub(super) fn ai_toggle_thinking(&mut self, entry: usize) {
+        if let Some(AiEntry::Thinking { expanded, .. }) = self.ai.entries.get_mut(entry) {
+            *expanded = !*expanded;
+        }
+    }
+
+    /// Scroll the transcript by `delta` lines (keys and
+    /// wheel share it): scrolling up sticks where it
+    /// lands; reaching the bottom re-arms follow mode.
+    pub(super) fn ai_scroll(&mut self, delta: i32) {
+        let max = self.ai.last_total.saturating_sub(self.ai.last_visible);
+        if delta < 0 {
+            if self.ai.follow {
+                self.ai.scroll = max;
+            }
+            self.ai.follow = false;
+            self.ai.scroll = self.ai.scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.ai.scroll = (self.ai.scroll + delta as usize).min(max);
+            if self.ai.scroll >= max {
+                self.ai.follow = true;
+            }
+        }
+    }
+
+    /// Insert a character at the input cursor.
+    pub(super) fn ai_insert(&mut self, c: char) {
+        let mut chars: Vec<char> = self.ai.input.chars().collect();
+        let at = self.ai.input_cursor.min(chars.len());
+        chars.insert(at, c);
+        self.ai.input = chars.into_iter().collect();
+        self.ai.input_cursor = at + 1;
+        self.ai.cap_warned = false;
+    }
+
+    /// Delete from the input: `dir < 0` erases before
+    /// the cursor (Backspace), `dir > 0` at it (Delete).
+    fn ai_delete(&mut self, dir: i32) -> bool {
+        let chars: Vec<char> = self.ai.input.chars().collect();
+        let cursor = self.ai.input_cursor.min(chars.len());
+        let at = if dir < 0 {
+            if cursor == 0 {
+                return false;
+            }
+            cursor - 1
+        } else {
+            if cursor >= chars.len() {
+                return false;
+            }
+            cursor
+        };
+        let mut next: Vec<char> = chars[..at].to_vec();
+        next.extend_from_slice(&chars[at + 1..]);
+        self.ai.input = next.into_iter().collect();
+        self.ai.input_cursor = at;
+        self.ai.cap_warned = false;
+        true
+    }
+
+    /// The panel owns the keys while it is open: text
+    /// edits the input, ↑/↓ and PgUp/PgDn scroll the
+    /// transcript, Enter sends (or, on an empty input,
+    /// toggles the last thinking block), Esc cancels a
+    /// stream or closes the panel.
+    pub(super) fn handle_ai_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // The switcher dropdown and the add-provider
+        // form own the keys while either is open.
+        if self.ai.dropdown.is_some() {
+            return self.handle_dropdown_key(key);
+        }
+        if self.ai.form.is_some() {
+            return self.handle_form_key(key);
+        }
+        match key.code {
+            KeyCode::Char('p' | 'P') if ctrl => self.ai_toggle_dropdown(),
+            KeyCode::Esc => {
+                if self.ai.streaming() {
+                    self.ai_cancel();
+                } else {
+                    self.ai.open = false;
+                }
+            }
+            KeyCode::Enter => {
+                if self.ai.streaming() {
+                    // Enter is inert mid-stream.
+                } else if self.ai.input.trim().is_empty()
+                    && self
+                        .ai
+                        .entries
+                        .iter()
+                        .any(|e| matches!(e, AiEntry::Thinking { .. }))
+                {
+                    if let Some(i) = self
+                        .ai
+                        .entries
+                        .iter()
+                        .rposition(|e| matches!(e, AiEntry::Thinking { .. }))
+                    {
+                        self.ai_toggle_thinking(i);
+                    }
+                } else {
+                    self.ai_send();
+                }
+            }
+            KeyCode::Up => self.ai_scroll(-1),
+            KeyCode::Down => self.ai_scroll(1),
+            KeyCode::PageUp => self.ai_scroll(-(self.panel_rows() as i32)),
+            KeyCode::PageDown => self.ai_scroll(self.panel_rows() as i32),
+            KeyCode::Backspace => {
+                self.ai_delete(-1);
+            }
+            KeyCode::Delete => {
+                self.ai_delete(1);
+            }
+            KeyCode::Left => {
+                self.ai.input_cursor = self.ai.input_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let n = self.ai.input.chars().count();
+                self.ai.input_cursor = (self.ai.input_cursor + 1).min(n);
+            }
+            KeyCode::Home => self.ai.input_cursor = 0,
+            KeyCode::End => {
+                self.ai.input_cursor = self.ai.input.chars().count();
+            }
+            KeyCode::Char(c) if !ctrl && !alt => self.ai_insert(c),
+            _ => {}
+        }
+        false
+    }
+
+    /// The transcript as display lines at `width`: each
+    /// line carries the thinking-entry index when it is
+    /// a thinking header (the mouse hit test's input).
+    fn ai_transcript_lines(&self, width: usize) -> Vec<(Option<usize>, Line<'static>)> {
+        let ui = self.theme.ui();
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        // The thinking text takes the theme's [ui]
+        // `thinking` style (its header one step bolder):
+        // a readable mid gray by default — the original
+        // dark-gray + DIM painting was too dark to read.
+        let thinking_head = ui.thinking.add_modifier(Modifier::BOLD);
+        let thinking_body = ui.thinking;
+        let text_w = width.saturating_sub(2).max(1);
+        let mut out: Vec<(Option<usize>, Line<'static>)> = Vec::new();
+        for (idx, entry) in self.ai.entries.iter().enumerate() {
+            if !out.is_empty() {
+                out.push((None, Line::from("")));
+            }
+            match entry {
+                AiEntry::Question(q) => {
+                    for (i, seg) in render::wrap_text(q, text_w).into_iter().enumerate() {
+                        let prefix = if i == 0 { "› " } else { "  " };
+                        out.push((
+                            None,
+                            Line::from(vec![Span::styled(prefix, accent), Span::raw(seg)]),
+                        ));
+                    }
+                }
+                AiEntry::Thinking { text, expanded } => {
+                    let header = if *expanded {
+                        "▾ thinking"
+                    } else {
+                        "▸ thinking"
+                    };
+                    out.push((
+                        Some(idx),
+                        Line::from(Span::styled(header.to_string(), thinking_head)),
+                    ));
+                    if *expanded {
+                        for seg in render::wrap_text(text, text_w) {
+                            out.push((
+                                None,
+                                Line::from(Span::styled(format!("  {seg}"), thinking_body)),
+                            ));
+                        }
+                    }
+                }
+                AiEntry::Answer {
+                    text,
+                    usage,
+                    cancelled,
+                } => {
+                    for seg in render::wrap_text(text, width.max(1)) {
+                        out.push((None, Line::from(Span::raw(seg))));
+                    }
+                    if *cancelled {
+                        out.push((
+                            None,
+                            Line::from(Span::styled("(cancelled)".to_string(), muted)),
+                        ));
+                    }
+                    let usage_line = match usage {
+                        Some(u) => u.line(),
+                        None => String::new(),
+                    };
+                    let usage_line = if !usage_line.is_empty() {
+                        usage_line
+                    } else if usage.is_none() && !text.is_empty() {
+                        format!(
+                            "· {} tokens out (estimate)",
+                            ai::fmt_tokens(ai::est_tokens(text))
+                        )
+                    } else {
+                        String::new()
+                    };
+                    if !usage_line.is_empty() {
+                        out.push((
+                            None,
+                            Line::from(Span::styled(usage_line, muted)),
+                        ));
+                    }
+                }
+                AiEntry::Notice(s) => {
+                    for seg in render::wrap_text(s, text_w) {
+                        out.push((
+                            None,
+                            Line::from(Span::styled(format!("  {seg}"), muted)),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The input's rendered lines (at most three) plus
+    /// the cursor's (line, column) within them: the
+    /// input is one logical line, wrapped; when it
+    /// wraps past three lines the window follows the
+    /// cursor.
+    fn ai_input_render(&self, width: usize) -> (Vec<Line<'static>>, usize, usize) {
+        let ui = self.theme.ui();
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let text_w = width.saturating_sub(2).max(1);
+        // Wrap with char offsets, so the cursor maps to
+        // a rendered cell.
+        let chars: Vec<char> = self.ai.input.chars().collect();
+        let mut segments: Vec<(usize, String)> = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let remaining: String = chars[start..].iter().collect();
+            if remaining.is_empty() {
+                if segments.is_empty() {
+                    segments.push((0, String::new()));
+                }
+                break;
+            }
+            let wrapped = render::wrap_line(&remaining, text_w);
+            let head = wrapped[0].clone();
+            let head_chars = head.chars().count();
+            // A space consumed by the wrap does not
+            // render; account for it in the next offset.
+            let consumed = if head_chars < remaining.chars().count()
+                && remaining.chars().nth(head_chars) == Some(' ')
+            {
+                head_chars + 1
+            } else {
+                head_chars
+            };
+            segments.push((start, head));
+            start += consumed;
+            if start >= chars.len() {
+                break;
+            }
+        }
+        let cursor = self.ai.input_cursor.min(chars.len());
+        let cur_seg = segments
+            .iter()
+            .rposition(|(s, _)| *s <= cursor)
+            .unwrap_or(0);
+        let (win_start, win) = if segments.len() <= 3 {
+            (0, &segments[..])
+        } else {
+            let ws = cur_seg.saturating_sub(1).min(segments.len() - 3);
+            (ws, &segments[ws..ws + 3])
+        };
+        let mut lines = Vec::new();
+        for (i, (_, seg)) in win.iter().enumerate() {
+            let prefix = if win_start + i == 0 { "› " } else { "  " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, accent),
+                Span::raw(seg.clone()),
+            ]));
+        }
+        let (seg_start, seg_text) = &segments[cur_seg];
+        let col = 2 + seg_text
+            .chars()
+            .take(cursor - seg_start)
+            .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum::<usize>();
+        (lines, cur_seg - win_start, col)
+    }
+
+    /// Render the AI panel into `rect` (a top-bordered
+    /// block at the content area's bottom): transcript,
+    /// preview line, input. Returns the input cursor's
+    /// terminal position. Records the panel rect and
+    /// the thinking-header rows for the mouse handler.
+    /// The switcher dropdown's display lines, windowed
+    /// so the selected row stays visible: a header, the
+    /// provider rows, the add row, a models status line
+    /// when the list is loading / failed / filtered
+    /// empty, then the model rows.
+    pub(super) fn ai_dropdown_lines(&self, ui: &crate::theme::UiTheme) -> Vec<Line<'static>> {
+        let muted = Style::default().fg(Color::DarkGray);
+        let selected_style = Style::default().fg(Color::Black).bg(ui.accent);
+        let dropdown = self.ai.dropdown.as_ref();
+        let filter = dropdown.map(|d| d.filter.clone()).unwrap_or_default();
+        let selected = dropdown.map(|d| d.selected).unwrap_or(0);
+        let items = self.dropdown_items();
+        let active_name = self
+            .ai
+            .providers
+            .get(self.ai.active_provider)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let mut header = format!(" providers · models for {active_name}");
+        if !filter.is_empty() {
+            header.push_str(&format!(" · filter: {filter}"));
+        }
+        let mut rows: Vec<(Option<usize>, Line<'static>)> =
+            vec![(None, Line::from(Span::styled(header, muted)))];
+        let mut status_shown = false;
+        for (item_idx, item) in items.iter().enumerate() {
+            if matches!(item, DropItem::Model(_) | DropItem::CurrentModel) && !status_shown {
+                status_shown = true;
+                if let Some(err) = self.ai_models_err() {
+                    rows.push((
+                        None,
+                        Line::from(Span::styled(format!(" models: {err}"), muted)),
+                    ));
+                }
+            }
+            let style = if item_idx == selected {
+                selected_style
+            } else {
+                Style::default()
+            };
+            let text = match item {
+                DropItem::Provider(i) => {
+                    let p = &self.ai.providers[*i];
+                    let mut t = format!(" provider: {}", p.name);
+                    if *i == self.ai.active_provider {
+                        t.push_str(" (active)");
+                    }
+                    if p.wants_key() && ai::resolve_provider_key(p).is_none() {
+                        t.push_str(" · key not set");
+                    }
+                    t
+                }
+                DropItem::AddProvider => " + add provider…".to_string(),
+                DropItem::Model(i) => {
+                    let mut t = String::new();
+                    if let Some(m) = self.ai_models_ok().and_then(|list| list.get(*i)) {
+                        t = format!(" {}", m.id);
+                        if let Some(ctx) = m.context_length {
+                            t.push_str(&format!(" · {}", fmt_ctx(ctx)));
+                        }
+                        if m.free {
+                            t.push_str(" · FREE");
+                        }
+                    }
+                    t
+                }
+                DropItem::CurrentModel => {
+                    let cur = self
+                        .ai
+                        .config
+                        .as_ref()
+                        .map(|c| c.model.clone())
+                        .unwrap_or_default();
+                    format!(" {cur} (current)")
+                }
+            };
+            rows.push((Some(item_idx), Line::from(Span::styled(text, style))));
+        }
+        if !status_shown {
+            if self.ai_models_err().is_none() && self.ai_models_ok().is_none() {
+                rows.push((
+                    None,
+                    Line::from(Span::styled(" models: loading…".to_string(), muted)),
+                ));
+            } else if self.ai_models_ok().is_some()
+                && !items.iter().any(|i| matches!(i, DropItem::Model(_)))
+            {
+                rows.push((
+                    None,
+                    Line::from(Span::styled(
+                        format!(" models: no match for \"{filter}\""),
+                        muted,
+                    )),
+                ));
+            }
+        }
+        // Window around the selected row.
+        let total = rows.len();
+        let visible = self.ai.last_visible.max(1);
+        if total <= visible {
+            return rows.into_iter().map(|(_, line)| line).collect();
+        }
+        let sel_row = rows
+            .iter()
+            .position(|(idx, _)| *idx == Some(selected))
+            .unwrap_or(0);
+        let start = sel_row
+            .saturating_sub(visible - 1)
+            .min(total.saturating_sub(visible));
+        rows.into_iter()
+            .skip(start)
+            .take(visible)
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    /// Render the add-provider form into the panel's
+    /// inner rect; returns the text cursor position for
+    /// the focused field.
+    fn render_ai_form(
+        &self,
+        frame: &mut Frame,
+        inner: Rect,
+        ui: &crate::theme::UiTheme,
+    ) -> (u16, u16) {
+        use unicode_width::UnicodeWidthChar as _;
+        let form = self.ai.form.as_ref().expect("the form is open");
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        const LABELS: [&str; 4] = ["Name", "Base URL", "API key env", "Model"];
+        const HINTS: [&str; 4] = [
+            "e.g. Ollama (local)",
+            "e.g. http://localhost:11434/v1",
+            "the env var NAME — never the key itself",
+            "optional — or pick later with Ctrl+P",
+        ];
+        let mut lines: Vec<Line<'static>> =
+            vec![Line::from(Span::styled(" add provider", accent))];
+        let mut cursor = (inner.x, inner.y);
+        for (i, label) in LABELS.iter().enumerate() {
+            let value = &form.fields[i];
+            let active = i == form.field;
+            let label_style = if active { accent } else { muted };
+            let mut spans = vec![Span::styled(format!(" {label:<12}: "), label_style)];
+            if value.is_empty() {
+                spans.push(Span::styled(HINTS[i].to_string(), muted));
+            } else {
+                spans.push(Span::raw(value.clone()));
+            }
+            if active {
+                let before: usize = value
+                    .chars()
+                    .take(form.cursor)
+                    .map(|c| c.width().unwrap_or(0))
+                    .sum();
+                cursor = (
+                    inner.x + 15 + before as u16,
+                    inner.y + 1 + i as u16,
+                );
+            }
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Tab next field · Enter confirm · Esc cancel — only the env var NAME is stored; the key stays in your shell",
+            muted,
+        )));
+        if let Some(error) = &form.error {
+            lines.push(Line::from(Span::styled(format!(" ! {error}"), accent)));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+        (
+            cursor.0.min(inner.x + inner.width.saturating_sub(1)),
+            cursor.1.min(inner.y + inner.height.saturating_sub(1)),
+        )
+    }
+
+    pub(super) fn render_ai_panel(&mut self, frame: &mut Frame, rect: Rect) -> Option<(u16, u16)> {
+        let ui = self.theme.ui().clone();
+        // The title is the provider/model chip: clicking
+        // it (or Ctrl+P) opens the switcher.
+        let (provider_name, model_name, key_missing) = match &self.ai.config {
+            Some(c) => (
+                c.provider_name.clone(),
+                if c.model.trim().is_empty() {
+                    "(no model)".to_string()
+                } else {
+                    c.model.clone()
+                },
+                c.wants_key() && ai::resolve_key(c).is_none(),
+            ),
+            None => (String::new(), String::new(), false),
+        };
+        let title = if self.ai.streaming() {
+            format!(
+                " ask · {provider_name} · {model_name} · streaming — Esc cancels "
+            )
+        } else if key_missing {
+            format!(" ask · {provider_name} · {model_name} · key not set ")
+        } else {
+            format!(" ask · {provider_name} · {model_name} ")
+        };
+        let mut border_style = Style::default().fg(ui.accent);
+        if let Some(bg) = ui.chrome_background {
+            border_style = border_style.bg(bg);
+        }
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(border_style)
+            .title(title);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        self.ai.rect = Some(inner);
+        self.ai.outer_rect = Some(rect);
+        if inner.width == 0 || inner.height == 0 {
+            self.ai.thinking_hits.clear();
+            return None;
+        }
+        // The add-provider form takes the whole panel.
+        if self.ai.form.is_some() {
+            self.ai.thinking_hits.clear();
+            return Some(self.render_ai_form(frame, inner, &ui));
+        }
+        let width = inner.width as usize;
+        let (input_lines, cursor_line, cursor_col) = self.ai_input_render(width);
+        let input_h = input_lines.len() as u16;
+        let transcript_h = inner.height.saturating_sub(1 + input_h);
+        let all = self.ai_transcript_lines(width);
+        self.ai.last_total = all.len();
+        self.ai.last_visible = transcript_h as usize;
+        let max_scroll = all.len().saturating_sub(transcript_h as usize);
+        if self.ai.follow {
+            self.ai.scroll = max_scroll;
+        }
+        if self.ai.scroll > max_scroll {
+            self.ai.scroll = max_scroll;
+        }
+        // The switcher dropdown replaces the transcript
+        // area while open (the preview and input lines
+        // below it stay live).
+        if self.ai.dropdown.is_some() {
+            self.ai.thinking_hits.clear();
+            let lines = self.ai_dropdown_lines(&ui);
+            frame.render_widget(
+                Paragraph::new(lines),
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
+            let preview = self.ai_preview();
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    preview,
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(input_lines),
+                Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+            );
+            let cx = inner.x.saturating_add(cursor_col as u16);
+            let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+            return if cx < inner.x + inner.width && cy < inner.y + inner.height {
+                Some((cx, cy))
+            } else {
+                None
+            };
+        }
+        let start = self.ai.scroll;
+        let mut hits: Vec<(u16, usize)> = Vec::new();
+        let mut rendered: Vec<Line> = Vec::new();
+        for (i, (think, line)) in all
+            .iter()
+            .skip(start)
+            .take(transcript_h as usize)
+            .enumerate()
+        {
+            if let Some(entry) = think {
+                hits.push((inner.y + i as u16, *entry));
+            }
+            rendered.push(line.clone());
+        }
+        self.ai.thinking_hits = hits;
+        frame.render_widget(
+            Paragraph::new(rendered),
+            Rect::new(inner.x, inner.y, inner.width, transcript_h),
+        );
+        let preview = self.ai_preview();
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                preview,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+        );
+        frame.render_widget(
+            Paragraph::new(input_lines),
+            Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+        );
+        let cx = inner.x.saturating_add(cursor_col as u16);
+        let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+        if cx < inner.x + inner.width && cy < inner.y + inner.height {
+            Some((cx, cy))
+        } else {
+            None
+        }
+    }
+}

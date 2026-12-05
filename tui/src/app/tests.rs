@@ -1,5 +1,10 @@
 use super::*;
 use super::render::{draw, row_line, truncate_middle, with_clip_marker};
+use super::ai_panel::{AiEntry, DropItem};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use crate::ai;
+use crate::ailog;
 use std::borrow::Cow;
 use crate::model::RowKind;
 use crate::outline::{finish, outline_loaded};
