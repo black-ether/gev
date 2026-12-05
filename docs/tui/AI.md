@@ -3,8 +3,8 @@
 Press `a` in view mode (structure or comments view) and a
 conversation panel opens at the bottom of the frame: ask
 about the section at the cursor and the model answers in
-the panel, fetching more of the file itself when the
-section it was given is not enough. The AI is a guest in
+the panel, fetching more of the file itself when what it
+was given is not enough. The AI is a guest in
 the viewer: **with no AI configured, gev behaves exactly
 as it did before the feature existed** — same rendering,
 same keys, and `a` opens a panel that explains what is
@@ -41,7 +41,14 @@ when no panel choice has been remembered, and
 `system_prompt_extra` is your own instructions, layered
 on top of gev's fixed protocol core (see below). A
 third, `log_dir = "<path>"`, opts into research
-logging (see *Research logging* below).
+logging (see *Research logging* below). A fourth,
+`context_policy = "folded" | "full"`, chooses what
+the first message of a conversation contains (see
+*What the model is given* below): `"folded"` — the
+default — sends your current folded view; `"full"`
+keeps the original outline-plus-source assembly as a
+baseline for comparison. An absent or unrecognised
+value means `"folded"`.
 
 **The Phase-1 flat shape still works.** An `ai.toml`
 with only the old top-level `base_url` / `model` /
@@ -133,6 +140,13 @@ next time the panel opens.
   `section impl App › handle_key · lines 412–489 · ~1.2k tokens → <model> @ openrouter.ai`.
   A selection target reads
   `selection · lines 559–601 · 43 lines · ~1.2k tokens → <model> @ openrouter.ai`.
+  Under the `folded` context policy the preview names
+  the policy and the view instead:
+  `folded view · 128 rows · target: section impl App > handle_key (reference only) · ~1.2k tokens → <model> @ openrouter.ai`,
+  and a selection reads
+  `folded view · 128 rows · selection · lines 559–601 · 12 of 43 lines attached · ~1.2k tokens → <model> @ openrouter.ai`
+  — the attach count is what remains after the lines
+  the view already shows are deduplicated away.
 - **Soft cap:** a request estimated over ~8,000 tokens
   is not sent on the first Enter — the preview line
   shows the overage and a second Enter sends anyway.
@@ -190,7 +204,8 @@ selection discards it and starts fresh on the new
 lines, and a conversation whose target is a section
 or gap block always counts as different. A plain `a`
 with no selection never compares — it simply
-reopens what is there. The outline still rides along: when
+reopens what is there. Under the `full` context
+policy the outline still rides along: when
 the whole selection sits inside one section, that
 section's header takes the `>>> ` marker, and the
 `Target:` line reads e.g.
@@ -199,30 +214,76 @@ a selection spanning sections gets no marker and no
 container. This works the same in the comments view,
 where the rows are comment sections.
 
-The first message of a conversation contains:
+What the first message of a conversation contains
+depends on the **context policy** — `context_policy`
+in `ai.toml`, read when the conversation starts.
 
-- the file's folded outline, with the target section's
-  line marked by a `>>> ` prefix;
-- a `Target:` line — the breadcrumb path and line
-  range;
-- the target's source, in a fenced block;
+**`folded` (the default)** — the model is given what
+you are looking at:
+
+- the **current folded view** of the active view
+  (structure or comments): every row of the folded
+  document — not just the scroll viewport, and never
+  width-clipped — one line per row in the outline's
+  style (a section header as its line range and
+  title, a source line as its line number and text).
+  Expanded sections contribute their visible body
+  rows; collapsed sections contribute only their
+  header row. No separate outline is attached — the
+  view replaces it;
+- a `Target:` line naming the cursor's section (or
+  gap block) and its line range **as a reference
+  only** — its source is *not* attached, even when
+  the section is collapsed; when every line of the
+  target is visible in the view, the line says so
+  (`It is visible in the view above`). A cursor on
+  the file-header row targets the file itself (its
+  name and total line count), again with no source;
+- for a **selection** target, the `Target:` line
+  names the selection's ranges as under `full`, and
+  the attached source contains **only the selected
+  lines the view does not already show** (line-level
+  dedupe): selecting visible lines attaches nothing,
+  and selecting a folded section's header attaches
+  its hidden lines — each selected line reaches the
+  model exactly once;
 - your question.
 
-Follow-up questions are sent bare, with the
-conversation history carrying the context. The whole
-file's source is never sent up front — that is what the
-fetch loop is for.
+**`full` (the baseline)** — the original assembly,
+kept unchanged for comparison:
+
+- the file's complete outline hierarchy, with the
+  target section's line marked by a `>>> ` prefix;
+- a `Target:` line — the breadcrumb path and line
+  range;
+- the target's full source, in a fenced block;
+- your question.
+
+Under either policy, follow-up questions are sent
+bare, with the conversation history carrying the
+context, and the token soft cap applies to the first
+message as assembled (view plus any attached block,
+under `folded`). The whole file's source is never
+sent up front — that is what the fetch loop is for.
 
 The system prompt has two layers: your
 `system_prompt_extra` (if any) on top of a **fixed
 protocol core** gev always appends — the context
 format, the marker conventions, the NEED syntax below,
-and the instruction to ask rather than guess. The core
-is not editable in v1: editing it away would break the
-fetch loop silently. The system prompt stays stable
-across a conversation (per-request material rides in
-the messages), which is also what provider prompt
-caching wants.
+and the instruction to ask rather than guess. The
+core's context-description paragraph matches the
+policy: under `folded` it tells the model it is
+seeing your current folded view, that collapsed
+sections appear as header lines only and their
+bodies are not in its context, and that it must
+fetch them with NEED before answering about them;
+everything else in the core — the NEED syntax, the
+fetch rules — is identical under both policies. The
+core is not editable in v1: editing it away would
+break the fetch loop silently. The system prompt
+stays stable across a conversation (per-request
+material rides in the messages), which is also what
+provider prompt caching wants.
 
 ## The NEED fetch loop
 
@@ -280,9 +341,9 @@ writes a session directory
     view (path + language), and the effective
     configuration: provider, `base_url`, model, the
     key env var's **name** and whether it is set, the
-    `system_prompt_extra` text, the fixed request
-    parameters, the token soft cap, the NEED round
-    cap.
+    `system_prompt_extra` text, the effective
+    `context_policy`, the fixed request parameters,
+    the token soft cap, the NEED round cap.
   - `turn_start` — the original question, verbatim,
     and the target descriptor (kind — section,
     selection, or gap — line ranges, breadcrumb).
@@ -349,9 +410,13 @@ panel, or gev's exit.
 ## Privacy, plainly
 
 - What is sent, per conversation: the system prompt,
-  the file's outline, the target section's source, any
-  chunks the model fetches through the NEED loop, and
-  your questions — to the `base_url` in `ai.toml`, and
+  your questions, and the context the policy selects —
+  under `folded`, your current folded view plus a
+  reference to the target (and any selected lines the
+  view does not show); under `full`, the file's
+  outline and the target section's source — plus any
+  chunks the model fetches through the NEED loop. All
+  of it goes to the `base_url` in `ai.toml`, and
   nowhere else.
 - The API key is read from the environment variable
   `api_key_env` names, at send time. It is never
