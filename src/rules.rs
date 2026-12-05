@@ -99,7 +99,7 @@ pub fn line_comment_markers(lang: &str) -> &'static [&'static str] {
     match lang {
         "python" | "ruby" | "perl" | "r" | "shell" | "yaml" | "toml" | "make" | "dockerfile"
         | "cmake" | "ini" | "elixir" => &["#"],
-        "rust" | "javascript" | "typescript" | "go" | "c" | "cpp" | "java" | "csharp"
+        "rust" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp" | "java" | "csharp"
         | "swift" | "kotlin" | "scala" | "zig" | "dart" | "css" | "php" => &["//"],
         "haskell" | "lua" | "sql" => &["--"],
         "clojure" => &[";"],

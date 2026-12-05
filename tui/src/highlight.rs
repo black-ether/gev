@@ -13,7 +13,7 @@
 //!
 //! * The grammar is the library's: `rrg::tier1::language_for`
 //!   picks the same `Language` the outline pipeline parses
-//!   with (including its TypeScript choice for `.tsx`), so the
+//!   with (TypeScript for `.ts`, TSX for `.tsx`), so the
 //!   highlight parse cannot drift from the outline parse. Only
 //!   the query strings live here, one per language id.
 //! * Text predicates (`#eq?`, `#match?`, `#any-of?` and their
@@ -217,8 +217,8 @@ pub fn group_for(capture_name: &str) -> Option<Group> {
 /// and the TS-only keywords, over JavaScript's. (The JSX
 /// layer is NOT added for TypeScript: its patterns name
 /// node types the TypeScript grammar — the one `rrg` links
-/// for `.ts` and `.tsx` alike — does not have, and would
-/// fail the whole query.)
+/// for `.ts` — does not have, and would fail the whole
+/// query. It IS added for `tsx`, whose grammar has them.)
 fn query_source(lang: &str) -> Option<Cow<'static, str>> {
     let q: Cow<'static, str> = match lang {
         "rust" => Cow::Borrowed(tree_sitter_rust::HIGHLIGHTS_QUERY),
@@ -232,6 +232,12 @@ fn query_source(lang: &str) -> Option<Cow<'static, str>> {
             "{}\n{}",
             tree_sitter_javascript::HIGHLIGHT_QUERY,
             tree_sitter_typescript::HIGHLIGHTS_QUERY
+        )),
+        "tsx" => Cow::Owned(format!(
+            "{}\n{}\n{}",
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+            tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
         )),
         "go" => Cow::Borrowed(tree_sitter_go::HIGHLIGHTS_QUERY),
         "c" => Cow::Borrowed(tree_sitter_c::HIGHLIGHT_QUERY),
@@ -440,6 +446,27 @@ mod tests {
         assert_eq!(h.line(1), vec![(0, 6, Group::Comment)]);
         assert_eq!(h.line(2), vec![(0, 6, Group::Comment)]);
         assert!(h.line(3).iter().any(|&(_, _, g)| g == Group::Keyword));
+    }
+
+    #[test]
+    fn tsx_query_compiles_and_paints_jsx() {
+        // The three-layer TSX composition (JS + TS + JSX) must
+        // compile against the TSX grammar — the plan flagged this
+        // as a test, not an assumption — and JSX tag names must
+        // land in the Tag group.
+        let h = hl(
+            "tsx",
+            "export function C() {\n  return <article className=\"x\">hi</article>;\n}",
+        );
+        let spans = h.line(2);
+        assert!(
+            spans.iter().any(|&(_, _, g)| g == Group::Tag),
+            "jsx tag painted: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|&(_, _, g)| g == Group::String),
+            "attribute string painted: {spans:?}"
+        );
     }
 
     #[test]

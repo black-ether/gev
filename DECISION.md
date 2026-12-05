@@ -406,3 +406,25 @@ model download. Both runs are reported in `bench/bench-p5.md`;
 the contaminated run is not hidden. Dir/RSS/get/binary numbers
 reproduce P4 within noise. Consolidated `results/benchmark.csv`
 is the file P6 should quote.
+
+# Language support — TSX / CSS / HTML (2026-12-05)
+
+Jojo's decisions on the language-support plan
+(`~/workspace/rrg-lang-support-plan.md`): TSX gets a new language
+id; CSS and HTML get tree-sitter grammars (plan options CSS-2 /
+HTML-4). Implemented by Ether (Hana unavailable; Jojo assigned
+the rrg side for this work too).
+
+## TSX — new language id `tsx` (no new dependency)
+
+Detection maps `.tsx` → `tsx` (Grammar); `language_for("tsx")`
+returns `LANGUAGE_TSX` from the already-pinned
+tree-sitter-typescript 0.23.2. The TSX node kinds are a superset
+of TypeScript's, so `tsx` shares the typescript override table
+(alias in `overrides_for`) and the typescript TOML profile (the
+tier-2 fallback finds it by extension). gev composes the TSX
+highlight query as JavaScript + TypeScript + the JSX layer —
+verified by test to compile against the TSX grammar and to paint
+JSX tags. JSX elements are not sections; they are body lines of
+the component section. Binary size delta measured at the stage
+commit (the crate already compiled both parsers).

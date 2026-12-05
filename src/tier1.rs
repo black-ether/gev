@@ -122,15 +122,16 @@ pub struct Tier1Outcome {
 /// no grammar is linked for it. Only the requested grammar is
 /// initialized — grammars are never all loaded up front.
 pub fn language_for(lang: &str) -> Option<Language> {
-    // TypeScript uses LANGUAGE_TYPESCRIPT (.ts). The .tsx files
-    // detect as "typescript" too; a .tsx file with JSX parses with
-    // ERROR nodes under this grammar and the health check falls it
-    // back to generic (see ASSUMPTIONS.md).
+    // TypeScript uses LANGUAGE_TYPESCRIPT (.ts); `.tsx` is its own
+    // language id and uses LANGUAGE_TSX from the same crate, so JSX
+    // parses cleanly instead of producing ERROR nodes that tripped
+    // the health check (see ASSUMPTIONS.md #35).
     let lang_fn = match lang {
         "rust" => tree_sitter_rust::LANGUAGE,
         "python" => tree_sitter_python::LANGUAGE,
         "javascript" => tree_sitter_javascript::LANGUAGE,
         "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
         "go" => tree_sitter_go::LANGUAGE,
         "c" => tree_sitter_c::LANGUAGE,
         "cpp" => tree_sitter_cpp::LANGUAGE,
@@ -351,6 +352,11 @@ fn overrides() -> &'static OverridesFile {
 }
 
 fn overrides_for(lang: &str) -> Option<&'static LanguageOverrides> {
+    // The TSX grammar's node kinds are a superset of TypeScript's
+    // (the TS kinds plus `jsx_*`), so `tsx` shares the typescript
+    // override table (arrow consts, interface members, class
+    // fields) rather than duplicating it in overrides.toml.
+    let lang = if lang == "tsx" { "typescript" } else { lang };
     overrides().language.iter().find(|l| l.id == lang)
 }
 
@@ -2486,6 +2492,7 @@ mod tests {
         ("python", "sample.py", "module", &["function_definition", "class_definition", "decorated_definition"]),
         ("javascript", "sample.js", "program", &["import_statement", "class_declaration", "method_definition", "function_declaration", "variable_declarator", "export_statement"]),
         ("typescript", "sample.ts", "program", &["import_statement", "interface_declaration", "type_alias_declaration", "enum_declaration", "class_declaration", "variable_declarator"]),
+        ("tsx", "sample.tsx", "program", &["import_statement", "interface_declaration", "function_declaration", "variable_declarator", "jsx_element", "jsx_self_closing_element"]),
         ("go", "sample.go", "source_file", &["package_clause", "import_declaration", "type_declaration", "function_declaration", "method_declaration"]),
         ("c", "sample.c", "translation_unit", &["preproc_include", "struct_specifier", "function_definition"]),
         ("cpp", "sample.cpp", "translation_unit", &["preproc_include", "namespace_definition", "class_specifier", "function_definition", "template_declaration"]),
@@ -2579,6 +2586,21 @@ mod tests {
             check_ok(&outcome, &src);
             assert_eq!(outcome.error_region_lines, 0, "{lang}: fixture must have no error lines");
         }
+    }
+
+    #[test]
+    fn tsx_fixture_outlines_components_without_fallback() {
+        // TSX parses under LANGUAGE_TSX: no health-check fallback,
+        // the props interface and both components are sections, and
+        // JSX elements stay body lines of their component (they do
+        // not become sections of their own).
+        let o = outline_fixture("tsx", "sample.tsx");
+        assert!(!o.fallback, "tsx fixture must not fall back (reason: {:?})", o.fallback_reason);
+        assert_eq!(o.tier, Tier::Treesitter);
+        let kinds = section_kinds(&o.sections);
+        assert!(kinds.contains(&"interface".to_string()), "tsx interface: {kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| *k == "fn").count(), 2, "tsx components: {kinds:?}");
+        check_ok(&o, &fixture("tsx", "sample.tsx"));
     }
 
     #[test]

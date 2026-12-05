@@ -174,11 +174,16 @@ explicit, the spec wins.
 34. **Zero sections from a grammar falls back to generic**
     (reason `no-sections`), so a file of one-line definitions still
     outlines instead of printing nothing.
-35. **`.tsx` uses the TypeScript grammar** (`LANGUAGE_TYPESCRIPT`).
-    The crate also exposes `LANGUAGE_TSX`; it is unused because
-    detection maps `.tsx` to lang id `typescript` and one grammar per
-    lang id keeps `language_for` simple. JSX-heavy `.tsx` may fall
-    back to generic via the health check.
+35. **`.tsx` is its own language id** (`tsx`), routed to
+    `LANGUAGE_TSX` from the same tree-sitter-typescript crate.
+    (Originally `.tsx` detected as `typescript` and parsed under
+    `LANGUAGE_TYPESCRIPT`; JSX then produced ERROR nodes and
+    JSX-heavy files fell back via the health check.) The TSX
+    grammar's node kinds are a superset of TypeScript's, so `tsx`
+    shares the typescript override table and the typescript TOML
+    profile (the tier-2 fallback finds it by extension). JSX
+    elements are not sections: they are body lines of the
+    component section that returns them.
 36. **Clause-level sections.** Erlang functions become one section
     per `function_clause` (same name repeated); Haskell top-level
     functions are `bind` nodes (one per match); R assignments

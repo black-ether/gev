@@ -1188,6 +1188,23 @@ mod tests {
     }
 
     #[test]
+    fn tsx_routes_to_tsx_grammar_and_typescript_profile() {
+        // `.tsx` is its own language id: auto tier uses the TSX
+        // grammar, and the tier-2 fallback keying still finds the
+        // typescript profile (via its extension list) when the
+        // profile tier is forced.
+        let profiles = &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
+        let text = "export function Card() {\n  return <p>hi</p>;\n}\n";
+        let (o, _, _) =
+            outline_loaded("a.tsx", text.as_bytes(), text, &outline_opts(TierOpt::Auto, "tsx"), profiles);
+        assert_eq!(o.lang, "tsx");
+        assert_eq!(o.tier, Tier::Treesitter);
+        let (o, _, _) =
+            outline_loaded("a.tsx", text.as_bytes(), text, &outline_opts(TierOpt::Profile, "tsx"), profiles);
+        assert_eq!(o.tier, Tier::Profile);
+    }
+
+    #[test]
     fn tier1_health_check_fallback_routes_to_profile() {
         // Mostly-broken Rust: the error share is above the 0.25
         // threshold, so tier 1 falls back — and the Rust profile

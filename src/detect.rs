@@ -57,9 +57,10 @@ fn detected(lang: &str, kind: LangKind) -> Detected {
 pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
     let n = name.trim().to_lowercase();
     let kind = match n.as_str() {
-        "rust" | "python" | "javascript" | "typescript" | "go" | "c" | "cpp" | "java"
-        | "csharp" | "ruby" | "php" | "swift" | "kotlin" | "scala" | "haskell" | "lua"
-        | "perl" | "r" | "shell" | "zig" | "dart" | "elixir" | "erlang" | "clojure" => {
+        "rust" | "python" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp"
+        | "java" | "csharp" | "ruby" | "php" | "swift" | "kotlin" | "scala" | "haskell"
+        | "lua" | "perl" | "r" | "shell" | "zig" | "dart" | "elixir" | "erlang"
+        | "clojure" => {
             LangKind::Grammar
         }
         "json" | "yaml" | "toml" | "markdown" | "sql" | "html" | "css" | "make" | "xml"
@@ -74,6 +75,7 @@ pub fn lookup_lang(name: &str) -> Option<(&'static str, LangKind)> {
         "python" => "python",
         "javascript" => "javascript",
         "typescript" => "typescript",
+        "tsx" => "tsx",
         "go" => "go",
         "c" => "c",
         "cpp" => "cpp",
@@ -135,7 +137,8 @@ fn from_extension(ext: &str) -> Option<Detected> {
         "rs" => ("rust", LangKind::Grammar),
         "py" | "pyi" | "pyw" => ("python", LangKind::Grammar),
         "js" | "mjs" | "cjs" | "jsx" => ("javascript", LangKind::Grammar),
-        "ts" | "mts" | "cts" | "tsx" => ("typescript", LangKind::Grammar),
+        "ts" | "mts" | "cts" => ("typescript", LangKind::Grammar),
+        "tsx" => ("tsx", LangKind::Grammar),
         "go" => ("go", LangKind::Grammar),
         "c" | "h" => ("c", LangKind::Grammar),
         "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => ("cpp", LangKind::Grammar),
@@ -319,6 +322,7 @@ mod tests {
             ("a.py", "python", LangKind::Grammar),
             ("a.js", "javascript", LangKind::Grammar),
             ("a.ts", "typescript", LangKind::Grammar),
+            ("a.tsx", "tsx", LangKind::Grammar),
             ("a.go", "go", LangKind::Grammar),
             ("a.c", "c", LangKind::Grammar),
             ("a.cpp", "cpp", LangKind::Grammar),
@@ -410,6 +414,9 @@ mod tests {
         // Grammar languages stay treesitter; profile-only languages
         // resolve to the profile tier; unknown stays generic.
         assert_eq!(detect("a.rs").tier, Tier::Treesitter);
+        assert_eq!(detect("a.tsx").tier, Tier::Treesitter);
+        assert_eq!(from_name("tsx").lang, "tsx");
+        assert_eq!(from_name("tsx").kind, LangKind::Grammar);
         assert_eq!(detect("a.pl").tier, Tier::Profile);
         assert_eq!(detect("a.jl").tier, Tier::Profile);
         assert_eq!(detect("a.tf").tier, Tier::Profile);
