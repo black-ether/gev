@@ -150,9 +150,11 @@ pub struct AiPanel {
     /// sending set it; scrolling up clears it).
     follow: bool,
     /// The ask target captured when the conversation
-    /// started (the section at the cursor, or the gap
-    /// block), with its index path for the outline
-    /// marker. Fixed for the conversation's life.
+    /// started (the section at the cursor, the gap
+    /// block, or the outline text selection the ask
+    /// was triggered with — snapshotted at the open),
+    /// with its index path for the outline marker.
+    /// Fixed for the conversation's life.
     target: Option<ai::Target>,
     target_path: Option<Path>,
     /// The in-flight request's event receiver and
@@ -3166,19 +3168,35 @@ impl Model {
         // the established no-op; in the panel it was
         // inert). Any other key clears the selection as
         // a side effect of acting, so no stale highlight
-        // survives the action it precedes.
+        // survives the action it precedes. Two exceptions:
+        // `a` with an outline selection (panel closed)
+        // does NOT clear — the ask snapshots the
+        // selection as its target instead (see
+        // `selection_target`); and while the panel is
+        // open, an outline selection is the marker of
+        // what was sent, so panel keys leave it entirely
+        // alone (Esc closes the panel, Ctrl+C is the
+        // panel's own business then).
         if self.edit.is_none() && self.selection.is_some() {
-            if key.code == KeyCode::Esc {
+            let sel = self.selection.unwrap();
+            let ask_trigger = key.code == KeyCode::Char('a')
+                && !self.ai.open
+                && sel.region == crate::textsel::SelRegion::Outline;
+            let sent_marker =
+                self.ai.open && sel.region == crate::textsel::SelRegion::Outline;
+            if !ask_trigger && !sent_marker {
+                if key.code == KeyCode::Esc {
+                    self.clear_selection();
+                    return false;
+                }
+                if matches!(key.code, KeyCode::Char('c' | 'C'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    self.copy_rendered_selection();
+                    return false;
+                }
                 self.clear_selection();
-                return false;
             }
-            if matches!(key.code, KeyCode::Char('c' | 'C'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-            {
-                self.copy_rendered_selection();
-                return false;
-            }
-            self.clear_selection();
         }
         // The find bar owns the keys while it is open, in
         // either mode.
@@ -3797,6 +3815,16 @@ impl Model {
         // deferred click. Scrolling clears a selection.
         if self.edit.is_none() {
             match m.kind {
+                // Right-click inside an active outline
+                // selection (panel closed) asks about the
+                // selection — the mouse twin of pressing
+                // `a` with one. Anywhere else, or with no
+                // selection, a right-click does nothing.
+                MouseEventKind::Down(MouseButton::Right) => {
+                    if self.ai_ask_from_selection_at(m.column, m.row) {
+                        return;
+                    }
+                }
                 MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                     self.clear_selection();
                 }
@@ -4474,6 +4502,35 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 }
 
 impl Model {
+    /// A right-click at `(column, row)`: when it lands
+    /// inside an active outline text selection (and
+    /// the panel is closed and the find bar is shut),
+    /// ask about the selection — `open_ai_panel`
+    /// snapshots it as the target, exactly as pressing
+    /// `a` with a selection does. Returns true when it
+    /// fired; a right-click anywhere else, or with no
+    /// selection, does nothing at all.
+    fn ai_ask_from_selection_at(&mut self, column: u16, row: u16) -> bool {
+        if self.ai.open || self.search.bar_open {
+            return false;
+        }
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        if sel.region != crate::textsel::SelRegion::Outline {
+            return false;
+        }
+        let Some(rect) = self.selection_region_rect(crate::textsel::SelRegion::Outline)
+        else {
+            return false;
+        };
+        if !crate::textsel::contains(&sel, rect, column, row) {
+            return false;
+        }
+        self.open_ai_panel();
+        true
+    }
+
     /// The `a` key: open the ask panel — or, when the
     /// config expects a key the environment does not
     /// have, show the setup notice naming the config
@@ -4517,7 +4574,14 @@ impl Model {
         self.ai.active_provider = active;
         self.ai_apply_provider();
         if self.ai.history.is_empty() {
-            let (target, path) = self.ai_target();
+            // An active outline selection is the ask
+            // target when there is one (snapshotted
+            // here, at the open: later selection changes
+            // never reach into the conversation); else
+            // the cursor's section or gap block.
+            let (target, path) = self
+                .selection_target()
+                .unwrap_or_else(|| self.ai_target());
             self.ai.target = Some(target);
             self.ai.target_path = path;
         }
@@ -4664,14 +4728,22 @@ impl Model {
         if let Some(p) = &path {
             if let Some(s) = section_at(sections, p) {
                 let (a, b) = (s.start_line, s.end_line.max(s.start_line));
+                let source = self.source_lines(a, b);
                 return (
                     ai::Target {
                         title: ai::section_title(s),
                         breadcrumb: self.breadcrumb(p),
                         start_line: a,
                         end_line: b,
-                        source: self.source_lines(a, b),
+                        blocks: vec![ai::TargetBlock {
+                            start_line: a,
+                            end_line: b,
+                            source: source.clone(),
+                        }],
+                        source,
                         gap: false,
+                        selection: false,
+                        container: None,
                     },
                     Some(p.clone()),
                 );
@@ -4686,17 +4758,182 @@ impl Model {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.clone());
+        let source = self.source_lines(a, b);
         (
             ai::Target {
                 title: "gap block".to_string(),
                 breadcrumb: file,
                 start_line: a,
                 end_line: b,
-                source: self.source_lines(a, b),
+                blocks: vec![ai::TargetBlock {
+                    start_line: a,
+                    end_line: b,
+                    source: source.clone(),
+                }],
+                source,
                 gap: true,
+                selection: false,
+                container: None,
             },
             None,
         )
+    }
+
+    /// Expand the active outline text selection to
+    /// whole source lines: each covered rendered row
+    /// contributes its source line(s) — a body or root
+    /// row its own line; a section header its own line
+    /// when the section is expanded, and the section's
+    /// FULL range when folded (the header stands for
+    /// the whole section then — selecting it asks about
+    /// the section). The per-row ranges merge into one
+    /// block per contiguous run of source (see
+    /// `ai::merge_ranges`); rows with no source line
+    /// (the file header) contribute nothing.
+    fn selection_ranges(
+        &self,
+        sel: &crate::textsel::TextSelection,
+    ) -> Vec<(usize, usize)> {
+        let Some(rect) = self.selection_region_rect(crate::textsel::SelRegion::Outline)
+        else {
+            return Vec::new();
+        };
+        let first = self.first_rendered_index();
+        let sections = self.active_sections();
+        let mut raw = Vec::new();
+        for screen_row in crate::textsel::covered_rows(sel, rect) {
+            let idx = first + (screen_row - rect.y) as usize;
+            let Some(row) = self.rows.get(idx) else {
+                continue;
+            };
+            match &row.kind {
+                RowKind::Body { line_no, .. } | RowKind::RootLine { line_no } => {
+                    raw.push((*line_no, *line_no));
+                }
+                RowKind::Section { head, .. } => {
+                    if let Some(s) = section_at(sections, head) {
+                        if self.expanded.contains(head) {
+                            raw.push((s.start_line, s.start_line));
+                        } else {
+                            raw.push((s.start_line, s.end_line.max(s.start_line)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ai::merge_ranges(raw)
+    }
+
+    /// The deepest section of the active tree whose
+    /// range covers the whole span `start..=end`, as an
+    /// index path — the selection's container, when the
+    /// selection sits inside one section.
+    fn containing_section_path(&self, start: usize, end: usize) -> Option<Path> {
+        fn walk(
+            sections: &[Section],
+            start: usize,
+            end: usize,
+            path: &mut Vec<usize>,
+            best: &mut Option<Vec<usize>>,
+        ) {
+            for (i, s) in sections.iter().enumerate() {
+                if s.start_line <= start && end <= s.end_line.max(s.start_line) {
+                    path.push(i);
+                    *best = Some(path.clone());
+                    walk(&s.children, start, end, path, best);
+                    path.pop();
+                }
+            }
+        }
+        let mut best = None;
+        walk(
+            self.active_sections(),
+            start,
+            end,
+            &mut Vec::new(),
+            &mut best,
+        );
+        best
+    }
+
+    /// The ask target for the active outline text
+    /// selection, when there is one: the selection
+    /// snapshotted as source ranges (see
+    /// `selection_ranges`), with the containing
+    /// section — when the whole span sits inside one —
+    /// as its outline marker and its `(in …)` name.
+    /// `None` when no outline selection is active or it
+    /// covers no source lines.
+    fn selection_target(&self) -> Option<(ai::Target, Option<Path>)> {
+        let sel = self.selection?;
+        if sel.region != crate::textsel::SelRegion::Outline {
+            return None;
+        }
+        let ranges = self.selection_ranges(&sel);
+        if ranges.is_empty() {
+            return None;
+        }
+        let blocks: Vec<ai::TargetBlock> = ranges
+            .iter()
+            .map(|&(a, b)| ai::TargetBlock {
+                start_line: a,
+                end_line: b,
+                source: self.source_lines(a, b),
+            })
+            .collect();
+        let source = blocks
+            .iter()
+            .map(|b| b.source.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = ranges.first().unwrap().0;
+        let end = ranges.last().unwrap().1;
+        let container_path = self.containing_section_path(start, end);
+        let container = container_path.as_ref().and_then(|p| {
+            let display = self
+                .breadcrumb(p)
+                .split(" › ")
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" > ");
+            if display.is_empty() {
+                None
+            } else {
+                Some(display)
+            }
+        });
+        let breadcrumb = match &container_path {
+            Some(p) => self.breadcrumb(p),
+            None => std::path::Path::new(&self.path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.clone()),
+        };
+        Some((
+            ai::Target {
+                title: "selection".to_string(),
+                breadcrumb,
+                start_line: start,
+                end_line: end,
+                blocks,
+                source,
+                gap: false,
+                selection: true,
+                container,
+            },
+            container_path,
+        ))
+    }
+
+    /// The default question an empty input asks, by
+    /// target: a selection asks about its lines, any
+    /// other target about its section.
+    fn ai_default_question(&self) -> &'static str {
+        match &self.ai.target {
+            Some(t) if t.selection => "Explain these lines.",
+            _ => "Explain this section.",
+        }
     }
 
     /// The full message list a send of `question` would
@@ -4750,13 +4987,22 @@ impl Model {
         }
         let typed = self.ai.input.trim();
         let question = if typed.is_empty() {
-            "Explain this section."
+            self.ai_default_question()
         } else {
             typed
         };
         let est = ai::est_messages_tokens(&self.ai_pending_messages(question));
         let base = if self.ai.history.is_empty() {
             match &self.ai.target {
+                Some(t) if t.selection => format!(
+                    "selection · lines {}–{} · {} lines · {} tokens → {} @ {}",
+                    t.start_line,
+                    t.end_line,
+                    t.total_lines(),
+                    ai::fmt_tokens(est),
+                    cfg.model,
+                    cfg.host()
+                ),
                 Some(t) => format!(
                     "{} · lines {}–{} · {} tokens → {} @ {}",
                     ai::preview_target(t),
@@ -4817,13 +5063,15 @@ impl Model {
         // while the panel stayed open: recapture it for
         // the fresh conversation.
         if self.ai.history.is_empty() && self.ai.target.is_none() {
-            let (target, path) = self.ai_target();
+            let (target, path) = self
+                .selection_target()
+                .unwrap_or_else(|| self.ai_target());
             self.ai.target = Some(target);
             self.ai.target_path = path;
         }
         let typed = self.ai.input.trim().to_string();
         let question = if typed.is_empty() {
-            "Explain this section.".to_string()
+            self.ai_default_question().to_string()
         } else {
             typed
         };
@@ -10145,6 +10393,274 @@ mod tests {
         press(&mut m, KeyCode::Esc);
         assert!(m.selection.is_none());
         assert!(m.ai.open, "the panel stayed open");
+    }
+
+    // ------------------------------------------------
+    // Ask-on-selection: the outline text selection as
+    // the AI target (see `selection_target`).
+    // ------------------------------------------------
+
+    fn mouse_right(m: &mut Model, column: u16, row: u16) {
+        mouse(m, MouseEventKind::Down(MouseButton::Right), column, row);
+    }
+
+    /// Drag-select rendered rows `y0..=y1` of the
+    /// outline (a two-root-style chrome-off viewport).
+    fn drag_rows(m: &mut Model, y0: u16, y1: u16) {
+        mouse_down(m, 1, y0);
+        mouse_drag(m, 12, y1);
+        mouse_up(m, 12, y1);
+        assert!(m.selection.is_some(), "the drag selected");
+    }
+
+    #[test]
+    fn selection_target_expands_a_folded_header_to_the_whole_section() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        // Rows: 0 file header, 1 `fn a` header (folded),
+        // 2 the line-4 root row, 3 `fn b` header.
+        drag_rows(&mut m, 1, 1);
+        let (target, path) = m.selection_target().expect("a selection target");
+        assert!(target.selection);
+        assert_eq!((target.start_line, target.end_line), (1, 3));
+        assert_eq!(
+            target.blocks,
+            vec![ai::TargetBlock {
+                start_line: 1,
+                end_line: 3,
+                source: "fn a() {\n    x();\n}".to_string(),
+            }]
+        );
+        // The selection IS section a: a contains it and
+        // takes the outline marker.
+        assert_eq!(path, Some(vec![0]));
+        assert_eq!(target.container.as_deref(), Some("fn a() {"));
+    }
+
+    #[test]
+    fn selection_target_body_rows_are_their_lines_with_the_section_as_container() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        // Rows now: 0 header, 1 a header, 2 body line 2,
+        // 3 body line 3, 4 root line 4, 5 b header.
+        drag_rows(&mut m, 2, 3);
+        let (target, path) = m.selection_target().expect("a selection target");
+        assert_eq!(target.blocks.len(), 1);
+        assert_eq!(
+            (target.blocks[0].start_line, target.blocks[0].end_line),
+            (2, 3)
+        );
+        assert_eq!(target.blocks[0].source, "    x();\n}");
+        assert_eq!(path, Some(vec![0]));
+        assert_eq!(target.container.as_deref(), Some("fn a() {"));
+        // The context message names the selection and
+        // its container, marks a's header in the
+        // outline, and fences exactly lines 2–3.
+        m.ai.config = Some(ai_test_config("http://127.0.0.1:9"));
+        m.ai.target = Some(target);
+        m.ai.target_path = path;
+        let messages = m.ai_pending_messages("What does this do?");
+        let content = &messages[1].content;
+        assert!(
+            content.contains("Target: selection, lines 2-3 (in fn a() {)"),
+            "{content}"
+        );
+        assert!(content.contains(">>> "), "the outline marks a: {content}");
+        assert!(content.contains("```rust\n    x();\n}\n```"), "{content}");
+        assert!(
+            !content.contains("y();"),
+            "nothing outside the selection: {content}"
+        );
+    }
+
+    #[test]
+    fn selection_target_merges_a_body_line_and_the_gap_line_after_it() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        // Body line 3 (row 3) and the root gap line 4
+        // (row 4) are adjacent in the source: one block,
+        // and no single section contains the span.
+        drag_rows(&mut m, 3, 4);
+        let (target, path) = m.selection_target().expect("a selection target");
+        assert_eq!(target.blocks.len(), 1, "adjacent lines merge");
+        assert_eq!((target.start_line, target.end_line), (3, 4));
+        assert_eq!(target.blocks[0].source, "}\n");
+        assert_eq!(path, None);
+        assert_eq!(target.container, None);
+    }
+
+    #[test]
+    fn selection_target_keeps_disjoint_ranges_as_labeled_blocks() {
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.expanded.insert(vec![1]);
+        press(&mut m, KeyCode::Char('c')); // compact: the line-4 gap row vanishes
+        // Rows now: 0 header, 1 a header, 2 body 2,
+        // 3 body 3, 4 b header, 5 body 6, 6 body 7.
+        drag_rows(&mut m, 3, 5);
+        let (target, _) = m.selection_target().expect("a selection target");
+        assert_eq!(
+            target.blocks.len(),
+            2,
+            "the hidden gap splits the ranges: {:?}",
+            target.blocks
+        );
+        assert_eq!(
+            (target.blocks[0].start_line, target.blocks[0].end_line),
+            (3, 3)
+        );
+        assert_eq!(
+            (target.blocks[1].start_line, target.blocks[1].end_line),
+            (5, 6)
+        );
+        assert_eq!(target.total_lines(), 3);
+        // The context message labels each block.
+        let msg = ai::context_message("two.rs", "rust", "", &target, "Why?");
+        assert!(msg.contains("Lines 3–3:\n```rust\n}\n```"), "{msg}");
+        assert!(
+            msg.contains("Lines 5–6:\n```rust\nfn b() {\n    y();\n```"),
+            "{msg}"
+        );
+    }
+
+    /// Point HOME at a temp dir whose gev ai.toml names
+    /// a keyless stub provider, so pressing `a` opens
+    /// the panel against the stub. Restores HOME and
+    /// removes the dir on drop; pair with HOME_LOCK.
+    struct TempAiHome {
+        dir: std::path::PathBuf,
+        old_home: Option<std::ffi::OsString>,
+    }
+
+    impl TempAiHome {
+        fn new(url: &str) -> TempAiHome {
+            let dir = std::env::temp_dir().join(format!(
+                "gev-ai-selhome-{}",
+                std::process::id()
+            ));
+            let cfg_dir = dir.join(".config").join("gev");
+            std::fs::create_dir_all(&cfg_dir).unwrap();
+            std::fs::write(
+                cfg_dir.join("ai.toml"),
+                format!(
+                    "base_url = \"{url}\"\nmodel = \"stub/model\"\napi_key_env = \"\"\n"
+                ),
+            )
+            .unwrap();
+            let old_home = std::env::var_os("HOME");
+            std::env::set_var("HOME", &dir);
+            TempAiHome { dir, old_home }
+        }
+    }
+
+    impl Drop for TempAiHome {
+        fn drop(&mut self) {
+            match &self.old_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_with_a_selection_asks_about_it_and_the_snapshot_survives_clearing() {
+        let url = ai_stub(vec![ai_sse(&["Selection answer."])]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::new(&url);
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        drag_rows(&mut m, 2, 3);
+        // `a` is the one key that does not clear the
+        // selection first: the panel opens with the
+        // selection attached, and the highlight stays.
+        press(&mut m, KeyCode::Char('a'));
+        assert!(m.ai.open);
+        assert!(m.selection.is_some(), "the marker highlight survives");
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection);
+        assert_eq!((target.start_line, target.end_line), (2, 3));
+        let preview = m.ai_preview();
+        assert!(
+            preview.starts_with("selection · lines 2–3 · 2 lines · "),
+            "{preview}"
+        );
+        assert!(preview.contains("stub/model"), "{preview}");
+        // Clearing the selection now must not touch the
+        // snapshotted target.
+        m.clear_selection();
+        let target = m.ai.target.as_ref().expect("still a target");
+        assert_eq!((target.start_line, target.end_line), (2, 3));
+        // The ask goes out with the selection as the
+        // context, under the selection's default
+        // question.
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        let first = &m.ai.history[0].content;
+        assert!(
+            first.contains("Target: selection, lines 2-3 (in fn a() {)"),
+            "{first}"
+        );
+        assert!(first.contains("    x();"), "{first}");
+        assert!(
+            first.contains("Question: Explain these lines."),
+            "{first}"
+        );
+        assert_eq!(ai_answers(&m), vec!["Selection answer."]);
+    }
+
+    #[test]
+    fn right_click_inside_a_selection_asks_outside_does_nothing() {
+        let url = ai_stub(vec![]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::new(&url);
+        let mut m = two_root_model();
+        set_viewport(&mut m, 80, 24, 0);
+        drag_rows(&mut m, 1, 1);
+        // A right-click outside the selection: nothing.
+        mouse_right(&mut m, 20, 3);
+        assert!(!m.ai.open);
+        // Inside the selection: the panel opens with
+        // the folded section's full range attached.
+        mouse_right(&mut m, 5, 1);
+        assert!(m.ai.open);
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection);
+        assert_eq!((target.start_line, target.end_line), (1, 3));
+        // With the panel open, right-clicks are inert.
+        mouse_right(&mut m, 5, 1);
+        assert!(m.ai.open);
+        // And with no selection at all, nothing opens.
+        let mut m2 = two_root_model();
+        set_viewport(&mut m2, 80, 24, 0);
+        mouse_right(&mut m2, 5, 1);
+        assert!(!m2.ai.open);
+    }
+
+    #[test]
+    fn comments_view_selection_asks_about_the_comment_section() {
+        let mut m = Model::new(loaded_for("c.py", COMMENT_RICH_PY));
+        set_viewport(&mut m, 80, 24, 0);
+        press(&mut m, KeyCode::Char('m'));
+        // Comments rows: 0 file header, 1 the line-1
+        // root row, 2 Alpha's header, 3 Beta, 4 Gamma.
+        drag_rows(&mut m, 2, 2);
+        let (target, path) = m.selection_target().expect("a selection target");
+        assert!(target.selection);
+        assert_eq!(path, Some(vec![0]));
+        assert_eq!(target.container.as_deref(), Some("Alpha section"));
+        // Alpha's header row expands to its whole
+        // candidate range: the comment and the code
+        // line under it.
+        assert_eq!((target.start_line, target.end_line), (2, 3));
+        assert_eq!(target.blocks[0].source, "# Alpha section\nx = 1");
     }
 
     // ------------------------------------------------
