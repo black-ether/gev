@@ -388,6 +388,24 @@ footer hints, presets) and `state.toml` (the viewer's remembered
 preset, compact and comments-view choices). Both are documented
 in `docs/tui/THEME.md`.
 
+The ask panel (`a` in view mode) talks to an OpenAI-shaped
+chat-completions endpoint (OpenRouter by default) through
+`ureq` + rustls, streaming on a background thread into a
+bottom conversation panel. The provider config is
+`~/.config/gev/ai.toml` (`base_url`, `model`, `api_key_env`,
+`system_prompt_extra`); the API key is read from the named
+environment variable at send time and never stored. The
+first message carries the folded outline with the cursor's
+section marked, a `Target:` breadcrumb line, and that
+section's source; a plain-text NEED protocol
+(`NEED: lines <a>-<b>` / `section "<path>"` / `find "<term>"`,
+at most four rounds per question) lets the model fetch more
+of the current file locally, each fetch shown as a
+transcript notice. Requests estimate at chars/4 against a
+~8,000-token soft cap (first Enter warns, second sends).
+Conversations are per-file and in-memory only. Full
+reference: `docs/tui/AI.md`.
+
 ## Project history
 
 P4 made the generic tier fully iterative (10,000-level indentation

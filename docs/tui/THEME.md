@@ -215,7 +215,7 @@ fold = ""
   accent). A malformed entry keeps the no-override
   default, per the usual per-entry fallback.
 - `[ui.hint_labels]` maps a hint id to its replacement
-  label text. The ids are `fold`, `edit`, `find`, `save`,
+  label text. The ids are `fold`, `edit`, `find`, `ask`, `save`,
   `compact`, `theme`, `comments`, `quit` (view mode) and
   `save`, `discard`, `copy`, `cut` (edit mode). An empty string
   hides that hint's label — the key still shows.

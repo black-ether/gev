@@ -59,6 +59,13 @@ final frame stays in your scrollback when you quit.
   keep cycling after the search bar closes. Inside the editor,
   Ctrl+F searches just the section you are editing, and cycling
   selects each match so typing replaces it.
+- **Ask** — press `a` to ask an AI model about the section at
+  the cursor, in a panel at the bottom of the frame. The model
+  gets the section and the file's outline, and can fetch more
+  of the file itself when that is not enough. Bring your own
+  key (OpenRouter by default) in `~/.config/gev/ai.toml`; with
+  nothing configured, gev behaves exactly as without the
+  feature. See [the AI guide](docs/tui/AI.md).
 - **View** — themes: six presets (Default, Midnight, Contrast,
   Bare, Matrix, Custom) cycled live with the `t` key, or your own
   theme file at `~/.config/gev/theme.toml`. gev remembers your
