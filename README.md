@@ -54,6 +54,11 @@ final frame stays in your scrollback when you quit.
   outline of their own, nested by the code they sit in. If a
   file has barely any comments, gev says so instead of showing
   an empty view.
+- **Find** — press `/` to search the whole file: matches light
+  up, jumping to one unfolds everything around it, and `n`/`N`
+  keep cycling after the search bar closes. Inside the editor,
+  Ctrl+F searches just the section you are editing, and cycling
+  selects each match so typing replaces it.
 - **View** — themes: six presets (Default, Midnight, Contrast,
   Bare, Matrix, Custom) cycled live with the `t` key, or your own
   theme file at `~/.config/gev/theme.toml`. gev remembers your

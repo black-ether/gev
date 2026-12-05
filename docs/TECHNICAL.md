@@ -351,7 +351,25 @@ outlines: `gev <file>` renders the folded outline inline, `gev new
 reference. View-mode keys: arrows move and fold, Enter edits the
 section in place (Ctrl+S saves, byte-preserving outside the
 section), `c` toggles compact mode, `t` cycles theme presets,
-`m` switches to the comments view, `q` quits.
+`m` switches to the comments view, `/` (or Ctrl+F) opens find,
+`q` quits.
+
+Find is a plain substring search with smart case (an
+all-lowercase query matches case-insensitively; any uppercase
+letter makes it case-sensitive). In view mode it spans the whole
+file: every match on a rendered row is highlighted (the
+`[ui] search_match` / `search_current` theme entries), a folded
+section tallies the matches it hides on its header row, and
+jumping to a match expands its ancestor sections and the
+containing section — a match on a root gap line renders despite
+compact mode while it is current. Esc closes the search bar and
+keeps the search (`n`/`N` cycle, announcing `find: k/N`); the
+bar's ✕ button closes and clears it. In edit mode (Ctrl+F) the
+scope is the section buffer only: cycling moves the cursor onto
+each match and selects it, so typing replaces it, and buffer
+edits recompute the matches on the live-highlight debounce.
+Search state is per-session; it is never written to
+`state.toml`.
 
 The comments view shows the file's logical structure instead of
 its physical one: comment section candidates extracted by the
