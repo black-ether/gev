@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::RowKind;
 use crate::outline::{finish, outline_loaded};
+use crate::state::PersistedState;
 use rrg::model::{Section, Stats, Tier};
 
 fn loaded_for(display: &str, source: &str) -> outline::Loaded {
