@@ -1,4 +1,6 @@
 use super::*;
+use super::render::{draw, row_line, truncate_middle, with_clip_marker};
+use std::borrow::Cow;
 use crate::model::RowKind;
 use crate::outline::{finish, outline_loaded};
 use crate::state::PersistedState;

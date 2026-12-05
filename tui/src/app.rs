@@ -12,7 +12,6 @@
 //! scrollback above the shell prompt). The visible behaviour is
 //! the plan's inline viewport; only the mechanism differs.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +25,7 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -40,7 +39,7 @@ use crate::clipboard;
 use crate::comments::CommentsData;
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
 use crate::find::SearchState;
-use crate::highlight::{self, FileHighlights, Group};
+use crate::highlight::{self, FileHighlights};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
@@ -3199,7 +3198,7 @@ impl Model {
             };
             let indicator = self.position_indicator();
             let mut spans = vec![Span::styled(status.to_string(), style)];
-            if let Some(pad) = right_align_pad(status, &indicator, width) {
+            if let Some(pad) = render::right_align_pad(status, &indicator, width) {
                 spans.push(Span::raw(" ".repeat(pad)));
                 spans.push(Span::raw(indicator));
             }
@@ -3250,7 +3249,7 @@ impl Model {
                 }
             }
             let indicator = self.position_indicator();
-            if let Some(pad) = right_align_pad_width(used, &indicator, width) {
+            if let Some(pad) = render::right_align_pad_width(used, &indicator, width) {
                 spans.push(Span::raw(" ".repeat(pad)));
                 spans.push(Span::raw(indicator));
             }
@@ -3846,441 +3845,6 @@ fn file_signature(path: &std::path::Path) -> Option<(SystemTime, u64)> {
     Some((md.modified().ok()?, md.len()))
 }
 
-fn right_align_pad(left: &str, indicator: &str, width: usize) -> Option<usize> {
-    right_align_pad_width(UnicodeWidthStr::width(left), indicator, width)
-}
-
-fn right_align_pad_width(left_width: usize, indicator: &str, width: usize) -> Option<usize> {
-    let iw = UnicodeWidthStr::width(indicator);
-    if left_width + 1 + iw > width {
-        None
-    } else {
-        Some(width - left_width - iw)
-    }
-}
-
-/// Truncate `text` in the MIDDLE with `…` when its display
-/// width exceeds `width`: the head and tail are kept, the
-/// middle is cut. Used for the border title (the file
-/// header), whose ends — the path's start and its badges —
-/// are both informative.
-fn truncate_middle(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= width {
-        return text.to_string();
-    }
-    if width == 1 {
-        return "…".to_string();
-    }
-    let budget = width - 1; // the ellipsis takes one cell
-    let left_budget = budget / 2;
-    let right_budget = budget - left_budget;
-    let mut left = String::new();
-    let mut used = 0usize;
-    for c in text.chars() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > left_budget {
-            break;
-        }
-        used += w;
-        left.push(c);
-    }
-    let mut right = String::new();
-    let mut used = 0usize;
-    for c in text.chars().rev() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > right_budget {
-            break;
-        }
-        used += w;
-        right.insert(0, c);
-    }
-    format!("{left}…{right}")
-}
-
-/// The view-mode clip marker (long-line handling, Feature
-/// 2): when a row's display width exceeds the frame width,
-/// the row would be hard-clipped at the right edge with no
-/// sign anything was cut — so the LAST visible cell shows
-/// `…` (the same glyph `--dump` uses for truncated
-/// descriptions), replacing the final visible glyph.
-///
-/// Purely a frame-render behaviour, applied in `draw` to
-/// view-mode rows only (section headers, body rows,
-/// root-line rows and the file header alike): the model's
-/// row text never changes, `--dump` output and the goldens
-/// are untouched, and edit mode is not affected (its buffer
-/// soft-wraps instead — Feature 1). A row that fits, or
-/// fills the width exactly, is returned unchanged: the
-/// marker appears if and only if the row is clipped.
-///
-/// Widths are terminal display widths (`unicode_width`,
-/// the same measure ratatui clips by), never byte or char
-/// counts, so a multi-byte glyph is never split: glyphs are
-/// kept whole while they fit in the cells before the
-/// marker's cell; a wide glyph that would straddle the
-/// boundary is dropped and the gap padded with spaces, so
-/// the marker always lands exactly in the last cell.
-fn with_clip_marker(row: &Row, width: usize) -> Cow<'_, Row> {
-    if width == 0 {
-        return Cow::Borrowed(row);
-    }
-    let total: usize = row
-        .text
-        .chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum();
-    if total <= width {
-        return Cow::Borrowed(row);
-    }
-    // Reserve the last cell for the marker; keep whole
-    // glyphs while they fit before it.
-    let limit = width - 1;
-    let mut used = 0usize;
-    let mut keep = 0usize; // glyphs kept, in characters
-    for ch in row.text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > limit {
-            break;
-        }
-        used += w;
-        keep += 1;
-    }
-    let mut text: String = row.text.chars().take(keep).collect();
-    // A wide glyph dropped at the boundary leaves a gap:
-    // pad it so the marker sits in the last cell exactly.
-    text.extend(std::iter::repeat_n(' ', limit - used));
-    text.push('…');
-    // Styled spans are character offsets over the row text:
-    // clamp them to the kept prefix (a span crossing the
-    // boundary is cut at it, one past it is dropped), so
-    // `row_line`'s slicing stays in bounds. The marker
-    // itself is unstyled, like the gutter prefix.
-    let spans = row
-        .spans
-        .iter()
-        .filter_map(|&(s, e, group)| {
-            if s >= keep {
-                None
-            } else {
-                Some((s, e.min(keep), group))
-            }
-        })
-        .collect();
-    // The find overlay clamps the same way.
-    let search = row
-        .search
-        .iter()
-        .filter_map(|&(s, e, current)| {
-            if s >= keep {
-                None
-            } else {
-                Some((s, e.min(keep), current))
-            }
-        })
-        .collect();
-    Cow::Owned(Row {
-        text,
-        kind: row.kind.clone(),
-        spans,
-        reversed: row.reversed,
-        search,
-    })
-}
-
-/// One row as a ratatui line: the text is cut into runs of
-/// equal (highlight group, reversed) cells — unstyled gaps
-/// (the gutter prefix included) in the default style,
-/// styled runs in their group's style. REVERSED is added
-/// over a run when the whole row is the viewer's selection
-/// (`selected`), or when the run lies inside the row's
-/// text-selection overlay (`Row::reversed`, edit mode) —
-/// in both cases over whatever style the cells already
-/// carry, coloured or not.
-fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
-    let n = row.text.chars().count();
-    if n == 0 {
-        let base = if selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        return Line::from(Span::styled(row.text.clone(), base));
-    }
-    // Per-cell highlight group (spans are the only source;
-    // later spans win, as in `expand_tabs_styled`).
-    let mut groups: Vec<Option<Group>> = vec![None; n];
-    for &(s, e, g) in &row.spans {
-        for cell in groups.iter_mut().take(e.min(n)).skip(s) {
-            *cell = Some(g);
-        }
-    }
-    // Per-cell reversed flag: the whole-row selection, or
-    // the text-selection overlay range.
-    let mut reversed = vec![selected; n];
-    if let Some((s, e)) = row.reversed {
-        for cell in reversed.iter_mut().take(e.min(n)).skip(s) {
-            *cell = true;
-        }
-    }
-    // Per-cell find overlay (see `Row::search`): a match
-    // cell, flagged when it is the current match. Empty
-    // on every searchless row, which therefore renders
-    // exactly as before find existed.
-    let mut searches: Vec<Option<bool>> = vec![None; n];
-    for &(s, e, current) in &row.search {
-        for cell in searches.iter_mut().take(e.min(n)).skip(s) {
-            *cell = Some(current);
-        }
-    }
-    // Per-cell fold-marker flag (chrome pass): a `▶`/`▼`
-    // before the row's first `|` is the fold marker in the
-    // gutter; it takes the theme's accent foreground.
-    let chars: Vec<char> = row.text.chars().collect();
-    let bar = chars.iter().position(|&c| c == '|').unwrap_or(n);
-    let marker: Vec<bool> = chars
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| i < bar && (c == '▶' || c == '▼'))
-        .collect();
-    // Character index → byte index into `row.text`.
-    let mut byte_idx: Vec<usize> = row.text.char_indices().map(|(b, _)| b).collect();
-    byte_idx.push(row.text.len());
-    let text = &row.text;
-    let mut spans: Vec<Span> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let (g, r, mk, srch) = (groups[i], reversed[i], marker[i], searches[i]);
-        let mut j = i + 1;
-        while j < n
-            && groups[j] == g
-            && reversed[j] == r
-            && marker[j] == mk
-            && searches[j] == srch
-        {
-            j += 1;
-        }
-        let mut style = match g {
-            Some(g) => theme.style(g),
-            None => Style::default(),
-        };
-        if let Some(current) = srch {
-            // A match patches its style over the syntax
-            // group (the [ui] entries set both colors, so
-            // the match reads as a solid block); the
-            // current match takes the stronger entry.
-            style = style.patch(if current {
-                theme.ui().search_current
-            } else {
-                theme.ui().search_match
-            });
-        }
-        if mk {
-            // Accent foreground only: the run's background
-            // and other style aspects are preserved.
-            style = style.fg(theme.ui().accent);
-        }
-        if r {
-            style = style.add_modifier(Modifier::REVERSED);
-        }
-        spans.push(Span::styled(
-            text[byte_idx[i]..byte_idx[j]].to_string(),
-            style,
-        ));
-        i = j;
-    }
-    Line::from(spans)
-}
-
-fn draw(frame: &mut Frame, model: &mut Model) {
-    let area = frame.area();
-    model.area = area;
-    model.clamp_scroll();
-    let ui = model.theme.ui().clone();
-    let framed = model.framed();
-    // The outer area gets the border when framed; the
-    // content and footer live in the block's inner area.
-    // Unframed, the inner area is the whole area.
-    let inner = if framed {
-        let mut border_style = Style::default().fg(ui.accent);
-        if let Some(bg) = ui.chrome_background {
-            border_style = border_style.bg(bg);
-        }
-        let mut block_style = Style::default();
-        if let Some(bg) = ui.chrome_background {
-            block_style = block_style.bg(bg);
-        }
-        let title = truncate_middle(
-            &model.header,
-            area.width.saturating_sub(2) as usize,
-        );
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(match ui.border {
-                BorderStyle::Rounded => BorderType::Rounded,
-                _ => BorderType::Plain,
-            })
-            .border_style(border_style)
-            .style(block_style)
-            .title(title);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        inner
-    } else {
-        area
-    };
-    // The find bar, when open, takes the inner area's
-    // first row; the content and footer split what is
-    // below it.
-    let bar_layout = if model.search.bar_open && inner.height > 0 {
-        Some(model.bar_layout(inner.width as usize))
-    } else {
-        None
-    };
-    let (bar_rect, inner) = if bar_layout.is_some() {
-        (
-            Some(Rect::new(inner.x, inner.y, inner.width, 1)),
-            Rect::new(
-                inner.x,
-                inner.y + 1,
-                inner.width,
-                inner.height.saturating_sub(1),
-            ),
-        )
-    } else {
-        (None, inner)
-    };
-    // Split the inner area: the footer row is its last row
-    // when a footer renders; the content gets the rest.
-    let has_footer = model.has_footer_row();
-    let (content_rect, footer_rect) = if has_footer && inner.height > 0 {
-        let footer = Rect::new(
-            inner.x,
-            inner.y + inner.height - 1,
-            inner.width,
-            1,
-        );
-        let content = Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
-        (content, Some(footer))
-    } else {
-        (inner, None)
-    };
-    // The AI panel, when open, takes the content area's
-    // bottom rows (still above the footer); the outline
-    // keeps what is above it.
-    let (content_rect, panel_rect) = if model.ai.open && content_rect.height > 2 {
-        let ph = (model.panel_rows() as u16).min(content_rect.height - 1);
-        (
-            Rect::new(
-                content_rect.x,
-                content_rect.y,
-                content_rect.width,
-                content_rect.height - ph,
-            ),
-            Some(Rect::new(
-                content_rect.x,
-                content_rect.y + content_rect.height - ph,
-                content_rect.width,
-                ph,
-            )),
-        )
-    } else {
-        (content_rect, None)
-    };
-    let first = model.first_rendered_index();
-    let end = (first + content_rect.height as usize).min(model.rows.len());
-    let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(first));
-    // View mode only: a row wider than the content gets the
-    // clip marker (see `with_clip_marker`). An edit session
-    // renders its buffer soft-wrapped (Feature 1) and its
-    // other rows as before — no marker while editing.
-    let view_mode = model.edit.is_none();
-    // While a text selection is active in the edit buffer,
-    // the whole-row selection reversal steps aside: the
-    // reversed cells are exactly the selected ones (each
-    // edit row's `Row::reversed` overlay), with the
-    // terminal cursor marking the active end.
-    let text_selection = model
-        .edit
-        .as_ref()
-        .is_some_and(|e| e.has_selection());
-    for (i, row) in model.rows[first..end].iter().enumerate() {
-        let row = if view_mode {
-            with_clip_marker(row, content_rect.width as usize)
-        } else {
-            Cow::Borrowed(row)
-        };
-        lines.push(row_line(
-            &row,
-            first + i == model.selected && !text_selection,
-            &model.theme,
-        ));
-    }
-    // The content's base style carries the theme's overall
-    // background, so padded / empty cells are tinted too.
-    let mut content_style = Style::default();
-    if let Some(bg) = ui.background {
-        content_style = content_style.bg(bg);
-    }
-    frame.render_widget(Paragraph::new(lines).style(content_style), content_rect);
-    if let Some(footer) = footer_rect {
-        let mut footer_style = Style::default();
-        if let Some(bg) = ui.chrome_background {
-            footer_style = footer_style.bg(bg);
-        }
-        let line = model.footer_line(footer.width as usize);
-        frame.render_widget(Paragraph::new(line).style(footer_style), footer);
-    }
-    if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
-        frame.render_widget(Paragraph::new(layout.line.clone()), rect);
-    }
-    // The AI panel renders last among the regions; it
-    // reports the input cursor's position for the
-    // terminal cursor below.
-    let ai_cursor = panel_rect.and_then(|rect| model.render_ai_panel(frame, rect));
-    // The terminal cursor: in the AI panel's input while
-    // the panel is open; in the find bar while that is
-    // open; otherwise, while editing, at the buffer
-    // cursor when that is inside the content rect.
-    if let Some(pos) = ai_cursor {
-        frame.set_cursor_position(pos);
-    } else if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
-        if let Some(col) = layout.cursor_col {
-            frame.set_cursor_position((rect.x.saturating_add(col as u16), rect.y));
-        }
-    } else if let Some((row, col)) = model.cursor_pos {
-        if row >= first && row < end && col < content_rect.width {
-            frame.set_cursor_position((
-                content_rect.x.saturating_add(col),
-                content_rect.y + (row - first) as u16,
-            ));
-        }
-    }
-    // A rendered-text selection is painted over the
-    // finished frame, and its text re-extracted from
-    // the same buffer: the buffer is the ground truth
-    // of what is on screen, so the highlight and the
-    // Ctrl+C copy can never drift apart.
-    if let Some(sel) = model.selection {
-        let region = match sel.region {
-            crate::textsel::SelRegion::Outline => Some(content_rect),
-            crate::textsel::SelRegion::Panel => panel_rect,
-        };
-        if let Some(rect) = region {
-            model.selection_text =
-                crate::textsel::selection_text(frame.buffer_mut(), &sel, rect);
-            crate::textsel::paint_selection(frame.buffer_mut(), &sel, rect);
-        }
-    }
-}
-
 /// What the event drain does after an assistant stream
 /// event: keep going, finish, fetch (the NEED loop), or
 /// dispatch again (the model was told to answer with
@@ -4304,57 +3868,6 @@ fn section_at<'a>(sections: &'a [Section], path: &[usize]) -> Option<&'a Section
         level = &s.children;
     }
     current
-}
-
-/// Word-wrap one source line to `width` cells, preserving
-/// it verbatim when it fits (answer code stays readable);
-/// an overlong line breaks at its last in-width space, or
-/// hard-breaks when there is none.
-fn wrap_line(line: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![line.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut rest = line.to_string();
-    loop {
-        if UnicodeWidthStr::width(rest.as_str()) <= width {
-            out.push(rest);
-            break;
-        }
-        let mut acc = 0usize;
-        let mut last_space: Option<usize> = None;
-        let mut cut = rest.len();
-        for (i, ch) in rest.char_indices() {
-            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if acc + w > width {
-                cut = i;
-                break;
-            }
-            acc += w;
-            if ch == ' ' {
-                last_space = Some(i);
-            }
-        }
-        let (head, tail) = match last_space.filter(|&sp| sp > 0) {
-            Some(sp) => (rest[..sp].to_string(), rest[sp + 1..].to_string()),
-            None => (rest[..cut].to_string(), rest[cut..].to_string()),
-        };
-        out.push(head);
-        if tail.is_empty() {
-            break;
-        }
-        rest = tail;
-    }
-    out
-}
-
-/// Word-wrap a whole text, source line by source line.
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.split('\n') {
-        out.extend(wrap_line(line, width));
-    }
-    out
 }
 
 impl Model {
@@ -6547,7 +6060,7 @@ impl Model {
             }
             match entry {
                 AiEntry::Question(q) => {
-                    for (i, seg) in wrap_text(q, text_w).into_iter().enumerate() {
+                    for (i, seg) in render::wrap_text(q, text_w).into_iter().enumerate() {
                         let prefix = if i == 0 { "› " } else { "  " };
                         out.push((
                             None,
@@ -6566,7 +6079,7 @@ impl Model {
                         Line::from(Span::styled(header.to_string(), thinking_head)),
                     ));
                     if *expanded {
-                        for seg in wrap_text(text, text_w) {
+                        for seg in render::wrap_text(text, text_w) {
                             out.push((
                                 None,
                                 Line::from(Span::styled(format!("  {seg}"), thinking_body)),
@@ -6579,7 +6092,7 @@ impl Model {
                     usage,
                     cancelled,
                 } => {
-                    for seg in wrap_text(text, width.max(1)) {
+                    for seg in render::wrap_text(text, width.max(1)) {
                         out.push((None, Line::from(Span::raw(seg))));
                     }
                     if *cancelled {
@@ -6610,7 +6123,7 @@ impl Model {
                     }
                 }
                 AiEntry::Notice(s) => {
-                    for seg in wrap_text(s, text_w) {
+                    for seg in render::wrap_text(s, text_w) {
                         out.push((
                             None,
                             Line::from(Span::styled(format!("  {seg}"), muted)),
@@ -6646,7 +6159,7 @@ impl Model {
                 }
                 break;
             }
-            let wrapped = wrap_line(&remaining, text_w);
+            let wrapped = render::wrap_line(&remaining, text_w);
             let head = wrapped[0].clone();
             let head_chars = head.chars().count();
             // A space consumed by the wrap does not
@@ -7009,6 +6522,7 @@ impl Model {
 
 
 mod prefs;
+mod render;
 mod terminal;
 pub use terminal::run;
 

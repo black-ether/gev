@@ -8,7 +8,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
-use super::{draw, Model};
+use super::{render::draw, Model};
 
 /// Scroll the whole terminal up by `n` lines (content moves into
 /// the scrollback), to make room for a taller region.
