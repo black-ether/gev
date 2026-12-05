@@ -2,7 +2,7 @@
 
 Press `a` in view mode (structure or comments view) and a
 conversation panel opens at the bottom of the frame: ask
-about the section at the cursor and the model answers in
+about the file you are looking at and the model answers in
 the panel, fetching more of the file itself when what it
 was given is not enough. The AI is a guest in
 the viewer: **with no AI configured, gev behaves exactly
@@ -42,13 +42,15 @@ when no panel choice has been remembered, and
 on top of gev's fixed protocol core (see below). A
 third, `log_dir = "<path>"`, opts into research
 logging (see *Research logging* below). A fourth,
-`context_policy = "folded" | "full"`, chooses what
-the first message of a conversation contains (see
-*What the model is given* below): `"folded"` — the
-default — sends your current folded view; `"full"`
+`context_policy = "view" | "folded" | "full"`,
+chooses what the first message of a conversation
+contains (see *What the model is given* below):
+`"view"` — the default — sends your current folded
+view alone, with no cursor target at all; `"folded"`
+adds the cursor's section as a reference; `"full"`
 keeps the original outline-plus-source assembly as a
 baseline for comparison. An absent or unrecognised
-value means `"folded"`.
+value means `"view"`.
 
 **The Phase-1 flat shape still works.** An `ai.toml`
 with only the old top-level `base_url` / `model` /
@@ -131,8 +133,10 @@ next time the panel opens.
   was sent. A right-click anywhere else does nothing.
 - Type the question in the input line at the panel's
   bottom and press Enter. An empty question asks
-  "Explain this section." — or "Explain these lines."
-  when the target is a selection.
+  "Explain this section." — "Explain these lines."
+  when the target is a selection, and, under the
+  `view` context policy with no selection, "Explain
+  this file."
 - Above the input, a muted **preview line** names
   exactly what a send would carry: the target, its line
   range, the estimated token count (a chars/4 estimate,
@@ -147,6 +151,10 @@ next time the panel opens.
   `folded view · 128 rows · selection · lines 559–601 · 12 of 43 lines attached · ~1.2k tokens → <model> @ openrouter.ai`
   — the attach count is what remains after the lines
   the view already shows are deduplicated away.
+  Under the `view` policy there is no target segment
+  at all without a selection —
+  `folded view · 128 rows · ~1.2k tokens → <model> @ openrouter.ai`;
+  a selection reads exactly as under `folded`.
 - **Soft cap:** a request estimated over ~8,000 tokens
   is not sent on the first Enter — the preview line
   shows the overage and a second Enter sends anyway.
@@ -175,14 +183,23 @@ next time the panel opens.
 
 ## What the model is given
 
-The **cursor is the pointer**. The target is the section
-at the cursor — or, when the cursor sits on uncovered
-root lines, the contiguous gap block around them; in
-the comments view it is the comment section at the
+Whether the cursor means anything depends on the
+**context policy** (below). Under the default,
+`view`, it means nothing: no target is taken from
+the cursor, a click or a cursor move never reaches
+the payload, and without a selection the question
+is treated as concerning the document as a whole.
+Under `folded` and `full`, **the cursor is the
+pointer**: the target is the section at the cursor
+— or, when the cursor sits on uncovered root lines,
+the contiguous gap block around them; in the
+comments view it is the comment section at the
 cursor.
 
-A **text selection in the outline overrides the
-cursor**: asking with one active (press `a`, or
+A **text selection in the outline is the one
+explicit target every policy honours** (under
+`folded` and `full` it overrides the cursor):
+asking with one active (press `a`, or
 right-click inside the selection) makes the selected
 lines the target. The selection is over rendered
 rows, so it is first expanded to **whole source
@@ -218,8 +235,26 @@ What the first message of a conversation contains
 depends on the **context policy** — `context_policy`
 in `ai.toml`, read when the conversation starts.
 
-**`folded` (the default)** — the model is given what
-you are looking at:
+**`view` (the default)** — the model is given what
+you are looking at, and nothing else:
+
+- the **current folded view**, exactly as under
+  `folded` below — every row of the folded document,
+  expanded content expanded, collapsed content
+  collapsed, no separate outline;
+- for a **selection** target, the selection's
+  `Target:` line and its deduplicated source,
+  exactly as under `folded`;
+- your question.
+
+There is no `Target:` line for the cursor, no
+cursor-section reference, and no attached cursor
+source: without a selection, the question concerns
+the document as a whole, and anything the model
+needs beyond the visible rows it fetches with NEED.
+
+**`folded`** — the model is given what
+you are looking at, plus the cursor named:
 
 - the **current folded view** of the active view
   (structure or comments): every row of the folded
@@ -259,11 +294,11 @@ kept unchanged for comparison:
 - the target's full source, in a fenced block;
 - your question.
 
-Under either policy, follow-up questions are sent
+Under any policy, follow-up questions are sent
 bare, with the conversation history carrying the
 context, and the token soft cap applies to the first
 message as assembled (view plus any attached block,
-under `folded`). The whole file's source is never
+under `view` and `folded`). The whole file's source is never
 sent up front — that is what the fetch loop is for.
 
 The system prompt has two layers: your
@@ -272,13 +307,17 @@ protocol core** gev always appends — the context
 format, the marker conventions, the NEED syntax below,
 and the instruction to ask rather than guess. The
 core's context-description paragraph matches the
-policy: under `folded` it tells the model it is
-seeing your current folded view, that collapsed
-sections appear as header lines only and their
-bodies are not in its context, and that it must
-fetch them with NEED before answering about them;
+policy: under `view` it tells the model it is
+seeing your current folded view of the whole file,
+that no target is marked and the question concerns
+the document as a whole unless a selection is
+attached, and that collapsed sections appear as
+header lines only, their bodies not in its context;
+under `folded` it describes the same view with the
+target as a reference the model must fetch before
+answering about it;
 everything else in the core — the NEED syntax, the
-fetch rules — is identical under both policies. The
+fetch rules — is identical under all three policies. The
 core is not editable in v1: editing it away would
 break the fetch loop silently. The system prompt
 stays stable across a conversation (per-request
@@ -346,7 +385,9 @@ writes a session directory
     the token soft cap, the NEED round cap.
   - `turn_start` — the original question, verbatim,
     and the target descriptor (kind — section,
-    selection, or gap — line ranges, breadcrumb).
+    selection, gap, or document; a `view`-policy ask
+    with no selection is a document ask, with no
+    ranges and no breadcrumb).
   - `request_start` — provider, model, and a payload
     reference for the complete outbound request body,
     with its byte length and SHA-256.
@@ -411,9 +452,10 @@ panel, or gev's exit.
 
 - What is sent, per conversation: the system prompt,
   your questions, and the context the policy selects —
-  under `folded`, your current folded view plus a
-  reference to the target (and any selected lines the
-  view does not show); under `full`, the file's
+  under `view`, your current folded view alone (plus
+  any selected lines the view does not show); under
+  `folded`, the view plus a reference to the target;
+  under `full`, the file's
   outline and the target section's source — plus any
   chunks the model fetches through the NEED loop. All
   of it goes to the `base_url` in `ai.toml`, and
