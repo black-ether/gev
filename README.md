@@ -105,6 +105,14 @@ inlined under the section it belongs to.
 rrg find 'fn detect' src/detect.rs
 ```
 
+**Comments** — append the comment outline (Module B section
+candidates, nested by gev's combined rule) as a separate `comments:`
+section after the structural outline.
+
+```sh
+rrg --comments src/detect.rs
+```
+
 JSON output, a tree rendering, token budgets, comment handling and
 tier selection are covered in the
 [technical reference](docs/TECHNICAL.md).

@@ -12,6 +12,7 @@
 
 pub mod comments;
 pub mod common;
+pub mod nest;
 pub mod stats;
 
 pub use comments::{
@@ -19,4 +20,5 @@ pub use comments::{
     CommentRole, LineClassification, LineKind, SectionCandidate,
 };
 pub use common::{LineRange, SourceInput, SourceLine};
+pub use nest::nest;
 pub use stats::{comment_statistics, extract_comment_statistics, CommentDistribution, CommentStatistics};

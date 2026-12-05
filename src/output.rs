@@ -505,6 +505,42 @@ fn render_sections(
     }
 }
 
+/// The delimiter line for the appended comment section
+/// (`--comments`): the comment outline is a separate section
+/// after the structural outline, never interleaved into it.
+pub const COMMENTS_DELIMITER: &str = "comments:";
+
+/// Render the appended comment section as text: the `comments:`
+/// delimiter followed by the comment sections in the numbered
+/// idiom (range column padded to the widest comment range, depth
+/// indent after the `|`), at the given depth. Always ends with a
+/// trailing newline; an empty section is just the delimiter line.
+/// Reuses `render_sections` (no inline lines, no source lines):
+/// comment sections carry no attached comment and no docstring
+/// body, so no suffix or body rows are emitted.
+pub fn render_comments_text(
+    sections: &[Section],
+    depth: usize,
+    sig_len: usize,
+    comment_len: usize,
+) -> String {
+    let mut out = String::new();
+    out.push_str(COMMENTS_DELIMITER);
+    out.push('\n');
+    if depth == 0 || sections.is_empty() {
+        return out;
+    }
+    let opts = RenderOpts {
+        depth,
+        sig_len,
+        comment_len,
+        max_tokens: None,
+        show_comments: false,
+    };
+    render_sections(sections, 1, depth, &opts, None, None, &mut out);
+    out
+}
+
 /// Render one file's outline as text, reducing depth automatically
 /// when `--max-tokens` would otherwise be exceeded. The reduction
 /// note (`# depth reduced 3 -> 1 to fit 800 tokens`) is the first
@@ -636,12 +672,17 @@ fn section_json(s: &Section) -> Value {
 /// the requested depth covers it), and stats. Descriptions and
 /// comments are full (untruncated) here — machines truncate.
 /// `depth_note` is `Some("reduced 3 -> 1 to fit 800 tokens")` when
-/// max-tokens reduction applied.
+/// max-tokens reduction applied. `comments` is `Some` when the
+/// `--comments` flag is on: the comment sections (same Section
+/// shape, kind `comment`, pruned to `depth_used`) are carried in a
+/// `comments` field; `None` leaves the field out entirely, so
+/// output without the flag is byte-identical.
 pub fn render_outline_json(
     outline: &FileOutline,
     depth_used: usize,
     depth_requested: usize,
     depth_note: Option<String>,
+    comments: Option<&[Section]>,
 ) -> String {
     let mut obj = json!({
         "path": outline.path,
@@ -657,6 +698,14 @@ pub fn render_outline_json(
             .collect::<Vec<_>>(),
         "stats": outline.stats,
     });
+    if let Some(comment_sections) = comments {
+        obj["comments"] = Value::Array(
+            prune_for_json(comment_sections, depth_used)
+                .iter()
+                .map(section_json)
+                .collect(),
+        );
+    }
     // Degraded-parsing visibility (Check 3): the producing tier
     // is in `tier`; a fallback reason, an unknown language, and
     // the `degraded` flag say whether the structure may be
@@ -786,7 +835,7 @@ mod tests {
     #[test]
     fn json_round_trips_and_carries_tier() {
         let o = sample_outline();
-        let s = render_outline_json(&o, 3, 3, None);
+        let s = render_outline_json(&o, 3, 3, None, None);
         let v: Value = serde_json::from_str(&s).expect("valid JSON");
         assert_eq!(v["path"], "src/main.rs");
         assert_eq!(v["tier"], "generic");
@@ -825,7 +874,7 @@ mod tests {
         fallback_reason: None,
         lang_unknown: false,
         };
-        let s = render_outline_json(&o, 1, 1, None);
+        let s = render_outline_json(&o, 1, 1, None, None);
         let v: Value = serde_json::from_str(&s).expect("valid JSON");
         assert_eq!(v["sections"][0]["kind"], "code");
         let members = v["sections"][0]["members"].as_array().expect("members array");
@@ -952,13 +1001,64 @@ mod tests {
             fallback_reason: None,
             lang_unknown: false,
         };
-        let s = render_outline_json(&outline, 3, 3, None);
+        let s = render_outline_json(&outline, 3, 3, None, None);
         let v: Value = serde_json::from_str(&s).expect("valid JSON");
         let class = &v["sections"][0];
         assert_eq!(class["description"], "class Item:");
         assert_eq!(class["comment"], "A line item.");
         assert!(class.get("comment_origin").is_none());
         assert!(class.get("comment_lines").is_none());
+    }
+
+    #[test]
+    fn comments_text_renders_delimiter_and_rows() {
+        // The appended comment section: `comments:` delimiter,
+        // then the comment sections in the numbered idiom, range
+        // column padded to the widest comment range.
+        let sections = vec![
+            Section::new("comment", "1. Alpha", 1, 4),
+            Section::new("comment", "2. Gamma", 5, 6),
+        ];
+        let text = render_comments_text(&sections, 1, 100, 80);
+        assert!(text.starts_with("comments:\n"), "{text}");
+        assert!(text.contains("L1-4 | 1. Alpha"), "{text}");
+        assert!(text.contains("L5-6 | 2. Gamma"), "{text}");
+        // Nested children render indented at depth 2, hidden at 1.
+        let mut parent = Section::new("comment", "1. Alpha", 1, 4);
+        parent.children = vec![Section::new("comment", "1.1 Beta", 3, 4)];
+        let text = render_comments_text(&[parent], 1, 100, 80);
+        assert!(!text.contains("1.1 Beta"), "{text}");
+        let mut parent = Section::new("comment", "1. Alpha", 1, 4);
+        parent.children = vec![Section::new("comment", "1.1 Beta", 3, 4)];
+        let text = render_comments_text(&[parent], 2, 100, 80);
+        assert!(text.contains("L3-4 |   1.1 Beta"), "{text}");
+    }
+
+    #[test]
+    fn comments_text_empty_or_depth_zero_is_delimiter_only() {
+        assert_eq!(render_comments_text(&[], 1, 100, 80), "comments:\n");
+        let sections = vec![Section::new("comment", "Alpha", 1, 2)];
+        assert_eq!(render_comments_text(&sections, 0, 100, 80), "comments:\n");
+    }
+
+    #[test]
+    fn json_comments_field_present_only_when_asked() {
+        let o = sample_outline();
+        let sections = vec![Section::new("comment", "Alpha", 1, 2)];
+        // With comments: the field carries Section-shaped objects.
+        let s = render_outline_json(&o, 1, 1, None, Some(&sections));
+        let v: Value = serde_json::from_str(&s).expect("valid JSON");
+        let comments = v["comments"].as_array().expect("comments array");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0]["kind"], "comment");
+        assert_eq!(comments[0]["description"], "Alpha");
+        assert_eq!(comments[0]["start_line"], 1);
+        assert_eq!(comments[0]["end_line"], 2);
+        assert_eq!(comments[0]["children"], Value::Array(vec![]));
+        // Without comments: no field at all (byte-identical output).
+        let s = render_outline_json(&o, 1, 1, None, None);
+        let v: Value = serde_json::from_str(&s).expect("valid JSON");
+        assert!(v.get("comments").is_none());
     }
 
     #[test]

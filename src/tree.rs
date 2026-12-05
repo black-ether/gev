@@ -111,6 +111,70 @@ pub(crate) fn render_outline_tree(outline: &FileOutline, lines: &[String], opts:
     RenderedText { text, depth_used, reduced: None }
 }
 
+/// Render comment sections as a simple tree (for `--tree` with
+/// `--comments`): the `comments:` delimiter, then each section as
+/// a branch line with the title label-first and the range
+/// right-aligned — the tree renderer's visual language, but
+/// without statement expansion or `#region` grouping (a comment
+/// section's range is code, not statements to expand, and its
+/// nesting already comes from the combined rule). Always ends
+/// with a trailing newline; an empty section is just the
+/// delimiter line.
+pub fn render_comments_tree(sections: &[Section], depth: usize, sig_len: usize) -> String {
+    let mut out = String::new();
+    out.push_str(crate::output::COMMENTS_DELIMITER);
+    out.push('\n');
+    if depth == 0 || sections.is_empty() {
+        return out;
+    }
+    struct Row {
+        prefix: String,
+        label: String,
+        range: String,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    // (section, depth, prefix, is_last), iterative so a deep
+    // comment tree cannot overflow the call stack.
+    let mut stack: Vec<(&Section, usize, String, bool)> = Vec::new();
+    for (i, s) in sections.iter().enumerate().rev() {
+        stack.push((s, 1, String::new(), i + 1 == sections.len()));
+    }
+    while let Some((s, d, prefix, is_last)) = stack.pop() {
+        if d > depth {
+            continue;
+        }
+        let branch = if is_last { "└── " } else { "├── " };
+        rows.push(Row {
+            prefix: format!("{prefix}{branch}"),
+            label: truncate(&s.description, sig_len),
+            range: range_str(s.start_line, s.end_line),
+        });
+        let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+        let n = s.children.len();
+        for (i, c) in s.children.iter().enumerate().rev() {
+            stack.push((c, d + 1, child_prefix.clone(), i + 1 == n));
+        }
+    }
+    // Column for the range on label-first lines: widest
+    // (prefix + label), capped, at least 2 spaces before the range.
+    let title_col = rows
+        .iter()
+        .map(|r| r.prefix.chars().count() + r.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(TITLE_COL_CAP);
+    for row in rows {
+        let used = row.prefix.chars().count() + row.label.chars().count();
+        let pad = if used >= title_col { 2 } else { title_col - used + 2 };
+        out.push_str(&row.prefix);
+        out.push_str(&row.label);
+        out.push_str(&" ".repeat(pad));
+        out.push_str(&row.range);
+        out.push('\n');
+    }
+    out
+}
+
 fn render_tree_at_depth(outline: &FileOutline, lines: &[String], depth: usize, opts: &RenderOpts, inline: Option<&InlineMap>) -> String {
     let mut out = String::new();
     out.push_str(&file_title(outline, lines, opts.show_comments));
@@ -2366,5 +2430,28 @@ mod tests {
         assert!(!rhs_mentions("max(y, z)", "x"));
         assert!(rhs_mentions("max(x)", "x"));
         assert!(rhs_mentions("x + 1", "x"));
+    }
+
+    #[test]
+    fn comments_tree_renders_simple_branch_tree() {
+        // The comment section in `--tree` mode: the delimiter,
+        // then branch lines label-first with the range
+        // right-aligned — no statement expansion, no grouping.
+        let mut parent = Section::new("comment", "1. Alpha", 1, 4);
+        parent.children = vec![Section::new("comment", "1.1 Beta", 3, 4)];
+        let sections = vec![parent, Section::new("comment", "2. Gamma", 5, 6)];
+        let text = render_comments_tree(&sections, 2, 100);
+        assert!(text.starts_with("comments:\n"), "{text}");
+        assert!(text.contains("├── 1. Alpha"), "{text}");
+        assert!(text.contains("│   └── 1.1 Beta"), "{text}");
+        assert!(text.contains("└── 2. Gamma"), "{text}");
+        assert!(text.contains("L1-4"), "{text}");
+        assert!(text.contains("L3-4"), "{text}");
+        // Depth 1 hides the child.
+        let text = render_comments_tree(&sections, 1, 100);
+        assert!(!text.contains("1.1 Beta"), "{text}");
+        // Empty / depth 0 is the delimiter only.
+        assert_eq!(render_comments_tree(&[], 2, 100), "comments:\n");
+        assert_eq!(render_comments_tree(&sections, 0, 100), "comments:\n");
     }
 }

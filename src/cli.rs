@@ -31,8 +31,8 @@ use rayon::prelude::*;
 use crate::detect::{detect_with_content, from_name, Detected, LangKind};
 use crate::model::{FileOutline, Section, Stats, Tier};
 use crate::output::{
-    render_outline_json, render_outline_text_with_source, render_stats_line, render_stats_total,
-    RenderOpts,
+    render_comments_text, render_outline_json, render_outline_text_with_source, render_stats_line,
+    render_stats_total, RenderOpts,
 };
 use crate::rules::{fnv1a_hex, normalize_lines};
 use crate::tier3::{outline_generic, Tier3Options};
@@ -117,6 +117,20 @@ pub struct OutlineOpts {
     /// Force a language (e.g. `rust`, `python`) instead of detecting it.
     #[arg(long, value_name = "NAME", global = true)]
     pub lang: Option<String>,
+
+    /// Append the comment outline as a separate `comments:`
+    /// section after the structural outline: Module B section
+    /// candidates (first-sentence titles), nested by gev's
+    /// combined rule (physical depth, indent, numbered labels),
+    /// at the same `-d` depth as the structural outline.
+    /// Markdown files use their heading outline for the comment
+    /// section; languages with no comment profile get an empty
+    /// comment section and a stderr notice. No comment
+    /// percentages or counts are printed; unassociated code is
+    /// never shown. The structural outline is unchanged when
+    /// the flag is off.
+    #[arg(long)]
+    pub comments: bool,
 
     /// Print per-file statistics to stderr.
     #[arg(long)]
@@ -590,6 +604,59 @@ pub fn outline_file(
 }
 
 // ---------------------------------------------------------------------
+// Comment outline (`--comments`).
+// ---------------------------------------------------------------------
+
+/// Build the appended comment section for one outlined file:
+/// Module B section candidates nested by the combined rule
+/// (`crate::extract::nest`) over the file's structural outline.
+/// Markdown files use their heading outline instead (Module B has
+/// no Markdown profile). Returns the comment sections plus an
+/// optional stderr notice for languages with no comment profile.
+/// Unassociated code is never shown: the section prints comments
+/// only. The caller joins the normalized source lines to rebuild
+/// the content (as gev does) — the extractor normalizes with the
+/// same splitter, so the line coordinates match.
+fn comment_sections(outline: &FileOutline, lines: &[String]) -> (Vec<Section>, Option<String>) {
+    if outline.lang == "markdown" {
+        return (markdown_comment_sections(&outline.sections), None);
+    }
+    let content = lines.join("\n");
+    let input = crate::extract::SourceInput::new(&content)
+        .with_language(&outline.lang)
+        .with_path(std::path::Path::new(&outline.path));
+    let extraction = crate::extract::extract_comments(input);
+    if !extraction.supported {
+        return (
+            Vec::new(),
+            Some(format!(
+                "comments: no comment profile for {} — not supported yet",
+                outline.lang
+            )),
+        );
+    }
+    (crate::extract::nest(&extraction, &outline.sections), None)
+}
+
+/// Comment sections for a Markdown file: the structural outline's
+/// heading sections, re-kindled as `comment` sections (Module B
+/// has no Markdown profile; the Markdown engine is the heading
+/// outline). Non-heading children (intro prose leaves) are dropped,
+/// so the section shows headings only, nested as the outline nests
+/// them.
+fn markdown_comment_sections(sections: &[Section]) -> Vec<Section> {
+    sections
+        .iter()
+        .filter(|s| s.kind == "heading")
+        .map(|s| {
+            let mut c = Section::new("comment", &s.description, s.start_line, s.end_line);
+            c.children = markdown_comment_sections(&s.children);
+            c
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------
 // Directory walking.
 // ---------------------------------------------------------------------
 
@@ -721,21 +788,58 @@ fn run_outline(args: Cli) -> ExitCode {
                     }
                 }
                 outlined.push(o);
+                // The appended comment section (`--comments`):
+                // computed per file from the same normalized
+                // lines, nested over this file's structural
+                // outline. An unsupported-language notice joins
+                // the deduped notes on stderr.
+                let comment_sections = if opts.comments {
+                    let (sections, notice) = comment_sections(o, lines);
+                    if let Some(n) = notice {
+                        if !notes.contains(&n) {
+                            notes.push(n);
+                        }
+                    }
+                    Some(sections)
+                } else {
+                    None
+                };
                 if opts.json {
                     let rendered = render_outline_text_with_source(o, &render_opts, Some(lines));
                     let note = rendered.reduced.map(|(from, to)| {
                         format!("reduced {from} -> {to} to fit {} tokens", opts.max_tokens.unwrap_or(0))
                     });
-                    stdout_text.push_str(&render_outline_json(o, rendered.depth_used, render_opts.depth, note));
+                    stdout_text.push_str(&render_outline_json(
+                        o,
+                        rendered.depth_used,
+                        render_opts.depth,
+                        note,
+                        comment_sections.as_deref(),
+                    ));
                     stdout_text.push('\n');
                 } else if opts.tree {
                     // Tree mode is the ID-free reading view; --json
                     // wins over it (see the --tree help text).
                     let rendered = crate::tree::render_outline_tree(o, lines, &render_opts, None);
                     stdout_text.push_str(&rendered.text);
+                    if let Some(sections) = &comment_sections {
+                        stdout_text.push_str(&crate::tree::render_comments_tree(
+                            sections,
+                            rendered.depth_used,
+                            opts.sig_len,
+                        ));
+                    }
                 } else {
                     let rendered = render_outline_text_with_source(o, &render_opts, Some(lines));
                     stdout_text.push_str(&rendered.text);
+                    if let Some(sections) = &comment_sections {
+                        stdout_text.push_str(&render_comments_text(
+                            sections,
+                            rendered.depth_used,
+                            opts.sig_len,
+                            opts.comment_len,
+                        ));
+                    }
                 }
             }
             OutlineOutcome::Skipped(notice) => {
@@ -1218,5 +1322,69 @@ mod tests {
              &crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone()),
         );
         assert_eq!(o.tier, Tier::Profile);
+    }
+
+    // ---- `--comments` ----
+
+    fn comments_for(path: &str, text: &str, lang: &str) -> (Vec<Section>, Option<String>) {
+        let profiles = crate::tier2::LazyProfiles::preloaded(crate::tier2::embedded_profiles().clone());
+        let (o, _, lines) = outline_loaded(path, text.as_bytes(), text, &outline_opts(TierOpt::Auto, lang), &profiles);
+        comment_sections(&o, &lines)
+    }
+
+    #[test]
+    fn comments_numbered_labels_nest() {
+        // The combined rule nests `1.1` under `1.` and closes
+        // both at `2.`, whatever the raw indents say.
+        let text = "# 1. Alpha\nx = 1\n# 1.1 Beta\ny = 2\n# 2. Gamma\nz = 3\n";
+        let (sections, notice) = comments_for("a.py", text, "python");
+        assert!(notice.is_none());
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].description, "1. Alpha");
+        assert_eq!(sections[0].kind, "comment");
+        assert_eq!(sections[0].children.len(), 1);
+        assert_eq!(sections[0].children[0].description, "1.1 Beta");
+        assert_eq!(sections[1].description, "2. Gamma");
+        assert!(sections[1].children.is_empty());
+    }
+
+    #[test]
+    fn comments_unsupported_language_notice_and_empty_section() {
+        let (sections, notice) = comments_for("a.json", "{\"a\": 1}\n", "json");
+        assert!(sections.is_empty());
+        let notice = notice.expect("unsupported notice");
+        assert!(notice.contains("json"), "{notice}");
+        assert!(notice.contains("not supported yet"), "{notice}");
+    }
+
+    #[test]
+    fn comments_markdown_uses_headings_not_module_b() {
+        // Markdown routes to the heading outline: no notice, and
+        // the comment sections are the headings (kind `comment`),
+        // nested as the outline nests them; prose leaves are gone.
+        let text = "# Title\n\nintro text\n\n## Sub one\n\nbody one\n\n## Sub two\n\nbody two\n";
+        let (sections, notice) = comments_for("a.md", text, "markdown");
+        assert!(notice.is_none());
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].description, "Title");
+        assert_eq!(sections[0].kind, "comment");
+        let subs: Vec<&str> = sections[0]
+            .children
+            .iter()
+            .map(|s| s.description.as_str())
+            .collect();
+        assert_eq!(subs, ["Sub one", "Sub two"]);
+        assert!(sections[0].children.iter().all(|s| s.kind == "comment"));
+    }
+
+    #[test]
+    fn comments_python_docstring_is_not_a_candidate() {
+        // A module docstring is a string literal, not a comment:
+        // it produces no candidate; only real `#` comments do.
+        let text = "\"\"\"Module docs.\n\nMore docs.\n\"\"\"\n# Real section\nx = 1\n";
+        let (sections, notice) = comments_for("a.py", text, "python");
+        assert!(notice.is_none());
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].description, "Real section");
     }
 }

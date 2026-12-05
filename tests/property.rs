@@ -192,7 +192,7 @@ proptest! {
         let text = rrg::output::render_outline_text(&outline, &render_opts);
         assert!(text.text.contains("fuzz.txt"), "render lost the header: {:?}", text.text);
         // JSON renders and parses back.
-        let json = rrg::output::render_outline_json(&outline, 3, 3, None);
+        let json = rrg::output::render_outline_json(&outline, 3, 3, None, None);
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(v["path"], "fuzz.txt");
     }

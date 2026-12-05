@@ -950,3 +950,164 @@ fn line_depth_two_interleaves_code_with_children() {
     let next = out.find("def next_token").unwrap();
     assert!(init < marker && marker < next, "{out}");
 }
+
+// ---------------------------------------------------------------------
+// `--comments`
+// ---------------------------------------------------------------------
+
+const COMMENTS_PY: &str = "# 1. Alpha\nx = 1\n# 1.1 Beta\ny = 2\n# 2. Gamma\nz = 3\n";
+
+/// The comment section of `out`: everything from the `comments:`
+/// delimiter to the end.
+fn comment_section(out: &str) -> &str {
+    let pos = out.find("comments:\n").expect("comments delimiter");
+    &out[pos + "comments:\n".len()..]
+}
+
+#[test]
+fn comments_flag_appends_comment_section_after_structure() {
+    let d = TempDir::new("comments-append");
+    let f = d.write("a.py", COMMENTS_PY);
+    let o = run(&["--comments", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    // Structural outline first (the assignments), then the
+    // delimiter, then the comment rows — roots only at depth 1.
+    let struct_part = &out[..out.find("comments:\n").unwrap()];
+    assert!(struct_part.contains("x = 1"), "{out}");
+    let comments = comment_section(&out);
+    assert!(comments.contains("L1-4 | 1. Alpha"), "{out}");
+    assert!(comments.contains("L5-6 | 2. Gamma"), "{out}");
+    assert!(!comments.contains("1.1 Beta"), "{out}");
+    // Depth 2 shows the nested child, indented.
+    let o = run(&["--comments", "-d", "2", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(comment_section(&stdout(&o)).contains("L3-4 |   1.1 Beta"), "{}", stdout(&o));
+}
+
+#[test]
+fn comments_flag_off_has_no_comment_section() {
+    let d = TempDir::new("comments-off");
+    let f = d.write("a.py", COMMENTS_PY);
+    let o = run(&[f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!stdout(&o).contains("comments:"), "{}", stdout(&o));
+}
+
+#[test]
+fn comments_json_carries_comment_sections_and_absent_when_off() {
+    let d = TempDir::new("comments-json");
+    let f = d.write("a.py", COMMENTS_PY);
+    let o = run(&["--comments", "--json", "-d", "2", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout(&o)).expect("valid JSON");
+    let comments = v["comments"].as_array().expect("comments array");
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["kind"], "comment");
+    assert_eq!(comments[0]["description"], "1. Alpha");
+    assert_eq!(comments[0]["start_line"], 1);
+    assert_eq!(comments[0]["children"][0]["description"], "1.1 Beta");
+    assert_eq!(comments[1]["description"], "2. Gamma");
+    // No stats block for comments, and no `comments` field at all
+    // when the flag is off.
+    assert!(v.get("stats").is_some(), "structural stats stay");
+    let o = run(&["--json", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout(&o)).expect("valid JSON");
+    assert!(v.get("comments").is_none(), "{}", stdout(&o));
+}
+
+#[test]
+fn comments_unsupported_language_notice_exit_0() {
+    let d = TempDir::new("comments-unsupported");
+    let f = d.write("a.json", "{\"a\": 1}\n");
+    let o = run(&["--comments", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    // Empty comment section (delimiter only), structural outline
+    // intact, and the notice on stderr.
+    assert!(out.contains("comments:\n"), "{out}");
+    assert!(comment_section(&out).trim().is_empty(), "{out}");
+    assert!(out.contains("{\"a\": 1}"), "{out}");
+    assert!(
+        stderr(&o).contains("comments: no comment profile for json — not supported yet"),
+        "stderr: {}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn comments_multiple_files_each_get_a_section() {
+    let d = TempDir::new("comments-multi");
+    let a = d.write("a.py", COMMENTS_PY);
+    let b = d.write("b.py", "# Solo\nx = 1\n");
+    let o = run(&["--comments", a.to_str().unwrap(), b.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert_eq!(out.matches("comments:\n").count(), 2, "{out}");
+    assert!(out.contains("1. Alpha"), "{out}");
+    assert!(out.contains("Solo"), "{out}");
+}
+
+#[test]
+fn comments_tree_mode_renders_comment_tree() {
+    let d = TempDir::new("comments-tree");
+    let f = d.write("a.py", COMMENTS_PY);
+    let o = run(&["--comments", "--tree", "-d", "2", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let comments = comment_section(&out);
+    assert!(comments.contains("├── 1. Alpha"), "{out}");
+    assert!(comments.contains("│   └── 1.1 Beta"), "{out}");
+    assert!(comments.contains("└── 2. Gamma"), "{out}");
+    // The structural tree stays a tree (no numbered rows).
+    let struct_part = &out[..out.find("comments:\n").unwrap()];
+    assert!(!struct_part.contains("L1-2 |"), "{out}");
+}
+
+#[test]
+fn comments_markdown_uses_headings() {
+    let d = TempDir::new("comments-md");
+    let f = d.write(
+        "a.md",
+        "# Title\n\nintro text\n\n## Sub one\n\nbody one\n\n## Sub two\n\nbody two\n",
+    );
+    let o = run(&["--comments", "-d", "2", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stderr(&o).is_empty(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    let comments = comment_section(&out);
+    assert!(comments.contains("Title"), "{out}");
+    assert!(comments.contains("Sub one"), "{out}");
+    assert!(comments.contains("Sub two"), "{out}");
+    // Prose leaves are not comment sections.
+    assert!(!comments.contains("intro text"), "{out}");
+}
+
+#[test]
+fn comments_empty_and_comment_only_files() {
+    let d = TempDir::new("comments-edge");
+    let empty = d.write("empty.py", "");
+    let o = run(&["--comments", empty.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("comments:\n"), "{}", stdout(&o));
+    let only = d.write("only.py", "# Just a comment\n");
+    let o = run(&["--comments", only.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(comment_section(&stdout(&o)).contains("Just a comment"), "{}", stdout(&o));
+}
+
+#[test]
+fn comments_crlf_file_keeps_line_numbers() {
+    let d = TempDir::new("comments-crlf");
+    let f = d.write_bytes("a.py", b"# First\r\nx = 1\r\n# Second\r\ny = 2\r\n");
+    let o = run(&["--comments", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let comments = comment_section(&out);
+    assert!(comments.contains("L1-2 | First"), "{out}");
+    assert!(comments.contains("L3-4 | Second"), "{out}");
+}

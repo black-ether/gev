@@ -59,6 +59,7 @@ rrg find [OPTIONS] <PATTERN> <PATH>  # search for a regex
 ./target/release/rrg a.py b.rs --json                # one JSON object per file
 ./target/release/rrg --tree fixtures/powershell/sample.ps1   # tree view
 ./target/release/rrg --show-comments --standalone-comments fixtures/rust/sample.rs  # comments as sections, not annotations
+./target/release/rrg --comments fixtures/powershell/sample.ps1  # structural outline + appended comment outline
 ./target/release/rrg --stats a.py b.py               # coverage stats on stderr
 ./target/release/rrg --max-tokens 800 a.py           # auto-reduce depth to fit
 ./target/release/rrg --tier generic --lang rust a.txt
@@ -115,6 +116,30 @@ existed. One consequence to be aware of: consecutive one-line
 flag on they stay separate, so a file with many lone comments grows
 more top-level sections (e.g. `src/cli.rs` 30 → 48 sections,
 `pp.ps1` 27 → 36).
+
+`--comments` appends the *comment outline* as a separate `comments:`
+section after the structural outline, instead of replacing it. The
+comment outline is Module B's section candidates (a titled comment
+block plus the code it introduces; titles are the first sentence,
+capped at 80 chars), nested by the combined rule shared with gev's
+comments view (`src/extract/nest.rs`: physical depth dominates,
+indent breaks ties within one container, numbered labels like `1.`
+/ `1.2` override indent). Each file gets its own `comments:` section
+(the flag composes with multiple files and directory walks), at the
+same `-d` depth as the structural outline. In `--tree` mode the
+comment section renders as a simple branch tree (no statement
+expansion, no `#region` grouping); in `--json` mode each file's
+object gains a `comments` field of Section-shaped objects (kind
+`comment`, range, title, children). No comment percentages or counts
+are printed, and unassociated code is never shown — the section
+prints comments only. Markdown files use their heading outline for
+the comment section (Module B has no Markdown profile); languages
+with no comment profile get an empty comment section and a stderr
+notice (`comments: no comment profile for <lang> — not supported
+yet`), and the run still exits 0. `--max-tokens` depth reduction
+applies to the structural outline only; the comment section renders
+at the resulting depth. With the flag off, output is byte-identical
+to before the flag existed.
 
 Options: `--sig-len N` (default 100), `--comment-len N` (default 80)
 — truncation in Unicode scalar values, `…` appended. `--max-tokens N`
