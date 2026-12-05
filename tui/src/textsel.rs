@@ -145,7 +145,11 @@ mod tests {
     }
 
     fn sel(region: SelRegion, anchor: (u16, u16), end: (u16, u16)) -> TextSelection {
-        TextSelection { region, anchor, end }
+        TextSelection {
+            region,
+            anchor,
+            end,
+        }
     }
 
     #[test]
@@ -176,16 +180,10 @@ mod tests {
         let region = Rect::new(0, 0, 12, 3);
         // A forward drag across parts of three rows.
         let s = sel(SelRegion::Outline, (2, 0), (4, 2));
-        assert_eq!(
-            selection_text(&buf, &s, region),
-            "pha one\nbeta two\ngamma"
-        );
+        assert_eq!(selection_text(&buf, &s, region), "pha one\nbeta two\ngamma");
         // The same span dragged backwards reads the same.
         let s = sel(SelRegion::Outline, (4, 2), (2, 0));
-        assert_eq!(
-            selection_text(&buf, &s, region),
-            "pha one\nbeta two\ngamma"
-        );
+        assert_eq!(selection_text(&buf, &s, region), "pha one\nbeta two\ngamma");
         // A single-row span trims the padding after it.
         let s = sel(SelRegion::Outline, (0, 1), (11, 1));
         assert_eq!(selection_text(&buf, &s, region), "beta two");
