@@ -112,13 +112,15 @@ impl BorderStyle {
 
 /// The footer hints' ids, the names a `[ui.hint_labels]`
 /// table renames labels by. View mode shows `fold`,
-/// `edit`, `save`, `compact`, `theme`, `quit`; edit mode
-/// shows `save`, `discard`, `copy`, `cut` (`save` is the
-/// same hint in both). The footer builds its badges from
-/// these ids (see `app`); an id not in this list is not a
-/// hint, and a `hint_labels` entry naming one is ignored.
-pub const HINT_IDS: [&str; 10] = [
-    "fold", "edit", "save", "compact", "comments", "theme", "quit", "discard", "copy", "cut",
+/// `edit`, `save`, `compact`, `comments`, `theme`,
+/// `find`, `quit`; edit mode shows `save`, `discard`,
+/// `copy`, `cut` (`save` is the same hint in both). The
+/// footer builds its badges from these ids (see `app`);
+/// an id not in this list is not a hint, and a
+/// `hint_labels` entry naming one is ignored.
+pub const HINT_IDS: [&str; 11] = [
+    "fold", "edit", "save", "compact", "comments", "theme", "find", "quit", "discard", "copy",
+    "cut",
 ];
 
 /// The resolved `[ui]` chrome settings.
@@ -151,6 +153,17 @@ pub struct UiTheme {
     /// still shows). No pairs = every hint keeps its
     /// built-in label.
     pub hint_labels: Vec<(String, String)>,
+    /// Style for a find match's cells (see `crate::find`),
+    /// patched over the cell's own style — the same
+    /// composition as `hint_key`. The built-in default is
+    /// black on yellow, the conventional find highlight,
+    /// legible on every preset's background.
+    pub search_match: Style,
+    /// Style for the CURRENT find match's cells: the
+    /// stronger partner of `search_match` (black on
+    /// orange by default), so the match the viewer last
+    /// jumped to stands out from the rest.
+    pub search_current: Style,
 }
 
 impl UiTheme {
@@ -177,6 +190,12 @@ impl Default for UiTheme {
             hint_key: Style::default(),
             hint_label: Style::default(),
             hint_labels: Vec::new(),
+            search_match: Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow),
+            search_current: Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(0xff, 0xa5, 0x00)),
         }
     }
 }
@@ -765,6 +784,8 @@ accent = "light-blue"
 background = "default"
 chrome_background = "default"
 footer_hints = true
+search_match = { color = "black", background = "yellow" }
+search_current = { color = "black", background = "#ffa500" }
 # hint_key = { color = "black", bold = true }
 # hint_label = "black"
 # [ui.hint_labels]
@@ -799,6 +820,16 @@ footer_hints = true
 #     "default" for the terminal's own background
 #   footer_hints = true | false — show the hint badges
 #     in the footer row
+#   search_match, search_current = styles for the find
+#     feature's matches: an ordinary match, and the
+#     current one (the match the viewer last jumped
+#     to). Each takes the same forms as a [highlight]
+#     entry — a colour on its own, or a { color, bold,
+#     italic, background } table — and is painted over
+#     the matched cells' own style, overriding only
+#     the fields it sets. Examples:
+#       search_match = { color = "black", background = "yellow" }
+#       search_current = { color = "black", background = "#ffa500" }
 #   hint_key, hint_label = a style for the two segments
 #     of every footer hint badge: the key segment
 #     (e.g. "Ctrl+S") and the label segment (e.g.
@@ -814,9 +845,10 @@ footer_hints = true
 #     label text, one entry per hint:
 #       [ui.hint_labels]
 #       quit = "exit"
-#     Hint ids: fold, edit, save, compact, theme, quit
-#     (view mode); save, discard, copy, cut (edit
-#     mode). An empty string ("") hides that hint's
+#     Hint ids: fold, edit, save, compact, comments,
+#     theme, find, quit (view mode); save, discard,
+#     copy, cut (edit mode). An empty string ("")
+#     hides that hint's
 #     label — the key still shows. The keys themselves
 #     always name the real bindings; only the label
 #     text changes.
@@ -959,6 +991,22 @@ fn parse_ui(table: &toml::value::Table) -> UiTheme {
             "hint_label" => {
                 if let Some(style) = parse_entry(value) {
                     ui.hint_label = style;
+                }
+            }
+            // The find styles take the same entry grammar;
+            // unlike the badge segments they REPLACE the
+            // default wholesale (there is no "no override"
+            // state — a search always renders somehow), so
+            // a parsed entry becomes the style, and a
+            // malformed one keeps the built-in default.
+            "search_match" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.search_match = style;
+                }
+            }
+            "search_current" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.search_current = style;
                 }
             }
             // The label renames: a table of hint id ->
@@ -1922,6 +1970,45 @@ mod tests {
             ]
         );
         assert_eq!(set.active_theme(), Theme::built_in());
+    }
+
+    #[test]
+    fn ui_search_styles_default_parse_and_fall_back() {
+        // The built-in defaults: black on yellow for a
+        // match, black on orange for the current one.
+        let ui = UiTheme::default();
+        assert_eq!(
+            ui.search_match,
+            Style::default().fg(Color::Black).bg(Color::Yellow)
+        );
+        assert_eq!(
+            ui.search_current,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(0xff, 0xa5, 0x00))
+        );
+        // Both entry forms parse (a bare colour, a table);
+        // a malformed sibling keeps its default.
+        let loaded = load(
+            "[ui]\nsearch_match = \"red\"\nsearch_current = { color = \"white\", background = \"blue\", bold = true }\n",
+        );
+        let ui = loaded.theme.ui();
+        assert_eq!(ui.search_match, Style::default().fg(Color::Red));
+        assert_eq!(
+            ui.search_current,
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        );
+        let loaded = load("[ui]\nsearch_match = \"not-a-colour\"\n");
+        assert_eq!(
+            loaded.theme.ui().search_match,
+            Style::default().fg(Color::Black).bg(Color::Yellow)
+        );
+        // `find` is a renameable hint id now.
+        let loaded = load("[ui.hint_labels]\nfind = \"search\"\n");
+        assert_eq!(loaded.theme.ui().hint_label_text("find"), Some("search"));
     }
 
     #[test]
