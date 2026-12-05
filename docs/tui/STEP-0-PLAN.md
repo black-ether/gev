@@ -1235,3 +1235,12 @@ asserted on toggle in both directions, and a second
 session opens a no-root-lines file and asserts
 `compact: on` appears there; all 16 other suites pass at
 their established counts.
+
+## Addendum — 2026-12-05: The viewer is renamed `gev`
+
+The binary and crate formerly named `rrg-view` (the working name used
+throughout the historical text above) are now **`gev`** — Jojo's
+backronym: **G**lance, **E**dit, **V**iew. The rename is total: package,
+`[[bin]]` and `[lib]` names, user-visible strings, and doc comments.
+The `rrg` CLI and library are unchanged and keep their name; the theme
+file stays at `~/.config/rrg/theme.toml`.

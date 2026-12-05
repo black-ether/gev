@@ -1,6 +1,6 @@
-# rrg-view highlight theme
+# gev highlight theme
 
-`rrg-view`'s syntax-highlight colours (used for both expanded
+`gev`'s syntax-highlight colours (used for both expanded
 body lines and section header rows — there is one shared
 palette) can be overridden with a user theme file. With no
 theme file, the built-in defaults apply and nothing about a
@@ -37,7 +37,7 @@ To see the theme currently in effect (and where it came
 from), run:
 
 ```
-rrg-view --theme
+gev --theme
 ```
 
 `--theme` prints the effective theme listing followed
@@ -137,7 +137,7 @@ group's style is painted. Two disciplines:
   group keeps its full default style, while valid
   sibling entries still apply.
 
-`rrg-view --theme` describes a group with a background
+`gev --theme` describes a group with a background
 as `<fg> on <bg>` (followed by any modifiers).
 
 ## The `[ui]` section — viewer chrome
@@ -172,7 +172,7 @@ non-boolean `footer_hints`, `"default"` for `accent`)
 keeps its default while its valid siblings apply. A
 `[ui]` that is not a table at all falls back to the UI
 defaults alone — it does *not* invalidate the highlight
-theme. `rrg-view --theme` lists the resolved `[ui]`
+theme. `gev --theme` lists the resolved `[ui]`
 values under a `ui:` heading.
 
 ## An example theme
@@ -247,7 +247,7 @@ Nothing in the theme file can make the viewer fail or
 panic; every problem degrades to defaults:
 
 - **No file** → built-in defaults. Nothing is shown in
-  the viewer, but `rrg-view --theme` names the path it
+  the viewer, but `gev --theme` names the path it
   checked (or reports that no home directory could be
   resolved) — a theme file is never silently ignored.
 - **Per-entry problems stay per-entry**: an unknown group
@@ -261,5 +261,5 @@ panic; every problem degrades to defaults:
   the defaults, and this one case *is* announced: the
   viewer's header line gains the badge
   `  [theme: invalid, using defaults]`, and
-  `rrg-view --theme` says so on its source line instead of
+  `gev --theme` says so on its source line instead of
   hiding it.

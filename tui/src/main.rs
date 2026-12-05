@@ -1,9 +1,9 @@
-//! `rrg-view` — inline, clickable outline viewer for `rrg`
+//! `gev` — inline, clickable outline viewer for `rrg`
 //! (TUI Step 0 prototype; see `docs/tui/STEP-0-PLAN.md`).
 //!
 //! Usage:
-//!   rrg-view <file>         open the file's outline in the viewer
-//!   rrg-view new <path>     create a new file at <path>: opens
+//!   gev <file>         open the file's outline in the viewer
+//!   gev new <path>     create a new file at <path>: opens
 //!                           directly in edit mode on an empty
 //!                           buffer (Step 2). If <path> already
 //!                           exists, it opens as a completely
@@ -13,16 +13,16 @@
 //!                           an error, exactly as before: the
 //!                           `new` verb is what carries the
 //!                           creation intent.
-//!   rrg-view --dump <file>  print the collapsed view's rows as
+//!   gev --dump <file>  print the collapsed view's rows as
 //!                           plain text and exit (the first frame,
 //!                           for parity checks against `rrg`)
-//!   rrg-view --compact <file>
+//!   gev --compact <file>
 //!                           open (or dump, with `--dump`) in
 //!                           compact mode: the root line rows
 //!                           (lines belonging to no top-level
 //!                           section) are omitted; the `c` key
 //!                           toggles the mode live in the viewer
-//!   rrg-view --theme        print the effective highlight
+//!   gev --theme        print the effective highlight
 //!                           theme (and where it came from),
 //!                           plus the theme preset list, and
 //!                           exit; see `docs/tui/THEME.md`
@@ -36,7 +36,7 @@ use gev::app::{self, Model};
 use gev::outline::{self, LoadError};
 use gev::theme;
 
-const USAGE: &str = "usage: rrg-view [--dump] [--compact] <file>\n       rrg-view new [--compact] <path>\n       rrg-view --theme";
+const USAGE: &str = "usage: gev [--dump] [--compact] <file>\n       gev new [--compact] <path>\n       gev --theme";
 
 /// What the command line asked for, after parsing.
 #[derive(Debug, PartialEq)]
@@ -178,7 +178,7 @@ fn main() -> ExitCode {
     match app::run(model) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rrg-view: {e}");
+            eprintln!("gev: {e}");
             ExitCode::from(1)
         }
     }
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn route_new_on_absent_path_creates_on_existing_path_opens() {
         let dir = std::env::temp_dir().join(format!(
-            "rrg-view-step2-route-{}",
+            "gev-step2-route-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

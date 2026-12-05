@@ -8,7 +8,7 @@
 //! the TUI's own format instead: each file is loaded through
 //! the viewer's real path (`outline::process_file`, then
 //! `app::Model::new`) and the joined row texts — each row plus
-//! `'\n'`, exactly what `rrg-view --dump` prints — are compared
+//! `'\n'`, exactly what `gev --dump` prints — are compared
 //! against a committed golden file in `tests/golden/`.
 //!
 //! A second, smaller set (`COMPACT_CASES`) pins the

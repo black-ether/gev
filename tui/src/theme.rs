@@ -1,4 +1,4 @@
-//! The user-editable highlight theme for `rrg-view`.
+//! The user-editable highlight theme for `gev`.
 //!
 //! At startup the viewer looks for `theme.toml` in the
 //! `rrg` config directory: `<home>/.config/rrg/theme.toml`.
@@ -13,7 +13,7 @@
 //! used. When no home directory resolves, or the file is
 //! absent, the built-in defaults — exactly `Group::style()`
 //! — apply; the viewer itself says nothing about that, but
-//! `rrg-view --theme` reports which path it checked (or
+//! `gev --theme` reports which path it checked (or
 //! that no home directory could be resolved). When the file
 //! is present, its `[highlight]` table overrides the
 //! defaults entry by entry:

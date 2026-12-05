@@ -253,7 +253,7 @@ mod tests {
         // function over the same bytes, so the save path's
         // changed-on-disk guard can compare them directly.
         let path = std::env::temp_dir().join(format!(
-            "rrg-view-rawfile-test-{}.rs",
+            "gev-rawfile-test-{}.rs",
             std::process::id()
         ));
         std::fs::write(&path, "fn a() {\r\n    x();\n}\r\n").expect("temp file writes");

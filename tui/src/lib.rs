@@ -1,4 +1,4 @@
-//! `rrg-view` — an inline, clickable outline viewer for `rrg`
+//! `gev` — an inline, clickable outline viewer for `rrg`
 //! (TUI Step 0 prototype; see `docs/tui/STEP-0-PLAN.md`).
 //!
 //! The viewer is a standalone crate that depends on the `rrg`

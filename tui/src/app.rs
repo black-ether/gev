@@ -136,7 +136,7 @@ pub struct Model {
     /// header carries the `[read-only]` badge and edit mode
     /// is refused.
     pub read_only: bool,
-    /// Step 2 create session (`rrg-view new <absent path>`):
+    /// Step 2 create session (`gev new <absent path>`):
     /// the target does not exist on disk, there is no
     /// outline (no sections at all), and the session opened
     /// directly in edit mode on a whole-file buffer (see
@@ -314,7 +314,7 @@ impl Model {
     }
 
     /// A Step 2 create session for a path that does not
-    /// exist yet (`rrg-view new <path>`; `main` routes only
+    /// exist yet (`gev new <path>`; `main` routes only
     /// absent paths here — an existing path opens as a
     /// completely normal view session).
     ///
@@ -2845,7 +2845,7 @@ mod tests {
     /// the live-reload tests; returns (dir, theme path).
     fn theme_watch_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "rrg-view-theme-watch-{}-{}",
+            "gev-theme-watch-{}-{}",
             tag,
             std::process::id()
         ));
@@ -3276,7 +3276,7 @@ mod tests {
 
     fn temp_model_ext(name: &str, ext: &str, source: &str) -> (Model, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
-            "rrg-view-step1-{name}-{}.{ext}",
+            "gev-step1-{name}-{}.{ext}",
             std::process::id()
         ));
         std::fs::write(&path, source).expect("temp file writes");
@@ -3891,7 +3891,7 @@ mod tests {
     /// the directory (the caller cleans it up).
     fn create_model(name: &str, file_name: &str) -> (Model, std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "rrg-view-step2-{}-{}",
+            "gev-step2-{}-{}",
             name,
             std::process::id()
         ));
@@ -4204,7 +4204,7 @@ mod tests {
     fn first_save_with_a_missing_parent_fails_naming_the_directory() {
         // `new nope/x.rs`: the parent `nope` never exists.
         let dir = std::env::temp_dir().join(format!(
-            "rrg-view-step2-missingparent-{}",
+            "gev-step2-missingparent-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4287,7 +4287,7 @@ mod tests {
         // file, so the write itself fails (ENOTDIR) even
         // though the parent check passes.
         let dir =
-            std::env::temp_dir().join(format!("rrg-view-step2-writefail-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gev-step2-writefail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir creates");
         let blocker = dir.join("blocker");
@@ -4902,7 +4902,7 @@ mod tests {
     #[test]
     fn mouse_click_works_in_a_create_session() {
         let path =
-            std::env::temp_dir().join(format!("rrg-view-mouse-create-{}.rs", std::process::id()));
+            std::env::temp_dir().join(format!("gev-mouse-create-{}.rs", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let display = path.to_string_lossy().into_owned();
         let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
