@@ -2940,6 +2940,7 @@ fn truncate_middle_keeps_both_ends() {
 
 fn draw_text(m: &mut Model, w: u16, h: u16) -> Vec<String> {
     use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
     let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
     terminal.draw(|f| draw(f, m)).expect("draw succeeds");
     let buffer = terminal.backend().buffer().clone();
