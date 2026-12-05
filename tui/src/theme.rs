@@ -117,8 +117,8 @@ impl BorderStyle {
 /// same hint in both). The footer builds its badges from
 /// these ids (see `app`); an id not in this list is not a
 /// hint, and a `hint_labels` entry naming one is ignored.
-pub const HINT_IDS: [&str; 9] = [
-    "fold", "edit", "save", "compact", "theme", "quit", "discard", "copy", "cut",
+pub const HINT_IDS: [&str; 10] = [
+    "fold", "edit", "save", "compact", "comments", "theme", "quit", "discard", "copy", "cut",
 ];
 
 /// The resolved `[ui]` chrome settings.

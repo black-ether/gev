@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod clipboard;
+pub mod comments;
 pub mod edit;
 pub mod fallback;
 pub mod help;

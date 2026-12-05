@@ -10,11 +10,12 @@
 //! ```toml
 //! preset = "Matrix"
 //! compact = true
+//! comments = false
 //! ```
 //!
-//! It records the two choices a viewing run makes: the
-//! active theme preset (the `t` key) and compact mode
-//! (the `c` key). The split from `theme.toml` is
+//! It records the three choices a viewing run makes: the
+//! active theme preset (the `t` key), compact mode
+//! (the `c` key) and the comments view (the `m` key). The split from `theme.toml` is
 //! deliberate: that file is the user's hand-edited
 //! `Custom` definition, never rewritten by the viewer,
 //! and the theme file's live-reload watcher keys on it
@@ -22,8 +23,8 @@
 //! edits.
 //!
 //! Persistence is write-through, not write-on-exit:
-//! every change to the effective `(preset, compact)`
-//! pair is saved as it happens, so a killed terminal
+//! every change to the effective `(preset, compact,
+//! comments)` triple is saved as it happens, so a killed terminal
 //! leaves the file current. It is also best-effort end
 //! to end — a state file that cannot be read is treated
 //! as absent, one that cannot be written is silently
@@ -56,6 +57,13 @@ pub struct PersistedState {
     pub preset: Option<PresetId>,
     /// The last run's compact mode.
     pub compact: Option<bool>,
+    /// The last run's view: comments (`true`) or the
+    /// physical structure (`false`). Restoring it is
+    /// gated — a stored `true` applies only when the
+    /// opened file's comment extraction supports a
+    /// comments view worth showing (see
+    /// `app::Model::attach_state`).
+    pub comments: Option<bool>,
 }
 
 /// The state file's raw shape: both fields as untyped
@@ -66,6 +74,7 @@ pub struct PersistedState {
 struct RawState {
     preset: Option<toml::Value>,
     compact: Option<toml::Value>,
+    comments: Option<toml::Value>,
 }
 
 /// Load the persisted state from its default location
@@ -103,28 +112,34 @@ fn parse(text: &str) -> PersistedState {
             .and_then(|v| v.as_str())
             .and_then(PresetId::from_name),
         compact: raw.compact.as_ref().and_then(|v| v.as_bool()),
+        comments: raw.comments.as_ref().and_then(|v| v.as_bool()),
     }
 }
 
-/// Write the effective pair to the state file at its
+/// Write the effective triple to the state file at its
 /// default location. Best-effort like everything here:
 /// an unresolvable home simply means nothing persists.
-pub fn save(preset: PresetId, compact: bool) {
+pub fn save(preset: PresetId, compact: bool, comments: bool) {
     if let Some(path) = theme::state_path() {
-        save_to_path(&path, preset, compact);
+        save_to_path(&path, preset, compact, comments);
     }
 }
 
-/// Write the effective pair to an explicit path,
+/// Write the effective triple to an explicit path,
 /// creating the config directory when needed. The file
 /// is machine-owned, so it is overwritten wholesale —
 /// and every failure is swallowed: persistence must
 /// never interrupt viewing.
-pub fn save_to_path(path: &Path, preset: PresetId, compact: bool) {
+pub fn save_to_path(path: &Path, preset: PresetId, compact: bool, comments: bool) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let text = format!("preset = \"{}\"\ncompact = {}\n", preset.name(), compact);
+    let text = format!(
+        "preset = \"{}\"\ncompact = {}\ncomments = {}\n",
+        preset.name(),
+        compact,
+        comments
+    );
     let _ = std::fs::write(path, text);
 }
 
@@ -144,9 +159,23 @@ mod tests {
         let state = parse("preset = \"Matrix\"\ncompact = true\n");
         assert_eq!(state.preset, Some(PresetId::Matrix));
         assert_eq!(state.compact, Some(true));
+        assert_eq!(state.comments, None);
         let state = parse("preset = \"Custom\"\ncompact = false\n");
         assert_eq!(state.preset, Some(PresetId::Custom));
         assert_eq!(state.compact, Some(false));
+    }
+
+    #[test]
+    fn parse_reads_the_comments_field_independently() {
+        let state = parse("comments = true\n");
+        assert_eq!(state.comments, Some(true));
+        assert_eq!(state.preset, None);
+        assert_eq!(state.compact, None);
+        // A wrong-typed comments field is ignored while
+        // its valid siblings still apply.
+        let state = parse("preset = \"Matrix\"\ncomments = \"yes\"\n");
+        assert_eq!(state.preset, Some(PresetId::Matrix));
+        assert_eq!(state.comments, None);
     }
 
     #[test]
@@ -205,25 +234,27 @@ mod tests {
         // A nested path: save creates the config
         // directory itself.
         let path = dir.join(".config").join("gev").join("state.toml");
-        save_to_path(&path, PresetId::Matrix, true);
+        save_to_path(&path, PresetId::Matrix, true, true);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "preset = \"Matrix\"\ncompact = true\n"
+            "preset = \"Matrix\"\ncompact = true\ncomments = true\n"
         );
         assert_eq!(
             load_from_path(&path),
             PersistedState {
                 preset: Some(PresetId::Matrix),
                 compact: Some(true),
+                comments: Some(true),
             }
         );
         // A second save overwrites wholesale.
-        save_to_path(&path, PresetId::Default, false);
+        save_to_path(&path, PresetId::Default, false, false);
         assert_eq!(
             load_from_path(&path),
             PersistedState {
                 preset: Some(PresetId::Default),
                 compact: Some(false),
+                comments: Some(false),
             }
         );
         std::fs::remove_dir_all(&dir).ok();

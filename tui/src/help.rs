@@ -134,7 +134,8 @@ pub fn help_text() -> String {
 
 keys — view:
   ↑/↓ move    ←/→ fold / unfold one level    mouse click / wheel
-  Enter edit section    c compact    t theme preset    q / Esc quit
+  Enter edit section    c compact    m comments    t theme preset
+  q / Esc quit
 
 keys — edit:
   Ctrl+S save and stay    Esc discard (asks first when dirty)
@@ -143,8 +144,8 @@ keys — edit:
 config:
   ~/.config/gev/theme.toml  the Custom theme preset — created
       on first run; see docs/tui/THEME.md
-  ~/.config/gev/state.toml  remembered preset + compact choice
-      (written by gev; delete it to reset)
+  ~/.config/gev/state.toml  remembered preset, compact + comments
+      choices (written by gev; delete it to reset)
 
 languages:
   tree-sitter outline + colour:

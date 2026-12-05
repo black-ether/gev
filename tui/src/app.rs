@@ -38,6 +38,7 @@ use rrg::model::FileOutline;
 use rrg::tier2::LazyProfiles;
 
 use crate::clipboard;
+use crate::comments::CommentsData;
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
 use crate::highlight::{self, FileHighlights, Group};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
@@ -110,15 +111,31 @@ pub struct Model {
     theme_sig: Option<(SystemTime, u64)>,
     /// Persisted viewer state (see `crate::state`): the
     /// state file's path when this run persists its
-    /// choices, and the `(preset, compact)` pair the file
-    /// is known to hold, so a write happens only when the
-    /// effective pair actually moves. `main` attaches
-    /// both for interactive runs only — `--dump` runs and
-    /// tests never attach, so they neither read nor write
-    /// state. The watcher above is unaffected: it keys on
-    /// the theme file alone, never this one.
+    /// choices, and the `(preset, compact, comments)`
+    /// triple the file is known to hold, so a write
+    /// happens only when the effective triple actually
+    /// moves. `main` attaches both for interactive runs
+    /// only — `--dump` runs and tests never attach, so
+    /// they neither read nor write state. The watcher
+    /// above is unaffected: it keys on the theme file
+    /// alone, never this one.
     state_path: Option<PathBuf>,
-    state_known: Option<(PresetId, bool)>,
+    state_known: Option<(PresetId, bool, bool)>,
+    /// Which outline is on screen (see `ViewKind`).
+    pub view: ViewKind,
+    /// The comments view's data for the loaded file,
+    /// computed lazily on the first `m` press (or by a
+    /// state restore) and cached for the rest of the
+    /// load; a reload / save-adopt invalidates it.
+    comments: Option<CommentsData>,
+    /// The inactive view's fold state, swapped with
+    /// `expanded` on every view switch, so each view
+    /// remembers its own folds while the other is shown.
+    parked_expanded: HashSet<Path>,
+    /// A low-comment-count refusal is armed: the next
+    /// `m` press forces the comments view anyway. Any
+    /// other keypress (or a file change) disarms it.
+    comments_force: bool,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// Compact mode: the root line rows (source lines that
@@ -238,9 +255,24 @@ const VIEW_HINTS: &[(&str, &str, &str)] = &[
     ("edit", "Enter", "edit"),
     ("save", "Ctrl+S", "save"),
     ("compact", "c", "compact"),
+    ("comments", "m", "comments"),
     ("theme", "t", "theme"),
     ("quit", "q", "quit"),
 ];
+
+/// Which outline the viewer is showing: the physical
+/// structure (the library's section tree) or the comments
+/// view (Module B's section candidates, built by
+/// `crate::comments`). The two views keep separate fold
+/// state — switching swaps the active `expanded` set with
+/// the parked one — and separate display trees (the
+/// structure tree in `Model::nodes`, the comments tree in
+/// the cached `CommentsData`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewKind {
+    Structure,
+    Comments,
+}
 
 /// The edit-mode footer hints, same shape as `VIEW_HINTS`.
 const EDIT_HINTS: &[(&str, &str, &str)] = &[
@@ -330,6 +362,10 @@ impl Model {
             theme_sig,
             state_path: None,
             state_known: None,
+            view: ViewKind::Structure,
+            comments: None,
+            parked_expanded: HashSet::new(),
+            comments_force: false,
             edit: None,
             clipboard_payload: None,
             live: None,
@@ -556,10 +592,40 @@ impl Model {
         if self.read_only {
             header.push_str("  [read-only]");
         }
+        if self.view == ViewKind::Comments {
+            header.push_str("  [comments]");
+        }
         if self.create {
             header.push_str("  [new file]");
         }
         self.header = header;
+    }
+
+    /// The section roots of the view on screen: the
+    /// outline's own sections in structure view, the
+    /// cached synthetic sections in comments view (the
+    /// cache is always populated before the view can be
+    /// entered; the fallback is defensive only).
+    fn active_sections(&self) -> &[rrg::model::Section] {
+        match self.view {
+            ViewKind::Structure => &self.outline.sections,
+            ViewKind::Comments => match &self.comments {
+                Some(data) => &data.sections,
+                None => &self.outline.sections,
+            },
+        }
+    }
+
+    /// The display tree of the view on screen (the
+    /// companion to `active_sections`).
+    fn active_nodes(&self) -> &[Node] {
+        match self.view {
+            ViewKind::Structure => &self.nodes,
+            ViewKind::Comments => match &self.comments {
+                Some(data) => &data.nodes,
+                None => &self.nodes,
+            },
+        }
     }
 
     fn rebuild(&mut self) {
@@ -657,8 +723,8 @@ impl Model {
         });
         self.rows = model::visible_rows_full(
             &self.header,
-            &self.outline.sections,
-            &self.nodes,
+            self.active_sections(),
+            self.active_nodes(),
             &self.lines,
             &self.expanded,
             self.compact,
@@ -858,11 +924,12 @@ impl Model {
         compact_flag: bool,
     ) {
         self.state_path = path;
-        // The pair the file is known to hold — only a
+        // The triple the file is known to hold — only a
         // fully-stated file pins it; a partial file means
-        // the next change writes the whole effective pair.
-        self.state_known = match (stored.preset, stored.compact) {
-            (Some(preset), Some(compact)) => Some((preset, compact)),
+        // the next change writes the whole effective
+        // triple.
+        self.state_known = match (stored.preset, stored.compact, stored.comments) {
+            (Some(preset), Some(compact), Some(comments)) => Some((preset, compact, comments)),
             _ => None,
         };
         if let Some(preset) = stored.preset {
@@ -882,29 +949,52 @@ impl Model {
                 }
             }
         }
+        // A stored comments choice applies only when this
+        // file can honour it: the extraction must support
+        // the language and find at least as many sections
+        // as the `m` gate asks for. When it cannot, the
+        // run starts in structure view and the state file
+        // is left exactly as it was — the stored choice is
+        // not rewritten away (the known triple above keeps
+        // it), so the preference revives on a file where
+        // it applies, exactly as a stored `Custom` preset
+        // revives when its theme file returns.
+        if stored.comments == Some(true) {
+            self.ensure_comments();
+            let applicable = self.comments.as_ref().is_some_and(|data| {
+                data.stats.supported && data.stats.section_candidate_count >= 3
+            });
+            if applicable {
+                self.set_view(ViewKind::Comments);
+            }
+        }
         if compact_flag && stored.compact == Some(false) {
             self.persist_state();
         }
     }
 
-    /// Write the effective `(preset, compact)` pair to
-    /// the state file — when this run persists (see
-    /// `attach_state`) and the pair actually moved since
-    /// the file's known contents. Best-effort by
+    /// Write the effective `(preset, compact, comments)`
+    /// triple to the state file — when this run persists
+    /// (see `attach_state`) and the triple actually moved
+    /// since the file's known contents. Best-effort by
     /// construction (see `crate::state`): a failed write
-    /// is swallowed and the pair still counts as known,
+    /// is swallowed and the triple still counts as known,
     /// so a broken state path costs at most one attempt
     /// per change, never a retry loop or a message.
     fn persist_state(&mut self) {
         let Some(path) = self.state_path.clone() else {
             return;
         };
-        let pair = (self.theme_set.active(), self.compact);
-        if self.state_known == Some(pair) {
+        let triple = (
+            self.theme_set.active(),
+            self.compact,
+            self.view == ViewKind::Comments,
+        );
+        if self.state_known == Some(triple) {
             return;
         }
-        crate::state::save_to_path(&path, pair.0, pair.1);
-        self.state_known = Some(pair);
+        crate::state::save_to_path(&path, triple.0, triple.1, triple.2);
+        self.state_known = Some(triple);
     }
 
     /// The `t` key (view mode): cycle the theme preset —
@@ -969,6 +1059,97 @@ impl Model {
         }
     }
 
+    /// Compute (once per file load) and cache the
+    /// comments view's data: Module B's extraction over
+    /// the model's normalized lines — joining them
+    /// reproduces the file's line coordinates exactly,
+    /// since the extractor normalizes with the same
+    /// splitter — plus Module C's statistics over it.
+    fn ensure_comments(&mut self) {
+        if self.comments.is_some() {
+            return;
+        }
+        let content = self.lines.join("\n");
+        let input = rrg::extract::SourceInput::new(&content)
+            .with_language(&self.outline.lang)
+            .with_path(std::path::Path::new(&self.path));
+        let extraction = rrg::extract::extract_comments(input);
+        self.comments = Some(crate::comments::build(&extraction));
+    }
+
+    /// Switch the on-screen view, swapping the fold state
+    /// with the parked set so each view keeps its own
+    /// folds. The header gains/loses its `[comments]`
+    /// badge via `refresh_header`.
+    fn set_view(&mut self, view: ViewKind) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        std::mem::swap(&mut self.expanded, &mut self.parked_expanded);
+        self.refresh_header();
+        self.rebuild();
+        self.ensure_selected_visible();
+    }
+
+    /// The `m` key (view mode): toggle the comments view,
+    /// gated by Module C's statistics — the gate Jojo
+    /// settled: the section *count* decides (it is the
+    /// number of rows the view would show), the comment
+    /// *percentage* only explains, in the status line.
+    ///
+    /// * no comment profile for the file's language →
+    ///   a notice, no switch;
+    /// * fewer than 3 candidate sections → a notice
+    ///   naming the counts, no switch — but the refusal
+    ///   arms a force flag, and a second `m` press (with
+    ///   no other key in between) switches anyway: an
+    ///   explicit second press outranks the heuristic;
+    /// * otherwise the view switches, and the status
+    ///   reports the counts it switched on.
+    ///
+    /// In comments view, `m` switches back (`comments:
+    /// off`). Every effective switch persists (see
+    /// `persist_state`); a refusal does not.
+    fn toggle_comments(&mut self) {
+        if self.view == ViewKind::Comments {
+            self.comments_force = false;
+            self.set_view(ViewKind::Structure);
+            self.status = Some("comments: off".to_string());
+            self.persist_state();
+            return;
+        }
+        self.ensure_comments();
+        let (supported, count, percentage) = match &self.comments {
+            Some(data) => (
+                data.stats.supported,
+                data.stats.section_candidate_count,
+                data.stats.comment_percentage,
+            ),
+            None => (false, 0, 0.0),
+        };
+        if !supported {
+            self.status = Some(format!(
+                "comments: no comment profile for {}",
+                self.outline.lang
+            ));
+            return;
+        }
+        let percent = (percentage * 100.0).round() as i64;
+        let noun = if count == 1 { "section" } else { "sections" };
+        if count < 3 && !self.comments_force {
+            self.comments_force = true;
+            self.status = Some(format!(
+                "comments: only {count} {noun} ({percent}% of lines) — not much to show · press m again to show anyway"
+            ));
+            return;
+        }
+        self.comments_force = false;
+        self.set_view(ViewKind::Comments);
+        self.status = Some(format!("comments: {count} {noun} · {percent}% of lines"));
+        self.persist_state();
+    }
+
     fn toggle_compact(&mut self) {
         let anchor = self.rows[self.selected].kind.clone();
         self.compact = !self.compact;
@@ -1025,7 +1206,7 @@ impl Model {
             // fold keys never reach here.
             RowKind::Edit { .. } => return,
         };
-        let Some(node) = find_node(&self.nodes, &target) else {
+        let Some(node) = find_node(self.active_nodes(), &target) else {
             return;
         };
         let child_heads: Vec<Path> = node.children.iter().map(|c| c.head.clone()).collect();
@@ -1170,8 +1351,15 @@ impl Model {
     /// Drop expanded paths that no longer resolve in the
     /// current tree (after a save / reload re-parse).
     fn prune_expanded(&mut self) {
-        let nodes = &self.nodes;
-        self.expanded.retain(|p| find_node(nodes, p).is_some());
+        // The active tree's head paths as an owned set, so
+        // the retain below needs no borrow of the tree.
+        let mut valid: HashSet<Path> = HashSet::new();
+        let mut stack: Vec<&Node> = self.active_nodes().iter().collect();
+        while let Some(node) = stack.pop() {
+            valid.insert(node.head.clone());
+            stack.extend(node.children.iter());
+        }
+        self.expanded.retain(|p| valid.contains(p));
     }
 
     /// Enter (view mode): open the selected row's section
@@ -1182,6 +1370,14 @@ impl Model {
     /// ownership), cursor on the gap line; the file-start
     /// gap and the file header do nothing.
     fn enter_edit(&mut self) {
+        // The comments view is view-only in this step: its
+        // sections are synthetic (no edit-range machinery
+        // keys on them), so Enter refuses with a notice
+        // instead of entering a buffer it cannot save.
+        if self.view == ViewKind::Comments {
+            self.status = Some("editing isn't available in comments view yet".to_string());
+            return;
+        }
         let (path, entry_line): (Path, Option<usize>) = match &self.rows[self.selected].kind {
             RowKind::Section { head, .. } => (head.clone(), None),
             RowKind::Body { owner, line_no } => (owner.clone(), Some(*line_no)),
@@ -1411,6 +1607,12 @@ impl Model {
                 self.tree_warning = tree_warning;
                 self.raw = raw;
                 self.create = false;
+                // The file changed: the comments cache and
+                // its parked fold state describe the old
+                // text, and an armed force press lapses.
+                self.comments = None;
+                self.parked_expanded.clear();
+                self.comments_force = false;
                 self.nodes = model::build_tree(&self.outline.sections);
                 self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
                 self.refresh_header();
@@ -1565,6 +1767,9 @@ impl Model {
         self.tree_warning = tree_warning;
         self.raw = raw;
         self.create = false;
+        self.comments = None;
+        self.parked_expanded.clear();
+        self.comments_force = false;
         self.nodes = model::build_tree(&self.outline.sections);
         self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
         self.refresh_header();
@@ -1652,6 +1857,9 @@ impl Model {
         self.outline = loaded.outline;
         self.lines = loaded.lines;
         self.tree_warning = loaded.tree_warning;
+        self.comments = None;
+        self.parked_expanded.clear();
+        self.comments_force = false;
         self.nodes = model::build_tree(&self.outline.sections);
         self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
         self.refresh_header();
@@ -1909,6 +2117,13 @@ impl Model {
         if self.edit.is_some() {
             return self.handle_edit_key(key);
         }
+        // Any key other than `m` itself disarms an armed
+        // comments force press (see `toggle_comments`):
+        // the "press m again" offer only survives until
+        // the next keypress.
+        if key.code != KeyCode::Char('m') {
+            self.comments_force = false;
+        }
         match key.code {
             // Esc backs out of the viewer, exactly like q
             // (item 4); the final frame stays in scrollback.
@@ -1920,6 +2135,7 @@ impl Model {
             // must precede plain `c` (compact toggle).
             KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Char('c') => self.toggle_compact(),
+            KeyCode::Char('m') => self.toggle_comments(),
             KeyCode::Char('t') => self.cycle_theme(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
@@ -3148,7 +3364,7 @@ mod tests {
         // pair, before any exit.
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "preset = \"Default\"\ncompact = true\n"
+            "preset = \"Default\"\ncompact = true\ncomments = false\n"
         );
         // The next startup restores the stored choice.
         let stored = crate::state::load_from_path(&path);
@@ -3172,7 +3388,7 @@ mod tests {
         assert_eq!(m.theme_set.active(), PresetId::Matrix);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "preset = \"Matrix\"\ncompact = false\n"
+            "preset = \"Matrix\"\ncompact = false\ncomments = false\n"
         );
         let stored = crate::state::load_from_path(&path);
         let mut m2 = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
@@ -3196,6 +3412,7 @@ mod tests {
             PersistedState {
                 preset: Some(PresetId::Custom),
                 compact: Some(true),
+                comments: None,
             },
             false,
         );
@@ -3222,8 +3439,128 @@ mod tests {
         // The effective pair was persisted at once.
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "preset = \"Bare\"\ncompact = true\n"
+            "preset = \"Bare\"\ncompact = true\ncomments = false\n"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A Python file whose comments form three sections,
+    /// with one code line before the first of them (a root
+    /// gap line in either view).
+    const COMMENT_RICH_PY: &str =
+        "import os\n# Alpha section\nx = 1\n# Beta section\ny = 2\n# Gamma section\nz = 3\n";
+
+    #[test]
+    fn m_switches_to_comments_view_and_reports_the_counts() {
+        let mut m = Model::new(loaded_for("sample.py", COMMENT_RICH_PY));
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Comments);
+        assert_eq!(
+            m.status.as_deref(),
+            Some("comments: 3 sections · 43% of lines")
+        );
+        // The persistent cue: the header carries the badge.
+        assert!(m.header.contains("[comments]"), "{}", m.header);
+        // The rows are the comment sections; the leading
+        // code line is a root gap row, and compact hides
+        // it here exactly as in structure view.
+        let titles: Vec<&str> = m
+            .rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Section { .. }))
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(titles.len(), 3);
+        assert!(titles[0].contains("Alpha section"));
+        assert!(m.rows.iter().any(|r| matches!(r.kind, RowKind::RootLine { line_no: 1 })));
+        press(&mut m, KeyCode::Char('c'));
+        assert!(!m.rows.iter().any(|r| matches!(r.kind, RowKind::RootLine { .. })));
+        press(&mut m, KeyCode::Char('c'));
+        // And back out: structure view, badge gone.
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Structure);
+        assert_eq!(m.status.as_deref(), Some("comments: off"));
+        assert!(!m.header.contains("[comments]"));
+    }
+
+    #[test]
+    fn m_on_an_unsupported_language_refuses_with_a_notice() {
+        let mut m = Model::new(loaded_for("data.json", "{\"a\": 1}\n"));
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Structure);
+        assert_eq!(
+            m.status.as_deref(),
+            Some("comments: no comment profile for json")
+        );
+    }
+
+    #[test]
+    fn m_with_too_few_sections_refuses_until_pressed_twice() {
+        let mut m = Model::new(loaded_for("sample.py", "# Only section\nx = 1\n"));
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Structure);
+        assert_eq!(
+            m.status.as_deref(),
+            Some(
+                "comments: only 1 section (50% of lines) — not much to show · press m again to show anyway"
+            )
+        );
+        // Another key in between disarms the force press:
+        // the next `m` refuses again instead of switching.
+        press(&mut m, KeyCode::Down);
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Structure);
+        // Two in a row: the second press outranks the gate.
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Comments);
+        assert_eq!(
+            m.status.as_deref(),
+            Some("comments: 1 section · 50% of lines")
+        );
+    }
+
+    #[test]
+    fn enter_in_comments_view_refuses_to_edit() {
+        let mut m = Model::new(loaded_for("sample.py", COMMENT_RICH_PY));
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Comments);
+        // Select a comment section row, then Enter.
+        m.selected = m
+            .rows
+            .iter()
+            .position(|r| matches!(r.kind, RowKind::Section { .. }))
+            .unwrap();
+        press(&mut m, KeyCode::Enter);
+        assert!(m.edit.is_none());
+        assert_eq!(
+            m.status.as_deref(),
+            Some("editing isn't available in comments view yet")
+        );
+    }
+
+    #[test]
+    fn comments_choice_persists_and_restores_only_where_it_applies() {
+        let (dir, path) = state_home("comments");
+        let mut m = Model::new(loaded_for("sample.py", COMMENT_RICH_PY));
+        m.attach_state(Some(path.clone()), PersistedState::default(), false);
+        press(&mut m, KeyCode::Char('m'));
+        assert_eq!(m.view, ViewKind::Comments);
+        // Write-through: the file already holds the choice.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("comments = true"), "{text}");
+        // The next run over the same file restores the view.
+        let stored = crate::state::load_from_path(&path);
+        let mut m2 = Model::new(loaded_for("sample.py", COMMENT_RICH_PY));
+        m2.attach_state(Some(path.clone()), stored, false);
+        assert_eq!(m2.view, ViewKind::Comments);
+        // Over a file where the gate cannot pass, the same
+        // stored choice starts in structure view and the
+        // attach rewrites nothing.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut m3 = Model::new(loaded_for("sample.py", "x = 1\n"));
+        m3.attach_state(Some(path.clone()), stored, false);
+        assert_eq!(m3.view, ViewKind::Structure);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5413,14 +5750,21 @@ mod tests {
     fn footer_view_badges_carry_the_position_indicator_right_aligned() {
         use ratatui::style::Color;
         let mut m = two_root_model();
-        let line = m.footer_line(80);
+        // Width 92: with the `m comments` badge added, the
+        // seven view badges total 75 cells, and at the old
+        // width of 80 the position indicator no longer
+        // fits beside them — it yields, by the footer's
+        // designed overflow rule. The indicator's
+        // right-alignment is what this test pins, so it
+        // runs at a width where it fits.
+        let line = m.footer_line(92);
         let text = line_text(&line);
         assert!(text.starts_with(" ←/→ fold "), "badges first: {text:?}");
-        for badge in [" Enter edit ", " Ctrl+S save ", " c compact ", " q quit "] {
+        for badge in [" Enter edit ", " Ctrl+S save ", " c compact ", " m comments ", " q quit "] {
             assert!(text.contains(badge), "badge {badge:?} in {text:?}");
         }
         assert!(text.ends_with("line 1 / 7"), "indicator last: {text:?}");
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 92);
         // Badge styling: black on the accent colour. The
         // badge is three spans now (pad, key, label); with
         // no segment overrides all three carry that style.
@@ -5433,7 +5777,7 @@ mod tests {
         // After navigating to b's title (source line 5) the
         // indicator follows the selection.
         select_section(&mut m, &[1]);
-        let text = line_text(&m.footer_line(80));
+        let text = line_text(&m.footer_line(92));
         assert!(text.ends_with("line 5 / 7"), "indicator follows: {text:?}");
     }
 
@@ -5485,16 +5829,19 @@ mod tests {
         // text as the old single-string badges, and every
         // badge cell carries the one badge style.
         let mut m = two_root_model();
-        let line = m.footer_line(80);
+        // Width 92, as in the indicator test above: the
+        // `m comments` badge leaves no room for the
+        // indicator at 80.
+        let line = m.footer_line(92);
         let text = line_text(&line);
-        let old_badges = " ←/→ fold  Enter edit  Ctrl+S save  c compact  t theme  q quit ";
+        let old_badges = " ←/→ fold  Enter edit  Ctrl+S save  c compact  m comments  t theme  q quit ";
         assert!(text.starts_with(old_badges), "badge text: {text:?}");
         assert!(text.ends_with("line 1 / 7"));
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 92);
         let badge_style = ratatui::style::Style::default()
             .fg(ratatui::style::Color::Black)
             .bg(ratatui::style::Color::LightBlue);
-        // Six badges × three spans (pad, key, label), all
+        // Seven badges × three spans (pad, key, label), all
         // in the badge style; only the alignment pad and
         // the indicator are unstyled.
         let styled: Vec<_> = line
@@ -5502,14 +5849,14 @@ mod tests {
             .iter()
             .filter(|s| s.style.bg == Some(ratatui::style::Color::LightBlue))
             .collect();
-        assert_eq!(styled.len(), 18);
+        assert_eq!(styled.len(), 21);
         assert!(styled.iter().all(|s| s.style == badge_style));
         // A model whose theme came from an empty file
         // (no overrides anywhere) renders the identical
         // line, spans included.
         let mut m2 = two_root_model();
         m2.theme = crate::theme::load_from_str("", None).theme;
-        assert_eq!(m2.footer_line(80), line);
+        assert_eq!(m2.footer_line(92), line);
     }
 
     #[test]
@@ -5521,7 +5868,10 @@ mod tests {
             None,
         )
         .theme;
-        let line = m.footer_line(80);
+        // Width 92, as in the indicator test above: the
+        // `m comments` badge leaves no room for the
+        // indicator at 80.
+        let line = m.footer_line(92);
         let text = line_text(&line);
         // The renamed label shows; the hidden one is gone
         // (its key and padding remain).
@@ -5697,7 +6047,10 @@ mod tests {
     #[test]
     fn framed_draw_puts_the_header_in_the_title_and_badges_in_the_footer() {
         let mut m = two_root_model();
-        let lines = draw_text(&mut m, 80, 6);
+        // Width 100 (was 80): the `m comments` badge leaves
+        // no room for the footer position indicator at 80
+        // framed columns — it yields by design there.
+        let lines = draw_text(&mut m, 100, 6);
         assert!(lines[0].starts_with('╭'), "rounded top border: {:?}", lines[0]);
         assert!(lines[0].contains("two.rs"), "header is the title: {:?}", lines[0]);
         assert!(lines[1].contains("1 ▶ | fn a() {"), "first content row: {:?}", lines[1]);
