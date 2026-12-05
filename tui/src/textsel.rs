@@ -98,6 +98,26 @@ fn segments(sel: &TextSelection, region: Rect) -> Vec<(u16, u16, u16)> {
     out
 }
 
+/// The screen rows a selection covers inside
+/// `region`, in order — the row half of `segments`.
+/// The AI ask-on-selection mapping walks these rows to
+/// find the source lines behind them.
+pub fn covered_rows(sel: &TextSelection, region: Rect) -> Vec<u16> {
+    segments(sel, region)
+        .into_iter()
+        .map(|(row, _, _)| row)
+        .collect()
+}
+
+/// Whether the cell `(column, row)` lies inside the
+/// selection's covered span within `region` — the
+/// right-click hit test for ask-on-selection.
+pub fn contains(sel: &TextSelection, region: Rect, column: u16, row: u16) -> bool {
+    segments(sel, region)
+        .into_iter()
+        .any(|(r, from, to)| r == row && column >= from && column <= to)
+}
+
 /// The selected text: the buffer's symbols over the
 /// selection, one line per row, each row's trailing
 /// padding trimmed. Wide-grapheme continuation cells
@@ -196,6 +216,31 @@ mod tests {
         let region = Rect::new(2, 0, 6, 2);
         let s = sel(SelRegion::Outline, (0, 0), (11, 1));
         assert_eq!(selection_text(&buf, &s, region), "pha on\nta two");
+    }
+
+    #[test]
+    fn covered_rows_and_contains_follow_the_segments() {
+        let region = Rect::new(0, 0, 12, 4);
+        // A drag from the middle of row 1 to row 3.
+        let s = sel(SelRegion::Outline, (4, 1), (2, 3));
+        assert_eq!(covered_rows(&s, region), vec![1, 2, 3]);
+        // First row: only from the anchor column on.
+        assert!(!contains(&s, region, 3, 1));
+        assert!(contains(&s, region, 4, 1));
+        assert!(contains(&s, region, 11, 1));
+        // A middle row is covered edge to edge.
+        assert!(contains(&s, region, 0, 2));
+        assert!(contains(&s, region, 11, 2));
+        // Last row: only up to the end column.
+        assert!(contains(&s, region, 2, 3));
+        assert!(!contains(&s, region, 3, 3));
+        // Rows outside the span are never inside.
+        assert!(!contains(&s, region, 5, 0));
+        // A region smaller than the buffer clamps the
+        // rows: the selection's tail row falls outside.
+        let small = Rect::new(0, 0, 12, 2);
+        assert_eq!(covered_rows(&s, small), vec![1]);
+        assert!(!contains(&s, small, 5, 2));
     }
 
     #[test]

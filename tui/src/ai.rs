@@ -693,7 +693,10 @@ The user is reading one source file. You are given: the file's folded \
 outline (section headers indented by depth, each with its line range; \
 the target section's header line is prefixed with \">>>\"), a \"Target:\" \
 line naming the section or block the user is asking about, and that \
-target's source code in a fenced block. Code gev fetched for you later \
+target's source code in a fenced block. The target may instead be \
+lines the user selected in the viewer: the \"Target:\" line then reads \
+\"selection, lines ...\" and the source arrives in one or more labeled \
+fenced blocks, one per contiguous range. Code gev fetched for you later \
 is labeled \"[gev fetched: ...]\".
 
 Answer the user's question about the target. Use the outline to locate \
@@ -718,8 +721,21 @@ pub fn system_content(cfg: &AiConfig) -> String {
     }
 }
 
-/// The ask target: the section at the cursor, or the
-/// gap block when the cursor sits on uncovered lines.
+/// One contiguous chunk of a target's source: a
+/// 1-based inclusive line range and its exact text.
+/// Section and gap targets have exactly one block; a
+/// selection target has one per merged range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetBlock {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub source: String,
+}
+
+/// The ask target: the section at the cursor, the gap
+/// block when the cursor sits on uncovered lines, or
+/// the view-mode text selection when the ask was
+/// triggered with one active.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     /// Short display name for the preview line (the
@@ -727,14 +743,60 @@ pub struct Target {
     pub title: String,
     /// The full breadcrumb: `file › parent › section`.
     pub breadcrumb: String,
-    /// 1-based inclusive line range of the target.
+    /// 1-based inclusive line range of the target: for
+    /// a selection, the whole span from the first
+    /// range's start to the last range's end.
     pub start_line: usize,
     pub end_line: usize,
-    /// The target's exact source lines, joined.
+    /// The target's exact source lines, joined (all
+    /// blocks, in order).
     pub source: String,
     /// True when the target is a gap block (uncovered
     /// lines), not a section.
     pub gap: bool,
+    /// True when the target is a view-mode text
+    /// selection, snapshotted when the panel opened.
+    pub selection: bool,
+    /// The target's source as contiguous blocks (see
+    /// `TargetBlock`): one for section/gap targets,
+    /// one per merged range for a selection.
+    pub blocks: Vec<TargetBlock>,
+    /// For a selection target: the display path of the
+    /// single section containing the whole selection
+    /// (`impl App > handle_key`, no file element), when
+    /// there is one.
+    pub container: Option<String>,
+}
+
+impl Target {
+    /// Total source lines across all blocks.
+    pub fn total_lines(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| b.end_line.saturating_sub(b.start_line) + 1)
+            .sum()
+    }
+}
+
+/// Merge 1-based inclusive line ranges that overlap
+/// or touch (`next.start <= last.end + 1`): the
+/// selection mapping's ranges, built row by row, come
+/// out as one block per contiguous run of source.
+pub fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in ranges {
+        if let Some(last) = out.last_mut() {
+            if a <= last.1.saturating_add(1) {
+                if b > last.1 {
+                    last.1 = b;
+                }
+                continue;
+            }
+        }
+        out.push((a, b));
+    }
+    out
 }
 
 /// A section's display title: its description, falling
@@ -793,7 +855,18 @@ pub fn context_message(
     target: &Target,
     question: &str,
 ) -> String {
-    let target_desc = if target.gap {
+    let target_desc = if target.selection {
+        match &target.container {
+            Some(c) => format!(
+                "selection, lines {}-{} (in {})",
+                target.start_line, target.end_line, c
+            ),
+            None => format!(
+                "selection, lines {}-{}",
+                target.start_line, target.end_line
+            ),
+        }
+    } else if target.gap {
         format!(
             "lines {}-{} (code outside any section)",
             target.start_line, target.end_line
@@ -804,15 +877,38 @@ pub fn context_message(
             target.breadcrumb, target.start_line, target.end_line
         )
     };
+    // One block renders exactly as a section target
+    // always has — a single unlabeled fence. Several
+    // (a selection spanning disjoint ranges) each get
+    // a `Lines a–b:` label over their own fence.
+    let source_part = if target.blocks.len() > 1 {
+        target
+            .blocks
+            .iter()
+            .map(|b| {
+                format!(
+                    "Lines {}–{}:\n```{lang}\n{}\n```",
+                    b.start_line, b.end_line, b.source
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        format!("```{lang}\n{}\n```", target.source)
+    };
     format!(
-        "File: {file_path} ({lang})\n\nOutline:\n{outline}\nTarget: {target_desc}\n```{lang}\n{}\n```\n\nQuestion: {question}",
-        target.source
+        "File: {file_path} ({lang})\n\nOutline:\n{outline}\nTarget: {target_desc}\n{source_part}\n\nQuestion: {question}"
     )
 }
 
-/// The send preview's target phrase: `section <path>`
-/// or `gap lines <a>–<b>`.
+/// The send preview's target phrase: `section <path>`,
+/// `gap lines <a>–<b>`, or `selection` (whose preview
+/// line carries the span and line count itself — see
+/// `Model::ai_preview`).
 pub fn preview_target(target: &Target) -> String {
+    if target.selection {
+        return "selection".to_string();
+    }
     if target.gap {
         format!("gap lines {}–{}", target.start_line, target.end_line)
     } else {
@@ -1232,6 +1328,13 @@ mod tests {
             end_line: 40,
             source: "fn handle_key() {}".into(),
             gap: false,
+            selection: false,
+            blocks: vec![TargetBlock {
+                start_line: 20,
+                end_line: 40,
+                source: "fn handle_key() {}".into(),
+            }],
+            container: None,
         };
         let msg = context_message(
             "src/app.rs",
@@ -1251,6 +1354,68 @@ mod tests {
         };
         let msg = context_message("src/app.rs", "rust", "", &gap, "Why?");
         assert!(msg.contains("Target: lines 20-40 (code outside any section)"));
+    }
+
+    #[test]
+    fn merge_ranges_merges_overlaps_and_adjacency_only() {
+        // Overlapping and touching ranges coalesce.
+        assert_eq!(merge_ranges(vec![(2, 3), (4, 4)]), vec![(2, 4)]);
+        assert_eq!(merge_ranges(vec![(1, 10), (3, 5)]), vec![(1, 10)]);
+        assert_eq!(merge_ranges(vec![(5, 7), (1, 3)]), vec![(1, 3), (5, 7)]);
+        // A gap of one uncovered line keeps ranges apart.
+        assert_eq!(merge_ranges(vec![(3, 3), (5, 6)]), vec![(3, 3), (5, 6)]);
+        assert_eq!(merge_ranges(vec![]), Vec::<(usize, usize)>::new());
+        assert_eq!(merge_ranges(vec![(9, 9)]), vec![(9, 9)]);
+    }
+
+    #[test]
+    fn context_message_renders_a_selection_target() {
+        let block = |a: usize, b: usize, s: &str| TargetBlock {
+            start_line: a,
+            end_line: b,
+            source: s.into(),
+        };
+        let mut target = Target {
+            title: "selection".into(),
+            breadcrumb: "app.rs".into(),
+            start_line: 20,
+            end_line: 22,
+            source: "l20\nl21\nl22".into(),
+            gap: false,
+            selection: true,
+            blocks: vec![block(20, 22, "l20\nl21\nl22")],
+            container: Some("impl App > fn handle_key".into()),
+        };
+        // One range: the plain single fence, and the
+        // Target line names the selection and its
+        // container.
+        let msg = context_message("src/app.rs", "rust", "", &target, "Why?");
+        assert!(
+            msg.contains("Target: selection, lines 20-22 (in impl App > fn handle_key)"),
+            "{msg}"
+        );
+        assert!(msg.contains("```rust\nl20\nl21\nl22\n```"), "{msg}");
+        assert!(!msg.contains("Lines 20–22:"), "one block stays unlabeled: {msg}");
+        // No container: the parenthetical goes away.
+        target.container = None;
+        let msg = context_message("src/app.rs", "rust", "", &target, "Why?");
+        assert!(msg.contains("Target: selection, lines 20-22\n"), "{msg}");
+        // Two disjoint ranges: each block gets its own
+        // label and fence.
+        target.start_line = 20;
+        target.end_line = 30;
+        target.blocks = vec![block(20, 22, "l20\nl21\nl22"), block(28, 30, "l28\nl29\nl30")];
+        target.source = "l20\nl21\nl22\nl28\nl29\nl30".into();
+        assert_eq!(target.total_lines(), 6);
+        let msg = context_message("src/app.rs", "rust", "", &target, "Why?");
+        assert!(
+            msg.contains("Lines 20–22:\n```rust\nl20\nl21\nl22\n```"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("Lines 28–30:\n```rust\nl28\nl29\nl30\n```"),
+            "{msg}"
+        );
     }
 
     #[test]
