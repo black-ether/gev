@@ -657,6 +657,7 @@ impl Model {
                 kind: RowKind::FileHeader,
                 spans: Vec::new(),
                 reversed: None,
+                search: Vec::new(),
             }];
             match &self.edit {
                 Some(edit) => {
@@ -664,7 +665,7 @@ impl Model {
                         Some(live) => SpanProvider::live(live),
                         None => SpanProvider::new(None, edit.start_line, edit.orig_line_count()),
                     };
-                    rows.extend(edit.render_block(width, &provider));
+                    rows.extend(edit.render_block(width, &provider, &[]));
                     // Selection and the terminal cursor follow
                     // the buffer cursor's DISPLAY row (row 0 is
                     // the header, the buffer's display rows —
@@ -717,7 +718,7 @@ impl Model {
             EditRows {
                 path: edit.path.clone(),
                 range: edit.orig_range,
-                rows: edit.render_block(width, &provider),
+                rows: edit.render_block(width, &provider, &[]),
                 delta: edit.delta(),
             }
         });
@@ -2687,11 +2688,24 @@ fn with_clip_marker(row: &Row, width: usize) -> Cow<'_, Row> {
             }
         })
         .collect();
+    // The find overlay clamps the same way.
+    let search = row
+        .search
+        .iter()
+        .filter_map(|&(s, e, current)| {
+            if s >= keep {
+                None
+            } else {
+                Some((s, e.min(keep), current))
+            }
+        })
+        .collect();
     Cow::Owned(Row {
         text,
         kind: row.kind.clone(),
         spans,
         reversed: row.reversed,
+        search,
     })
 }
 
@@ -4917,6 +4931,7 @@ mod tests {
             kind,
             spans: Vec::new(),
             reversed: None,
+            search: Vec::new(),
         }
     }
 

@@ -1045,8 +1045,17 @@ impl EditState {
     /// segment row also carries the text selection's
     /// overlay range for its slice of the line
     /// (`Row::reversed`), so a selection renders across
-    /// wrapped segments and multiple lines.
-    pub fn render_block(&self, width: usize, provider: &SpanProvider) -> Vec<Row> {
+    /// wrapped segments and multiple lines. `search` is
+    /// the find overlay (see `crate::find`): one entry
+    /// per buffer line, raw char ranges with their
+    /// current flags, sliced per segment exactly like
+    /// the selection; an empty slice means no search.
+    pub fn render_block(
+        &self,
+        width: usize,
+        provider: &SpanProvider,
+        search: &[Vec<(usize, usize, bool)>],
+    ) -> Vec<Row> {
         let mut rows = Vec::with_capacity(self.lines.len());
         for (index, line) in self.lines.iter().enumerate() {
             let segments = model::render_text_row_segments(
@@ -1056,14 +1065,20 @@ impl EditState {
                 &line.text,
                 provider.spans_for(index),
                 self.line_selection(index),
+                search.get(index).map(Vec::as_slice).unwrap_or(&[]),
                 self.layout_term,
             );
-            rows.extend(segments.into_iter().map(|(text, spans, reversed)| Row {
-                text,
-                kind: RowKind::Edit { index },
-                spans,
-                reversed,
-            }));
+            rows.extend(
+                segments
+                    .into_iter()
+                    .map(|(text, spans, reversed, search)| Row {
+                        text,
+                        kind: RowKind::Edit { index },
+                        spans,
+                        reversed,
+                        search,
+                    }),
+            );
         }
         rows
     }
@@ -1620,7 +1635,7 @@ mod tests {
         e.start_line = 10;
         e.depth = 2;
         let provider = SpanProvider::new(None, 10, 2);
-        let rows = e.render_block(2, &provider);
+        let rows = e.render_block(2, &provider, &[]);
         assert_eq!(rows.len(), 2);
         // Index 0 sits at the header's indent (depth - 1),
         // the rest at the body indent (depth).
@@ -1665,7 +1680,7 @@ mod tests {
 
     fn wrap_rows(e: &EditState) -> Vec<Row> {
         let provider = SpanProvider::new(None, 1, e.lines.len());
-        e.render_block(1, &provider)
+        e.render_block(1, &provider, &[])
     }
 
     #[test]
@@ -1815,7 +1830,7 @@ mod tests {
         let hl = highlight::highlight("rust", &[line.to_string()])
             .expect("rust highlights");
         let provider = SpanProvider::new(Some(&hl), 1, 1);
-        let rows = e.render_block(1, &provider);
+        let rows = e.render_block(1, &provider, &[]);
         assert_eq!(rows.len(), 3);
         for row in &rows {
             assert!(
@@ -2110,7 +2125,7 @@ mod tests {
         );
         let provider = SpanProvider::new(None, 1, 2);
         // Nothing selected: no overlay anywhere.
-        let rows = e.render_block(1, &provider);
+        let rows = e.render_block(1, &provider, &[]);
         assert!(rows.iter().all(|r| r.reversed.is_none()));
         // Select (0,2)..(1,3): line 0 is marked from char
         // 2 to its end, line 1 from its start to char 3 —
@@ -2124,7 +2139,7 @@ mod tests {
         e.move_right_extend();
         e.move_right_extend(); // (1,3)
         assert_eq!(e.selection_range(), Some(((0, 2), (1, 3))));
-        let rows = e.render_block(1, &provider);
+        let rows = e.render_block(1, &provider, &[]);
         // Line 0's prefix is 6 ("1   | ", header indent);
         // line 1's is 8 (the body indent adds two spaces).
         assert_eq!(rows[0].reversed, Some((6 + 2, 6 + 5)));
