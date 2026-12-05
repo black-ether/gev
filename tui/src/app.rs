@@ -1074,7 +1074,7 @@ impl Model {
             .with_language(&self.outline.lang)
             .with_path(std::path::Path::new(&self.path));
         let extraction = rrg::extract::extract_comments(input);
-        self.comments = Some(crate::comments::build(&extraction));
+        self.comments = Some(crate::comments::build(&extraction, &self.outline.sections));
     }
 
     /// Switch the on-screen view, swapping the fold state
