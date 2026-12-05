@@ -5087,13 +5087,18 @@ impl Model {
         ))
     }
 
-    /// The default question an empty input asks, by
-    /// target: a selection asks about its lines, any
-    /// other target about its section.
+    /// The default question an empty input asks: a
+    /// selection asks about its lines; under the
+    /// `view` policy — no target at all — it asks
+    /// about the file; any other target asks about
+    /// its section.
     fn ai_default_question(&self) -> &'static str {
         match &self.ai.target {
             Some(t) if t.selection => "Explain these lines.",
-            _ => "Explain this section.",
+            _ => match self.ai.config.as_ref().map(|c| c.context_policy) {
+                Some(ai::ContextPolicy::View) => "Explain this file.",
+                _ => "Explain this section.",
+            },
         }
     }
 
@@ -5230,42 +5235,57 @@ impl Model {
     /// it is expanded either (its lines are the view's
     /// already). A cursor on the file-header row
     /// targets the file itself.
+    /// A selection target's `Target:` description and
+    /// attached blocks under the view-based policies
+    /// (`folded` and `view` render a selection ask
+    /// identically): the description names the
+    /// selection's ranges with the dedupe note, and the
+    /// blocks are the selected lines the view does not
+    /// already show.
+    fn ai_selection_desc_attached(
+        &self,
+        target: &ai::Target,
+        visible: &std::collections::HashSet<usize>,
+    ) -> (String, Vec<ai::TargetBlock>) {
+        let kept = ai::subtract_visible(&target.ranges(), visible);
+        let attached: Vec<ai::TargetBlock> = kept
+            .iter()
+            .map(|&(a, b)| ai::TargetBlock {
+                start_line: a,
+                end_line: b,
+                source: self.source_lines(a, b),
+            })
+            .collect();
+        let attached_lines: usize = kept.iter().map(|&(a, b)| b - a + 1).sum();
+        let total = target.total_lines();
+        let base = match &target.container {
+            Some(c) => format!(
+                "selection, lines {}-{} (in {})",
+                target.start_line, target.end_line, c
+            ),
+            None => format!(
+                "selection, lines {}-{}",
+                target.start_line, target.end_line
+            ),
+        };
+        let desc = if attached.is_empty() {
+            format!(
+                "{base} — every selected line is visible in the view above; no source is attached"
+            )
+        } else if attached_lines < total {
+            format!(
+                "{base} — {attached_lines} of {total} selected lines are attached below; the rest are visible in the view above"
+            )
+        } else {
+            base
+        };
+        (desc, attached)
+    }
+
     fn ai_folded_first_message(&self, target: &ai::Target, question: &str) -> String {
         let (view, visible) = self.ai_view_text();
         let (desc, attached): (String, Vec<ai::TargetBlock>) = if target.selection {
-            let kept = ai::subtract_visible(&target.ranges(), &visible);
-            let attached: Vec<ai::TargetBlock> = kept
-                .iter()
-                .map(|&(a, b)| ai::TargetBlock {
-                    start_line: a,
-                    end_line: b,
-                    source: self.source_lines(a, b),
-                })
-                .collect();
-            let attached_lines: usize = kept.iter().map(|&(a, b)| b - a + 1).sum();
-            let total = target.total_lines();
-            let base = match &target.container {
-                Some(c) => format!(
-                    "selection, lines {}-{} (in {})",
-                    target.start_line, target.end_line, c
-                ),
-                None => format!(
-                    "selection, lines {}-{}",
-                    target.start_line, target.end_line
-                ),
-            };
-            let desc = if attached.is_empty() {
-                format!(
-                    "{base} — every selected line is visible in the view above; no source is attached"
-                )
-            } else if attached_lines < total {
-                format!(
-                    "{base} — {attached_lines} of {total} selected lines are attached below; the rest are visible in the view above"
-                )
-            } else {
-                base
-            };
-            (desc, attached)
+            self.ai_selection_desc_attached(target, &visible)
         } else if self.ai_cursor_on_file_header() {
             (
                 format!(
@@ -5308,29 +5328,74 @@ impl Model {
         )
     }
 
+    /// The first user message under the `view` policy:
+    /// the current folded view and the question — the
+    /// cursor has no say in it. Without a selection
+    /// there is no `Target:` line, no cursor reference
+    /// and no attached source: the question concerns
+    /// the document as a whole, wherever the cursor
+    /// happens to sit. A selection target renders
+    /// exactly as under the `folded` policy (its
+    /// `Target:` line plus the selected lines the view
+    /// does not already show).
+    fn ai_view_first_message(
+        &self,
+        target: Option<&ai::Target>,
+        question: &str,
+    ) -> String {
+        let (view, visible) = self.ai_view_text();
+        match target {
+            Some(t) if t.selection => {
+                let (desc, attached) = self.ai_selection_desc_attached(t, &visible);
+                ai::folded_context_message(
+                    &self.path,
+                    &self.outline.lang,
+                    &view,
+                    &desc,
+                    &attached,
+                    question,
+                )
+            }
+            _ => ai::view_context_message(&self.path, &self.outline.lang, &view, question),
+        }
+    }
+
     /// The folded policy's first-turn preview line: the
     /// policy, the view's row count, the target as a
     /// reference (or the selection with its post-dedupe
     /// attach count), and the send.
+    /// The view-based policies' selection preview
+    /// segment (`folded` and `view` phrase a selection
+    /// ask identically): the view's row count, the
+    /// selection's span, and its post-dedupe attach
+    /// count.
+    fn ai_selection_preview(
+        &self,
+        rows: usize,
+        t: &ai::Target,
+        est: usize,
+        cfg: &ai::AiConfig,
+    ) -> String {
+        let (_, visible) = self.ai_view_text();
+        let kept = ai::subtract_visible(&t.ranges(), &visible);
+        let attached: usize = kept.iter().map(|&(a, b)| b - a + 1).sum();
+        format!(
+            "folded view · {} rows · selection · lines {}–{} · {} of {} lines attached · {} tokens → {} @ {}",
+            rows,
+            t.start_line,
+            t.end_line,
+            attached,
+            t.total_lines(),
+            ai::fmt_tokens(est),
+            cfg.model,
+            cfg.host()
+        )
+    }
+
     fn ai_folded_preview(&self, est: usize, cfg: &ai::AiConfig) -> String {
         let rows = self.rows.len();
         match &self.ai.target {
-            Some(t) if t.selection => {
-                let (_, visible) = self.ai_view_text();
-                let kept = ai::subtract_visible(&t.ranges(), &visible);
-                let attached: usize = kept.iter().map(|&(a, b)| b - a + 1).sum();
-                format!(
-                    "folded view · {} rows · selection · lines {}–{} · {} of {} lines attached · {} tokens → {} @ {}",
-                    rows,
-                    t.start_line,
-                    t.end_line,
-                    attached,
-                    t.total_lines(),
-                    ai::fmt_tokens(est),
-                    cfg.model,
-                    cfg.host()
-                )
-            }
+            Some(t) if t.selection => self.ai_selection_preview(rows, t, est, cfg),
             Some(t) => {
                 let phrase = if self.ai_cursor_on_file_header() {
                     format!("file {}", self.ai_file_name())
@@ -5356,6 +5421,25 @@ impl Model {
         }
     }
 
+    /// The view policy's first-turn preview line: the
+    /// view and the send, with no target segment — the
+    /// cursor does not figure in it. A selection target
+    /// carries the same selection segment as the
+    /// folded policy's preview.
+    fn ai_view_preview(&self, est: usize, cfg: &ai::AiConfig) -> String {
+        let rows = self.rows.len();
+        match &self.ai.target {
+            Some(t) if t.selection => self.ai_selection_preview(rows, t, est, cfg),
+            _ => format!(
+                "folded view · {} rows · {} tokens → {} @ {}",
+                rows,
+                ai::fmt_tokens(est),
+                cfg.model,
+                cfg.host()
+            ),
+        }
+    }
+
     /// The full message list a send of `question` would
     /// produce: system + history + the new user message
     /// (the context block on the first turn, the bare
@@ -5363,7 +5447,10 @@ impl Model {
     /// follows the effective config's context policy:
     /// `full` is the original outline-plus-source
     /// assembly; `folded` sends the current folded
-    /// view (see `ai_folded_first_message`).
+    /// view with the cursor target as a reference (see
+    /// `ai_folded_first_message`); `view` sends the
+    /// folded view alone, with no cursor target at all
+    /// (see `ai_view_first_message`).
     fn ai_pending_messages(&self, question: &str) -> Vec<ai::ChatMessage> {
         let Some(cfg) = &self.ai.config else {
             return Vec::new();
@@ -5387,8 +5474,16 @@ impl Model {
                         )
                     }
                     ai::ContextPolicy::Folded => self.ai_folded_first_message(t, question),
+                    ai::ContextPolicy::View => self.ai_view_first_message(Some(t), question),
                 };
                 messages.push(ai::ChatMessage::user(first));
+            } else if cfg.context_policy == ai::ContextPolicy::View {
+                // No target at all: under the view
+                // policy the question still goes out,
+                // with the view alone.
+                messages.push(ai::ChatMessage::user(
+                    self.ai_view_first_message(None, question),
+                ));
             }
         } else {
             messages.push(ai::ChatMessage::user(question.to_string()));
@@ -5426,6 +5521,7 @@ impl Model {
         let est = ai::est_messages_tokens(&self.ai_pending_messages(question));
         let base = if self.ai.history.is_empty() {
             match cfg.context_policy {
+                ai::ContextPolicy::View => self.ai_view_preview(est, cfg),
                 ai::ContextPolicy::Folded => self.ai_folded_preview(est, cfg),
                 ai::ContextPolicy::Full => match &self.ai.target {
                     Some(t) if t.selection => format!(
@@ -5527,23 +5623,38 @@ impl Model {
             self.ai.log_ret_seq = 0;
             self.ai.log_turn_error = false;
             self.ai.log_turn_cap = false;
-            let info = match &self.ai.target {
-                Some(t) => ailog::TargetInfo {
-                    kind: if t.selection {
-                        "selection"
-                    } else if t.gap {
-                        "gap"
-                    } else {
-                        "section"
-                    },
-                    ranges: t.ranges(),
-                    breadcrumb: t.breadcrumb.clone(),
-                },
-                None => ailog::TargetInfo {
-                    kind: "section",
+            // Under the view policy a non-selection ask
+            // has no target at all: the log records it
+            // as a document ask (no ranges, no
+            // breadcrumb), whatever the cursor snapshot
+            // holds.
+            let untargeted = cfg.context_policy == ai::ContextPolicy::View
+                && !matches!(&self.ai.target, Some(t) if t.selection);
+            let info = if untargeted {
+                ailog::TargetInfo {
+                    kind: "document",
                     ranges: Vec::new(),
                     breadcrumb: String::new(),
-                },
+                }
+            } else {
+                match &self.ai.target {
+                    Some(t) => ailog::TargetInfo {
+                        kind: if t.selection {
+                            "selection"
+                        } else if t.gap {
+                            "gap"
+                        } else {
+                            "section"
+                        },
+                        ranges: t.ranges(),
+                        breadcrumb: t.breadcrumb.clone(),
+                    },
+                    None => ailog::TargetInfo {
+                        kind: "section",
+                        ranges: Vec::new(),
+                        breadcrumb: String::new(),
+                    },
+                }
             };
             log.turn_start(tid, &question, &info);
         }
@@ -10364,6 +10475,11 @@ mod tests {
         open_ai_with(m, base_url, ai::ContextPolicy::Folded);
     }
 
+    /// `open_ai` under the view context policy.
+    fn open_ai_view(m: &mut Model, base_url: &str) {
+        open_ai_with(m, base_url, ai::ContextPolicy::View);
+    }
+
     fn open_ai_with(m: &mut Model, base_url: &str, policy: ai::ContextPolicy) {
         let mut cfg = ai_test_config(base_url);
         cfg.context_policy = policy;
@@ -11503,6 +11619,12 @@ mod tests {
             TempAiHome::with_policy(url, "folded")
         }
 
+        /// A home whose ai.toml selects the view
+        /// context policy.
+        fn view(url: &str) -> TempAiHome {
+            TempAiHome::with_policy(url, "view")
+        }
+
         fn with_policy(url: &str, policy: &str) -> TempAiHome {
             let dir = std::env::temp_dir().join(format!(
                 "gev-ai-selhome-{}",
@@ -12141,6 +12263,256 @@ mod tests {
         let events = read_log_events(&session);
         assert_eq!(events[0]["kind"], "session_start");
         assert_eq!(events[0]["context_policy"], "folded");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    // ------------------------------------------------
+    // The view context policy: the folded view and
+    // the question, with no cursor target at all. Only
+    // an explicit selection adds a target.
+    // ------------------------------------------------
+
+    #[test]
+    fn view_no_selection_sends_view_and_question_only() {
+        let (url, bodies) = ai_stub_recording(vec![ai_sse(&["View answer."])]);
+        let mut m = folded_model();
+        m.selected = header_row(&m, &[0]);
+        open_ai_view(&mut m, &url);
+        // The preview names the view and the send — no
+        // target segment, whatever the cursor is on.
+        let preview = m.ai_preview();
+        assert!(
+            preview.starts_with("folded view · 4 rows · ~"),
+            "{preview}"
+        );
+        assert!(!preview.contains("target"), "{preview}");
+        assert!(preview.contains("→ stub/model @ "), "{preview}");
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(ai_answers(&m), vec!["View answer.".to_string()]);
+        // The whole first message, byte for byte: the
+        // view block and the document-level default
+        // question — no Target line, no fence.
+        let first = &m.ai.history[0].content;
+        assert_eq!(
+            first.as_str(),
+            "File: fold.rs (rust)\n\nView:\nfold.rs\n    1-3  fn alpha() {\n    4  \n    5-7  fn beta() {\n\nQuestion: Explain this file."
+        );
+        assert!(!first.contains("alpha_body"), "collapsed body stays out: {first}");
+        assert!(!first.contains("beta_body"), "collapsed body stays out: {first}");
+        // The wire body carries the same message, under
+        // the view system prompt.
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "one request went out");
+        let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(body["messages"][1]["content"], first.as_str());
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("current folded view of the whole file"), "{system}");
+        assert!(system.contains("No target is marked"), "{system}");
+    }
+
+    #[test]
+    fn view_cursor_position_does_not_change_the_payload() {
+        // The crisp property of the policy: with no
+        // selection, the cursor — parked on either
+        // section, or clicked onto a body row — has
+        // zero influence on what goes out. Three asks
+        // of the same question over the same folded
+        // state must produce byte-identical bodies.
+        let (url, bodies) = ai_stub_recording(vec![
+            ai_sse(&["One."]),
+            ai_sse(&["Two."]),
+            ai_sse(&["Three."]),
+        ]);
+        let ask = |m: &mut Model| {
+            open_ai_view(m, &url);
+            m.ai.input = "What does this do?".to_string();
+            m.ai.input_cursor = m.ai.input.chars().count();
+            press(m, KeyCode::Enter);
+            ai_wait_idle(m);
+            m.ai.history[0].content.clone()
+        };
+        // Cursor on alpha's header.
+        let mut m1 = folded_model();
+        m1.expanded.insert(vec![0]);
+        m1.rebuild();
+        m1.selected = header_row(&m1, &[0]);
+        let first1 = ask(&mut m1);
+        // Cursor on beta's header — a different section
+        // target under any cursor-based policy.
+        let mut m2 = folded_model();
+        m2.expanded.insert(vec![0]);
+        m2.rebuild();
+        m2.selected = header_row(&m2, &[1]);
+        let first2 = ask(&mut m2);
+        // Cursor moved by a click onto one of alpha's
+        // body rows (a click there moves the cursor
+        // only — no fold toggle, no view change).
+        let mut m3 = folded_model();
+        m3.expanded.insert(vec![0]);
+        m3.rebuild();
+        set_viewport(&mut m3, 80, 24, 0);
+        let expanded_before = m3.expanded.clone();
+        mouse_down(&mut m3, 4, 2);
+        mouse_up(&mut m3, 4, 2);
+        assert_eq!(m3.expanded, expanded_before, "the click changed no fold");
+        assert!(
+            matches!(&m3.rows[m3.selected].kind, RowKind::Body { line_no: 2, .. }),
+            "the click parked the cursor on alpha's body row: {:?}",
+            m3.rows[m3.selected].kind
+        );
+        let first3 = ask(&mut m3);
+        // Identical first messages…
+        assert_eq!(first1, first2);
+        assert_eq!(first1, first3);
+        assert!(first1.contains("View:\n"), "{first1}");
+        assert!(first1.contains("    2        alpha_body();"), "{first1}");
+        assert!(!first1.contains("Target:"), "no target line at all: {first1}");
+        assert!(!first1.contains("beta_body"), "{first1}");
+        // …and identical bytes on the wire.
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3, "three requests went out");
+        assert_eq!(bodies[0], bodies[1], "cursor on alpha vs beta");
+        assert_eq!(bodies[0], bodies[2], "cursor parked vs clicked");
+    }
+
+    #[test]
+    fn view_expanded_section_shows_its_lines_in_the_view() {
+        let url = ai_stub(vec![ai_sse(&["Expanded answer."])]);
+        let mut m = folded_model();
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        m.selected = header_row(&m, &[1]);
+        open_ai_view(&mut m, &url);
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        let first = &m.ai.history[0].content;
+        // Alpha's body lines ride along as numbered
+        // view rows; beta stays collapsed and hidden;
+        // and there is no target line of any kind.
+        assert!(first.contains("    2        alpha_body();"), "{first}");
+        assert!(first.contains("    3    }"), "{first}");
+        assert!(!first.contains("beta_body"), "{first}");
+        assert!(!first.contains("Target:"), "{first}");
+        assert!(!first.contains("```"), "nothing is attached: {first}");
+    }
+
+    #[test]
+    fn view_selection_of_visible_lines_attaches_nothing() {
+        let url = ai_stub(vec![ai_sse(&["Selection answer."])]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::view(&url);
+        let mut m = folded_model();
+        set_viewport(&mut m, 80, 24, 0);
+        m.expanded.insert(vec![0]);
+        m.rebuild();
+        // Select alpha's two visible body rows: the
+        // selection segment of the preview is the
+        // folded policy's, and nothing attaches.
+        drag_rows(&mut m, 2, 3);
+        press(&mut m, KeyCode::Char('a'));
+        assert!(m.ai.open);
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection);
+        let preview = m.ai_preview();
+        assert!(
+            preview.contains("selection · lines 2–3 · 0 of 2 lines attached"),
+            "{preview}"
+        );
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        let first = &m.ai.history[0].content;
+        assert!(
+            first.contains(
+                "Target: selection, lines 2-3 (in fn alpha() {) — every selected line is visible in the view above; no source is attached"
+            ),
+            "{first}"
+        );
+        assert!(!first.contains("```"), "no duplicate block: {first}");
+        assert_eq!(first.matches("alpha_body").count(), 1, "{first}");
+        assert!(first.contains("Question: Explain these lines."), "{first}");
+    }
+
+    #[test]
+    fn view_selection_of_a_folded_header_attaches_its_hidden_lines() {
+        let url = ai_stub(vec![ai_sse(&["Header answer."])]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let _home = TempAiHome::view(&url);
+        let mut m = folded_model();
+        set_viewport(&mut m, 80, 24, 0);
+        // All folded; select beta's folded header (row
+        // 3): lines 5–7, of which only the header line
+        // is in the view — lines 6–7 attach, exactly as
+        // under the folded policy.
+        drag_rows(&mut m, 3, 3);
+        press(&mut m, KeyCode::Char('a'));
+        assert!(m.ai.open);
+        let target = m.ai.target.as_ref().expect("a target");
+        assert!(target.selection);
+        assert_eq!((target.start_line, target.end_line), (5, 7));
+        let preview = m.ai_preview();
+        assert!(
+            preview.contains("selection · lines 5–7 · 2 of 3 lines attached"),
+            "{preview}"
+        );
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        let first = &m.ai.history[0].content;
+        assert!(
+            first.contains(
+                "Target: selection, lines 5-7 (in fn beta() {) — 2 of 3 selected lines are attached below; the rest are visible in the view above"
+            ),
+            "{first}"
+        );
+        assert!(first.contains("```rust\n    beta_body();\n}\n```"), "{first}");
+        assert_eq!(first.matches("beta_body").count(), 1, "{first}");
+        assert!(!first.contains("alpha_body"), "{first}");
+    }
+
+    #[test]
+    fn view_logging_records_a_document_target() {
+        let url = ai_stub(vec![ai_sse(&["Logged answer."])]);
+        let _home_guard = HOME_LOCK.lock().unwrap();
+        let (home, log_dir) = ai_log_home(&url);
+        // The shared logging home pins `full`; rewrite
+        // its ai.toml to the view policy.
+        std::fs::write(
+            home.join(".config").join("gev").join("ai.toml"),
+            format!(
+                "base_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"stub/model\"\ncontext_policy = \"view\"\n"
+            ),
+        )
+        .unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("GEV_AI_LOG_DIR", &log_dir);
+        let mut m = folded_model();
+        // Park the cursor on beta: the log must still
+        // record a document ask — no ranges, no
+        // breadcrumb.
+        m.selected = header_row(&m, &[1]);
+        press(&mut m, KeyCode::Char('a'));
+        match &old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("GEV_AI_LOG_DIR");
+        assert!(m.ai.log.is_some(), "logging configured → logger created");
+        press(&mut m, KeyCode::Enter);
+        ai_wait_idle(&mut m);
+        assert_eq!(ai_answers(&m), vec!["Logged answer.".to_string()]);
+        drop(m);
+        let session = only_session_dir(&log_dir);
+        let events = read_log_events(&session);
+        assert_eq!(events[0]["kind"], "session_start");
+        assert_eq!(events[0]["context_policy"], "view");
+        let turn = events
+            .iter()
+            .find(|e| e["kind"] == "turn_start")
+            .expect("a turn_start event");
+        assert_eq!(turn["target"]["kind"], "document");
+        assert_eq!(turn["target"]["ranges"], serde_json::json!([]));
+        assert_eq!(turn["target"]["breadcrumb"], "");
         std::fs::remove_dir_all(&home).ok();
     }
 
