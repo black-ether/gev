@@ -37,7 +37,8 @@ pub use crate::ai_engine::client::{
     append_provider_to_config, build_request_body, config_for, list_models,
     parse_models, parse_need, request_body_bytes, resolve_key,
     resolve_provider_key, spawn_models, spawn_request, spawn_request_traced,
-    AiConfig, AiEvent, AiProviders, AppendOutcome, ChatMessage, ContextPolicy,
+    try_append_provider_to_config, AiConfig, AiEvent, AiProviders,
+    AppendAttempt, AppendFailure, AppendOutcome, ChatMessage, ContextPolicy,
     ModelInfo, Need, Provider, Usage, AI_TEMPLATE, DEFAULT_BASE_URL,
     DEFAULT_KEY_ENV, DEFAULT_MODEL,
 };
@@ -94,11 +95,19 @@ pub fn ensure_template() -> Option<PathBuf> {
 }
 
 /// Append a provider to the `ai.toml` at its default
-/// location (see `append_provider_to_config`).
-pub fn append_provider(provider: &Provider) -> AppendOutcome {
+/// location, with the detailed outcome (see
+/// `try_append_provider_to_config`): the gate's
+/// ineligibility verdict, the already-committed
+/// resolution, and typed persistence failures are
+/// distinct answers. When no config path resolves
+/// there is no file to append to — the ineligible
+/// verdict, and the caller's state fallback is the
+/// only home (as it was when this returned
+/// `AppendOutcome::FellBack` for the same case).
+pub fn append_provider(provider: &Provider) -> AppendAttempt {
     match ai_path() {
-        Some(path) => append_provider_to_config(&path, provider),
-        None => AppendOutcome::FellBack,
+        Some(path) => try_append_provider_to_config(&path, provider),
+        None => AppendAttempt::Ineligible,
     }
 }
 

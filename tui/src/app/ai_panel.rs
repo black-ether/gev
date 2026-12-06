@@ -1731,10 +1731,31 @@ impl Model {
             api_key_env,
         };
         match ai::append_provider(&provider) {
-            ai::AppendOutcome::Appended => {
-                self.ai_notice(format!("provider {name} added (saved to ai.toml)"));
+            ai::AppendAttempt::Appended {
+                durability_uncertain,
+            } => {
+                if durability_uncertain {
+                    // The entry IS in ai.toml; only
+                    // its durability confirmation
+                    // failed (amendment 5's committed
+                    // case, disclosed as such).
+                    self.ai_notice(format!(
+                        "provider {name} added (saved to ai.toml — durability unconfirmed)"
+                    ));
+                } else {
+                    self.ai_notice(format!("provider {name} added (saved to ai.toml)"));
+                }
             }
-            ai::AppendOutcome::FellBack => {
+            ai::AppendAttempt::AlreadyCommitted => {
+                // A previous attempt's commit
+                // landed (its confirmation may have
+                // been the only casualty): the entry
+                // is in ai.toml, written once.
+                self.ai_notice(format!(
+                    "provider {name} added (already saved in ai.toml)"
+                ));
+            }
+            ai::AppendAttempt::Ineligible => {
                 self.state_ai.providers.push(crate::state::AddedProvider {
                     name: provider.name.clone(),
                     base_url: provider.base_url.clone(),
@@ -1744,6 +1765,22 @@ impl Model {
                 self.ai_notice(format!(
                     "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
                 ));
+            }
+            ai::AppendAttempt::Failed(failure) => {
+                // A persistence failure is not the
+                // fallback decision: the state route
+                // is a separate, strict operation,
+                // not a silent absorber of append
+                // failures. Nothing is added
+                // anywhere; the form reopens with
+                // the failure as what it is, and
+                // the user can retry or cancel.
+                fail(
+                    form,
+                    format!("provider could not be saved to ai.toml: {failure}"),
+                    self,
+                );
+                return;
             }
         }
         self.ai.providers.push(provider);

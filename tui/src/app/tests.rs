@@ -4222,6 +4222,54 @@ fn form_add_provider_appends_to_a_plain_ai_toml() {
 }
 
 #[test]
+fn form_add_provider_surfaces_an_append_failure_without_falling_back() {
+    // A6c-3: a directory where ai.toml belongs.
+    // The append cannot even re-read the file
+    // inside the lock — a persistence failure
+    // (ReadFailed), NOT the gate's ineligibility
+    // verdict. The failure must surface as what
+    // it is: the form reopens with the error, the
+    // provider is added nowhere, and the state
+    // fallback does NOT silently absorb it (the
+    // state route is a separate strict operation,
+    // reached only by the ineligibility verdict —
+    // see the foreign-table test above).
+    let dir = std::env::temp_dir().join(format!("gev-ai-form3-{}", std::process::id()));
+    let cfg_dir = dir.join(".config").join("gev");
+    std::fs::create_dir_all(cfg_dir.join("ai.toml")).unwrap();
+    let state_path = dir.join("state.toml");
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let home_env = EnvRestore::set("HOME", dir.as_os_str());
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(state_path.clone()),
+        PersistedState::default(),
+        false,
+    );
+    open_ai(&mut m, "http://127.0.0.1:9");
+    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
+    drop(home_env);
+    let form = m.ai.form.as_ref().expect("the form reopened on the failure");
+    assert!(
+        form.error
+            .as_deref()
+            .is_some_and(|e| e.contains("could not be saved to ai.toml")),
+        "the failure is surfaced as a failure: {:?}",
+        form.error
+    );
+    assert_eq!(m.ai.providers.len(), 1, "nothing was added to the working list");
+    assert!(
+        m.state_ai.providers.is_empty(),
+        "no silent state fallback for a persistence failure"
+    );
+    assert!(
+        !state_path.exists(),
+        "no state write happened for the failed add"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
     let mut m = two_root_model();
     open_ai(&mut m, "http://127.0.0.1:9");

@@ -594,7 +594,13 @@ model = "google/gemma-4-31b-it:free"
 "##;
 
 /// The outcome of trying to persist a panel-added
-/// provider into `ai.toml`.
+/// provider into `ai.toml` — the two-verdict
+/// compatibility surface the A6a append matrix
+/// pins. Callers that must tell a gate refusal
+/// (ineligibility) from a persistence failure use
+/// [`try_append_provider_to_config`] and its
+/// [`AppendAttempt`] instead; this surface folds
+/// both into `FellBack`, exactly as it always has.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AppendOutcome {
     /// The `[[providers]]` entry was appended to the
@@ -604,6 +610,120 @@ pub enum AppendOutcome {
     /// caller keeps the provider in `state.toml`
     /// instead.
     FellBack,
+}
+
+/// Why the append gate did not produce a block:
+/// the gate's two verdicts, carried back through
+/// the persistence mechanism's refusal channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendGate {
+    /// The file is not eligible for appending:
+    /// absent, unparseable, or carrying a table
+    /// header that would capture the new entry.
+    /// The caller's fallback decision (store the
+    /// provider in `state.toml`) applies to this
+    /// verdict only.
+    Ineligible,
+    /// The file already carries an entry with
+    /// exactly this provider's four fields: a
+    /// previous attempt committed it (its
+    /// durability confirmation may have been the
+    /// only thing that failed). The append is
+    /// complete at the operation level — nothing
+    /// is written again.
+    AlreadyPresent,
+}
+
+/// A persistence failure of a provider append:
+/// the append was eligible (or never got to be
+/// judged) but the write itself failed. This is
+/// a different fact from [`AppendAttempt::Ineligible`]
+/// and is never folded into the fallback
+/// decision — the caller surfaces it as the
+/// failure it is. Mirrors the state layer's
+/// `StateError` split (A6c-2).
+#[derive(Debug)]
+pub enum AppendFailure {
+    /// The sidecar lock file could not be opened
+    /// or created. Nothing was written.
+    LockUnavailable(std::io::Error),
+    /// Another process held the lock past the
+    /// strict deadline. Nothing was written; the
+    /// retryable failure class.
+    LockContended,
+    /// The file could not be re-read inside the
+    /// lock (permissions, I/O). Nothing was
+    /// written. Distinct from ineligibility: an
+    /// unreadable file is a failure, an absent
+    /// or unparseable one is a verdict.
+    ReadFailed(std::io::Error),
+    /// A failure before the atomic replace
+    /// committed (temp write, rename). The file
+    /// is untouched.
+    PreCommit(std::io::Error),
+}
+
+impl std::fmt::Display for AppendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppendFailure::LockUnavailable(e) => {
+                write!(f, "the ai.toml lock file could not be opened: {e}")
+            }
+            AppendFailure::LockContended => {
+                write!(f, "another gev process is updating ai.toml")
+            }
+            AppendFailure::ReadFailed(e) => {
+                write!(f, "ai.toml could not be read: {e}")
+            }
+            AppendFailure::PreCommit(e) => {
+                write!(f, "the append failed before it was committed: {e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AppendFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AppendFailure::LockUnavailable(e)
+            | AppendFailure::ReadFailed(e)
+            | AppendFailure::PreCommit(e) => Some(e),
+            AppendFailure::LockContended => None,
+        }
+    }
+}
+
+/// The detailed outcome of a provider append
+/// attempt (A6c-3). The split that matters:
+/// [`Ineligible`](AppendAttempt::Ineligible) is
+/// the gate's verdict — the fallback decision
+/// belongs to it — while
+/// [`Failed`](AppendAttempt::Failed) is a
+/// persistence failure, surfaced as a failure
+/// and never silently converted into a fallback.
+#[derive(Debug)]
+pub enum AppendAttempt {
+    /// The entry was committed after the original
+    /// bytes. `durability_uncertain` marks the
+    /// post-commit case (amendment 5): the
+    /// replace committed — the entry **is** in
+    /// the file — but the durability confirmation
+    /// (the Unix directory fsync) failed, so the
+    /// write counts as committed with its
+    /// durability unconfirmed, never as
+    /// uncommitted.
+    Appended { durability_uncertain: bool },
+    /// The entry was already in the file (see
+    /// [`AppendGate::AlreadyPresent`]): a retry
+    /// of an append whose commit landed resolves
+    /// here instead of appending a duplicate or
+    /// refusing at the gate.
+    AlreadyCommitted,
+    /// The gate refused: the file is not eligible
+    /// for appending. Nothing was written.
+    Ineligible,
+    /// The write failed. Nothing was committed.
+    Failed(AppendFailure),
 }
 
 /// Escape a string as a TOML basic string (the subset
@@ -626,46 +746,168 @@ fn toml_basic_string(value: &str) -> String {
     out
 }
 
-/// Append a provider to `ai.toml` as a new
-/// `[[providers]]` entry — append-only: the existing
-/// bytes are never rewritten or reformatted. The
-/// append is attempted only when it is provably safe:
-/// the file exists, parses as TOML, and contains no
-/// table header other than `[[providers]]` (a value
-/// written under a trailing table header would silently
-/// land in that table, not in the new entry; a `[` at a
-/// line start inside a multi-line string also trips
-/// this check, which simply falls back — the safe
-/// direction). Anything else returns `FellBack` and the
-/// caller stores the provider in `state.toml` instead.
-pub fn append_provider_to_config(path: &std::path::Path, provider: &Provider) -> AppendOutcome {
-    use std::io::Write as _;
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return AppendOutcome::FellBack;
-    };
-    if toml::from_str::<toml::Value>(&text).is_err() {
-        return AppendOutcome::FellBack;
-    }
-    for line in text.lines() {
-        let t = line.trim_start();
-        if t.starts_with('[') && !t.starts_with("[[providers]]") {
-            return AppendOutcome::FellBack;
-        }
-    }
-    let block = format!(
+/// The block an append commits for `provider`:
+/// one `[[providers]]` entry, all four fields,
+/// in the form every append has always written.
+fn provider_block(provider: &Provider) -> String {
+    format!(
         "\n[[providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\nmodel = {}\n",
         toml_basic_string(&provider.name),
         toml_basic_string(&provider.base_url),
         toml_basic_string(&provider.api_key_env),
         toml_basic_string(&provider.model),
-    );
-    let appended = std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(block.as_bytes()));
-    match appended {
-        Ok(()) => AppendOutcome::Appended,
-        Err(_) => AppendOutcome::FellBack,
+    )
+}
+
+/// Whether the parsed file already carries a
+/// `[[providers]]` entry whose four fields are
+/// exactly `provider`'s. A same-name entry with
+/// different fields is NOT this — it appends
+/// (and is shadowed by the first, the A6a
+/// matrix's duplicate-name pin); only the exact
+/// entry makes a re-attempt resolve as already
+/// committed.
+fn provider_entry_present(value: &toml::Value, provider: &Provider) -> bool {
+    fn field<'a>(entry: &'a toml::Value, key: &str) -> &'a str {
+        entry.get(key).and_then(|v| v.as_str()).unwrap_or("")
+    }
+    let Some(entries) = value.get("providers").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        field(entry, "name") == provider.name
+            && field(entry, "base_url") == provider.base_url
+            && field(entry, "api_key_env") == provider.api_key_env
+            && field(entry, "model") == provider.model
+    })
+}
+
+/// The append safety gate, unchanged from the
+/// physical-append era (the A6a group-4 matrix
+/// is its contract): the file must exist, parse
+/// as TOML, and contain no table header other
+/// than `[[providers]]` (a value written under a
+/// trailing table header would silently land in
+/// that table, not in the new entry; a `[` at a
+/// line start inside a multi-line string also
+/// trips this check, which simply refuses — the
+/// safe direction). One check is new, ahead of
+/// the header scan: an entry with exactly this
+/// provider's fields already in the file makes
+/// the attempt [`AppendGate::AlreadyPresent`],
+/// so a retry after a committed-but-unconfirmed
+/// append resolves as complete instead of
+/// duplicating the entry.
+fn append_gate(
+    provider: &Provider,
+) -> impl FnOnce(Option<&str>) -> Result<String, AppendGate> + '_ {
+    move |current| {
+        let Some(text) = current else {
+            return Err(AppendGate::Ineligible);
+        };
+        let Ok(value) = toml::from_str::<toml::Value>(text) else {
+            return Err(AppendGate::Ineligible);
+        };
+        if provider_entry_present(&value, provider) {
+            return Err(AppendGate::AlreadyPresent);
+        }
+        for line in text.lines() {
+            let t = line.trim_start();
+            if t.starts_with('[') && !t.starts_with("[[providers]]") {
+                return Err(AppendGate::Ineligible);
+            }
+        }
+        Ok(provider_block(provider))
+    }
+}
+
+/// Append a provider to `ai.toml` as a new
+/// `[[providers]]` entry, with the full outcome
+/// distinction (A6c-3): the gate's ineligibility
+/// verdict, the already-committed resolution,
+/// and typed persistence failures are three
+/// different answers.
+///
+/// The write is the persistence mechanism's
+/// atomic append-by-replacement (amendment 1):
+/// the original bytes are re-read inside the
+/// sidecar lock, the unchanged gate judges
+/// *those* bytes, and the committed file is the
+/// original bytes plus the block, replaced
+/// atomically — every original byte preserved,
+/// logically append-only, and never a general
+/// TOML writer. An interrupted append leaves
+/// the original bytes or the original plus the
+/// whole block; the torn-file wedge the
+/// physical append could leave is unreachable
+/// through this path. Provider definitions are
+/// the strict persistence class (amendment 3):
+/// the lock wait is the 2-second management
+/// deadline, and a failure is reported, never
+/// absorbed.
+pub fn try_append_provider_to_config(
+    path: &std::path::Path,
+    provider: &Provider,
+) -> AppendAttempt {
+    use super::persist::{AppendOutcome as PersistAppendOutcome, PersistError};
+    let opts = super::persist::TransactOpts::new(Duration::from_secs(2));
+    match super::persist::append_locked(path, &opts, append_gate(provider)) {
+        Ok(PersistAppendOutcome::Appended) => AppendAttempt::Appended {
+            durability_uncertain: false,
+        },
+        Ok(PersistAppendOutcome::Refused(AppendGate::Ineligible)) => {
+            AppendAttempt::Ineligible
+        }
+        Ok(PersistAppendOutcome::Refused(AppendGate::AlreadyPresent)) => {
+            AppendAttempt::AlreadyCommitted
+        }
+        // The replace committed — the entry IS in
+        // the file; only the durability
+        // confirmation failed. Reported as the
+        // commit it is (amendment 5), and any
+        // retry resolves as AlreadyCommitted at
+        // the gate rather than duplicating.
+        Err(PersistError::PostCommitDurability(_)) => AppendAttempt::Appended {
+            durability_uncertain: true,
+        },
+        // Non-UTF-8 contents are a property of
+        // the file's contents, like unparseable
+        // TOML: the gate's family, not an I/O
+        // failure. (The physical append folded
+        // this into FellBack through
+        // `read_to_string` in the same way.)
+        Err(PersistError::MalformedContent) => AppendAttempt::Ineligible,
+        Err(PersistError::LockUnavailable(e)) => {
+            AppendAttempt::Failed(AppendFailure::LockUnavailable(e))
+        }
+        Err(PersistError::LockContended) => {
+            AppendAttempt::Failed(AppendFailure::LockContended)
+        }
+        Err(PersistError::ReadFailed(e)) => {
+            AppendAttempt::Failed(AppendFailure::ReadFailed(e))
+        }
+        Err(PersistError::PreCommit(e)) => {
+            AppendAttempt::Failed(AppendFailure::PreCommit(e))
+        }
+        Err(PersistError::Aborted(never)) => match never {},
+    }
+}
+
+/// Append a provider to `ai.toml` — the
+/// two-verdict compatibility surface over
+/// [`try_append_provider_to_config`]: an append
+/// that landed (including one already committed
+/// by a previous attempt) is `Appended`; a gate
+/// refusal and a persistence failure both fold
+/// into `FellBack`, as they did when the
+/// physical append could not tell them apart.
+/// New callers use the detailed attempt.
+pub fn append_provider_to_config(path: &std::path::Path, provider: &Provider) -> AppendOutcome {
+    match try_append_provider_to_config(path, provider) {
+        AppendAttempt::Appended { .. } | AppendAttempt::AlreadyCommitted => {
+            AppendOutcome::Appended
+        }
+        AppendAttempt::Ineligible | AppendAttempt::Failed(_) => AppendOutcome::FellBack,
     }
 }
 
@@ -1732,22 +1974,31 @@ name = "NoEndpoint"
     }
 
     // A6c-3 characterization, written against the
-    // pre-adoption append (which writes the block
+    // pre-adoption append (which wrote the block
     // with one physical `write_all` in append
-    // mode): a gev killed mid-append leaves the
+    // mode): a gev killed mid-append left the
     // original bytes plus a truncated block. The
-    // file no longer parses, so every later append
-    // refuses — the file is wedged: no provider
-    // can ever be appended again, and every future
-    // add falls back to state, until the user
-    // hand-fixes the file. This pins the outcome
-    // the A6c-3 adoption eliminates: the atomic
-    // append-by-replacement can only ever leave
-    // the original bytes or the original plus the
-    // whole block, so the append path itself can
-    // no longer produce this state.
+    // file no longer parses, so every later
+    // append refused — the file was wedged: no
+    // provider could ever be appended again, and
+    // every future add fell back to state, until
+    // the user hand-fixed the file.
+    //
+    // FLIPPED by the adoption (append-by-
+    // replacement): the torn state below is now
+    // only reachable as *legacy residue* — a file
+    // an old gev (or a hand edit) tore — never as
+    // a product of the append path itself, which
+    // can only leave the original bytes or the
+    // original plus the whole block (proven by
+    // `interrupted_append_leaves_old_or_new_and_never_wedges`).
+    // A torn file still refuses — unparseable
+    // content is ineligible, the safe direction —
+    // and the refusal is now classified as what
+    // it is (ineligibility, a content verdict)
+    // rather than an undifferentiated FellBack.
     #[test]
-    fn a6c3_char_interrupted_append_wedges_ai_toml() {
+    fn a6c3_torn_file_is_refused_as_ineligible() {
         let dir = a6a_append_dir("wedge");
         let path = dir.join("ai.toml");
         let original =
@@ -1756,7 +2007,7 @@ name = "NoEndpoint"
         // leaves: the whole original plus a prefix
         // of the block it was writing (here cut
         // mid-string, exactly where a torn
-        // `write_all` can stop).
+        // `write_all` could stop).
         let torn =
             format!("{original}\n[[providers]]\nname = \"Torn\"\nbase_url = \"https://tor");
         std::fs::write(&path, &torn).unwrap();
@@ -1765,17 +2016,441 @@ name = "NoEndpoint"
             "the torn fixture does not parse"
         );
         let new = a6a_provider("Two", "https://two.example/v1");
-        assert_eq!(
-            append_provider_to_config(&path, &new),
-            AppendOutcome::FellBack
+        assert!(
+            matches!(
+                try_append_provider_to_config(&path, &new),
+                AppendAttempt::Ineligible
+            ),
+            "a torn file is ineligible, not a persistence failure"
         );
-        // Wedged: a second attempt refuses too,
+        // The compatibility surface folds the
+        // verdict into FellBack, as it always has,
         // and neither attempt wrote anything.
         assert_eq!(
             append_provider_to_config(&path, &new),
             AppendOutcome::FellBack
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), torn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A6c-3 adoption pins: byte preservation at
+    // the adopter level. For every success cell
+    // of the A6a matrix, the committed file is
+    // EXACTLY the original bytes plus the block —
+    // not a re-rendering, not a normalization.
+    #[test]
+    fn append_by_replacement_preserves_every_original_byte() {
+        let new = a6a_provider("Two", "https://two.example/v1");
+        let block = provider_block(&new);
+        let cells: Vec<(&str, &str)> = vec![
+            (
+                "flat",
+                "base_url = \"https://openrouter.ai/api/v1\"\nmodel = \"m/1\"\napi_key_env = \"K\"\n",
+            ),
+            (
+                "provonly",
+                "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\napi_key_env = \"K1\"\nmodel = \"m1\"\n",
+            ),
+            ("empty", ""),
+            (
+                "indented",
+                "  [[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n",
+            ),
+            // No trailing newline: preservation is
+            // byte-exact, not line-based.
+            ("noeol", "model = \"x\""),
+        ];
+        for (tag, original) in cells {
+            let dir = a6a_append_dir(&format!("bytes-{tag}"));
+            let path = dir.join("ai.toml");
+            std::fs::write(&path, original).unwrap();
+            assert!(
+                matches!(
+                    try_append_provider_to_config(&path, &new),
+                    AppendAttempt::Appended {
+                        durability_uncertain: false
+                    }
+                ),
+                "cell {tag} appends"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                format!("{original}{block}").into_bytes(),
+                "cell {tag}: committed bytes are original + block, exactly"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // A6c-3 adoption pins: the outcome distinction.
+    // Ineligibility (the gate's verdicts) and
+    // persistence failures (lock, read, replace)
+    // are different answers, and only the first
+    // belongs to the fallback decision.
+    #[test]
+    fn append_attempt_distinguishes_ineligibility_from_failure() {
+        // A directory where the file belongs: the
+        // mechanism cannot re-read it inside the
+        // lock — a ReadFailed persistence failure,
+        // NOT the ineligibility the compatibility
+        // surface folds it into (the A6a matrix
+        // pin, which still holds below).
+        let dir = a6a_append_dir("distinguish");
+        let new = a6a_provider("Two", "https://two.example/v1");
+        match try_append_provider_to_config(&dir, &new) {
+            AppendAttempt::Failed(AppendFailure::ReadFailed(_)) => {}
+            other => panic!("a directory is a read failure, got {other:?}"),
+        }
+        assert_eq!(
+            append_provider_to_config(&dir, &new),
+            AppendOutcome::FellBack,
+            "the two-verdict surface folds the failure as it always has"
+        );
+        // A missing file, by contrast, is the
+        // gate's own verdict: ineligible.
+        let missing = dir.join("nope.toml");
+        assert!(matches!(
+            try_append_provider_to_config(&missing, &new),
+            AppendAttempt::Ineligible
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_attempt_lock_contention_is_a_failure_not_a_verdict() {
+        // Hold the sidecar lock on a separate
+        // handle: the append's strict 2-second
+        // wait expires into LockContended — a
+        // failure the caller surfaces, never a
+        // silent fallback. (This test takes the
+        // full deadline by design: the adopter's
+        // wait is fixed, and its expiry is the
+        // behavior under test.)
+        let dir = a6a_append_dir("contended");
+        let path = dir.join("ai.toml");
+        let original = "model = \"x\"\n";
+        std::fs::write(&path, original).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("ai.toml.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+        let new = a6a_provider("Two", "https://two.example/v1");
+        match try_append_provider_to_config(&path, &new) {
+            AppendAttempt::Failed(AppendFailure::LockContended) => {}
+            other => panic!("contention is a failure, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        lock_file.unlock().unwrap();
+        drop(lock_file);
+        // After release, the same append lands.
+        assert!(matches!(
+            try_append_provider_to_config(&path, &new),
+            AppendAttempt::Appended { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A6c-3 adoption pins: operation-level
+    // idempotence — the PostCommitDurability
+    // defense. An append whose commit landed but
+    // whose confirmation failed is retried by
+    // the caller as a fresh attempt; the fresh
+    // in-lock read shows the entry already
+    // present, and the attempt resolves as
+    // AlreadyCommitted — not a second append,
+    // not a gate refusal.
+    #[test]
+    fn append_retry_after_a_committed_append_resolves_already_committed() {
+        let dir = a6a_append_dir("idempotent");
+        let path = dir.join("ai.toml");
+        let original =
+            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        std::fs::write(&path, original).unwrap();
+        let new = a6a_provider("Two", "https://two.example/v1");
+        assert!(matches!(
+            try_append_provider_to_config(&path, &new),
+            AppendAttempt::Appended { .. }
+        ));
+        let after_first = std::fs::read(&path).unwrap();
+        // The retry: same provider, byte for byte.
+        assert!(matches!(
+            try_append_provider_to_config(&path, &new),
+            AppendAttempt::AlreadyCommitted
+        ));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            after_first,
+            "the retry wrote nothing — no duplicate entry"
+        );
+        // The compatibility surface reports the
+        // retry as the success it is.
+        assert_eq!(
+            append_provider_to_config(&path, &new),
+            AppendOutcome::Appended
+        );
+        // A same-NAME provider with different
+        // fields is not already present: it
+        // appends (and is shadowed — the A6a
+        // duplicate-name pin's behavior).
+        let changed = a6a_provider("Two", "https://changed.example/v1");
+        assert!(matches!(
+            try_append_provider_to_config(&path, &changed),
+            AppendAttempt::Appended { .. }
+        ));
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(p.list.len(), 2, "the changed duplicate is shadowed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- two-process append suite ----------
+    //
+    // The adopter-level half of amendment 6's
+    // concurrency requirements, in the persistence
+    // mechanism's self-spawn style: this test
+    // binary re-executed with `--exact` on the one
+    // test, an env var selecting the child role.
+    // Coordination is by rendezvous files, never
+    // by timing: every assertion holds under every
+    // interleaving of a correct implementation.
+
+    const APPEND_CHILD_ENV: &str = "GEV_CLIENT_CHILD";
+    const APPEND_CHILD_DIR_ENV: &str = "GEV_CLIENT_CHILD_DIR";
+    const CLIENT_TEST_PREFIX: &str = "ai_engine::client::tests::";
+
+    fn append_child_spec(test: &str) -> Option<(String, std::path::PathBuf)> {
+        let spec = std::env::var(APPEND_CHILD_ENV).ok()?;
+        let (name, role) = spec.split_once(':')?;
+        if name != test {
+            return None;
+        }
+        let dir = std::path::PathBuf::from(std::env::var(APPEND_CHILD_DIR_ENV).ok()?);
+        Some((role.to_string(), dir))
+    }
+
+    fn spawn_append_child(
+        test: &str,
+        role: &str,
+        dir: &std::path::Path,
+    ) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{CLIENT_TEST_PREFIX}{test}"),
+                "--test-threads=1",
+            ])
+            .env(APPEND_CHILD_ENV, format!("{test}:{role}"))
+            .env(APPEND_CHILD_DIR_ENV, dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_append_child(
+        mut child: std::process::Child,
+        what: &str,
+    ) -> std::process::Output {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            match child.try_wait().unwrap() {
+                Some(_) => return child.wait_with_output().unwrap(),
+                None => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "child ({what}) did not finish"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    fn assert_append_child_ok(output: &std::process::Output, what: &str) {
+        assert!(
+            output.status.success(),
+            "child ({what}) failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Poll for a rendezvous file another process
+    /// guarantees to create — a wait for a state,
+    /// not a timing assumption.
+    fn wait_for_append_file(path: &std::path::Path, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn append_child_exit(code: i32) -> ! {
+        std::process::exit(code)
+    }
+
+    /// Amendment 6, adopter level: two processes
+    /// appending *different* providers to the
+    /// same ai.toml both land — every provider
+    /// exactly once, the original bytes an intact
+    /// prefix, the file parseable throughout.
+    /// Under the physical append the gate's check
+    /// and the write read different bytes; under
+    /// append-by-replacement the whole cycle is
+    /// one locked transaction.
+    #[test]
+    fn two_processes_appending_different_providers_both_land() {
+        const TEST: &str = "two_processes_appending_different_providers_both_land";
+        if let Some((role, dir)) = append_child_spec(TEST) {
+            let target = dir.join("ai.toml");
+            wait_for_append_file(&dir.join("go"), "the start gate");
+            for i in 0..10 {
+                let provider = a6a_provider(
+                    &format!("{role}-{i}"),
+                    &format!("https://{role}-{i}.example/v1"),
+                );
+                match try_append_provider_to_config(&target, &provider) {
+                    AppendAttempt::Appended { .. } => {}
+                    other => {
+                        eprintln!("child {role} append {i} failed: {other:?}");
+                        append_child_exit(3);
+                    }
+                }
+            }
+            append_child_exit(0);
+        }
+        let dir = a6a_append_dir("concurrent");
+        let target = dir.join("ai.toml");
+        let original =
+            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        std::fs::write(&target, original).unwrap();
+        let a = spawn_append_child(TEST, "a", &dir);
+        let b = spawn_append_child(TEST, "b", &dir);
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert_append_child_ok(&wait_append_child(a, "appender a"), "appender a");
+        assert_append_child_ok(&wait_append_child(b, "appender b"), "appender b");
+        let after = std::fs::read_to_string(&target).unwrap();
+        assert!(after.starts_with(original), "every original byte preserved");
+        let p = AiProviders::from_toml_str(&after);
+        assert_eq!(
+            p.list.len(),
+            21,
+            "One + 10 + 10, each exactly once: {:?}",
+            p.list.iter().map(|x| &x.name).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Amendment 6, adopter level: a writer
+    /// killed mid-append-stream leaves the file
+    /// at the original bytes plus an integral
+    /// sequence of complete blocks — never torn —
+    /// and the next append succeeds: the wedge
+    /// the characterization pin recorded for the
+    /// physical append is unreachable here.
+    #[test]
+    fn interrupted_append_leaves_old_or_new_and_never_wedges() {
+        const TEST: &str = "interrupted_append_leaves_old_or_new_and_never_wedges";
+        if let Some((_role, dir)) = append_child_spec(TEST) {
+            let target = dir.join("ai.toml");
+            // Append distinct providers in a
+            // stream, recording progress after
+            // each commit; the parent kills this
+            // process mid-stream.
+            for i in 0.. {
+                let provider = a6a_provider(
+                    &format!("victim-{i}"),
+                    &format!("https://victim-{i}.example/v1"),
+                );
+                match try_append_provider_to_config(&target, &provider) {
+                    AppendAttempt::Appended { .. } => {
+                        std::fs::write(dir.join("progress"), i.to_string()).unwrap();
+                    }
+                    other => {
+                        eprintln!("victim append {i} failed: {other:?}");
+                        append_child_exit(3);
+                    }
+                }
+            }
+        }
+        let dir = a6a_append_dir("interrupted");
+        let target = dir.join("ai.toml");
+        let original =
+            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        std::fs::write(&target, original).unwrap();
+        let mut victim = spawn_append_child(TEST, "victim", &dir);
+        // Wait until at least one append has
+        // committed (its progress marker), or the
+        // child died on its own — the assertions
+        // below hold either way.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            if dir.join("progress").exists() {
+                break;
+            }
+            if victim.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the victim made no progress"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = victim.kill();
+        let _ = victim.wait();
+        // The file parses, starts with the
+        // original bytes, and the victim entries
+        // present form a complete prefix
+        // victim-0..victim-m: each append was
+        // atomic, so the kill truncated the
+        // sequence, never an entry.
+        let after = std::fs::read_to_string(&target).unwrap();
+        assert!(after.starts_with(original), "original bytes preserved");
+        let p = AiProviders::from_toml_str(&after);
+        let victims: Vec<&str> = p
+            .list
+            .iter()
+            .map(|x| x.name.as_str())
+            .filter(|n| n.starts_with("victim-"))
+            .collect();
+        for (i, name) in victims.iter().enumerate() {
+            assert_eq!(
+                *name,
+                format!("victim-{i}"),
+                "victim entries form a complete prefix"
+            );
+        }
+        // No wedge: appending victim-0 again —
+        // committed before the kill, or appended
+        // now — lands it exactly once, and a
+        // fresh provider appends cleanly.
+        match try_append_provider_to_config(
+            &target,
+            &a6a_provider("victim-0", "https://victim-0.example/v1"),
+        ) {
+            AppendAttempt::Appended { .. } | AppendAttempt::AlreadyCommitted => {}
+            other => panic!("the append after the kill must not be wedged: {other:?}"),
+        }
+        let fresh = a6a_provider("Fresh", "https://fresh.example/v1");
+        assert!(matches!(
+            try_append_provider_to_config(&target, &fresh),
+            AppendAttempt::Appended { .. }
+        ));
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&target).unwrap());
+        assert_eq!(
+            p.list.iter().filter(|x| x.name == "victim-0").count(),
+            1,
+            "victim-0 exactly once"
+        );
+        assert!(p.list.iter().any(|x| x.name == "Fresh"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
