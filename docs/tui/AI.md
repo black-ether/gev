@@ -33,7 +33,19 @@ model = "google/gemma-4-31b-it:free"
 | `name` | Shown in the panel's provider switcher. Must be unique in the list. |
 | `base_url` | The provider's API root. Any OpenAI-shaped chat-completions endpoint works. |
 | `api_key_env` | The **name of the environment variable** holding the API key. The key itself never goes in this file. `""` means a keyless endpoint (a local server, a stub). |
+| `auth` | Optional: how the provider authenticates — `"env"` (the key comes from the variable `api_key_env` names), `"stored"` (the key is held by gev's credential store, gevcard), or `"none"` (no key is sent). When absent, the method is derived from `api_key_env`: non-empty means `"env"`, empty means `"none"` — so files written before `auth` existed keep their exact meaning. An unrecognized value is an error: the entry is ignored and the panel says so. |
+| `credential` | The stable identifier naming this provider's credential in the gevcard store. Required when `auth = "stored"` (a stored entry without one is rejected, like an invalid `auth`); a reference only — never a key. |
 | `model` | The provider's default model slug, sent verbatim. May be left empty and picked later in the panel. |
+
+Each provider uses exactly the one method its `auth`
+selects — there is no fallback between methods: an
+`env` provider whose variable is unset never borrows
+a stored key, and a `stored` provider never reads an
+environment variable. The credential store itself
+arrives in a later stage; in this build a `stored`
+provider cannot send yet — asking with one refuses
+with a notice naming the store, rather than sending
+without its key.
 
 Two optional top-level fields sit outside the list:
 `provider = "<name>"` chooses which provider is active
