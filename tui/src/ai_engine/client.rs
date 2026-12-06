@@ -876,16 +876,49 @@ pub const AI_TEMPLATE: &str = r##"# gev AI — provider configuration for the `a
 #     `credential` field names:
 #       auth = "stored"
 #       credential = "openrouter-main"
-#     The store arrives in a later stage — in this build
-#     a "stored" provider cannot send yet: asking with
-#     one refuses with a notice rather than sending
-#     without its key. (When the store lands, its policy
-#     will live in a [gevcard] table in this file.)
+#     The store itself has landed (see Credential
+#     storage below), but in this build a "stored"
+#     provider still cannot send: the resolver wiring
+#     arrives in a later stage, and until then asking
+#     with one refuses with a notice rather than
+#     sending without its key.
 # With no `auth` field, the method is derived from
 # api_key_env exactly as above, so files written before
 # `auth` existed keep their meaning. An unrecognized
 # `auth` value is an error: the entry is ignored and the
 # panel says so — gev never guesses a method.
+#
+# Credential storage (gevcard): the keys of
+# auth = "stored" providers live in gev's
+# credential store — never in this file, which
+# holds policy only. The [gevcard] table below
+# says which store:
+#   storage = "auto" (the default): the first
+#     stored credential goes to your operating
+#     system's credential store (Windows
+#     Credential Manager, macOS Keychain, Linux
+#     Secret Service). Once that choice is made
+#     it is recorded in the table's `backend`
+#     line, and gev never moves it silently
+#     afterwards — if that store later becomes
+#     unavailable, stored providers report the
+#     store unavailable rather than falling back
+#     to anything else.
+#   storage = "keyring": always the operating
+#     system's credential store.
+#   storage = "file": the restricted plaintext
+#     file gevcard.toml beside this one (owner-
+#     only permissions on Unix, a restricted
+#     ACL on Windows). Plaintext at rest is a
+#     real weakening, so gev asks for explicit
+#     approval before a key is first stored
+#     there — and "auto" never lands there
+#     without that approval.
+# An unrecognized storage value is an error,
+# never a silent choice.
+
+[gevcard]
+storage = "auto"
 
 [[providers]]
 # Shown in the panel's provider switcher.
