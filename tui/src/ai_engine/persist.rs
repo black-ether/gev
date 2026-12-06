@@ -89,6 +89,20 @@
 //! at the bottom of this file — including the
 //! two-process concurrency suite — pin the
 //! mechanism itself.
+//!
+//! The A6e-E1 follow-up adds two narrow,
+//! adopter-driven extensions, both inert unless
+//! requested: a **post-commit verification
+//! step** ([`transact_verified`]) — the caller
+//! judges the committed bytes while the lock is
+//! still held, so verification and commit are
+//! one exclusion window — and a **Windows
+//! temp-creation hook**
+//! ([`TransactOpts::temp_create`]) for adopters
+//! whose temp files must carry creation-time
+//! properties std cannot express (gevcard's
+//! protected DACL). Neither changes the
+//! transaction's shape for existing adopters.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -116,6 +130,26 @@ pub struct TransactOpts {
     /// default (umask-filtered 0o666).
     #[cfg(unix)]
     pub mode: Option<u32>,
+    /// Creation hook for the replacement temp
+    /// file (Windows only). The mechanism creates
+    /// the temp itself with std; an adopter that
+    /// needs the temp to carry creation-time
+    /// properties std cannot express — gevcard's
+    /// protected DACL, applied through a
+    /// `SECURITY_ATTRIBUTES` at `CreateFileW`
+    /// time so the temp never exists with a
+    /// broader descriptor — supplies this hook
+    /// instead. The hook must create the file at
+    /// the given path exclusively (failing if it
+    /// already exists), empty, and positioned
+    /// for writing; the mechanism then writes,
+    /// syncs and renames it exactly as it does a
+    /// std-created temp. A same-directory rename
+    /// preserves the temp's security descriptor,
+    /// so the landed file carries the hook's
+    /// descriptor too.
+    #[cfg(windows)]
+    pub temp_create: Option<fn(&Path) -> io::Result<File>>,
 }
 
 impl TransactOpts {
@@ -126,6 +160,8 @@ impl TransactOpts {
             deadline,
             #[cfg(unix)]
             mode: None,
+            #[cfg(windows)]
+            temp_create: None,
         }
     }
 
@@ -134,6 +170,14 @@ impl TransactOpts {
     #[cfg(unix)]
     pub fn with_mode(mut self, mode: u32) -> Self {
         self.mode = Some(mode);
+        self
+    }
+
+    /// Set the Windows temp-creation hook (see
+    /// the field docs).
+    #[cfg(windows)]
+    pub fn with_temp_create(mut self, create: fn(&Path) -> io::Result<File>) -> Self {
+        self.temp_create = Some(create);
         self
     }
 }
@@ -158,6 +202,32 @@ pub enum TransactOutcome {
     Written,
     /// The transform returned "no change"; the
     /// file was not touched.
+    Unchanged,
+}
+
+/// What a [`transact_verified`] call did: a
+/// transaction whose caller supplied a
+/// post-commit verification step (see that
+/// function's docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedOutcome {
+    /// The transform's bytes were committed and
+    /// the verification step, run under the same
+    /// lock after the commit, confirmed them.
+    Verified,
+    /// The bytes **were committed** — the target
+    /// holds them — but verification did not
+    /// confirm: the checker's verdict was
+    /// negative, or the committed bytes could
+    /// not be re-read under the lock. Like
+    /// [`PersistError::PostCommitDurability`],
+    /// this must never be reported as "nothing
+    /// was written"; it is the committed-but-
+    /// unconfirmed class, at the outcome level.
+    Unconfirmed,
+    /// The transform returned "no change"; the
+    /// file was not touched and no verification
+    /// ran.
     Unchanged,
 }
 
@@ -400,6 +470,46 @@ fn sync_parent_dir(parent: &Path) -> io::Result<()> {
     dir.sync_all()
 }
 
+/// The core's own outcome: the public
+/// [`TransactOutcome`] plus the committed-but-
+/// unconfirmed case only a verification step
+/// can produce.
+enum CoreOutcome {
+    Written,
+    WrittenUnconfirmed,
+    Unchanged,
+}
+
+/// Create the replacement temp file. The
+/// Windows creation hook (see
+/// [`TransactOpts::temp_create`]) replaces the
+/// std creation when an adopter supplies one;
+/// every other case is std `create_new`, with
+/// the Unix mode applied at creation and
+/// re-asserted through the open handle, so a
+/// restricted temp never exists with looser
+/// permissions.
+fn create_temp(temp: &Path, opts: &TransactOpts) -> io::Result<File> {
+    #[cfg(windows)]
+    if let Some(create) = opts.temp_create {
+        return create(temp);
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = opts.mode {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(mode);
+    }
+    let file = options.open(temp)?;
+    #[cfg(unix)]
+    if let Some(mode) = opts.mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(file)
+}
+
 /// The byte-level transaction core. The
 /// transform receives the fresh bytes (`None`
 /// = target absent) and returns the replacement
@@ -407,11 +517,28 @@ fn sync_parent_dir(parent: &Path) -> io::Result<()> {
 /// with a fully-typed [`PersistError`] (the
 /// public wrappers map adopter errors into
 /// [`PersistError::Aborted`]).
-fn transact_core<E>(
+///
+/// `verify`, when supplied, is the post-commit
+/// verification step (A6e-E1 follow-up): after
+/// the rename and the durability step, with the
+/// sidecar lock **still held**, the core
+/// re-reads the target and hands the committed
+/// bytes to the checker, whose verdict decides
+/// between [`CoreOutcome::Written`] and
+/// [`CoreOutcome::WrittenUnconfirmed`]. Because
+/// the lock is held throughout, no other
+/// transaction can commit between this commit
+/// and its verification — the gap a separate
+/// verification transaction would leave.
+fn transact_core<E, V>(
     path: &Path,
     opts: &TransactOpts,
     transform: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>, PersistError<E>>,
-) -> Result<TransactOutcome, PersistError<E>> {
+    verify: Option<V>,
+) -> Result<CoreOutcome, PersistError<E>>
+where
+    V: FnOnce(Option<&[u8]>) -> bool,
+{
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).map_err(PersistError::PreCommit)?;
@@ -441,26 +568,14 @@ fn transact_core<E>(
 
     let new_bytes = match transform(current.as_deref())? {
         Some(bytes) => bytes,
-        None => return Ok(TransactOutcome::Unchanged),
+        None => return Ok(CoreOutcome::Unchanged),
     };
 
     // Atomic replace: temp in the same
     // directory, fsync, rename, (Unix) dir fsync.
     let temp = temp_path_for(path, parent);
     let write_temp = (|| -> io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(mode) = opts.mode {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(mode);
-        }
-        let mut file = options.open(&temp)?;
-        #[cfg(unix)]
-        if let Some(mode) = opts.mode {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
+        let mut file = create_temp(&temp, opts)?;
         file.write_all(&new_bytes)?;
         file.sync_all()?;
         Ok(())
@@ -481,7 +596,26 @@ fn transact_core<E>(
         // as its own kind (amendment 5).
         return Err(PersistError::PostCommitDurability(e));
     }
-    Ok(TransactOutcome::Written)
+    // Post-commit verification, still under the
+    // lock (the handle drops only when this
+    // function returns): re-read the committed
+    // bytes and let the checker judge them. A
+    // re-read failure leaves the checker nothing
+    // to judge, so it is unconfirmed outright.
+    match verify {
+        None => Ok(CoreOutcome::Written),
+        Some(check) => {
+            let confirmed = match std::fs::read(path) {
+                Ok(bytes) => check(Some(&bytes)),
+                Err(_) => false,
+            };
+            if confirmed {
+                Ok(CoreOutcome::Written)
+            } else {
+                Ok(CoreOutcome::WrittenUnconfirmed)
+            }
+        }
+    }
 }
 
 /// Run one locked read-modify-write transaction
@@ -502,16 +636,25 @@ pub fn transact<E>(
     opts: &TransactOpts,
     transform: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
 ) -> Result<TransactOutcome, PersistError<E>> {
-    transact_core(path, opts, |current| {
-        let text = match current {
-            None => None,
-            Some(bytes) => Some(
-                std::str::from_utf8(bytes).map_err(|_| PersistError::MalformedContent)?,
-            ),
-        };
-        transform(text)
-            .map(|next| next.map(String::into_bytes))
-            .map_err(PersistError::Aborted)
+    let outcome = transact_core(
+        path,
+        opts,
+        |current| {
+            let text = match current {
+                None => None,
+                Some(bytes) => {
+                    Some(std::str::from_utf8(bytes).map_err(|_| PersistError::MalformedContent)?)
+                }
+            };
+            transform(text)
+                .map(|next| next.map(String::into_bytes))
+                .map_err(PersistError::Aborted)
+        },
+        None::<fn(Option<&[u8]>) -> bool>,
+    )?;
+    Ok(match outcome {
+        CoreOutcome::Written | CoreOutcome::WrittenUnconfirmed => TransactOutcome::Written,
+        CoreOutcome::Unchanged => TransactOutcome::Unchanged,
     })
 }
 
@@ -523,8 +666,79 @@ pub fn transact_bytes<E>(
     opts: &TransactOpts,
     transform: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>, E>,
 ) -> Result<TransactOutcome, PersistError<E>> {
-    transact_core(path, opts, |current| {
-        transform(current).map_err(PersistError::Aborted)
+    let outcome = transact_core(
+        path,
+        opts,
+        |current| transform(current).map_err(PersistError::Aborted),
+        None::<fn(Option<&[u8]>) -> bool>,
+    )?;
+    Ok(match outcome {
+        CoreOutcome::Written | CoreOutcome::WrittenUnconfirmed => TransactOutcome::Written,
+        CoreOutcome::Unchanged => TransactOutcome::Unchanged,
+    })
+}
+
+/// A text transaction with a post-commit
+/// verification step (A6e-E1 follow-up): like
+/// [`transact`], except that after the new
+/// bytes are committed — and before the sidecar
+/// lock is released — the mechanism re-reads
+/// the target under the same lock and hands the
+/// committed text to `verify`. The checker's
+/// verdict decides between
+/// [`VerifiedOutcome::Verified`] and
+/// [`VerifiedOutcome::Unconfirmed`]; committed
+/// bytes that are not valid UTF-8, or that
+/// cannot be re-read, are unconfirmed without
+/// consulting the checker.
+///
+/// The point of running verification inside
+/// this transaction rather than in a second one
+/// is exclusion: while the lock is held, no
+/// other transaction can commit, so the bytes
+/// verified are exactly the bytes this
+/// transaction committed — an intervening
+/// modification of the same entry cannot slip
+/// between commit and verification and make a
+/// stale verdict look fresh. The checker is a
+/// persistence-level predicate over the
+/// committed text; what "confirmed" means for a
+/// given file format is the adopter's business.
+pub fn transact_verified<E>(
+    path: &Path,
+    opts: &TransactOpts,
+    transform: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
+    verify: impl FnOnce(&str) -> bool,
+) -> Result<VerifiedOutcome, PersistError<E>> {
+    let check = |bytes: Option<&[u8]>| -> bool {
+        match bytes {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => verify(text),
+                Err(_) => false,
+            },
+            None => false,
+        }
+    };
+    let outcome = transact_core(
+        path,
+        opts,
+        |current| {
+            let text = match current {
+                None => None,
+                Some(bytes) => {
+                    Some(std::str::from_utf8(bytes).map_err(|_| PersistError::MalformedContent)?)
+                }
+            };
+            transform(text)
+                .map(|next| next.map(String::into_bytes))
+                .map_err(PersistError::Aborted)
+        },
+        Some(check),
+    )?;
+    Ok(match outcome {
+        CoreOutcome::Written => VerifiedOutcome::Verified,
+        CoreOutcome::WrittenUnconfirmed => VerifiedOutcome::Unconfirmed,
+        CoreOutcome::Unchanged => VerifiedOutcome::Unchanged,
     })
 }
 
@@ -892,6 +1106,93 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 2\n");
     }
 
+    // ---------- post-commit verification hook
+    // (A6e-E1 follow-up) ----------
+
+    #[test]
+    fn transact_verified_confirms_the_committed_bytes() {
+        let dir = TestDir::new("verify-ok");
+        let target = dir.target("state.toml");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        let outcome = transact_verified(
+            &target,
+            &opts(),
+            |current| Ok::<_, String>(Some(set_line(current.unwrap(), "a", "2"))),
+            |committed| committed == "a = 2\n",
+        )
+        .unwrap();
+        assert_eq!(outcome, VerifiedOutcome::Verified);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 2\n");
+    }
+
+    #[test]
+    fn transact_verified_negative_verdict_is_unconfirmed_not_failed() {
+        let dir = TestDir::new("verify-no");
+        let target = dir.target("state.toml");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        let outcome = transact_verified(
+            &target,
+            &opts(),
+            |current| Ok::<_, String>(Some(set_line(current.unwrap(), "a", "2"))),
+            |_committed| false,
+        )
+        .unwrap();
+        // Unconfirmed is an outcome, not an
+        // error — and the bytes DID commit.
+        assert_eq!(outcome, VerifiedOutcome::Unconfirmed);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 2\n");
+    }
+
+    #[test]
+    fn transact_verified_no_change_skips_the_checker() {
+        let dir = TestDir::new("verify-skip");
+        let target = dir.target("state.toml");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        let outcome = transact_verified(
+            &target,
+            &opts(),
+            |_current| Ok::<_, String>(None),
+            |_committed| panic!("no commit happened, so no verification may run"),
+        )
+        .unwrap();
+        assert_eq!(outcome, VerifiedOutcome::Unchanged);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
+    }
+
+    /// The load-bearing property of the hook:
+    /// the checker runs while the transaction's
+    /// lock is still held. Proven from inside
+    /// the checker itself — a second handle on
+    /// the sidecar cannot acquire the lock at
+    /// that moment (flock/LockFileEx locks are
+    /// per-handle, so this holds within one
+    /// process).
+    #[test]
+    fn transact_verified_checker_runs_under_the_lock() {
+        let dir = TestDir::new("verify-lock");
+        let target = dir.target("state.toml");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        let lock_path = lock_path_for(&target);
+        let outcome = transact_verified(
+            &target,
+            &opts(),
+            |current| Ok::<_, String>(Some(set_line(current.unwrap(), "a", "2"))),
+            |_committed| {
+                let second = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .unwrap();
+                match second.try_lock() {
+                    Err(std::fs::TryLockError::WouldBlock) => true,
+                    other => panic!("the lock must be held during verification, got {other:?}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, VerifiedOutcome::Verified);
+    }
+
     #[cfg(unix)]
     #[test]
     fn transact_mode_applies_to_the_replacement() {
@@ -1170,6 +1471,115 @@ mod tests {
         assert_eq!(outcome, TransactOutcome::Written);
         let final_text = std::fs::read_to_string(&target).unwrap();
         assert_eq!(line_value(&final_text, "alpha").as_deref(), Some("A"));
+        assert_eq!(line_value(&final_text, "beta").as_deref(), Some("B"));
+    }
+
+    /// The verification window is inside the
+    /// exclusion window (A6e-E1 follow-up): a
+    /// writer whose commit has landed but whose
+    /// verification is still running holds the
+    /// lock, so a contender transaction is
+    /// refused with `LockContended` — no
+    /// intervening commit can slip between a
+    /// commit and its verification. Proven by
+    /// construction, like the exclusion test
+    /// above: the checker's marker is written
+    /// from inside the verification step, the
+    /// contender's refusal is observed before
+    /// the verifier is released, and the target
+    /// already holds the verifier's bytes at
+    /// that moment (the commit precedes
+    /// verification; both precede the release).
+    #[test]
+    fn verification_window_excludes_a_contender() {
+        const TEST: &str = "verification_window_excludes_a_contender";
+        if let Some((role, dir)) = child_spec(TEST) {
+            let target = dir.join("state.toml");
+            match role.as_str() {
+                "verifier" => {
+                    let inside = dir.join("in-verify");
+                    let release = dir.join("release-verify");
+                    let outcome = transact_verified(
+                        &target,
+                        &TransactOpts::new(Duration::from_secs(30)),
+                        |cur| Ok::<_, String>(Some(set_line(cur.unwrap(), "alpha", "V"))),
+                        |committed| {
+                            assert_eq!(committed, "alpha = V\nbeta = 0\n");
+                            // Inside the verification
+                            // step: announce, then
+                            // hold until released.
+                            std::fs::write(&inside, "").unwrap();
+                            wait_for_file(&release, "the verifier's release");
+                            true
+                        },
+                    );
+                    match outcome {
+                        Ok(VerifiedOutcome::Verified) => child_exit(0),
+                        other => {
+                            eprintln!("verifier failed: {other:?}");
+                            child_exit(3);
+                        }
+                    }
+                }
+                "contender" => {
+                    let result = transact(
+                        &target,
+                        &TransactOpts::new(Duration::from_millis(300)),
+                        |cur| Ok::<_, String>(Some(set_line(cur.unwrap(), "beta", "B"))),
+                    );
+                    match result {
+                        Err(PersistError::LockContended) => {
+                            std::fs::write(dir.join("b-result"), "contended").unwrap();
+                            child_exit(0);
+                        }
+                        other => {
+                            std::fs::write(dir.join("b-result"), format!("{other:?}")).unwrap();
+                            child_exit(4);
+                        }
+                    }
+                }
+                _ => child_exit(2),
+            }
+        }
+        let dir = TestDir::new("verify-exclusion");
+        let target = dir.target("state.toml");
+        std::fs::write(&target, "alpha = 0\nbeta = 0\n").unwrap();
+        let verifier = spawn_child(TEST, "verifier", &dir.0);
+        // The verifier is provably inside its
+        // verification step (the marker is
+        // written by the checker, which runs
+        // after the commit, inside the lock).
+        wait_for_file(
+            &dir.0.join("in-verify"),
+            "the verifier entering verification",
+        );
+        // Its commit has already landed.
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "alpha = V\nbeta = 0\n"
+        );
+        let contender = spawn_child(TEST, "contender", &dir.0);
+        assert_child_ok(&wait_child(contender, "contender"), "contender");
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("b-result")).unwrap(),
+            "contended"
+        );
+        // The contender wrote nothing.
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "alpha = V\nbeta = 0\n"
+        );
+        std::fs::write(dir.0.join("release-verify"), "").unwrap();
+        assert_child_ok(&wait_child(verifier, "verifier"), "verifier");
+        // After the release, the contender's
+        // update goes through normally.
+        let outcome = transact(&target, &opts(), |cur| {
+            Ok::<_, String>(Some(set_line(cur.unwrap(), "beta", "B")))
+        })
+        .unwrap();
+        assert_eq!(outcome, TransactOutcome::Written);
+        let final_text = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(line_value(&final_text, "alpha").as_deref(), Some("V"));
         assert_eq!(line_value(&final_text, "beta").as_deref(), Some("B"));
     }
 
