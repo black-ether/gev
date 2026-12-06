@@ -6799,3 +6799,91 @@ fn ai_worker_disconnect_surfaces_the_unexpected_end_notice() {
     assert_eq!(m.ai.session.history().len(), 1);
     assert_eq!(m.ai.session.history()[0].role, "user");
 }
+
+// ---- Stale transcript indices after a disconnect
+// (characterization for the separately scheduled
+// fix, rrg-stale-index-fix-brief.md) ----
+
+#[test]
+fn ai_disconnect_stale_indices_append_the_next_turn_to_the_old_entries() {
+    // CURRENT BEHAVIOR, pinned so the fix's flip is
+    // exactly the expectation change below: the
+    // Disconnected arm is the one terminal arm that
+    // does NOT reset the panel's thinking/answer
+    // entry indices (Notice, completion, error and
+    // cancel all reset or take them). The stale
+    // indices survive the disconnect, so the next
+    // send's deltas resolve them and append to the
+    // PREVIOUS turn's transcript entries instead of
+    // starting fresh ones. Display-only since A5d:
+    // history and the cancel claim read the
+    // session's accumulators, not the entries.
+    let reasoning = sse_reasoning("second thought");
+    let content = sse_content("Second answer.");
+    let url = ai_stub(vec![ai_sse_events(&[
+        reasoning.as_str(),
+        content.as_str(),
+    ])]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    // First turn, driven at the drain level (the
+    // sanctioned disconnect pattern, as in the pin
+    // above): reasoning and answer deltas land,
+    // creating the thinking and answer entries and
+    // setting both entry indices.
+    m.ai.session
+        .seed_history(ai::ChatMessage::user("First question?".to_string()));
+    m.ai.entries
+        .push(AiEntry::Question("First question?".to_string()));
+    let (tx, rx) = std::sync::mpsc::channel::<ai::AiEvent>();
+    tx.send(ai::AiEvent::Reasoning("pondering".to_string()))
+        .unwrap();
+    tx.send(ai::AiEvent::Token("First answer.".to_string()))
+        .unwrap();
+    m.ai.session
+        .install_request(rx, Arc::new(AtomicBool::new(false)));
+    m.poll_ai_events();
+    assert_eq!(
+        ai_thinking_entries(&m),
+        vec![("pondering".to_string(), true)]
+    );
+    assert_eq!(ai_answers(&m), vec!["First answer.".to_string()]);
+    // The worker vanishes: the channel disconnects
+    // without a Done. The turn ends with the notice
+    // and a collapsed thinking block — but (the
+    // defect) the entry indices are left in place.
+    drop(tx);
+    m.poll_ai_events();
+    assert!(!m.ai.streaming(), "the disconnect finished the turn");
+    assert_eq!(
+        ai_notices(&m),
+        vec!["error — the request ended unexpectedly".to_string()]
+    );
+    assert_eq!(
+        ai_thinking_entries(&m),
+        vec![("pondering".to_string(), false)],
+        "the disconnect collapsed the thinking block"
+    );
+    // Second turn, sent for real against the stub.
+    m.ai.input = "Second question?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.streaming(), "the second send dispatched a request");
+    ai_wait_idle(&mut m);
+    // THE DEFECT: there is still exactly ONE
+    // thinking entry and ONE answer entry, holding
+    // both turns' text concatenated — the second
+    // turn's reasoning and answer appended to the
+    // first turn's entries (which sit above the
+    // second question in the transcript).
+    assert_eq!(
+        ai_thinking_entries(&m),
+        vec![("ponderingsecond thought".to_string(), false)],
+        "the second turn's reasoning appended to the first turn's entry"
+    );
+    assert_eq!(
+        ai_answers(&m),
+        vec!["First answer.Second answer.".to_string()],
+        "the second turn's answer appended to the first turn's entry"
+    );
+}
