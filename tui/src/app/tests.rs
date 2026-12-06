@@ -4337,7 +4337,7 @@ fn ai_config_path_resolves_under_home_config_dir() {
 fn ai_config_missing_file_loads_the_built_in_defaults() {
     let _guard = HOME_LOCK.lock().unwrap();
     let _home = ConfigHome::new("missing");
-    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    assert_eq!(ai::load_providers(), ai::AiProviders::default());
     assert_eq!(ai::load_config(), ai::AiConfig::default());
 }
 
@@ -4350,7 +4350,7 @@ fn ai_config_file_loads_with_selector_and_per_field_fallback() {
          [[providers]]\nname = \"First\"\nbase_url = \"https://one.example/v1\"\nmodel = \"m1\"\napi_key_env = \"K1\"\n\
          [[providers]]\nname = \"Second\"\nbase_url = \"https://two.example/v1\"\n",
     );
-    let providers = ai::AiProviders::load();
+    let providers = ai::load_providers();
     assert_eq!(providers.list.len(), 2);
     assert_eq!(providers.preferred.as_deref(), Some("Second"));
     // The effective config follows the file's
@@ -4376,13 +4376,13 @@ fn ai_config_malformed_or_unreadable_file_loads_the_defaults() {
     let _guard = HOME_LOCK.lock().unwrap();
     let home = ConfigHome::new("bad");
     home.write_ai_toml("this is = = not toml");
-    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    assert_eq!(ai::load_providers(), ai::AiProviders::default());
     assert_eq!(ai::load_config(), ai::AiConfig::default());
     // A directory where the file belongs cannot be
     // read as text: defaults again, never a panic.
     let _ = std::fs::remove_file(home.ai_toml_path());
     std::fs::create_dir_all(home.ai_toml_path()).unwrap();
-    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    assert_eq!(ai::load_providers(), ai::AiProviders::default());
     assert_eq!(ai::load_config(), ai::AiConfig::default());
 }
 
@@ -4396,7 +4396,7 @@ fn ai_template_is_created_once_and_never_overwritten() {
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(written, ai::AI_TEMPLATE);
     // The created template loads as the defaults.
-    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    assert_eq!(ai::load_providers(), ai::AiProviders::default());
     // An existing file — template or hand-edited —
     // is never overwritten.
     std::fs::write(&path, "model = \"mine\"\n").unwrap();

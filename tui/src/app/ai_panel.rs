@@ -325,7 +325,7 @@ impl Model {
         // takes effect on the next open. Providers the
         // panel itself added that live in state join the
         // file's list (the file wins name clashes).
-        let parsed = ai::AiProviders::load();
+        let parsed = ai::load_providers();
         let mut list = parsed.list.clone();
         for added in &self.state_ai.providers {
             if list.iter().any(|p| p.name == added.name) {
