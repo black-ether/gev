@@ -7,9 +7,7 @@
 //! protocol and client live in `crate::ai`; the
 //! research logger is `crate::ailog`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -31,9 +29,10 @@ use super::{render, Model};
 /// One entry of the AI panel's transcript (see
 /// `crate::ai` for the protocol and client). The
 /// transcript is the panel's display record; the API
-/// history in `AiPanel` is the wire record — the two
-/// are kept in step by the send/finalize paths, not by
-/// construction.
+/// history in the panel's `Session` (see
+/// `crate::ai_engine::session`) is the wire record —
+/// the two are kept in step by the send/finalize
+/// paths, not by construction.
 #[derive(Debug, Clone)]
 pub(super) enum AiEntry {
     /// A question the user sent (the typed text, or the
@@ -64,14 +63,16 @@ pub(super) enum AiEntry {
 pub struct AiPanel {
     /// The panel is rendered and owns the keys.
     pub(super) open: bool,
-    /// The config resolved at the last panel open (a
-    /// fresh load each open, so an `ai.toml` edit takes
-    /// effect on the next open).
-    pub(super) config: Option<ai::AiConfig>,
-    /// The API history (user/assistant messages; the
-    /// system message is rebuilt per send). The first
-    /// user message carries the context block.
-    pub(super) history: Vec<ai::ChatMessage>,
+    /// The conversation's engine-owned lifecycle
+    /// state (A5b; see `crate::ai_engine::session`):
+    /// the resolved config snapshot (a fresh load
+    /// each open, so an `ai.toml` edit takes effect
+    /// on the next open), the API history, the
+    /// in-flight request, the NEED loop counters,
+    /// the soft-cap gate and the research-logging
+    /// group. The panel holds no shadow of any of
+    /// it — reads and writes go through the session.
+    pub(super) session: ai::Session,
     /// The transcript the panel renders.
     pub(super) entries: Vec<AiEntry>,
     /// The follow-up input's text (one logical line;
@@ -94,24 +95,10 @@ pub struct AiPanel {
     /// Fixed for the conversation's life.
     pub(super) target: Option<ai::Target>,
     pub(super) target_path: Option<Path>,
-    /// The in-flight request's event receiver and
-    /// cancel flag, while one runs.
-    pub(super) rx: Option<Receiver<ai::AiEvent>>,
-    pub(super) cancel: Option<Arc<AtomicBool>>,
     /// Transcript entry indices of the in-flight turn's
     /// thinking / answer, while streaming.
     thinking_entry: Option<usize>,
     answer_entry: Option<usize>,
-    /// NEED fetch rounds spent on the current question.
-    fetch_rounds: usize,
-    /// The model has used its fetches and been told to
-    /// answer with what it has: the next completed reply
-    /// is final even if it contains a NEED line.
-    must_answer: bool,
-    /// The current input already drew the over-cap
-    /// warning; a second Enter sends anyway. Any input
-    /// edit clears it.
-    pub(super) cap_warned: bool,
     /// The panel's inner rect from the last draw (the
     /// mouse hit test's ground truth).
     pub(super) rect: Option<Rect>,
@@ -159,34 +146,11 @@ pub struct AiPanel {
     /// panel now, once per open — the panel itself
     /// always opens, so providers stay reachable).
     setup_notice_shown: bool,
-    /// Research logging (opt-in; see `crate::ailog`):
-    /// the session logger, created at the first panel
-    /// open that finds a log directory configured.
-    /// `None` — the default — changes nothing at all.
-    pub(super) log: Option<Arc<ailog::AiLogger>>,
     /// The `log_dir` from the most recent `ai.toml`
     /// load (the `GEV_AI_LOG_DIR` env var beats it
-    /// when the logger is created).
+    /// when the logger is created). The logger itself,
+    /// once created, is attached to the session.
     log_dir_cfg: Option<String>,
-    /// The active turn's log id, while a turn runs,
-    /// and the per-turn id sequence.
-    log_turn: Option<u64>,
-    log_turn_seq: u64,
-    /// Request / retrieval counters within the
-    /// active turn.
-    log_req_seq: u64,
-    log_ret_seq: u64,
-    /// The in-flight request's dispatch instant, and
-    /// when its first streamed event reached the
-    /// panel — the app-side timings a cancellation
-    /// claim reports (the worker's own are exact; a
-    /// cancellation usually pre-empts them).
-    log_req_started: Option<Instant>,
-    log_first_event: Option<Instant>,
-    /// The active turn saw a request error / hit the
-    /// fetch cap: `turn_end` outcome inputs.
-    log_turn_error: bool,
-    log_turn_cap: bool,
 }
 
 /// The provider/model switcher dropdown's state: a
@@ -230,7 +194,7 @@ pub(super) struct ProviderForm {
 impl AiPanel {
     /// A request is streaming in.
     pub(super) fn streaming(&self) -> bool {
-        self.rx.is_some()
+        self.session.streaming()
     }
 }
 
@@ -376,7 +340,7 @@ impl Model {
             // a selection, so it always restarts. (A
             // plain open with no selection never lands
             // here and reopens exactly as before.)
-            if !self.ai.history.is_empty() {
+            if !self.ai.session.history_is_empty() {
                 let same = match &self.ai.target {
                     Some(old) if old.selection => {
                         old.ranges() == new_target.ranges()
@@ -388,7 +352,7 @@ impl Model {
                 }
             }
         }
-        if self.ai.history.is_empty() {
+        if self.ai.session.history_is_empty() {
             // An active outline selection is the ask
             // target when there is one (snapshotted
             // here, at the open: later selection changes
@@ -406,7 +370,7 @@ impl Model {
         // (once) here and announces itself with one
         // transcript line per open.
         self.ai_log_ensure();
-        if let Some(log) = &self.ai.log {
+        if let Some(log) = self.ai.session.logger() {
             let dir = log.session_dir().display().to_string();
             self.ai_notice(format!("research logging on → {dir}"));
         }
@@ -415,7 +379,7 @@ impl Model {
         // locked door: the provider switcher must stay
         // reachable precisely when the configured
         // provider is unusable.
-        if let Some(cfg) = self.ai.config.clone() {
+        if let Some(cfg) = self.ai.session.config().cloned() {
             if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
                 self.ai_notice(ai_setup_notice(&cfg));
                 self.ai.setup_notice_shown = true;
@@ -437,7 +401,7 @@ impl Model {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| provider.model.clone());
-        self.ai.config = Some(ai::AiConfig {
+        self.ai.session.set_config(ai::AiConfig {
             provider_name: provider.name.clone(),
             base_url: provider.base_url.clone(),
             model,
@@ -455,7 +419,7 @@ impl Model {
     /// session. With nothing configured — the default
     /// — this is a no-op and no file is ever created.
     fn ai_log_ensure(&mut self) {
-        if self.ai.log.is_some() {
+        if self.ai.session.logger().is_some() {
             return;
         }
         let Some(dir) = ailog::resolve_log_dir(self.ai.log_dir_cfg.as_deref()) else {
@@ -469,7 +433,7 @@ impl Model {
         for p in &self.ai.providers {
             logger.add_secret(ai::resolve_provider_key(p).as_deref());
         }
-        let cfg = self.ai.config.clone().unwrap_or_default();
+        let cfg = self.ai.session.config().cloned().unwrap_or_default();
         logger.add_secret(ai::resolve_key(&cfg).as_deref());
         logger.session_start(serde_json::json!({
             "gev_version": env!("CARGO_PKG_VERSION"),
@@ -494,28 +458,7 @@ impl Model {
             "max_fetch_rounds": ai::MAX_FETCH_ROUNDS,
             "log_dir": dir.display().to_string(),
         }));
-        self.ai.log = Some(logger);
-    }
-
-    /// Close out the active log turn (a request flow
-    /// reached its end): the outcome is the turn's
-    /// error when one was seen, else `cap_stopped`
-    /// when the fetch cap forced the final answer,
-    /// else `answered`.
-    fn ai_log_turn_finish(&mut self) {
-        let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) else {
-            return;
-        };
-        let outcome = if self.ai.log_turn_error {
-            "error"
-        } else if self.ai.log_turn_cap {
-            "cap_stopped"
-        } else {
-            "answered"
-        };
-        self.ai.log_turn_error = false;
-        self.ai.log_turn_cap = false;
-        log.turn_end(tid, outcome);
+        self.ai.session.attach_logger(logger);
     }
 
     /// Push a panel-level notice and stick the
@@ -530,25 +473,14 @@ impl Model {
     /// without a word. The panel's config and provider
     /// state stay; only the conversation goes.
     fn clear_ai_conversation(&mut self) {
-        // A conversation dropped mid-turn closes its
-        // log turn as cancelled; the in-flight
-        // request's own end is claimed by its worker
-        // when it notices the cancellation.
-        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) {
-            log.turn_end(tid, "cancelled");
-        }
-        if let Some(c) = &self.ai.cancel {
-            c.store(true, Ordering::Relaxed);
-        }
-        self.ai.rx = None;
-        self.ai.cancel = None;
-        self.ai.history.clear();
+        // The engine-owned half (history, the
+        // in-flight request, the loop counters, the
+        // log turn's cancelled close) is the session's;
+        // the display half is dropped here.
+        self.ai.session.clear_conversation();
         self.ai.entries.clear();
         self.ai.target = None;
         self.ai.target_path = None;
-        self.ai.fetch_rounds = 0;
-        self.ai.must_answer = false;
-        self.ai.cap_warned = false;
         self.ai.thinking_entry = None;
         self.ai.answer_entry = None;
         self.ai.dropdown = None;
@@ -560,7 +492,7 @@ impl Model {
     /// describes the old text). An in-flight request is
     /// cancelled; the panel, if open, keeps a notice.
     pub(super) fn reset_ai_conversation(&mut self) {
-        let had = !self.ai.history.is_empty() || !self.ai.entries.is_empty();
+        let had = !self.ai.session.history_is_empty() || !self.ai.entries.is_empty();
         self.clear_ai_conversation();
         if had && self.ai.open {
             self.ai.entries.push(AiEntry::Notice(
@@ -843,7 +775,7 @@ impl Model {
     fn ai_default_question(&self) -> &'static str {
         match &self.ai.target {
             Some(t) if t.selection => "Explain these lines.",
-            _ => match self.ai.config.as_ref().map(|c| c.context_policy) {
+            _ => match self.ai.session.config().map(|c| c.context_policy) {
                 Some(ai::ContextPolicy::View) => "Explain this file.",
                 _ => "Explain this section.",
             },
@@ -1200,12 +1132,12 @@ impl Model {
     /// folded view alone, with no cursor target at all
     /// (see `ai_view_first_message`).
     pub(super) fn ai_pending_messages(&self, question: &str) -> Vec<ai::ChatMessage> {
-        let Some(cfg) = &self.ai.config else {
+        let Some(cfg) = self.ai.session.config() else {
             return Vec::new();
         };
         let mut messages = vec![ai::ChatMessage::system(ai::system_content(cfg))];
-        messages.extend(self.ai.history.iter().cloned());
-        if self.ai.history.is_empty() {
+        messages.extend(self.ai.session.history().iter().cloned());
+        if self.ai.session.history_is_empty() {
             if let Some(t) = &self.ai.target {
                 let first = match cfg.context_policy {
                     ai::ContextPolicy::Full => {
@@ -1242,7 +1174,7 @@ impl Model {
     /// The muted preview line above the panel input:
     /// the target and the send, or the streaming state.
     pub(super) fn ai_preview(&self) -> String {
-        let Some(cfg) = &self.ai.config else {
+        let Some(cfg) = self.ai.session.config() else {
             return String::new();
         };
         if self.ai.streaming() {
@@ -1267,7 +1199,7 @@ impl Model {
             typed
         };
         let est = ai::est_messages_tokens(&self.ai_pending_messages(question));
-        let base = if self.ai.history.is_empty() {
+        let base = if self.ai.session.history_is_empty() {
             match cfg.context_policy {
                 ai::ContextPolicy::View => self.ai_view_preview(est, cfg),
                 ai::ContextPolicy::Folded => self.ai_folded_preview(est, cfg),
@@ -1307,7 +1239,7 @@ impl Model {
             )
         };
         if est > ai::SOFT_CAP_TOKENS {
-            if self.ai.cap_warned {
+            if self.ai.session.cap_warned() {
                 format!("{base} · over the ~8k soft cap — Enter again to send anyway")
             } else {
                 format!("{base} · over the ~8k soft cap")
@@ -1317,31 +1249,62 @@ impl Model {
         }
     }
 
+    /// The ask target as the research log's
+    /// `turn_start` records it, under the effective
+    /// config: under the view policy a non-selection
+    /// ask has no target at all — the log records it
+    /// as a document ask (no ranges, no breadcrumb),
+    /// whatever the cursor snapshot holds.
+    fn ai_target_info(&self, cfg: &ai::AiConfig) -> ailog::TargetInfo {
+        let untargeted = cfg.context_policy == ai::ContextPolicy::View
+            && !matches!(&self.ai.target, Some(t) if t.selection);
+        if untargeted {
+            ailog::TargetInfo {
+                kind: "document",
+                ranges: Vec::new(),
+                breadcrumb: String::new(),
+            }
+        } else {
+            match &self.ai.target {
+                Some(t) => ailog::TargetInfo {
+                    kind: if t.selection {
+                        "selection"
+                    } else if t.gap {
+                        "gap"
+                    } else {
+                        "section"
+                    },
+                    ranges: t.ranges(),
+                    breadcrumb: t.breadcrumb.clone(),
+                },
+                None => ailog::TargetInfo {
+                    kind: "section",
+                    ranges: Vec::new(),
+                    breadcrumb: String::new(),
+                },
+            }
+        }
+    }
+
     /// Send the input's question (Enter in the panel).
-    /// Over the soft cap, the first Enter only arms the
-    /// warning the preview line shows; the second sends.
+    /// The panel-side wrapper around
+    /// `Session::send`: it resolves the question,
+    /// assembles the pending messages with the
+    /// panel's context gatherers, and builds the
+    /// log's target record; the session runs the
+    /// refusal checks, the soft-cap gate, the log
+    /// turn start, the history push and the dispatch.
+    /// Over the soft cap, the first Enter only arms
+    /// the warning the preview line shows; the
+    /// second sends.
     fn ai_send(&mut self) {
-        if self.ai.streaming() || self.ai.config.is_none() {
-            return;
-        }
-        // The panel opens even when the active provider
-        // is unusable; sending is where that refuses.
-        let cfg = self.ai.config.clone().unwrap_or_default();
-        if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
-            self.ai_notice(ai_setup_notice(&cfg));
-            return;
-        }
-        if cfg.model.trim().is_empty() {
-            self.ai_notice(format!(
-                "no model chosen for {} — press Ctrl+P and pick one",
-                cfg.provider_name
-            ));
+        if self.ai.streaming() || self.ai.session.config().is_none() {
             return;
         }
         // A reset (reload) may have cleared the target
         // while the panel stayed open: recapture it for
         // the fresh conversation.
-        if self.ai.history.is_empty() && self.ai.target.is_none() {
+        if self.ai.session.history_is_empty() && self.ai.target.is_none() {
             let (target, path) = self
                 .selection_target()
                 .unwrap_or_else(|| self.ai_target());
@@ -1355,104 +1318,40 @@ impl Model {
             typed
         };
         let messages = self.ai_pending_messages(&question);
-        let est = ai::est_messages_tokens(&messages);
-        if est > ai::SOFT_CAP_TOKENS && !self.ai.cap_warned {
-            self.ai.cap_warned = true;
-            return;
+        let cfg = self.ai.session.config().cloned().unwrap_or_default();
+        let info = self.ai_target_info(&cfg);
+        match self.ai.session.send(&question, messages, &info) {
+            ai::SendOutcome::Dispatched => {
+                self.ai.entries.push(AiEntry::Question(question));
+                self.ai.input.clear();
+                self.ai.input_cursor = 0;
+                self.ai.follow = true;
+            }
+            // The warning is armed in the session; the
+            // preview line shows it. Nothing else
+            // happens on this Enter.
+            ai::SendOutcome::CapWarning { .. } => {}
+            ai::SendOutcome::Refused(ai::Refusal::NoKey) => {
+                self.ai_notice(ai_setup_notice(&cfg));
+            }
+            ai::SendOutcome::Refused(ai::Refusal::NoModel) => {
+                self.ai_notice(format!(
+                    "no model chosen for {} — press Ctrl+P and pick one",
+                    cfg.provider_name
+                ));
+            }
+            // The guard above returns first when no
+            // config is resolved.
+            ai::SendOutcome::Refused(ai::Refusal::NoConfig) => {}
         }
-        self.ai.cap_warned = false;
-        // The send is committed: the log turn starts
-        // here, before the first request goes out.
-        if let Some(log) = &self.ai.log {
-            self.ai.log_turn_seq += 1;
-            let tid = self.ai.log_turn_seq;
-            self.ai.log_turn = Some(tid);
-            self.ai.log_req_seq = 0;
-            self.ai.log_ret_seq = 0;
-            self.ai.log_turn_error = false;
-            self.ai.log_turn_cap = false;
-            // Under the view policy a non-selection ask
-            // has no target at all: the log records it
-            // as a document ask (no ranges, no
-            // breadcrumb), whatever the cursor snapshot
-            // holds.
-            let untargeted = cfg.context_policy == ai::ContextPolicy::View
-                && !matches!(&self.ai.target, Some(t) if t.selection);
-            let info = if untargeted {
-                ailog::TargetInfo {
-                    kind: "document",
-                    ranges: Vec::new(),
-                    breadcrumb: String::new(),
-                }
-            } else {
-                match &self.ai.target {
-                    Some(t) => ailog::TargetInfo {
-                        kind: if t.selection {
-                            "selection"
-                        } else if t.gap {
-                            "gap"
-                        } else {
-                            "section"
-                        },
-                        ranges: t.ranges(),
-                        breadcrumb: t.breadcrumb.clone(),
-                    },
-                    None => ailog::TargetInfo {
-                        kind: "section",
-                        ranges: Vec::new(),
-                        breadcrumb: String::new(),
-                    },
-                }
-            };
-            log.turn_start(tid, &question, &info);
-        }
-        if let Some(last) = messages.last() {
-            self.ai.history.push(last.clone());
-        }
-        self.ai.entries.push(AiEntry::Question(question));
-        self.ai.input.clear();
-        self.ai.input_cursor = 0;
-        self.ai.fetch_rounds = 0;
-        self.ai.must_answer = false;
-        self.ai.follow = true;
-        self.ai_dispatch();
     }
 
     /// Dispatch the request for the current history on
-    /// a worker thread (see `crate::ai::spawn_request`).
+    /// a worker thread: the dispatch itself is the
+    /// session's; the panel's half is resetting the
+    /// in-flight turn's transcript entry indices.
     fn ai_dispatch(&mut self) {
-        let Some(cfg) = self.ai.config.clone() else {
-            return;
-        };
-        let key = ai::resolve_key(&cfg);
-        let mut messages = vec![ai::ChatMessage::system(ai::system_content(&cfg))];
-        messages.extend(self.ai.history.iter().cloned());
-        // The body is built once, here: the research
-        // logger records these exact bytes and the
-        // worker sends them verbatim, so the record
-        // and the wire cannot drift apart.
-        let body = ai::request_body_bytes(&cfg, &messages);
-        let trace = match (self.ai.log.clone(), self.ai.log_turn) {
-            (Some(log), Some(tid)) => {
-                self.ai.log_req_seq += 1;
-                let rid = self.ai.log_req_seq;
-                log.add_secret(key.as_deref());
-                log.request_start(tid, rid, &body, &cfg.provider_name, &cfg.model, &cfg.base_url);
-                Some(ailog::RequestTrace {
-                    logger: log,
-                    turn_id: tid,
-                    request_id: rid,
-                })
-            }
-            _ => None,
-        };
-        self.ai.log_req_started = Some(Instant::now());
-        self.ai.log_first_event = None;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        ai::spawn_request_traced(cfg, key, body, tx, cancel.clone(), trace);
-        self.ai.rx = Some(rx);
-        self.ai.cancel = Some(cancel);
+        self.ai.session.dispatch();
         self.ai.thinking_entry = None;
         self.ai.answer_entry = None;
     }
@@ -1613,7 +1512,7 @@ impl Model {
         if let Some(d) = &mut self.ai.dropdown {
             d.selected = idx;
         }
-        if let Some(cfg) = self.ai.config.clone() {
+        if let Some(cfg) = self.ai.session.config().cloned() {
             if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
                 self.ai_notice(format!(
                     "{name}: key not set — set {} in your shell",
@@ -1882,7 +1781,7 @@ impl Model {
             selected: self.ai.active_provider,
         });
         self.ai_fetch_models();
-        if let Some(cfg) = self.ai.config.clone() {
+        if let Some(cfg) = self.ai.session.config().cloned() {
             if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
                 self.ai_notice(format!(
                     "{}: key not set — set {} in your shell",
@@ -1896,7 +1795,7 @@ impl Model {
     /// every event-loop iteration and poll timeout).
     pub fn poll_ai_events(&mut self) {
         self.poll_ai_models();
-        let Some(rx) = self.ai.rx.take() else {
+        let Some(rx) = self.ai.session.take_receiver() else {
             return;
         };
         let mut flow = AiFlow::Streaming;
@@ -1917,17 +1816,17 @@ impl Model {
                     self.ai.entries.push(AiEntry::Notice(
                         "error — the request ended unexpectedly".to_string(),
                     ));
-                    self.ai.log_turn_error = true;
+                    self.ai.session.note_turn_error();
                     flow = AiFlow::Finished;
                     break;
                 }
             }
         }
         match flow {
-            AiFlow::Streaming => self.ai.rx = Some(rx),
+            AiFlow::Streaming => self.ai.session.restore_receiver(rx),
             AiFlow::Finished => {
-                self.ai.cancel = None;
-                self.ai_log_turn_finish();
+                self.ai.session.clear_cancel();
+                self.ai.session.finish_turn_log();
             }
             AiFlow::Again => self.ai_dispatch(),
             AiFlow::Fetch(need, raw) => self.ai_do_fetch(need, raw),
@@ -1938,9 +1837,7 @@ impl Model {
     fn ai_on_event(&mut self, ev: ai::AiEvent) -> AiFlow {
         match ev {
             ai::AiEvent::Reasoning(s) => {
-                if self.ai.log_first_event.is_none() {
-                    self.ai.log_first_event = Some(Instant::now());
-                }
+                self.ai.session.note_first_event();
                 let idx = match self.ai.thinking_entry {
                     Some(i) => i,
                     None => {
@@ -1959,9 +1856,7 @@ impl Model {
                 AiFlow::Streaming
             }
             ai::AiEvent::Token(s) => {
-                if self.ai.log_first_event.is_none() {
-                    self.ai.log_first_event = Some(Instant::now());
-                }
+                self.ai.session.note_first_event();
                 let idx = match self.ai.answer_entry {
                     Some(i) => i,
                     None => {
@@ -1986,7 +1881,7 @@ impl Model {
                     .push(AiEntry::Notice(format!("error — {msg}")));
                 self.ai.thinking_entry = None;
                 self.ai.answer_entry = None;
-                self.ai.log_turn_error = true;
+                self.ai.session.note_turn_error();
                 AiFlow::Finished
             }
             ai::AiEvent::Done { usage } => self.ai_finish_done(usage),
@@ -2020,10 +1915,12 @@ impl Model {
             ));
             return AiFlow::Finished;
         }
-        self.ai.history.push(ai::ChatMessage::assistant(text.clone()));
-        if !self.ai.must_answer {
+        self.ai
+            .session
+            .push_history(ai::ChatMessage::assistant(text.clone()));
+        if !self.ai.session.must_answer() {
             if let Some(need) = ai::parse_need(&text) {
-                if self.ai.fetch_rounds < ai::MAX_FETCH_ROUNDS {
+                if self.ai.session.fetch_rounds() < ai::MAX_FETCH_ROUNDS {
                     // Drop the NEED reply's entry: it was
                     // a request, not an answer.
                     if let Some(i) = aidx {
@@ -2035,9 +1932,9 @@ impl Model {
                         .map(|l| l.trim().to_string());
                     return AiFlow::Fetch(need, raw);
                 }
-                self.ai.must_answer = true;
-                self.ai.log_turn_cap = true;
-                self.ai.history.push(ai::ChatMessage::user(
+                self.ai.session.set_must_answer(true);
+                self.ai.session.note_turn_cap();
+                self.ai.session.push_history(ai::ChatMessage::user(
                     "You have used all your fetches for this question. \
                      Answer with what you have, and say what you could not verify."
                         .to_string(),
@@ -2045,14 +1942,14 @@ impl Model {
                 return AiFlow::Again;
             }
         }
-        self.ai.must_answer = false;
+        self.ai.session.set_must_answer(false);
         AiFlow::Finished
     }
 
     /// Run one NEED fetch locally and dispatch the
     /// follow-up request with the chunk in history.
     fn ai_do_fetch(&mut self, need: ai::Need, raw_line: Option<String>) {
-        self.ai.fetch_rounds += 1;
+        self.ai.session.note_fetch_round();
         let fetch_started = Instant::now();
         let fetched = {
             let doc = PanelDocument {
@@ -2064,17 +1961,16 @@ impl Model {
         // The retrieval is a research-log event: the
         // request that triggered it is the request
         // just finished (the current per-turn count).
-        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn) {
-            self.ai.log_ret_seq += 1;
+        if let Some(rec) = self.ai.session.next_retrieval_log() {
             let (kind, argument) = match &need {
                 ai::Need::Lines(a, b) => ("lines", format!("{a}-{b}")),
                 ai::Need::Section(p) => ("section", p.clone()),
                 ai::Need::Find(t) => ("find", t.clone()),
             };
-            log.retrieval(
-                tid,
-                self.ai.log_ret_seq,
-                self.ai.log_req_seq,
+            rec.logger.retrieval(
+                rec.turn_id,
+                rec.retrieval_id,
+                rec.request_id,
                 kind,
                 &argument,
                 raw_line.as_deref(),
@@ -2092,7 +1988,9 @@ impl Model {
             format!("fetching {} · nothing found", fetched.label)
         };
         self.ai.entries.push(AiEntry::Notice(notice));
-        self.ai.history.push(ai::ChatMessage::user(fetched.content));
+        self.ai
+            .session
+            .push_history(ai::ChatMessage::user(fetched.content));
         self.ai.follow = true;
         self.ai_dispatch();
     }
@@ -2108,8 +2006,11 @@ impl Model {
         // response has arrived (the worker, still
         // blocked on the stream, would otherwise claim
         // it later and less completely), and the turn
-        // closes as cancelled.
-        if let (Some(log), Some(tid)) = (self.ai.log.clone(), self.ai.log_turn.take()) {
+        // closes as cancelled. The claim's log facts
+        // (ids, timings) come from the session; the
+        // partial texts are scraped from the entries
+        // here, as before.
+        if let Some(claim) = self.ai.session.cancel_claim() {
             let content = self
                 .ai
                 .answer_entry
@@ -2126,19 +2027,17 @@ impl Model {
                     _ => None,
                 })
                 .unwrap_or_default();
-            let duration_ms = self
-                .ai
-                .log_req_started
+            let duration_ms = claim
+                .started
                 .map(|t| t.elapsed().as_millis() as u64)
                 .unwrap_or(0);
-            let ttft_ms = self
-                .ai
-                .log_req_started
-                .zip(self.ai.log_first_event)
+            let ttft_ms = claim
+                .started
+                .zip(claim.first_event)
                 .map(|(a, b)| b.duration_since(a).as_millis() as u64);
-            log.request_end(ailog::RequestEnd {
-                turn_id: tid,
-                request_id: self.ai.log_req_seq,
+            claim.logger.request_end(ailog::RequestEnd {
+                turn_id: claim.turn_id,
+                request_id: claim.request_id,
                 outcome: "cancelled",
                 status: None,
                 duration_ms,
@@ -2152,13 +2051,9 @@ impl Model {
                     partial: true,
                 }),
             });
-            log.turn_end(tid, "cancelled");
+            self.ai.session.close_turn_cancelled();
         }
-        if let Some(c) = &self.ai.cancel {
-            c.store(true, Ordering::Relaxed);
-        }
-        self.ai.rx = None;
-        self.ai.cancel = None;
+        self.ai.session.stop_request();
         self.ai_collapse_thinking();
         self.ai.thinking_entry = None;
         match self.ai.answer_entry.take() {
@@ -2172,14 +2067,17 @@ impl Model {
                     text = t.clone();
                 }
                 if !text.is_empty() {
-                    self.ai.history.push(ai::ChatMessage::assistant(text));
-                } else if matches!(self.ai.history.last(), Some(m) if m.role == "user") {
-                    self.ai.history.pop();
+                    self.ai
+                        .session
+                        .push_history(ai::ChatMessage::assistant(text));
+                } else if matches!(self.ai.session.history().last(), Some(m) if m.role == "user")
+                {
+                    self.ai.session.pop_history();
                 }
             }
             None => {
-                if matches!(self.ai.history.last(), Some(m) if m.role == "user") {
-                    self.ai.history.pop();
+                if matches!(self.ai.session.history().last(), Some(m) if m.role == "user") {
+                    self.ai.session.pop_history();
                 }
                 self.ai.entries
                     .push(AiEntry::Notice("cancelled".to_string()));
@@ -2232,7 +2130,7 @@ impl Model {
         chars.insert(at, c);
         self.ai.input = chars.into_iter().collect();
         self.ai.input_cursor = at + 1;
-        self.ai.cap_warned = false;
+        self.ai.session.note_input_edited();
     }
 
     /// Delete from the input: `dir < 0` erases before
@@ -2255,7 +2153,7 @@ impl Model {
         next.extend_from_slice(&chars[at + 1..]);
         self.ai.input = next.into_iter().collect();
         self.ai.input_cursor = at;
-        self.ai.cap_warned = false;
+        self.ai.session.note_input_edited();
         true
     }
 
@@ -2575,8 +2473,8 @@ impl Model {
                 DropItem::CurrentModel => {
                     let cur = self
                         .ai
-                        .config
-                        .as_ref()
+                        .session
+                        .config()
                         .map(|c| c.model.clone())
                         .unwrap_or_default();
                     format!(" {cur} (current)")
@@ -2689,7 +2587,7 @@ impl Model {
         let ui = self.theme.ui().clone();
         // The title is the provider/model chip: clicking
         // it (or Ctrl+P) opens the switcher.
-        let (provider_name, model_name, key_missing) = match &self.ai.config {
+        let (provider_name, model_name, key_missing) = match self.ai.session.config() {
             Some(c) => (
                 c.provider_name.clone(),
                 if c.model.trim().is_empty() {

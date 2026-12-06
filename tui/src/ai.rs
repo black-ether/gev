@@ -6,11 +6,14 @@
 //! consumes the outline as plain text, so the tree
 //! walk stays on this side of the boundary. The
 //! provider configuration, the API transport,
-//! context preparation and retrieval execution
-//! live behind the engine boundary
+//! context preparation, retrieval execution and
+//! (A5b) the conversation session's lifecycle
+//! state and send/dispatch path live behind the
+//! engine boundary
 //! (`crate::ai_engine::client`,
 //! `crate::ai_engine::context`,
-//! `crate::ai_engine::retrieval`) and are
+//! `crate::ai_engine::retrieval`,
+//! `crate::ai_engine::session`) and are
 //! re-exported below, so every historical
 //! `crate::ai::…` path keeps resolving.
 //!
@@ -46,13 +49,9 @@ pub use crate::ai_engine::context::{
 
 pub use crate::ai_engine::retrieval::{fetch, HostDocument, SectionEntry};
 
-/// The whole-request soft cap, in estimated tokens: a
-/// first Enter over the cap only warns; a second sends.
-pub const SOFT_CAP_TOKENS: usize = 8_000;
-
-/// Fetch rounds allowed per user question before the
-/// model is told to answer with what it has.
-pub const MAX_FETCH_ROUNDS: usize = 4;
+pub use crate::ai_engine::session::{
+    Refusal, SendOutcome, Session, MAX_FETCH_ROUNDS, SOFT_CAP_TOKENS,
+};
 
 /// The `ai.toml` path: `<home>/.config/gev/ai.toml`,
 /// beside the theme and state files.

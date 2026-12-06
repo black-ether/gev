@@ -23,8 +23,20 @@
 //! lines, a flat section snapshot and find; the
 //! traversal and document knowledge stay with the
 //! host, the resolution lives here.
+//! A5b adds the conversation session (`session`):
+//! the engine-owned lifecycle state — the resolved
+//! config snapshot, the history, the in-flight
+//! request, the NEED loop counters, the soft-cap
+//! gate and the logging state group — plus the
+//! send/dispatch path. The host hands in its
+//! resolved config and its host-created logger, and
+//! assembles each send's messages; poll / finish /
+//! fetch / cancel still live host-side this stage
+//! and reach the state through the session's marked
+//! transitional accessors (A5c/A5d remove them).
 
 pub mod ailog;
 pub mod client;
 pub mod context;
 pub mod retrieval;
+pub mod session;

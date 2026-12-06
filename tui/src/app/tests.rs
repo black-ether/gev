@@ -3174,7 +3174,7 @@ fn open_ai_view(m: &mut Model, base_url: &str) {
 fn open_ai_with(m: &mut Model, base_url: &str, policy: ai::ContextPolicy) {
     let mut cfg = ai_test_config(base_url);
     cfg.context_policy = policy;
-    m.ai.config = Some(cfg);
+    m.ai.session.set_config(cfg);
     m.ai.providers = vec![ai::Provider {
         name: "stub".to_string(),
         base_url: base_url.to_string(),
@@ -3243,15 +3243,15 @@ fn ai_ask_runs_the_need_fetch_loop() {
     assert_eq!(ai_answers(&m), vec!["Fetched answer.".to_string()]);
     // History: context question, the NEED reply,
     // the fetched chunk, the final answer.
-    assert_eq!(m.ai.history.len(), 4);
+    assert_eq!(m.ai.session.history().len(), 4);
     assert!(
-        m.ai.history[2]
+        m.ai.session.history()[2]
             .content
             .starts_with("[gev fetched: lines 1–2]"),
         "fetched chunk in history: {}",
-        m.ai.history[2].content
+        m.ai.session.history()[2].content
     );
-    assert_eq!(m.ai.history[3].content, "Fetched answer.");
+    assert_eq!(m.ai.session.history()[3].content, "Fetched answer.");
 }
 
 #[test]
@@ -3281,7 +3281,7 @@ fn ai_send_over_the_cap_warns_once_then_sends() {
     // question) only warns: nothing is sent, no
     // question is recorded, the preview shows why.
     press(&mut m, KeyCode::Enter);
-    assert!(m.ai.cap_warned, "the cap warning is armed");
+    assert!(m.ai.session.cap_warned(), "the cap warning is armed");
     assert!(!m.ai.streaming(), "nothing was sent");
     assert!(m.ai.entries.is_empty(), "no question recorded yet");
     let preview = m.ai_preview();
@@ -3452,7 +3452,7 @@ fn ai_logging_records_a_need_round_verbatim() {
     // failing test cannot leak the env into others).
     drop(home_env);
     drop(log_env);
-    assert!(m.ai.log.is_some(), "logging configured → logger created");
+    assert!(m.ai.session.logger().is_some(), "logging configured → logger created");
     assert!(
         ai_notices(&m)
             .iter()
@@ -3530,7 +3530,7 @@ fn ai_logging_records_a_need_round_verbatim() {
     assert_eq!(ret["request_id"], 1);
     assert_eq!(ret["lines"], 2);
     let fetched = std::fs::read_to_string(session.join("payloads/t1-ret1-result.txt")).unwrap();
-    assert_eq!(fetched, m.ai.history[2].content, "retrieval sidecar == appended text");
+    assert_eq!(fetched, m.ai.session.history()[2].content, "retrieval sidecar == appended text");
     // turn_end aggregates equal the sums of the
     // two requests' usage.
     let turn = &events[7];
@@ -3565,7 +3565,7 @@ fn ai_logging_off_by_default_creates_nothing() {
     let mut m = two_root_model();
     press(&mut m, KeyCode::Char('a'));
     drop(home_env);
-    assert!(m.ai.log.is_none(), "no log config → no logger");
+    assert!(m.ai.session.logger().is_none(), "no log config → no logger");
     assert!(
         !ai_notices(&m).iter().any(|n| n.contains("research logging")),
         "no logging notice: {:?}",
@@ -3624,7 +3624,7 @@ fn ai_logging_records_a_cancelled_turn() {
     press(&mut m, KeyCode::Char('a'));
     drop(home_env);
     drop(log_env);
-    assert!(m.ai.log.is_some());
+    assert!(m.ai.session.logger().is_some());
     m.ai.input = "Slow question?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
@@ -3706,7 +3706,7 @@ fn ai_open_without_a_key_opens_with_the_setup_notice() {
     // refusal lands as another notice.
     press(&mut m, KeyCode::Enter);
     assert!(!m.ai.streaming(), "nothing was sent");
-    assert!(m.ai.history.is_empty(), "no question recorded");
+    assert!(m.ai.session.history().is_empty(), "no question recorded");
     assert_eq!(
         m.ai
             .entries
@@ -3835,7 +3835,7 @@ fn dropdown_lists_providers_then_models_and_a_pick_persists_the_override() {
         Some("vendor/free-one:free")
     );
     assert_eq!(
-        m.ai.config.as_ref().map(|c| c.model.as_str()),
+        m.ai.session.config().map(|c| c.model.as_str()),
         Some("vendor/free-one:free")
     );
     // Esc from a reopened dropdown just closes it.
@@ -3903,11 +3903,11 @@ fn provider_switch_persists_the_choice_and_loads_its_models() {
     press(&mut m, KeyCode::Enter);
     assert_eq!(m.ai.active_provider, 1);
     assert_eq!(
-        m.ai.config.as_ref().map(|c| c.provider_name.as_str()),
+        m.ai.session.config().map(|c| c.provider_name.as_str()),
         Some("second")
     );
     assert_eq!(
-        m.ai.config.as_ref().map(|c| c.model.as_str()),
+        m.ai.session.config().map(|c| c.model.as_str()),
         Some("second/model")
     );
     assert!(m.ai.dropdown.is_some(), "the dropdown stays open");
@@ -3924,8 +3924,8 @@ fn switching_is_disabled_while_a_request_streams() {
     let mut m = two_root_model();
     open_ai(&mut m, "http://127.0.0.1:9");
     let (tx, rx) = std::sync::mpsc::channel();
-    m.ai.rx = Some(rx);
-    m.ai.cancel = Some(Arc::new(AtomicBool::new(false)));
+    m.ai.session
+        .install_request(rx, Arc::new(AtomicBool::new(false)));
     press_ctrl(&mut m, KeyCode::Char('p'));
     assert!(m.ai.dropdown.is_none(), "no dropdown mid-stream");
     let status = m.status.clone().unwrap_or_default();
@@ -3934,8 +3934,7 @@ fn switching_is_disabled_while_a_request_streams() {
         "the status explains: {status}"
     );
     drop(tx);
-    m.ai.rx = None;
-    m.ai.cancel = None;
+    m.ai.session.stop_request();
 }
 
 /// Drive the add-provider form: open the dropdown,
@@ -3990,7 +3989,7 @@ fn form_add_provider_falls_back_to_state_when_ai_toml_cannot_be_appended() {
     assert_eq!(m.state_ai.providers.len(), 1);
     assert_eq!(m.state_ai.providers[0].name, "Local");
     assert_eq!(
-        m.ai.config.as_ref().map(|c| c.provider_name.as_str()),
+        m.ai.session.config().map(|c| c.provider_name.as_str()),
         Some("Local"),
         "the new provider is active"
     );
@@ -4259,7 +4258,7 @@ fn selection_target_body_rows_are_their_lines_with_the_section_as_container() {
     // The context message names the selection and
     // its container, marks a's header in the
     // outline, and fences exactly lines 2–3.
-    m.ai.config = Some(ai_test_config("http://127.0.0.1:9"));
+    m.ai.session.set_config(ai_test_config("http://127.0.0.1:9"));
     m.ai.target = Some(target);
     m.ai.target_path = path;
     let messages = m.ai_pending_messages("What does this do?");
@@ -4552,7 +4551,7 @@ fn a_with_a_selection_asks_about_it_and_the_snapshot_survives_clearing() {
     // question.
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains("Target: selection, lines 2-3 (in fn a() {)"),
         "{first}"
@@ -4638,7 +4637,7 @@ fn selection_reopen_with_a_different_selection_starts_fresh() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["First answer."]);
-    assert_eq!(m.ai.history.len(), 2);
+    assert_eq!(m.ai.session.history().len(), 2);
     // Close, select a different range (fn b's
     // folded header: lines 5–7), and reopen with
     // `a`: the old conversation must NOT come back.
@@ -4650,7 +4649,7 @@ fn selection_reopen_with_a_different_selection_starts_fresh() {
     let target = m.ai.target.as_ref().expect("a target");
     assert!(target.selection);
     assert_eq!((target.start_line, target.end_line), (5, 7));
-    assert!(m.ai.history.is_empty(), "the old history is gone");
+    assert!(m.ai.session.history().is_empty(), "the old history is gone");
     assert!(ai_answers(&m).is_empty(), "the old transcript is gone");
     let preview = m.ai_preview();
     assert!(
@@ -4661,8 +4660,8 @@ fn selection_reopen_with_a_different_selection_starts_fresh() {
     // the new selection, not the old one's context.
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    assert_eq!(m.ai.history.len(), 2);
-    let first = &m.ai.history[0].content;
+    assert_eq!(m.ai.session.history().len(), 2);
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains("Target: selection, lines 5-7 (in fn b() {)"),
         "{first}"
@@ -4684,7 +4683,7 @@ fn selection_reopen_with_the_same_selection_restores_the_conversation() {
     press(&mut m, KeyCode::Char('a'));
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    assert_eq!(m.ai.history.len(), 2);
+    assert_eq!(m.ai.session.history().len(), 2);
     // Close and re-select the SAME lines (a fresh
     // drag over the same rows): the ranges match
     // the stored target's, so the conversation
@@ -4693,7 +4692,7 @@ fn selection_reopen_with_the_same_selection_restores_the_conversation() {
     drag_rows(&mut m, 2, 3);
     press(&mut m, KeyCode::Char('a'));
     assert!(m.ai.open);
-    assert_eq!(m.ai.history.len(), 2, "the history is kept");
+    assert_eq!(m.ai.session.history().len(), 2, "the history is kept");
     assert_eq!(ai_answers(&m), vec!["First answer."]);
     let target = m.ai.target.as_ref().expect("a target");
     assert!(target.selection);
@@ -4713,7 +4712,7 @@ fn plain_reopen_without_a_selection_restores_the_conversation() {
     press(&mut m, KeyCode::Char('a'));
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    assert_eq!(m.ai.history.len(), 2);
+    assert_eq!(m.ai.session.history().len(), 2);
     // Close, clear the selection entirely, and
     // reopen with a plain `a`: no comparison is
     // made — the conversation (and its selection
@@ -4722,7 +4721,7 @@ fn plain_reopen_without_a_selection_restores_the_conversation() {
     m.clear_selection();
     press(&mut m, KeyCode::Char('a'));
     assert!(m.ai.open);
-    assert_eq!(m.ai.history.len(), 2, "the history is kept");
+    assert_eq!(m.ai.session.history().len(), 2, "the history is kept");
     assert_eq!(ai_answers(&m), vec!["First answer."]);
     let target = m.ai.target.as_ref().expect("a target");
     assert!(target.selection);
@@ -4748,7 +4747,7 @@ fn selection_reopen_against_a_section_conversation_starts_fresh() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Section answer."]);
-    assert_eq!(m.ai.history.len(), 2);
+    assert_eq!(m.ai.session.history().len(), 2);
     // Close and select fn a's folded header — the
     // SAME lines 1–3 as the section target. A
     // section target never matches a selection, so
@@ -4757,15 +4756,15 @@ fn selection_reopen_against_a_section_conversation_starts_fresh() {
     drag_rows(&mut m, 1, 1);
     press(&mut m, KeyCode::Char('a'));
     assert!(m.ai.open);
-    assert!(m.ai.history.is_empty(), "the old history is gone");
+    assert!(m.ai.session.history().is_empty(), "the old history is gone");
     assert!(ai_answers(&m).is_empty(), "the old transcript is gone");
     let target = m.ai.target.as_ref().expect("a target");
     assert!(target.selection, "the new target is the selection");
     assert_eq!((target.start_line, target.end_line), (1, 3));
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    assert_eq!(m.ai.history.len(), 2);
-    let first = &m.ai.history[0].content;
+    assert_eq!(m.ai.session.history().len(), 2);
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains("Target: selection, lines 1-3"),
         "{first}"
@@ -4831,7 +4830,7 @@ fn folded_collapsed_sections_send_headers_only() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Folded answer.".to_string()]);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     // The view text: the header row and both
     // sections' header lines — and no hidden body
     // lines anywhere.
@@ -4886,7 +4885,7 @@ fn folded_expanded_section_shows_its_lines_in_the_view() {
     open_ai_folded(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     // Alpha's body lines ride along as numbered
     // view rows; beta stays collapsed and hidden.
     assert!(first.contains("    2        alpha_body();"), "{first}");
@@ -4913,7 +4912,7 @@ fn folded_cursor_on_a_collapsed_section_is_reference_only() {
     open_ai_folded(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     // Alpha is expanded: its body is in the view.
     // Beta is the collapsed cursor target: only its
     // header line is present, its body is not, and
@@ -4955,7 +4954,7 @@ fn folded_selection_of_visible_lines_attaches_nothing() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains(
             "Target: selection, lines 2-3 (in fn alpha() {) — every selected line is visible in the view above; no source is attached"
@@ -4994,7 +4993,7 @@ fn folded_selection_of_a_folded_header_attaches_its_hidden_lines() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains(
             "Target: selection, lines 5-7 (in fn beta() {) — 2 of 3 selected lines are attached below; the rest are visible in the view above"
@@ -5028,7 +5027,7 @@ fn folded_file_header_cursor_targets_the_file() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["File answer.".to_string()]);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains(
             "Target: fold.rs (the whole file, 7 lines) — reference only: no source is attached"
@@ -5051,7 +5050,7 @@ fn folded_gap_cursor_is_a_visible_reference() {
     open_ai_folded(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains(
             "Target: lines 4-4 (code outside any section) — reference only: its source is not attached. It is visible in the view above"
@@ -5074,7 +5073,7 @@ fn folded_comments_view_sends_the_comment_rows() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Comment answer.".to_string()]);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(first.contains("View:\n"), "{first}");
     assert!(first.contains("2-3  Alpha section"), "{first}");
     assert!(
@@ -5110,11 +5109,11 @@ fn folded_logging_records_the_policy_in_session_start() {
     press(&mut m, KeyCode::Char('a'));
     drop(home_env);
     drop(log_env);
-    assert!(m.ai.log.is_some(), "logging configured → logger created");
+    assert!(m.ai.session.logger().is_some(), "logging configured → logger created");
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Logged answer.".to_string()]);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(first.contains("View:\n"), "the folded assembly went out: {first}");
     drop(m);
     let session = only_session_dir(&log_dir);
@@ -5151,7 +5150,7 @@ fn view_no_selection_sends_view_and_question_only() {
     // The whole first message, byte for byte: the
     // view block and the document-level default
     // question — no Target line, no fence.
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert_eq!(
         first.as_str(),
         "File: fold.rs (rust)\n\nView:\nfold.rs\n    1-3  fn alpha() {\n    4  \n    5-7  fn beta() {\n\nQuestion: Explain this file."
@@ -5188,7 +5187,7 @@ fn view_cursor_position_does_not_change_the_payload() {
         m.ai.input_cursor = m.ai.input.chars().count();
         press(m, KeyCode::Enter);
         ai_wait_idle(m);
-        m.ai.history[0].content.clone()
+        m.ai.session.history()[0].content.clone()
     };
     // Cursor on alpha's header.
     let mut m1 = folded_model();
@@ -5244,7 +5243,7 @@ fn view_expanded_section_shows_its_lines_in_the_view() {
     open_ai_view(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     // Alpha's body lines ride along as numbered
     // view rows; beta stays collapsed and hidden;
     // and there is no target line of any kind.
@@ -5279,7 +5278,7 @@ fn view_selection_of_visible_lines_attaches_nothing() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains(
             "Target: selection, lines 2-3 (in fn alpha() {) — every selected line is visible in the view above; no source is attached"
@@ -5315,7 +5314,7 @@ fn view_selection_of_a_folded_header_attaches_its_hidden_lines() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.history[0].content;
+    let first = &m.ai.session.history()[0].content;
     assert!(
         first.contains(
             "Target: selection, lines 5-7 (in fn beta() {) — 2 of 3 selected lines are attached below; the rest are visible in the view above"
@@ -5351,7 +5350,7 @@ fn view_logging_records_a_document_target() {
     press(&mut m, KeyCode::Char('a'));
     drop(home_env);
     drop(log_env);
-    assert!(m.ai.log.is_some(), "logging configured → logger created");
+    assert!(m.ai.session.logger().is_some(), "logging configured → logger created");
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Logged answer.".to_string()]);
@@ -5691,14 +5690,14 @@ fn fetch_round(m: &mut Model, need_reply: &str) -> (String, String) {
     press(m, KeyCode::Enter);
     ai_wait_idle(m);
     assert_eq!(
-        m.ai.history.len(),
+        m.ai.session.history().len(),
         4,
         "context question, NEED reply, fetched chunk, answer"
     );
     assert_eq!(ai_answers(m), vec!["Done.".to_string()]);
     let notices = ai_notices(m);
     assert_eq!(notices.len(), 1, "exactly the fetch notice: {notices:?}");
-    (m.ai.history[2].content.clone(), notices.into_iter().next().unwrap())
+    (m.ai.session.history()[2].content.clone(), notices.into_iter().next().unwrap())
 }
 
 const FETCH_NESTED_SRC: &str = "fn outer() {\n    setup();\n    fn inner() {\n        deep();\n    }\n}\nfn other() {\n    z();\n}\n";
@@ -6064,7 +6063,7 @@ fn full_policy_first_message_is_byte_pinned() {
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
+    assert_eq!(m.ai.session.history()[0].content, FULL_FIRST_MESSAGE);
     let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 1);
     let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
@@ -6295,10 +6294,10 @@ fn ai_cancel_partial_answer_stays_in_history_marked_cancelled() {
     );
     // History: the context question and the partial
     // as the assistant's message.
-    assert_eq!(m.ai.history.len(), 2);
-    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
-    assert_eq!(m.ai.history[1].role, "assistant");
-    assert_eq!(m.ai.history[1].content, "partial");
+    assert_eq!(m.ai.session.history().len(), 2);
+    assert_eq!(m.ai.session.history()[0].content, FULL_FIRST_MESSAGE);
+    assert_eq!(m.ai.session.history()[1].role, "assistant");
+    assert_eq!(m.ai.session.history()[1].content, "partial");
 }
 
 #[test]
@@ -6326,9 +6325,9 @@ fn ai_cancel_before_the_first_token_pops_the_question() {
     // holds an unanswered user message from a
     // cancelled turn.
     assert!(
-        m.ai.history.is_empty(),
+        m.ai.session.history().is_empty(),
         "the pending question was popped: {:?}",
-        m.ai.history
+        m.ai.session.history()
     );
     assert!(ai_answer_entries(&m).is_empty(), "no answer entry was created");
     assert_eq!(ai_notices(&m), vec!["cancelled".to_string()]);
@@ -6350,7 +6349,7 @@ fn ai_cancel_thinking_only_stream_pops_the_question() {
     // Reasoning alone is not an answer: the same
     // history rule as the no-token cancel applies,
     // and the thinking block is left collapsed.
-    assert!(m.ai.history.is_empty(), "the pending question was popped");
+    assert!(m.ai.session.history().is_empty(), "the pending question was popped");
     assert!(ai_answer_entries(&m).is_empty(), "no answer entry was created");
     assert_eq!(
         ai_thinking_entries(&m),
@@ -6381,17 +6380,17 @@ fn ai_cancel_during_a_need_rounds_second_request() {
     // The fetched chunk stays in history; the
     // partial follow-up answer is kept by the same
     // rule as any partial.
-    assert_eq!(m.ai.history.len(), 4);
-    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
-    assert_eq!(m.ai.history[1].role, "assistant");
-    assert_eq!(m.ai.history[1].content, "NEED: lines 1-2");
+    assert_eq!(m.ai.session.history().len(), 4);
+    assert_eq!(m.ai.session.history()[0].content, FULL_FIRST_MESSAGE);
+    assert_eq!(m.ai.session.history()[1].role, "assistant");
+    assert_eq!(m.ai.session.history()[1].content, "NEED: lines 1-2");
     assert!(
-        m.ai.history[2].content.starts_with("[gev fetched: lines 1–2]"),
+        m.ai.session.history()[2].content.starts_with("[gev fetched: lines 1–2]"),
         "the fetched chunk stayed: {}",
-        m.ai.history[2].content
+        m.ai.session.history()[2].content
     );
-    assert_eq!(m.ai.history[3].role, "assistant");
-    assert_eq!(m.ai.history[3].content, "part");
+    assert_eq!(m.ai.session.history()[3].role, "assistant");
+    assert_eq!(m.ai.session.history()[3].content, "part");
     assert_eq!(
         ai_answer_entries(&m),
         vec![("part".to_string(), false, true)],
@@ -6420,7 +6419,7 @@ fn ai_logging_cancel_claim_equals_the_transcript_partial() {
     press(&mut m, KeyCode::Char('a'));
     drop(home_env);
     drop(log_env);
-    assert!(m.ai.log.is_some(), "logging configured → logger created");
+    assert!(m.ai.session.logger().is_some(), "logging configured → logger created");
     m.ai.input = "Slow question?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
@@ -6445,9 +6444,9 @@ fn ai_logging_cancel_claim_equals_the_transcript_partial() {
         ai_thinking_entries(&m),
         vec![("deep thought".to_string(), false)]
     );
-    assert_eq!(m.ai.history.len(), 2);
-    assert_eq!(m.ai.history[1].role, "assistant");
-    assert_eq!(m.ai.history[1].content, "partial answer");
+    assert_eq!(m.ai.session.history().len(), 2);
+    assert_eq!(m.ai.session.history()[1].role, "assistant");
+    assert_eq!(m.ai.session.history()[1].content, "partial answer");
     // The claim side: the panel-claimed request_end
     // records exactly what the transcript holds —
     // this is the property the A5 session
@@ -6536,9 +6535,9 @@ fn need_chain_two_rounds_pins_second_and_third_request_bodies() {
         "both fetch notices, in order"
     );
     assert_eq!(ai_answers(&m), vec!["Final answer.".to_string()]);
-    assert_eq!(m.ai.history.len(), 6);
-    assert_eq!(m.ai.history[5].role, "assistant");
-    assert_eq!(m.ai.history[5].content, "Final answer.");
+    assert_eq!(m.ai.session.history().len(), 6);
+    assert_eq!(m.ai.session.history()[5].role, "assistant");
+    assert_eq!(m.ai.session.history()[5].content, "Final answer.");
 }
 
 // ---- Group 4: cap exhaustion (the observed sequence) ----
@@ -6631,13 +6630,13 @@ fn fetch_cap_exhaustion_pins_the_actual_sequence() {
     // NEED reply is a committed assistant message,
     // the injection follows it, and the final
     // reply — NEED line and all — closes the turn.
-    assert_eq!(m.ai.history.len(), 12);
-    assert_eq!(m.ai.history[9].role, "assistant");
-    assert_eq!(m.ai.history[9].content, "NEED: lines 6-6");
-    assert_eq!(m.ai.history[10].role, "user");
-    assert_eq!(m.ai.history[10].content, MUST_ANSWER_INJECTION);
-    assert_eq!(m.ai.history[11].role, "assistant");
-    assert_eq!(m.ai.history[11].content, "Final answer.\nNEED: lines 7-7");
+    assert_eq!(m.ai.session.history().len(), 12);
+    assert_eq!(m.ai.session.history()[9].role, "assistant");
+    assert_eq!(m.ai.session.history()[9].content, "NEED: lines 6-6");
+    assert_eq!(m.ai.session.history()[10].role, "user");
+    assert_eq!(m.ai.session.history()[10].content, MUST_ANSWER_INJECTION);
+    assert_eq!(m.ai.session.history()[11].role, "assistant");
+    assert_eq!(m.ai.session.history()[11].content, "Final answer.\nNEED: lines 7-7");
     // Transcript: exactly four fetch notices (the
     // fifth NEED reply fetched nothing); the
     // cap-triggering NEED reply's entry is NOT
@@ -6680,7 +6679,7 @@ fn fetch_cap_exhaustion_turn_ends_cap_stopped_under_logging() {
     press(&mut m, KeyCode::Char('a'));
     drop(home_env);
     drop(log_env);
-    assert!(m.ai.log.is_some(), "logging configured → logger created");
+    assert!(m.ai.session.logger().is_some(), "logging configured → logger created");
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
@@ -6735,9 +6734,9 @@ fn ai_error_reply_leaves_the_question_without_an_assistant_message() {
     assert!(ai_answers(&m).is_empty(), "no answer entry for an errored turn");
     // The asymmetry, pinned: the question STAYS in
     // history with no assistant message after it.
-    assert_eq!(m.ai.history.len(), 1);
-    assert_eq!(m.ai.history[0].role, "user");
-    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
+    assert_eq!(m.ai.session.history().len(), 1);
+    assert_eq!(m.ai.session.history()[0].role, "user");
+    assert_eq!(m.ai.session.history()[0].content, FULL_FIRST_MESSAGE);
     // The next send's payload reflects exactly
     // that: system, the unanswered question, the
     // new question — no phantom assistant turn.
@@ -6746,7 +6745,7 @@ fn ai_error_reply_leaves_the_question_without_an_assistant_message() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Second answer.".to_string()]);
-    assert_eq!(m.ai.history.len(), 3);
+    assert_eq!(m.ai.session.history().len(), 3);
     let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 2);
     let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
@@ -6774,15 +6773,15 @@ fn ai_worker_disconnect_surfaces_the_unexpected_end_notice() {
     // notice and finish the turn, never hang.
     let mut m = two_root_model();
     open_ai(&mut m, "http://127.0.0.1:9/v1");
-    m.ai.history.push(ai::ChatMessage::user("q".to_string()));
+    m.ai.session.push_history(ai::ChatMessage::user("q".to_string()));
     m.ai.entries.push(AiEntry::Thinking {
         text: "pondering".to_string(),
         expanded: true,
     });
     let (tx, rx) = std::sync::mpsc::channel::<ai::AiEvent>();
     drop(tx);
-    m.ai.rx = Some(rx);
-    m.ai.cancel = Some(Arc::new(AtomicBool::new(false)));
+    m.ai.session
+        .install_request(rx, Arc::new(AtomicBool::new(false)));
     assert!(m.ai.streaming(), "a request is in flight");
     m.poll_ai_events();
     assert!(!m.ai.streaming(), "the disconnect finished the turn");
@@ -6797,6 +6796,6 @@ fn ai_worker_disconnect_surfaces_the_unexpected_end_notice() {
     );
     // History is untouched by the disconnect arm:
     // the user message stays, no assistant added.
-    assert_eq!(m.ai.history.len(), 1);
-    assert_eq!(m.ai.history[0].role, "user");
+    assert_eq!(m.ai.session.history().len(), 1);
+    assert_eq!(m.ai.session.history()[0].role, "user");
 }
