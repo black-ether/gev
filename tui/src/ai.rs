@@ -34,11 +34,12 @@ use rrg::model::Section;
 
 use crate::ai_engine::client::{ensure_template_at, load_config_from};
 pub use crate::ai_engine::client::{
-    append_provider_to_config, build_request_body, parse_models, parse_need,
-    request_body_bytes, resolve_key, resolve_provider_key, spawn_models,
-    spawn_request, spawn_request_traced, AiConfig, AiEvent, AiProviders,
-    AppendOutcome, ChatMessage, ContextPolicy, ModelInfo, Need, Provider,
-    Usage, AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_KEY_ENV, DEFAULT_MODEL,
+    append_provider_to_config, build_request_body, config_for, list_models,
+    parse_models, parse_need, request_body_bytes, resolve_key,
+    resolve_provider_key, spawn_models, spawn_request, spawn_request_traced,
+    AiConfig, AiEvent, AiProviders, AppendOutcome, ChatMessage, ContextPolicy,
+    ModelInfo, Need, Provider, Usage, AI_TEMPLATE, DEFAULT_BASE_URL,
+    DEFAULT_KEY_ENV, DEFAULT_MODEL,
 };
 
 pub use crate::ai_engine::context::{

@@ -42,6 +42,14 @@
 //! session-owned, the transitional accessors are
 //! gone, and the host's session surface is the
 //! permanent interface plus a test-only seam.
+//! A6b consolidates provider management's read side
+//! in `client`: the effective-provider merge
+//! (`AiProviders::merged_with_fallbacks`) and the
+//! one resolution implementation (`resolve`, over
+//! the shared `config_for` assembly) live here, the
+//! panel resolves through them, and model discovery
+//! has a blocking entry point (`list_models`)
+//! beside the viewer's threaded `spawn_models`.
 
 pub mod ailog;
 pub mod client;

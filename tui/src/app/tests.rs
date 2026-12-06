@@ -4068,11 +4068,11 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
 // panel merge, the ai_apply_provider ≡ resolve()
 // equivalence, state writes through the panel, and
 // the add-provider form's validation. These tests
-// pin the CURRENT behavior of the code the A6
-// programme will move; where the two resolution
-// paths diverge, the divergence is pinned as-is
-// (see the padded-override test) — characterization,
-// not correction.
+// pin the behavior of the code the A6 programme
+// moves. The one divergence A6a found (the
+// padded-override cell) was corrected in A6b with
+// Jojo's approval; its test now pins the unified
+// behavior and records the history there.
 // ------------------------------------------------
 
 /// A6a: open the REAL panel (`open_ai_panel`)
@@ -4416,25 +4416,31 @@ fn a6a_equiv_override_for_another_provider_is_inert() {
 }
 
 #[test]
-fn a6a_equiv_padded_model_override_diverges_panel_keeps_padding() {
-    // Group 2 — DIVERGENCE, pinned as-is. A model
-    // override carrying surrounding whitespace
-    // resolves DIFFERENTLY on the two paths today:
-    // the panel's `ai_apply_provider` applies the
-    // remembered override VERBATIM (it only checks
-    // the trimmed value is non-empty), while the
-    // engine's `resolve()` TRIMS the override before
-    // applying it. Every other field agrees.
+fn a6a_equiv_padded_model_override_unified_trimmed() {
+    // Group 2 — the former DIVERGENCE, corrected in
+    // A6b. As characterized in A6a, a model override
+    // carrying surrounding whitespace resolved
+    // DIFFERENTLY on the two paths: the panel's
+    // `ai_apply_provider` applied the remembered
+    // override VERBATIM ("  picked/padded  " — it
+    // only checked the trimmed value was non-empty),
+    // while the engine's `resolve()` TRIMMED it
+    // ("picked/padded"). Every other field agreed.
+    // Jojo approved adopting the engine's trimmed
+    // behavior as the unified one, and A6b's
+    // consolidation (the panel resolving through
+    // `config_for`, the assembly half of `resolve()`)
+    // made it so. This test now pins the CORRECTED
+    // behavior — both paths yield the trimmed model
+    // and the configs agree in full — and serves as
+    // its regression coverage; the A6a record above
+    // is retained deliberately, not erased.
     //
     // The padded value is production-reachable: the
     // state-file parser keeps a quoted override's
     // padding (pinned first, below), so a
-    // hand-edited state.toml puts the panel and any
-    // `resolve()`-based host on different effective
-    // models for the same inputs. A6b's
-    // consolidation must pick one behavior
-    // deliberately — this test is the flag, not the
-    // fix.
+    // hand-edited state.toml is exactly the input
+    // the correction governs.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     // Reachability: the padded override survives
     // the state file's own parser.
@@ -4451,7 +4457,7 @@ fn a6a_equiv_padded_model_override_diverges_panel_keeps_padding() {
     assert_eq!(
         stored.ai.model_for("Pad"),
         Some("  picked/padded  "),
-        "the parser keeps the padding — the divergence is reachable"
+        "the parser keeps the padding — the padded input is reachable"
     );
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -4465,17 +4471,21 @@ fn a6a_equiv_padded_model_override_diverges_panel_keeps_padding() {
     let parsed = ai::load_providers();
     let engine = a6a_engine_config(&parsed, &state);
     let panel = m.ai.session.config().expect("a config").clone();
-    // Same provider, same everything — except the
-    // model, where the two paths disagree.
+    // Same provider, same everything — and, since
+    // the A6b correction, the same model: both paths
+    // trim the override, and the configs agree in
+    // full. (In A6a the panel's model here was
+    // "  picked/padded  " — verbatim — against the
+    // engine's trimmed value.)
     assert_eq!(panel.provider_name, "Pad");
     assert_eq!(engine.provider_name, "Pad");
     assert_eq!(panel.base_url, engine.base_url);
     assert_eq!(panel.api_key_env, engine.api_key_env);
     assert_eq!(panel.system_prompt_extra, engine.system_prompt_extra);
     assert_eq!(panel.context_policy, engine.context_policy);
-    assert_eq!(panel.model, "  picked/padded  ", "the panel applies the override verbatim");
+    assert_eq!(panel.model, "picked/padded", "the panel now trims the override too");
     assert_eq!(engine.model, "picked/padded", "resolve() trims the override");
-    assert_ne!(panel.model, engine.model, "the divergence itself");
+    assert_eq!(panel, engine, "the unified behavior: the configs agree in full");
 }
 
 #[test]

@@ -351,12 +351,36 @@ impl AiProviders {
         self.list.iter().find(|p| p.name == name)
     }
 
+    /// Merge host-side fallback providers into this
+    /// set: providers a host added that live outside
+    /// `ai.toml` (the editor's state file) join AFTER
+    /// the file's list, except any whose name exactly
+    /// matches an entry already present — the file
+    /// wins name clashes, and the check is exact
+    /// (case-sensitive), the rule the panel's open
+    /// applied by hand before the merge moved here
+    /// (A6b). The set's shared layers (the selector,
+    /// the system prompt, the log dir, the context
+    /// policy) carry across untouched.
+    pub fn merged_with_fallbacks(&self, fallbacks: &[Provider]) -> AiProviders {
+        let mut merged = self.clone();
+        for added in fallbacks {
+            if merged.list.iter().any(|p| p.name == added.name) {
+                continue;
+            }
+            merged.list.push(added.clone());
+        }
+        merged
+    }
+
     /// Resolve the effective config: the provider named
     /// by `active` (the state override) when it exists,
     /// else the config's `provider` selector, else the
     /// first entry; the model is the per-provider
     /// `model_override` when given, else the provider's
-    /// own default.
+    /// own default. The assembly itself — override
+    /// application included — is `config_for`, the one
+    /// implementation every host resolves through.
     pub fn resolve(
         &self,
         active: Option<&str>,
@@ -372,19 +396,43 @@ impl AiProviders {
             .or_else(|| self.list.first())
             .cloned()
             .unwrap_or_else(Provider::default_openrouter);
-        let model = model_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| provider.model.clone());
-        AiConfig {
-            provider_name: provider.name,
-            base_url: provider.base_url,
-            model,
-            api_key_env: provider.api_key_env,
-            system_prompt_extra: self.system_prompt_extra.clone(),
-            context_policy: self.context_policy,
-        }
+        config_for(
+            &provider,
+            model_override,
+            &self.system_prompt_extra,
+            self.context_policy,
+        )
+    }
+}
+
+/// Assemble the effective config for one provider a
+/// host has already selected from a set, under the
+/// set's shared layers: the per-provider model
+/// override — trimmed, with a blank override ignored
+/// — beats the provider's own default model. This is
+/// the assembly half of `AiProviders::resolve` (which
+/// is by-name selection plus this), extracted so a
+/// host holding its own working list (the editor's
+/// panel) resolves through the same one
+/// implementation instead of a hand-built twin (A6b).
+pub fn config_for(
+    provider: &Provider,
+    model_override: Option<&str>,
+    system_prompt_extra: &str,
+    context_policy: ContextPolicy,
+) -> AiConfig {
+    let model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| provider.model.clone());
+    AiConfig {
+        provider_name: provider.name.clone(),
+        base_url: provider.base_url.clone(),
+        model,
+        api_key_env: provider.api_key_env.clone(),
+        system_prompt_extra: system_prompt_extra.to_string(),
+        context_policy,
     }
 }
 
@@ -678,11 +726,17 @@ pub fn spawn_models(
     tx: Sender<Result<Vec<ModelInfo>, String>>,
 ) {
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_models(&base_url, key.as_deref()));
+        let _ = tx.send(list_models(&base_url, key.as_deref()));
     });
 }
 
-fn fetch_models(base_url: &str, key: Option<&str>) -> Result<Vec<ModelInfo>, String> {
+/// Fetch a provider's model list, blocking
+/// (`GET {base_url}/models`, OpenAI-shaped). The
+/// blocking model-discovery entry point (A6b):
+/// interactive hosts use `spawn_models` — this same
+/// fetch on a worker thread — while a batch host
+/// (the future standalone CLI) calls this directly.
+pub fn list_models(base_url: &str, key: Option<&str>) -> Result<Vec<ModelInfo>, String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))

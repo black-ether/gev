@@ -277,42 +277,39 @@ impl Model {
         let _ = ai::ensure_template();
         // A fresh load on every open: an ai.toml edit
         // takes effect on the next open. Providers the
-        // panel itself added that live in state join the
-        // file's list (the file wins name clashes).
+        // panel itself added that live in state join
+        // the file's list through the engine's merge
+        // (the file wins name clashes).
         let parsed = ai::load_providers();
-        let mut list = parsed.list.clone();
-        for added in &self.state_ai.providers {
-            if list.iter().any(|p| p.name == added.name) {
-                continue;
-            }
-            list.push(ai::Provider {
+        let fallbacks: Vec<ai::Provider> = self
+            .state_ai
+            .providers
+            .iter()
+            .map(|added| ai::Provider {
                 name: added.name.clone(),
                 base_url: added.base_url.clone(),
                 model: added.model.clone(),
                 api_key_env: added.api_key_env.clone(),
-            });
-        }
-        self.ai.providers = list;
-        self.ai.system_extra = parsed.system_prompt_extra.clone();
-        self.ai.context_policy = parsed.context_policy;
-        // The active provider: the remembered choice,
-        // else the config's `provider` selector, else
-        // the first entry.
-        let active = self
-            .state_ai
-            .provider
-            .as_deref()
-            .and_then(|n| self.ai.providers.iter().position(|p| p.name == n))
-            .or_else(|| {
-                parsed
-                    .preferred
-                    .as_deref()
-                    .and_then(|n| self.ai.providers.iter().position(|p| p.name == n))
             })
+            .collect();
+        let merged = parsed.merged_with_fallbacks(&fallbacks);
+        self.ai.providers = merged.list.clone();
+        self.ai.system_extra = merged.system_prompt_extra.clone();
+        self.ai.context_policy = merged.context_policy;
+        // The active provider, by the engine's
+        // resolution rule: the remembered choice,
+        // else the config's `provider` selector, else
+        // the first entry — located in the merged
+        // list for the panel's index bookkeeping.
+        let selected = merged.resolve(self.state_ai.provider.as_deref(), None);
+        self.ai.active_provider = self
+            .ai
+            .providers
+            .iter()
+            .position(|p| p.name == selected.provider_name)
             .unwrap_or(0);
-        self.ai.active_provider = active;
         self.ai_apply_provider();
-        self.ai.log_dir_cfg = parsed.log_dir.clone();
+        self.ai.log_dir_cfg = merged.log_dir.clone();
         // The selection snapshot, taken once at the
         // open: it is both a fresh conversation's
         // target and the yardstick a selection-
@@ -379,26 +376,24 @@ impl Model {
 
     /// Resolve the panel's effective config from the
     /// active provider plus the remembered per-provider
-    /// model override.
+    /// model override — through the engine's one
+    /// resolution implementation (`config_for`, the
+    /// assembly half of `AiProviders::resolve`), so
+    /// the panel and any other host resolve
+    /// identically, the trimmed-override rule
+    /// included (A6b).
     fn ai_apply_provider(&mut self) {
         let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
             return;
         };
         let provider = provider.clone();
-        let model = self
-            .state_ai
-            .model_for(&provider.name)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| provider.model.clone());
-        self.ai.session.set_config(ai::AiConfig {
-            provider_name: provider.name.clone(),
-            base_url: provider.base_url.clone(),
-            model,
-            api_key_env: provider.api_key_env.clone(),
-            system_prompt_extra: self.ai.system_extra.clone(),
-            context_policy: self.ai.context_policy,
-        });
+        let cfg = ai::config_for(
+            &provider,
+            self.state_ai.model_for(&provider.name),
+            &self.ai.system_extra,
+            self.ai.context_policy,
+        );
+        self.ai.session.set_config(cfg);
     }
 
     /// Create the research logger when a log
