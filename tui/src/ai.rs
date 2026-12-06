@@ -5,12 +5,14 @@
 //! (`section_title`, `outline_context`): the engine
 //! consumes the outline as plain text, so the tree
 //! walk stays on this side of the boundary. The
-//! provider configuration, the API transport and
-//! context preparation live behind the engine
-//! boundary (`crate::ai_engine::client`,
-//! `crate::ai_engine::context`) and are re-exported
-//! below, so every historical `crate::ai::…` path
-//! keeps resolving.
+//! provider configuration, the API transport,
+//! context preparation and retrieval execution
+//! live behind the engine boundary
+//! (`crate::ai_engine::client`,
+//! `crate::ai_engine::context`,
+//! `crate::ai_engine::retrieval`) and are
+//! re-exported below, so every historical
+//! `crate::ai::…` path keeps resolving.
 //!
 //! Design rules (see `docs/tui/AI.md` and
 //! `~/workspace/rrg-ai-design.md`): AI is a guest in the
@@ -41,6 +43,8 @@ pub use crate::ai_engine::context::{
     subtract_visible, system_content, view_context_message, Fetched, Target,
     TargetBlock, PROTOCOL_CONTEXT_FOLDED, PROTOCOL_CONTEXT_VIEW, PROTOCOL_CORE,
 };
+
+pub use crate::ai_engine::retrieval::{fetch, HostDocument, SectionEntry};
 
 /// The whole-request soft cap, in estimated tokens: a
 /// first Enter over the cap only warns; a second sends.

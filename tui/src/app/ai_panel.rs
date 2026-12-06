@@ -2054,7 +2054,13 @@ impl Model {
     fn ai_do_fetch(&mut self, need: ai::Need, raw_line: Option<String>) {
         self.ai.fetch_rounds += 1;
         let fetch_started = Instant::now();
-        let fetched = self.ai_fetch(&need);
+        let fetched = {
+            let doc = PanelDocument {
+                lines: &self.lines,
+                sections: self.active_sections(),
+            };
+            ai::fetch(&doc, &need)
+        };
         // The retrieval is a research-log event: the
         // request that triggered it is the request
         // just finished (the current per-turn count).
@@ -2089,131 +2095,6 @@ impl Model {
         self.ai.history.push(ai::ChatMessage::user(fetched.content));
         self.ai.follow = true;
         self.ai_dispatch();
-    }
-
-    /// Resolve a NEED request against the current file:
-    /// exact local text, labeled for the conversation.
-    fn ai_fetch(&self, need: &ai::Need) -> ai::Fetched {
-        match need {
-            ai::Need::Lines(a, b) => {
-                let (lo, hi) = (*a.min(b), *a.max(b));
-                let lo = lo.max(1);
-                let hi = hi.min(self.lines.len());
-                if lo > hi {
-                    return ai::Fetched {
-                        label: format!("lines {a}–{b}"),
-                        line_count: 0,
-                        content: format!(
-                            "[gev fetched: lines {a}–{b}]\nThat range is outside the file ({} lines).",
-                            self.lines.len()
-                        ),
-                    };
-                }
-                let chunk: Vec<String> = (lo..=hi)
-                    .map(|n| format!("{n}: {}", self.lines[n - 1]))
-                    .collect();
-                ai::Fetched {
-                    label: format!("lines {lo}–{hi}"),
-                    line_count: hi - lo + 1,
-                    content: format!("[gev fetched: lines {lo}–{hi}]\n{}", chunk.join("\n")),
-                }
-            }
-            ai::Need::Section(path) => {
-                // All sections, by their breadcrumb path
-                // (without the file name — the protocol's
-                // spelling).
-                fn collect<'a>(
-                    sections: &'a [Section],
-                    trail: &mut Vec<String>,
-                    out: &mut Vec<(String, &'a Section)>,
-                ) {
-                    for s in sections {
-                        trail.push(ai::section_title(s));
-                        out.push((trail.join(" > "), s));
-                        collect(&s.children, trail, out);
-                        trail.pop();
-                    }
-                }
-                let mut all: Vec<(String, &Section)> = Vec::new();
-                collect(self.active_sections(), &mut Vec::new(), &mut all);
-                let found = all
-                    .iter()
-                    .find(|(p, _)| p == path)
-                    .map(|(_, s)| *s)
-                    .or_else(|| {
-                        let named: Vec<&Section> = all
-                            .iter()
-                            .filter(|(p, _)| p.rsplit(" > ").next() == Some(path.as_str()))
-                            .map(|(_, s)| *s)
-                            .collect();
-                        if named.len() == 1 {
-                            Some(named[0])
-                        } else {
-                            None
-                        }
-                    });
-                match found {
-                    Some(s) => {
-                        let (a, b) = (s.start_line, s.end_line.max(s.start_line));
-                        let chunk: Vec<String> = (a..=b.min(self.lines.len()))
-                            .map(|n| format!("{n}: {}", self.lines[n - 1]))
-                            .collect();
-                        ai::Fetched {
-                            label: format!("section \"{path}\""),
-                            line_count: chunk.len(),
-                            content: format!(
-                                "[gev fetched: section \"{path}\" (lines {a}–{b})]\n{}",
-                                chunk.join("\n")
-                            ),
-                        }
-                    }
-                    None => {
-                        let mut listing: Vec<&str> =
-                            all.iter().map(|(p, _)| p.as_str()).collect();
-                        listing.truncate(20);
-                        ai::Fetched {
-                            label: format!("section \"{path}\""),
-                            line_count: 0,
-                            content: format!(
-                                "[gev fetched: section \"{path}\"]\nNo section matches that path. Sections include:\n{}",
-                                listing.join("\n")
-                            ),
-                        }
-                    }
-                }
-            }
-            ai::Need::Find(term) => {
-                let line_refs: Vec<&str> = self.lines.iter().map(String::as_str).collect();
-                let matches = crate::find::find_all(&line_refs, term);
-                let mut seen: Vec<usize> = Vec::new();
-                for m in &matches {
-                    if !seen.contains(&m.line) {
-                        seen.push(m.line);
-                    }
-                }
-                if seen.is_empty() {
-                    return ai::Fetched {
-                        label: format!("find \"{term}\""),
-                        line_count: 0,
-                        content: format!("[gev fetched: find \"{term}\"]\nNo matches in this file."),
-                    };
-                }
-                let total = seen.len();
-                let shown = &seen[..total.min(50)];
-                let mut chunk: Vec<String> = shown
-                    .iter()
-                    .map(|&l| format!("{}: {}", l + 1, self.lines[l]))
-                    .collect();
-                if total > shown.len() {
-                    chunk.push(format!("… and {} more matching lines", total - shown.len()));
-                }
-                ai::Fetched {
-                    label: format!("find \"{term}\""),
-                    line_count: shown.len(),
-                    content: format!("[gev fetched: find \"{term}\"]\n{}", chunk.join("\n")),
-                }
-            }
-        }
     }
 
     /// Cancel the in-flight request (Esc while
@@ -2932,5 +2813,58 @@ impl Model {
         } else {
             None
         }
+    }
+}
+
+/// The panel as the retrieval engine's host
+/// document (A4): the model's current file —
+/// its live lines and its active section tree —
+/// offered through the engine's plain-data
+/// interface. The engine resolves the NEED
+/// forms; everything document-shaped stays
+/// here: the tree traversal that flattens
+/// sections into breadcrumb entries, and find
+/// itself.
+struct PanelDocument<'a> {
+    lines: &'a [String],
+    sections: &'a [Section],
+}
+
+impl ai::HostDocument for PanelDocument<'_> {
+    fn source_lines(&self) -> &[String] {
+        self.lines
+    }
+
+    fn section_entries(&self) -> Vec<ai::SectionEntry> {
+        // All sections, by their breadcrumb path
+        // (without the file name — the protocol's
+        // spelling), in tree order.
+        fn collect(
+            sections: &[Section],
+            trail: &mut Vec<String>,
+            out: &mut Vec<ai::SectionEntry>,
+        ) {
+            for s in sections {
+                trail.push(ai::section_title(s));
+                out.push(ai::SectionEntry {
+                    path: trail.join(" > "),
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                });
+                collect(&s.children, trail, out);
+                trail.pop();
+            }
+        }
+        let mut out = Vec::new();
+        collect(self.sections, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn find_match_lines(&self, term: &str) -> Vec<usize> {
+        let line_refs: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+        crate::find::find_all(&line_refs, term)
+            .into_iter()
+            .map(|m| m.line)
+            .collect()
     }
 }

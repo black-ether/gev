@@ -16,7 +16,15 @@
 //! builders over plain data — the host hands in the
 //! outline or view text and the target, and the
 //! builders never see the host's document model.
+//! A4 adds retrieval execution (`retrieval`): the
+//! NEED fetch resolves against the host's current
+//! document through a narrow plain-data interface
+//! (`HostDocument`) — the host supplies its live
+//! lines, a flat section snapshot and find; the
+//! traversal and document knowledge stay with the
+//! host, the resolution lives here.
 
 pub mod ailog;
 pub mod client;
 pub mod context;
+pub mod retrieval;
