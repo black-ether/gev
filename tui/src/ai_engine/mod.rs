@@ -55,15 +55,24 @@
 //! read-modify-write transaction (sidecar lock,
 //! fresh read inside the lock, temp + fsync +
 //! rename, typed pre/post-commit errors) that
-//! the configuration write paths will adopt in
+//! the configuration write paths adopt in
 //! A6c-2/A6c-3 and gevcard will reuse in A6e.
-//! It lands mechanism-only — no production
-//! write path uses it yet — and is std-only
-//! (the `File::lock` family, Rust 1.89+).
+//! It lands mechanism-only in A6c-1 and is
+//! std-only (the `File::lock` family,
+//! Rust 1.89+). A6c-3 completes the persistence
+//! programme: `client`'s provider append adopts
+//! append-by-replacement with the ineligibility
+//! / failure distinction, template creation
+//! rides `persist::create_new_file`, and
+//! configuration-path resolution consolidates
+//! here (`paths`) — the one home chain every
+//! config file resolves through, with the
+//! viewer's theme module delegating to it.
 
 pub mod ailog;
 pub mod client;
 pub mod context;
+pub mod paths;
 pub mod persist;
 pub mod retrieval;
 pub mod session;

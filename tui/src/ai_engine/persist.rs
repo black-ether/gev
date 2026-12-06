@@ -81,13 +81,14 @@
 //!   synchronous preference writes, 2 s for
 //!   explicit management operations).
 //!
-//! A6c-1 lands the mechanism only: no production
-//! write path adopts it yet (state.toml adoption
-//! is A6c-2; the provider append and the shared
-//! path resolver are A6c-3). The tests at the
-//! bottom of this file — including the
-//! two-process concurrency suite — are its only
-//! callers.
+//! Adoption: state.toml's writes ride the
+//! transaction since A6c-2 (the state module); the
+//! provider append and template creation adopt
+//! it in A6c-3, and the shared path resolver
+//! (`super::paths`) feeds it paths. The tests
+//! at the bottom of this file — including the
+//! two-process concurrency suite — pin the
+//! mechanism itself.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};

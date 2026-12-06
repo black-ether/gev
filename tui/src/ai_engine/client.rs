@@ -477,22 +477,20 @@ pub fn load_config_from(path: &std::path::Path) -> AiConfig {
 /// exists there (best-effort, never overwrites — the
 /// theme template's discipline). The host resolves
 /// the location (see `AiProviders::load_from`); the
-/// engine resolves no paths of its own.
+/// engine resolves no paths of its own. Creation
+/// goes through the persistence mechanism's
+/// `create_new_file` primitive (A6c-3): a write
+/// that fails partway removes the partial file, so
+/// a later start retries the creation instead of
+/// treating a truncated template as the user's
+/// file (A6c-1's hardening, observable from this
+/// adoption; the hand-rolled `create_new` sequence
+/// it replaces left the partial in place).
 pub fn ensure_template_at(path: &std::path::Path) {
-    if path.exists() {
-        return;
-    }
-    use std::io::Write as _;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        let _ = file.write_all(AI_TEMPLATE.as_bytes());
-    }
+    let _ = super::persist::create_new_file(path, AI_TEMPLATE.as_bytes());
 }
 
 /// The template written when no `ai.toml` exists: the
@@ -2451,6 +2449,39 @@ name = "NoEndpoint"
             "victim-0 exactly once"
         );
         assert!(p.list.iter().any(|x| x.name == "Fresh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A6c-3 template adoption pin: creation rides
+    // `persist::create_new_file`. A failed attempt
+    // leaves nothing behind, so a later attempt
+    // retries the creation in full — the
+    // pre-adoption hand-rolled sequence left a
+    // truncated file that merely existed and was
+    // therefore never recreated. (The failure
+    // staged here is the open class — a regular
+    // file where the config directory belongs;
+    // the mid-write class is the primitive's own
+    // cleanup path in persist.rs.)
+    #[test]
+    fn template_creation_retries_after_a_failed_attempt() {
+        let dir = a6a_append_dir("template-retry");
+        let blocker = dir.join("gev");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let path = blocker.join("ai.toml");
+        ensure_template_at(&path);
+        assert!(!path.exists(), "the failed attempt created nothing");
+        // Remove the blocker: the retry creates
+        // the whole template.
+        std::fs::remove_file(&blocker).unwrap();
+        std::fs::create_dir_all(&blocker).unwrap();
+        ensure_template_at(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), AI_TEMPLATE);
+        // And creation is still exactly-once: an
+        // existing file is the user's, untouched.
+        std::fs::write(&path, "model = \"mine\"\n").unwrap();
+        ensure_template_at(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = \"mine\"\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
