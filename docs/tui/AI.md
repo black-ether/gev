@@ -47,6 +47,19 @@ provider cannot send yet — asking with one refuses
 with a notice naming the store, rather than sending
 without its key.
 
+**A rejected provider you selected blocks sending.**
+If the provider you selected — by a remembered panel
+choice or by the `provider` selector below — is one
+of the rejected entries, gev does not quietly use
+another provider in its place: sending is blocked
+(no request goes to any endpoint, including the
+built-in OpenRouter default) until you repair the
+entry or explicitly choose a different provider in
+the switcher. A selected provider that is simply
+absent — deleted or renamed, not rejected — still
+falls back to another provider as before, and the
+panel now names the substitute when that happens.
+
 Two optional top-level fields sit outside the list:
 `provider = "<name>"` chooses which provider is active
 when no panel choice has been remembered, and
