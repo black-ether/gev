@@ -123,7 +123,14 @@
 //! platform fact, recorded here rather than
 //! normalized away. (The Windows username limit,
 //! 512 characters, binds credential identifiers
-//! the same way.)
+//! the same way.) The Integrity class at this
+//! boundary is the E1 taxonomy's payload-free
+//! shape; the E3 setup surface re-presents the
+//! oversized case as a size-limit condition via
+//! [`exceeds_windows_blob_limit`] — an oversized
+//! envelope is not corrupted data, and no
+//! surface above this backend may call it that
+//! (Jojo's blob-limit addendum, 2026-12-07).
 //!
 //! ## Failure-class mapping
 //!
@@ -272,6 +279,30 @@ fn decode_envelope(text: &str) -> Result<CredentialEnvelope, CredentialError> {
         return Err(CredentialError::Integrity);
     }
     CredentialEnvelope::new(wire.origin, wire.secret)
+}
+
+/// The Windows Credential Manager blob limit
+/// (`CRED_MAX_CREDENTIAL_BLOB_SIZE`): the largest
+/// credential blob the Windows store accepts
+/// (see the module docs' Size limits section).
+pub const WINDOWS_CREDENTIAL_BLOB_LIMIT: usize = 2560;
+
+/// Whether `envelope`, encoded exactly as this
+/// backend stores it, exceeds the Windows blob
+/// limit — the fact the E3 setup surface needs
+/// to present an oversized-envelope put refusal
+/// as the size-limit condition it is (Jojo's
+/// blob-limit addendum) rather than as corrupted
+/// stored data: at this backend's boundary the
+/// refusal stays in the payload-free Integrity
+/// class (the E1 taxonomy), but a caller that
+/// can see the envelope is oversized must not
+/// describe the failure as corruption.
+pub fn exceeds_windows_blob_limit(envelope: &CredentialEnvelope) -> bool {
+    match encode_envelope(envelope) {
+        Ok(encoded) => encoded.len() > WINDOWS_CREDENTIAL_BLOB_LIMIT,
+        Err(_) => false,
+    }
 }
 
 /// How long credentials in the backing store
@@ -730,6 +761,21 @@ mod tests {
             winner.secret().as_str().starts_with("fixture-secret-race-"),
             "the surviving value is one of the raced writes"
         );
+    }
+
+    /// The blob-limit measure the E3 setup
+    /// surface classifies by: it measures the
+    /// envelope as this backend encodes it,
+    /// against the documented Windows limit.
+    #[test]
+    fn exceeds_windows_blob_limit_measures_the_encoded_envelope() {
+        assert_eq!(WINDOWS_CREDENTIAL_BLOB_LIMIT, 2560);
+        assert!(!exceeds_windows_blob_limit(&envelope(
+            "https://a.example",
+            "fixture-secret"
+        )));
+        let big = CredentialEnvelope::new("https://a.example", "a".repeat(3000)).unwrap();
+        assert!(exceeds_windows_blob_limit(&big));
     }
 
     /// The opt-in native smoke test (Jojo's E2

@@ -13,6 +13,16 @@
 //! review; policy resolution is E3 and live
 //! resolver wiring is E4.
 //!
+//! **E3 adds** the storage-policy layer in
+//! [`policy`]: the `[gevcard]` table's
+//! parse/resolve/persist API and the first-time
+//! setup flow (verified store first, the
+//! persisted policy pointer second, the provider
+//! definition last), with the plaintext-consent
+//! rule and the partial-success matrix as
+//! characterized there. The resolver still
+//! installs no live backend after E3.
+//!
 //! ## Step 0 — what the A6c mechanism does and
 //! does not defend against (verified from
 //! `super::persist`'s code, not assumed)
@@ -197,7 +207,19 @@ mod winacl;
 
 mod keyring;
 
-pub use keyring::{KeyringCredentialStore, KeyringPersistence};
+mod policy;
+
+pub use keyring::{
+    exceeds_windows_blob_limit, KeyringCredentialStore, KeyringPersistence,
+    WINDOWS_CREDENTIAL_BLOB_LIMIT,
+};
+pub use policy::{
+    load_policy_from, parse_policy, persist_backend, setup_store_credential,
+    setup_stored_provider, CredentialHalf, DefinitionFailure, DefinitionHalf, GevcardPolicy,
+    KeyringCandidate, PlaintextConsent, PointerOutcome, PolicyError, PolicyWriteFailure,
+    PolicyWriteRefusal, ProviderSetupOutcome, SetupOutcome, SetupRefusal, SetupReport,
+    SetupStores, StorageBackend, StoragePolicy,
+};
 
 /// The contention deadline for credential
 /// writes: the strict posture (management-class

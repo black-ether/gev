@@ -1228,7 +1228,10 @@ fn provider_entry_present(value: &toml::Value, provider: &Provider) -> bool {
 /// spelling). A `#` cannot appear inside a
 /// bare-key header, so cutting the line at its
 /// first `#` cannot misjudge a header line.
-fn is_gevcard_header_line(start_trimmed: &str) -> bool {
+/// Shared with the gevcard policy writer
+/// (`super::gevcard::policy`), which locates the
+/// table by the same spelling the gate admits.
+pub(crate) fn is_gevcard_header_line(start_trimmed: &str) -> bool {
     let head = start_trimmed.split('#').next().unwrap_or("");
     head.trim_end() == "[gevcard]"
 }
@@ -3033,6 +3036,33 @@ name = "NoEndpoint"
             AppendOutcome::FellBack
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_appends_to_a_fresh_template_file() {
+        // The coherence pin for the whole E3
+        // change: the shipped template (which now
+        // carries the active [gevcard] table in
+        // its leading region) stays append-
+        // eligible — a panel-added provider lands
+        // in a template-created file, and the
+        // policy still parses afterwards.
+        let dir = a6a_append_dir("gevcard-template");
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, AI_TEMPLATE).unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::Appended
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let p = AiProviders::from_toml_str(&text);
+        assert_eq!(p.list.len(), 2);
+        assert_eq!(p.list[1].name, "Two");
+        assert_eq!(
+            super::super::gevcard::parse_policy(&text).unwrap(),
+            super::super::gevcard::GevcardPolicy::default()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
