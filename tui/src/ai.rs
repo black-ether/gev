@@ -7,9 +7,10 @@
 //! walk stays on this side of the boundary. The
 //! provider configuration, the API transport,
 //! context preparation, retrieval execution and
-//! (A5b) the conversation session's lifecycle
-//! state and send/dispatch path live behind the
-//! engine boundary
+//! the conversation session's lifecycle — its
+//! state, the send/dispatch path and (A5c) the
+//! event drain with the NEED loop — live behind
+//! the engine boundary
 //! (`crate::ai_engine::client`,
 //! `crate::ai_engine::context`,
 //! `crate::ai_engine::retrieval`,
@@ -50,7 +51,8 @@ pub use crate::ai_engine::context::{
 pub use crate::ai_engine::retrieval::{fetch, HostDocument, SectionEntry};
 
 pub use crate::ai_engine::session::{
-    Refusal, SendOutcome, Session, MAX_FETCH_ROUNDS, SOFT_CAP_TOKENS,
+    AnswerDisposition, Outcome, Refusal, SendOutcome, Session, MAX_FETCH_ROUNDS,
+    SOFT_CAP_TOKENS,
 };
 
 /// The `ai.toml` path: `<home>/.config/gev/ai.toml`,

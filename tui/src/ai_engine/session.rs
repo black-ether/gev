@@ -1,38 +1,46 @@
-//! The AI conversation session (A5b): the engine-owned
-//! half of the ask lifecycle — the resolved provider
-//! configuration snapshot, the conversation history (the
-//! wire record), the in-flight request, the NEED loop's
-//! counters, the soft-cap gate, and the research-logging
-//! state group. The host (today: the viewer's ask panel)
-//! owns everything rendered, typed or clicked, and
-//! everything host-shaped: it resolves the configuration
-//! and hands it in (`set_config`), creates the research
-//! logger and attaches it (`attach_logger`), assembles
-//! each send's message list with its own context
-//! gatherers, and drives the in-flight request's event
-//! drain until A5c moves that in too.
+//! The AI conversation session (A5b, A5c): the
+//! engine-owned half of the ask lifecycle — the
+//! resolved provider configuration snapshot, the
+//! conversation history (the wire record), the
+//! in-flight request and its stream accumulation,
+//! the NEED loop (detection, fetch rounds, the
+//! fetch-cap redispatch), the soft-cap gate, and the
+//! research-logging state group. The host (today: the
+//! viewer's ask panel) owns everything rendered, typed
+//! or clicked, and everything host-shaped: it resolves
+//! the configuration and hands it in (`set_config`),
+//! creates the research logger and attaches it
+//! (`attach_logger`), assembles each send's message
+//! list with its own context gatherers, and — since
+//! A5c — drives the conversation by calling `poll`
+//! with its current document and applying the returned
+//! [`Outcome`]s to its transcript.
 //!
-//! This stage is relocation, not redesign: `send` and
-//! `dispatch` are the panel's `ai_send` / `ai_dispatch`
-//! bodies with the state references re-homed, and the
-//! poll / finish / fetch / cancel paths still live with
-//! the host, reading and writing session state through
-//! the narrow accessors below. Every accessor that
-//! exists only because a lifecycle path is still
-//! host-side is marked with the stage that removes it
-//! (A5c: poll + finish + fetch move in; A5d: cancel +
-//! clear/reset finish the move).
+//! This is relocation, not redesign: `send`,
+//! `dispatch`, `poll` and their finish/fetch halves
+//! are the panel's `ai_send` / `ai_dispatch` /
+//! `poll_ai_events` / `ai_finish_done` / `ai_do_fetch`
+//! bodies with the state references re-homed and the
+//! presentation effects returned as outcomes instead
+//! of performed. Cancellation and the conversation
+//! clear/reset's host half still live with the host
+//! this stage, reading and writing session state
+//! through the narrow accessors below; every such
+//! accessor is marked with the stage that removes it
+//! (A5d: cancel + clear/reset finish the move).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::ailog::{AiLogger, RequestTrace, TargetInfo};
 use super::client::{
-    request_body_bytes, resolve_key, spawn_request_traced, AiConfig, AiEvent, ChatMessage,
+    parse_need, request_body_bytes, resolve_key, spawn_request_traced, AiConfig, AiEvent,
+    ChatMessage, Need, Usage,
 };
 use super::context::{est_messages_tokens, system_content};
+use super::retrieval::{fetch, HostDocument};
 
 /// The whole-request soft cap, in estimated tokens: a
 /// first Enter over the cap only warns; a second sends.
@@ -76,8 +84,118 @@ pub enum SendOutcome {
     Refused(Refusal),
 }
 
+/// What became of one completed reply, as
+/// [`Outcome::AnswerCompleted`] reports it. The
+/// distinction is the NEED protocol's hygiene: only
+/// `Final` is a committed answer a host may present
+/// as one; a NEED reply is protocol output, never
+/// answer material — even the cap-triggering one,
+/// which is committed to the history as the
+/// assistant's request but is not the turn's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerDisposition {
+    /// A committed final answer: it closes the turn
+    /// and stands as the reply.
+    Final,
+    /// No answer text arrived: nothing is committed;
+    /// the host shows its empty-answer notice (the
+    /// `Notice` outcome that follows).
+    Empty,
+    /// A NEED reply that triggered a fetch: its
+    /// transcript entry is discarded (the reply was a
+    /// request, not an answer) and a
+    /// [`Outcome::Fetched`] follows. The reply itself
+    /// stays in the history — it is the request the
+    /// fetched chunk answers.
+    DiscardedNeed,
+    /// The cap-triggering NEED reply: the fetch rounds
+    /// are spent, so the reply is retained — committed
+    /// to the history and kept in the transcript — and
+    /// the must-answer redispatch follows inside the
+    /// same `poll`. The turn is not over.
+    RetainedNeed,
+}
+
+/// One presentation effect of a `Session::poll`
+/// drain, in stream order: the host applies them
+/// verbatim to its transcript and makes no lifecycle
+/// decision of its own — NEED detection, the fetch
+/// decision, the cap and every history and logging
+/// mutation have already happened inside the session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Provisional output: a chunk of the in-flight
+    /// request's reasoning, appended to the thinking
+    /// entry. Not history, not an answer.
+    ReasoningDelta(String),
+    /// Provisional output: a chunk of the in-flight
+    /// request's answer text, appended to the answer
+    /// entry. Becomes an answer only if the request
+    /// completes with a committing disposition.
+    AnswerDelta(String),
+    /// The in-flight request completed. Self-contained:
+    /// the usage travels with the outcome (there is no
+    /// side channel), and `disposition` says what the
+    /// reply was (see [`AnswerDisposition`]). The host
+    /// collapses the thinking entry; for
+    /// `DiscardedNeed` it removes the answer entry,
+    /// for every other disposition it attaches `usage`
+    /// to it.
+    AnswerCompleted {
+        /// The request's provider usage, when reported.
+        usage: Option<Usage>,
+        /// What became of the reply.
+        disposition: AnswerDisposition,
+    },
+    /// A NEED fetch ran against the host's document:
+    /// the host pushes its "fetching …" notice (the
+    /// label and line count are all it needs) and
+    /// sticks its transcript to the bottom. The
+    /// follow-up request is already dispatched.
+    Fetched {
+        /// The fetched chunk's label, e.g.
+        /// `lines 500–560`.
+        label: String,
+        /// How many source lines the chunk carries
+        /// (0 = nothing found).
+        line_count: usize,
+    },
+    /// A panel-level fact, rendered as a notice: a
+    /// request error (`error — …`) or the empty-answer
+    /// notice. The host collapses the thinking entry,
+    /// pushes the notice and clears its in-flight
+    /// entry indices — the old error arm's effects.
+    Notice(String),
+    /// The worker vanished without a `Done` (a
+    /// panic): the host collapses the thinking entry
+    /// and pushes its "request ended unexpectedly"
+    /// notice. Unlike `Notice`, the host's in-flight
+    /// entry indices are left as they are — the old
+    /// disconnect branch's exact shape, preserved.
+    Disconnected,
+    /// The turn closed (its research-log `turn_end`
+    /// is already written). Informational: the host
+    /// has nothing to apply.
+    TurnEnded,
+}
+
+/// How a poll drain ended for the request it was
+/// draining (session-internal flow; the successor of
+/// the panel's old `AiFlow`).
+enum PollEnd {
+    /// Still streaming: the receiver goes back.
+    Streaming,
+    /// The turn finished (answer, error, empty reply
+    /// or disconnect): the log turn closes.
+    Finished,
+    /// A follow-up request was dispatched inside the
+    /// drain (a fetch round or the cap redispatch):
+    /// the turn continues on the new receiver.
+    Redispatched,
+}
+
 /// The research-log facts a host-side cancellation
-/// claim is built from (A5b transitional; see
+/// claim is built from (A5d transitional; see
 /// `Session::cancel_claim`).
 pub struct CancelClaim {
     /// The session logger the claim is recorded on.
@@ -91,21 +209,6 @@ pub struct CancelClaim {
     /// When the request's first streamed event
     /// reached the host.
     pub first_event: Option<Instant>,
-}
-
-/// The research-log handles one retrieval event is
-/// recorded with (A5b transitional; see
-/// `Session::next_retrieval_log`).
-pub struct RetrievalLog {
-    /// The session logger.
-    pub logger: Arc<AiLogger>,
-    /// The active turn's log id.
-    pub turn_id: u64,
-    /// This retrieval's per-turn id (already
-    /// incremented past).
-    pub retrieval_id: u64,
-    /// The request whose reply asked for the fetch.
-    pub request_id: u64,
 }
 
 /// One AI conversation's engine-owned state. Exactly
@@ -125,6 +228,18 @@ pub struct Session {
     /// cancel flag, while one runs.
     rx: Option<Receiver<AiEvent>>,
     cancel: Option<Arc<AtomicBool>>,
+    /// The in-flight request's accumulated reasoning
+    /// and answer text (A5c): while a request runs,
+    /// its stream text lives here — the finish logic
+    /// and the NEED check read the accumulators, never
+    /// the host's rendered transcript. Both reset at
+    /// every dispatch, so no reasoning, answer text or
+    /// (with the per-request usage arriving separately
+    /// on `Done`) usage fact from one request can leak
+    /// into the next, across fetch rounds and the cap
+    /// redispatch alike.
+    cur_reasoning: String,
+    cur_answer: String,
     /// NEED fetch rounds spent on the current question.
     fetch_rounds: usize,
     /// The model has used its fetches and been told to
@@ -285,13 +400,10 @@ impl Session {
 
     /// Dispatch the request for the current history on
     /// a worker thread (see `super::client::
-    /// spawn_request_traced`).
-    ///
-    /// A5b transitional: the host's poll routing (the
-    /// cap-exhaustion redispatch) and its NEED fetch
-    /// still call this directly; when they move in
-    /// (A5c) dispatch becomes session-internal.
-    pub fn dispatch(&mut self) {
+    /// spawn_request_traced`). Session-internal since
+    /// A5c: `send` and `poll`'s fetch/cap redispatches
+    /// are the only callers.
+    fn dispatch(&mut self) {
         let Some(cfg) = self.config.clone() else {
             return;
         };
@@ -319,6 +431,11 @@ impl Session {
         };
         self.log_req_started = Some(Instant::now());
         self.log_first_event = None;
+        // A new request starts with clean accumulation:
+        // nothing of the previous request's reasoning
+        // or answer text carries over its boundary.
+        self.cur_reasoning.clear();
+        self.cur_answer.clear();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         spawn_request_traced(cfg, key, body, tx, cancel.clone(), trace);
@@ -343,6 +460,8 @@ impl Session {
         self.rx = None;
         self.cancel = None;
         self.history.clear();
+        self.cur_reasoning.clear();
+        self.cur_answer.clear();
         self.fetch_rounds = 0;
         self.must_answer = false;
         self.cap_warned = false;
@@ -351,7 +470,7 @@ impl Session {
     /// Close the active log turn as `cancelled`, when
     /// one is open (used by `clear_conversation`).
     ///
-    /// A5b transitional as a host-called step: the
+    /// A5d transitional as a host-called step: the
     /// host's cancel path claims the in-flight
     /// request's end first, then closes the turn
     /// through here. Session-internal from A5d.
@@ -361,59 +480,96 @@ impl Session {
         }
     }
 
-    // ---- A5b transitional accessors -------------------
-    // Each exists only because a lifecycle path is
-    // still host-side this stage; each names the stage
-    // that removes it. None is part of the session's
-    // permanent host interface.
+    // ---- The drain (A5c) ------------------------------
+    // `poll` and its finish/fetch halves are the
+    // panel's old `poll_ai_events` / `ai_on_event` /
+    // `ai_finish_done` / `ai_do_fetch` with the state
+    // references re-homed: every decision is made
+    // here, and only presentation effects cross back
+    // to the host, as `Outcome`s.
 
-    /// Take the in-flight request's receiver for the
-    /// host's event drain. A5c (the drain moves in).
-    pub fn take_receiver(&mut self) -> Option<Receiver<AiEvent>> {
-        self.rx.take()
-    }
-
-    /// Put back a receiver whose request is still
-    /// streaming after a drain. A5c.
-    pub fn restore_receiver(&mut self, rx: Receiver<AiEvent>) {
-        self.rx = Some(rx);
-    }
-
-    /// Drop the finished request's cancel flag (its
-    /// receiver is already taken and dropped by the
-    /// drain). A5c.
-    pub fn clear_cancel(&mut self) {
-        self.cancel = None;
+    /// Drain the in-flight request once (non-blocking):
+    /// consume every event the worker has delivered so
+    /// far, run the finish logic on a completion —
+    /// including a NEED fetch against `doc` and the
+    /// cap-exhaustion redispatch, both performed inside
+    /// this call — and return the presentation outcomes
+    /// in the order they occurred. One call resolves at
+    /// most one request: a redispatched follow-up's
+    /// events are drained by the next call, exactly as
+    /// the host's old drain returned after dispatching.
+    /// With no request in flight this returns empty.
+    /// The host drives the cadence (it calls `poll`
+    /// from its event loop); the session has no loop,
+    /// timer or thread of its own.
+    pub fn poll(&mut self, doc: &dyn HostDocument) -> Vec<Outcome> {
+        let mut outcomes = Vec::new();
+        let Some(rx) = self.rx.take() else {
+            return outcomes;
+        };
+        let mut end = PollEnd::Streaming;
+        loop {
+            match rx.try_recv() {
+                Ok(AiEvent::Reasoning(s)) => {
+                    self.note_first_event();
+                    self.cur_reasoning.push_str(&s);
+                    outcomes.push(Outcome::ReasoningDelta(s));
+                }
+                Ok(AiEvent::Token(s)) => {
+                    self.note_first_event();
+                    self.cur_answer.push_str(&s);
+                    outcomes.push(Outcome::AnswerDelta(s));
+                }
+                Ok(AiEvent::Error(msg)) => {
+                    self.log_turn_error = true;
+                    outcomes.push(Outcome::Notice(format!("error — {msg}")));
+                    end = PollEnd::Finished;
+                    break;
+                }
+                Ok(AiEvent::Done { usage }) => {
+                    end = self.finish_done(usage, doc, &mut outcomes);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The worker vanished without a Done
+                    // (a panic): surface it, never hang.
+                    self.log_turn_error = true;
+                    outcomes.push(Outcome::Disconnected);
+                    end = PollEnd::Finished;
+                    break;
+                }
+            }
+        }
+        match end {
+            PollEnd::Streaming => self.rx = Some(rx),
+            PollEnd::Finished => {
+                self.cancel = None;
+                self.finish_turn_log();
+                outcomes.push(Outcome::TurnEnded);
+            }
+            // A follow-up request was dispatched during
+            // the drain; its receiver is already in
+            // place and the taken one is spent.
+            PollEnd::Redispatched => {}
+        }
+        outcomes
     }
 
     /// Note the in-flight request's first streamed
     /// event (the cancellation claim's TTFT input).
-    /// A5c.
-    pub fn note_first_event(&mut self) {
+    fn note_first_event(&mut self) {
         if self.log_first_event.is_none() {
             self.log_first_event = Some(Instant::now());
         }
-    }
-
-    /// Note that the active turn saw a request error
-    /// (a `turn_end` outcome input). A5c.
-    pub fn note_turn_error(&mut self) {
-        self.log_turn_error = true;
-    }
-
-    /// Note that the active turn hit the fetch cap
-    /// (a `turn_end` outcome input). A5c.
-    pub fn note_turn_cap(&mut self) {
-        self.log_turn_cap = true;
     }
 
     /// Close out the active log turn (a request flow
     /// reached its end): the outcome is the turn's
     /// error when one was seen, else `cap_stopped`
     /// when the fetch cap forced the final answer,
-    /// else `answered`. A5c (the poll tail that calls
-    /// it moves in).
-    pub fn finish_turn_log(&mut self) {
+    /// else `answered`.
+    fn finish_turn_log(&mut self) {
         let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) else {
             return;
         };
@@ -429,33 +585,130 @@ impl Session {
         log.turn_end(tid, outcome);
     }
 
-    /// NEED fetch rounds spent on the current question.
-    /// A5c (the finish path that reads it moves in).
-    pub fn fetch_rounds(&self) -> usize {
-        self.fetch_rounds
+    /// A completed reply: record it in history and run
+    /// the NEED check — a reply containing a NEED line
+    /// is a fetch request, not a final answer (unless
+    /// the model has been told to answer with what it
+    /// has). The reply's text is the answer accumulator
+    /// (taken, so the next request starts clean); the
+    /// usage travels with the completion outcome.
+    fn finish_done(
+        &mut self,
+        usage: Option<Usage>,
+        doc: &dyn HostDocument,
+        outcomes: &mut Vec<Outcome>,
+    ) -> PollEnd {
+        let text = std::mem::take(&mut self.cur_answer);
+        self.cur_reasoning.clear();
+        if text.is_empty() {
+            outcomes.push(Outcome::AnswerCompleted {
+                usage,
+                disposition: AnswerDisposition::Empty,
+            });
+            outcomes.push(Outcome::Notice(
+                "the model returned an empty answer".to_string(),
+            ));
+            return PollEnd::Finished;
+        }
+        self.history.push(ChatMessage::assistant(text.clone()));
+        if !self.must_answer {
+            if let Some(need) = parse_need(&text) {
+                if self.fetch_rounds < MAX_FETCH_ROUNDS {
+                    // The reply was a request, not an
+                    // answer: its entry is discarded and
+                    // the fetch runs (see `do_fetch`).
+                    let raw = text
+                        .lines()
+                        .find(|l| l.trim_start().starts_with("NEED:"))
+                        .map(|l| l.trim().to_string());
+                    outcomes.push(Outcome::AnswerCompleted {
+                        usage,
+                        disposition: AnswerDisposition::DiscardedNeed,
+                    });
+                    self.do_fetch(need, raw, doc, outcomes);
+                    return PollEnd::Redispatched;
+                }
+                self.must_answer = true;
+                self.log_turn_cap = true;
+                self.history.push(ChatMessage::user(
+                    "You have used all your fetches for this question. \
+                     Answer with what you have, and say what you could not verify."
+                        .to_string(),
+                ));
+                outcomes.push(Outcome::AnswerCompleted {
+                    usage,
+                    disposition: AnswerDisposition::RetainedNeed,
+                });
+                self.dispatch();
+                return PollEnd::Redispatched;
+            }
+        }
+        self.must_answer = false;
+        outcomes.push(Outcome::AnswerCompleted {
+            usage,
+            disposition: AnswerDisposition::Final,
+        });
+        PollEnd::Finished
     }
 
-    /// Count one NEED fetch round spent. A5c (the
-    /// fetch path moves in).
-    pub fn note_fetch_round(&mut self) {
+    /// Run one NEED fetch against the host's document
+    /// and dispatch the follow-up request with the
+    /// chunk in history.
+    fn do_fetch(
+        &mut self,
+        need: Need,
+        raw_line: Option<String>,
+        doc: &dyn HostDocument,
+        outcomes: &mut Vec<Outcome>,
+    ) {
         self.fetch_rounds += 1;
+        let fetch_started = Instant::now();
+        let fetched = fetch(doc, &need);
+        // The retrieval is a research-log event: the
+        // request that triggered it is the request
+        // just finished (the current per-turn count).
+        // Counted only when a logger and an open turn
+        // exist — otherwise nothing is recorded, as
+        // before.
+        if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn) {
+            self.log_ret_seq += 1;
+            let (kind, argument) = match &need {
+                Need::Lines(a, b) => ("lines", format!("{a}-{b}")),
+                Need::Section(p) => ("section", p.clone()),
+                Need::Find(t) => ("find", t.clone()),
+            };
+            log.retrieval(
+                tid,
+                self.log_ret_seq,
+                self.log_req_seq,
+                kind,
+                &argument,
+                raw_line.as_deref(),
+                &fetched.content,
+                fetched.line_count,
+                fetch_started.elapsed().as_millis() as u64,
+            );
+        }
+        outcomes.push(Outcome::Fetched {
+            label: fetched.label,
+            line_count: fetched.line_count,
+        });
+        self.history.push(ChatMessage::user(fetched.content));
+        self.dispatch();
     }
 
-    /// The model has been told to answer with what it
-    /// has. A5c (the finish path moves in).
-    pub fn must_answer(&self) -> bool {
-        self.must_answer
-    }
+    // ---- A5d transitional accessors -------------------
+    // What remains host-side until A5d: the cancel
+    // path (and the clear/reset paths that already
+    // call `clear_conversation` / `close_turn_
+    // cancelled`). Each accessor below exists only
+    // for it and names A5d as its removal stage. None
+    // is part of the session's permanent host
+    // interface.
 
-    /// Set the answer-with-what-you-have state. A5c.
-    pub fn set_must_answer(&mut self, value: bool) {
-        self.must_answer = value;
-    }
-
-    /// Append a message to the history (a completed
-    /// reply, a fetched chunk, a partial answer kept
-    /// on cancel). A5d (the last host-side writer, the
-    /// cancel path, moves in then).
+    /// Append a message to the history (a partial
+    /// answer kept on cancel). A5d (the cancel path,
+    /// its last host-side writer, moves in then).
     pub fn push_history(&mut self, message: ChatMessage) {
         self.history.push(message);
     }
@@ -465,23 +718,6 @@ impl Session {
     /// any answer text). A5d.
     pub fn pop_history(&mut self) -> Option<ChatMessage> {
         self.history.pop()
-    }
-
-    /// Begin a retrieval log record: hands out the
-    /// logger and ids, with the per-turn retrieval
-    /// counter incremented — `None` when logging is
-    /// off or no turn is open, in which case nothing
-    /// is counted. A5c (the fetch path moves in).
-    pub fn next_retrieval_log(&mut self) -> Option<RetrievalLog> {
-        let log = self.log.clone()?;
-        let tid = self.log_turn?;
-        self.log_ret_seq += 1;
-        Some(RetrievalLog {
-            logger: log,
-            turn_id: tid,
-            retrieval_id: self.log_ret_seq,
-            request_id: self.log_req_seq,
-        })
     }
 
     /// The research-log facts the host's cancellation

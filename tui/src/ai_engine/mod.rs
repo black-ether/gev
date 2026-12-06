@@ -30,10 +30,14 @@
 //! gate and the logging state group — plus the
 //! send/dispatch path. The host hands in its
 //! resolved config and its host-created logger, and
-//! assembles each send's messages; poll / finish /
-//! fetch / cancel still live host-side this stage
-//! and reach the state through the session's marked
-//! transitional accessors (A5c/A5d remove them).
+//! assembles each send's messages. A5c moves the
+//! event drain in with it: `Session::poll` owns the
+//! stream accumulation, the finish logic and the
+//! NEED fetch/cap machinery, and returns ordered
+//! presentation outcomes the host applies verbatim;
+//! only cancellation still lives host-side, reaching
+//! the state through the session's marked A5d
+//! transitional accessors.
 
 pub mod ailog;
 pub mod client;

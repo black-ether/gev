@@ -1,14 +1,17 @@
 //! The AI ask panel's app-side behaviour: the panel
 //! state and transcript, the ask-target snapshot,
 //! context assembly for the three policies, the
-//! send/fetch (NEED) loop as the panel drives it,
-//! the provider/model switcher and the add-provider
-//! form, and the panel's rendering. The wire
+//! provider/model switcher and the add-provider
+//! form, and the panel's rendering. The conversation
+//! lifecycle — send, the event drain, the NEED fetch
+//! loop — lives in the panel's `Session` (see
+//! `crate::ai_engine::session`); the panel drives it
+//! (`poll_ai_events`) and applies its outcomes to the
+//! transcript, deciding nothing itself. The wire
 //! protocol and client live in `crate::ai`; the
 //! research logger is `crate::ailog`.
 
 use std::sync::mpsc::Receiver;
-use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -222,19 +225,6 @@ fn ai_setup_notice(cfg: &ai::AiConfig) -> String {
         "AI isn't set up for {}: set {} in your shell (config: {path}) — or press Ctrl+P to switch provider",
         cfg.provider_name, cfg.api_key_env
     )
-}
-
-/// What the event drain does after an assistant stream
-/// event: keep going, finish, fetch (the NEED loop), or
-/// dispatch again (the model was told to answer with
-/// what it has).
-enum AiFlow {
-    Streaming,
-    Finished,
-    /// A NEED fetch, with the reply's raw NEED line
-    /// (for the research log's verbatim record).
-    Fetch(ai::Need, Option<String>),
-    Again,
 }
 
 /// The section at an index path into a section tree.
@@ -1346,16 +1336,6 @@ impl Model {
         }
     }
 
-    /// Dispatch the request for the current history on
-    /// a worker thread: the dispatch itself is the
-    /// session's; the panel's half is resetting the
-    /// in-flight turn's transcript entry indices.
-    fn ai_dispatch(&mut self) {
-        self.ai.session.dispatch();
-        self.ai.thinking_entry = None;
-        self.ai.answer_entry = None;
-    }
-
     /// Start a `GET /models` fetch for the active
     /// provider, unless this session already has its
     /// list (or one is in flight).
@@ -1793,51 +1773,44 @@ impl Model {
 
     /// Drain the in-flight request's events (called on
     /// every event-loop iteration and poll timeout).
+    /// The drain itself — event consumption, stream
+    /// accumulation, the finish logic, NEED fetches,
+    /// the cap redispatch, history and logging — is
+    /// the session's; the panel hands it the current
+    /// document and applies the returned outcomes to
+    /// the transcript, in order.
     pub fn poll_ai_events(&mut self) {
         self.poll_ai_models();
-        let Some(rx) = self.ai.session.take_receiver() else {
-            return;
+        // The host document for a possible NEED fetch,
+        // built from the live fields by path — not via
+        // `active_sections()`, whose whole-`self`
+        // borrow would collide with the session's
+        // mutable borrow for the call's duration. The
+        // match mirrors `active_sections()` exactly.
+        let doc = PanelDocument {
+            lines: &self.lines,
+            sections: match self.view {
+                super::ViewKind::Structure => &self.outline.sections,
+                super::ViewKind::Comments => match &self.comments {
+                    Some(data) => &data.sections,
+                    None => &self.outline.sections,
+                },
+            },
         };
-        let mut flow = AiFlow::Streaming;
-        loop {
-            match rx.try_recv() {
-                Ok(ev) => {
-                    let f = self.ai_on_event(ev);
-                    if !matches!(f, AiFlow::Streaming) {
-                        flow = f;
-                        break;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // The worker vanished without a Done
-                    // (a panic): surface it, never hang.
-                    self.ai_collapse_thinking();
-                    self.ai.entries.push(AiEntry::Notice(
-                        "error — the request ended unexpectedly".to_string(),
-                    ));
-                    self.ai.session.note_turn_error();
-                    flow = AiFlow::Finished;
-                    break;
-                }
-            }
-        }
-        match flow {
-            AiFlow::Streaming => self.ai.session.restore_receiver(rx),
-            AiFlow::Finished => {
-                self.ai.session.clear_cancel();
-                self.ai.session.finish_turn_log();
-            }
-            AiFlow::Again => self.ai_dispatch(),
-            AiFlow::Fetch(need, raw) => self.ai_do_fetch(need, raw),
+        let outcomes = self.ai.session.poll(&doc);
+        for outcome in outcomes {
+            self.ai_apply_outcome(outcome);
         }
     }
 
-    /// Apply one stream event to the transcript.
-    fn ai_on_event(&mut self, ev: ai::AiEvent) -> AiFlow {
-        match ev {
-            ai::AiEvent::Reasoning(s) => {
-                self.ai.session.note_first_event();
+    /// Apply one session outcome to the transcript.
+    /// Pure entry effects, transcribed from the old
+    /// per-event arms: the session has already made
+    /// every decision (NEED, cap, history, logging) —
+    /// nothing here parses a reply or chooses a fetch.
+    fn ai_apply_outcome(&mut self, outcome: ai::Outcome) {
+        match outcome {
+            ai::Outcome::ReasoningDelta(s) => {
                 let idx = match self.ai.thinking_entry {
                     Some(i) => i,
                     None => {
@@ -1853,10 +1826,8 @@ impl Model {
                 if let Some(AiEntry::Thinking { text, .. }) = self.ai.entries.get_mut(idx) {
                     text.push_str(&s);
                 }
-                AiFlow::Streaming
             }
-            ai::AiEvent::Token(s) => {
-                self.ai.session.note_first_event();
+            ai::Outcome::AnswerDelta(s) => {
                 let idx = match self.ai.answer_entry {
                     Some(i) => i,
                     None => {
@@ -1873,126 +1844,58 @@ impl Model {
                 if let Some(AiEntry::Answer { text, .. }) = self.ai.entries.get_mut(idx) {
                     text.push_str(&s);
                 }
-                AiFlow::Streaming
             }
-            ai::AiEvent::Error(msg) => {
+            ai::Outcome::AnswerCompleted { usage, disposition } => {
                 self.ai_collapse_thinking();
-                self.ai.entries
-                    .push(AiEntry::Notice(format!("error — {msg}")));
+                self.ai.thinking_entry = None;
+                let aidx = self.ai.answer_entry.take();
+                match disposition {
+                    // The reply was a fetch request, not
+                    // an answer: drop its entry.
+                    ai::AnswerDisposition::DiscardedNeed => {
+                        if let Some(i) = aidx {
+                            self.ai.entries.remove(i);
+                        }
+                    }
+                    _ => {
+                        if let Some(i) = aidx {
+                            if let Some(AiEntry::Answer { usage: u, .. }) =
+                                self.ai.entries.get_mut(i)
+                            {
+                                *u = usage;
+                            }
+                        }
+                    }
+                }
+            }
+            ai::Outcome::Fetched { label, line_count } => {
+                let notice = if line_count > 0 {
+                    format!("fetching {} · +{} lines", label, line_count)
+                } else {
+                    format!("fetching {} · nothing found", label)
+                };
+                self.ai.entries.push(AiEntry::Notice(notice));
+                self.ai.follow = true;
+            }
+            ai::Outcome::Notice(text) => {
+                self.ai_collapse_thinking();
+                self.ai.entries.push(AiEntry::Notice(text));
                 self.ai.thinking_entry = None;
                 self.ai.answer_entry = None;
-                self.ai.session.note_turn_error();
-                AiFlow::Finished
             }
-            ai::AiEvent::Done { usage } => self.ai_finish_done(usage),
-        }
-    }
-
-    /// A completed reply: attach usage, record it in
-    /// history, and run the NEED check — a reply
-    /// containing a NEED line is a fetch request, not a
-    /// final answer (unless the model has been told to
-    /// answer with what it has).
-    fn ai_finish_done(&mut self, usage: Option<ai::Usage>) -> AiFlow {
-        self.ai_collapse_thinking();
-        self.ai.thinking_entry = None;
-        let aidx = self.ai.answer_entry.take();
-        let text = match aidx {
-            Some(i) => {
-                if let Some(AiEntry::Answer { usage: u, .. }) = self.ai.entries.get_mut(i) {
-                    *u = usage;
-                }
-                match self.ai.entries.get(i) {
-                    Some(AiEntry::Answer { text, .. }) => text.clone(),
-                    _ => String::new(),
-                }
-            }
-            None => String::new(),
-        };
-        if text.is_empty() {
-            self.ai.entries.push(AiEntry::Notice(
-                "the model returned an empty answer".to_string(),
-            ));
-            return AiFlow::Finished;
-        }
-        self.ai
-            .session
-            .push_history(ai::ChatMessage::assistant(text.clone()));
-        if !self.ai.session.must_answer() {
-            if let Some(need) = ai::parse_need(&text) {
-                if self.ai.session.fetch_rounds() < ai::MAX_FETCH_ROUNDS {
-                    // Drop the NEED reply's entry: it was
-                    // a request, not an answer.
-                    if let Some(i) = aidx {
-                        self.ai.entries.remove(i);
-                    }
-                    let raw = text
-                        .lines()
-                        .find(|l| l.trim_start().starts_with("NEED:"))
-                        .map(|l| l.trim().to_string());
-                    return AiFlow::Fetch(need, raw);
-                }
-                self.ai.session.set_must_answer(true);
-                self.ai.session.note_turn_cap();
-                self.ai.session.push_history(ai::ChatMessage::user(
-                    "You have used all your fetches for this question. \
-                     Answer with what you have, and say what you could not verify."
-                        .to_string(),
+            ai::Outcome::Disconnected => {
+                // The old disconnect branch, exactly:
+                // collapse and notice — the entry
+                // indices are NOT reset here (they are
+                // reset by the next completion or error,
+                // as before).
+                self.ai_collapse_thinking();
+                self.ai.entries.push(AiEntry::Notice(
+                    "error — the request ended unexpectedly".to_string(),
                 ));
-                return AiFlow::Again;
             }
+            ai::Outcome::TurnEnded => {}
         }
-        self.ai.session.set_must_answer(false);
-        AiFlow::Finished
-    }
-
-    /// Run one NEED fetch locally and dispatch the
-    /// follow-up request with the chunk in history.
-    fn ai_do_fetch(&mut self, need: ai::Need, raw_line: Option<String>) {
-        self.ai.session.note_fetch_round();
-        let fetch_started = Instant::now();
-        let fetched = {
-            let doc = PanelDocument {
-                lines: &self.lines,
-                sections: self.active_sections(),
-            };
-            ai::fetch(&doc, &need)
-        };
-        // The retrieval is a research-log event: the
-        // request that triggered it is the request
-        // just finished (the current per-turn count).
-        if let Some(rec) = self.ai.session.next_retrieval_log() {
-            let (kind, argument) = match &need {
-                ai::Need::Lines(a, b) => ("lines", format!("{a}-{b}")),
-                ai::Need::Section(p) => ("section", p.clone()),
-                ai::Need::Find(t) => ("find", t.clone()),
-            };
-            rec.logger.retrieval(
-                rec.turn_id,
-                rec.retrieval_id,
-                rec.request_id,
-                kind,
-                &argument,
-                raw_line.as_deref(),
-                &fetched.content,
-                fetched.line_count,
-                fetch_started.elapsed().as_millis() as u64,
-            );
-        }
-        let notice = if fetched.line_count > 0 {
-            format!(
-                "fetching {} · +{} lines",
-                fetched.label, fetched.line_count
-            )
-        } else {
-            format!("fetching {} · nothing found", fetched.label)
-        };
-        self.ai.entries.push(AiEntry::Notice(notice));
-        self.ai
-            .session
-            .push_history(ai::ChatMessage::user(fetched.content));
-        self.ai.follow = true;
-        self.ai_dispatch();
     }
 
     /// Cancel the in-flight request (Esc while
