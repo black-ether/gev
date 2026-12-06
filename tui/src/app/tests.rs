@@ -6107,3 +6107,696 @@ fn fetch_round_second_request_is_byte_pinned() {
         ])
     );
 }
+
+// ------------------------------------------------
+// A5a lifecycle characterization (rrg-a5-plan.md
+// §6). These tests pin the CURRENT conversation /
+// request lifecycle — cancel shapes, the NEED
+// state machine, the error arm, the disconnect
+// arm — against the unmodified implementation, so
+// the A5 extraction stages can prove parity.
+// Expectations are literals derived from the
+// fixtures and the observed behavior, never from
+// the code under test.
+// ------------------------------------------------
+
+/// One SSE `data:` payload carrying a content
+/// delta (the framing is added by the drip stub).
+fn sse_content(text: &str) -> String {
+    serde_json::json!({"choices": [{"delta": {"content": text}}]}).to_string()
+}
+
+/// One SSE `data:` payload carrying a reasoning
+/// delta.
+fn sse_reasoning(text: &str) -> String {
+    serde_json::json!({"choices": [{"delta": {"reasoning": text}}]}).to_string()
+}
+
+/// Read one stub request fully (headers, then the
+/// body per Content-Length) — the same discipline
+/// as `ai_stub`'s inline reader.
+fn stub_read_request(stream: &mut std::net::TcpStream) {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    body_at = Some(p + 4);
+                }
+            }
+            Err(e) => panic!("ai drip stub: reading the request head: {e}"),
+        }
+    }
+    if let Some(at) = body_at {
+        let head = String::from_utf8_lossy(&buf[..at]).to_string();
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < at + len {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => panic!("ai drip stub: reading the request body: {e}"),
+            }
+        }
+    }
+}
+
+/// A stub whose LAST connection is a slow drip:
+/// earlier connections are served the `full`
+/// responses verbatim (as `ai_stub` serves them);
+/// the final connection gets a stream head, the
+/// `drip_events` payloads, and then a multi-second
+/// stall before the stream closes — so a test can
+/// cancel a genuinely in-flight stream at a chosen
+/// point. Returns the base URL.
+fn ai_stub_drip(full: Vec<String>, drip_events: &[String]) -> String {
+    use std::io::Write;
+    scrub_proxy_env();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let drip_events: Vec<String> = drip_events.to_vec();
+    std::thread::spawn(move || {
+        for resp in full {
+            let (mut stream, _) = listener
+                .accept()
+                .expect("ai drip stub: accepting a full-response connection");
+            stub_read_request(&mut stream);
+            stream
+                .write_all(resp.as_bytes())
+                .expect("ai drip stub: writing the scripted response");
+            stream.flush().expect("ai drip stub: flushing the response");
+        }
+        let (mut stream, _) = listener
+            .accept()
+            .expect("ai drip stub: accepting the drip connection");
+        stub_read_request(&mut stream);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .expect("ai drip stub: writing the stream head");
+        for ev in &drip_events {
+            stream
+                .write_all(format!("data: {ev}\n\n").as_bytes())
+                .expect("ai drip stub: writing a drip event");
+        }
+        stream.flush().expect("ai drip stub: flushing the drip");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        // The panel has long since cancelled; the
+        // late close is ignored either way.
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+        let _ = stream.flush();
+    });
+    format!("http://{addr}/v1")
+}
+
+/// Poll the drain until `pred` holds (a streamed
+/// fragment has landed), panicking after ~5s.
+fn ai_wait_until(m: &mut Model, what: &str, pred: impl Fn(&Model) -> bool) {
+    for _ in 0..500 {
+        m.poll_ai_events();
+        if pred(m) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// The transcript's answer entries as
+/// (text, usage_present, cancelled) triples.
+fn ai_answer_entries(m: &Model) -> Vec<(String, bool, bool)> {
+    m.ai.entries
+        .iter()
+        .filter_map(|e| match e {
+            AiEntry::Answer {
+                text,
+                usage,
+                cancelled,
+            } => Some((text.clone(), usage.is_some(), *cancelled)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The transcript's thinking entries as
+/// (text, expanded) pairs.
+fn ai_thinking_entries(m: &Model) -> Vec<(String, bool)> {
+    m.ai.entries
+        .iter()
+        .filter_map(|e| match e {
+            AiEntry::Thinking { text, expanded } => Some((text.clone(), *expanded)),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---- Group 1: panel cancel shapes (logging off) ----
+
+#[test]
+fn ai_cancel_partial_answer_stays_in_history_marked_cancelled() {
+    let url = ai_stub_drip(vec![], &[sse_content("par"), sse_content("tial")]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.streaming(), "the send dispatched a request");
+    ai_wait_until(&mut m, "the partial answer to land", |m| {
+        ai_answers(m) == vec!["partial".to_string()]
+    });
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.streaming(), "Esc cancelled the request");
+    // The partial text stays as the transcript's
+    // answer entry, marked cancelled, with no
+    // usage attached — and no "cancelled" notice
+    // is drawn (that notice belongs to the
+    // no-answer branch only).
+    assert_eq!(
+        ai_answer_entries(&m),
+        vec![("partial".to_string(), false, true)],
+        "partial kept, usage absent, entry marked cancelled"
+    );
+    assert!(
+        ai_notices(&m).is_empty(),
+        "no notice for a kept partial: {:?}",
+        ai_notices(&m)
+    );
+    // History: the context question and the partial
+    // as the assistant's message.
+    assert_eq!(m.ai.history.len(), 2);
+    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
+    assert_eq!(m.ai.history[1].role, "assistant");
+    assert_eq!(m.ai.history[1].content, "partial");
+}
+
+#[test]
+fn ai_cancel_before_the_first_token_pops_the_question() {
+    // The drip sends a head and nothing else: the
+    // request is genuinely in flight but no event
+    // has ever arrived.
+    let url = ai_stub_drip(vec![], &[]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.streaming(), "the send dispatched a request");
+    // Give any (non-)events a chance to arrive.
+    for _ in 0..20 {
+        m.poll_ai_events();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(ai_answers(&m).is_empty(), "no token ever landed");
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.streaming(), "Esc cancelled the request");
+    // With no answer text, the pending question
+    // leaves history again — the wire record never
+    // holds an unanswered user message from a
+    // cancelled turn.
+    assert!(
+        m.ai.history.is_empty(),
+        "the pending question was popped: {:?}",
+        m.ai.history
+    );
+    assert!(ai_answer_entries(&m).is_empty(), "no answer entry was created");
+    assert_eq!(ai_notices(&m), vec!["cancelled".to_string()]);
+}
+
+#[test]
+fn ai_cancel_thinking_only_stream_pops_the_question() {
+    let url = ai_stub_drip(vec![], &[sse_reasoning("pondering")]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_until(&mut m, "the reasoning fragment to land", |m| {
+        ai_thinking_entries(m) == vec![("pondering".to_string(), true)]
+    });
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.streaming(), "Esc cancelled the request");
+    // Reasoning alone is not an answer: the same
+    // history rule as the no-token cancel applies,
+    // and the thinking block is left collapsed.
+    assert!(m.ai.history.is_empty(), "the pending question was popped");
+    assert!(ai_answer_entries(&m).is_empty(), "no answer entry was created");
+    assert_eq!(
+        ai_thinking_entries(&m),
+        vec![("pondering".to_string(), false)],
+        "the thinking block stays, collapsed"
+    );
+    assert_eq!(ai_notices(&m), vec!["cancelled".to_string()]);
+}
+
+#[test]
+fn ai_cancel_during_a_need_rounds_second_request() {
+    let url = ai_stub_drip(
+        vec![ai_sse(&["NEED: lines 1-2"])],
+        &[sse_content("part")],
+    );
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    // The NEED round completes its fetch and the
+    // follow-up request starts streaming.
+    ai_wait_until(&mut m, "the follow-up request's partial token", |m| {
+        ai_answers(m) == vec!["part".to_string()]
+    });
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.streaming(), "Esc cancelled the follow-up request");
+    // The fetched chunk stays in history; the
+    // partial follow-up answer is kept by the same
+    // rule as any partial.
+    assert_eq!(m.ai.history.len(), 4);
+    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
+    assert_eq!(m.ai.history[1].role, "assistant");
+    assert_eq!(m.ai.history[1].content, "NEED: lines 1-2");
+    assert!(
+        m.ai.history[2].content.starts_with("[gev fetched: lines 1–2]"),
+        "the fetched chunk stayed: {}",
+        m.ai.history[2].content
+    );
+    assert_eq!(m.ai.history[3].role, "assistant");
+    assert_eq!(m.ai.history[3].content, "part");
+    assert_eq!(
+        ai_answer_entries(&m),
+        vec![("part".to_string(), false, true)],
+        "the follow-up partial is the only answer entry, marked cancelled"
+    );
+    assert_eq!(
+        ai_notices(&m),
+        vec!["fetching lines 1–2 · +2 lines".to_string()],
+        "only the fetch notice; no cancelled notice for a kept partial"
+    );
+}
+
+// ---- Group 2: cancel-claim content equivalence ----
+
+#[test]
+fn ai_logging_cancel_claim_equals_the_transcript_partial() {
+    let url = ai_stub_drip(
+        vec![],
+        &[sse_reasoning("deep thought"), sse_content("partial answer")],
+    );
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, log_dir) = ai_log_home(&url);
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
+    let mut m = two_root_model();
+    press(&mut m, KeyCode::Char('a'));
+    drop(home_env);
+    drop(log_env);
+    assert!(m.ai.log.is_some(), "logging configured → logger created");
+    m.ai.input = "Slow question?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_until(&mut m, "the partial answer to land", |m| {
+        ai_answers(m) == vec!["partial answer".to_string()]
+    });
+    assert_eq!(
+        ai_thinking_entries(&m),
+        vec![("deep thought".to_string(), true)],
+        "the reasoning fragment landed too"
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.streaming(), "Esc cancelled the request");
+    // The transcript side of the equivalence: the
+    // partial is the answer entry, marked
+    // cancelled; the thinking entry is collapsed.
+    assert_eq!(
+        ai_answer_entries(&m),
+        vec![("partial answer".to_string(), false, true)]
+    );
+    assert_eq!(
+        ai_thinking_entries(&m),
+        vec![("deep thought".to_string(), false)]
+    );
+    assert_eq!(m.ai.history.len(), 2);
+    assert_eq!(m.ai.history[1].role, "assistant");
+    assert_eq!(m.ai.history[1].content, "partial answer");
+    // The claim side: the panel-claimed request_end
+    // records exactly what the transcript holds —
+    // this is the property the A5 session
+    // accumulator must reproduce from its own
+    // buffers.
+    let session = only_session_dir(&log_dir);
+    let events = read_log_events(&session);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["session_start", "turn_start", "request_start", "request_end", "turn_end"],
+        "the claimed cancel still closes its records in order"
+    );
+    assert_eq!(events[3]["outcome"], "cancelled");
+    assert_eq!(events[4]["outcome"], "cancelled");
+    let resp: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(session.join("payloads/t1-r1-response.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp["partial"], true, "the claimed response is marked partial");
+    assert_eq!(
+        resp["content"], "partial answer",
+        "the claim's content equals the transcript's answer text"
+    );
+    assert_eq!(
+        resp["reasoning"], "deep thought",
+        "the claim's reasoning equals the transcript's thinking text"
+    );
+    std::fs::remove_dir_all(&home).ok();
+}
+
+// ---- Group 3: multi-round NEED chain ----
+
+#[test]
+fn need_chain_two_rounds_pins_second_and_third_request_bodies() {
+    let (url, bodies) = ai_stub_recording(vec![
+        ai_sse(&["NEED: lines 1-2"]),
+        ai_sse(&["NEED: lines 5-6"]),
+        ai_sse(&["Final answer."]),
+    ]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let bodies = lock_unpoisoned(&bodies);
+    assert_eq!(bodies.len(), 3, "two fetches → three requests");
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    let third: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    let chunk1 = "[gev fetched: lines 1–2]\n1: fn a() {\n2:     x();";
+    let chunk2 = "[gev fetched: lines 5–6]\n5: fn b() {\n6:     y();";
+    // The second request: system, first message,
+    // first NEED reply, first fetched chunk.
+    assert_eq!(
+        second["messages"],
+        serde_json::json!([
+            first["messages"][0],
+            {"role": "user", "content": FULL_FIRST_MESSAGE},
+            {"role": "assistant", "content": "NEED: lines 1-2"},
+            {"role": "user", "content": chunk1}
+        ])
+    );
+    // The third request appends the second round
+    // in the same shape — nothing else, byte for
+    // byte.
+    assert_eq!(
+        third["messages"],
+        serde_json::json!([
+            first["messages"][0],
+            {"role": "user", "content": FULL_FIRST_MESSAGE},
+            {"role": "assistant", "content": "NEED: lines 1-2"},
+            {"role": "user", "content": chunk1},
+            {"role": "assistant", "content": "NEED: lines 5-6"},
+            {"role": "user", "content": chunk2}
+        ])
+    );
+    drop(bodies);
+    assert_eq!(
+        ai_notices(&m),
+        vec![
+            "fetching lines 1–2 · +2 lines".to_string(),
+            "fetching lines 5–6 · +2 lines".to_string()
+        ],
+        "both fetch notices, in order"
+    );
+    assert_eq!(ai_answers(&m), vec!["Final answer.".to_string()]);
+    assert_eq!(m.ai.history.len(), 6);
+    assert_eq!(m.ai.history[5].role, "assistant");
+    assert_eq!(m.ai.history[5].content, "Final answer.");
+}
+
+// ---- Group 4: cap exhaustion (the observed sequence) ----
+
+/// The must-answer injection, verbatim as the
+/// panel appends it when the fetch rounds run
+/// out.
+const MUST_ANSWER_INJECTION: &str = "You have used all your fetches for this question. Answer with what you have, and say what you could not verify.";
+
+#[test]
+fn fetch_cap_exhaustion_pins_the_actual_sequence() {
+    // The observed state machine (MAX_FETCH_ROUNDS
+    // = 4): NEED replies 1–4 each fetch (rounds
+    // 0→4); the FIFTH NEED reply finds the rounds
+    // spent, so the injection — not a fetch —
+    // follows it; the SIXTH reply is then accepted
+    // as the final answer even though it contains
+    // a NEED line. Six requests in total.
+    let (url, bodies) = ai_stub_recording(vec![
+        ai_sse(&["NEED: lines 1-1"]),
+        ai_sse(&["NEED: lines 2-2"]),
+        ai_sse(&["NEED: lines 3-3"]),
+        ai_sse(&["NEED: lines 5-5"]),
+        ai_sse(&["NEED: lines 6-6"]),
+        ai_sse(&["Final answer.\nNEED: lines 7-7"]),
+    ]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let bodies = lock_unpoisoned(&bodies);
+    assert_eq!(
+        bodies.len(),
+        6,
+        "four fetches + the cap-triggering reply + the must-answer request"
+    );
+    let parsed: Vec<serde_json::Value> = bodies
+        .iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect();
+    let system = parsed[0]["messages"][0].clone();
+    let msg = |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
+    let c1 = "[gev fetched: lines 1–1]\n1: fn a() {";
+    let c2 = "[gev fetched: lines 2–2]\n2:     x();";
+    let c3 = "[gev fetched: lines 3–3]\n3: }";
+    let c4 = "[gev fetched: lines 5–5]\n5: fn b() {";
+    // Request 5 goes out after the FOURTH fetch:
+    // four NEED/chunk rounds behind it.
+    assert_eq!(
+        parsed[4]["messages"],
+        serde_json::json!([
+            system,
+            msg("user", FULL_FIRST_MESSAGE),
+            msg("assistant", "NEED: lines 1-1"),
+            msg("user", c1),
+            msg("assistant", "NEED: lines 2-2"),
+            msg("user", c2),
+            msg("assistant", "NEED: lines 3-3"),
+            msg("user", c3),
+            msg("assistant", "NEED: lines 5-5"),
+            msg("user", c4)
+        ]),
+        "the fifth request still fetches — the cap has not bitten yet"
+    );
+    // Request 6: the fifth NEED reply stayed as an
+    // assistant message and the injection follows
+    // it as the last user message, byte for byte.
+    assert_eq!(
+        parsed[5]["messages"],
+        serde_json::json!([
+            system,
+            msg("user", FULL_FIRST_MESSAGE),
+            msg("assistant", "NEED: lines 1-1"),
+            msg("user", c1),
+            msg("assistant", "NEED: lines 2-2"),
+            msg("user", c2),
+            msg("assistant", "NEED: lines 3-3"),
+            msg("user", c3),
+            msg("assistant", "NEED: lines 5-5"),
+            msg("user", c4),
+            msg("assistant", "NEED: lines 6-6"),
+            msg("user", MUST_ANSWER_INJECTION)
+        ]),
+        "the injection is the sixth request's last user message"
+    );
+    drop(bodies);
+    // History mirrors the wire: the cap-triggering
+    // NEED reply is a committed assistant message,
+    // the injection follows it, and the final
+    // reply — NEED line and all — closes the turn.
+    assert_eq!(m.ai.history.len(), 12);
+    assert_eq!(m.ai.history[9].role, "assistant");
+    assert_eq!(m.ai.history[9].content, "NEED: lines 6-6");
+    assert_eq!(m.ai.history[10].role, "user");
+    assert_eq!(m.ai.history[10].content, MUST_ANSWER_INJECTION);
+    assert_eq!(m.ai.history[11].role, "assistant");
+    assert_eq!(m.ai.history[11].content, "Final answer.\nNEED: lines 7-7");
+    // Transcript: exactly four fetch notices (the
+    // fifth NEED reply fetched nothing); the
+    // cap-triggering NEED reply's entry is NOT
+    // removed (only fetched NEED replies are), and
+    // the final answer stands verbatim.
+    assert_eq!(
+        ai_notices(&m),
+        vec![
+            "fetching lines 1–1 · +1 lines".to_string(),
+            "fetching lines 2–2 · +1 lines".to_string(),
+            "fetching lines 3–3 · +1 lines".to_string(),
+            "fetching lines 5–5 · +1 lines".to_string()
+        ]
+    );
+    assert_eq!(
+        ai_answers(&m),
+        vec![
+            "NEED: lines 6-6".to_string(),
+            "Final answer.\nNEED: lines 7-7".to_string()
+        ],
+        "the un-fetched NEED reply and the final answer both stay as answers"
+    );
+}
+
+#[test]
+fn fetch_cap_exhaustion_turn_ends_cap_stopped_under_logging() {
+    let url = ai_stub(vec![
+        ai_sse(&["NEED: lines 1-1"]),
+        ai_sse(&["NEED: lines 2-2"]),
+        ai_sse(&["NEED: lines 3-3"]),
+        ai_sse(&["NEED: lines 5-5"]),
+        ai_sse(&["NEED: lines 6-6"]),
+        ai_sse(&["Final answer.\nNEED: lines 7-7"]),
+    ]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, log_dir) = ai_log_home(&url);
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
+    let mut m = two_root_model();
+    press(&mut m, KeyCode::Char('a'));
+    drop(home_env);
+    drop(log_env);
+    assert!(m.ai.log.is_some(), "logging configured → logger created");
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(
+        ai_answers(&m),
+        vec![
+            "NEED: lines 6-6".to_string(),
+            "Final answer.\nNEED: lines 7-7".to_string()
+        ],
+        "the same sequence ran under logging"
+    );
+    let session = only_session_dir(&log_dir);
+    let events = read_log_events(&session);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    let mut expected = vec!["session_start", "turn_start"];
+    for _ in 0..4 {
+        expected.extend(["request_start", "request_end", "retrieval"]);
+    }
+    expected.extend(["request_start", "request_end", "request_start", "request_end", "turn_end"]);
+    assert_eq!(kinds, expected, "four retrievals across six requests, in order");
+    let turn = events.last().unwrap();
+    assert_eq!(turn["outcome"], "cap_stopped");
+    assert_eq!(turn["requests"], 6);
+    assert_eq!(turn["need_rounds"], 4);
+    std::fs::remove_dir_all(&home).ok();
+}
+
+// ---- Group 5: the error-arm history rule ----
+
+#[test]
+fn ai_error_reply_leaves_the_question_without_an_assistant_message() {
+    let err_body = r#"{"error":{"message":"boom"}}"#;
+    let err = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        err_body.len(),
+        err_body
+    );
+    let (url, bodies) = ai_stub_recording(vec![err, ai_sse(&["Second answer."])]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert!(!m.ai.streaming());
+    assert_eq!(
+        ai_notices(&m),
+        vec!["error — HTTP 500: boom".to_string()],
+        "the provider's error surfaces as a notice"
+    );
+    assert!(ai_answers(&m).is_empty(), "no answer entry for an errored turn");
+    // The asymmetry, pinned: the question STAYS in
+    // history with no assistant message after it.
+    assert_eq!(m.ai.history.len(), 1);
+    assert_eq!(m.ai.history[0].role, "user");
+    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
+    // The next send's payload reflects exactly
+    // that: system, the unanswered question, the
+    // new question — no phantom assistant turn.
+    m.ai.input = "Second question?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(ai_answers(&m), vec!["Second answer.".to_string()]);
+    assert_eq!(m.ai.history.len(), 3);
+    let bodies = lock_unpoisoned(&bodies);
+    assert_eq!(bodies.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(
+        second["messages"],
+        serde_json::json!([
+            first["messages"][0],
+            {"role": "user", "content": FULL_FIRST_MESSAGE},
+            {"role": "user", "content": "Second question?"}
+        ]),
+        "the follow-up request carries the unanswered question verbatim"
+    );
+}
+
+// ---- Group 6: worker disconnect at the drain ----
+
+#[test]
+fn ai_worker_disconnect_surfaces_the_unexpected_end_notice() {
+    // Pinned at the drain level with a dropped
+    // receiver (the sanctioned substitute for a
+    // panicking worker, which a stub cannot
+    // reproduce): the channel disconnects without
+    // a Done, and the drain must surface the
+    // notice and finish the turn, never hang.
+    let mut m = two_root_model();
+    open_ai(&mut m, "http://127.0.0.1:9/v1");
+    m.ai.history.push(ai::ChatMessage::user("q".to_string()));
+    m.ai.entries.push(AiEntry::Thinking {
+        text: "pondering".to_string(),
+        expanded: true,
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<ai::AiEvent>();
+    drop(tx);
+    m.ai.rx = Some(rx);
+    m.ai.cancel = Some(Arc::new(AtomicBool::new(false)));
+    assert!(m.ai.streaming(), "a request is in flight");
+    m.poll_ai_events();
+    assert!(!m.ai.streaming(), "the disconnect finished the turn");
+    assert_eq!(
+        ai_notices(&m),
+        vec!["error — the request ended unexpectedly".to_string()]
+    );
+    assert_eq!(
+        ai_thinking_entries(&m),
+        vec![("pondering".to_string(), false)],
+        "the thinking block is collapsed as the turn closes"
+    );
+    // History is untouched by the disconnect arm:
+    // the user message stays, no assistant added.
+    assert_eq!(m.ai.history.len(), 1);
+    assert_eq!(m.ai.history[0].role, "user");
+}
