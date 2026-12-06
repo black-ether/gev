@@ -718,7 +718,7 @@ mod tests {
         let temp = dir.0.join("store.toml.tmp-1-1");
         let file = create_protected_temp(&temp).unwrap();
         drop(file);
-        assert_eq!(assess_file(&temp), Ok(AclVerdict::Ok));
+        assert_eq!(assess_file(&temp).unwrap(), AclVerdict::Ok);
         // Exclusive creation: a second attempt
         // at the same path fails.
         assert!(create_protected_temp(&temp).is_err());
@@ -739,7 +739,7 @@ mod tests {
             "an inherited DACL is a deviation, got {verdict:?}"
         );
         repair_file(&target).unwrap();
-        assert_eq!(assess_file(&target), Ok(AclVerdict::Ok));
+        assert_eq!(assess_file(&target).unwrap(), AclVerdict::Ok);
         assert!(verify_landed(&target));
     }
 }
