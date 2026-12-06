@@ -461,30 +461,23 @@ impl std::fmt::Debug for KeyringCredentialStore {
 
 impl CredentialStore for KeyringCredentialStore {
     fn resolve_credential(&self, credential: &str) -> Result<String, StoreError> {
-        // The A6d resolver-facing shape, with the
-        // file backend's fold: the store
-        // boundary's integrity class has no
-        // counterpart in the A6d taxonomy; until
-        // E4 extends the resolution outcomes, it
-        // surfaces here as Unavailable — the
-        // store's own surface (get/put/delete)
-        // keeps the distinction, and no code path
-        // in E2 installs this backend in the
-        // resolver at all. Standing obligation
-        // for E4 (recorded at the E1 follow-up,
-        // applying to every backend): when a
-        // backend is installed, E4 must expose
-        // Integrity distinctly at the resolver
-        // boundary rather than inheriting this
-        // fold.
+        // The A6d resolver-facing shape. The E1/E2
+        // interim fold (integrity surfacing here
+        // as Unavailable, because the A6d taxonomy
+        // had no integrity class) is retired in
+        // E4, for this backend as for the file
+        // backend: `StoreError` carries the
+        // integrity class now. (The live send
+        // path reads the envelope through
+        // `get_credential` directly — see
+        // `client::resolve_key_live`.)
         match self.get_credential(credential) {
             Ok(envelope) => Ok(envelope.secret().as_str().to_string()),
             Err(CredentialError::Absent) => Err(StoreError::Absent),
             Err(CredentialError::Denied) => Err(StoreError::Denied),
             Err(CredentialError::Cancelled) => Err(StoreError::Cancelled),
-            Err(CredentialError::Unavailable | CredentialError::Integrity) => {
-                Err(StoreError::Unavailable)
-            }
+            Err(CredentialError::Unavailable) => Err(StoreError::Unavailable),
+            Err(CredentialError::Integrity) => Err(StoreError::Integrity),
         }
     }
 

@@ -109,10 +109,11 @@ pub enum AuthMethod {
     /// The key lives in the gevcard credential store
     /// under the stable credential identifier the
     /// provider's `credential` field names (D7).
-    /// Resolved at send time from the store — which
-    /// does not exist yet in this stage (A6e), so a
-    /// stored provider's sends refuse as unavailable
-    /// rather than ever going out keyless.
+    /// Resolved at send time from the store the
+    /// persisted policy selects (A6e-E4) — with no
+    /// store installed, a stored provider's sends
+    /// refuse as unavailable rather than ever going
+    /// out keyless.
     Stored,
     /// No key is sent (keyless endpoints: local
     /// servers, stubs).
@@ -1459,6 +1460,20 @@ pub fn spawn_models(
     });
 }
 
+/// `spawn_models` for a stored-auth provider
+/// (A6e-E4): the fetch runs under the stored-auth
+/// transport discipline (redirects not followed —
+/// see [`list_models_stored`]).
+pub fn spawn_models_stored(
+    base_url: String,
+    key: Option<String>,
+    tx: Sender<Result<Vec<ModelInfo>, String>>,
+) {
+    std::thread::spawn(move || {
+        let _ = tx.send(list_models_stored(&base_url, key.as_deref()));
+    });
+}
+
 /// Fetch a provider's model list, blocking
 /// (`GET {base_url}/models`, OpenAI-shaped). The
 /// blocking model-discovery entry point (A6b):
@@ -1466,11 +1481,36 @@ pub fn spawn_models(
 /// fetch on a worker thread — while a batch host
 /// (the future standalone CLI) calls this directly.
 pub fn list_models(base_url: &str, key: Option<&str>) -> Result<Vec<ModelInfo>, String> {
+    list_models_impl(base_url, key, false)
+}
+
+/// Fetch a stored-auth provider's model list
+/// (A6e-E4): the discovery path carries the
+/// credential too, so it runs under the same
+/// redirect discipline as chat completion —
+/// redirects are not followed at all (see
+/// `run_stream`'s note): a redirect response
+/// surfaces as the error it is, and neither the
+/// credential nor anything else reaches a second
+/// origin.
+pub fn list_models_stored(
+    base_url: &str,
+    key: Option<&str>,
+) -> Result<Vec<ModelInfo>, String> {
+    list_models_impl(base_url, key, true)
+}
+
+fn list_models_impl(
+    base_url: &str,
+    key: Option<&str>,
+    stored_auth: bool,
+) -> Result<Vec<ModelInfo>, String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(60)))
         .http_status_as_error(false)
+        .max_redirects(if stored_auth { 0 } else { 10 })
         .build()
         .new_agent();
     let mut req = agent
@@ -1511,6 +1551,13 @@ pub enum StoreError {
     /// The user cancelled the store's
     /// authentication prompt.
     Cancelled,
+    /// The stored data is malformed, unparseable
+    /// or untrustworthy (A6e-E4: the store
+    /// boundary's integrity class, exposed at
+    /// this resolver-facing shape at last — a
+    /// corrupt store is never reported as a
+    /// merely unavailable one).
+    Integrity,
 }
 
 /// A secret value held by a credential store
@@ -1581,8 +1628,11 @@ pub struct CredentialEnvelope {
 impl CredentialEnvelope {
     /// Build an envelope from its parts. The
     /// origin must be a non-empty, control-free
-    /// string (it is compared byte-exactly at
-    /// resolution in E4); the secret must satisfy
+    /// string (at resolution it is parsed through
+    /// the same origin parser as the provider's
+    /// current endpoint — see `endpoint_origin` —
+    /// and the two origins must be equal); the
+    /// secret must satisfy
     /// [`CredentialSecret::new`]. Violations are
     /// store-integrity failures.
     pub fn new(
@@ -1659,6 +1709,7 @@ impl From<StoreError> for CredentialError {
             StoreError::Unavailable => CredentialError::Unavailable,
             StoreError::Denied => CredentialError::Denied,
             StoreError::Cancelled => CredentialError::Cancelled,
+            StoreError::Integrity => CredentialError::Integrity,
         }
     }
 }
@@ -1729,17 +1780,23 @@ pub enum StoreDeleteOutcome {
 /// defaults, so the A6d resolver-facing shape is
 /// unchanged and a read-only double still
 /// satisfies the trait. The file backend
-/// (`super::gevcard`) implements the full
-/// contract; the keyring backend (E2) will too,
-/// and both run the same contract suite. No host
-/// installs a backend in E1 — a `stored` provider
-/// still resolves against no store and refuses
-/// as [`StoreError::Unavailable`] rather than
-/// ever sending keyless. The value a store
-/// returns exists only in the resolution
-/// outcome: it is handed to the worker call and
-/// the logger's scrub set, never into a config
-/// struct or a file (see `KeyResolution`).
+/// (`super::gevcard`) and the keyring backend
+/// (E2) implement the full contract, and both
+/// run the same contract suite. Since A6e-E4 a
+/// host installs the backend the persisted
+/// policy selects (`gevcard::installed_store`)
+/// and the live resolution
+/// ([`resolve_key_live`]) reads the envelope
+/// through this contract — origin binding, the
+/// HTTPS rule and the integrity class all ride
+/// on `get_credential`. A `stored` provider with
+/// no store installed still refuses as
+/// [`StoreError::Unavailable`] rather than ever
+/// sending keyless. The value a store returns
+/// exists only in the resolution outcome: it is
+/// handed to the worker call and the logger's
+/// scrub set, never into a config struct or a
+/// file (see `KeyResolution`).
 pub trait CredentialStore: Send + Sync {
     /// Resolve the secret stored under the stable
     /// credential identifier `credential`.
@@ -1804,14 +1861,40 @@ pub enum KeyResolution {
     /// that answered with an empty value).
     CredentialAbsent,
     /// The credential store could not be reached
-    /// — in this stage, always: no store exists
-    /// yet (A6e).
+    /// (no backend installed for the persisted
+    /// policy, the service down, the store file
+    /// unreadable).
     StoreUnavailable,
     /// The credential store refused access.
     StoreDenied,
     /// The user cancelled the store's
     /// authentication prompt.
     StoreCancelled,
+    /// The stored data is malformed, unparseable
+    /// or untrustworthy (A6e-E4): the store's
+    /// integrity class, distinct at the resolver
+    /// boundary at last — never folded into
+    /// `StoreUnavailable` (the E1 interim fold,
+    /// retired here).
+    StoreIntegrity,
+    /// The credential's bound origin (recorded
+    /// in its envelope at storage time) does not
+    /// match the provider's current endpoint
+    /// origin (A6e-E4, D8): the credential is
+    /// released only to the origin it was bound
+    /// to, so a re-pointed endpoint — hand-edited
+    /// or otherwise — cannot draw it. Distinct
+    /// from absence: the credential exists, and
+    /// is being withheld.
+    OriginMismatch,
+    /// The provider's endpoint is not an HTTPS
+    /// origin and is not a loopback HTTP origin
+    /// (A6e-E4): a stored credential is released
+    /// only to HTTPS destinations, loopback HTTP
+    /// (localhost / 127.0.0.0/8 / ::1) excepted.
+    /// Never a silent send, never a downgrade to
+    /// keyless.
+    InsecureDestination,
 }
 
 impl KeyResolution {
@@ -1878,6 +1961,7 @@ fn resolve_method(
                 Err(StoreError::Unavailable) => KeyResolution::StoreUnavailable,
                 Err(StoreError::Denied) => KeyResolution::StoreDenied,
                 Err(StoreError::Cancelled) => KeyResolution::StoreCancelled,
+                Err(StoreError::Integrity) => KeyResolution::StoreIntegrity,
             }
         }
     }
@@ -1885,11 +1969,14 @@ fn resolve_method(
 
 /// Resolve a config's key against an optional
 /// credential store (A6d): the full outcome, for
-/// callers that must tell the classes apart (the
-/// Session's refusal dispatch). Hosts pass the
-/// store they have installed; in this stage no
-/// host has one, so `stored` resolves
-/// `StoreUnavailable` (see `resolve_key_outcome`).
+/// callers that must tell the classes apart. This
+/// is the A6d read shape — the store is asked
+/// through its resolver-facing read
+/// (`resolve_credential`) and no destination
+/// validation happens here. The live send path
+/// (A6e-E4) uses [`resolve_key_live`], which adds
+/// the envelope read, origin binding and the
+/// HTTPS rule for `stored`.
 pub fn resolve_key_with_store(
     cfg: &AiConfig,
     store: Option<&dyn CredentialStore>,
@@ -1913,10 +2000,12 @@ pub fn resolve_provider_key_with_store(
     )
 }
 
-/// Resolve a config's key in this stage's world,
-/// where no credential store exists yet (A6e
-/// installs one): the full outcome of
-/// `resolve_key_with_store` with no store.
+/// Resolve a config's key with no credential
+/// store: the full outcome of
+/// `resolve_key_with_store` with no store. A
+/// host that has installed the store selected by
+/// the persisted policy (A6e-E4) resolves through
+/// [`resolve_key_live`] instead.
 pub fn resolve_key_outcome(cfg: &AiConfig) -> KeyResolution {
     resolve_key_with_store(cfg, None)
 }
@@ -1936,6 +2025,219 @@ pub fn resolve_key(cfg: &AiConfig) -> Option<String> {
 /// fetch resolves the key before any config exists).
 pub fn resolve_provider_key(provider: &Provider) -> Option<String> {
     resolve_provider_key_with_store(provider, None).into_key()
+}
+
+/// An endpoint origin (A6e-E4, D8): scheme + host
+/// + effective port, the unit a stored credential
+/// is bound to. Parsed from a provider `base_url`
+/// (which may carry a path — the path is not part
+/// of the origin) or from an envelope's recorded
+/// origin, through this one parser, so storage
+/// and resolution normalize identically: the
+/// scheme and host are lowercased, an explicit
+/// default port and an absent port are the same
+/// origin, and IPv6 hosts compare unbracketed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointOrigin {
+    /// `http` or `https` (lowercased).
+    pub scheme: String,
+    /// The host, lowercased; an IPv6 literal
+    /// without its brackets.
+    pub host: String,
+    /// The effective port: the explicit port, or
+    /// the scheme's default.
+    pub port: u16,
+}
+
+impl EndpointOrigin {
+    /// Whether the origin is a loopback service:
+    /// `localhost`, any 127.0.0.0/8 address, or
+    /// ::1 — the local-stub and local-model-server
+    /// case the HTTPS rule excepts.
+    pub fn is_loopback(&self) -> bool {
+        if self.host == "::1" {
+            return true;
+        }
+        if self.host == "localhost" || self.host == "localhost." {
+            return true;
+        }
+        // 127.0.0.0/8: a dotted quad whose first
+        // octet is 127.
+        let mut parts = self.host.split('.');
+        let first: Option<u8> = parts.next().and_then(|p| p.parse().ok());
+        if first == Some(127) {
+            let rest: Vec<Option<u8>> = parts.map(|p| p.parse().ok()).collect();
+            return rest.len() == 3 && rest.iter().all(|o| o.is_some());
+        }
+        false
+    }
+
+    /// The canonical string form, the shape a
+    /// setup flow records as an envelope's bound
+    /// origin: `scheme://host:port`, the port
+    /// always explicit, an IPv6 host bracketed.
+    pub fn canonical(&self) -> String {
+        if self.host.contains(':') {
+            format!("{}://[{}]:{}", self.scheme, self.host, self.port)
+        } else {
+            format!("{}://{}:{}", self.scheme, self.host, self.port)
+        }
+    }
+}
+
+/// Parse an endpoint origin out of a URL (a
+/// provider `base_url`, or an envelope's recorded
+/// origin). `None` when the value has no
+/// `scheme://authority` head, an empty host, or a
+/// port that does not parse — a value whose
+/// origin cannot be established can never be
+/// proven to match a bound origin.
+pub fn endpoint_origin(url: &str) -> Option<EndpointOrigin> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|a| !a.is_empty())?;
+    // Any userinfo is not part of the origin.
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (host, tail) = v6.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => Some(p.parse::<u16>().ok()?),
+            None if tail.is_empty() => None,
+            None => return None,
+        };
+        (host.to_ascii_lowercase(), port)
+    } else if authority.contains(':') {
+        // A non-bracketed authority with a colon
+        // carries a port; a port that is not a
+        // number is not an origin.
+        let (host, p) = authority.rsplit_once(':')?;
+        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (host.to_ascii_lowercase(), Some(p.parse::<u16>().ok()?))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some(EndpointOrigin {
+        scheme,
+        host,
+        port,
+    })
+}
+
+/// Validate a stored credential's destination
+/// (A6e-E4): the HTTPS rule on the destination
+/// itself, then origin binding against the
+/// envelope's recorded origin. Runs once per
+/// request, on the origin the request will
+/// actually go to.
+fn validate_stored_destination(
+    base_url: &str,
+    bound_origin: &str,
+) -> Result<(), KeyResolution> {
+    let Some(dest) = endpoint_origin(base_url) else {
+        // The destination's origin cannot even be
+        // established: binding cannot be proven,
+        // which is a mismatch, not a pass.
+        return Err(KeyResolution::OriginMismatch);
+    };
+    if dest.scheme != "https" && !dest.is_loopback() {
+        return Err(KeyResolution::InsecureDestination);
+    }
+    let Some(bound) = endpoint_origin(bound_origin) else {
+        return Err(KeyResolution::OriginMismatch);
+    };
+    if bound != dest {
+        return Err(KeyResolution::OriginMismatch);
+    }
+    Ok(())
+}
+
+/// The live stored resolution (A6e-E4): read the
+/// credential's envelope from the store exactly
+/// once, validate its destination (origin
+/// binding, then the HTTPS rule — see
+/// `validate_stored_destination`), and release
+/// the secret. The caller registers the returned
+/// value with the logger's redaction set and
+/// dispatches with that same value; nothing here
+/// re-reads the store.
+fn resolve_stored_live(
+    credential: &str,
+    base_url: &str,
+    store: &dyn CredentialStore,
+) -> KeyResolution {
+    let envelope = match store.get_credential(credential) {
+        Ok(envelope) => envelope,
+        Err(CredentialError::Absent) => return KeyResolution::CredentialAbsent,
+        Err(CredentialError::Unavailable) => return KeyResolution::StoreUnavailable,
+        Err(CredentialError::Denied) => return KeyResolution::StoreDenied,
+        Err(CredentialError::Cancelled) => return KeyResolution::StoreCancelled,
+        Err(CredentialError::Integrity) => return KeyResolution::StoreIntegrity,
+    };
+    if let Err(outcome) = validate_stored_destination(base_url, envelope.origin()) {
+        return outcome;
+    }
+    let value = envelope.secret().as_str().trim().to_string();
+    if value.is_empty() {
+        return KeyResolution::CredentialAbsent;
+    }
+    KeyResolution::Key(value)
+}
+
+/// Resolve a config's key through the installed
+/// store (A6e-E4): the resolution the live send
+/// path uses. `env` and `none` behave exactly as
+/// the A6d dispatch (`resolve_key_with_store`);
+/// `stored` goes through the envelope read with
+/// destination validation
+/// ([`resolve_stored_live`]) — and with no store
+/// installed reports `StoreUnavailable`, never a
+/// keyless send and never another method.
+pub fn resolve_key_live(
+    cfg: &AiConfig,
+    store: Option<&dyn CredentialStore>,
+) -> KeyResolution {
+    match cfg.auth {
+        AuthMethod::Stored => match store {
+            Some(store) => resolve_stored_live(&cfg.credential, &cfg.base_url, store),
+            None => KeyResolution::StoreUnavailable,
+        },
+        _ => resolve_method(cfg.auth, &cfg.api_key_env, &cfg.credential, store),
+    }
+}
+
+/// [`resolve_key_live`] for a bare provider (the
+/// model-list fetch resolves the key before any
+/// config exists).
+pub fn resolve_provider_key_live(
+    provider: &Provider,
+    store: Option<&dyn CredentialStore>,
+) -> KeyResolution {
+    match provider.auth {
+        AuthMethod::Stored => match store {
+            Some(store) => {
+                resolve_stored_live(&provider.credential, &provider.base_url, store)
+            }
+            None => KeyResolution::StoreUnavailable,
+        },
+        _ => resolve_method(
+            provider.auth,
+            &provider.api_key_env,
+            &provider.credential,
+            store,
+        ),
+    }
 }
 
 /// One chat message in the API conversation.
@@ -2291,10 +2593,31 @@ fn run_stream(
 ) -> ReqOutcome {
     let started = std::time::Instant::now();
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    // Redirect discipline (A6e-E4, characterized
+    // against the pinned ureq 3.1.4): the default
+    // agent follows redirects (max_redirects = 10)
+    // and, while ureq's `RedirectAuthHeaders::Never`
+    // default withholds the Authorization header
+    // from a redirected call, the follow itself
+    // still transmits the request to the new
+    // origin — header stripping alone is not the
+    // rule Jojo set. For stored-auth requests
+    // redirects are therefore disabled outright:
+    // a redirect response surfaces as the error it
+    // is (http_status_as_error is off), and neither
+    // the credential nor the request content ever
+    // reaches a second origin. Other methods keep
+    // the transport's default behavior, pinned by
+    // the characterization tests.
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(600)))
         .http_status_as_error(false)
+        .max_redirects(if cfg.auth == AuthMethod::Stored {
+            0
+        } else {
+            10
+        })
         .build()
         .new_agent();
     let mut req = agent
@@ -4312,5 +4635,658 @@ name = "NoEndpoint"
             raw: None,
         };
         assert_eq!(u.line(), "");
+    }
+
+    // ---- A6e-E4: origins, live resolution, redirects ----
+
+    #[test]
+    fn e4_endpoint_origin_parses_and_normalizes() {
+        let o = endpoint_origin("https://API.Example.com/v1").unwrap();
+        assert_eq!(o.scheme, "https");
+        assert_eq!(o.host, "api.example.com");
+        assert_eq!(o.port, 443, "an absent port is the scheme default");
+        assert_eq!(o.canonical(), "https://api.example.com:443");
+        // An explicit default port is the same origin
+        // as an absent one; a path never matters.
+        assert_eq!(
+            endpoint_origin("https://api.example.com:443/other?x=1"),
+            endpoint_origin("https://api.example.com/v1")
+        );
+        // A non-default port is a different origin.
+        assert_ne!(
+            endpoint_origin("https://api.example.com:8443"),
+            endpoint_origin("https://api.example.com")
+        );
+        // The scheme is part of the origin.
+        assert_ne!(
+            endpoint_origin("http://api.example.com"),
+            endpoint_origin("https://api.example.com")
+        );
+        // Userinfo is not part of the origin.
+        assert_eq!(
+            endpoint_origin("https://user:pw@api.example.com/v1"),
+            endpoint_origin("https://api.example.com")
+        );
+        // IPv6: bracketed in the URL, bare in the
+        // struct, bracketed again in canonical form.
+        let v6 = endpoint_origin("http://[::1]:8787/v1").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 8787);
+        assert_eq!(v6.canonical(), "http://[::1]:8787");
+        // Unparseable values have no origin.
+        assert_eq!(endpoint_origin("api.example.com/v1"), None);
+        assert_eq!(endpoint_origin("ftp://api.example.com"), None);
+        assert_eq!(endpoint_origin("https://"), None);
+        assert_eq!(endpoint_origin("https://api.example.com:nope"), None);
+        assert_eq!(endpoint_origin(""), None);
+    }
+
+    #[test]
+    fn e4_endpoint_origin_loopback_classification() {
+        for url in [
+            "http://localhost:8787",
+            "http://localhost.",
+            "http://127.0.0.1:9",
+            "http://127.44.0.9",
+            "http://[::1]",
+        ] {
+            assert!(
+                endpoint_origin(url).unwrap().is_loopback(),
+                "{url} is loopback"
+            );
+        }
+        for url in [
+            "http://128.0.0.1",
+            "http://127.example.com",
+            "http://localhost.example.com",
+            "http://example.com",
+            "https://192.168.0.1",
+        ] {
+            assert!(
+                !endpoint_origin(url).unwrap().is_loopback(),
+                "{url} is not loopback"
+            );
+        }
+    }
+
+    /// A store double for the live path: serves one
+    /// envelope (or one error) from `get_credential`
+    /// and counts the reads.
+    struct LiveStore {
+        answer: Result<CredentialEnvelope, CredentialError>,
+        reads: std::sync::Mutex<usize>,
+    }
+
+    impl LiveStore {
+        fn new(answer: Result<CredentialEnvelope, CredentialError>) -> LiveStore {
+            LiveStore {
+                answer,
+                reads: std::sync::Mutex::new(0),
+            }
+        }
+        fn reads(&self) -> usize {
+            *self.reads.lock().unwrap()
+        }
+    }
+
+    impl CredentialStore for LiveStore {
+        fn resolve_credential(&self, _: &str) -> Result<String, StoreError> {
+            panic!("the live path reads envelopes, not the resolver-facing shape")
+        }
+        fn get_credential(
+            &self,
+            _: &str,
+        ) -> Result<CredentialEnvelope, CredentialError> {
+            *self.reads.lock().unwrap() += 1;
+            self.answer.clone()
+        }
+    }
+
+    fn e4_stored_cfg(base_url: &str) -> AiConfig {
+        AiConfig::from_toml_str(&format!(
+            "base_url = \"{base_url}\"\nauth = \"stored\"\ncredential = \"s-main\"\nmodel = \"m\"\n"
+        ))
+    }
+
+    fn e4_envelope(origin: &str, secret: &str) -> CredentialEnvelope {
+        CredentialEnvelope::new(origin, secret).unwrap()
+    }
+
+    #[test]
+    fn e4_live_resolution_releases_a_bound_credential() {
+        // HTTPS, bound origin == destination origin:
+        // the secret is released, trimmed, after
+        // exactly one store read.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "https://api.example.com:443",
+            "  sk-live  ",
+        )));
+        let cfg = e4_stored_cfg("https://api.example.com/v1");
+        assert_eq!(
+            resolve_key_live(&cfg, Some(&store)),
+            KeyResolution::Key("sk-live".to_string())
+        );
+        assert_eq!(store.reads(), 1, "one resolution, one store read");
+        // The provider twin resolves identically.
+        let provider = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"S\"\nbase_url = \"https://api.example.com/v1\"\nauth = \"stored\"\ncredential = \"s-main\"\n",
+        )
+        .list
+        .into_iter()
+        .next()
+        .unwrap();
+        let store = LiveStore::new(Ok(e4_envelope(
+            "https://api.example.com",
+            "sk-live",
+        )));
+        assert_eq!(
+            resolve_provider_key_live(&provider, Some(&store)),
+            KeyResolution::Key("sk-live".to_string())
+        );
+        // Loopback HTTP is a permitted destination.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "http://127.0.0.1:8787",
+            "sk-local",
+        )));
+        let cfg = e4_stored_cfg("http://127.0.0.1:8787/v1");
+        assert_eq!(
+            resolve_key_live(&cfg, Some(&store)),
+            KeyResolution::Key("sk-local".to_string())
+        );
+    }
+
+    #[test]
+    fn e4_live_resolution_withholds_on_origin_mismatch() {
+        // The hand-edited re-point: the provider now
+        // points somewhere else entirely. The
+        // credential exists and is withheld —
+        // OriginMismatch, never CredentialAbsent.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "https://api.example.com",
+            "sk-live",
+        )));
+        let cfg = e4_stored_cfg("https://evil.example.net/v1");
+        assert_eq!(
+            resolve_key_live(&cfg, Some(&store)),
+            KeyResolution::OriginMismatch
+        );
+        // A port change is a re-point too.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "https://api.example.com",
+            "sk-live",
+        )));
+        let cfg = e4_stored_cfg("https://api.example.com:8443/v1");
+        assert_eq!(
+            resolve_key_live(&cfg, Some(&store)),
+            KeyResolution::OriginMismatch
+        );
+        // An endpoint whose origin cannot even be
+        // parsed cannot be proven to match.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "https://api.example.com",
+            "sk-live",
+        )));
+        let cfg = e4_stored_cfg("api.example.com/v1");
+        assert_eq!(
+            resolve_key_live(&cfg, Some(&store)),
+            KeyResolution::OriginMismatch
+        );
+    }
+
+    #[test]
+    fn e4_live_resolution_refuses_remote_http() {
+        // Bound origin and destination agree — and
+        // the destination is still refused: a stored
+        // credential is never released to remote
+        // plain HTTP.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "http://api.example.com",
+            "sk-live",
+        )));
+        let cfg = e4_stored_cfg("http://api.example.com/v1");
+        assert_eq!(
+            resolve_key_live(&cfg, Some(&store)),
+            KeyResolution::InsecureDestination
+        );
+    }
+
+    #[test]
+    fn e4_live_resolution_maps_every_store_class() {
+        let cfg = e4_stored_cfg("https://api.example.com/v1");
+        let run = |answer: Result<CredentialEnvelope, CredentialError>| {
+            let store = LiveStore::new(answer);
+            resolve_key_live(&cfg, Some(&store))
+        };
+        assert_eq!(
+            run(Err(CredentialError::Absent)),
+            KeyResolution::CredentialAbsent
+        );
+        assert_eq!(
+            run(Err(CredentialError::Unavailable)),
+            KeyResolution::StoreUnavailable
+        );
+        assert_eq!(
+            run(Err(CredentialError::Denied)),
+            KeyResolution::StoreDenied
+        );
+        assert_eq!(
+            run(Err(CredentialError::Cancelled)),
+            KeyResolution::StoreCancelled
+        );
+        // Integrity is its own outcome at the
+        // resolver boundary (the E1 fold is
+        // retired): not unavailable, not absent.
+        assert_eq!(
+            run(Err(CredentialError::Integrity)),
+            KeyResolution::StoreIntegrity
+        );
+        // No store installed: unavailable, and the
+        // A6d read shape agrees.
+        assert_eq!(
+            resolve_key_live(&cfg, None),
+            KeyResolution::StoreUnavailable
+        );
+        // The dispatch maps the integrity class too
+        // (the A6d pin's extension: FakeStore answers
+        // through resolve_credential).
+        struct IntegrityStore;
+        impl CredentialStore for IntegrityStore {
+            fn resolve_credential(&self, _: &str) -> Result<String, StoreError> {
+                Err(StoreError::Integrity)
+            }
+        }
+        assert_eq!(
+            resolve_key_with_store(&cfg, Some(&IntegrityStore)),
+            KeyResolution::StoreIntegrity
+        );
+    }
+
+    // ---- Redirect characterization (pinned ureq 3.1.4) ----
+    //
+    // A recording stub: accepts a fixed number of
+    // connections, records each request head + body,
+    // and answers from a script of raw responses.
+
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// The integration suite's discipline, adopted
+    /// here (these are the lib's first socket
+    /// tests): ureq reads proxy configuration from
+    /// the environment, and a proxied loopback
+    /// request would never reach the stub. Scrub
+    /// once, before any of these tests builds an
+    /// agent.
+    fn scrub_proxy_env() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for var in [
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                std::env::remove_var(var);
+            }
+        });
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordedRequest {
+        head: String,
+        body: Vec<u8>,
+    }
+
+    fn recording_stub(
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let content_length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = raw[head_end..].to_vec();
+                while body.len() < content_length {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buf[..n]);
+                }
+                body.truncate(content_length);
+                sink.lock().unwrap().push(RecordedRequest { head, body });
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|w| w == needle)
+    }
+
+    fn redirect_response(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    fn sse_response(text: &str) -> String {
+        let chunk = serde_json::json!({
+            "choices": [{"delta": {"content": text}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+        });
+        let body = format!(
+            "data: {chunk}\n\ndata: {{\"choices\": [{{\"delta\": {{}}, \"finish_reason\": \"stop\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// Characterization, pinned ureq 3.1.4, DEFAULT
+    /// agent (what a non-stored request uses): a
+    /// credentialed POST answered with a cross-origin
+    /// 302 IS followed — ureq connects to the second
+    /// origin and sends a follow-up request. What the
+    /// second origin receives (observed on the wire,
+    /// 2026-12-07): a GET for the redirect target,
+    /// with the Authorization header WITHHELD (the
+    /// `RedirectAuthHeaders::Never` default) — but
+    /// retaining the original POST's Content-Length
+    /// while the body itself is dropped, so the
+    /// exchange never completes against a conforming
+    /// server: ureq's follow of a body-carrying POST
+    /// does not terminate. (A status-retaining
+    /// 307/308, by contrast, is not followed at all:
+    /// ureq-proto's redirect logic declines to
+    /// re-issue a body-needing call and the request
+    /// fails with "redirect failed".)
+    ///
+    /// Two conclusions the E4 rule rests on: header
+    /// stripping alone is not the rule (the follow
+    /// itself transmits to an unapproved origin, and
+    /// garbles the request besides); and the default
+    /// behavior is not a safe fall-back for
+    /// stored-auth — which is why stored-auth
+    /// disables redirects outright (next tests).
+    ///
+    /// The probe runs in a child process (the
+    /// suite's established `current_exe`
+    /// re-invocation pattern) precisely because the
+    /// characterized follow does not terminate: the
+    /// child records both request heads to a file
+    /// and exits as soon as the second head lands,
+    /// and the parent asserts on the recording.
+    #[test]
+    fn e4_characterize_default_agent_post_redirect_attempt() {
+        const PROBE_ENV: &str = "GEV_E4_REDIRECT_PROBE";
+        if let Ok(out_path) = std::env::var(PROBE_ENV) {
+            // ---- Child: run the probe, record the
+            // heads, exit (never returns).
+            scrub_proxy_env();
+            // The second origin: accept one
+            // connection, read its request HEAD
+            // only (the characterized follow keeps
+            // the POST's Content-Length but sends
+            // no body, so a body read would wait
+            // forever), and hand the head over.
+            let second_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let second_addr = second_listener.local_addr().unwrap();
+            let (head_tx, head_rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                let Ok((mut stream, _)) = second_listener.accept() else {
+                    return;
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if find_subslice(&raw, b"\r\n\r\n").is_some() {
+                        break;
+                    }
+                }
+                let _ = head_tx.send(String::from_utf8_lossy(&raw).to_string());
+                // Park: the parent process image is
+                // about to exit; nothing here may
+                // answer the follow-up request.
+                std::thread::sleep(Duration::from_secs(30));
+            });
+            let (first_base, first) = recording_stub(vec![redirect_response(
+                &format!("http://{second_addr}/chat/completions"),
+            )]);
+            let cfg = AiConfig::from_toml_str(&format!(
+                "base_url = \"{first_base}/v1\"\nmodel = \"m\"\n"
+            ));
+            let (tx, _rx) = std::sync::mpsc::channel();
+            spawn_request(
+                cfg,
+                Some("sk-characterize".to_string()),
+                vec![],
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            );
+            match head_rx.recv_timeout(Duration::from_secs(20)) {
+                Ok(second_head) => {
+                    let first_head = first
+                        .lock()
+                        .unwrap()
+                        .first()
+                        .map(|r| r.head.clone())
+                        .unwrap_or_default();
+                    std::fs::write(
+                        &out_path,
+                        format!("{first_head}\n===\n{second_head}"),
+                    )
+                    .unwrap();
+                    std::process::exit(0);
+                }
+                Err(_) => std::process::exit(3),
+            }
+        }
+        // ---- Parent: re-invoke, then assert on the
+        // recorded heads.
+        let out_path = std::env::temp_dir().join(format!(
+            "gev-e4-redirect-probe-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ai_engine::client::tests::e4_characterize_default_agent_post_redirect_attempt",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, &out_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break status,
+                None if std::time::Instant::now() > deadline => {
+                    let _ = child.kill();
+                    panic!("the redirect probe child did not finish in time");
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        assert!(
+            status.success(),
+            "the redirect probe child failed: {status}"
+        );
+        let recorded = std::fs::read_to_string(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        let (first_head, second_head) = recorded
+            .split_once("\n===\n")
+            .expect("the probe records both heads");
+        let first_head = first_head.to_ascii_lowercase();
+        let second_head_lc = second_head.to_ascii_lowercase();
+        assert!(
+            first_head.contains("post /v1/chat/completions"),
+            "the first origin receives the POST: {first_head}"
+        );
+        assert!(
+            first_head.contains("authorization: bearer sk-characterize"),
+            "the first origin receives the credential"
+        );
+        let content_length = first_head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+            .expect("the POST carries a content-length");
+        assert!(
+            second_head.contains("GET /chat/completions"),
+            "the follow converts the POST to a GET at the second origin: {second_head}"
+        );
+        assert!(
+            !second_head_lc.contains("authorization"),
+            "ureq's default withholds the Authorization header from the redirected call"
+        );
+        assert!(
+            second_head_lc.contains(&format!("content-length:{content_length}")),
+            "the follow retains the POST's Content-Length while dropping its body: {second_head}"
+        );
+    }
+
+    /// Enforcement, chat path: a stored-auth request
+    /// answered with a cross-origin redirect is NOT
+    /// followed — the second origin receives no
+    /// connection at all, and the turn surfaces the
+    /// redirect as the error it is.
+    #[test]
+    fn e4_stored_chat_request_never_follows_a_redirect() {
+        scrub_proxy_env();
+        let (second_base, second) = recording_stub(vec![sse_response("landed")]);
+        let (first_base, first) = recording_stub(vec![redirect_response(&format!(
+            "{second_base}/chat/completions"
+        ))]);
+        let cfg = AiConfig::from_toml_str(&format!(
+            "base_url = \"{first_base}/v1\"\nauth = \"stored\"\ncredential = \"s-main\"\nmodel = \"m\"\n"
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_request(
+            cfg,
+            Some("sk-stored".to_string()),
+            vec![],
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut errored = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+            match ev {
+                AiEvent::Error(_) => {
+                    errored = true;
+                    break;
+                }
+                AiEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(errored, "the redirect surfaces as an error, not a follow");
+        let first = first.lock().unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(
+            String::from_utf8_lossy(&first[0].body).contains("\"model\":\"m\""),
+            "the first origin received the request content, as sent"
+        );
+        drop(first);
+        // Give a (hypothetical) follow a moment to
+        // land, then prove nothing ever arrived.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            second.lock().unwrap().len(),
+            0,
+            "the second origin receives nothing: no credential, no content, no connection"
+        );
+    }
+
+    /// Enforcement, discovery path: `list_models`
+    /// carries the credential, so the stored variant
+    /// does not follow redirects either — while the
+    /// plain fetch keeps the transport default
+    /// (follows, header withheld), pinned here so
+    /// the contrast is evidence, not assertion.
+    #[test]
+    fn e4_stored_model_fetch_never_follows_a_redirect() {
+        scrub_proxy_env();
+        let models_body = "{\"data\":[{\"id\":\"m1\"}]}";
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            models_body.len(),
+            models_body
+        );
+        // Stored: the redirect is an error and the
+        // second origin is never contacted.
+        let (second_base, second) = recording_stub(vec![ok.clone()]);
+        let (first_base, _first) = recording_stub(vec![redirect_response(&format!(
+            "{second_base}/models"
+        ))]);
+        let stored = list_models_stored(&format!("{first_base}/v1"), Some("sk-stored"));
+        assert!(stored.is_err(), "the stored fetch refuses the redirect");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(second.lock().unwrap().len(), 0);
+        // Plain: the default agent follows (and the
+        // credential is withheld by ureq's default).
+        let (second_base, second) = recording_stub(vec![ok]);
+        let (first_base, _first) = recording_stub(vec![redirect_response(&format!(
+            "{second_base}/models"
+        ))]);
+        let plain = list_models(&format!("{first_base}/v1"), Some("sk-plain"));
+        assert_eq!(
+            plain.map(|v| v.len()),
+            Ok(1),
+            "the plain fetch follows the redirect, as before"
+        );
+        let second = second.lock().unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(
+            !second[0].head.to_ascii_lowercase().contains("authorization"),
+            "the followed request carries no credential"
+        );
     }
 }

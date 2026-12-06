@@ -106,14 +106,25 @@
 //!
 //! ## Diagnostics
 //!
-//! [`diagnose_file`] / [`diagnose_directory`]
-//! return the verdict together with a
-//! [`RefusalReason`] and the owner's SID
-//! string, so a refusal can be attributed
-//! precisely (ownership mismatch, a disallowed
-//! ACE, an unprotected or missing DACL, a
-//! security-API failure) instead of collapsing
-//! into a bare verdict. SIDs of the user's own
+//! The detailed assessors
+//! (`assess_file_detailed` /
+//! `assess_directory_detailed`) pair every
+//! non-Ok verdict with a [`RefusalReason`], so
+//! a refusal can be attributed precisely
+//! (ownership mismatch, a disallowed ACE, an
+//! unprotected or missing DACL, a security-API
+//! failure) instead of collapsing into a bare
+//! verdict. [`diagnose_file`] goes one step
+//! further — verdict, reason and the owner's
+//! SID string in one value — and is retained
+//! for test runs (A6e-E4 disposition: its
+//! demonstrated use is failure attribution in
+//! Windows verification runs, so it is scoped
+//! to `#[cfg(test)]` rather than carried as
+//! dead production surface; `diagnose_directory`,
+//! which had no caller in any configuration,
+//! was removed — the directory path consumes
+//! only the verdict). SIDs of the user's own
 //! token and files are not secrets; no
 //! credential material is ever part of a
 //! diagnosis.
@@ -126,8 +137,12 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
+// Only the test-scoped diagnosis surface
+// renders SIDs as strings (A6e-E4).
+#[cfg(test)]
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     AddAccessAllowedAce, AllocateAndInitializeSid, CopySid, EqualSid, FreeSid, GetAce,
     GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
@@ -202,7 +217,10 @@ pub enum RefusalReason {
 /// An assessment with its diagnostic context:
 /// the verdict, the precise reason when the
 /// verdict is not Ok, and the object's owner
-/// in SID string form.
+/// in SID string form. Test-scoped (A6e-E4):
+/// produced by [`diagnose_file`], whose use is
+/// failure attribution in verification runs.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclDiagnosis {
     pub verdict: AclVerdict,
@@ -337,7 +355,10 @@ fn current_default_owner_sid() -> io::Result<Sid> {
 
 /// Render a SID in its string form
 /// (S-1-5-…) for diagnostics. The user's own
-/// SIDs are not secret material.
+/// SIDs are not secret material. Test-scoped
+/// (A6e-E4): its callers are the test-scoped
+/// diagnosis surface and the tests themselves.
+#[cfg(test)]
 fn sid_to_string(psid: PSID) -> Option<String> {
     unsafe {
         let mut wide: *mut u16 = std::ptr::null_mut();
@@ -705,7 +726,10 @@ fn assess_directory_detailed(
 }
 
 /// The descriptor's owner in SID string form,
-/// for diagnostics.
+/// for diagnostics. Test-scoped (A6e-E4): its
+/// only caller is the test-scoped
+/// [`diagnose_file`].
+#[cfg(test)]
 fn descriptor_owner_string(sd: PSECURITY_DESCRIPTOR) -> Option<String> {
     unsafe {
         let mut owner: PSID = std::ptr::null_mut();
@@ -720,23 +744,20 @@ fn descriptor_owner_string(sd: PSECURITY_DESCRIPTOR) -> Option<String> {
 /// Diagnose the store file's descriptor: the
 /// verdict, the precise reason when it is not
 /// Ok, and the owner in SID string form.
+/// Test-scoped (A6e-E4): retained for failure
+/// attribution in Windows verification runs —
+/// the E1 follow-up's root-causing was done
+/// through exactly this surface — while
+/// production failure reporting consumes the
+/// verdict and the [`RefusalReason`] classes.
+/// (The directory twin had no caller in any
+/// configuration and was removed at the same
+/// disposition.)
+#[cfg(test)]
 pub fn diagnose_file(path: &Path) -> io::Result<AclDiagnosis> {
     let principals = Principals::new()?;
     let sd = read_descriptor(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?;
     let (verdict, reason) = assess_file_detailed(sd.as_ptr(), &principals);
-    Ok(AclDiagnosis {
-        verdict,
-        reason,
-        owner: descriptor_owner_string(sd.as_ptr()),
-    })
-}
-
-/// Diagnose the store directory's descriptor,
-/// as [`diagnose_file`] for directories.
-pub fn diagnose_directory(path: &Path) -> io::Result<AclDiagnosis> {
-    let principals = Principals::new()?;
-    let sd = read_descriptor(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?;
-    let (verdict, reason) = assess_directory_detailed(sd.as_ptr(), &principals);
     Ok(AclDiagnosis {
         verdict,
         reason,

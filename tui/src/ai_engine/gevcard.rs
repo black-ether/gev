@@ -23,6 +23,16 @@
 //! characterized there. The resolver still
 //! installs no live backend after E3.
 //!
+//! **E4 wires it live:** [`installed_store`]
+//! (in [`policy`]) builds the backend the
+//! persisted policy selects, hosts attach it to
+//! the engine's session, and the live resolution
+//! (`super::client::resolve_key_live`) reads
+//! envelopes through this backend's
+//! `get_credential` — origin binding, the HTTPS
+//! rule and the distinct integrity outcome all
+//! ride on that read.
+//!
 //! ## Step 0 — what the A6c mechanism does and
 //! does not defend against (verified from
 //! `super::persist`'s code, not assumed)
@@ -214,7 +224,7 @@ pub use keyring::{
     WINDOWS_CREDENTIAL_BLOB_LIMIT,
 };
 pub use policy::{
-    load_policy_from, parse_policy, persist_backend, setup_store_credential,
+    installed_store, load_policy_from, parse_policy, persist_backend, setup_store_credential,
     setup_stored_provider, CredentialHalf, DefinitionFailure, DefinitionHalf, GevcardPolicy,
     KeyringCandidate, PlaintextConsent, PointerOutcome, PolicyError, PolicyWriteFailure,
     PolicyWriteRefusal, ProviderSetupOutcome, SetupOutcome, SetupRefusal, SetupReport,
@@ -721,31 +731,25 @@ impl FileCredentialStore {
 
 impl CredentialStore for FileCredentialStore {
     fn resolve_credential(&self, credential: &str) -> Result<String, StoreError> {
-        // The A6d resolver-facing shape. The
-        // store boundary's integrity class has no
-        // counterpart in the A6d taxonomy; until
-        // E4 extends the resolution outcomes, it
-        // surfaces here as Unavailable — the
-        // store's own surface (get/put/delete)
-        // keeps the distinction, and no code path
-        // in E1 installs this backend in the
-        // resolver at all. Standing obligation
-        // for E4 (recorded at the E1 follow-up):
-        // when this backend is installed, E4
-        // must expose Integrity distinctly at
-        // the resolver boundary rather than
-        // inheriting this fold — "the store is
-        // in a state I refuse to trust" must
-        // stay distinguishable from "no
-        // credential is available".
+        // The A6d resolver-facing shape. The E1
+        // interim fold (integrity surfacing here
+        // as Unavailable, because the A6d taxonomy
+        // had no integrity class) is retired in
+        // E4: `StoreError` carries the integrity
+        // class now, so "the store is in a state I
+        // refuse to trust" stays distinguishable
+        // from "no credential is available" at
+        // every resolver surface. (The live send
+        // path reads the envelope through
+        // `get_credential` directly — see
+        // `client::resolve_key_live`.)
         match self.get_credential(credential) {
             Ok(envelope) => Ok(envelope.secret().as_str().to_string()),
             Err(CredentialError::Absent) => Err(StoreError::Absent),
             Err(CredentialError::Denied) => Err(StoreError::Denied),
             Err(CredentialError::Cancelled) => Err(StoreError::Cancelled),
-            Err(CredentialError::Unavailable | CredentialError::Integrity) => {
-                Err(StoreError::Unavailable)
-            }
+            Err(CredentialError::Unavailable) => Err(StoreError::Unavailable),
+            Err(CredentialError::Integrity) => Err(StoreError::Integrity),
         }
     }
 

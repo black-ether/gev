@@ -228,12 +228,13 @@ fn fmt_ctx(n: u64) -> String {
 /// variable to set — the historical wording, kept
 /// byte-identical — while a `stored` provider is never
 /// told to set an env var: it names the credential
-/// reference and the store's absence (no credential
-/// store exists in this build yet; A6e).
+/// reference and points at the store and its policy
+/// (the store is live since A6e-E4; the precise
+/// refusal class is worded at send time).
 fn key_setup_hint(cfg: &ai::AiConfig) -> String {
     match cfg.auth {
         ai::AuthMethod::Stored => format!(
-            "its stored credential ({}) can't be read — the gevcard credential store isn't available in this build yet",
+            "its stored credential ({}) can't be read — check the gevcard credential store and the [gevcard] storage policy in ai.toml",
             cfg.credential
         ),
         _ => format!("set {} in your shell", cfg.api_key_env),
@@ -402,6 +403,12 @@ impl Model {
         self.ai.open = true;
         self.ai.follow = true;
         self.ai.setup_notice_shown = false;
+        // The credential store the persisted policy
+        // selects (A6e-E4) is installed before
+        // logging starts, so the logger's secret
+        // registration and the session-start record
+        // resolve stored providers live too.
+        self.ai_store_ensure();
         // Research logging, when configured, starts
         // (once) here and announces itself with one
         // transcript line per open.
@@ -444,7 +451,7 @@ impl Model {
         // reachable precisely when the configured
         // provider is unusable.
         if let Some(cfg) = self.ai.session.config().cloned() {
-            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+            if cfg.wants_key() && self.ai_key_for(&cfg).is_none() {
                 self.ai_notice(ai_setup_notice(&cfg));
                 self.ai.setup_notice_shown = true;
             }
@@ -498,6 +505,60 @@ impl Model {
         self.ai.session.set_config(cfg);
     }
 
+    /// Install the credential store the persisted
+    /// storage policy selects (A6e-E4), mirroring
+    /// `ai_log_ensure`: built once, at panel open,
+    /// from the `[gevcard]` policy in ai.toml, and
+    /// attached to the session, so every resolution
+    /// in this host — sends, the model fetch, the
+    /// "key not set" notices — goes through the
+    /// engine's live path. A policy that cannot be
+    /// read, or whose explicit value conflicts with
+    /// the persisted pointer, is surfaced as a
+    /// notice and nothing is installed: resolution
+    /// then refuses safely (the store outcomes)
+    /// until the policy is repaired — never a
+    /// silent fallback to another backend.
+    fn ai_store_ensure(&mut self) {
+        if self.ai.session.credential_store().is_some() {
+            return;
+        }
+        let Some(path) = ai::ai_path() else {
+            return;
+        };
+        match crate::ai_engine::gevcard::installed_store(&path) {
+            Ok(Some(store)) => self.ai.session.attach_store(store),
+            Ok(None) => {}
+            Err(e) => self.ai_notice(format!("ai.toml: {e}")),
+        }
+    }
+
+    /// The key a config resolves to through the
+    /// session's installed store (A6e-E4) — the
+    /// live counterpart of `ai::resolve_key`, so
+    /// the panel's key checks agree with what a
+    /// send would resolve. Before the store is
+    /// ensured (or when none is in force) this is
+    /// exactly the store-less resolution.
+    fn ai_key_for(&self, cfg: &ai::AiConfig) -> Option<String> {
+        ai::resolve_key_live(
+            cfg,
+            self.ai.session.credential_store().map(|s| s.as_ref()),
+        )
+        .into_key()
+    }
+
+    /// [`Model::ai_key_for`] for a bare provider
+    /// (the model fetch and the switcher resolve
+    /// providers before any config exists).
+    fn ai_provider_key_for(&self, provider: &ai::Provider) -> Option<String> {
+        ai::resolve_provider_key_live(
+            provider,
+            self.ai.session.credential_store().map(|s| s.as_ref()),
+        )
+        .into_key()
+    }
+
     /// Create the research logger when a log
     /// directory is configured (the env var beats
     /// `ai.toml`; see `crate::ailog`) and record the
@@ -518,10 +579,10 @@ impl Model {
         // The keys, handed over only so the logger can
         // scrub them out of anything it records.
         for p in &self.ai.providers {
-            logger.add_secret(ai::resolve_provider_key(p).as_deref());
+            logger.add_secret(self.ai_provider_key_for(p).as_deref());
         }
         let cfg = self.ai.session.config().cloned().unwrap_or_default();
-        logger.add_secret(ai::resolve_key(&cfg).as_deref());
+        logger.add_secret(self.ai_key_for(&cfg).as_deref());
         logger.session_start(serde_json::json!({
             "gev_version": env!("CARGO_PKG_VERSION"),
             "file": {
@@ -533,7 +594,7 @@ impl Model {
             "model": cfg.model,
             "api_key_env": cfg.api_key_env,
             "auth": cfg.auth.as_str(),
-            "key_present": ai::resolve_key(&cfg).is_some(),
+            "key_present": self.ai_key_for(&cfg).is_some(),
             "system_prompt_extra": cfg.system_prompt_extra,
             "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
             "context_policy": cfg.context_policy.as_str(),
@@ -1268,7 +1329,7 @@ impl Model {
         if self.ai.streaming() {
             return format!("asking {} @ {}…", cfg.model, cfg.host());
         }
-        if cfg.wants_key() && ai::resolve_key(cfg).is_none() {
+        if cfg.wants_key() && self.ai_key_for(cfg).is_none() {
             return format!(
                 "{} · key not set — {}, or Ctrl+P to switch provider",
                 cfg.provider_name,
@@ -1439,16 +1500,14 @@ impl Model {
             ai::SendOutcome::Refused(ai::Refusal::NoKey) => {
                 self.ai_notice(ai_setup_notice(&cfg));
             }
-            // The stored method's refusals (A6d): the
-            // send never goes out keyless and never
-            // borrows another method — each store
-            // outcome gets its own wording. In this
-            // build only StoreUnavailable is reachable
-            // (no credential store exists yet); the
-            // others are worded for the store stage.
+            // The stored method's refusals (A6d; the
+            // store is live since A6e-E4): the send
+            // never goes out keyless and never borrows
+            // another method — each store outcome gets
+            // its own wording.
             ai::SendOutcome::Refused(ai::Refusal::StoreUnavailable) => {
                 self.ai_notice(format!(
-                    "{} uses a stored credential ({}), but the gevcard credential store isn't available in this build yet — or press Ctrl+P to switch provider",
+                    "{} uses a stored credential ({}), but the gevcard credential store isn't available — check the [gevcard] storage policy in ai.toml, or press Ctrl+P to switch provider",
                     cfg.provider_name, cfg.credential
                 ));
             }
@@ -1468,6 +1527,31 @@ impl Model {
                 self.ai_notice(format!(
                     "credential access for {} was cancelled — or press Ctrl+P to switch provider",
                     cfg.provider_name
+                ));
+            }
+            // The E4 stored outcomes: the credential
+            // exists but is withheld — the store's
+            // data is not trustworthy, the endpoint
+            // moved away from the origin the
+            // credential was bound to, or the
+            // endpoint is not HTTPS. Each names its
+            // cause and its fix; none of them sends.
+            ai::SendOutcome::Refused(ai::Refusal::StoreIntegrity) => {
+                self.ai_notice(format!(
+                    "the credential store's data for {} is damaged or untrustworthy, so nothing was sent — the stored credential may need to be set up again, or press Ctrl+P to switch provider",
+                    cfg.credential
+                ));
+            }
+            ai::SendOutcome::Refused(ai::Refusal::OriginMismatch) => {
+                self.ai_notice(format!(
+                    "{} now points at {}, but its stored credential ({}) was bound to a different endpoint — a stored credential is never sent to a re-pointed endpoint; fix the provider's base_url in ai.toml, or press Ctrl+P to switch provider",
+                    cfg.provider_name, cfg.base_url, cfg.credential
+                ));
+            }
+            ai::SendOutcome::Refused(ai::Refusal::InsecureDestination) => {
+                self.ai_notice(format!(
+                    "{} uses plain HTTP ({}), and a stored credential is only ever sent over HTTPS (loopback HTTP is fine) — change the provider's base_url to https:// in ai.toml, or press Ctrl+P to switch provider",
+                    cfg.provider_name, cfg.base_url
                 ));
             }
             ai::SendOutcome::Refused(ai::Refusal::NoModel) => {
@@ -1496,9 +1580,19 @@ impl Model {
         if self.ai.models_for.as_deref() == Some(provider.name.as_str()) {
             return;
         }
-        let key = ai::resolve_provider_key(&provider);
+        // A stored provider's fetch resolves through
+        // the installed store and runs under the
+        // stored-auth transport discipline (A6e-E4:
+        // the discovery request carries the
+        // credential too, so its redirects are not
+        // followed either).
+        let key = self.ai_provider_key_for(&provider);
         let (tx, rx) = std::sync::mpsc::channel();
-        ai::spawn_models(provider.base_url.clone(), key, tx);
+        if provider.auth == ai::AuthMethod::Stored {
+            ai::spawn_models_stored(provider.base_url.clone(), key, tx);
+        } else {
+            ai::spawn_models(provider.base_url.clone(), key, tx);
+        }
         self.ai.models_rx = Some(rx);
         self.ai.models_for = Some(provider.name);
     }
@@ -1639,7 +1733,7 @@ impl Model {
             d.selected = idx;
         }
         if let Some(cfg) = self.ai.session.config().cloned() {
-            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+            if cfg.wants_key() && self.ai_key_for(&cfg).is_none() {
                 self.ai_notice(format!(
                     "{name}: key not set — {}",
                     key_setup_hint(&cfg)
@@ -1951,7 +2045,7 @@ impl Model {
         });
         self.ai_fetch_models();
         if let Some(cfg) = self.ai.session.config().cloned() {
-            if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
+            if cfg.wants_key() && self.ai_key_for(&cfg).is_none() {
                 self.ai_notice(format!(
                     "{}: key not set — {}",
                     cfg.provider_name,
@@ -2490,7 +2584,7 @@ impl Model {
                     if *i == self.ai.active_provider {
                         t.push_str(" (active)");
                     }
-                    if p.wants_key() && ai::resolve_provider_key(p).is_none() {
+                    if p.wants_key() && self.ai_provider_key_for(p).is_none() {
                         t.push_str(" · key not set");
                     }
                     t
@@ -2634,7 +2728,7 @@ impl Model {
                 } else {
                     c.model.clone()
                 },
-                c.wants_key() && ai::resolve_key(c).is_none(),
+                c.wants_key() && self.ai_key_for(c).is_none(),
             ),
             None => (String::new(), String::new(), false),
         };

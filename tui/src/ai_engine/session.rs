@@ -41,8 +41,8 @@ use std::time::Instant;
 
 use super::ailog::{AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
 use super::client::{
-    parse_need, request_body_bytes, resolve_key_outcome, spawn_request_traced, AiConfig, AiEvent,
-    ChatMessage, KeyResolution, Need, Usage,
+    parse_need, request_body_bytes, resolve_key_live, spawn_request_traced, AiConfig, AiEvent,
+    AuthMethod, ChatMessage, CredentialStore, KeyResolution, Need, Usage,
 };
 use super::context::{est_messages_tokens, system_content};
 use super::retrieval::{fetch, HostDocument};
@@ -80,6 +80,21 @@ pub enum Refusal {
     /// The user cancelled the credential store's
     /// authentication prompt (A6d).
     StoreCancelled,
+    /// The credential store's data is not
+    /// trustworthy (A6e-E4): the integrity class,
+    /// distinct from the store being unavailable.
+    StoreIntegrity,
+    /// The stored credential's bound origin does
+    /// not match the provider's current endpoint
+    /// origin (A6e-E4, D8): the credential exists
+    /// and is withheld — it is never transmitted
+    /// to a re-pointed endpoint.
+    OriginMismatch,
+    /// The provider's endpoint is a remote HTTP
+    /// origin (A6e-E4): a stored credential is
+    /// released only to HTTPS (loopback HTTP
+    /// excepted), never silently, never keyless.
+    InsecureDestination,
     /// The active provider has no model chosen.
     NoModel,
     /// The explicitly selected provider was rejected
@@ -92,6 +107,54 @@ pub enum Refusal {
     /// engine, so every host resolving through it
     /// gets the block, not only the editor's panel.
     SelectedProviderRejected,
+}
+
+/// Map a non-key resolution outcome to the send
+/// refusal it is (the A6d classes, extended by
+/// E4's stored outcomes). `Key` and `NoKey` never
+/// reach here — the callers match them first;
+/// anything else unexpected is the plain
+/// missing-key refusal, as before.
+fn refusal_for(outcome: &KeyResolution) -> Refusal {
+    match outcome {
+        KeyResolution::CredentialAbsent => Refusal::CredentialAbsent,
+        KeyResolution::StoreUnavailable => Refusal::StoreUnavailable,
+        KeyResolution::StoreDenied => Refusal::StoreDenied,
+        KeyResolution::StoreCancelled => Refusal::StoreCancelled,
+        KeyResolution::StoreIntegrity => Refusal::StoreIntegrity,
+        KeyResolution::OriginMismatch => Refusal::OriginMismatch,
+        KeyResolution::InsecureDestination => Refusal::InsecureDestination,
+        _ => Refusal::NoKey,
+    }
+}
+
+/// The mid-turn wording for a redispatch refusal
+/// (A6e-E4): a fetch-round or cap redispatch whose
+/// resolution refused ends the turn as an error
+/// carrying this text. (Send-time refusals are
+/// worded by the host from the `Refusal` class; a
+/// mid-turn refusal has only the notice channel.)
+fn mid_turn_refusal_text(refusal: Refusal) -> String {
+    match refusal {
+        Refusal::CredentialAbsent => {
+            "the stored credential is no longer in the store".to_string()
+        }
+        Refusal::StoreUnavailable => "the credential store became unavailable".to_string(),
+        Refusal::StoreDenied => "the credential store refused access".to_string(),
+        Refusal::StoreCancelled => "credential access was cancelled".to_string(),
+        Refusal::StoreIntegrity => {
+            "the credential store's data is not trustworthy".to_string()
+        }
+        Refusal::OriginMismatch => {
+            "the provider's endpoint no longer matches the stored credential's bound origin"
+                .to_string()
+        }
+        Refusal::InsecureDestination => {
+            "the provider's endpoint is not HTTPS; a stored credential is never sent over plain HTTP"
+                .to_string()
+        }
+        _ => "the provider's key could not be resolved".to_string(),
+    }
 }
 
 /// How a `Session::send` ended.
@@ -281,6 +344,16 @@ pub struct Session {
     /// edit clears it (the host calls
     /// `note_input_edited`).
     cap_warned: bool,
+    /// The installed credential store (A6e-E4):
+    /// the backend the persisted storage policy
+    /// selects, built by the host
+    /// (`gevcard::installed_store`) and attached
+    /// here, so `stored` resolution goes through
+    /// the engine's live path (`resolve_key_live`)
+    /// identically for every host. `None` — the
+    /// default — is the pre-E4 world: `stored`
+    /// resolves `StoreUnavailable`.
+    store: Option<Arc<dyn CredentialStore>>,
     /// Research logging (opt-in; see `super::ailog`):
     /// the session logger, created by the host at the
     /// first panel open that finds a log directory
@@ -335,6 +408,41 @@ impl Session {
     /// request worker).
     pub fn attach_logger(&mut self, log: Arc<AiLogger>) {
         self.log = Some(log);
+    }
+
+    /// Attach the installed credential store
+    /// (A6e-E4): the backend the persisted storage
+    /// policy selects, built by the host through
+    /// `gevcard::installed_store`. From here,
+    /// `stored` providers resolve live through it
+    /// (see `resolve_request_key`).
+    pub fn attach_store(&mut self, store: Arc<dyn CredentialStore>) {
+        self.store = Some(store);
+    }
+
+    /// The installed credential store, when one is
+    /// attached. The host reads it for its own
+    /// engine-path resolutions (the model-list
+    /// fetch resolves a bare provider through the
+    /// same store).
+    pub fn credential_store(&self) -> Option<&Arc<dyn CredentialStore>> {
+        self.store.as_ref()
+    }
+
+    /// Resolve the config's key for one request —
+    /// the session's one resolution entry (A6e-E4):
+    /// through the installed store when one is
+    /// attached (the live path: envelope read,
+    /// origin binding, the HTTPS rule), the
+    /// store-less A6d outcome otherwise. Called
+    /// exactly once per request — by `send` for
+    /// the first request of a turn, by `dispatch`
+    /// for each NEED/cap redispatch — and the
+    /// value it returns is the value dispatched
+    /// and the value registered with the logger's
+    /// redaction set.
+    fn resolve_request_key(&self, cfg: &AiConfig) -> KeyResolution {
+        resolve_key_live(cfg, self.store.as_deref())
     }
 
     /// The attached research logger, when logging is
@@ -406,27 +514,26 @@ impl Session {
         // The panel opens even when the active provider
         // is unusable; sending is where that refuses.
         // The refusal names the resolution class
-        // (A6d): a missing env credential is not a
-        // store failure, and a stored provider whose
-        // store cannot produce its credential refuses
-        // as the store outcome it is — never as a
-        // keyless send.
+        // (A6d, extended by E4): a missing env
+        // credential is not a store failure, and a
+        // stored provider whose store cannot produce
+        // its credential refuses as the store outcome
+        // it is — never as a keyless send. This is
+        // the first request's one resolution
+        // (A6e-E4): the value resolved here is the
+        // value the dispatch below sends, and it is
+        // registered with the logger's redaction set
+        // now, before the turn's first record.
+        let mut dispatch_key: Option<String> = None;
         if cfg.wants_key() {
-            match resolve_key_outcome(&cfg) {
-                KeyResolution::Key(_) => {}
-                KeyResolution::CredentialAbsent => {
-                    return SendOutcome::Refused(Refusal::CredentialAbsent);
+            match self.resolve_request_key(&cfg) {
+                KeyResolution::Key(value) => {
+                    if let Some(log) = &self.log {
+                        log.add_secret(Some(&value));
+                    }
+                    dispatch_key = Some(value);
                 }
-                KeyResolution::StoreUnavailable => {
-                    return SendOutcome::Refused(Refusal::StoreUnavailable);
-                }
-                KeyResolution::StoreDenied => {
-                    return SendOutcome::Refused(Refusal::StoreDenied);
-                }
-                KeyResolution::StoreCancelled => {
-                    return SendOutcome::Refused(Refusal::StoreCancelled);
-                }
-                _ => return SendOutcome::Refused(Refusal::NoKey),
+                outcome => return SendOutcome::Refused(refusal_for(&outcome)),
             }
         }
         if cfg.model.trim().is_empty() {
@@ -455,20 +562,55 @@ impl Session {
         }
         self.fetch_rounds = 0;
         self.must_answer = false;
-        self.dispatch();
+        self.dispatch_with(dispatch_key);
         SendOutcome::Dispatched
     }
 
-    /// Dispatch the request for the current history on
-    /// a worker thread (see `super::client::
-    /// spawn_request_traced`). Session-internal since
-    /// A5c: `send` and `poll`'s fetch/cap redispatches
-    /// are the only callers.
-    fn dispatch(&mut self) {
+    /// Redispatch within a turn (a NEED fetch round
+    /// or the cap's must-answer retry): resolves the
+    /// request's key once, exactly as `send` does for
+    /// the first request, registers it with the
+    /// logger, and dispatches with that value. A
+    /// stored provider whose resolution refuses
+    /// returns the refusal — the caller ends the
+    /// turn with it — rather than sending keyless;
+    /// for `env`/`none` the pre-E4 behavior is
+    /// unchanged (a resolution miss dispatches
+    /// without a key). Session-internal since A5c:
+    /// `send` and `poll`'s fetch/cap redispatches
+    /// are the only callers of the dispatch pair.
+    fn dispatch(&mut self) -> Result<(), Refusal> {
+        let Some(cfg) = self.config.clone() else {
+            return Ok(());
+        };
+        let key = match self.resolve_request_key(&cfg) {
+            KeyResolution::Key(value) => {
+                if let Some(log) = &self.log {
+                    log.add_secret(Some(&value));
+                }
+                Some(value)
+            }
+            KeyResolution::NoKey => None,
+            outcome if cfg.auth == AuthMethod::Stored => {
+                return Err(refusal_for(&outcome));
+            }
+            _ => None,
+        };
+        self.dispatch_with(key);
+        Ok(())
+    }
+
+    /// Dispatch the request for the current history
+    /// on a worker thread (see `super::client::
+    /// spawn_request_traced`), with the key the
+    /// caller resolved for this request (A6e-E4:
+    /// resolution happens exactly once per request,
+    /// in `send` or `dispatch` — never again in
+    /// here).
+    fn dispatch_with(&mut self, key: Option<String>) {
         let Some(cfg) = self.config.clone() else {
             return;
         };
-        let key = resolve_key_outcome(&cfg).into_key();
         let mut messages = vec![ChatMessage::system(system_content(&cfg))];
         messages.extend(self.history.iter().cloned());
         // The body is built once, here: the research
@@ -750,8 +892,7 @@ impl Session {
                         usage,
                         disposition: AnswerDisposition::DiscardedNeed,
                     });
-                    self.do_fetch(need, raw, doc, outcomes);
-                    return PollEnd::Redispatched;
+                    return self.do_fetch(need, raw, doc, outcomes);
                 }
                 self.must_answer = true;
                 self.log_turn_cap = true;
@@ -764,8 +905,17 @@ impl Session {
                     usage,
                     disposition: AnswerDisposition::RetainedNeed,
                 });
-                self.dispatch();
-                return PollEnd::Redispatched;
+                return match self.dispatch() {
+                    Ok(()) => PollEnd::Redispatched,
+                    Err(r) => {
+                        self.log_turn_error = true;
+                        outcomes.push(Outcome::Notice(format!(
+                            "error — {}",
+                            mid_turn_refusal_text(r)
+                        )));
+                        PollEnd::Finished
+                    }
+                };
             }
         }
         self.must_answer = false;
@@ -785,7 +935,7 @@ impl Session {
         raw_line: Option<String>,
         doc: &dyn HostDocument,
         outcomes: &mut Vec<Outcome>,
-    ) {
+    ) -> PollEnd {
         self.fetch_rounds += 1;
         let fetch_started = Instant::now();
         let fetched = fetch(doc, &need);
@@ -819,7 +969,17 @@ impl Session {
             line_count: fetched.line_count,
         });
         self.history.push(ChatMessage::user(fetched.content));
-        self.dispatch();
+        match self.dispatch() {
+            Ok(()) => PollEnd::Redispatched,
+            Err(r) => {
+                self.log_turn_error = true;
+                outcomes.push(Outcome::Notice(format!(
+                    "error — {}",
+                    mid_turn_refusal_text(r)
+                )));
+                PollEnd::Finished
+            }
+        }
     }
 
     // ---- Test seam ----------------------------------

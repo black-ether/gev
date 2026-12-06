@@ -14,6 +14,14 @@
 //! forms, no management operations (A6f), and
 //! no migration functionality live here.
 //!
+//! **E4 completes the wiring:** [`installed_store`]
+//! builds the backend this policy selects and
+//! hosts install it in the engine's resolver;
+//! `stored` resolution then reads envelopes
+//! through the selected backend, under origin
+//! binding and the HTTPS rule
+//! (`super::super::client::resolve_key_live`).
+//!
 //! ## The policy and the pointer
 //!
 //! The `[gevcard]` table carries two keys:
@@ -468,6 +476,49 @@ pub fn load_policy_from(path: &Path) -> Result<GevcardPolicy, PolicyError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GevcardPolicy::default()),
         Err(e) => Err(PolicyError::Unreadable(e.kind())),
     }
+}
+
+/// The installed credential store (A6e-E4): the
+/// live backend a host hands the engine's
+/// resolver, selected by the policy in the
+/// `ai.toml` at `ai_path` — the persisted pointer
+/// or the explicit policy's backend, exactly as
+/// [`GevcardPolicy::effective_backend`] resolves
+/// it. No re-resolution, no silent downgrade: a
+/// policy that cannot be read or whose explicit
+/// value disagrees with the persisted pointer is
+/// the [`PolicyError`] itself (the caller
+/// refuses safely and surfaces it), and `auto`
+/// with no pointer yet is `Ok(None)` — no
+/// backend is in force until a first verified
+/// setup persists one, so `stored` resolution
+/// reports the store unavailable rather than
+/// guessing a backend.
+///
+/// The file backend's store file is the
+/// `gevcard.toml` beside this `ai.toml` (the
+/// shared config directory's layout); the
+/// keyring backend is the platform store the
+/// `keyring` facade selects.
+pub fn installed_store(
+    ai_path: &Path,
+) -> Result<Option<std::sync::Arc<dyn CredentialStore>>, PolicyError> {
+    let policy = load_policy_from(ai_path)?;
+    let Some(backend) = policy.effective_backend()? else {
+        return Ok(None);
+    };
+    let store: std::sync::Arc<dyn CredentialStore> = match backend {
+        StorageBackend::Keyring => {
+            std::sync::Arc::new(super::keyring::KeyringCredentialStore::new())
+        }
+        StorageBackend::File => {
+            let dir = ai_path.parent().unwrap_or_else(|| Path::new(""));
+            std::sync::Arc::new(super::FileCredentialStore::new(
+                dir.join("gevcard.toml"),
+            ))
+        }
+    };
+    Ok(Some(store))
 }
 
 // ---------- the pointer write ----------
@@ -1269,6 +1320,15 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            // Windows: the host TEMP directory's
+            // inherited ACLs can carry outsider
+            // write ACEs the production directory
+            // rule rightly refuses — the gevcard
+            // TestDir discipline (E1 follow-up),
+            // adopted here now that E4's tests put
+            // a real file store in these dirs.
+            #[cfg(windows)]
+            super::winacl::apply_fixture_directory_descriptor(&dir).unwrap();
             TestDir(dir)
         }
 
@@ -2314,5 +2374,68 @@ mod tests {
             ),
             "got {outcome:?}"
         );
+    }
+
+    // ---------- E4: the installed store ----------
+
+    #[test]
+    fn e4_installed_store_follows_the_persisted_policy() {
+        // No ai.toml at all: auto with no pointer —
+        // no backend is in force yet.
+        let dir = TestDir::new("installed-absent");
+        assert!(installed_store(&dir.0.join("ai.toml")).unwrap().is_none());
+        // An ai.toml with no [gevcard] table: same.
+        let dir = TestDir::new("installed-notable");
+        let ai = dir.ai("model = \"m\"\n");
+        assert!(installed_store(&ai).unwrap().is_none());
+        // Explicit file policy: a working file
+        // store over the gevcard.toml beside the
+        // ai.toml — a put/get round-trip through
+        // the installed handle proves the location.
+        let dir = TestDir::new("installed-file");
+        let ai = dir.ai("[gevcard]\nstorage = \"file\"\n");
+        let store = installed_store(&ai).unwrap().expect("a file store");
+        let env = CredentialEnvelope::new("https://x.example", "sk-x").unwrap();
+        assert_eq!(
+            store.put_credential("c1", &env),
+            Ok(StoreWriteOutcome::Committed)
+        );
+        assert_eq!(store.get_credential("c1"), Ok(env));
+        assert!(dir.0.join("gevcard.toml").is_file());
+        // The persisted pointer alone (auto +
+        // backend) selects the same backend.
+        let dir = TestDir::new("installed-pointer");
+        let ai = dir.ai("[gevcard]\nstorage = \"auto\"\nbackend = \"file\"\n");
+        assert!(installed_store(&ai).unwrap().is_some());
+    }
+
+    #[test]
+    fn e4_installed_store_refuses_a_conflicted_or_unknown_policy() {
+        // Explicit policy vs persisted pointer
+        // disagreement: the PolicyError itself —
+        // no store, no silent downgrade to the
+        // other backend. (Matched, not unwrapped:
+        // the Ok side is a trait object and has no
+        // Debug.)
+        let dir = TestDir::new("installed-conflict");
+        let ai = dir.ai("[gevcard]\nstorage = \"file\"\nbackend = \"keyring\"\n");
+        match installed_store(&ai) {
+            Err(e) => assert_eq!(
+                e,
+                PolicyError::ConflictingBackend {
+                    policy: StoragePolicy::File,
+                    persisted: StorageBackend::Keyring,
+                }
+            ),
+            Ok(_) => panic!("a conflicted policy must not install a store"),
+        }
+        // An unrecognized storage value is an
+        // explicit error, never a default.
+        let dir = TestDir::new("installed-unknown");
+        let ai = dir.ai("[gevcard]\nstorage = \"vault\"\n");
+        match installed_store(&ai) {
+            Err(e) => assert_eq!(e, PolicyError::UnrecognizedStorage("vault".to_string())),
+            Ok(_) => panic!("an unrecognized policy must not install a store"),
+        }
     }
 }
