@@ -1,0 +1,819 @@
+//! A5e — the second-host proof: `ai_engine::session::
+//! Session` driven end-to-end with NO panel, no Model,
+//! no viewer code. A hand-rolled `HostDocument` and a
+//! minimal host (config loaded through the engine's own
+//! `ai.toml` path, a host-created research logger, the
+//! pending-message assembly the panel does, and a
+//! poll loop) are all a standalone interface — the
+//! future `gev "question"` CLI — needs from the engine.
+//!
+//! Four proofs:
+//! 1. A document-backed NEED conversation: all three
+//!    NEED forms resolve against the test's own
+//!    document; the follow-up request body, the
+//!    outcome sequence, the history shape and the
+//!    research log are pinned.
+//! 2. A document-free conversation: an ordinary
+//!    question answered against an empty document
+//!    that is never even consulted — the Session
+//!    requires no structural context.
+//! 3. Multi-turn conversation: follow-up questions
+//!    assembled from the Session's own history, the
+//!    accumulated history visible in the request
+//!    bodies.
+//! 4. Cap exhaustion: the A5a machine (four fetches,
+//!    the retained fifth NEED reply, the must-answer
+//!    redispatch, the sixth reply final) driven
+//!    without the panel.
+//!
+//! In every proof the host renders ONLY committed
+//! final answers to its "stdout" (the clean-output
+//! property): provisional deltas are consumed but
+//! committed only on a `Final` disposition, so no
+//! NEED protocol text can leak into clean output.
+
+use gev::ai::{
+    AiProviders, AnswerDisposition, ChatMessage, HostDocument, Outcome, SectionEntry,
+    SendOutcome, Session,
+};
+use gev::ailog::{AiLogger, TargetInfo};
+use std::cell::Cell;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// ---- Stub server (the ai_client.rs pattern, -------
+// ---- recording full request bodies) ----------------
+
+/// Scrub the ambient proxy variables once per test
+/// process: the client resolves proxies from the
+/// environment (ureq's default), which would route
+/// localhost stub requests through whatever proxy the
+/// machine happens to configure. Production proxy
+/// support is untouched.
+fn scrub_proxy_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            std::env::remove_var(var);
+        }
+    });
+}
+
+/// Lock a test mutex, recovering the guard when a
+/// previous holder panicked.
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Stub {
+    base_url: String,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+/// One scripted response per accepted connection;
+/// every request body is recorded verbatim.
+fn start_stub(script: Vec<String>) -> Stub {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    std::thread::spawn(move || {
+        for response in script {
+            let (mut stream, _) = listener.accept().expect("stub: accepting a connection");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut body_at = None;
+            while body_at.is_none() {
+                let n = stream.read(&mut chunk).expect("stub: reading the request head");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+            let Some(body_at) = body_at else { continue };
+            let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+            let len: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < body_at + len {
+                let n = stream.read(&mut chunk).expect("stub: reading the request body");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            lock_unpoisoned(&seen).push(buf[body_at..body_at + len].to_vec());
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    Stub {
+        base_url: format!("http://{addr}/v1"),
+        bodies,
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn sse_response(events: &[serde_json::Value]) -> String {
+    let mut body = String::new();
+    for e in events {
+        body.push_str("data: ");
+        body.push_str(&e.to_string());
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn content_delta(text: &str) -> serde_json::Value {
+    serde_json::json!({"choices": [{"delta": {"content": text}}]})
+}
+
+fn reasoning_delta(text: &str) -> serde_json::Value {
+    serde_json::json!({"choices": [{"delta": {"reasoning": text}}]})
+}
+
+fn usage_chunk(prompt: u64, completion: u64) -> serde_json::Value {
+    serde_json::json!({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": completion}})
+}
+
+/// A scripted reply: the given content deltas, then a
+/// usage chunk.
+fn reply(parts: &[&str], usage: (u64, u64)) -> String {
+    let mut events: Vec<serde_json::Value> = parts.iter().map(|p| content_delta(p)).collect();
+    events.push(usage_chunk(usage.0, usage.1));
+    sse_response(&events)
+}
+
+// ---- Temp dirs --------------------------------------
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gev-a5e-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---- The test host ----------------------------------
+
+/// Load the config through the engine's own loading
+/// path: a temp `ai.toml` pointing at the stub,
+/// keyless, resolved by `AiProviders`.
+fn load_stub_config(dir: &TempDir, base_url: &str) -> gev::ai::AiConfig {
+    let path = dir.0.join("ai.toml");
+    std::fs::write(
+        &path,
+        format!("base_url = \"{base_url}\"\nmodel = \"stub/model\"\napi_key_env = \"\"\n"),
+    )
+    .unwrap();
+    let cfg = AiProviders::load_from(&path).resolve(None, None);
+    assert_eq!(cfg.base_url, base_url, "the temp ai.toml resolved");
+    assert_eq!(cfg.model, "stub/model");
+    assert!(!cfg.wants_key(), "the stub provider is keyless");
+    cfg
+}
+
+/// The pending-message assembly, the same shape the
+/// panel builds: the system content, the Session's
+/// own history, and the new user message (which is
+/// the one `send` commits to history).
+fn pending(session: &Session, cfg: &gev::ai::AiConfig, question: &str) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(gev::ai::system_content(cfg))];
+    messages.extend(session.history().iter().cloned());
+    messages.push(ChatMessage::user(question.to_string()));
+    messages
+}
+
+/// The no-target `TargetInfo` (the view policy's
+/// document shape): the question concerns the
+/// document as a whole.
+fn document_target() -> TargetInfo {
+    TargetInfo {
+        kind: "document",
+        ranges: Vec::new(),
+        breadcrumb: String::new(),
+    }
+}
+
+/// Drive the session's poll loop (the host owns the
+/// cadence; the session has no loop of its own) until
+/// the turn ends.
+fn drive(session: &mut Session, doc: &dyn HostDocument) -> Vec<Outcome> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut out = Vec::new();
+    loop {
+        out.extend(session.poll(doc));
+        if out.iter().any(|o| matches!(o, Outcome::TurnEnded)) {
+            return out;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn did not end; outcomes so far: {out:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The minimal clean host: it consumes every outcome
+/// but renders ONLY committed final answers. Provisional
+/// deltas accumulate into a pending buffer that is
+/// flushed to "stdout" exactly on a `Final`
+/// disposition and dropped on every other completion —
+/// the discipline that keeps NEED protocol text out of
+/// a standalone interface's stdout.
+#[derive(Default)]
+struct CleanHost {
+    stdout: String,
+    pending: String,
+}
+
+impl CleanHost {
+    fn apply(&mut self, outcomes: &[Outcome]) {
+        for o in outcomes {
+            match o {
+                Outcome::AnswerDelta(s) => self.pending.push_str(s),
+                Outcome::AnswerCompleted { disposition, .. } => {
+                    if *disposition == AnswerDisposition::Final {
+                        self.stdout.push_str(&self.pending);
+                    }
+                    self.pending.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// One tag per outcome, for exact sequence assertions.
+fn tags(outcomes: &[Outcome]) -> Vec<String> {
+    outcomes
+        .iter()
+        .map(|o| match o {
+            Outcome::ReasoningDelta(_) => "reasoning".to_string(),
+            Outcome::AnswerDelta(_) => "answer".to_string(),
+            Outcome::AnswerCompleted { disposition, .. } => {
+                format!("completed:{disposition:?}")
+            }
+            Outcome::Fetched { label, line_count } => {
+                format!("fetched:{label}:{line_count}")
+            }
+            Outcome::Notice(_) => "notice".to_string(),
+            Outcome::Disconnected => "disconnected".to_string(),
+            Outcome::TurnEnded => "turn-ended".to_string(),
+        })
+        .collect()
+}
+
+fn history_pairs(session: &Session) -> Vec<(&'static str, &str)> {
+    session
+        .history()
+        .iter()
+        .map(|m| (m.role, m.content.as_str()))
+        .collect()
+}
+
+// ---- Documents --------------------------------------
+
+/// The fixture document: two tiny functions, `needle`
+/// set in both.
+struct FixtureDoc {
+    lines: Vec<String>,
+    sections: Vec<SectionEntry>,
+}
+
+fn fixture_doc() -> FixtureDoc {
+    FixtureDoc {
+        lines: [
+            "fn alpha() {",
+            "    let needle = 1;",
+            "}",
+            "fn beta() {",
+            "    let needle = 2;",
+            "}",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        sections: vec![
+            SectionEntry {
+                path: "alpha".to_string(),
+                start_line: 1,
+                end_line: 3,
+            },
+            SectionEntry {
+                path: "beta".to_string(),
+                start_line: 4,
+                end_line: 6,
+            },
+        ],
+    }
+}
+
+impl HostDocument for FixtureDoc {
+    fn source_lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    fn section_entries(&self) -> Vec<SectionEntry> {
+        self.sections.clone()
+    }
+
+    fn find_match_lines(&self, term: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            for _ in 0..line.matches(term).count() {
+                out.push(i);
+            }
+        }
+        out
+    }
+}
+
+/// A host with no document at all — and a counter
+/// proving whether the Session ever consulted it.
+struct EmptyDoc {
+    consulted: Cell<usize>,
+}
+
+impl EmptyDoc {
+    fn new() -> EmptyDoc {
+        EmptyDoc {
+            consulted: Cell::new(0),
+        }
+    }
+}
+
+impl HostDocument for EmptyDoc {
+    fn source_lines(&self) -> &[String] {
+        self.consulted.set(self.consulted.get() + 1);
+        &[]
+    }
+
+    fn section_entries(&self) -> Vec<SectionEntry> {
+        self.consulted.set(self.consulted.get() + 1);
+        Vec::new()
+    }
+
+    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
+        self.consulted.set(self.consulted.get() + 1);
+        Vec::new()
+    }
+}
+
+// ---- The fetched chunks, as literals ----------------
+
+const CHUNK_LINES_1_2: &str = "[gev fetched: lines 1–2]\n1: fn alpha() {\n2:     let needle = 1;";
+const CHUNK_LINES_3_4: &str = "[gev fetched: lines 3–4]\n3: }\n4: fn beta() {";
+const CHUNK_SECTION_ALPHA: &str = "[gev fetched: section \"alpha\" (lines 1–3)]\n1: fn alpha() {\n2:     let needle = 1;\n3: }";
+const CHUNK_SECTION_BETA: &str = "[gev fetched: section \"beta\" (lines 4–6)]\n4: fn beta() {\n5:     let needle = 2;\n6: }";
+const CHUNK_FIND_NEEDLE: &str =
+    "[gev fetched: find \"needle\"]\n2:     let needle = 1;\n5:     let needle = 2;";
+const MUST_ANSWER: &str = "You have used all your fetches for this question. Answer with what you have, and say what you could not verify.";
+
+// ---- Proof 1: document-backed retrieval -------------
+
+#[test]
+fn session_drives_a_need_conversation_without_a_panel() {
+    let tmp = TempDir::new("need");
+    let stub = start_stub(vec![
+        reply(&["NEED: lines 1-2"], (11, 3)),
+        reply(&["NEED: section \"alpha\""], (20, 4)),
+        reply(&["NEED: find \"needle\""], (31, 4)),
+        reply(&["Alpha builds ", "the widget."], (50, 7)),
+    ]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    // The host creates the research logger and hands
+    // it over (decision 3): directory resolution and
+    // the session_start record are host duties; every
+    // later log call is the session's or the worker's.
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create(&log_base).expect("the log session creates");
+    logger.add_secret(gev::ai::resolve_key(&cfg).as_deref());
+    logger.session_start(serde_json::json!({
+        "host": "a5e-test",
+        "provider": cfg.provider_name,
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "api_key_env": cfg.api_key_env,
+        "key_present": false,
+    }));
+    let session_dir = logger.session_dir().to_path_buf();
+    session.attach_logger(logger);
+
+    let doc = fixture_doc();
+    let question = "What does alpha do, and where is needle set?";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+
+    let outcomes = drive(&mut session, &doc);
+    let mut host = CleanHost::default();
+    host.apply(&outcomes);
+
+    // The outcome sequence: three discarded NEED
+    // replies, each followed by its fetch, then the
+    // committed final answer and the turn's end.
+    assert_eq!(
+        tags(&outcomes),
+        [
+            "answer",
+            "completed:DiscardedNeed",
+            "fetched:lines 1–2:2",
+            "answer",
+            "completed:DiscardedNeed",
+            "fetched:section \"alpha\":3",
+            "answer",
+            "completed:DiscardedNeed",
+            "fetched:find \"needle\":2",
+            "answer",
+            "answer",
+            "completed:Final",
+            "turn-ended",
+        ]
+    );
+    // The final completion is self-contained: the
+    // usage travels with it.
+    let final_usage = outcomes.iter().find_map(|o| match o {
+        Outcome::AnswerCompleted {
+            usage,
+            disposition: AnswerDisposition::Final,
+        } => usage.clone(),
+        _ => None,
+    });
+    let final_usage = final_usage.expect("the final completion carries usage");
+    assert_eq!(final_usage.prompt_tokens, Some(50));
+    assert_eq!(final_usage.completion_tokens, Some(7));
+
+    // Clean output: the final answer only — no NEED
+    // text, no fetched internals.
+    assert_eq!(host.stdout, "Alpha builds the widget.");
+    assert!(!host.stdout.contains("NEED"), "no protocol text in clean output");
+    assert!(!host.stdout.contains("fetched"), "no fetch internals in clean output");
+
+    // History: the wire record of the whole exchange.
+    assert_eq!(
+        history_pairs(&session),
+        [
+            ("user", question),
+            ("assistant", "NEED: lines 1-2"),
+            ("user", CHUNK_LINES_1_2),
+            ("assistant", "NEED: section \"alpha\""),
+            ("user", CHUNK_SECTION_ALPHA),
+            ("assistant", "NEED: find \"needle\""),
+            ("user", CHUNK_FIND_NEEDLE),
+            ("assistant", "Alpha builds the widget."),
+        ]
+    );
+
+    // The wire: four requests; the follow-up body is
+    // pinned — the stable system prefix, the first
+    // message, the NEED reply itself, and the fetched
+    // chunk as a user message, nothing else.
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 4);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(
+        first["messages"],
+        serde_json::json!([
+            first["messages"][0].clone(),
+            {"role": "user", "content": question},
+        ])
+    );
+    assert_eq!(
+        second["messages"],
+        serde_json::json!([
+            first["messages"][0],
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": "NEED: lines 1-2"},
+            {"role": "user", "content": CHUNK_LINES_1_2},
+        ])
+    );
+    drop(bodies);
+
+    // The research log, written entirely by the
+    // session and its workers under a host-created
+    // logger: one turn, four requests, three
+    // retrievals, no errors.
+    let log = session.logger().expect("the logger is attached");
+    assert_eq!(log.log_errors(), 0);
+    let text = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
+    let kinds: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["kind"].as_str().unwrap().to_string()
+        })
+        .collect();
+    let count = |k: &str| kinds.iter().filter(|x| *x == k).count();
+    assert_eq!(kinds.first().map(String::as_str), Some("session_start"));
+    assert_eq!(count("turn_start"), 1);
+    assert_eq!(count("request_start"), 4);
+    assert_eq!(count("retrieval"), 3);
+    assert_eq!(count("request_end"), 4);
+    assert_eq!(count("turn_end"), 1);
+    let turn_end_at = kinds.iter().rposition(|k| k == "turn_end").unwrap();
+    let last_request_end = kinds.iter().rposition(|k| k == "request_end").unwrap();
+    assert!(last_request_end < turn_end_at, "the turn closes last: {kinds:?}");
+}
+
+// ---- Proof 2: document-free conversation ------------
+
+#[test]
+fn session_answers_a_general_question_with_an_empty_document() {
+    let tmp = TempDir::new("free");
+    let stub = start_stub(vec![sse_response(&[
+        reasoning_delta("thinking"),
+        content_delta("Par"),
+        content_delta("is."),
+        usage_chunk(30, 2),
+    ])]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+
+    let doc = EmptyDoc::new();
+    let question = "What is the capital of France?";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+
+    let outcomes = drive(&mut session, &doc);
+    let mut host = CleanHost::default();
+    host.apply(&outcomes);
+
+    assert_eq!(
+        tags(&outcomes),
+        ["reasoning", "answer", "answer", "completed:Final", "turn-ended"]
+    );
+    assert_eq!(host.stdout, "Paris.");
+    assert_eq!(
+        history_pairs(&session),
+        [("user", question), ("assistant", "Paris.")]
+    );
+    // No NEED arrived, so the document was never
+    // consulted: no retrieval was attempted and no
+    // structural context was required or fabricated.
+    assert_eq!(doc.consulted.get(), 0, "the document is never consulted");
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1, "exactly one request");
+}
+
+// ---- Proof 3: multi-turn conversation ---------------
+
+#[test]
+fn session_follow_up_turns_build_on_its_own_history() {
+    let tmp = TempDir::new("turns");
+    let stub = start_stub(vec![
+        reply(&["Four."], (10, 1)),
+        reply(&["Six."], (20, 1)),
+        reply(&["Ten."], (30, 1)),
+    ]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    let doc = EmptyDoc::new();
+    let mut host = CleanHost::default();
+
+    // Three turns, each assembled by the host from
+    // the Session's own history — the only state a
+    // follow-up needs, and it all lives in the
+    // Session.
+    for (q, a) in [
+        ("What is two plus two?", "Four."),
+        ("And three plus three?", "Six."),
+        ("And five plus five?", "Ten."),
+    ] {
+        let outcome = session.send(q, pending(&session, &cfg, q), &document_target());
+        assert_eq!(outcome, SendOutcome::Dispatched);
+        let outcomes = drive(&mut session, &doc);
+        host.apply(&outcomes);
+        assert_eq!(
+            tags(&outcomes),
+            ["answer", "completed:Final", "turn-ended"],
+            "turn for {q:?}"
+        );
+        let last = session.history().last().expect("the answer is recorded");
+        assert_eq!((last.role, last.content.as_str()), ("assistant", a));
+    }
+    assert_eq!(host.stdout, "Four.Six.Ten.");
+    assert_eq!(
+        history_pairs(&session),
+        [
+            ("user", "What is two plus two?"),
+            ("assistant", "Four."),
+            ("user", "And three plus three?"),
+            ("assistant", "Six."),
+            ("user", "And five plus five?"),
+            ("assistant", "Ten."),
+        ]
+    );
+
+    // The follow-up bodies carry the accumulated
+    // history: turn 2 sends the whole first exchange
+    // before its question; turn 3 sends both.
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 3);
+    let parsed: Vec<serde_json::Value> = bodies
+        .iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect();
+    let system = parsed[0]["messages"][0].clone();
+    assert_eq!(
+        parsed[1]["messages"],
+        serde_json::json!([
+            system.clone(),
+            {"role": "user", "content": "What is two plus two?"},
+            {"role": "assistant", "content": "Four."},
+            {"role": "user", "content": "And three plus three?"},
+        ])
+    );
+    assert_eq!(
+        parsed[2]["messages"],
+        serde_json::json!([
+            system,
+            {"role": "user", "content": "What is two plus two?"},
+            {"role": "assistant", "content": "Four."},
+            {"role": "user", "content": "And three plus three?"},
+            {"role": "assistant", "content": "Six."},
+            {"role": "user", "content": "And five plus five?"},
+        ])
+    );
+}
+
+// ---- Proof 4: cap exhaustion, clean output ----------
+
+#[test]
+fn session_cap_exhaustion_keeps_the_retained_need_out_of_clean_output() {
+    let tmp = TempDir::new("cap");
+    let stub = start_stub(vec![
+        reply(&["NEED: lines 1-2"], (11, 3)),
+        reply(&["NEED: lines 3-4"], (21, 3)),
+        reply(&["NEED: section \"beta\""], (32, 4)),
+        reply(&["NEED: find \"needle\""], (43, 4)),
+        reply(&["NEED: lines 5-6"], (55, 5)),
+        reply(&["With what I have: both functions set needle."], (60, 9)),
+    ]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    let doc = fixture_doc();
+
+    let question = "Tell me everything about this file.";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    let outcomes = drive(&mut session, &doc);
+    let mut host = CleanHost::default();
+    host.apply(&outcomes);
+
+    // The A5a machine, at the outcome level: four
+    // fetched NEED replies (discarded), the fifth
+    // NEED reply retained (no fetch follows it), and
+    // the sixth reply final.
+    assert_eq!(
+        tags(&outcomes),
+        [
+            "answer",
+            "completed:DiscardedNeed",
+            "fetched:lines 1–2:2",
+            "answer",
+            "completed:DiscardedNeed",
+            "fetched:lines 3–4:2",
+            "answer",
+            "completed:DiscardedNeed",
+            "fetched:section \"beta\":3",
+            "answer",
+            "completed:DiscardedNeed",
+            "fetched:find \"needle\":2",
+            "answer",
+            "completed:RetainedNeed",
+            "answer",
+            "completed:Final",
+            "turn-ended",
+        ]
+    );
+    // Usage is per-request and travels with its own
+    // completion: the retained reply carries the
+    // fifth request's usage, the final the sixth's —
+    // nothing leaks across the redispatch boundary.
+    let usages: Vec<(u64, u64)> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            Outcome::AnswerCompleted {
+                usage: Some(u),
+                disposition,
+            } if matches!(
+                disposition,
+                AnswerDisposition::RetainedNeed | AnswerDisposition::Final
+            ) => Some((
+                u.prompt_tokens.unwrap_or(0),
+                u.completion_tokens.unwrap_or(0),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages, [(55, 5), (60, 9)]);
+
+    // Clean output under cap exhaustion: the final
+    // answer only. The retained NEED reply — though
+    // committed to history below — is protocol
+    // output, not an answer, and a clean host never
+    // renders it.
+    assert_eq!(host.stdout, "With what I have: both functions set needle.");
+    for need in [
+        "NEED: lines 1-2",
+        "NEED: lines 3-4",
+        "NEED: section \"beta\"",
+        "NEED: find \"needle\"",
+        "NEED: lines 5-6",
+    ] {
+        assert!(
+            !host.stdout.contains(need),
+            "no protocol leakage in clean output: {need}"
+        );
+    }
+    assert!(!host.stdout.contains("NEED"), "no NEED text at all");
+
+    // History: the retained fifth NEED reply stands
+    // as an assistant message, followed by the
+    // must-answer injection and the final answer —
+    // twelve messages, as characterized in A5a.
+    assert_eq!(
+        history_pairs(&session),
+        [
+            ("user", question),
+            ("assistant", "NEED: lines 1-2"),
+            ("user", CHUNK_LINES_1_2),
+            ("assistant", "NEED: lines 3-4"),
+            ("user", CHUNK_LINES_3_4),
+            ("assistant", "NEED: section \"beta\""),
+            ("user", CHUNK_SECTION_BETA),
+            ("assistant", "NEED: find \"needle\""),
+            ("user", CHUNK_FIND_NEEDLE),
+            ("assistant", "NEED: lines 5-6"),
+            ("user", MUST_ANSWER),
+            ("assistant", "With what I have: both functions set needle."),
+        ]
+    );
+
+    // Six requests went out; the sixth carries the
+    // retained NEED reply and the injection as its
+    // last two messages.
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 6);
+    let sixth: serde_json::Value = serde_json::from_slice(&bodies[5]).unwrap();
+    let messages = sixth["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 12, "system + the eleven history messages");
+    assert_eq!(
+        messages[10],
+        serde_json::json!({"role": "assistant", "content": "NEED: lines 5-6"})
+    );
+    assert_eq!(
+        messages[11],
+        serde_json::json!({"role": "user", "content": MUST_ANSWER})
+    );
+}
