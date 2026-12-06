@@ -513,6 +513,8 @@ fn a6c2_transactions_per_user_action() {
         base_url: "http://127.0.0.1:9".to_string(),
         model: "second/model".to_string(),
         api_key_env: String::new(),
+        auth: ai::AuthMethod::None,
+        credential: String::new(),
     });
     m.ai.models_cache
         .push(("second".to_string(), Ok(stub_models())));
@@ -3340,6 +3342,8 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         base_url: base_url.to_string(),
         model: "stub/model".to_string(),
         api_key_env: String::new(),
+        auth: ai::AuthMethod::None,
+        credential: String::new(),
         system_prompt_extra: String::new(),
         context_policy: ai::ContextPolicy::Full,
     }
@@ -3371,6 +3375,8 @@ fn open_ai_with(m: &mut Model, base_url: &str, policy: ai::ContextPolicy) {
         base_url: base_url.to_string(),
         model: "stub/model".to_string(),
         api_key_env: String::new(),
+        auth: ai::AuthMethod::None,
+        credential: String::new(),
     }];
     m.ai.active_provider = 0;
     let (target, path) = m.ai_target();
@@ -3910,6 +3916,129 @@ fn ai_open_without_a_key_opens_with_the_setup_notice() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a6d_stored_provider_opens_with_the_store_notice_and_send_refuses() {
+    // A6d: a `stored` provider's key comes from the
+    // gevcard credential store, which does not exist
+    // in this build. The panel opens (the switcher
+    // stays reachable), the setup notice names the
+    // credential and the store — never an env var —
+    // and sending refuses as store-unavailable: the
+    // question never goes out keyless.
+    let dir = std::env::temp_dir().join(format!("gev-ai-stored-{}", std::process::id()));
+    let cfg_dir = dir.join(".config").join("gev");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("ai.toml"),
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"https://vault.example/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+    )
+    .unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let home_env = EnvRestore::set("HOME", dir.as_os_str());
+    let mut m = two_root_model();
+    press(&mut m, KeyCode::Char('a'));
+    drop(home_env);
+    assert!(m.ai.open, "the panel opens");
+    let notices: Vec<String> =
+        m.ai.entries
+            .iter()
+            .filter_map(|e| match e {
+                AiEntry::Notice(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(notices.len(), 1, "one setup notice: {notices:?}");
+    assert!(
+        notices[0].contains("vault-main"),
+        "the notice names the credential reference: {}",
+        notices[0]
+    );
+    assert!(
+        notices[0].contains("gevcard credential store"),
+        "the notice names the store: {}",
+        notices[0]
+    );
+    assert!(
+        !notices[0].contains("in your shell"),
+        "a stored provider is never told to set an env var: {}",
+        notices[0]
+    );
+    // Enter refuses with the store wording: nothing
+    // streams, no history is recorded.
+    press(&mut m, KeyCode::Enter);
+    assert!(!m.ai.streaming(), "nothing was sent");
+    assert!(m.ai.session.history().is_empty(), "no question recorded");
+    let notices: Vec<String> =
+        m.ai.entries
+            .iter()
+            .filter_map(|e| match e {
+                AiEntry::Notice(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        notices.len(),
+        2,
+        "the refusal is a second notice: {notices:?}"
+    );
+    assert!(
+        notices[1].contains("stored credential (vault-main)"),
+        "the refusal names the stored credential: {}",
+        notices[1]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a6d_rejected_provider_is_surfaced_at_open() {
+    // A6d: an entry with an explicitly invalid auth
+    // value is rejected by the loader and the
+    // rejection is a notice in the panel — the
+    // provider never just silently vanishes from
+    // the switcher, and no method is derived for it.
+    let dir = std::env::temp_dir().join(format!("gev-ai-badauth-{}", std::process::id()));
+    let cfg_dir = dir.join(".config").join("gev");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("ai.toml"),
+        "[[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n[[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
+    )
+    .unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let home_env = EnvRestore::set("HOME", dir.as_os_str());
+    let mut m = two_root_model();
+    press(&mut m, KeyCode::Char('a'));
+    drop(home_env);
+    assert!(m.ai.open, "the panel opens");
+    assert_eq!(
+        m.ai.providers.len(),
+        1,
+        "only the valid provider loads: {:?}",
+        m.ai.providers
+    );
+    assert_eq!(m.ai.providers[0].name, "Local");
+    let notices: Vec<String> =
+        m.ai.entries
+            .iter()
+            .filter_map(|e| match e {
+                AiEntry::Notice(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(notices.len(), 1, "one rejection notice: {notices:?}");
+    assert!(
+        notices[0].contains("provider \"Broken\""),
+        "the notice names the rejected provider: {}",
+        notices[0]
+    );
+    assert!(
+        notices[0].contains("unrecognized auth value \"bogus\""),
+        "the notice names the bad value: {}",
+        notices[0]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Tests that point $HOME at a temp directory hold
 /// this lock for their whole body: HOME is
 /// process-global and the test threads run in
@@ -4086,6 +4215,8 @@ fn provider_switch_persists_the_choice_and_loads_its_models() {
         base_url: "http://127.0.0.1:9".to_string(),
         model: "second/model".to_string(),
         api_key_env: String::new(),
+        auth: ai::AuthMethod::None,
+        credential: String::new(),
     });
     m.ai.models_cache
         .push(("second".to_string(), Ok(stub_models())));
@@ -4354,6 +4485,8 @@ fn a6a_prov(name: &str, base_url: &str, model: &str, api_key_env: &str) -> ai::P
         base_url: base_url.to_string(),
         model: model.to_string(),
         api_key_env: api_key_env.to_string(),
+        auth: ai::AuthMethod::derive(api_key_env),
+        credential: String::new(),
     }
 }
 
@@ -4364,6 +4497,8 @@ fn a6a_added(name: &str, base_url: &str, model: &str, api_key_env: &str) -> crat
         base_url: base_url.to_string(),
         model: model.to_string(),
         api_key_env: api_key_env.to_string(),
+        auth: ai::AuthMethod::derive(api_key_env),
+        credential: String::new(),
     }
 }
 
@@ -4554,6 +4689,8 @@ fn a6a_engine_config(
             base_url: added.base_url.clone(),
             model: added.model.clone(),
             api_key_env: added.api_key_env.clone(),
+            auth: added.auth,
+            credential: added.credential.clone(),
         });
     }
     let merged = ai::AiProviders {
@@ -4562,6 +4699,7 @@ fn a6a_engine_config(
         system_prompt_extra: parsed.system_prompt_extra.clone(),
         log_dir: parsed.log_dir.clone(),
         context_policy: parsed.context_policy,
+        auth_errors: parsed.auth_errors.clone(),
     };
     let pick = merged.resolve(state.provider.as_deref(), None);
     merged.resolve(

@@ -41,8 +41,8 @@ use std::time::Instant;
 
 use super::ailog::{AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
 use super::client::{
-    parse_need, request_body_bytes, resolve_key, spawn_request_traced, AiConfig, AiEvent,
-    ChatMessage, Need, Usage,
+    parse_need, request_body_bytes, resolve_key_outcome, spawn_request_traced, AiConfig, AiEvent,
+    ChatMessage, KeyResolution, Need, Usage,
 };
 use super::context::{est_messages_tokens, system_content};
 use super::retrieval::{fetch, HostDocument};
@@ -67,6 +67,19 @@ pub enum Refusal {
     /// The config expects a key its environment
     /// variable does not provide.
     NoKey,
+    /// The config's `stored` method names a
+    /// credential the store does not hold (A6d).
+    CredentialAbsent,
+    /// The credential store could not be reached
+    /// (A6d: in this stage no store exists at all,
+    /// so every `stored` send refuses here — never
+    /// keyless, never by another method).
+    StoreUnavailable,
+    /// The credential store refused access (A6d).
+    StoreDenied,
+    /// The user cancelled the credential store's
+    /// authentication prompt (A6d).
+    StoreCancelled,
     /// The active provider has no model chosen.
     NoModel,
 }
@@ -372,8 +385,29 @@ impl Session {
         };
         // The panel opens even when the active provider
         // is unusable; sending is where that refuses.
-        if cfg.wants_key() && resolve_key(&cfg).is_none() {
-            return SendOutcome::Refused(Refusal::NoKey);
+        // The refusal names the resolution class
+        // (A6d): a missing env credential is not a
+        // store failure, and a stored provider whose
+        // store cannot produce its credential refuses
+        // as the store outcome it is — never as a
+        // keyless send.
+        if cfg.wants_key() {
+            match resolve_key_outcome(&cfg) {
+                KeyResolution::Key(_) => {}
+                KeyResolution::CredentialAbsent => {
+                    return SendOutcome::Refused(Refusal::CredentialAbsent);
+                }
+                KeyResolution::StoreUnavailable => {
+                    return SendOutcome::Refused(Refusal::StoreUnavailable);
+                }
+                KeyResolution::StoreDenied => {
+                    return SendOutcome::Refused(Refusal::StoreDenied);
+                }
+                KeyResolution::StoreCancelled => {
+                    return SendOutcome::Refused(Refusal::StoreCancelled);
+                }
+                _ => return SendOutcome::Refused(Refusal::NoKey),
+            }
         }
         if cfg.model.trim().is_empty() {
             return SendOutcome::Refused(Refusal::NoModel);
@@ -414,7 +448,7 @@ impl Session {
         let Some(cfg) = self.config.clone() else {
             return;
         };
-        let key = resolve_key(&cfg);
+        let key = resolve_key_outcome(&cfg).into_key();
         let mut messages = vec![ChatMessage::system(system_content(&cfg))];
         messages.extend(self.history.iter().cloned());
         // The body is built once, here: the research

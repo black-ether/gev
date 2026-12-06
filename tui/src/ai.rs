@@ -20,9 +20,10 @@
 //!
 //! Design rules (see `docs/tui/AI.md` and
 //! `~/workspace/rrg-ai-design.md`): AI is a guest in the
-//! viewer. The key lives only in the environment variable
-//! the config names — it is read at send time and never
-//! stored, logged, or placed in a prompt. Requests run on
+//! viewer. The key comes only from the source the
+//! provider's auth method names — it is resolved at send
+//! time and never stored in a config struct, logged, or
+//! placed in a prompt. Requests run on
 //! a worker thread and report over a channel; the viewer
 //! never blocks on the network. Nothing here can modify a
 //! file: Phase 1 is explain-only.
@@ -34,12 +35,14 @@ use rrg::model::Section;
 
 use crate::ai_engine::client::{ensure_template_at, load_config_from};
 pub use crate::ai_engine::client::{
-    append_provider_to_config, build_request_body, config_for, list_models,
-    parse_models, parse_need, request_body_bytes, resolve_key,
-    resolve_provider_key, spawn_models, spawn_request, spawn_request_traced,
-    try_append_provider_to_config, AiConfig, AiEvent, AiProviders,
-    AppendAttempt, AppendFailure, AppendOutcome, ChatMessage, ContextPolicy,
-    ModelInfo, Need, Provider, Usage, AI_TEMPLATE, DEFAULT_BASE_URL,
+    append_provider_to_config, build_request_body, config_for, interpret_auth,
+    list_models, parse_models, parse_need, request_body_bytes, resolve_key,
+    resolve_key_outcome, resolve_key_with_store, resolve_provider_key,
+    resolve_provider_key_with_store, spawn_models, spawn_request,
+    spawn_request_traced, try_append_provider_to_config, AiConfig, AiEvent,
+    AiProviders, AppendAttempt, AppendFailure, AppendOutcome, AuthMethod,
+    ChatMessage, ContextPolicy, CredentialStore, KeyResolution, ModelInfo,
+    Need, Provider, StoreError, Usage, AI_TEMPLATE, DEFAULT_BASE_URL,
     DEFAULT_KEY_ENV, DEFAULT_MODEL,
 };
 

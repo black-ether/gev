@@ -8,10 +8,12 @@
 //!
 //! Design rules (see `docs/tui/AI.md` and
 //! `~/workspace/rrg-ai-design.md`): AI is a guest in
-//! the viewer. The key lives only in the environment
-//! variable the config names — it is read at send
-//! time and never stored, logged, or placed in a
-//! prompt. Requests run on a worker thread and report
+//! the viewer. The key comes only from the source
+//! the provider's auth method names (the environment
+//! variable, or — once the gevcard store lands —
+//! the credential store) — it is resolved at send
+//! time and never stored in a config struct, logged,
+//! or placed in a prompt. Requests run on a worker thread and report
 //! over a channel; the caller never blocks on the
 //! network. Nothing here modifies a source file:
 //! the only writes are the config template and the
@@ -92,6 +94,118 @@ impl Default for ContextPolicy {
     }
 }
 
+/// How a provider authenticates (A6d; the plan's
+/// D2/D3): exactly one method per provider, selected
+/// by the `auth` field alone, and resolution consults
+/// exactly that method's source — there is no
+/// fallback chain across methods, in either
+/// direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// The key is read at send time from the
+    /// environment variable named by `api_key_env`.
+    /// Nothing is stored by gev.
+    Env,
+    /// The key lives in the gevcard credential store
+    /// under the stable credential identifier the
+    /// provider's `credential` field names (D7).
+    /// Resolved at send time from the store — which
+    /// does not exist yet in this stage (A6e), so a
+    /// stored provider's sends refuse as unavailable
+    /// rather than ever going out keyless.
+    Stored,
+    /// No key is sent (keyless endpoints: local
+    /// servers, stubs).
+    None,
+}
+
+impl AuthMethod {
+    /// The `ai.toml` spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthMethod::Env => "env",
+            AuthMethod::Stored => "stored",
+            AuthMethod::None => "none",
+        }
+    }
+
+    /// Parse an explicit `auth` value: trimmed and
+    /// case-insensitive, the way `ContextPolicy`
+    /// parses. Anything else is unrecognized — the
+    /// caller rejects it (an explicitly invalid
+    /// value is a configuration error, never a
+    /// silent derivation).
+    fn parse(value: &str) -> Option<AuthMethod> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "env" => Some(AuthMethod::Env),
+            "stored" => Some(AuthMethod::Stored),
+            "none" => Some(AuthMethod::None),
+            _ => None,
+        }
+    }
+
+    /// The legacy derivation (D2's backward-
+    /// compatibility rule): with `auth` absent, the
+    /// method is exactly what today's semantics say
+    /// — a non-empty `api_key_env` means the key
+    /// comes from that variable; empty means no key
+    /// is sent.
+    pub fn derive(api_key_env: &str) -> AuthMethod {
+        if api_key_env.is_empty() {
+            AuthMethod::None
+        } else {
+            AuthMethod::Env
+        }
+    }
+}
+
+impl Default for AuthMethod {
+    /// The built-in default provider's method.
+    fn default() -> Self {
+        AuthMethod::Env
+    }
+}
+
+/// Interpret one provider entry's authentication
+/// fields — the one implementation every parse
+/// path uses (the `ai.toml` list, the v1 flat
+/// shape, and the viewer's state-fallback entries,
+/// whose parser calls this and drops an entry it
+/// rejects, the state file's discipline for
+/// unusable entries).
+///
+/// With `auth` absent (or blank, the file format's
+/// usual absent-spelling for an optional string)
+/// the method is the legacy derivation from
+/// `api_key_env` and always succeeds. An explicit
+/// value must be a recognized method, and `stored`
+/// must name its credential (D7): a stored provider
+/// without a reference is invalid, never silently
+/// keyless. The `Err` is the rejection reason,
+/// worded for the user; the caller records or
+/// drops, but never derives around it.
+pub fn interpret_auth(
+    auth: Option<&str>,
+    api_key_env: &str,
+    credential: Option<&str>,
+) -> Result<(AuthMethod, String), String> {
+    let credential = credential.map(str::trim).unwrap_or_default().to_string();
+    let Some(raw) = auth.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((AuthMethod::derive(api_key_env), credential));
+    };
+    let Some(method) = AuthMethod::parse(raw) else {
+        return Err(format!(
+            "unrecognized auth value {raw:?} — expected \"env\", \"stored\", or \"none\""
+        ));
+    };
+    if method == AuthMethod::Stored && credential.is_empty() {
+        return Err(
+            "auth = \"stored\" requires a credential reference (credential = \"...\")".to_string(),
+        );
+    }
+    Ok((method, credential))
+}
+
 /// One named provider: an OpenAI-shaped endpoint, the
 /// environment variable holding its key, and its
 /// default model. Providers come from `ai.toml`'s
@@ -112,6 +226,19 @@ pub struct Provider {
     /// The environment variable holding the API key.
     /// Empty = no key is sent (keyless local providers).
     pub api_key_env: String,
+    /// The authentication method (A6d): selected by
+    /// the entry's `auth` field, or derived from
+    /// `api_key_env` when the field is absent (the
+    /// legacy rule, so every existing file keeps its
+    /// exact meaning). Consulted by the resolver
+    /// alone — never carries a key value.
+    pub auth: AuthMethod,
+    /// The stable credential identifier a `stored`
+    /// provider references in the gevcard store
+    /// (D7). A reference, never a key value; empty
+    /// for the other methods (and invalid for
+    /// `stored` — the parsers reject it).
+    pub credential: String,
 }
 
 impl Provider {
@@ -123,12 +250,18 @@ impl Provider {
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             api_key_env: DEFAULT_KEY_ENV.to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
         }
     }
 
-    /// Whether this provider expects a key at all.
+    /// Whether this provider expects a key at all:
+    /// the `env` and `stored` methods do; `none`
+    /// is keyless by design (A6d — this replaces
+    /// the `api_key_env`-emptiness test, which is
+    /// now just the derivation's input).
     pub fn wants_key(&self) -> bool {
-        !self.api_key_env.is_empty()
+        matches!(self.auth, AuthMethod::Env | AuthMethod::Stored)
     }
 }
 
@@ -148,6 +281,17 @@ pub struct AiConfig {
     /// The environment variable holding the API key.
     /// Empty = no key is sent (keyless local providers).
     pub api_key_env: String,
+    /// The active provider's authentication method
+    /// (A6d), carried from its definition so the
+    /// resolver dispatches on the method alone.
+    pub auth: AuthMethod,
+    /// The credential reference a `stored` provider
+    /// names (D7) — an identifier, never a key
+    /// value. Key values are never carried in this
+    /// struct: resolution produces them at send
+    /// time and they live only in the worker call
+    /// and the logger's scrub set.
+    pub credential: String,
     /// The user's system-prompt layer, inserted before
     /// the fixed protocol core (see `system_content`).
     pub system_prompt_extra: String,
@@ -163,6 +307,8 @@ impl Default for AiConfig {
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             api_key_env: DEFAULT_KEY_ENV.to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
         }
@@ -178,6 +324,8 @@ struct AiFile {
     base_url: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
+    auth: Option<String>,
+    credential: Option<String>,
     system_prompt_extra: Option<String>,
     context_policy: Option<String>,
     provider: Option<String>,
@@ -195,6 +343,8 @@ struct ProviderFile {
     base_url: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
+    auth: Option<String>,
+    credential: Option<String>,
 }
 
 /// The parsed provider set from one `ai.toml`: the
@@ -214,6 +364,17 @@ pub struct AiProviders {
     /// `context_policy` key (see `ContextPolicy`);
     /// `Folded` when the key is absent or invalid.
     pub context_policy: ContextPolicy,
+    /// Provider entries the parser REJECTED for an
+    /// invalid explicit authentication shape (A6d:
+    /// an unrecognized `auth` value, or `stored`
+    /// without a credential reference), one
+    /// user-worded message each. A rejected entry
+    /// never enters the list — no method is derived
+    /// around an explicit value — and the rejection
+    /// is recorded here so the host can surface it
+    /// (the panel shows these at open) instead of
+    /// the provider silently vanishing.
+    pub auth_errors: Vec<String>,
 }
 
 impl Default for AiProviders {
@@ -224,6 +385,7 @@ impl Default for AiProviders {
             system_prompt_extra: String::new(),
             log_dir: None,
             context_policy: ContextPolicy::default(),
+            auth_errors: Vec::new(),
         }
     }
 }
@@ -238,7 +400,10 @@ impl AiProviders {
     /// a usable name or endpoint are skipped, duplicate
     /// names keep the first, and an empty result falls
     /// back to the built-in default — so a malformed or
-    /// partial file still yields a usable set.
+    /// partial file still yields a usable set. Entries
+    /// with an explicitly invalid authentication shape
+    /// are likewise skipped, but their rejection is
+    /// recorded in `auth_errors` (see `interpret_auth`).
     pub fn from_toml_str(text: &str) -> AiProviders {
         let Ok(file) = toml::from_str::<AiFile>(text) else {
             return AiProviders::default();
@@ -268,9 +433,14 @@ impl AiProviders {
                 .as_deref()
                 .map(ContextPolicy::parse)
                 .unwrap_or_default(),
+            auth_errors: Vec::new(),
         };
         // The v1 flat provider, synthesised from the
         // flat resolution (defaults per missing field).
+        // The flat `auth`/`credential` fields shape
+        // this provider when it is synthesised; on
+        // their own (no endpoint fields at all) they
+        // synthesise nothing.
         if file.base_url.is_some() || file.model.is_some() || file.api_key_env.is_some() {
             let mut flat = AiConfig::default();
             if let Some(v) = file.base_url.filter(|s| !s.trim().is_empty()) {
@@ -287,12 +457,27 @@ impl AiProviders {
             } else {
                 "default"
             };
-            out.list.push(Provider {
-                name: name.to_string(),
-                base_url: flat.base_url,
-                model: flat.model,
-                api_key_env: flat.api_key_env,
-            });
+            match interpret_auth(
+                file.auth.as_deref(),
+                &flat.api_key_env,
+                file.credential.as_deref(),
+            ) {
+                Ok((auth, credential)) => {
+                    flat.auth = auth;
+                    flat.credential = credential;
+                    out.list.push(Provider {
+                        name: name.to_string(),
+                        base_url: flat.base_url,
+                        model: flat.model,
+                        api_key_env: flat.api_key_env,
+                        auth: flat.auth,
+                        credential: flat.credential,
+                    });
+                }
+                Err(reason) => out.auth_errors.push(format!(
+                    "provider \"{name}\": {reason} — the entry was ignored"
+                )),
+            }
         }
         for entry in file.providers.unwrap_or_default() {
             let (Some(name), Some(base_url)) = (
@@ -308,6 +493,30 @@ impl AiProviders {
             if out.list.iter().any(|p| p.name == name) {
                 continue;
             }
+            let api_key_env = entry
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            // An explicitly invalid authentication
+            // shape rejects the entry (A6d): it never
+            // enters the list under a derived method,
+            // and the rejection is recorded for the
+            // host to surface.
+            let (auth, credential) = match interpret_auth(
+                entry.auth.as_deref(),
+                &api_key_env,
+                entry.credential.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    out.auth_errors.push(format!(
+                        "provider \"{name}\": {reason} — the entry was ignored"
+                    ));
+                    continue;
+                }
+            };
             out.list.push(Provider {
                 name: name.to_string(),
                 base_url: base_url.trim_end_matches('/').to_string(),
@@ -317,12 +526,9 @@ impl AiProviders {
                     .map(str::trim)
                     .unwrap_or_default()
                     .to_string(),
-                api_key_env: entry
-                    .api_key_env
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string(),
+                api_key_env,
+                auth,
+                credential,
             });
         }
         if out.list.is_empty() {
@@ -431,6 +637,8 @@ pub fn config_for(
         base_url: provider.base_url.clone(),
         model,
         api_key_env: provider.api_key_env.clone(),
+        auth: provider.auth,
+        credential: provider.credential.clone(),
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
     }
@@ -456,9 +664,10 @@ impl AiConfig {
         rest.split('/').next().unwrap_or(rest).to_string()
     }
 
-    /// Whether this config expects a key at all.
+    /// Whether this config expects a key at all:
+    /// the `env` and `stored` methods do (A6d).
     pub fn wants_key(&self) -> bool {
-        !self.api_key_env.is_empty()
+        matches!(self.auth, AuthMethod::Env | AuthMethod::Stored)
     }
 }
 
@@ -511,20 +720,45 @@ pub const AI_TEMPLATE: &str = r##"# gev AI — provider configuration for the `a
 # provider below —
 # nothing else: no whole file beyond what the view
 # shows, no other files, no config, and never your API
-# key inside a prompt. Keys are read from environment
-# variables (each provider's api_key_env), so they
-# never sit in this file.
+# key inside a prompt. Keys never sit in this file: a
+# provider's key comes from the environment variable it
+# names, or — with auth = "stored" — from gev's
+# credential store (see Providers below).
 #
 # Providers: each [[providers]] entry names an endpoint,
-# the environment variable holding its key, and a default
-# model. In the ask panel, Ctrl+P switches provider and
-# model; the switcher can also add a provider, which gev
-# APPENDS to this file as a new [[providers]] entry (it
-# never rewrites what is already here). Your panel choices
-# — the active provider and a per-provider model override —
-# are remembered in state.toml and beat this file's model
-# until you change them; delete those lines there to fall
-# back to the defaults below.
+# how it authenticates, and a default model. In the ask
+# panel, Ctrl+P switches provider and model; the switcher
+# can also add a provider, which gev APPENDS to this file
+# as a new [[providers]] entry (it never rewrites what is
+# already here). Your panel choices — the active provider
+# and a per-provider model override — are remembered in
+# state.toml and beat this file's model until you change
+# them; delete those lines there to fall back to the
+# defaults below.
+#
+# Authentication: each provider uses exactly one method,
+# chosen by its optional `auth` field:
+#   "env" (the default when api_key_env names a
+#     variable): the key is read at send time from the
+#     environment variable api_key_env names. Set it in
+#     your shell; the key itself never goes in this file.
+#   "none" (the default when api_key_env is empty): no
+#     key is sent — right for keyless local providers.
+#   "stored": the key is held by gev's credential store
+#     (gevcard) under the identifier the entry's
+#     `credential` field names:
+#       auth = "stored"
+#       credential = "openrouter-main"
+#     The store arrives in a later stage — in this build
+#     a "stored" provider cannot send yet: asking with
+#     one refuses with a notice rather than sending
+#     without its key. (When the store lands, its policy
+#     will live in a [gevcard] table in this file.)
+# With no `auth` field, the method is derived from
+# api_key_env exactly as above, so files written before
+# `auth` existed keep their meaning. An unrecognized
+# `auth` value is an error: the entry is ignored and the
+# panel says so — gev never guesses a method.
 
 [[providers]]
 # Shown in the panel's provider switcher.
@@ -535,8 +769,9 @@ name = "OpenRouter"
 base_url = "https://openrouter.ai/api/v1"
 # The environment variable holding your API key, e.g.
 #   export OPENROUTER_API_KEY="sk-or-..."
-# Set it in your shell, not here. An empty value ("")
-# means "send no key" — right for keyless local providers.
+# Set it in your shell, not here. (With auth = "stored"
+# this field is not consulted; with no auth field, an
+# empty value ("") means "send no key".)
 api_key_env = "OPENROUTER_API_KEY"
 # The model to ask. OpenRouter slugs look like
 # "vendor/model"; ":free" variants are free-tier (with
@@ -546,7 +781,8 @@ api_key_env = "OPENROUTER_API_KEY"
 # Ctrl+P in the panel and pick from the live list.
 model = "google/gemma-4-31b-it:free"
 
-# A second provider looks like this (uncomment to use):
+# A keyless local provider looks like this (uncomment
+# to use):
 # [[providers]]
 # name = "Ollama (local)"
 # base_url = "http://localhost:11434/v1"
@@ -623,10 +859,11 @@ enum AppendGate {
     /// verdict only.
     Ineligible,
     /// The file already carries an entry with
-    /// exactly this provider's four fields: a
-    /// previous attempt committed it (its
-    /// durability confirmation may have been the
-    /// only thing that failed). The append is
+    /// exactly this provider's fields (the four
+    /// original fields plus its authentication
+    /// shape): a previous attempt committed it
+    /// (its durability confirmation may have been
+    /// the only thing that failed). The append is
     /// complete at the operation level — nothing
     /// is written again.
     AlreadyPresent,
@@ -745,29 +982,66 @@ fn toml_basic_string(value: &str) -> String {
 }
 
 /// The block an append commits for `provider`:
-/// one `[[providers]]` entry, all four fields,
-/// in the form every append has always written.
+/// one `[[providers]]` entry, in the form every
+/// append has always written — the four original
+/// fields in their order, with the A6d auth lines
+/// present only where the legacy derivation would
+/// lose them: an `auth` line appears when the
+/// method differs from what `api_key_env` alone
+/// derives (so an ordinary env or keyless entry
+/// keeps its exact historical bytes), and a
+/// `credential` line whenever a reference is
+/// named. A `stored` entry therefore always
+/// carries both lines.
 fn provider_block(provider: &Provider) -> String {
-    format!(
-        "\n[[providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\nmodel = {}\n",
+    let mut block = format!(
+        "\n[[providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\n",
         toml_basic_string(&provider.name),
         toml_basic_string(&provider.base_url),
         toml_basic_string(&provider.api_key_env),
-        toml_basic_string(&provider.model),
-    )
+    );
+    if provider.auth != AuthMethod::derive(&provider.api_key_env) {
+        block.push_str(&format!(
+            "auth = {}\n",
+            toml_basic_string(provider.auth.as_str())
+        ));
+    }
+    if !provider.credential.is_empty() {
+        block.push_str(&format!(
+            "credential = {}\n",
+            toml_basic_string(&provider.credential)
+        ));
+    }
+    block.push_str(&format!("model = {}\n", toml_basic_string(&provider.model)));
+    block
 }
 
 /// Whether the parsed file already carries a
-/// `[[providers]]` entry whose four fields are
-/// exactly `provider`'s. A same-name entry with
-/// different fields is NOT this — it appends
-/// (and is shadowed by the first, the A6a
-/// matrix's duplicate-name pin); only the exact
-/// entry makes a re-attempt resolve as already
-/// committed.
+/// `[[providers]]` entry that is exactly
+/// `provider` — all four original fields AND the
+/// authentication shape (A6d's equivalence audit):
+/// the entry's effective method (its `auth` field
+/// when present, else the legacy derivation from
+/// its `api_key_env`) and its credential reference
+/// must also match, so an entry equal on the four
+/// fields but differing in auth is NOT this
+/// provider — it appends (and is shadowed by the
+/// first, the A6a matrix's duplicate-name pin).
+/// Only the exact entry makes a re-attempt
+/// resolve as already committed. An entry whose
+/// `auth` value is unrecognized has no effective
+/// method and never matches.
 fn provider_entry_present(value: &toml::Value, provider: &Provider) -> bool {
     fn field<'a>(entry: &'a toml::Value, key: &str) -> &'a str {
         entry.get(key).and_then(|v| v.as_str()).unwrap_or("")
+    }
+    fn effective_auth(entry: &toml::Value) -> Option<AuthMethod> {
+        let raw = field(entry, "auth");
+        if raw.is_empty() {
+            Some(AuthMethod::derive(field(entry, "api_key_env")))
+        } else {
+            AuthMethod::parse(raw)
+        }
     }
     let Some(entries) = value.get("providers").and_then(|v| v.as_array()) else {
         return false;
@@ -777,6 +1051,8 @@ fn provider_entry_present(value: &toml::Value, provider: &Provider) -> bool {
             && field(entry, "base_url") == provider.base_url
             && field(entry, "api_key_env") == provider.api_key_env
             && field(entry, "model") == provider.model
+            && effective_auth(entry) == Some(provider.auth)
+            && field(entry, "credential") == provider.credential
     })
 }
 
@@ -844,9 +1120,28 @@ fn append_gate(
 /// deadline, and a failure is reported, never
 /// absorbed.
 pub fn try_append_provider_to_config(path: &std::path::Path, provider: &Provider) -> AppendAttempt {
-    use super::persist::{AppendOutcome as PersistAppendOutcome, PersistError};
     let opts = super::persist::TransactOpts::new(Duration::from_secs(2));
-    match super::persist::append_locked(path, &opts, append_gate(provider)) {
+    let result = super::persist::append_locked(path, &opts, append_gate(provider));
+    append_attempt_from_result(result)
+}
+
+/// The mapping from the persistence mechanism's
+/// result to the append's detailed outcome — a
+/// separate function so the mapping itself is
+/// testable by fault injection (A6d): the
+/// post-commit durability arm in particular
+/// cannot be staged through a real directory-
+/// fsync failure on demand, but it can be driven
+/// here directly, which pins that a committed
+/// append is reported as the commit it is.
+fn append_attempt_from_result(
+    result: Result<
+        super::persist::AppendOutcome<AppendGate>,
+        super::persist::PersistError<std::convert::Infallible>,
+    >,
+) -> AppendAttempt {
+    use super::persist::{AppendOutcome as PersistAppendOutcome, PersistError};
+    match result {
         Ok(PersistAppendOutcome::Appended) => AppendAttempt::Appended {
             durability_uncertain: false,
         },
@@ -989,29 +1284,206 @@ pub fn list_models(base_url: &str, key: Option<&str>) -> Result<Vec<ModelInfo>, 
     parse_models(&text)
 }
 
-/// Read the API key from the environment variable the
-/// config names, at send time. `None` when the config
-/// wants no key, or when the variable is unset/empty —
-/// the caller turns the latter into the setup notice.
+/// Why a credential store could not produce a
+/// credential (A6d): the D1 decision record's four
+/// failure classes, distinct by construction — a
+/// *missing* credential and a *broken store* are
+/// different facts and surface differently, never
+/// as one undifferentiated "no key".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    /// No credential exists under the reference.
+    Absent,
+    /// The store itself could not be reached (no
+    /// backend installed, the service is down, the
+    /// store file is unreadable).
+    Unavailable,
+    /// The store refused access (OS denial, a
+    /// locked keyring the user would not unlock).
+    Denied,
+    /// The user cancelled the store's
+    /// authentication prompt.
+    Cancelled,
+}
+
+/// The gevcard credential-store seam (A6d): the
+/// resolver asks a store for the secret named by a
+/// stable credential identifier (D7) and gets back
+/// the value or one of the four failure classes.
+/// NO backend implements this yet — the keyring
+/// and file backends are A6e, behind this trait —
+/// so in this stage a `stored` provider resolves
+/// against no store at all and refuses as
+/// [`StoreError::Unavailable`] rather than ever
+/// sending keyless. The value a store returns
+/// exists only in the resolution outcome: it is
+/// handed to the worker call and the logger's
+/// scrub set, never into a config struct or a
+/// file (see `KeyResolution`).
+pub trait CredentialStore: Send + Sync {
+    /// Resolve the secret stored under the stable
+    /// credential identifier `credential`.
+    fn resolve_credential(&self, credential: &str) -> Result<String, StoreError>;
+}
+
+/// The outcome of resolving one provider's key
+/// (A6d): the resolver's dispatch on the auth
+/// method (D3 — exactly one source is consulted,
+/// never a chain). The classes keep the facts the
+/// refusal surfaces and the setup notices must
+/// distinguish: keyless-by-design is not a missing
+/// credential, and a store failure is not an
+/// absent credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyResolution {
+    /// A key value was resolved. This variant is
+    /// the only place a secret value exists in the
+    /// resolution surface.
+    Key(String),
+    /// The method is `none`: no key is sent, by
+    /// design.
+    NoKey,
+    /// The `env` method's variable is unset or
+    /// empty: the credential the config expects is
+    /// absent.
+    Missing,
+    /// The `stored` method's reference names no
+    /// credential in the store (including a store
+    /// that answered with an empty value).
+    CredentialAbsent,
+    /// The credential store could not be reached
+    /// — in this stage, always: no store exists
+    /// yet (A6e).
+    StoreUnavailable,
+    /// The credential store refused access.
+    StoreDenied,
+    /// The user cancelled the store's
+    /// authentication prompt.
+    StoreCancelled,
+}
+
+impl KeyResolution {
+    /// The resolved key value, when there is one.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            KeyResolution::Key(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The resolved key value, owned.
+    pub fn into_key(self) -> Option<String> {
+        match self {
+            KeyResolution::Key(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// The one dispatch (D3): consult exactly the
+/// source the method names. `env` reads the named
+/// variable at call time, as it always has; `none`
+/// never consults anything; `stored` asks the
+/// store for the referenced credential — and with
+/// no store installed (this stage) reports the
+/// store unavailable, so a stored provider's send
+/// refuses explicitly instead of going out keyless
+/// or borrowing the env variable its definition
+/// happens to also carry.
+fn resolve_method(
+    auth: AuthMethod,
+    api_key_env: &str,
+    credential: &str,
+    store: Option<&dyn CredentialStore>,
+) -> KeyResolution {
+    match auth {
+        AuthMethod::None => KeyResolution::NoKey,
+        AuthMethod::Env => match std::env::var(api_key_env) {
+            Ok(value) => {
+                let value = value.trim().to_string();
+                if value.is_empty() {
+                    KeyResolution::Missing
+                } else {
+                    KeyResolution::Key(value)
+                }
+            }
+            Err(_) => KeyResolution::Missing,
+        },
+        AuthMethod::Stored => {
+            let Some(store) = store else {
+                return KeyResolution::StoreUnavailable;
+            };
+            match store.resolve_credential(credential) {
+                Ok(value) => {
+                    let value = value.trim().to_string();
+                    if value.is_empty() {
+                        KeyResolution::CredentialAbsent
+                    } else {
+                        KeyResolution::Key(value)
+                    }
+                }
+                Err(StoreError::Absent) => KeyResolution::CredentialAbsent,
+                Err(StoreError::Unavailable) => KeyResolution::StoreUnavailable,
+                Err(StoreError::Denied) => KeyResolution::StoreDenied,
+                Err(StoreError::Cancelled) => KeyResolution::StoreCancelled,
+            }
+        }
+    }
+}
+
+/// Resolve a config's key against an optional
+/// credential store (A6d): the full outcome, for
+/// callers that must tell the classes apart (the
+/// Session's refusal dispatch). Hosts pass the
+/// store they have installed; in this stage no
+/// host has one, so `stored` resolves
+/// `StoreUnavailable` (see `resolve_key_outcome`).
+pub fn resolve_key_with_store(
+    cfg: &AiConfig,
+    store: Option<&dyn CredentialStore>,
+) -> KeyResolution {
+    resolve_method(cfg.auth, &cfg.api_key_env, &cfg.credential, store)
+}
+
+/// Resolve a provider's key against an optional
+/// credential store (A6d): `resolve_key_with_store`
+/// for a bare provider (the model-list fetch
+/// resolves the key before any config exists).
+pub fn resolve_provider_key_with_store(
+    provider: &Provider,
+    store: Option<&dyn CredentialStore>,
+) -> KeyResolution {
+    resolve_method(
+        provider.auth,
+        &provider.api_key_env,
+        &provider.credential,
+        store,
+    )
+}
+
+/// Resolve a config's key in this stage's world,
+/// where no credential store exists yet (A6e
+/// installs one): the full outcome of
+/// `resolve_key_with_store` with no store.
+pub fn resolve_key_outcome(cfg: &AiConfig) -> KeyResolution {
+    resolve_key_with_store(cfg, None)
+}
+
+/// Read the API key the config's method provides,
+/// at send time. `None` whenever resolution yields
+/// no key — the config wants none, the env variable
+/// is unset/empty, or a `stored` credential cannot
+/// be resolved (in this stage: no store exists).
+/// Callers that must tell those apart use
+/// `resolve_key_outcome`.
 pub fn resolve_key(cfg: &AiConfig) -> Option<String> {
-    resolve_provider_key(&Provider {
-        name: cfg.provider_name.clone(),
-        base_url: cfg.base_url.clone(),
-        model: cfg.model.clone(),
-        api_key_env: cfg.api_key_env.clone(),
-    })
+    resolve_key_outcome(cfg).into_key()
 }
 
 /// `resolve_key` for a bare provider (the model-list
 /// fetch resolves the key before any config exists).
 pub fn resolve_provider_key(provider: &Provider) -> Option<String> {
-    if !provider.wants_key() {
-        return None;
-    }
-    std::env::var(&provider.api_key_env)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    resolve_provider_key_with_store(provider, None).into_key()
 }
 
 /// One chat message in the API conversation.
@@ -1749,6 +2221,8 @@ name = "NoEndpoint"
             base_url: "http://localhost:11434/v1".to_string(),
             model: String::new(),
             api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
         };
         assert_eq!(append_provider_to_config(&path, &new), AppendOutcome::Appended);
         let after = std::fs::read_to_string(&path).unwrap();
@@ -1809,6 +2283,8 @@ name = "NoEndpoint"
             base_url: base_url.to_string(),
             model: String::new(),
             api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
         }
     }
 
@@ -2522,6 +2998,8 @@ name = "NoEndpoint"
             base_url: "https://char.example/v1".to_string(),
             model: "m".to_string(),
             api_key_env: VAR.to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
         };
         assert_eq!(resolve_provider_key(&provider), None, "unset");
         std::env::set_var(VAR, "");
@@ -2551,6 +3029,485 @@ name = "NoEndpoint"
         std::env::set_var(VAR, "sk-cfg");
         assert_eq!(resolve_key(&cfg), Some("sk-cfg".to_string()));
         std::env::remove_var(VAR);
+    }
+
+    // ---- A6d: the auth-method schema and resolver ----
+
+    #[test]
+    fn a6d_explicit_auth_values_parse() {
+        // All three explicit methods parse onto the
+        // provider; `auth` absent derives from
+        // api_key_env exactly as before A6d.
+        let p = AiProviders::from_toml_str(concat!(
+            "[[providers]]\nname = \"E\"\nbase_url = \"https://e.example/v1\"\napi_key_env = \"\"\nauth = \"env\"\n",
+            "[[providers]]\nname = \"N\"\nbase_url = \"https://n.example/v1\"\napi_key_env = \"SOME_KEY\"\nauth = \"none\"\n",
+            "[[providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"stored\"\ncredential = \"s-main\"\n",
+            "[[providers]]\nname = \"D\"\nbase_url = \"https://d.example/v1\"\napi_key_env = \"D_KEY\"\n",
+            "[[providers]]\nname = \"K\"\nbase_url = \"https://k.example/v1\"\n",
+        ));
+        assert!(p.auth_errors.is_empty(), "{:?}", p.auth_errors);
+        let by_name = |n: &str| p.provider_named(n).unwrap();
+        assert_eq!(by_name("E").auth, AuthMethod::Env);
+        assert!(
+            by_name("E").wants_key(),
+            "explicit env expects a key even with an empty variable name"
+        );
+        assert_eq!(by_name("N").auth, AuthMethod::None);
+        assert!(
+            !by_name("N").wants_key(),
+            "explicit none is keyless even with a variable named"
+        );
+        assert_eq!(by_name("S").auth, AuthMethod::Stored);
+        assert_eq!(by_name("S").credential, "s-main");
+        assert!(by_name("S").wants_key());
+        assert_eq!(
+            by_name("D").auth,
+            AuthMethod::Env,
+            "absent auth derives env"
+        );
+        assert_eq!(
+            by_name("K").auth,
+            AuthMethod::None,
+            "absent auth + empty env derives none"
+        );
+        // A blank auth value is the absent spelling.
+        let p = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"B\"\nbase_url = \"https://b.example/v1\"\napi_key_env = \"B_KEY\"\nauth = \"\"\n",
+        );
+        assert_eq!(p.provider_named("B").unwrap().auth, AuthMethod::Env);
+        assert!(p.auth_errors.is_empty());
+        // Values are case-insensitive, like the
+        // context policy's.
+        let p = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"C\"\nbase_url = \"https://c.example/v1\"\nauth = \"ENV\"\napi_key_env = \"C_KEY\"\n",
+        );
+        assert_eq!(p.provider_named("C").unwrap().auth, AuthMethod::Env);
+        // The v1 flat shape carries the fields too.
+        let cfg = AiConfig::from_toml_str(
+            "base_url = \"https://f.example/v1\"\nauth = \"stored\"\ncredential = \"f-main\"\n",
+        );
+        assert_eq!(cfg.auth, AuthMethod::Stored);
+        assert_eq!(cfg.credential, "f-main");
+    }
+
+    #[test]
+    fn a6d_invalid_auth_shapes_are_rejected_and_recorded() {
+        // An unrecognized explicit value: the entry
+        // is rejected — never derived around — and
+        // the rejection is recorded; the other
+        // entries load normally.
+        let p = AiProviders::from_toml_str(concat!(
+            "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\n",
+            "[[providers]]\nname = \"Fine\"\nbase_url = \"https://f.example/v1\"\n",
+        ));
+        assert_eq!(p.list.len(), 1);
+        assert_eq!(p.list[0].name, "Fine");
+        assert_eq!(p.auth_errors.len(), 1, "{:?}", p.auth_errors);
+        assert!(
+            p.auth_errors[0].contains("\"Broken\""),
+            "{}",
+            p.auth_errors[0]
+        );
+        assert!(
+            p.auth_errors[0].contains("\"bogus\""),
+            "{}",
+            p.auth_errors[0]
+        );
+        // `stored` without a credential reference —
+        // absent, empty, or blank — is invalid the
+        // same way: never silently keyless.
+        for text in [
+            "[[providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"stored\"\n",
+            "[[providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"stored\"\ncredential = \"\"\n",
+            "[[providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"stored\"\ncredential = \"  \"\n",
+        ] {
+            let p = AiProviders::from_toml_str(text);
+            assert_eq!(p.auth_errors.len(), 1, "{text}");
+            assert!(
+                p.auth_errors[0].contains("credential"),
+                "{}",
+                p.auth_errors[0]
+            );
+            // The rejected entry leaves the list to
+            // the built-in default — the loader's
+            // empty-list discipline, with the error
+            // recorded above it.
+            assert_eq!(p.list, vec![Provider::default_openrouter()]);
+        }
+        // The flat shape rejects the same way, and
+        // its rejection does not take the list down.
+        let p = AiProviders::from_toml_str(concat!(
+            "base_url = \"https://f.example/v1\"\nauth = \"nope\"\n",
+            "[[providers]]\nname = \"Fine\"\nbase_url = \"https://f.example/v1\"\n",
+        ));
+        assert_eq!(p.list.len(), 1);
+        assert_eq!(p.list[0].name, "Fine");
+        assert_eq!(p.auth_errors.len(), 1);
+    }
+
+    #[test]
+    fn a6d_resolution_dispatches_on_the_method_alone() {
+        const VAR: &str = "GEV_A6D_DISPATCH_KEY";
+        let _var = VarRestore::capture(VAR);
+        std::env::set_var(VAR, "sk-env-value");
+        let stored_cfg = AiConfig::from_toml_str(
+            "base_url = \"https://s.example/v1\"\napi_key_env = \"GEV_A6D_DISPATCH_KEY\"\nauth = \"stored\"\ncredential = \"s-main\"\n",
+        );
+        // Stored never consults the env variable its
+        // definition also names, and with no store
+        // installed it refuses as unavailable —
+        // never keyless, never by another method.
+        assert_eq!(
+            resolve_key_outcome(&stored_cfg),
+            KeyResolution::StoreUnavailable
+        );
+        assert_eq!(resolve_key(&stored_cfg), None);
+        // None never consults anything either.
+        let none_cfg = AiConfig::from_toml_str(
+            "base_url = \"https://n.example/v1\"\napi_key_env = \"GEV_A6D_DISPATCH_KEY\"\nauth = \"none\"\n",
+        );
+        assert_eq!(resolve_key_outcome(&none_cfg), KeyResolution::NoKey);
+        assert_eq!(resolve_key(&none_cfg), None);
+        // Env reads the variable, as always; an
+        // unset variable is the Missing class, not
+        // NoKey.
+        let env_cfg = AiConfig::from_toml_str(
+            "base_url = \"https://e.example/v1\"\napi_key_env = \"GEV_A6D_DISPATCH_KEY\"\n",
+        );
+        assert_eq!(
+            resolve_key_outcome(&env_cfg),
+            KeyResolution::Key("sk-env-value".to_string())
+        );
+        std::env::remove_var(VAR);
+        assert_eq!(resolve_key_outcome(&env_cfg), KeyResolution::Missing);
+        // Explicit env with an empty variable name
+        // still expects a key (and finds none).
+        let cfg = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"E\"\nbase_url = \"https://e.example/v1\"\napi_key_env = \"\"\nauth = \"env\"\n",
+        )
+        .resolve(None, None);
+        assert_eq!(resolve_key_outcome(&cfg), KeyResolution::Missing);
+    }
+
+    #[test]
+    fn a6d_store_dispatch_maps_every_failure_class() {
+        use std::sync::Mutex;
+        struct FakeStore {
+            answer: Result<String, StoreError>,
+            asked: Mutex<Option<String>>,
+        }
+        impl CredentialStore for FakeStore {
+            fn resolve_credential(&self, credential: &str) -> Result<String, StoreError> {
+                *self.asked.lock().unwrap() = Some(credential.to_string());
+                self.answer.clone()
+            }
+        }
+        let cfg = AiConfig::from_toml_str(
+            "base_url = \"https://s.example/v1\"\nauth = \"stored\"\ncredential = \"s-main\"\n",
+        );
+        let run = |answer: Result<String, StoreError>| {
+            let store = FakeStore {
+                answer,
+                asked: Mutex::new(None),
+            };
+            let outcome = resolve_key_with_store(&cfg, Some(&store));
+            assert_eq!(
+                store.asked.lock().unwrap().as_deref(),
+                Some("s-main"),
+                "the store is asked for exactly the referenced credential"
+            );
+            outcome
+        };
+        assert_eq!(
+            run(Ok("  sk-live  ".to_string())),
+            KeyResolution::Key("sk-live".to_string()),
+            "a store value is trimmed like an env value"
+        );
+        assert_eq!(
+            run(Ok(String::new())),
+            KeyResolution::CredentialAbsent,
+            "an empty store value is no credential"
+        );
+        assert_eq!(
+            run(Err(StoreError::Absent)),
+            KeyResolution::CredentialAbsent
+        );
+        assert_eq!(
+            run(Err(StoreError::Unavailable)),
+            KeyResolution::StoreUnavailable
+        );
+        assert_eq!(run(Err(StoreError::Denied)), KeyResolution::StoreDenied);
+        assert_eq!(
+            run(Err(StoreError::Cancelled)),
+            KeyResolution::StoreCancelled
+        );
+        // A store is never consulted for the other
+        // methods: a panicking store proves it.
+        struct PanicStore;
+        impl CredentialStore for PanicStore {
+            fn resolve_credential(&self, _: &str) -> Result<String, StoreError> {
+                panic!("the store must not be consulted");
+            }
+        }
+        let none_cfg =
+            AiConfig::from_toml_str("base_url = \"https://n.example/v1\"\napi_key_env = \"\"\n");
+        assert_eq!(
+            resolve_key_with_store(&none_cfg, Some(&PanicStore)),
+            KeyResolution::NoKey
+        );
+    }
+
+    #[test]
+    fn a6d_auth_fields_survive_resolution_and_merge() {
+        let p = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"stored\"\ncredential = \"s-main\"\nmodel = \"s/1\"\n",
+        );
+        let cfg = p.resolve(None, None);
+        assert_eq!(cfg.auth, AuthMethod::Stored);
+        assert_eq!(cfg.credential, "s-main");
+        // The shared assembly carries them too.
+        let cfg = config_for(&p.list[0], Some("other/model"), "", ContextPolicy::View);
+        assert_eq!(cfg.auth, AuthMethod::Stored);
+        assert_eq!(cfg.credential, "s-main");
+        // Through the fallback merge, untouched.
+        let fallback = Provider {
+            name: "F".to_string(),
+            base_url: "https://f.example/v1".to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+            auth: AuthMethod::Stored,
+            credential: "f-main".to_string(),
+        };
+        let merged = p.merged_with_fallbacks(&[fallback]);
+        let f = merged.provider_named("F").unwrap();
+        assert_eq!(f.auth, AuthMethod::Stored);
+        assert_eq!(f.credential, "f-main");
+        // And a rejection recorded on the file set
+        // rides the merge to the host.
+        let p = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"B\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\n",
+        );
+        assert_eq!(p.merged_with_fallbacks(&[]).auth_errors.len(), 1);
+    }
+
+    #[test]
+    fn a6d_append_writes_auth_lines_only_where_derivation_would_lose_them() {
+        // An ordinary env provider's block is byte-
+        // identical to the pre-A6d shape.
+        let dir = a6a_append_dir("a6d-block-env");
+        let path = dir.join("ai.toml");
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        std::fs::write(&path, original).unwrap();
+        let env_provider = Provider {
+            name: "Two".to_string(),
+            base_url: "https://two.example/v1".to_string(),
+            model: "m2".to_string(),
+            api_key_env: "TWO_KEY".to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
+        };
+        assert_eq!(
+            append_provider_to_config(&path, &env_provider),
+            AppendOutcome::Appended
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "{original}\n[[providers]]\nname = \"Two\"\nbase_url = \"https://two.example/v1\"\napi_key_env = \"TWO_KEY\"\nmodel = \"m2\"\n"
+            )
+        );
+        // A stored provider's block carries both
+        // auth lines, between api_key_env and model.
+        let dir = a6a_append_dir("a6d-block-stored");
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, original).unwrap();
+        let stored_provider = Provider {
+            name: "Vault".to_string(),
+            base_url: "https://vault.example/v1".to_string(),
+            model: "v1".to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::Stored,
+            credential: "vault-main".to_string(),
+        };
+        assert_eq!(
+            append_provider_to_config(&path, &stored_provider),
+            AppendOutcome::Appended
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "{original}\n[[providers]]\nname = \"Vault\"\nbase_url = \"https://vault.example/v1\"\napi_key_env = \"\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v1\"\n"
+            )
+        );
+        // The appended stored entry parses back to
+        // the same provider — the block round-trips.
+        let parsed = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(parsed.provider_named("Vault"), Some(&stored_provider));
+        // An explicit method that contradicts the
+        // derivation (none, with a variable named)
+        // is written too.
+        let dir = a6a_append_dir("a6d-block-none");
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, original).unwrap();
+        let none_provider = Provider {
+            name: "Quiet".to_string(),
+            base_url: "https://quiet.example/v1".to_string(),
+            model: String::new(),
+            api_key_env: "QUIET_KEY".to_string(),
+            auth: AuthMethod::None,
+            credential: String::new(),
+        };
+        assert_eq!(
+            append_provider_to_config(&path, &none_provider),
+            AppendOutcome::Appended
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("auth = \"none\"\n"), "{text}");
+        let parsed = AiProviders::from_toml_str(&text);
+        assert_eq!(parsed.provider_named("Quiet"), Some(&none_provider));
+    }
+
+    #[test]
+    fn a6d_append_presence_check_counts_the_auth_fields() {
+        // The A6c-3 equivalence, audited for the
+        // expanded schema: the auth shape is part
+        // of provider identity for the already-
+        // committed check.
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        let stored = Provider {
+            name: "Vault".to_string(),
+            base_url: "https://vault.example/v1".to_string(),
+            model: "v1".to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::Stored,
+            credential: "vault-main".to_string(),
+        };
+        // A committed stored append resolves as
+        // already committed on retry.
+        let dir = a6a_append_dir("a6d-present-stored");
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, original).unwrap();
+        assert!(matches!(
+            try_append_provider_to_config(&path, &stored),
+            AppendAttempt::Appended { .. }
+        ));
+        let after_first = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            try_append_provider_to_config(&path, &stored),
+            AppendAttempt::AlreadyCommitted
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), after_first);
+        // Same four fields, a DIFFERENT credential:
+        // not the same entry — it appends.
+        let other = Provider {
+            credential: "vault-other".to_string(),
+            ..stored.clone()
+        };
+        assert!(matches!(
+            try_append_provider_to_config(&path, &other),
+            AppendAttempt::Appended { .. }
+        ));
+        // A legacy entry (no auth lines) matches a
+        // provider whose method is the derivation
+        // from the same fields.
+        let dir = a6a_append_dir("a6d-present-legacy");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "[[providers]]\nname = \"Leg\"\nbase_url = \"https://leg.example/v1\"\napi_key_env = \"LEG_KEY\"\nmodel = \"l1\"\n",
+        )
+        .unwrap();
+        let legacy = Provider {
+            name: "Leg".to_string(),
+            base_url: "https://leg.example/v1".to_string(),
+            model: "l1".to_string(),
+            api_key_env: "LEG_KEY".to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
+        };
+        assert!(matches!(
+            try_append_provider_to_config(&path, &legacy),
+            AppendAttempt::AlreadyCommitted
+        ));
+        // The same entry with the method spelled
+        // out explicitly matches the derived one.
+        let dir = a6a_append_dir("a6d-present-explicit");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "[[providers]]\nname = \"Leg\"\nbase_url = \"https://leg.example/v1\"\napi_key_env = \"LEG_KEY\"\nauth = \"env\"\nmodel = \"l1\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            try_append_provider_to_config(&path, &legacy),
+            AppendAttempt::AlreadyCommitted
+        ));
+        // But an entry whose explicit method
+        // DIFFERS (none, over the same four fields)
+        // is a different provider: it appends.
+        let dir = a6a_append_dir("a6d-present-differs");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "[[providers]]\nname = \"Leg\"\nbase_url = \"https://leg.example/v1\"\napi_key_env = \"LEG_KEY\"\nauth = \"none\"\nmodel = \"l1\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            try_append_provider_to_config(&path, &legacy),
+            AppendAttempt::Appended { .. }
+        ));
+    }
+
+    #[test]
+    fn a6d_append_outcome_mapping_by_fault_injection() {
+        // The A6c-3 outcome mapping, driven
+        // synthetically (A6d safeguard): the
+        // post-commit durability arm cannot be
+        // staged through a real directory-fsync
+        // failure on demand, so it is injected at
+        // the mapping seam and pinned here.
+        use super::super::persist::{AppendOutcome as PersistAppend, PersistError};
+        let io = || std::io::Error::new(std::io::ErrorKind::Other, "synthetic");
+        assert!(matches!(
+            append_attempt_from_result(Err(PersistError::PostCommitDurability(io()))),
+            AppendAttempt::Appended {
+                durability_uncertain: true
+            }
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Ok(PersistAppend::Appended)),
+            AppendAttempt::Appended {
+                durability_uncertain: false
+            }
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Ok(PersistAppend::Refused(AppendGate::AlreadyPresent))),
+            AppendAttempt::AlreadyCommitted
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Ok(PersistAppend::Refused(AppendGate::Ineligible))),
+            AppendAttempt::Ineligible
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Err(PersistError::MalformedContent)),
+            AppendAttempt::Ineligible
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Err(PersistError::LockContended)),
+            AppendAttempt::Failed(AppendFailure::LockContended)
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Err(PersistError::LockUnavailable(io()))),
+            AppendAttempt::Failed(AppendFailure::LockUnavailable(_))
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Err(PersistError::ReadFailed(io()))),
+            AppendAttempt::Failed(AppendFailure::ReadFailed(_))
+        ));
+        assert!(matches!(
+            append_attempt_from_result(Err(PersistError::PreCommit(io()))),
+            AppendAttempt::Failed(AppendFailure::PreCommit(_))
+        ));
     }
 
     #[test]

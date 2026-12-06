@@ -66,6 +66,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::ai_engine::client::{interpret_auth, AuthMethod};
 use crate::ai_engine::persist::{self, PersistError, TransactOpts, TransactOutcome};
 use crate::theme::{self, PresetId};
 
@@ -95,14 +96,20 @@ pub struct PersistedState {
 
 /// A provider the user added from the AI panel that
 /// could not be appended to `ai.toml` (or has not been
-/// yet): the same four fields an `ai.toml`
-/// `[[providers]]` entry carries.
+/// yet): the same fields an `ai.toml` `[[providers]]`
+/// entry carries — the four originals plus, since
+/// A6d, the authentication method and the credential
+/// reference, so a fallback definition is the same
+/// definition whichever file holds it. References
+/// and env names only: a key itself is never state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AddedProvider {
     pub name: String,
     pub base_url: String,
     pub model: String,
     pub api_key_env: String,
+    pub auth: AuthMethod,
+    pub credential: String,
 }
 
 /// The AI slice of the state file: the active provider
@@ -227,8 +234,16 @@ fn parse_ai_models(value: Option<&toml::Value>) -> Vec<(String, String)> {
 }
 
 /// The `[[ai_providers]]` array: entries with a usable
-/// name and endpoint only; the other two fields default
-/// to empty (unchosen model, keyless).
+/// name and endpoint only; the other fields default to
+/// empty (unchosen model, keyless). The authentication
+/// fields are interpreted by the engine's one
+/// implementation (`interpret_auth`, A6d): an entry
+/// whose explicit auth shape is invalid is dropped —
+/// this file's established discipline for unusable
+/// entries, and the strict posture (a stored entry
+/// without its credential reference is never carried
+/// as keyless). Entries written before A6d carry no
+/// auth fields and derive exactly as they always did.
 fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
     let Some(entries) = value.and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -245,16 +260,28 @@ fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
                     .unwrap_or_default()
                     .to_string()
             };
+            let opt_field = |key: &str| {
+                table
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
             let name = field("name");
             let base_url = field("base_url");
             if name.is_empty() || base_url.is_empty() {
                 return None;
             }
+            let api_key_env = field("api_key_env");
+            let (auth, credential) =
+                interpret_auth(opt_field("auth"), &api_key_env, opt_field("credential")).ok()?;
             Some(AddedProvider {
                 name,
                 base_url,
                 model: field("model"),
-                api_key_env: field("api_key_env"),
+                api_key_env,
+                auth,
+                credential,
             })
         })
         .collect()
@@ -524,11 +551,31 @@ fn render(state: &PersistedState, file: &ParsedFile) -> String {
         }
     }
     for provider in &ai.providers {
+        // The auth lines follow the append block's
+        // rule (A6d): present only where the legacy
+        // derivation from `api_key_env` would lose
+        // them, so an ordinary env or keyless entry
+        // keeps the exact bytes it has always had,
+        // and a stored entry carries both lines.
+        let mut auth_lines = String::new();
+        if provider.auth != AuthMethod::derive(&provider.api_key_env) {
+            auth_lines.push_str(&format!(
+                "auth = {}\n",
+                basic_string(provider.auth.as_str())
+            ));
+        }
+        if !provider.credential.is_empty() {
+            auth_lines.push_str(&format!(
+                "credential = {}\n",
+                basic_string(&provider.credential)
+            ));
+        }
         text.push_str(&format!(
-            "\n[[ai_providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\nmodel = {}\n",
+            "\n[[ai_providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\n{}model = {}\n",
             basic_string(&provider.name),
             basic_string(&provider.base_url),
             basic_string(&provider.api_key_env),
+            auth_lines,
             basic_string(&provider.model),
         ));
     }
@@ -913,6 +960,8 @@ mod tests {
             base_url: "http://localhost:11434/v1".to_string(),
             model: String::new(),
             api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
         });
         write_state(&path, PresetId::Bare, true, false, &ai);
         // The §9.2 byte-equivalence fixture for a
@@ -931,6 +980,55 @@ mod tests {
             "the slice round-trips (models canonicalised sorted)"
         );
         assert_eq!(back.ai.model_for("Local"), Some("llama3.2"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6d_fallback_auth_fields_round_trip_and_reject() {
+        // A6d field survival at the state boundary:
+        // a stored fallback definition writes its
+        // auth lines (the append block's rule) and
+        // parses back to the identical definition.
+        let (dir, path) = temp_state_dir("a6d-auth");
+        let mut ai = AiSlice {
+            provider: Some("Vault".to_string()),
+            ..AiSlice::default()
+        };
+        ai.providers.push(AddedProvider {
+            name: "Vault".to_string(),
+            base_url: "https://vault.example/v1".to_string(),
+            model: "v1".to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::Stored,
+            credential: "vault-main".to_string(),
+        });
+        write_state(&path, PresetId::Default, false, false, &ai);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("auth = \"stored\"\ncredential = \"vault-main\"\n"),
+            "the stored entry carries both auth lines:\n{text}"
+        );
+        assert_eq!(load_from_path(&path).ai, ai, "the definition round-trips");
+        // A legacy entry (no auth lines, a named
+        // variable) parses with the derived method.
+        let state = parse(
+            "[[ai_providers]]\nname = \"Leg\"\nbase_url = \"https://leg.example/v1\"\napi_key_env = \"LEG_KEY\"\n",
+        );
+        assert_eq!(state.ai.providers.len(), 1);
+        assert_eq!(state.ai.providers[0].auth, AuthMethod::Env);
+        // An explicitly invalid auth shape is
+        // dropped at parse — never carried as a
+        // keyless entry (the strict posture).
+        for text in [
+            "[[ai_providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"stored\"\n",
+            "[[ai_providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"bogus\"\napi_key_env = \"S_KEY\"\n",
+        ] {
+            let state = parse(text);
+            assert!(
+                state.ai.providers.is_empty(),
+                "the invalid entry drops: {text}"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -960,6 +1058,8 @@ mod tests {
             base_url: "http://localhost:11434/v1".to_string(),
             model: String::new(),
             api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
         });
         write_state(&path, PresetId::Matrix, true, true, &ai);
         let mut expected_ai = ai.clone();
@@ -1022,6 +1122,8 @@ mod tests {
             base_url: "http://localhost:11434/v1".to_string(),
             model: "m\"odel".to_string(),
             api_key_env: "KEY\\ENV".to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
         });
         write_state(&path, PresetId::Default, false, false, &ai);
         let back = load_from_path(&path);

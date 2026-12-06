@@ -213,17 +213,35 @@ fn fmt_ctx(n: u64) -> String {
     }
 }
 
+/// How a config's missing key gets fixed, worded for
+/// its auth method (A6d): the `env` method names the
+/// variable to set — the historical wording, kept
+/// byte-identical — while a `stored` provider is never
+/// told to set an env var: it names the credential
+/// reference and the store's absence (no credential
+/// store exists in this build yet; A6e).
+fn key_setup_hint(cfg: &ai::AiConfig) -> String {
+    match cfg.auth {
+        ai::AuthMethod::Stored => format!(
+            "its stored credential ({}) can't be read — the gevcard credential store isn't available in this build yet",
+            cfg.credential
+        ),
+        _ => format!("set {} in your shell", cfg.api_key_env),
+    }
+}
+
 /// The key-setup notice text for a config whose key
-/// env var is unset: names the variable and the config
-/// file, exactly as the Phase-1 status-line refusal
-/// did — it now lives inside the panel.
+/// is missing: names the fix and the config file,
+/// exactly as the Phase-1 status-line refusal did —
+/// it now lives inside the panel.
 fn ai_setup_notice(cfg: &ai::AiConfig) -> String {
     let path = ai::ai_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "~/.config/gev/ai.toml".to_string());
     format!(
-        "AI isn't set up for {}: set {} in your shell (config: {path}) — or press Ctrl+P to switch provider",
-        cfg.provider_name, cfg.api_key_env
+        "AI isn't set up for {}: {} (config: {path}) — or press Ctrl+P to switch provider",
+        cfg.provider_name,
+        key_setup_hint(cfg)
     )
 }
 
@@ -290,6 +308,8 @@ impl Model {
                 base_url: added.base_url.clone(),
                 model: added.model.clone(),
                 api_key_env: added.api_key_env.clone(),
+                auth: added.auth,
+                credential: added.credential.clone(),
             })
             .collect();
         let merged = parsed.merged_with_fallbacks(&fallbacks);
@@ -361,6 +381,14 @@ impl Model {
             let dir = log.session_dir().display().to_string();
             self.ai_notice(format!("research logging on → {dir}"));
         }
+        // Provider entries the loader rejected for an
+        // invalid authentication shape (A6d) are
+        // surfaced, one notice each: a rejected
+        // provider must never just be silently absent
+        // from the switcher.
+        for error in &merged.auth_errors {
+            self.ai_notice(format!("ai.toml: {error}"));
+        }
         // The panel always opens — a missing key is a
         // notice inside it (and sends refuse), never a
         // locked door: the provider switcher must stay
@@ -430,6 +458,7 @@ impl Model {
             "base_url": cfg.base_url,
             "model": cfg.model,
             "api_key_env": cfg.api_key_env,
+            "auth": cfg.auth.as_str(),
             "key_present": ai::resolve_key(&cfg).is_some(),
             "system_prompt_extra": cfg.system_prompt_extra,
             "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
@@ -1167,8 +1196,9 @@ impl Model {
         }
         if cfg.wants_key() && ai::resolve_key(cfg).is_none() {
             return format!(
-                "{} · key not set — set {} in your shell, or Ctrl+P to switch provider",
-                cfg.provider_name, cfg.api_key_env
+                "{} · key not set — {}, or Ctrl+P to switch provider",
+                cfg.provider_name,
+                key_setup_hint(cfg)
             );
         }
         if cfg.model.trim().is_empty() {
@@ -1318,6 +1348,37 @@ impl Model {
             ai::SendOutcome::CapWarning { .. } => {}
             ai::SendOutcome::Refused(ai::Refusal::NoKey) => {
                 self.ai_notice(ai_setup_notice(&cfg));
+            }
+            // The stored method's refusals (A6d): the
+            // send never goes out keyless and never
+            // borrows another method — each store
+            // outcome gets its own wording. In this
+            // build only StoreUnavailable is reachable
+            // (no credential store exists yet); the
+            // others are worded for the store stage.
+            ai::SendOutcome::Refused(ai::Refusal::StoreUnavailable) => {
+                self.ai_notice(format!(
+                    "{} uses a stored credential ({}), but the gevcard credential store isn't available in this build yet — or press Ctrl+P to switch provider",
+                    cfg.provider_name, cfg.credential
+                ));
+            }
+            ai::SendOutcome::Refused(ai::Refusal::CredentialAbsent) => {
+                self.ai_notice(format!(
+                    "no credential is stored under {} for {} — or press Ctrl+P to switch provider",
+                    cfg.credential, cfg.provider_name
+                ));
+            }
+            ai::SendOutcome::Refused(ai::Refusal::StoreDenied) => {
+                self.ai_notice(format!(
+                    "the credential store refused access to {} — or press Ctrl+P to switch provider",
+                    cfg.credential
+                ));
+            }
+            ai::SendOutcome::Refused(ai::Refusal::StoreCancelled) => {
+                self.ai_notice(format!(
+                    "credential access for {} was cancelled — or press Ctrl+P to switch provider",
+                    cfg.provider_name
+                ));
             }
             ai::SendOutcome::Refused(ai::Refusal::NoModel) => {
                 self.ai_notice(format!(
@@ -1490,8 +1551,8 @@ impl Model {
         if let Some(cfg) = self.ai.session.config().cloned() {
             if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
                 self.ai_notice(format!(
-                    "{name}: key not set — set {} in your shell",
-                    cfg.api_key_env
+                    "{name}: key not set — {}",
+                    key_setup_hint(&cfg)
                 ));
             } else if cfg.model.trim().is_empty() {
                 self.ai_notice(format!(
@@ -1724,11 +1785,17 @@ impl Model {
             );
             return;
         }
+        // The form collects an env variable name (or
+        // none): the method is the derivation from it,
+        // exactly the shape the form has always made.
+        let auth = ai::AuthMethod::derive(&api_key_env);
         let provider = ai::Provider {
             name: name.clone(),
             base_url,
             model,
             api_key_env,
+            auth,
+            credential: String::new(),
         };
         match ai::append_provider(&provider) {
             ai::AppendAttempt::Appended {
@@ -1759,6 +1826,8 @@ impl Model {
                     base_url: provider.base_url.clone(),
                     model: provider.model.clone(),
                     api_key_env: provider.api_key_env.clone(),
+                    auth: provider.auth,
+                    credential: provider.credential.clone(),
                 });
                 self.ai_notice(format!(
                     "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
@@ -1794,8 +1863,9 @@ impl Model {
         if let Some(cfg) = self.ai.session.config().cloned() {
             if cfg.wants_key() && ai::resolve_key(&cfg).is_none() {
                 self.ai_notice(format!(
-                    "{}: key not set — set {} in your shell",
-                    cfg.provider_name, cfg.api_key_env
+                    "{}: key not set — {}",
+                    cfg.provider_name,
+                    key_setup_hint(&cfg)
                 ));
             }
         }

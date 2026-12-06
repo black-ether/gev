@@ -68,6 +68,17 @@
 //! here (`paths`) — the one home chain every
 //! config file resolves through, with the
 //! viewer's theme module delegating to it.
+//! A6d adds the authentication schema to
+//! `client`: explicit per-provider `auth`
+//! methods (env / stored / none) with the legacy
+//! derivation when the field is absent, strict
+//! rejection of explicitly invalid values, and
+//! the resolver's single-method dispatch —
+//! including the `CredentialStore` seam the
+//! gevcard backends (A6e) will implement, which
+//! in this stage has no backend, so a `stored`
+//! provider refuses as store-unavailable rather
+//! than ever sending keyless.
 
 pub mod ailog;
 pub mod client;
