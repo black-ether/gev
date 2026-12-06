@@ -3350,7 +3350,7 @@ fn ai_stub_recording(
                         }
                     }
                 }
-                seen.lock().unwrap().push(buf[at..at + len].to_vec());
+                lock_unpoisoned(&seen).push(buf[at..at + len].to_vec());
             }
             stream
                 .write_all(resp.as_bytes())
@@ -3440,21 +3440,18 @@ fn ai_logging_records_a_need_round_verbatim() {
             &format!(r#"{{"choices":[],"usage":{usage2}}}"#),
         ]),
     ]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let (home, log_dir) = ai_log_home(&url);
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &home);
-    std::env::set_var("GEV_AI_LOG_DIR", &log_dir);
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
     let mut m = two_root_model();
     press(&mut m, KeyCode::Char('a'));
     // The logger exists now; the env has done its
-    // job (restoring early keeps a panicking test
-    // from leaking it into others).
-    match &old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
-    std::env::remove_var("GEV_AI_LOG_DIR");
+    // job — restore it early by dropping the guards
+    // (dropped guards also restore on panic, so a
+    // failing test cannot leak the env into others).
+    drop(home_env);
+    drop(log_env);
     assert!(m.ai.log.is_some(), "logging configured → logger created");
     assert!(
         ai_notices(&m)
@@ -3498,7 +3495,7 @@ fn ai_logging_records_a_need_round_verbatim() {
     assert_eq!(events[1]["target"]["kind"], "section");
     // The logged request bodies are byte-identical
     // to what the stub received.
-    let bodies = bodies.lock().unwrap();
+    let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 2, "two API requests");
     for (i, rid) in [(0, 1), (1, 2)] {
         let sidecar =
@@ -3561,17 +3558,13 @@ fn ai_logging_records_a_need_round_verbatim() {
 #[test]
 fn ai_logging_off_by_default_creates_nothing() {
     let url = ai_stub(vec![ai_sse(&["Plain answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let (home, _log_dir) = ai_log_home(&url);
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &home);
-    std::env::remove_var("GEV_AI_LOG_DIR");
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
     let mut m = two_root_model();
     press(&mut m, KeyCode::Char('a'));
-    match &old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
+    drop(home_env);
     assert!(m.ai.log.is_none(), "no log config → no logger");
     assert!(
         !ai_notices(&m).iter().any(|n| n.contains("research logging")),
@@ -3623,18 +3616,14 @@ fn ai_logging_records_a_cancelled_turn() {
         let _ = stream.flush();
     });
     let url = format!("http://{addr}/v1");
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let (home, log_dir) = ai_log_home(&url);
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &home);
-    std::env::set_var("GEV_AI_LOG_DIR", &log_dir);
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
     let mut m = two_root_model();
     press(&mut m, KeyCode::Char('a'));
-    match &old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
-    std::env::remove_var("GEV_AI_LOG_DIR");
+    drop(home_env);
+    drop(log_env);
     assert!(m.ai.log.is_some());
     m.ai.input = "Slow question?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
@@ -3686,15 +3675,11 @@ fn ai_open_without_a_key_opens_with_the_setup_notice() {
         "api_key_env = \"GEV_TEST_KEY_NEVER_SET\"\n",
     )
     .unwrap();
-    let _home_guard = HOME_LOCK.lock().unwrap();
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &dir);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let home_env = EnvRestore::set("HOME", dir.as_os_str());
     let mut m = two_root_model();
     press(&mut m, KeyCode::Char('a'));
-    match old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
+    drop(home_env);
     assert!(m.ai.open, "the panel opens");
     let notices: Vec<&str> = m
         .ai
@@ -3739,6 +3724,56 @@ fn ai_open_without_a_key_opens_with_the_setup_notice() {
 /// process-global and the test threads run in
 /// parallel, so two such tests must never overlap.
 static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lock a test mutex, recovering the guard when a
+/// previous holder panicked while holding it. The
+/// shared locks in this suite guard only test
+/// scaffolding (the HOME discipline, recorded stub
+/// bodies), so a poisoned lock must not cascade the
+/// original failure into every later test as a
+/// PoisonError — that inflation is what turned a
+/// handful of real Windows failures into ~30. The
+/// first failure is the one that matters; this keeps
+/// it visible.
+fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sets (or removes) an env var and restores its
+/// previous value on drop — including when the test
+/// panics, so a failing test cannot leak a temp
+/// HOME or log dir into later tests. Tests that
+/// deliberately restore early (right after the
+/// panel has read the env) drop the guard at that
+/// point; the guarded period is otherwise the
+/// caller's whole scope.
+struct EnvRestore {
+    name: &'static str,
+    old: Option<std::ffi::OsString>,
+}
+
+impl EnvRestore {
+    fn set(name: &'static str, value: &std::ffi::OsStr) -> EnvRestore {
+        let old = std::env::var_os(name);
+        std::env::set_var(name, value);
+        EnvRestore { name, old }
+    }
+
+    fn remove(name: &'static str) -> EnvRestore {
+        let old = std::env::var_os(name);
+        std::env::remove_var(name);
+        EnvRestore { name, old }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(v) => std::env::set_var(self.name, v),
+            None => std::env::remove_var(self.name),
+        }
+    }
+}
 
 fn stub_models() -> Vec<ai::ModelInfo> {
     vec![
@@ -3940,9 +3975,8 @@ fn form_add_provider_falls_back_to_state_when_ai_toml_cannot_be_appended() {
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();
     let state_path = dir.join("state.toml");
-    let _home_guard = HOME_LOCK.lock().unwrap();
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &dir);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let home_env = EnvRestore::set("HOME", dir.as_os_str());
     let mut m = two_root_model();
     m.attach_state(
         Some(state_path.clone()),
@@ -3951,10 +3985,7 @@ fn form_add_provider_falls_back_to_state_when_ai_toml_cannot_be_appended() {
     );
     open_ai(&mut m, "http://127.0.0.1:9");
     form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
-    match old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
+    drop(home_env);
     assert!(m.ai.form.is_none(), "the form closed on confirm");
     assert_eq!(m.state_ai.providers.len(), 1);
     assert_eq!(m.state_ai.providers[0].name, "Local");
@@ -3986,16 +4017,12 @@ fn form_add_provider_appends_to_a_plain_ai_toml() {
     std::fs::create_dir_all(&cfg_dir).unwrap();
     let original = "base_url = \"https://openrouter.ai/api/v1\"\nmodel = \"m/1\"\napi_key_env = \"K\"\n";
     std::fs::write(cfg_dir.join("ai.toml"), original).unwrap();
-    let _home_guard = HOME_LOCK.lock().unwrap();
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &dir);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let home_env = EnvRestore::set("HOME", dir.as_os_str());
     let mut m = two_root_model();
     open_ai(&mut m, "http://127.0.0.1:9");
     form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
-    match old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
+    drop(home_env);
     assert!(m.state_ai.providers.is_empty(), "nothing went to state");
     let after = std::fs::read_to_string(cfg_dir.join("ai.toml")).unwrap();
     assert!(after.starts_with(original), "existing bytes untouched");
@@ -4411,14 +4438,14 @@ fn ai_config_path_resolves_under_home_config_dir() {
     // A2 characterization: the default ai.toml
     // location is `<home>/.config/gev/ai.toml` —
     // beside theme.toml and state.toml.
-    let _guard = HOME_LOCK.lock().unwrap();
+    let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("path");
     assert_eq!(ai::ai_path(), Some(home.ai_toml_path()));
 }
 
 #[test]
 fn ai_config_missing_file_loads_the_built_in_defaults() {
-    let _guard = HOME_LOCK.lock().unwrap();
+    let _guard = lock_unpoisoned(&HOME_LOCK);
     let _home = ConfigHome::new("missing");
     assert_eq!(ai::load_providers(), ai::AiProviders::default());
     assert_eq!(ai::load_config(), ai::AiConfig::default());
@@ -4426,7 +4453,7 @@ fn ai_config_missing_file_loads_the_built_in_defaults() {
 
 #[test]
 fn ai_config_file_loads_with_selector_and_per_field_fallback() {
-    let _guard = HOME_LOCK.lock().unwrap();
+    let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("file");
     home.write_ai_toml(
         "provider = \"Second\"\n\
@@ -4456,7 +4483,7 @@ fn ai_config_file_loads_with_selector_and_per_field_fallback() {
 
 #[test]
 fn ai_config_malformed_or_unreadable_file_loads_the_defaults() {
-    let _guard = HOME_LOCK.lock().unwrap();
+    let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("bad");
     home.write_ai_toml("this is = = not toml");
     assert_eq!(ai::load_providers(), ai::AiProviders::default());
@@ -4471,7 +4498,7 @@ fn ai_config_malformed_or_unreadable_file_loads_the_defaults() {
 
 #[test]
 fn ai_template_is_created_once_and_never_overwritten() {
-    let _guard = HOME_LOCK.lock().unwrap();
+    let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("template");
     let path = home.ai_toml_path();
     assert!(!path.exists());
@@ -4493,7 +4520,7 @@ fn ai_template_is_created_once_and_never_overwritten() {
 #[test]
 fn a_with_a_selection_asks_about_it_and_the_snapshot_survives_clearing() {
     let url = ai_stub(vec![ai_sse(&["Selection answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -4541,7 +4568,7 @@ fn a_with_a_selection_asks_about_it_and_the_snapshot_survives_clearing() {
 #[test]
 fn right_click_inside_a_selection_asks_outside_does_nothing() {
     let url = ai_stub(vec![]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -4598,7 +4625,7 @@ fn selection_reopen_with_a_different_selection_starts_fresh() {
         ai_sse(&["First answer."]),
         ai_sse(&["Second answer."]),
     ]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -4647,7 +4674,7 @@ fn selection_reopen_with_a_different_selection_starts_fresh() {
 #[test]
 fn selection_reopen_with_the_same_selection_restores_the_conversation() {
     let url = ai_stub(vec![ai_sse(&["First answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -4676,7 +4703,7 @@ fn selection_reopen_with_the_same_selection_restores_the_conversation() {
 #[test]
 fn plain_reopen_without_a_selection_restores_the_conversation() {
     let url = ai_stub(vec![ai_sse(&["First answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -4708,7 +4735,7 @@ fn selection_reopen_against_a_section_conversation_starts_fresh() {
         ai_sse(&["Section answer."]),
         ai_sse(&["Selection answer."]),
     ]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -4837,7 +4864,7 @@ fn folded_collapsed_sections_send_headers_only() {
     assert!(!first.contains("It is visible in the view above"), "{first}");
     // The wire body carries the same first message,
     // under the folded system prompt.
-    let bodies = bodies.lock().unwrap();
+    let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 1, "one request went out");
     let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
     assert_eq!(body["messages"][1]["content"], first.as_str());
@@ -4906,7 +4933,7 @@ fn folded_cursor_on_a_collapsed_section_is_reference_only() {
 #[test]
 fn folded_selection_of_visible_lines_attaches_nothing() {
     let url = ai_stub(vec![ai_sse(&["Selection answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::folded(&url);
     let mut m = folded_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -4945,7 +4972,7 @@ fn folded_selection_of_visible_lines_attaches_nothing() {
 #[test]
 fn folded_selection_of_a_folded_header_attaches_its_hidden_lines() {
     let url = ai_stub(vec![ai_sse(&["Header answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::folded(&url);
     let mut m = folded_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -5065,7 +5092,7 @@ fn folded_comments_view_sends_the_comment_rows() {
 #[test]
 fn folded_logging_records_the_policy_in_session_start() {
     let url = ai_stub(vec![ai_sse(&["Logged answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let (home, log_dir) = ai_log_home(&url);
     // The shared logging home pins `full`; rewrite
     // its ai.toml to the folded policy (same stub,
@@ -5077,16 +5104,12 @@ fn folded_logging_records_the_policy_in_session_start() {
         ),
     )
     .unwrap();
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &home);
-    std::env::set_var("GEV_AI_LOG_DIR", &log_dir);
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
     let mut m = folded_model();
     press(&mut m, KeyCode::Char('a'));
-    match &old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
-    std::env::remove_var("GEV_AI_LOG_DIR");
+    drop(home_env);
+    drop(log_env);
     assert!(m.ai.log.is_some(), "logging configured → logger created");
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
@@ -5137,7 +5160,7 @@ fn view_no_selection_sends_view_and_question_only() {
     assert!(!first.contains("beta_body"), "collapsed body stays out: {first}");
     // The wire body carries the same message, under
     // the view system prompt.
-    let bodies = bodies.lock().unwrap();
+    let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 1, "one request went out");
     let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
     assert_eq!(body["messages"][1]["content"], first.as_str());
@@ -5205,7 +5228,7 @@ fn view_cursor_position_does_not_change_the_payload() {
     assert!(!first1.contains("Target:"), "no target line at all: {first1}");
     assert!(!first1.contains("beta_body"), "{first1}");
     // …and identical bytes on the wire.
-    let bodies = bodies.lock().unwrap();
+    let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 3, "three requests went out");
     assert_eq!(bodies[0], bodies[1], "cursor on alpha vs beta");
     assert_eq!(bodies[0], bodies[2], "cursor parked vs clicked");
@@ -5235,7 +5258,7 @@ fn view_expanded_section_shows_its_lines_in_the_view() {
 #[test]
 fn view_selection_of_visible_lines_attaches_nothing() {
     let url = ai_stub(vec![ai_sse(&["Selection answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::view(&url);
     let mut m = folded_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -5271,7 +5294,7 @@ fn view_selection_of_visible_lines_attaches_nothing() {
 #[test]
 fn view_selection_of_a_folded_header_attaches_its_hidden_lines() {
     let url = ai_stub(vec![ai_sse(&["Header answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::view(&url);
     let mut m = folded_model();
     set_viewport(&mut m, 80, 24, 0);
@@ -5307,7 +5330,7 @@ fn view_selection_of_a_folded_header_attaches_its_hidden_lines() {
 #[test]
 fn view_logging_records_a_document_target() {
     let url = ai_stub(vec![ai_sse(&["Logged answer."])]);
-    let _home_guard = HOME_LOCK.lock().unwrap();
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let (home, log_dir) = ai_log_home(&url);
     // The shared logging home pins `full`; rewrite
     // its ai.toml to the view policy.
@@ -5318,20 +5341,16 @@ fn view_logging_records_a_document_target() {
         ),
     )
     .unwrap();
-    let old_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &home);
-    std::env::set_var("GEV_AI_LOG_DIR", &log_dir);
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
     let mut m = folded_model();
     // Park the cursor on beta: the log must still
     // record a document ask — no ranges, no
     // breadcrumb.
     m.selected = header_row(&m, &[1]);
     press(&mut m, KeyCode::Char('a'));
-    match &old_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
-    std::env::remove_var("GEV_AI_LOG_DIR");
+    drop(home_env);
+    drop(log_env);
     assert!(m.ai.log.is_some(), "logging configured → logger created");
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
@@ -6046,7 +6065,7 @@ fn full_policy_first_message_is_byte_pinned() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
-    let bodies = bodies.lock().unwrap();
+    let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 1);
     let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -6070,7 +6089,7 @@ fn fetch_round_second_request_is_byte_pinned() {
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let bodies = bodies.lock().unwrap();
+    let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 2);
     let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
     let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();

@@ -1529,6 +1529,26 @@ name = "NoEndpoint"
         assert!(parse_models("not json").is_err());
     }
 
+    /// Restores an env var's previous value on drop,
+    /// so a panicking assertion in a test that mutates
+    /// the environment cannot leak the mutation.
+    struct VarRestore(&'static str, Option<std::ffi::OsString>);
+
+    impl VarRestore {
+        fn capture(name: &'static str) -> VarRestore {
+            VarRestore(name, std::env::var_os(name))
+        }
+    }
+
+    impl Drop for VarRestore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
     #[test]
     fn resolve_key_reads_the_named_variable_at_call_time() {
         // A2 characterization: the key comes from the
@@ -1538,6 +1558,7 @@ name = "NoEndpoint"
         // The variable name is unique to this test, so
         // no other test can observe the mutation.
         const VAR: &str = "GEV_A2_CHAR_KEY_ONE";
+        let _var = VarRestore::capture(VAR);
         std::env::remove_var(VAR);
         let provider = Provider {
             name: "Char".to_string(),

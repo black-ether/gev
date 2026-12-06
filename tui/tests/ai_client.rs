@@ -43,6 +43,15 @@ fn scrub_proxy_env() {
     });
 }
 
+/// Lock a test mutex, recovering the guard when a
+/// previous holder panicked: the recording mutex
+/// guards only scaffolding, so a poisoned lock must
+/// not turn one failure into a cascade of
+/// PoisonErrors that hides the root cause.
+fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One scripted response per accepted connection.
 struct Stub {
     base_url: String,
@@ -96,7 +105,7 @@ fn start_stub(script: Vec<String>) -> Stub {
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
-            seen.lock().unwrap().push(head);
+            lock_unpoisoned(&seen).push(head);
             stream.write_all(response.as_bytes()).unwrap();
             stream.flush().unwrap();
         }
@@ -209,7 +218,7 @@ fn full_sse_answer_with_reasoning_and_usage() {
     assert_eq!(usage.completion_tokens, Some(9));
     assert_eq!(usage.cost, Some(0.0012));
     // The request carried the streaming + usage asks.
-    let requests = stub.requests.lock().unwrap();
+    let requests = lock_unpoisoned(&stub.requests);
     assert_eq!(requests.len(), 1);
     assert!(requests[0].contains("POST /v1/chat/completions"));
 }
@@ -349,7 +358,7 @@ fn models_fetch_parses_the_list_and_asks_for_the_right_path() {
     assert_eq!(models[0].context_length, Some(262144));
     assert!(!models[0].free);
     assert!(models[1].free, "the :free model is tagged");
-    let requests = stub.requests.lock().unwrap();
+    let requests = lock_unpoisoned(&stub.requests);
     assert_eq!(requests.len(), 1);
     assert!(
         requests[0].starts_with("GET /v1/models"),
