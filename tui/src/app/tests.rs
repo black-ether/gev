@@ -3021,18 +3021,61 @@ fn framed_draw_puts_the_header_in_the_title_and_badges_in_the_footer() {
 // AI ask panel (see `crate::ai`, docs/tui/AI.md).
 // ------------------------------------------------
 
+/// The production client resolves proxies from the
+/// environment (ureq's default config), which is
+/// correct in use — but it makes every localhost
+/// stub test depend on the machine's ambient
+/// HTTP_PROXY / HTTPS_PROXY / ALL_PROXY (and
+/// NO_PROXY) settings: with a proxy configured,
+/// requests to the stub can be routed to it and
+/// reset (seen on Windows as `os error 10054`).
+/// Scrub the variables once per test process,
+/// before the first stub request, so the stub tests
+/// are independent of the ambient configuration.
+/// Nothing else in this suite reads the proxy
+/// variables, and production proxy support is
+/// untouched — this only changes what the tests'
+/// own client calls see. (No restore: re-setting
+/// the variables mid-run could catch a sibling
+/// test's in-flight request; the scrubbed state is
+/// the one every stub test wants.)
+fn scrub_proxy_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            std::env::remove_var(var);
+        }
+    });
+}
+
 /// A scripted stub chat server: one canned
 /// response per connection, in order. Returns the
-/// base URL to configure the panel with.
+/// base URL to configure the panel with. Stub I/O
+/// errors panic with context (in the server
+/// thread, so the message lands in the test's
+/// captured output): no test cancels a live
+/// ai_stub stream, so a failed accept/read/write
+/// is always a real failure worth diagnosing, not
+/// noise to swallow.
 fn ai_stub(responses: Vec<String>) -> String {
     use std::io::{Read, Write};
+    scrub_proxy_env();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for resp in responses {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
+            let (mut stream, _) = listener
+                .accept()
+                .expect("ai stub: accepting a connection");
             // Read the request: headers, then the
             // body per Content-Length.
             let mut buf = Vec::new();
@@ -3040,7 +3083,7 @@ fn ai_stub(responses: Vec<String>) -> String {
             let mut body_at = None;
             while body_at.is_none() {
                 match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
                         buf.extend_from_slice(&chunk[..n]);
                         if let Some(p) =
@@ -3049,6 +3092,7 @@ fn ai_stub(responses: Vec<String>) -> String {
                             body_at = Some(p + 4);
                         }
                     }
+                    Err(e) => panic!("ai stub: reading the request head: {e}"),
                 }
             }
             if let Some(at) = body_at {
@@ -3063,13 +3107,16 @@ fn ai_stub(responses: Vec<String>) -> String {
                     .unwrap_or(0);
                 while buf.len() < at + len {
                     match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(e) => panic!("ai stub: reading the request body: {e}"),
                     }
                 }
             }
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+            stream
+                .write_all(resp.as_bytes())
+                .expect("ai stub: writing the scripted response");
+            stream.flush().expect("ai stub: flushing the response");
         }
     });
     format!("http://{addr}/v1")
@@ -3257,26 +3304,30 @@ fn ai_stub_recording(
     responses: Vec<String>,
 ) -> (String, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     use std::io::{Read, Write};
+    scrub_proxy_env();
     let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = bodies.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for resp in responses {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
+            let (mut stream, _) = listener
+                .accept()
+                .expect("ai recording stub: accepting a connection");
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut body_at = None;
             while body_at.is_none() {
                 match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
                         buf.extend_from_slice(&chunk[..n]);
                         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             body_at = Some(p + 4);
                         }
+                    }
+                    Err(e) => {
+                        panic!("ai recording stub: reading the request head: {e}")
                     }
                 }
             }
@@ -3292,14 +3343,21 @@ fn ai_stub_recording(
                     .unwrap_or(0);
                 while buf.len() < at + len {
                     match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(e) => {
+                            panic!("ai recording stub: reading the request body: {e}")
+                        }
                     }
                 }
                 seen.lock().unwrap().push(buf[at..at + len].to_vec());
             }
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+            stream
+                .write_all(resp.as_bytes())
+                .expect("ai recording stub: writing the scripted response");
+            stream
+                .flush()
+                .expect("ai recording stub: flushing the response");
         }
     });
     (format!("http://{addr}/v1"), bodies)
@@ -3540,7 +3598,9 @@ fn ai_logging_records_a_cancelled_turn() {
     use std::io::{Read, Write};
     // A slow drip: one token, a long pause, then
     // the rest — cancelling mid-stream is the
-    // point.
+    // point. (Own listener, not ai_stub — so the
+    // proxy scrub is called explicitly.)
+    scrub_proxy_env();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {

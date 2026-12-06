@@ -14,6 +14,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+/// The client resolves proxies from the environment
+/// (ureq's default config) — correct in production,
+/// but it makes these localhost stub tests depend on
+/// the machine's ambient HTTP_PROXY / HTTPS_PROXY /
+/// ALL_PROXY (and NO_PROXY) settings: with a proxy
+/// configured, stub requests can be routed to it and
+/// reset (seen on Windows as `os error 10054`).
+/// Scrub the variables once per test process, before
+/// the first stub request, so the tests are
+/// independent of the ambient configuration.
+/// Production proxy support is untouched.
+fn scrub_proxy_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            std::env::remove_var(var);
+        }
+    });
+}
+
 /// One scripted response per accepted connection.
 struct Stub {
     base_url: String,
@@ -21,22 +50,25 @@ struct Stub {
 }
 
 fn start_stub(script: Vec<String>) -> Stub {
+    scrub_proxy_env();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     std::thread::spawn(move || {
         for response in script {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
+            let (mut stream, _) = listener
+                .accept()
+                .expect("stub: accepting a connection");
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             // Read the request headers, then the body
             // per Content-Length.
             let mut body_at = None;
             while body_at.is_none() {
-                let n = stream.read(&mut chunk).unwrap_or(0);
+                let n = stream
+                    .read(&mut chunk)
+                    .expect("stub: reading the request head");
                 if n == 0 {
                     break;
                 }
@@ -56,7 +88,9 @@ fn start_stub(script: Vec<String>) -> Stub {
                 })
                 .unwrap_or(0);
             while buf.len() < body_at + len {
-                let n = stream.read(&mut chunk).unwrap_or(0);
+                let n = stream
+                    .read(&mut chunk)
+                    .expect("stub: reading the request body");
                 if n == 0 {
                     break;
                 }
@@ -240,6 +274,9 @@ fn cancel_stops_the_stream_without_a_done() {
     // A slow drip: one token, a long pause, then the
     // rest. Cancelling after the first token must end
     // the worker silently — no Done, no Error.
+    // (Own listener, not start_stub — so the proxy
+    // scrub is called explicitly.)
+    scrub_proxy_env();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
