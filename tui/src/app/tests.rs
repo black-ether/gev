@@ -1429,6 +1429,24 @@ fn create_model(name: &str, file_name: &str) -> (Model, std::path::PathBuf, std:
     )
 }
 
+/// The exact bytes a create session's first save
+/// writes for the given line texts: each line
+/// terminated with the platform's default new-file
+/// ending (`rawfile::default_new_file_ending` — CRLF
+/// on Windows, LF elsewhere), no BOM. The first-save
+/// byte/hash expectations are built from this so they
+/// state the platform's deliberate behavior instead
+/// of assuming LF.
+fn default_ended_bytes(lines: &[&str]) -> Vec<u8> {
+    let ending = crate::rawfile::default_new_file_ending().bytes();
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(ending);
+    }
+    out
+}
+
 fn type_str(m: &mut Model, s: &str) {
     for c in s.chars() {
         press(m, KeyCode::Char(c));
@@ -1643,9 +1661,11 @@ fn first_save_writes_exact_bytes_and_lands_in_view_mode_on_the_outline() {
     type_text(&mut m, "fn a() {\n    x();\n}\n");
     assert!(m.edit.as_ref().unwrap().dirty);
     press_ctrl_s(&mut m);
-    // The file exists with exactly the typed bytes
-    // (LF endings on this platform, no BOM).
-    assert_eq!(std::fs::read(&target).unwrap(), b"fn a() {\n    x();\n}\n");
+    // The file exists with exactly the typed bytes:
+    // every line terminated with the platform's
+    // default new-file ending, no BOM.
+    let expected = default_ended_bytes(&["fn a() {", "    x();", "}"]);
+    assert_eq!(std::fs::read(&target).unwrap(), expected);
     // The session transitioned to an ordinary view
     // session: no create state, no edit buffer, no
     // `[new file]` badge, `created` status.
@@ -1668,7 +1688,7 @@ fn first_save_writes_exact_bytes_and_lands_in_view_mode_on_the_outline() {
     // The raw baseline is real now: its hash is the
     // written bytes' hash.
     let raw = m.raw.as_ref().expect("real raw facts after first save");
-    assert_eq!(raw.hash, rrg::rules::fnv1a_hex(b"fn a() {\n    x();\n}\n"));
+    assert_eq!(raw.hash, rrg::rules::fnv1a_hex(&expected));
     assert!(!raw.bom);
     std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
 }
@@ -1768,7 +1788,10 @@ fn after_the_first_save_the_session_is_an_ordinary_edit_session() {
     press_ctrl_s(&mut m);
     assert!(m.edit.is_some(), "save-and-stay after the transition");
     assert_eq!(m.status.as_deref(), Some("saved"));
-    assert_eq!(std::fs::read(&target).unwrap(), b"yfn a() {\n    x();\n}\n");
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        default_ended_bytes(&["yfn a() {", "    x();", "}"])
+    );
     // And the hash guard guards it like any opened
     // file: an external change refuses the next save.
     std::fs::write(&target, "fn ext() {}\n").expect("external rewrite");
