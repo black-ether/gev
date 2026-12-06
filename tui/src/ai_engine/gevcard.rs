@@ -68,41 +68,93 @@
 //! On Unix every landed write is mode `0o600`
 //! from the temp's creation — there is no
 //! window where the credential file exists at
-//! its path with looser permissions, and a
-//! pre-existing looser file is tightened by its
-//! next write (the mode hook applies to the
-//! replacement temp before the rename). The
+//! its path with looser permissions. The
 //! sidecar `.lock` file carries no secrets and
 //! keeps default permissions.
 //!
-//! On Windows the std library exposes no ACL
-//! inspection or modification API, and the
-//! mechanism's mode hook is Unix-only, so a
-//! landed file carries the config directory's
-//! inherited ACL (on a stock profile: the user,
-//! SYSTEM and administrators). **E1 does not
-//! claim Windows ACL enforcement or
-//! verification.** Doing either requires the
-//! `windows-sys` crate (Win32 security APIs —
-//! `GetNamedSecurityInfoW` /
-//! `SetNamedSecurityInfoW` and the current-user
-//! SID) — a minimal platform dependency whose
-//! requirement is reported here and in the E1
-//! completion report for Jojo's decision; per
-//! his instruction it is NOT added in E1.
+//! On Windows, the E1 follow-up adds the
+//! enforcement E1 reported as a requirement:
+//! the `windows-sys` dependency (approved by
+//! Jojo; the version the tree already carried)
+//! backs [`winacl`], which gives every
+//! credential temp the intended protected DACL
+//! at creation — owner the current user,
+//! inheritance cut, access only for the user,
+//! SYSTEM and Administrators — through the
+//! mechanism's Windows temp-creation hook, so
+//! no credential file ever exists under a
+//! broader descriptor, and the rename lands
+//! the store file with that DACL. After a
+//! write commits, the landed file's DACL is
+//! read back and compared; a mismatch downgrades
+//! the outcome to the unconfirmed class.
+//!
+//! ## Read-path posture verification (E1
+//! follow-up)
+//!
+//! Permissions are verified on **reads**, not
+//! only on writes: every get, put and delete
+//! first checks the environment the store
+//! lives in.
+//!
+//! - **The directory** (the store path's
+//!   parent, resolved through any symlinks —
+//!   parent symlinks are followed by design,
+//!   and the directory at the end of the
+//!   resolution is what gets verified) must be
+//!   owned by the current user and not writable
+//!   by anyone else (Unix: no group/other write
+//!   bits; Windows: no write-like ACE for a SID
+//!   outside the intended three). A directory
+//!   failure is refused as a store-integrity
+//!   failure and never repaired — the directory
+//!   is gev's shared config directory, not this
+//!   backend's own file, so the backend does
+//!   not chmod or re-ACL it.
+//! - **The store file**, if it exists, must be
+//!   owned by the current user (a foreign owner
+//!   is refused, never repaired — the backend
+//!   does not take over another user's file)
+//!   and must carry the owner-only posture
+//!   (Unix mode `0o600`; the Windows intended
+//!   DACL). A posture deviation under the
+//!   right owner is **repaired** — the mode is
+//!   tightened / the DACL replaced — and then
+//!   re-verified before the operation proceeds;
+//!   a repair that does not hold is refused as
+//!   a store-integrity failure. This is what
+//!   makes a store file created by an older
+//!   build (inherited ACL, looser mode) safe to
+//!   keep using: the first operation against
+//!   it tightens it, or refuses it.
+//!
+//! On Unix the owner comparison uses the
+//! process's effective uid where the platform
+//! exposes it to std (Linux: `/proc/self`) plus
+//! a file/directory owner-consistency check
+//! that works everywhere; the mode repair is
+//! also the backstop — tightening a file the
+//! process does not own fails, and the
+//! re-verification then refuses it.
 //!
 //! ## Outcomes and deletion
 //!
 //! A put is not reported successful until the
-//! committed entry reads back equal **inside a
-//! second locked transaction** — the
-//! verification read happens under the same
-//! sidecar lock the writers use, so it cannot
-//! pass against bytes a concurrent writer is
-//! mid-replacing, and it judges only this
-//! store's own entry, so a concurrent writer's
+//! committed entry reads back equal **inside
+//! the same transaction** — the mechanism's
+//! post-commit verification step
+//! (`persist::transact_verified`) re-reads the
+//! committed bytes while the sidecar lock is
+//! still held and the backend's checker judges
+//! only its own entry, so no intervening
+//! modification — of the same entry or any
+//! other — can slip between the commit and its
+//! verification, and a concurrent writer's
 //! disjoint entries cannot produce a false
-//! verdict either way. A commit whose
+//! verdict either way. (E1 originally verified
+//! in a second locked transaction; the
+//! follow-up's hook closed the same-entry gap
+//! that design left.) A commit whose
 //! verification or durability could not be
 //! confirmed returns
 //! [`StoreWriteOutcome::CommittedUnconfirmed`]
@@ -138,15 +190,24 @@ use super::client::{
     CredentialEnvelope, CredentialError, CredentialStore, StoreDeleteOutcome, StoreError,
     StoreWriteOutcome,
 };
-use super::persist::{self, PersistError, TransactOpts, TransactOutcome};
+use super::persist::{self, PersistError, TransactOpts, VerifiedOutcome};
+
+#[cfg(windows)]
+mod winacl;
 
 /// The contention deadline for credential
 /// writes: the strict posture (management-class
-/// operations, D-A6c-2).
+/// operations, D-A6c-2). On Unix the mode hook
+/// makes every temp owner-only from creation;
+/// on Windows the temp-creation hook makes
+/// every temp carry the intended protected
+/// DACL from creation (see [`winacl`]).
 fn store_opts() -> TransactOpts {
     let opts = TransactOpts::new(std::time::Duration::from_secs(2));
     #[cfg(unix)]
     let opts = opts.with_mode(0o600);
+    #[cfg(windows)]
+    let opts = opts.with_temp_create(winacl::create_protected_temp);
     opts
 }
 
@@ -261,11 +322,14 @@ fn map_persist(e: PersistError<CredentialError>) -> CredentialError {
 /// How a write transaction committed, for the
 /// outcome mapping at the store boundary.
 enum Commit {
-    /// Committed with the full fsync discipline.
+    /// Committed, durability confirmed, and the
+    /// store's own entry verified in the same
+    /// lock (see `update`).
     Clean,
     /// Committed, but the post-commit durability
-    /// step could not be confirmed.
-    DurabilityUnconfirmed,
+    /// step or the in-lock verification could
+    /// not be confirmed.
+    Unconfirmed,
     /// Nothing was written (the transform
     /// declined).
     Unchanged,
@@ -339,6 +403,7 @@ impl FileCredentialStore {
     /// one, never a torn mixture).
     fn read_map(&self) -> Result<BTreeMap<String, CredentialEnvelope>, CredentialError> {
         self.refuse_target_symlink()?;
+        self.verify_environment()?;
         match std::fs::read(&self.path) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| CredentialError::Integrity)?;
@@ -354,54 +419,51 @@ impl FileCredentialStore {
     /// it (returning `Some` to commit the
     /// mutation or `None` to decline), and
     /// report how the transaction committed.
+    /// `verify` judges the committed map — it
+    /// runs on the bytes the transaction
+    /// actually landed, re-read under the same
+    /// lock before it is released (the
+    /// mechanism's post-commit verification
+    /// step), so the verdict cannot be produced
+    /// by, or invalidated by, an intervening
+    /// transaction. A negative verdict is the
+    /// committed-but-unconfirmed class, never a
+    /// failed write.
     fn update<R>(
         &self,
         f: impl FnOnce(&mut BTreeMap<String, CredentialEnvelope>) -> Result<Option<R>, CredentialError>,
+        verify: impl Fn(&BTreeMap<String, CredentialEnvelope>) -> bool,
     ) -> Result<(Option<R>, Commit), CredentialError> {
         let mut slot: Option<R> = None;
-        let result = persist::transact(&self.path, &store_opts(), |current| {
-            let mut map = parse_store(current)?;
-            match f(&mut map)? {
-                Some(value) => {
-                    slot = Some(value);
-                    Ok(Some(render_store(&map)))
+        let result = persist::transact_verified(
+            &self.path,
+            &store_opts(),
+            |current| {
+                let mut map = parse_store(current)?;
+                match f(&mut map)? {
+                    Some(value) => {
+                        slot = Some(value);
+                        Ok(Some(render_store(&map)))
+                    }
+                    None => Ok(None),
                 }
-                None => Ok(None),
-            }
-        });
+            },
+            |committed| {
+                #[cfg(test)]
+                if self.inject_verification_failure {
+                    return false;
+                }
+                match parse_store(Some(committed)) {
+                    Ok(map) => verify(&map),
+                    Err(_) => false,
+                }
+            },
+        );
         match result {
-            Ok(TransactOutcome::Written) => Ok((slot, Commit::Clean)),
-            Ok(TransactOutcome::Unchanged) => Ok((None, Commit::Unchanged)),
-            Err(PersistError::PostCommitDurability(_)) => Ok((slot, Commit::DurabilityUnconfirmed)),
-            Err(e) => Err(map_persist(e)),
-        }
-    }
-
-    /// Verify, inside a locked no-change
-    /// transaction, that the entry under `id`
-    /// currently equals `expected` (`None`:
-    /// that it is absent). See the module docs
-    /// for why the verification rides the lock.
-    fn verify(
-        &self,
-        id: &str,
-        expected: Option<&CredentialEnvelope>,
-    ) -> Result<(), CredentialError> {
-        #[cfg(test)]
-        if self.inject_verification_failure {
-            return Err(CredentialError::Integrity);
-        }
-        self.refuse_target_symlink()?;
-        let result = persist::transact(&self.path, &store_opts(), |current| {
-            let map = parse_store(current)?;
-            if map.get(id) == expected {
-                Ok(None)
-            } else {
-                Err(CredentialError::Integrity)
-            }
-        });
-        match result {
-            Ok(_) => Ok(()),
+            Ok(VerifiedOutcome::Verified) => Ok((slot, Commit::Clean)),
+            Ok(VerifiedOutcome::Unconfirmed) => Ok((slot, Commit::Unconfirmed)),
+            Ok(VerifiedOutcome::Unchanged) => Ok((None, Commit::Unchanged)),
+            Err(PersistError::PostCommitDurability(_)) => Ok((slot, Commit::Unconfirmed)),
             Err(e) => Err(map_persist(e)),
         }
     }
@@ -416,6 +478,208 @@ fn refuse_symlink(path: &std::path::Path) -> Result<(), CredentialError> {
     }
 }
 
+// ---------- environment posture (E1 follow-up) ----------
+//
+// The policy the module docs state: the store's
+// directory is refused when wrong, never
+// repaired; the store file is repaired when
+// its owner is the current user and its
+// permissions are merely loose, and refused
+// when its owner is anyone else.
+
+/// The posture verdict for one existing file
+/// (the Unix side; Windows uses `winacl`'s own
+/// verdict type).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Posture {
+    /// Owner and permissions are as intended.
+    Sound,
+    /// Right owner, loose permissions: tighten
+    /// and re-verify.
+    Repairable,
+    /// Wrong owner: refuse, never repair.
+    Refuse,
+}
+
+/// The process's effective uid, where std can
+/// see it: std exposes no `geteuid`, but on
+/// Linux the owner of `/proc/self` is the
+/// process's effective uid. `None` elsewhere —
+/// the file/directory owner-consistency check
+/// is the anchor there.
+#[cfg(unix)]
+fn effective_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata("/proc/self").ok().map(|md| md.uid())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Judge a store file's metadata: owned by the
+/// effective user (falling back to the
+/// directory's owner as the expected owner)
+/// and carrying no group/other permission bits.
+#[cfg(unix)]
+fn assess_file_posture(md: &std::fs::Metadata, dir_md: &std::fs::Metadata) -> Posture {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let expected_owner = effective_uid().unwrap_or_else(|| dir_md.uid());
+    if md.uid() != expected_owner {
+        return Posture::Refuse;
+    }
+    if md.permissions().mode() & 0o077 != 0 {
+        Posture::Repairable
+    } else {
+        Posture::Sound
+    }
+}
+
+/// Judge the store directory's metadata: owned
+/// by the effective user where determinable,
+/// and not writable by group or others.
+#[cfg(unix)]
+fn assess_dir_posture(md: &std::fs::Metadata) -> Result<(), CredentialError> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(euid) = effective_uid() {
+        if md.uid() != euid {
+            return Err(CredentialError::Integrity);
+        }
+    }
+    if md.permissions().mode() & 0o022 != 0 {
+        return Err(CredentialError::Integrity);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_directory_posture(dir: &std::path::Path) -> Result<(), CredentialError> {
+    let md = std::fs::metadata(dir).map_err(|e| map_io(&e))?;
+    assess_dir_posture(&md)
+}
+
+#[cfg(windows)]
+fn verify_directory_posture(dir: &std::path::Path) -> Result<(), CredentialError> {
+    match winacl::assess_directory(dir) {
+        Ok(winacl::AclVerdict::Ok) => Ok(()),
+        // Owned by someone else, or writable by
+        // an outsider: refused, never repaired —
+        // the directory is shared gev space.
+        Ok(_) => Err(CredentialError::Integrity),
+        Err(e) => Err(map_io(&e)),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn verify_directory_posture(_dir: &std::path::Path) -> Result<(), CredentialError> {
+    Ok(())
+}
+
+impl FileCredentialStore {
+    /// Verify the environment every operation
+    /// runs against (see the module docs' posture
+    /// section): the resolved store directory,
+    /// then the store file itself when it exists.
+    /// Called on reads as well as writes.
+    fn verify_environment(&self) -> Result<(), CredentialError> {
+        let parent = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        // Parent-directory symlinks are followed
+        // by design (the path chain may resolve
+        // through them); the directory at the END
+        // of the resolution is what gets verified.
+        let resolved = std::fs::canonicalize(&parent).map_err(|e| map_io(&e))?;
+        verify_directory_posture(&resolved)?;
+        match std::fs::metadata(&self.path) {
+            Ok(_) => self.verify_file_posture(&resolved),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(map_io(&e)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn verify_file_posture(&self, dir: &std::path::Path) -> Result<(), CredentialError> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir_md = std::fs::metadata(dir).map_err(|e| map_io(&e))?;
+        let md = std::fs::metadata(&self.path).map_err(|e| map_io(&e))?;
+        match assess_file_posture(&md, &dir_md) {
+            Posture::Sound => Ok(()),
+            Posture::Refuse => Err(CredentialError::Integrity),
+            Posture::Repairable => {
+                // Tighten, then re-judge from a
+                // fresh stat: only a file that now
+                // reads back Sound is used. (A
+                // foreign-owned file never reaches
+                // here — that is Refuse — and on a
+                // platform where the owner check
+                // fell back to consistency, a chmod
+                // the process has no right to make
+                // fails and surfaces as the typed
+                // denial instead.)
+                let mut perms = md.permissions();
+                perms.set_mode(0o600);
+                std::fs::set_permissions(&self.path, perms).map_err(|e| map_io(&e))?;
+                let md = std::fs::metadata(&self.path).map_err(|e| map_io(&e))?;
+                match assess_file_posture(&md, &dir_md) {
+                    Posture::Sound => Ok(()),
+                    _ => Err(CredentialError::Integrity),
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn verify_file_posture(&self, _dir: &std::path::Path) -> Result<(), CredentialError> {
+        match winacl::assess_file(&self.path) {
+            Ok(winacl::AclVerdict::Ok) => Ok(()),
+            Ok(winacl::AclVerdict::Refuse) => Err(CredentialError::Integrity),
+            Ok(winacl::AclVerdict::Repair) => {
+                // Replace the DACL wholesale (the
+                // file an older build landed with
+                // an inherited ACL takes this path),
+                // then re-judge: only Ok proceeds.
+                winacl::repair_file(&self.path).map_err(|e| map_io(&e))?;
+                match winacl::assess_file(&self.path) {
+                    Ok(winacl::AclVerdict::Ok) => Ok(()),
+                    _ => Err(CredentialError::Integrity),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(map_io(&e)),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn verify_file_posture(&self, _dir: &std::path::Path) -> Result<(), CredentialError> {
+        Ok(())
+    }
+
+    /// On Windows, a clean commit is reported
+    /// only once the landed file's DACL also
+    /// reads back as the intended one. The temp
+    /// is born with that DACL and the rename
+    /// preserves it, so this should always hold;
+    /// a mismatch downgrades the outcome to the
+    /// unconfirmed class rather than failing a
+    /// write that did commit. (On Unix the
+    /// in-lock content verification plus the
+    /// mode hook are the whole story.)
+    fn landed_posture_confirmed(&self) -> bool {
+        #[cfg(windows)]
+        return winacl::verify_landed(&self.path);
+        #[cfg(not(windows))]
+        return true;
+    }
+}
+
 impl CredentialStore for FileCredentialStore {
     fn resolve_credential(&self, credential: &str) -> Result<String, StoreError> {
         // The A6d resolver-facing shape. The
@@ -426,7 +690,15 @@ impl CredentialStore for FileCredentialStore {
         // store's own surface (get/put/delete)
         // keeps the distinction, and no code path
         // in E1 installs this backend in the
-        // resolver at all.
+        // resolver at all. Standing obligation
+        // for E4 (recorded at the E1 follow-up):
+        // when this backend is installed, E4
+        // must expose Integrity distinctly at
+        // the resolver boundary rather than
+        // inheriting this fold — "the store is
+        // in a state I refuse to trust" must
+        // stay distinguishable from "no
+        // credential is available".
         match self.get_credential(credential) {
             Ok(envelope) => Ok(envelope.secret().as_str().to_string()),
             Err(CredentialError::Absent) => Err(StoreError::Absent),
@@ -451,32 +723,47 @@ impl CredentialStore for FileCredentialStore {
     ) -> Result<StoreWriteOutcome, CredentialError> {
         validate_id(credential)?;
         self.refuse_write_symlinks()?;
+        self.verify_environment()?;
         let envelope = envelope.clone();
-        let (_, commit) = self.update(|map| {
-            map.insert(credential.to_string(), envelope.clone());
-            Ok(Some(()))
-        })?;
-        match commit {
-            Commit::DurabilityUnconfirmed => Ok(StoreWriteOutcome::CommittedUnconfirmed),
-            Commit::Unchanged => Ok(StoreWriteOutcome::CommittedUnconfirmed),
-            Commit::Clean => match self.verify(credential, Some(&envelope)) {
-                Ok(()) => Ok(StoreWriteOutcome::Committed),
-                Err(_) => Ok(StoreWriteOutcome::CommittedUnconfirmed),
+        let expected = envelope.clone();
+        let (_, commit) = self.update(
+            |map| {
+                map.insert(credential.to_string(), envelope.clone());
+                Ok(Some(()))
             },
+            |map| map.get(credential) == Some(&expected),
+        )?;
+        match commit {
+            Commit::Unconfirmed => Ok(StoreWriteOutcome::CommittedUnconfirmed),
+            Commit::Unchanged => Ok(StoreWriteOutcome::CommittedUnconfirmed),
+            Commit::Clean => {
+                if self.landed_posture_confirmed() {
+                    Ok(StoreWriteOutcome::Committed)
+                } else {
+                    Ok(StoreWriteOutcome::CommittedUnconfirmed)
+                }
+            }
         }
     }
 
     fn delete_credential(&self, credential: &str) -> Result<StoreDeleteOutcome, CredentialError> {
         validate_id(credential)?;
         self.refuse_write_symlinks()?;
-        let (_, commit) = self.update(|map| Ok(map.remove(credential).map(|_| ())))?;
+        self.verify_environment()?;
+        let (_, commit) = self.update(
+            |map| Ok(map.remove(credential).map(|_| ())),
+            |map| !map.contains_key(credential),
+        )?;
         match commit {
             Commit::Unchanged => Ok(StoreDeleteOutcome::AlreadyAbsent),
-            Commit::DurabilityUnconfirmed => Ok(StoreDeleteOutcome::DeletedUnconfirmed),
-            Commit::Clean => match self.verify(credential, None) {
-                Ok(()) => Ok(StoreDeleteOutcome::Deleted),
-                Err(_) => Ok(StoreDeleteOutcome::DeletedUnconfirmed),
-            },
+            Commit::Unconfirmed => Ok(StoreDeleteOutcome::DeletedUnconfirmed),
+            Commit::Clean => {
+                if self.landed_posture_confirmed() {
+                    Ok(StoreDeleteOutcome::Deleted)
+                } else {
+                    Ok(StoreDeleteOutcome::DeletedUnconfirmed)
+                }
+            }
         }
     }
 }
@@ -504,6 +791,16 @@ mod tests {
                 n
             ));
             std::fs::create_dir_all(&dir).unwrap();
+            // The directory posture rule refuses
+            // group/other-writable directories;
+            // model a compliant one explicitly
+            // (an inherited umask of 0002 would
+            // otherwise leave this 0775).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             TestDir(dir)
         }
 
@@ -1072,5 +1369,339 @@ mod tests {
             store.get_credential("churn").unwrap().secret().as_str(),
             "fixture-secret-churn-10"
         );
+    }
+
+    // ---------- E1 follow-up: posture on reads ----------
+
+    /// Item 2/5: an existing store file with
+    /// too-broad permissions under the right
+    /// owner is repaired (tightened) and then
+    /// verified — on the READ path, not only on
+    /// writes.
+    #[cfg(unix)]
+    #[test]
+    fn loose_existing_store_is_repaired_on_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TestDir::new("repair-read");
+        let store = dir.store();
+        store
+            .put_credential(
+                "main",
+                &envelope("https://a.example", "fixture-secret-main"),
+            )
+            .unwrap();
+        std::fs::set_permissions(&store.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // The read repairs the posture, then serves.
+        let got = store.get_credential("main").unwrap();
+        assert_eq!(got.secret().as_str(), "fixture-secret-main");
+        let mode = std::fs::metadata(&store.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the read tightened the file");
+        // And on the write path too.
+        std::fs::set_permissions(&store.path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        store
+            .put_credential("two", &envelope("https://b.example", "fixture-secret-two"))
+            .unwrap();
+        let mode = std::fs::metadata(&store.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// Item 3/5: the resolved store directory is
+    /// verified on reads and writes alike; a
+    /// group- or world-writable directory is
+    /// refused (Integrity), never repaired.
+    #[cfg(unix)]
+    #[test]
+    fn writable_store_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TestDir::new("dir-posture");
+        let store = dir.store();
+        store
+            .put_credential(
+                "main",
+                &envelope("https://a.example", "fixture-secret-main"),
+            )
+            .unwrap();
+        for mode in [0o777, 0o775] {
+            std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                store.get_credential("main"),
+                Err(CredentialError::Integrity),
+                "mode {mode:o} must refuse reads"
+            );
+            assert_eq!(
+                store.put_credential("two", &envelope("https://b.example", "fixture-secret-two")),
+                Err(CredentialError::Integrity),
+                "mode {mode:o} must refuse writes"
+            );
+        }
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(store.get_credential("main").is_ok());
+    }
+
+    /// Item 5: a store path under a regular file
+    /// (the "directory" cannot exist) surfaces
+    /// as the typed Unavailable failure on both
+    /// reads and writes — never a panic, never a
+    /// silent success.
+    #[test]
+    fn store_under_a_regular_file_fails_typed() {
+        let dir = TestDir::new("notdir");
+        let blocker = dir.0.join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let store = FileCredentialStore::new(blocker.join("gevcard.toml"));
+        assert_eq!(
+            store.get_credential("main"),
+            Err(CredentialError::Unavailable)
+        );
+        assert_eq!(
+            store.put_credential("main", &envelope("https://a.example", "fixture-secret")),
+            Err(CredentialError::Unavailable)
+        );
+    }
+
+    /// Item 5: the posture policy matrix over
+    /// real metadata (the foreign-owner Refuse
+    /// row needs a second uid — covered by the
+    /// nobody-child test below).
+    #[cfg(unix)]
+    #[test]
+    fn posture_policy_matrix() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TestDir::new("matrix");
+        let dir_md = std::fs::metadata(&dir.0).unwrap();
+        for (mode, want) in [
+            (0o600, Posture::Sound),
+            (0o400, Posture::Sound),
+            (0o640, Posture::Repairable),
+            (0o644, Posture::Repairable),
+            (0o660, Posture::Repairable),
+            (0o606, Posture::Repairable),
+        ] {
+            let file = dir.0.join(format!("f-{mode:o}"));
+            std::fs::write(&file, "x").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let md = std::fs::metadata(&file).unwrap();
+            assert_eq!(assess_file_posture(&md, &dir_md), want, "mode {mode:o}");
+        }
+        for (mode, ok) in [
+            (0o755, true),
+            (0o700, true),
+            (0o775, false),
+            (0o777, false),
+            (0o757, false),
+        ] {
+            let sub = dir.0.join(format!("d-{mode:o}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode)).unwrap();
+            let md = std::fs::metadata(&sub).unwrap();
+            assert_eq!(assess_dir_posture(&md).is_ok(), ok, "dir mode {mode:o}");
+        }
+    }
+
+    /// Item 4/5 at the store level: two
+    /// processes writing the SAME credential.
+    /// With verification inside the lock, every
+    /// put reports a truthful Committed (the old
+    /// second-transaction design could return
+    /// CommittedUnconfirmed when the other
+    /// writer landed between commit and verify);
+    /// the final value is one writer's, whole.
+    #[test]
+    fn two_processes_same_credential_serialize_truthfully() {
+        const TEST: &str = "two_processes_same_credential_serialize_truthfully";
+        if let Some((role, dir)) = child_spec(TEST) {
+            let store = FileCredentialStore::new(dir.join("gevcard.toml"));
+            let secret = format!("fixture-secret-writer-{role}");
+            for _ in 0..10 {
+                match store.put_credential("shared", &envelope("https://a.example", &secret)) {
+                    Ok(StoreWriteOutcome::Committed) => {}
+                    other => {
+                        eprintln!("child {role} put gave {other:?}");
+                        std::process::exit(3);
+                    }
+                }
+            }
+            return;
+        }
+        let dir = TestDir::new("same-cred");
+        let a = spawn_child(TEST, "a", &dir.0);
+        let b = spawn_child(TEST, "b", &dir.0);
+        for (child, what) in [(a, "writer a"), (b, "writer b")] {
+            let output = wait_child(child, what);
+            assert!(
+                output.status.success(),
+                "child ({what}) failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let store = dir.store();
+        let got = store.get_credential("shared").unwrap();
+        assert!(
+            ["fixture-secret-writer-a", "fixture-secret-writer-b"].contains(&got.secret().as_str()),
+            "the final value is one writer's whole envelope"
+        );
+    }
+
+    /// Item 5 (Linux, root-gated): genuine
+    /// cross-user posture outcomes, driven by
+    /// re-running this test binary as `nobody`
+    /// via setpriv. A foreign-owned store file
+    /// is refused (Integrity) — never repaired,
+    /// even when its mode is loose — and a store
+    /// directory the user cannot write surfaces
+    /// the typed Denied failure. Skips unless
+    /// the suite runs as root (only root can
+    /// manufacture a foreign owner here); Jojo's
+    /// non-root runs skip it, and the policy
+    /// matrix above covers the same-owner rows.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreign_owner_and_denied_directory_as_nobody() {
+        if effective_uid() != Some(0) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TestDir::new("nobody");
+        std::fs::set_permissions(&base.0, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // A copy of the test binary nobody can execute.
+        let bin = base.0.join("gevcard-test-bin");
+        std::fs::copy(std::env::current_exe().unwrap(), &bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // None = setpriv could not run at all;
+        // the test then skips (it only ever runs
+        // meaningfully as root on Linux).
+        let run_child = |role: &str| -> Option<std::process::Output> {
+            std::process::Command::new("setpriv")
+                .args(["--reuid=65534", "--regid=65534", "--clear-groups"])
+                .arg(&bin)
+                .args([
+                    "ai_engine::gevcard::tests::nobody_store_child",
+                    "--exact",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("GEV_NOBODY_ROLE", role)
+                .env("GEV_NOBODY_DIR", &base.0)
+                .output()
+                .ok()
+        };
+
+        let Some(setup) = run_child("setup") else {
+            return;
+        };
+        assert!(
+            setup.status.success(),
+            "nobody setup child failed: {}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+
+        // Plant the foreign-owned store files (as
+        // root) inside nobody-owned directories.
+        let planted = "# gevcard credential store\n\n[[credentials]]\nid = \"planted\"\norigin = \"https://a.example\"\nsecret = \"fixture-secret-planted\"\n";
+        for (case, mode) in [("filecase", 0o600), ("broadcase", 0o644)] {
+            let path = base.0.join(case).join("gevcard.toml");
+            std::fs::write(&path, planted).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        // The denied directory: nobody owns it
+        // but cannot write it.
+        std::fs::set_permissions(
+            base.0.join("deniedcase"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        let check = run_child("check").expect("setpriv ran for setup");
+        assert!(
+            check.status.success(),
+            "nobody check child failed: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let results = std::fs::read_to_string(base.0.join("results.txt")).unwrap();
+        for want in [
+            "filecase-get=Integrity",
+            "filecase-put=Integrity",
+            "broadcase-get=Integrity",
+            "deniedcase-put=Denied",
+            "okcase-get=Ok",
+        ] {
+            assert!(
+                results.lines().any(|line| line == want),
+                "missing `{want}` in nobody results:\n{results}"
+            );
+        }
+    }
+
+    /// The `nobody` child's entry point (see
+    /// `foreign_owner_and_denied_directory_as_nobody`).
+    /// Inert unless GEV_NOBODY_ROLE is set.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nobody_store_child() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(role) = std::env::var("GEV_NOBODY_ROLE") else {
+            return;
+        };
+        let base = PathBuf::from(std::env::var("GEV_NOBODY_DIR").unwrap());
+        fn classify<T>(r: &Result<T, CredentialError>) -> String {
+            match r {
+                Ok(_) => "Ok".to_string(),
+                Err(e) => format!("{e:?}"),
+            }
+        }
+        match role.as_str() {
+            "setup" => {
+                for case in ["filecase", "broadcase", "deniedcase", "okcase"] {
+                    let dir = base.join(case);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let store = FileCredentialStore::new(base.join("okcase").join("gevcard.toml"));
+                store
+                    .put_credential(
+                        "planted",
+                        &envelope("https://a.example", "fixture-secret-planted"),
+                    )
+                    .unwrap();
+            }
+            "check" => {
+                let mut lines = Vec::new();
+                let filecase = FileCredentialStore::new(base.join("filecase").join("gevcard.toml"));
+                lines.push(format!(
+                    "filecase-get={}",
+                    classify(&filecase.get_credential("planted"))
+                ));
+                lines.push(format!(
+                    "filecase-put={}",
+                    classify(&filecase.put_credential(
+                        "planted",
+                        &envelope("https://a.example", "fixture-secret-new")
+                    ))
+                ));
+                let broadcase =
+                    FileCredentialStore::new(base.join("broadcase").join("gevcard.toml"));
+                lines.push(format!(
+                    "broadcase-get={}",
+                    classify(&broadcase.get_credential("planted"))
+                ));
+                let deniedcase =
+                    FileCredentialStore::new(base.join("deniedcase").join("gevcard.toml"));
+                lines.push(format!(
+                    "deniedcase-put={}",
+                    classify(&deniedcase.put_credential(
+                        "planted",
+                        &envelope("https://a.example", "fixture-secret-new")
+                    ))
+                ));
+                let okcase = FileCredentialStore::new(base.join("okcase").join("gevcard.toml"));
+                lines.push(format!(
+                    "okcase-get={}",
+                    classify(&okcase.get_credential("planted"))
+                ));
+                std::fs::write(base.join("results.txt"), lines.join("\n")).unwrap();
+            }
+            other => panic!("unknown nobody role {other}"),
+        }
     }
 }

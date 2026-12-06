@@ -712,6 +712,7 @@ dependencies = [
  "tree-sitter-zig",
  "unicode-width",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

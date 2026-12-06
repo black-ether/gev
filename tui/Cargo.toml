@@ -83,6 +83,23 @@ tree-sitter-swift = "=0.7.4"
 tree-sitter-typescript = "=0.23.2"
 tree-sitter-zig = "=1.1.2"
 
+[target.'cfg(windows)'.dependencies]
+# gevcard file backend (A6e-E1 follow-up): Windows ACL
+# enforcement/verification for credential files — the
+# protected DACL is applied at temp creation
+# (CreateFileW + SECURITY_ATTRIBUTES) and verified on
+# reads (Get/SetNamedSecurityInfoW). The std library
+# exposes no ACL API, so this is the one sanctioned
+# platform dependency; Jojo approved it after the E1
+# report named the requirement. The version is the
+# one the existing tree already carries transitively
+# (errno / mio / rustix / stacker / winapi-util), so
+# no new package enters the lockfile — only gev's
+# edge to it, target-gated to Windows: non-Windows
+# builds never compile it. Features are the minimum
+# the ACL code uses.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [build-dependencies]
 # build.rs compiles the vendored grammars into a syntect dump
 # (OUT_DIR/fallback-syntaxes.bin) so startup loads a binary
