@@ -747,10 +747,35 @@ mod tests {
     /// them: Denied needs the OS to refuse our
     /// own store access, and Cancelled needs a
     /// human dismissing a prompt.
+    ///
+    /// The round-trip includes a process-restart
+    /// leg (Jojo's E2 acceptance condition): after
+    /// the put, a fresh process — this same test
+    /// binary re-invoked with the child env set,
+    /// the suite's established child pattern —
+    /// must resolve the credential, proving the
+    /// value survives outside the writing
+    /// process before the parent deletes it.
     #[test]
     fn keyring_native_smoke_opt_in() {
         const SMOKE_ENV: &str = "GEV_GEVCARD_KEYRING_SMOKE";
+        const SMOKE_CHILD_ENV: &str = "GEV_GEVCARD_KEYRING_SMOKE_CHILD";
         if std::env::var_os(SMOKE_ENV).is_none() {
+            return;
+        }
+        // The child leg of the restart check:
+        // resolve the credential the parent
+        // wrote, in a process that never wrote
+        // it. The child deletes nothing — the
+        // parent owns the lifecycle.
+        if let Ok(child_id) = std::env::var(SMOKE_CHILD_ENV) {
+            let store = KeyringCredentialStore::new();
+            assert_eq!(
+                store.resolve_credential(&child_id),
+                Ok("smoke-secret-disposable".to_string()),
+                "the restart-leg child must resolve the parent's credential"
+            );
+            eprintln!("keyring smoke: restart-leg child resolved id {child_id}");
             return;
         }
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -808,6 +833,28 @@ mod tests {
             store.resolve_credential(&id),
             Ok("smoke-secret-disposable".to_string())
         );
+        // Process-restart leg: a fresh process
+        // must resolve the credential before it
+        // is deleted here.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ai_engine::gevcard::keyring::tests::keyring_native_smoke_opt_in",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(SMOKE_CHILD_ENV, &id)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "keyring smoke: the restart-leg child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        eprintln!("keyring smoke: process-restart leg verified by a fresh process");
         assert_eq!(
             store.delete_credential(&id),
             Ok(StoreDeleteOutcome::Deleted)
