@@ -8,7 +8,11 @@
 //! output. It modifies no `rrg` code.
 
 pub mod ai;
-pub mod ailog;
+pub mod ai_engine;
+// The research logger lives behind the `ai_engine`
+// boundary (A1); this re-export preserves the historical
+// `crate::ailog` path so no call site changes.
+pub use ai_engine::ailog;
 pub mod app;
 pub mod clipboard;
 pub mod comments;
