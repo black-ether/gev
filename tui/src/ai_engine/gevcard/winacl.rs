@@ -59,8 +59,9 @@
 //!
 //! [`assess_file`] reads a file's descriptor
 //! back and judges it against the intended
-//! one: owner not the current user is
-//! [`AclVerdict::Refuse`] (never repaired —
+//! one: an owner that is neither the current
+//! user nor the token's default owner (below)
+//! is [`AclVerdict::Refuse`] (never repaired —
 //! gev does not take over another user's file);
 //! any other deviation — unprotected DACL, a
 //! missing DACL, an ACE for anyone outside the
@@ -76,6 +77,46 @@
 //! is normal (it is gev's shared config
 //! directory, not a credential file) and is not
 //! held against it.
+//!
+//! ## Who owns a new file: TokenUser vs TokenOwner
+//!
+//! Windows assigns a newly created object's
+//! owner from the creator token's *default
+//! owner* (`TokenOwner`), not from `TokenUser`.
+//! Under an ordinary, non-elevated token the
+//! default owner is the user's own SID, and the
+//! two are identical. Under an elevated
+//! administrator token the default owner is the
+//! built-in Administrators group SID
+//! (S-1-5-32-544): every file and directory the
+//! process creates is Administrators-owned.
+//! (Confirmed by Jojo's diagnostic on his
+//! machine, 2026-12-06: TokenUser …-1001,
+//! TokenOwner and both new-object owners
+//! S-1-5-32-544.) Ownership assessment therefore
+//! accepts exactly the two SIDs this process's
+//! own token names — `TokenUser` and
+//! `TokenOwner`. That is not a whitelist of
+//! foreign ownership: a file owned by any other
+//! principal (another user, SYSTEM) still
+//! refuses, and on a non-elevated token an
+//! Administrators-owned file refuses too,
+//! because there Administrators is not the
+//! token's default owner.
+//!
+//! ## Diagnostics
+//!
+//! [`diagnose_file`] / [`diagnose_directory`]
+//! return the verdict together with a
+//! [`RefusalReason`] and the owner's SID
+//! string, so a refusal can be attributed
+//! precisely (ownership mismatch, a disallowed
+//! ACE, an unprotected or missing DACL, a
+//! security-API failure) instead of collapsing
+//! into a bare verdict. SIDs of the user's own
+//! token and files are not secrets; no
+//! credential material is ever part of a
+//! diagnosis.
 
 use std::ffi::c_void;
 use std::io;
@@ -85,17 +126,18 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AddAccessAllowedAce, AllocateAndInitializeSid, CopySid, EqualSid, FreeSid, GetAce,
     GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
     IsValidSid, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-    SetSecurityDescriptorOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+    SetSecurityDescriptorOwner, TokenOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
     DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_OWNER,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
@@ -116,6 +158,56 @@ pub enum AclVerdict {
     /// repaired: gev does not take over, re-own
     /// or silently use another user's file.
     Refuse,
+}
+
+/// Why an assessment refused or asked for
+/// repair — the targeted, non-secret diagnostic
+/// that accompanies a non-Ok verdict (see the
+/// module docs' Diagnostics section).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// The owner is neither the token's user
+    /// nor its default owner.
+    OwnerMismatch,
+    /// The owner could not be read from the
+    /// descriptor at all.
+    OwnerUnreadable,
+    /// The DACL is not protected: inheritance
+    /// from the parent directory is live.
+    UnprotectedDacl,
+    /// No DACL is present (a NULL DACL grants
+    /// everyone full access), or the descriptor
+    /// read itself failed.
+    MissingDacl,
+    /// A deny ACE is present; none belongs in
+    /// the intended descriptor.
+    DenyAcePresent,
+    /// An ACE of a type the intended descriptor
+    /// never carries.
+    UnexpectedAceType,
+    /// An access-allowed ACE names a principal
+    /// outside the intended three.
+    OutsiderAce,
+    /// The user's own ACE is missing or grants
+    /// less than full access.
+    UserAceIncomplete,
+    /// A directory ACE grants write-like access
+    /// to a principal outside the intended
+    /// three.
+    OutsiderWriteAce,
+    /// A security API call failed mid-judgment.
+    SecurityApiFailure,
+}
+
+/// An assessment with its diagnostic context:
+/// the verdict, the precise reason when the
+/// verdict is not Ok, and the object's owner
+/// in SID string form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclDiagnosis {
+    pub verdict: AclVerdict,
+    pub reason: Option<RefusalReason>,
+    pub owner: Option<String>,
 }
 
 /// ACE type values (`ACE_HEADER::AceType` is a
@@ -209,6 +301,59 @@ fn current_user_sid() -> io::Result<Sid> {
     }
 }
 
+/// The current process's *default owner* SID,
+/// from its access token (`TokenOwner`): the
+/// owner Windows assigns to objects this
+/// process creates. Equal to the user SID
+/// under an ordinary token; the Administrators
+/// group SID under an elevated one (see the
+/// module docs).
+fn current_default_owner_sid() -> io::Result<Sid> {
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenOwner, std::ptr::null_mut(), 0, &mut needed);
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = GetTokenInformation(
+            token,
+            TokenOwner,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        );
+        let result = if ok == 0 {
+            Err(io::Error::from_raw_os_error(GetLastError() as i32))
+        } else {
+            let token_owner = &*(buf.as_ptr() as *const TOKEN_OWNER);
+            sid_from_psid(token_owner.Owner)
+        };
+        CloseHandle(token);
+        result
+    }
+}
+
+/// Render a SID in its string form
+/// (S-1-5-…) for diagnostics. The user's own
+/// SIDs are not secret material.
+fn sid_to_string(psid: PSID) -> Option<String> {
+    unsafe {
+        let mut wide: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(psid, &mut wide) == 0 || wide.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *wide.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+        LocalFree(wide as *mut c_void);
+        Some(text)
+    }
+}
+
 /// A well-known SID under the NT authority
 /// (SYSTEM: subauthorities [18]; Administrators:
 /// [32, 544]).
@@ -240,9 +385,12 @@ fn well_known_sid(subauthorities: &[u32]) -> io::Result<Sid> {
 }
 
 /// The intended descriptor's three principals,
-/// resolved once per operation.
+/// resolved once per operation, plus the
+/// token's default owner for ownership
+/// assessment (see the module docs).
 struct Principals {
     user: Sid,
+    token_owner: Sid,
     system: Sid,
     admins: Sid,
 }
@@ -251,9 +399,23 @@ impl Principals {
     fn new() -> io::Result<Principals> {
         Ok(Principals {
             user: current_user_sid()?,
+            token_owner: current_default_owner_sid()?,
             system: well_known_sid(&[18])?,
             admins: well_known_sid(&[32, 544])?,
         })
+    }
+
+    /// An owner is accepted iff it is one of
+    /// the two SIDs this process's own token
+    /// names: the user, or the default owner
+    /// Windows assigns to this process's
+    /// creations. Any other principal — another
+    /// user, SYSTEM — is foreign ownership.
+    fn is_accepted_owner(&self, psid: PSID) -> bool {
+        unsafe {
+            EqualSid(psid, self.user.as_psid()) != 0
+                || EqualSid(psid, self.token_owner.as_psid()) != 0
+        }
     }
 
     fn is_intended(&self, psid: PSID) -> bool {
@@ -410,16 +572,26 @@ fn read_descriptor(path: &Path, info: OBJECT_SECURITY_INFORMATION) -> io::Result
 /// descriptor itself — the tests drive it with
 /// locally built descriptors.
 fn assess_file_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals) -> AclVerdict {
+    assess_file_detailed(sd, principals).0
+}
+
+/// [`assess_file_descriptor`] with the precise
+/// refusal/repair reason attached.
+fn assess_file_detailed(
+    sd: PSECURITY_DESCRIPTOR,
+    principals: &Principals,
+) -> (AclVerdict, Option<RefusalReason>) {
     unsafe {
-        // Owner: not the current user is the one
+        // Owner: neither the token's user nor
+        // its default owner is the one
         // unrepairable fact.
         let mut owner: PSID = std::ptr::null_mut();
         let mut defaulted = 0i32;
         if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0 || owner.is_null() {
-            return AclVerdict::Refuse;
+            return (AclVerdict::Refuse, Some(RefusalReason::OwnerUnreadable));
         }
-        if EqualSid(owner, principals.user.as_psid()) == 0 {
-            return AclVerdict::Refuse;
+        if !principals.is_accepted_owner(owner) {
+            return (AclVerdict::Refuse, Some(RefusalReason::OwnerMismatch));
         }
         // The DACL must be present, protected
         // (inheritance cut), and exactly the
@@ -427,10 +599,10 @@ fn assess_file_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals) -> 
         let mut control: u16 = 0;
         let mut revision = 0u32;
         if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
-            return AclVerdict::Repair;
+            return (AclVerdict::Repair, Some(RefusalReason::SecurityApiFailure));
         }
         if control & SE_DACL_PROTECTED == 0 {
-            return AclVerdict::Repair;
+            return (AclVerdict::Repair, Some(RefusalReason::UnprotectedDacl));
         }
         let mut present = 0i32;
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -443,22 +615,22 @@ fn assess_file_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals) -> 
             // everyone full access in Windows
             // semantics — the broadest possible
             // deviation, and repairable.
-            return AclVerdict::Repair;
+            return (AclVerdict::Repair, Some(RefusalReason::MissingDacl));
         }
         let mut user_has_full = false;
         for i in 0..(*dacl).AceCount {
             let mut ace: *mut c_void = std::ptr::null_mut();
             if GetAce(dacl, i as u32, &mut ace) == 0 || ace.is_null() {
-                return AclVerdict::Repair;
+                return (AclVerdict::Repair, Some(RefusalReason::SecurityApiFailure));
             }
             let header = &*(ace as *const ACE_HEADER);
             if header.AceType == ACE_TYPE_DENIED {
                 // No deny ACE belongs in the
                 // intended descriptor.
-                return AclVerdict::Repair;
+                return (AclVerdict::Repair, Some(RefusalReason::DenyAcePresent));
             }
             if header.AceType != ACE_TYPE_ALLOWED {
-                return AclVerdict::Repair;
+                return (AclVerdict::Repair, Some(RefusalReason::UnexpectedAceType));
             }
             let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
             let sid = &allowed.SidStart as *const u32 as PSID;
@@ -466,16 +638,16 @@ fn assess_file_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals) -> 
                 if allowed.Mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS {
                     user_has_full = true;
                 } else {
-                    return AclVerdict::Repair;
+                    return (AclVerdict::Repair, Some(RefusalReason::UserAceIncomplete));
                 }
             } else if !principals.is_intended(sid) {
-                return AclVerdict::Repair;
+                return (AclVerdict::Repair, Some(RefusalReason::OutsiderAce));
             }
         }
         if user_has_full {
-            AclVerdict::Ok
+            (AclVerdict::Ok, None)
         } else {
-            AclVerdict::Repair
+            (AclVerdict::Repair, Some(RefusalReason::UserAceIncomplete))
         }
     }
 }
@@ -486,14 +658,23 @@ fn assess_file_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals) -> 
 /// ACE may grant write-like access to a SID
 /// outside the intended three.
 fn assess_directory_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals) -> AclVerdict {
+    assess_directory_detailed(sd, principals).0
+}
+
+/// [`assess_directory_descriptor`] with the
+/// precise refusal reason attached.
+fn assess_directory_detailed(
+    sd: PSECURITY_DESCRIPTOR,
+    principals: &Principals,
+) -> (AclVerdict, Option<RefusalReason>) {
     unsafe {
         let mut owner: PSID = std::ptr::null_mut();
         let mut defaulted = 0i32;
         if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0 || owner.is_null() {
-            return AclVerdict::Refuse;
+            return (AclVerdict::Refuse, Some(RefusalReason::OwnerUnreadable));
         }
-        if EqualSid(owner, principals.user.as_psid()) == 0 {
-            return AclVerdict::Refuse;
+        if !principals.is_accepted_owner(owner) {
+            return (AclVerdict::Refuse, Some(RefusalReason::OwnerMismatch));
         }
         let mut present = 0i32;
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -502,12 +683,12 @@ fn assess_directory_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals
             || present == 0
             || dacl.is_null()
         {
-            return AclVerdict::Refuse;
+            return (AclVerdict::Refuse, Some(RefusalReason::MissingDacl));
         }
         for i in 0..(*dacl).AceCount {
             let mut ace: *mut c_void = std::ptr::null_mut();
             if GetAce(dacl, i as u32, &mut ace) == 0 || ace.is_null() {
-                return AclVerdict::Refuse;
+                return (AclVerdict::Refuse, Some(RefusalReason::SecurityApiFailure));
             }
             let header = &*(ace as *const ACE_HEADER);
             if header.AceType != ACE_TYPE_ALLOWED {
@@ -516,11 +697,91 @@ fn assess_directory_descriptor(sd: PSECURITY_DESCRIPTOR, principals: &Principals
             let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
             let sid = &allowed.SidStart as *const u32 as PSID;
             if !principals.is_intended(sid) && allowed.Mask & WRITE_LIKE_MASK != 0 {
-                return AclVerdict::Refuse;
+                return (AclVerdict::Refuse, Some(RefusalReason::OutsiderWriteAce));
             }
         }
-        AclVerdict::Ok
+        (AclVerdict::Ok, None)
     }
+}
+
+/// The descriptor's owner in SID string form,
+/// for diagnostics.
+fn descriptor_owner_string(sd: PSECURITY_DESCRIPTOR) -> Option<String> {
+    unsafe {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut defaulted = 0i32;
+        if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0 || owner.is_null() {
+            return None;
+        }
+        sid_to_string(owner)
+    }
+}
+
+/// Diagnose the store file's descriptor: the
+/// verdict, the precise reason when it is not
+/// Ok, and the owner in SID string form.
+pub fn diagnose_file(path: &Path) -> io::Result<AclDiagnosis> {
+    let principals = Principals::new()?;
+    let sd = read_descriptor(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?;
+    let (verdict, reason) = assess_file_detailed(sd.as_ptr(), &principals);
+    Ok(AclDiagnosis {
+        verdict,
+        reason,
+        owner: descriptor_owner_string(sd.as_ptr()),
+    })
+}
+
+/// Diagnose the store directory's descriptor,
+/// as [`diagnose_file`] for directories.
+pub fn diagnose_directory(path: &Path) -> io::Result<AclDiagnosis> {
+    let principals = Principals::new()?;
+    let sd = read_descriptor(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?;
+    let (verdict, reason) = assess_directory_detailed(sd.as_ptr(), &principals);
+    Ok(AclDiagnosis {
+        verdict,
+        reason,
+        owner: descriptor_owner_string(sd.as_ptr()),
+    })
+}
+
+/// Test support: put a fixture directory under
+/// the intended directory descriptor (owner:
+/// the token's user; DACL: protected, the
+/// intended three at full access), so Windows
+/// tests judge the production rules against
+/// deliberately controlled security instead of
+/// the host TEMP directory's inherited ACLs.
+/// Production code never calls this — gev does
+/// not take over its shared config directory.
+#[cfg(test)]
+pub(crate) fn apply_fixture_directory_descriptor(path: &Path) -> io::Result<()> {
+    let principals = Principals::new()?;
+    let intended = intended_descriptor(&principals)?;
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut defaulted = 0i32;
+    if unsafe { GetSecurityDescriptorOwner(intended.as_ptr(), &mut owner, &mut defaulted) } == 0
+        || owner.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let wide = wide_path(path);
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            owner,
+            std::ptr::null_mut(),
+            intended.dacl(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
 }
 
 /// Assess the store file's descriptor.
@@ -677,6 +938,34 @@ mod tests {
             assess_file_descriptor(foreign.as_ptr(), &principals),
             AclVerdict::Refuse
         );
+        // And its reason is the ownership
+        // mismatch, precisely.
+        assert_eq!(
+            assess_file_detailed(foreign.as_ptr(), &principals),
+            (AclVerdict::Refuse, Some(RefusalReason::OwnerMismatch))
+        );
+
+        // The token's default owner (the
+        // Administrators SID under an elevated
+        // token, the user SID otherwise) with
+        // the intended DACL: Ok — that is the
+        // owner Windows itself assigns to this
+        // process's creations, not foreign
+        // ownership.
+        let default_owned = build_descriptor(
+            &principals.token_owner,
+            &[
+                (&principals.user, FILE_ALL_ACCESS),
+                (&principals.system, FILE_ALL_ACCESS),
+                (&principals.admins, FILE_ALL_ACCESS),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            assess_file_descriptor(default_owned.as_ptr(), &principals),
+            AclVerdict::Ok
+        );
 
         // Right owner, but an ACE for Everyone:
         // repair.
@@ -709,6 +998,42 @@ mod tests {
         );
     }
 
+    /// Characterization (from Jojo's diagnostic
+    /// on his machine, 2026-12-06): the token's
+    /// default owner is the user SID under an
+    /// ordinary token and the Administrators
+    /// SID under an elevated one, and a plainly
+    /// created file is owned by exactly that
+    /// SID. Any third possibility is a platform
+    /// fact this module's policy does not
+    /// cover — the assertions name both SIDs
+    /// rather than failing opaquely.
+    #[test]
+    fn token_owner_is_the_legitimate_default_owner() {
+        let principals = Principals::new().unwrap();
+        let user = sid_to_string(principals.user.as_psid()).unwrap();
+        let default_owner = sid_to_string(principals.token_owner.as_psid()).unwrap();
+        let admins = sid_to_string(principals.admins.as_psid()).unwrap();
+        assert!(
+            default_owner == user || default_owner == admins,
+            "TokenOwner {default_owner} is neither TokenUser {user} nor Administrators {admins}"
+        );
+        let dir = TestDir::new("owner");
+        let file = dir.0.join("plain.toml");
+        std::fs::write(&file, "x").unwrap();
+        let d = diagnose_file(&file).unwrap();
+        assert_eq!(
+            d.owner.as_deref(),
+            Some(default_owner.as_str()),
+            "a created file's owner is the token's default owner"
+        );
+        assert_ne!(
+            d.reason,
+            Some(RefusalReason::OwnerMismatch),
+            "the default owner must not read as foreign ownership"
+        );
+    }
+
     /// The no-insecure-window construction: a
     /// temp created through the hook carries
     /// the intended descriptor from birth.
@@ -718,7 +1043,14 @@ mod tests {
         let temp = dir.0.join("store.toml.tmp-1-1");
         let file = create_protected_temp(&temp).unwrap();
         drop(file);
-        assert_eq!(assess_file(&temp).unwrap(), AclVerdict::Ok);
+        let d = diagnose_file(&temp).unwrap();
+        assert_eq!(
+            d.verdict,
+            AclVerdict::Ok,
+            "owner {:?} reason {:?}",
+            d.owner,
+            d.reason
+        );
         // Exclusive creation: a second attempt
         // at the same path fails.
         assert!(create_protected_temp(&temp).is_err());
@@ -732,14 +1064,24 @@ mod tests {
         let dir = TestDir::new("repair");
         let target = dir.0.join("gevcard.toml");
         std::fs::write(&target, "x").unwrap();
-        let verdict = assess_file(&target).unwrap();
+        let d = diagnose_file(&target).unwrap();
         assert_eq!(
-            verdict,
+            d.verdict,
             AclVerdict::Repair,
-            "an inherited DACL is a deviation, got {verdict:?}"
+            "an inherited DACL is a deviation, got {:?} (owner {:?}, reason {:?})",
+            d.verdict,
+            d.owner,
+            d.reason
         );
         repair_file(&target).unwrap();
-        assert_eq!(assess_file(&target).unwrap(), AclVerdict::Ok);
+        let d = diagnose_file(&target).unwrap();
+        assert_eq!(
+            d.verdict,
+            AclVerdict::Ok,
+            "owner {:?} reason {:?}",
+            d.owner,
+            d.reason
+        );
         assert!(verify_landed(&target));
     }
 }

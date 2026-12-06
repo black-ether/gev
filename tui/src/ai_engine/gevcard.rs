@@ -597,6 +597,19 @@ impl FileCredentialStore {
         // through them); the directory at the END
         // of the resolution is what gets verified.
         let resolved = std::fs::canonicalize(&parent).map_err(|e| map_io(&e))?;
+        // The resolved object must actually BE
+        // a directory before any directory
+        // assessment judges it: a regular file
+        // sitting where the store's directory
+        // belongs is an unsupported object type,
+        // classified Unavailable — assessing its
+        // descriptor as a directory's would
+        // misreport it as a posture (Integrity)
+        // failure.
+        let resolved_md = std::fs::metadata(&resolved).map_err(|e| map_io(&e))?;
+        if !resolved_md.is_dir() {
+            return Err(CredentialError::Unavailable);
+        }
         verify_directory_posture(&resolved)?;
         match std::fs::metadata(&self.path) {
             Ok(_) => self.verify_file_posture(&resolved),
@@ -801,6 +814,16 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            // Windows: the host TEMP directory's
+            // inherited ACLs are the host's, not
+            // the fixture's — they can carry
+            // outsider write ACEs the production
+            // directory rule rightly refuses.
+            // Judge the rule against a
+            // deliberately controlled descriptor
+            // instead of the host environment.
+            #[cfg(windows)]
+            winacl::apply_fixture_directory_descriptor(&dir).unwrap();
             TestDir(dir)
         }
 
