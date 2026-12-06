@@ -843,19 +843,14 @@ fn append_gate(
 /// the lock wait is the 2-second management
 /// deadline, and a failure is reported, never
 /// absorbed.
-pub fn try_append_provider_to_config(
-    path: &std::path::Path,
-    provider: &Provider,
-) -> AppendAttempt {
+pub fn try_append_provider_to_config(path: &std::path::Path, provider: &Provider) -> AppendAttempt {
     use super::persist::{AppendOutcome as PersistAppendOutcome, PersistError};
     let opts = super::persist::TransactOpts::new(Duration::from_secs(2));
     match super::persist::append_locked(path, &opts, append_gate(provider)) {
         Ok(PersistAppendOutcome::Appended) => AppendAttempt::Appended {
             durability_uncertain: false,
         },
-        Ok(PersistAppendOutcome::Refused(AppendGate::Ineligible)) => {
-            AppendAttempt::Ineligible
-        }
+        Ok(PersistAppendOutcome::Refused(AppendGate::Ineligible)) => AppendAttempt::Ineligible,
         Ok(PersistAppendOutcome::Refused(AppendGate::AlreadyPresent)) => {
             AppendAttempt::AlreadyCommitted
         }
@@ -878,15 +873,9 @@ pub fn try_append_provider_to_config(
         Err(PersistError::LockUnavailable(e)) => {
             AppendAttempt::Failed(AppendFailure::LockUnavailable(e))
         }
-        Err(PersistError::LockContended) => {
-            AppendAttempt::Failed(AppendFailure::LockContended)
-        }
-        Err(PersistError::ReadFailed(e)) => {
-            AppendAttempt::Failed(AppendFailure::ReadFailed(e))
-        }
-        Err(PersistError::PreCommit(e)) => {
-            AppendAttempt::Failed(AppendFailure::PreCommit(e))
-        }
+        Err(PersistError::LockContended) => AppendAttempt::Failed(AppendFailure::LockContended),
+        Err(PersistError::ReadFailed(e)) => AppendAttempt::Failed(AppendFailure::ReadFailed(e)),
+        Err(PersistError::PreCommit(e)) => AppendAttempt::Failed(AppendFailure::PreCommit(e)),
         Err(PersistError::Aborted(never)) => match never {},
     }
 }
@@ -902,9 +891,7 @@ pub fn try_append_provider_to_config(
 /// New callers use the detailed attempt.
 pub fn append_provider_to_config(path: &std::path::Path, provider: &Provider) -> AppendOutcome {
     match try_append_provider_to_config(path, provider) {
-        AppendAttempt::Appended { .. } | AppendAttempt::AlreadyCommitted => {
-            AppendOutcome::Appended
-        }
+        AppendAttempt::Appended { .. } | AppendAttempt::AlreadyCommitted => AppendOutcome::Appended,
         AppendAttempt::Ineligible | AppendAttempt::Failed(_) => AppendOutcome::FellBack,
     }
 }
@@ -1999,15 +1986,13 @@ name = "NoEndpoint"
     fn a6c3_torn_file_is_refused_as_ineligible() {
         let dir = a6a_append_dir("wedge");
         let path = dir.join("ai.toml");
-        let original =
-            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
         // The state a killed physical append
         // leaves: the whole original plus a prefix
         // of the block it was writing (here cut
         // mid-string, exactly where a torn
         // `write_all` could stop).
-        let torn =
-            format!("{original}\n[[providers]]\nname = \"Torn\"\nbase_url = \"https://tor");
+        let torn = format!("{original}\n[[providers]]\nname = \"Torn\"\nbase_url = \"https://tor");
         std::fs::write(&path, &torn).unwrap();
         assert!(
             toml::from_str::<toml::Value>(&torn).is_err(),
@@ -2166,8 +2151,7 @@ name = "NoEndpoint"
     fn append_retry_after_a_committed_append_resolves_already_committed() {
         let dir = a6a_append_dir("idempotent");
         let path = dir.join("ai.toml");
-        let original =
-            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
         std::fs::write(&path, original).unwrap();
         let new = a6a_provider("Two", "https://two.example/v1");
         assert!(matches!(
@@ -2230,11 +2214,7 @@ name = "NoEndpoint"
         Some((role.to_string(), dir))
     }
 
-    fn spawn_append_child(
-        test: &str,
-        role: &str,
-        dir: &std::path::Path,
-    ) -> std::process::Child {
+    fn spawn_append_child(test: &str, role: &str, dir: &std::path::Path) -> std::process::Child {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -2249,10 +2229,7 @@ name = "NoEndpoint"
             .unwrap()
     }
 
-    fn wait_append_child(
-        mut child: std::process::Child,
-        what: &str,
-    ) -> std::process::Output {
+    fn wait_append_child(mut child: std::process::Child, what: &str) -> std::process::Output {
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
             match child.try_wait().unwrap() {
@@ -2326,8 +2303,7 @@ name = "NoEndpoint"
         }
         let dir = a6a_append_dir("concurrent");
         let target = dir.join("ai.toml");
-        let original =
-            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
         std::fs::write(&target, original).unwrap();
         let a = spawn_append_child(TEST, "a", &dir);
         let b = spawn_append_child(TEST, "b", &dir);
@@ -2380,8 +2356,7 @@ name = "NoEndpoint"
         }
         let dir = a6a_append_dir("interrupted");
         let target = dir.join("ai.toml");
-        let original =
-            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
         std::fs::write(&target, original).unwrap();
         let mut victim = spawn_append_child(TEST, "victim", &dir);
         // Wait until at least one append has
@@ -2481,7 +2456,10 @@ name = "NoEndpoint"
         // existing file is the user's, untouched.
         std::fs::write(&path, "model = \"mine\"\n").unwrap();
         ensure_template_at(&path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = \"mine\"\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "model = \"mine\"\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

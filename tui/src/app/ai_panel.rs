@@ -1751,9 +1751,7 @@ impl Model {
                 // landed (its confirmation may have
                 // been the only casualty): the entry
                 // is in ai.toml, written once.
-                self.ai_notice(format!(
-                    "provider {name} added (already saved in ai.toml)"
-                ));
+                self.ai_notice(format!("provider {name} added (already saved in ai.toml)"));
             }
             ai::AppendAttempt::Ineligible => {
                 self.state_ai.providers.push(crate::state::AddedProvider {
