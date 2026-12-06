@@ -44,6 +44,30 @@ toml = "=1.2.3"
 # crate pins.
 ureq = { version = "=3.1.4", features = ["rustls", "json"] }
 serde_json = "=1.0.154"
+# gevcard keyring backend (A6e-E2): native OS credential
+# storage — Windows Credential Manager, macOS Keychain,
+# Linux Secret Service — behind the engine's
+# CredentialStore contract. keyring 4.2.0 is the D1
+# record's provisional candidate (Hana's standalone
+# measurement: ~3.072 MiB marginal Linux footprint,
+# accepted subject to this checkpoint's integrated
+# measurement). keyring-core is the same release's core
+# library, linked directly because the mock store the
+# shared contract suite runs against and the store API
+# the backend builds entries through live there — the
+# keyring facade's own docs direct applications that
+# need store control to keyring-core, and its `v1`
+# facade cannot run the mock (its one-time global store
+# initialization owns the process default store).
+# Integrated measurement (this machine, release build,
+# E2): the dependency tree grows 227 → 328 unique
+# crates; the gev binary grows 48,408,536 →
+# 49,076,272 bytes as committed (+667,736) and to
+# 49,112,480 (+703,944, ~0.67 MiB) with the backend
+# forcibly linker-retained — the honest compiled-in
+# marginal cost, well inside the accepted figure.
+keyring = "=4.2.0"
+keyring-core = "=1.1.0"
 # Fallback highlighting for the languages with no tree-sitter
 # grammar (PowerShell / Julia / HCL): syntect, trimmed — no
 # bundled syntaxes, no bundled themes (the grammars are
