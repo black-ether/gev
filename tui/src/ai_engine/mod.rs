@@ -50,9 +50,20 @@
 //! panel resolves through them, and model discovery
 //! has a blocking entry point (`list_models`)
 //! beside the viewer's threaded `spawn_models`.
+//! A6c-1 adds safe configuration persistence
+//! (`persist`): the locked, atomic
+//! read-modify-write transaction (sidecar lock,
+//! fresh read inside the lock, temp + fsync +
+//! rename, typed pre/post-commit errors) that
+//! the configuration write paths will adopt in
+//! A6c-2/A6c-3 and gevcard will reuse in A6e.
+//! It lands mechanism-only — no production
+//! write path uses it yet — and is std-only
+//! (the `File::lock` family, Rust 1.89+).
 
 pub mod ailog;
 pub mod client;
 pub mod context;
+pub mod persist;
 pub mod retrieval;
 pub mod session;
