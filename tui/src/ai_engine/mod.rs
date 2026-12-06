@@ -11,7 +11,12 @@
 //! core (`client`): it resolves no paths of its own —
 //! the host hands in the `ai.toml` location — so its
 //! surface stays std + serde + serde_json + toml + ureq,
-//! plus the logger beside it.
+//! plus the logger beside it. A3 adds context
+//! preparation (`context`): the three policies'
+//! builders over plain data — the host hands in the
+//! outline or view text and the target, and the
+//! builders never see the host's document model.
 
 pub mod ailog;
 pub mod client;
+pub mod context;
