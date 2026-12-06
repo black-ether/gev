@@ -5545,3 +5545,463 @@ fn find_slash_types_text_in_edit_mode() {
     assert!(edit.lines[0].text.contains('/'), "/ was typed: {:?}", edit.lines[0].text);
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
+
+// ------------------------------------------------
+// A4 characterization: the NEED fetch resolution
+// (`ai_fetch`) pinned end-to-end through the panel
+// — the exact chunk that re-enters history and the
+// exact transcript notice — for all three NEED
+// forms, before the host-document seam is cut.
+// Expectations are literals derived from the
+// fixture documents, never from the code under
+// test.
+// ------------------------------------------------
+
+/// A fixture model over `src` with an authored
+/// section tree (the `two_root_model` pattern,
+/// parameterized).
+fn fetch_fixture(path: &str, src: &str, sections: Vec<Section>) -> Model {
+    let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+    let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
+    let outline = FileOutline {
+        path: path.to_string(),
+        lang: "rust".to_string(),
+        total_lines: lines.len(),
+        tier: Tier::Generic,
+        hash: String::new(),
+        sections,
+        stats,
+        fallback_reason: None,
+        lang_unknown: false,
+    };
+    Model::new(finish(outline, lines))
+}
+
+/// Drive one NEED fetch through the panel: the
+/// stub replies with `need_reply`, then a final
+/// answer. Returns (the fetched chunk exactly as
+/// it entered history, the transcript notice).
+fn fetch_round(m: &mut Model, need_reply: &str) -> (String, String) {
+    let url = ai_stub(vec![ai_sse(&[need_reply]), ai_sse(&["Done."])]);
+    open_ai(m, &url);
+    m.ai.input = "q".to_string();
+    m.ai.input_cursor = 1;
+    press(m, KeyCode::Enter);
+    ai_wait_idle(m);
+    assert_eq!(
+        m.ai.history.len(),
+        4,
+        "context question, NEED reply, fetched chunk, answer"
+    );
+    assert_eq!(ai_answers(m), vec!["Done.".to_string()]);
+    let notices = ai_notices(m);
+    assert_eq!(notices.len(), 1, "exactly the fetch notice: {notices:?}");
+    (m.ai.history[2].content.clone(), notices.into_iter().next().unwrap())
+}
+
+const FETCH_NESTED_SRC: &str = "fn outer() {\n    setup();\n    fn inner() {\n        deep();\n    }\n}\nfn other() {\n    z();\n}\n";
+
+fn fetch_nested_model() -> Model {
+    let mut outer = Section::new("fn", "fn outer() {", 1, 6);
+    outer.children = vec![Section::new("fn", "fn inner() {", 3, 5)];
+    fetch_fixture(
+        "nested.rs",
+        FETCH_NESTED_SRC,
+        vec![outer, Section::new("fn", "fn other() {", 7, 9)],
+    )
+}
+
+// ---- NEED: lines ----
+
+#[test]
+fn fetch_lines_in_range_returns_the_numbered_slice() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: lines 2-3");
+    assert_eq!(content, "[gev fetched: lines 2–3]\n2:     x();\n3: }");
+    assert_eq!(notice, "fetching lines 2–3 · +2 lines");
+}
+
+#[test]
+fn fetch_lines_reversed_range_is_normalized() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: lines 3-2");
+    assert_eq!(content, "[gev fetched: lines 2–3]\n2:     x();\n3: }");
+    assert_eq!(notice, "fetching lines 2–3 · +2 lines");
+}
+
+#[test]
+fn fetch_lines_single_number_fetches_that_line() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: lines 5");
+    assert_eq!(content, "[gev fetched: lines 5–5]\n5: fn b() {");
+    assert_eq!(notice, "fetching lines 5–5 · +1 lines");
+}
+
+#[test]
+fn fetch_lines_first_and_last_line() {
+    let mut m = two_root_model();
+    let (content, _) = fetch_round(&mut m, "NEED: lines 1-1");
+    assert_eq!(content, "[gev fetched: lines 1–1]\n1: fn a() {");
+    let mut m = two_root_model();
+    let (content, _) = fetch_round(&mut m, "NEED: lines 7-7");
+    assert_eq!(content, "[gev fetched: lines 7–7]\n7: }");
+}
+
+#[test]
+fn fetch_lines_past_eof_clamps_to_the_file_end() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: lines 6-99");
+    assert_eq!(content, "[gev fetched: lines 6–7]\n6:     y();\n7: }");
+    assert_eq!(notice, "fetching lines 6–7 · +2 lines");
+}
+
+#[test]
+fn fetch_lines_outside_the_file_reports_its_length() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: lines 8-9");
+    assert_eq!(
+        content,
+        "[gev fetched: lines 8–9]\nThat range is outside the file (7 lines)."
+    );
+    assert_eq!(notice, "fetching lines 8–9 · nothing found");
+}
+
+#[test]
+fn fetch_lines_blank_line_keeps_its_number_prefix() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: lines 4-4");
+    // Line 4 is blank: the numbered chunk line is
+    // the bare prefix, trailing space included.
+    assert_eq!(content, "[gev fetched: lines 4–4]\n4: ");
+    assert_eq!(notice, "fetching lines 4–4 · +1 lines");
+}
+
+// ---- NEED: section ----
+
+#[test]
+fn fetch_section_by_full_breadcrumb_path() {
+    let mut m = fetch_nested_model();
+    let (content, notice) = fetch_round(
+        &mut m,
+        "NEED: section \"fn outer() { > fn inner() {\"",
+    );
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn outer() { > fn inner() {\" (lines 3–5)]\n3:     fn inner() {\n4:         deep();\n5:     }"
+    );
+    assert_eq!(
+        notice,
+        "fetching section \"fn outer() { > fn inner() {\" · +3 lines"
+    );
+}
+
+#[test]
+fn fetch_section_by_unique_leaf_name() {
+    let mut m = fetch_nested_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: section \"fn inner() {\"");
+    // The header names the path as requested (the
+    // bare leaf), while the chunk is the matched
+    // section's range.
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn inner() {\" (lines 3–5)]\n3:     fn inner() {\n4:         deep();\n5:     }"
+    );
+    assert_eq!(notice, "fetching section \"fn inner() {\" · +3 lines");
+}
+
+#[test]
+fn fetch_section_unquoted_name() {
+    let mut m = fetch_nested_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: section fn other() {");
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn other() {\" (lines 7–9)]\n7: fn other() {\n8:     z();\n9: }"
+    );
+    assert_eq!(notice, "fetching section \"fn other() {\" · +3 lines");
+}
+
+#[test]
+fn fetch_section_no_match_lists_available_sections() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: section \"fn nope() {\"");
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn nope() {\"]\nNo section matches that path. Sections include:\nfn a() {\nfn b() {"
+    );
+    assert_eq!(notice, "fetching section \"fn nope() {\" · nothing found");
+}
+
+#[test]
+fn fetch_section_ambiguous_leaf_name_matches_nothing() {
+    let src = "fn left() {\n    fn inner() {\n        l();\n    }\n}\nfn right() {\n    fn inner() {\n        r();\n    }\n}\n";
+    let mut left = Section::new("fn", "fn left() {", 1, 5);
+    left.children = vec![Section::new("fn", "fn inner() {", 2, 4)];
+    let mut right = Section::new("fn", "fn right() {", 6, 10);
+    right.children = vec![Section::new("fn", "fn inner() {", 7, 9)];
+    let mut m = fetch_fixture("ambig.rs", src, vec![left, right]);
+    let (content, notice) = fetch_round(&mut m, "NEED: section \"fn inner() {\"");
+    // Two sections share the leaf name, so the
+    // fallback refuses and the reply lists every
+    // breadcrumb path in tree order.
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn inner() {\"]\nNo section matches that path. Sections include:\nfn left() {\nfn left() { > fn inner() {\nfn right() {\nfn right() { > fn inner() {"
+    );
+    assert_eq!(notice, "fetching section \"fn inner() {\" · nothing found");
+}
+
+#[test]
+fn fetch_section_listing_truncates_at_twenty() {
+    let names: Vec<String> = (1..=25).map(|i| format!("fn s{i:02}() {{}}")).collect();
+    let src = names
+        .iter()
+        .map(|n| format!("{n}\n"))
+        .collect::<String>();
+    let sections: Vec<Section> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Section::new("fn", n, i + 1, i + 1))
+        .collect();
+    let mut m = fetch_fixture("many.rs", &src, sections);
+    let (content, notice) = fetch_round(&mut m, "NEED: section \"fn absent() {\"");
+    let listing = names[..20].join("\n");
+    assert_eq!(
+        content,
+        format!(
+            "[gev fetched: section \"fn absent() {{\"]\nNo section matches that path. Sections include:\n{listing}"
+        )
+    );
+    assert_eq!(notice, "fetching section \"fn absent() {\" · nothing found");
+}
+
+#[test]
+fn fetch_section_range_is_clamped_by_the_load_pipeline() {
+    // Characterization finding: an authored range
+    // past EOF (1–99 over a 3-line file) never
+    // reaches the fetch — `outline::finish` clamps
+    // every section into the file at load time, so
+    // the header reports the clamped range and the
+    // chunk is the whole file.
+    let mut m = fetch_fixture(
+        "short.rs",
+        "fn a() {\n    x();\n}\n",
+        vec![Section::new("fn", "fn a() {", 1, 99)],
+    );
+    let (content, notice) = fetch_round(&mut m, "NEED: section \"fn a() {\"");
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn a() {\" (lines 1–3)]\n1: fn a() {\n2:     x();\n3: }"
+    );
+    assert_eq!(notice, "fetching section \"fn a() {\" · +3 lines");
+}
+
+#[test]
+fn fetch_section_starting_past_eof_is_clamped_to_the_last_line() {
+    let mut outer = Section::new("fn", "fn outer() {", 1, 6);
+    outer.children = vec![Section::new("fn", "fn inner() {", 3, 5)];
+    let mut m = fetch_fixture(
+        "nested.rs",
+        FETCH_NESTED_SRC,
+        vec![
+            outer,
+            Section::new("fn", "fn other() {", 7, 9),
+            Section::new("fn", "fn ghost() {", 20, 22),
+        ],
+    );
+    let (content, notice) = fetch_round(&mut m, "NEED: section \"fn ghost() {\"");
+    // Same clamp, at the range's start: the
+    // authored 20–22 collapses to the file's last
+    // line (9–9) at load time, so the fetch
+    // returns that line — the fetch's own
+    // past-EOF handling is unreachable through
+    // the panel today.
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn ghost() {\" (lines 9–9)]\n9: }"
+    );
+    assert_eq!(notice, "fetching section \"fn ghost() {\" · +1 lines");
+}
+
+#[test]
+fn fetch_section_end_before_start_fetches_the_start_line() {
+    let mut m = fetch_fixture(
+        "two.rs",
+        TWO_ROOT_SRC,
+        vec![
+            Section::new("fn", "fn a() {", 1, 3),
+            Section::new("fn", "fn b() {", 5, 3),
+        ],
+    );
+    let (content, notice) = fetch_round(&mut m, "NEED: section \"fn b() {\"");
+    assert_eq!(
+        content,
+        "[gev fetched: section \"fn b() {\" (lines 5–5)]\n5: fn b() {"
+    );
+    assert_eq!(notice, "fetching section \"fn b() {\" · +1 lines");
+}
+
+// ---- NEED: find ----
+
+#[test]
+fn fetch_find_returns_matching_lines_numbered() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: find \"x();\"");
+    assert_eq!(content, "[gev fetched: find \"x();\"]\n2:     x();");
+    assert_eq!(notice, "fetching find \"x();\" · +1 lines");
+}
+
+#[test]
+fn fetch_find_no_matches() {
+    let mut m = two_root_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: find \"absent\"");
+    assert_eq!(
+        content,
+        "[gev fetched: find \"absent\"]\nNo matches in this file."
+    );
+    assert_eq!(notice, "fetching find \"absent\" · nothing found");
+}
+
+const ZZ_SRC: &str = "fn a() {\n    zz zz zz\n}\nfn b() {\n    zz\n}\n";
+
+fn zz_model() -> Model {
+    fetch_fixture(
+        "zz.rs",
+        ZZ_SRC,
+        vec![
+            Section::new("fn", "fn a() {", 1, 3),
+            Section::new("fn", "fn b() {", 4, 6),
+        ],
+    )
+}
+
+#[test]
+fn fetch_find_dedupes_lines_with_multiple_matches() {
+    let mut m = zz_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: find \"zz\"");
+    // Line 2 matches three times; it is fetched
+    // once. Each matching line appears exactly
+    // once, in file order.
+    assert_eq!(
+        content,
+        "[gev fetched: find \"zz\"]\n2:     zz zz zz\n5:     zz"
+    );
+    assert_eq!(notice, "fetching find \"zz\" · +2 lines");
+}
+
+#[test]
+fn fetch_find_uppercase_query_is_case_sensitive() {
+    let mut m = zz_model();
+    let (content, notice) = fetch_round(&mut m, "NEED: find \"ZZ\"");
+    assert_eq!(
+        content,
+        "[gev fetched: find \"ZZ\"]\nNo matches in this file."
+    );
+    assert_eq!(notice, "fetching find \"ZZ\" · nothing found");
+}
+
+#[test]
+fn fetch_find_caps_at_fifty_lines_and_reports_the_rest() {
+    let src = (1..=60)
+        .map(|i| format!("needle {i}\n"))
+        .collect::<String>();
+    let mut m = fetch_fixture(
+        "needles.rs",
+        &src,
+        vec![Section::new("fn", "all", 1, 60)],
+    );
+    let (content, notice) = fetch_round(&mut m, "NEED: find \"needle\"");
+    let mut parts: Vec<String> = (1..=50)
+        .map(|i| format!("{i}: needle {i}"))
+        .collect();
+    parts.push("… and 10 more matching lines".to_string());
+    assert_eq!(
+        content,
+        format!("[gev fetched: find \"needle\"]\n{}", parts.join("\n"))
+    );
+    // The count is the lines shown (50), not the
+    // total matched (60) and not the content's
+    // line count (the "more" line is extra).
+    assert_eq!(notice, "fetching find \"needle\" · +50 lines");
+}
+
+#[test]
+fn fetch_find_exactly_fifty_matches_has_no_more_line() {
+    let src = (1..=50)
+        .map(|i| format!("needle {i}\n"))
+        .collect::<String>();
+    let mut m = fetch_fixture(
+        "needles.rs",
+        &src,
+        vec![Section::new("fn", "all", 1, 50)],
+    );
+    let (content, notice) = fetch_round(&mut m, "NEED: find \"needle\"");
+    let parts: Vec<String> = (1..=50)
+        .map(|i| format!("{i}: needle {i}"))
+        .collect();
+    assert_eq!(
+        content,
+        format!("[gev fetched: find \"needle\"]\n{}", parts.join("\n"))
+    );
+    assert_eq!(notice, "fetching find \"needle\" · +50 lines");
+}
+
+// ---- Payload pins (Full policy) ----
+
+/// The Full-policy first user message for
+/// `two_root_model` with the cursor on the file
+/// header (target: the first section), byte for
+/// byte.
+const FULL_FIRST_MESSAGE: &str = "File: two.rs (rust)\n\nOutline:\n>>> 1-3  fn a() {\n    5-7  fn b() {\n\nTarget: two.rs › fn a() { (lines 1-3)\n```rust\nfn a() {\n    x();\n}\n```\n\nQuestion: What does a do?";
+
+#[test]
+fn full_policy_first_message_is_byte_pinned() {
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Plain answer."])]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(m.ai.history[0].content, FULL_FIRST_MESSAGE);
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(
+        messages[1],
+        serde_json::json!({"role": "user", "content": FULL_FIRST_MESSAGE})
+    );
+}
+
+#[test]
+fn fetch_round_second_request_is_byte_pinned() {
+    let (url, bodies) = ai_stub_recording(vec![
+        ai_sse(&["NEED: lines 1-2"]),
+        ai_sse(&["Fetched answer."]),
+    ]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    // The follow-up request is the stable system
+    // prefix, the first message, the NEED reply
+    // itself, and the fetched chunk as a user
+    // message — nothing else, byte for byte.
+    assert_eq!(
+        second["messages"],
+        serde_json::json!([
+            first["messages"][0],
+            {"role": "user", "content": FULL_FIRST_MESSAGE},
+            {"role": "assistant", "content": "NEED: lines 1-2"},
+            {"role": "user", "content": "[gev fetched: lines 1–2]\n1: fn a() {\n2:     x();"}
+        ])
+    );
+}
