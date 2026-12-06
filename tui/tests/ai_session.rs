@@ -25,6 +25,13 @@
 //!    the retained fifth NEED reply, the must-answer
 //!    redispatch, the sixth reply final) driven
 //!    without the panel.
+//! 5. The selection block (A6d follow-up): a host
+//!    resolving a rejected explicit selection through
+//!    the engine gets a blocked config, and
+//!    `Session::send` refuses — the transmission
+//!    block lives in the engine, not in any host's
+//!    UI. Explicitly resolving another provider
+//!    lifts it.
 //!
 //! In every proof the host renders ONLY committed
 //! final answers to its "stdout" (the clean-output
@@ -33,8 +40,8 @@
 //! NEED protocol text can leak into clean output.
 
 use gev::ai::{
-    AiProviders, AnswerDisposition, ChatMessage, HostDocument, Outcome, SectionEntry,
-    SendOutcome, Session,
+    AiProviders, AnswerDisposition, ChatMessage, HostDocument, Outcome, Refusal,
+    SectionEntry, SendOutcome, Session,
 };
 use gev::ailog::{AiLogger, TargetInfo};
 use std::cell::Cell;
@@ -815,5 +822,99 @@ fn session_cap_exhaustion_keeps_the_retained_need_out_of_clean_output() {
     assert_eq!(
         messages[11],
         serde_json::json!({"role": "user", "content": MUST_ANSWER})
+    );
+}
+
+// ---- Proof 5: the selection block (A6d follow-up) --
+
+#[test]
+fn session_send_refuses_a_rejected_selection_and_never_transmits() {
+    // The second-host proof of the A6d follow-up
+    // correction: a host with NO panel resolves
+    // through the engine — and gets the block. The
+    // explicitly selected provider was rejected for
+    // an invalid authentication definition; the
+    // resolved config carries the SelectionBlock,
+    // `Session::send` refuses with the typed
+    // refusal, and the stub — which hosts BOTH
+    // providers' endpoints, so a transmission to
+    // either would be recorded — receives nothing.
+    // Explicitly resolving another provider lifts
+    // the block, and the send then goes to that
+    // provider only.
+    let tmp = TempDir::new("blocked");
+    let stub = start_stub(vec![reply(&["Local answer."], (40, 3))]);
+    let path = tmp.0.join("ai.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[providers]]\nname = \"Broken\"\nbase_url = \"{}\"\nauth = \"bogus\"\napi_key_env = \"\"\nmodel = \"stub/broken\"\n\
+             [[providers]]\nname = \"Local\"\nbase_url = \"{}\"\napi_key_env = \"\"\nmodel = \"stub/local\"\n",
+            stub.base_url, stub.base_url
+        ),
+    )
+    .unwrap();
+    let providers = AiProviders::load_from(&path);
+    assert_eq!(providers.auth_rejections.len(), 1);
+
+    // The blocked resolution: the config names the
+    // rejected provider and carries the block.
+    let blocked = providers.resolve(Some("Broken"), None);
+    assert_eq!(blocked.provider_name, "Broken");
+    assert_eq!(blocked.base_url, "", "the blocked config has no endpoint");
+    let block = blocked
+        .selection_block
+        .clone()
+        .expect("the block is carried");
+    assert_eq!(block.provider_name, "Broken");
+
+    let mut session = Session::new();
+    session.set_config(blocked.clone());
+    let doc = EmptyDoc::new();
+    let question = "What does the widget do?";
+    let outcome = session.send(
+        question,
+        pending(&session, &blocked, question),
+        &document_target(),
+    );
+    assert_eq!(
+        outcome,
+        SendOutcome::Refused(Refusal::SelectedProviderRejected),
+        "the engine refuses the send — no panel involved"
+    );
+    assert!(session.history_is_empty(), "a refused send records no turn");
+    assert!(
+        session.poll(&doc).is_empty(),
+        "nothing is in flight after the refusal"
+    );
+    assert_eq!(
+        lock_unpoisoned(&stub.bodies).len(),
+        0,
+        "no request reached either provider's endpoint"
+    );
+
+    // The lift: the host explicitly resolves another
+    // (valid) provider — the selection moved, so
+    // the block is gone — and the send goes out to
+    // that provider only.
+    let chosen = providers.resolve(Some("Local"), None);
+    assert!(chosen.selection_block.is_none());
+    session.set_config(chosen.clone());
+    let outcome = session.send(
+        question,
+        pending(&session, &chosen, question),
+        &document_target(),
+    );
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    let outcomes = drive(&mut session, &doc);
+    let mut host = CleanHost::default();
+    host.apply(&outcomes);
+    assert_eq!(host.stdout, "Local answer.");
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 1, "exactly one request left the machine");
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(
+        body["model"], "stub/local",
+        "the explicitly chosen provider's model was used"
     );
 }

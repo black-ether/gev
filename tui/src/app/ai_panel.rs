@@ -132,6 +132,16 @@ pub struct AiPanel {
     context_policy: ai::ContextPolicy,
     /// Index into `providers` of the active provider.
     pub(super) active_provider: usize,
+    /// The selection block armed at the last open
+    /// (A6d follow-up): the explicitly selected
+    /// provider was rejected for an invalid
+    /// authentication definition, so the session's
+    /// config is the blocked stand-in and sends
+    /// refuse. Re-derived from a fresh load at every
+    /// open (a repaired definition lifts it there);
+    /// an explicit provider selection supersedes it
+    /// (see `ai_apply_provider`).
+    selection_block: Option<ai::SelectionBlock>,
     /// The provider/model switcher dropdown, while open.
     pub(super) dropdown: Option<AiDropdown>,
     /// The in-flight `GET /models` receiver, and the
@@ -316,12 +326,31 @@ impl Model {
         self.ai.providers = merged.list.clone();
         self.ai.system_extra = merged.system_prompt_extra.clone();
         self.ai.context_policy = merged.context_policy;
+        // The name the user explicitly selected, when
+        // either selection source names one: the
+        // remembered choice wins over the config's
+        // `provider` selector, matching resolution's
+        // own order. The selection-fate notice below
+        // is measured against this name.
+        let requested = self
+            .state_ai
+            .provider
+            .clone()
+            .or_else(|| merged.preferred.clone());
         // The active provider, by the engine's
         // resolution rule: the remembered choice,
         // else the config's `provider` selector, else
         // the first entry — located in the merged
         // list for the panel's index bookkeeping.
+        // When the selected provider was rejected for
+        // an invalid authentication definition the
+        // resolution is the blocked stand-in (A6d
+        // follow-up): its name is in no list, the
+        // index falls back to 0 as bookkeeping only,
+        // and the block is armed for
+        // `ai_apply_provider` to apply.
         let selected = merged.resolve(self.state_ai.provider.as_deref(), None);
+        self.ai.selection_block = selected.selection_block.clone();
         self.ai.active_provider = self
             .ai
             .providers
@@ -389,6 +418,26 @@ impl Model {
         for error in &merged.auth_errors {
             self.ai_notice(format!("ai.toml: {error}"));
         }
+        // The selection's fate, stated once at open
+        // (A6d follow-up). A blocked selection says
+        // sending is off and how it comes back on. A
+        // selection lost for any other reason (the
+        // provider was deleted or renamed) keeps its
+        // historical fallthrough — but the substitute
+        // is named, so the switch is never silent.
+        if let Some(block) = &selected.selection_block {
+            self.ai_notice(format!(
+                "the selected provider \"{}\" can't be used — sending is blocked until its definition is repaired or you select another provider (Ctrl+P)",
+                block.provider_name
+            ));
+        } else if let Some(requested) = &requested {
+            if selected.provider_name != *requested {
+                self.ai_notice(format!(
+                    "selected provider \"{requested}\" is unavailable — \"{}\" is active instead",
+                    selected.provider_name
+                ));
+            }
+        }
         // The panel always opens — a missing key is a
         // notice inside it (and sends refuse), never a
         // locked door: the provider switcher must stay
@@ -410,7 +459,32 @@ impl Model {
     /// the panel and any other host resolve
     /// identically, the trimmed-override rule
     /// included (A6b).
+    ///
+    /// While a selection block is armed (A6d
+    /// follow-up), the blocked stand-in is applied
+    /// instead: no listed provider's config may take
+    /// the session over, or a send would reach the
+    /// substitute. The block lifts here only when
+    /// the remembered selection has explicitly moved
+    /// to another listed provider — a switch in the
+    /// dropdown, or a provider added and selected in
+    /// the form: both write the pick before applying,
+    /// so the pick naming a different listed provider
+    /// is exactly the superseding user action. A
+    /// model pick for the displayed provider writes
+    /// no pick and so never lifts it.
     fn ai_apply_provider(&mut self) {
+        if let Some(block) = self.ai.selection_block.clone() {
+            let moved_on = self.state_ai.provider.as_deref().is_some_and(|pick| {
+                pick != block.provider_name && self.ai.providers.iter().any(|p| p.name == pick)
+            });
+            if !moved_on {
+                let cfg = ai::blocked_config(&block, &self.ai.system_extra, self.ai.context_policy);
+                self.ai.session.set_config(cfg);
+                return;
+            }
+            self.ai.selection_block = None;
+        }
         let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
             return;
         };
@@ -1346,6 +1420,22 @@ impl Model {
             // preview line shows it. Nothing else
             // happens on this Enter.
             ai::SendOutcome::CapWarning { .. } => {}
+            // The selection block (A6d follow-up): the
+            // send refused in the engine, before any
+            // endpoint was involved. The wording names
+            // the cause — the selected provider's
+            // invalid authentication definition — and
+            // both ways out.
+            ai::SendOutcome::Refused(ai::Refusal::SelectedProviderRejected) => {
+                let detail = cfg
+                    .selection_block
+                    .as_ref()
+                    .map(|b| format!("\"{}\" ({})", b.provider_name, b.reason))
+                    .unwrap_or_else(|| format!("\"{}\"", cfg.provider_name));
+                self.ai_notice(format!(
+                    "sending is blocked: the selected provider {detail} has an invalid authentication definition — repair it in ai.toml, or press Ctrl+P to select another provider"
+                ));
+            }
             ai::SendOutcome::Refused(ai::Refusal::NoKey) => {
                 self.ai_notice(ai_setup_notice(&cfg));
             }

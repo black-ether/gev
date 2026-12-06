@@ -82,6 +82,16 @@ pub enum Refusal {
     StoreCancelled,
     /// The active provider has no model chosen.
     NoModel,
+    /// The explicitly selected provider was rejected
+    /// for an invalid authentication definition (A6d
+    /// follow-up): the resolved config carries a
+    /// `SelectionBlock`, and no request may be
+    /// transmitted — to any endpoint — until the
+    /// definition is repaired or another provider is
+    /// explicitly selected. Enforced here, in the
+    /// engine, so every host resolving through it
+    /// gets the block, not only the editor's panel.
+    SelectedProviderRejected,
 }
 
 /// How a `Session::send` ended.
@@ -383,6 +393,16 @@ impl Session {
         let Some(cfg) = self.config.clone() else {
             return SendOutcome::Refused(Refusal::NoConfig);
         };
+        // The selection block is checked before
+        // everything else: a blocked config has no
+        // endpoint, no key and no model by
+        // construction, and none of those absences is
+        // the story — the story is that the send is
+        // refused, full stop, so the user's request
+        // can never reach a substitute endpoint.
+        if cfg.selection_block.is_some() {
+            return SendOutcome::Refused(Refusal::SelectedProviderRejected);
+        }
         // The panel opens even when the active provider
         // is unusable; sending is where that refuses.
         // The refusal names the resolution class

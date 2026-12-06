@@ -265,6 +265,28 @@ impl Provider {
     }
 }
 
+/// The transmission block on a resolved config
+/// (A6d follow-up): the explicitly selected provider
+/// was rejected for an invalid authentication
+/// definition, so no request may be transmitted —
+/// not to another provider, and not to the built-in
+/// default — until the definition is repaired (a
+/// later load resolves the selection normally
+/// again) or the user explicitly selects another
+/// provider. The block is computed in
+/// `AiProviders::resolve` and carried on the config
+/// so EVERY host resolving through the engine
+/// inherits it; `Session::send` refuses on it
+/// before any other check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionBlock {
+    /// The explicitly selected provider's name.
+    pub provider_name: String,
+    /// Why its definition was rejected (the
+    /// `interpret_auth` reason, verbatim).
+    pub reason: String,
+}
+
 /// The resolved AI configuration: one provider with
 /// its effective model (a per-provider `state.toml`
 /// override beats the provider's own default), plus
@@ -298,6 +320,12 @@ pub struct AiConfig {
     /// The initial-context policy (see `ContextPolicy`):
     /// resolved from `ai.toml`'s `context_policy` key.
     pub context_policy: ContextPolicy,
+    /// Set when this config is the blocked stand-in
+    /// for a rejected selected provider (see
+    /// `SelectionBlock`): the endpoint fields are
+    /// empty — the config names the rejected
+    /// provider and can send nothing.
+    pub selection_block: Option<SelectionBlock>,
 }
 
 impl Default for AiConfig {
@@ -311,6 +339,7 @@ impl Default for AiConfig {
             credential: String::new(),
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
+            selection_block: None,
         }
     }
 }
@@ -347,6 +376,25 @@ struct ProviderFile {
     credential: Option<String>,
 }
 
+/// One provider entry the parser rejected for an
+/// invalid explicit authentication shape (A6d), in
+/// structured form: the entry's name and the
+/// rejection's reason. `AiProviders::auth_errors`
+/// carries the same rejections as user-worded
+/// messages for display; this list is what
+/// resolution consults — an explicitly selected
+/// entry found here blocks the send instead of
+/// silently yielding to a substitute (A6d
+/// follow-up; see `AiProviders::resolve`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthRejection {
+    /// The rejected entry's name.
+    pub name: String,
+    /// Why it was rejected (the `interpret_auth`
+    /// reason, verbatim).
+    pub reason: String,
+}
+
 /// The parsed provider set from one `ai.toml`: the
 /// list (never empty — the built-in default stands in
 /// when the file names none), the config-level
@@ -375,6 +423,12 @@ pub struct AiProviders {
     /// (the panel shows these at open) instead of
     /// the provider silently vanishing.
     pub auth_errors: Vec<String>,
+    /// The same rejections in structured form
+    /// (name + reason), parallel to `auth_errors`:
+    /// resolution matches explicit selections
+    /// against these names to enforce the
+    /// no-substitution block (A6d follow-up).
+    pub auth_rejections: Vec<AuthRejection>,
 }
 
 impl Default for AiProviders {
@@ -386,6 +440,7 @@ impl Default for AiProviders {
             log_dir: None,
             context_policy: ContextPolicy::default(),
             auth_errors: Vec::new(),
+            auth_rejections: Vec::new(),
         }
     }
 }
@@ -434,6 +489,7 @@ impl AiProviders {
                 .map(ContextPolicy::parse)
                 .unwrap_or_default(),
             auth_errors: Vec::new(),
+            auth_rejections: Vec::new(),
         };
         // The v1 flat provider, synthesised from the
         // flat resolution (defaults per missing field).
@@ -474,9 +530,15 @@ impl AiProviders {
                         credential: flat.credential,
                     });
                 }
-                Err(reason) => out.auth_errors.push(format!(
-                    "provider \"{name}\": {reason} — the entry was ignored"
-                )),
+                Err(reason) => {
+                    out.auth_errors.push(format!(
+                        "provider \"{name}\": {reason} — the entry was ignored"
+                    ));
+                    out.auth_rejections.push(AuthRejection {
+                        name: name.to_string(),
+                        reason,
+                    });
+                }
             }
         }
         for entry in file.providers.unwrap_or_default() {
@@ -514,6 +576,10 @@ impl AiProviders {
                     out.auth_errors.push(format!(
                         "provider \"{name}\": {reason} — the entry was ignored"
                     ));
+                    out.auth_rejections.push(AuthRejection {
+                        name: name.to_string(),
+                        reason,
+                    });
                     continue;
                 }
             };
@@ -579,27 +645,60 @@ impl AiProviders {
         merged
     }
 
-    /// Resolve the effective config: the provider named
-    /// by `active` (the state override) when it exists,
-    /// else the config's `provider` selector, else the
-    /// first entry; the model is the per-provider
-    /// `model_override` when given, else the provider's
-    /// own default. The assembly itself — override
-    /// application included — is `config_for`, the one
+    /// Resolve the effective config. The explicit
+    /// selections are walked in resolution order —
+    /// `active` (the state pick) first, then the
+    /// config's `provider` selector — and the first
+    /// one naming a listed provider selects it; with
+    /// no explicit selection in the list, the first
+    /// entry (or the built-in default) stands in.
+    /// The model is the per-provider `model_override`
+    /// when given, else the provider's own default.
+    /// The assembly itself — override application
+    /// included — is `config_for`, the one
     /// implementation every host resolves through.
+    ///
+    /// One stop in the walk is new (A6d follow-up):
+    /// an explicit selection naming a provider the
+    /// parser REJECTED for an invalid authentication
+    /// definition does not fall through — not to the
+    /// next selection, not to the first entry, not
+    /// to the built-in default. Resolution returns
+    /// the blocked stand-in (`blocked_config`)
+    /// instead, so no host can transmit the user's
+    /// request to an endpoint the user did not
+    /// choose. A selection absent for any other
+    /// reason (deleted, renamed, never existed) is
+    /// not in the rejection set and falls through
+    /// exactly as it always has.
     pub fn resolve(
         &self,
         active: Option<&str>,
         model_override: Option<&str>,
     ) -> AiConfig {
-        let provider = active
-            .and_then(|n| self.provider_named(n))
-            .or_else(|| {
-                self.preferred
-                    .as_deref()
-                    .and_then(|n| self.provider_named(n))
-            })
-            .or_else(|| self.list.first())
+        for name in [active, self.preferred.as_deref()].into_iter().flatten() {
+            if let Some(provider) = self.provider_named(name) {
+                return config_for(
+                    provider,
+                    model_override,
+                    &self.system_prompt_extra,
+                    self.context_policy,
+                );
+            }
+            if let Some(rejection) = self.auth_rejections.iter().find(|r| r.name == name) {
+                return blocked_config(
+                    &SelectionBlock {
+                        provider_name: rejection.name.clone(),
+                        reason: rejection.reason.clone(),
+                    },
+                    &self.system_prompt_extra,
+                    self.context_policy,
+                );
+            }
+        }
+        let provider = self
+            .list
+            .first()
             .cloned()
             .unwrap_or_else(Provider::default_openrouter);
         config_for(
@@ -641,6 +740,34 @@ pub fn config_for(
         credential: provider.credential.clone(),
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
+        selection_block: None,
+    }
+}
+
+/// The blocked stand-in config for a rejected
+/// selected provider: it names the provider and
+/// carries the `SelectionBlock`, with no endpoint,
+/// no key source and no model — nothing about it
+/// can be sent anywhere. This is the assembly
+/// `AiProviders::resolve` returns for the blocked
+/// case, shared with hosts that hold their own
+/// working list (the editor's panel re-applies it
+/// for as long as the blocked selection stands).
+pub fn blocked_config(
+    block: &SelectionBlock,
+    system_prompt_extra: &str,
+    context_policy: ContextPolicy,
+) -> AiConfig {
+    AiConfig {
+        provider_name: block.provider_name.clone(),
+        base_url: String::new(),
+        model: String::new(),
+        api_key_env: String::new(),
+        auth: AuthMethod::None,
+        credential: String::new(),
+        system_prompt_extra: system_prompt_extra.to_string(),
+        context_policy,
+        selection_block: Some(block.clone()),
     }
 }
 
@@ -3143,6 +3270,134 @@ name = "NoEndpoint"
         assert_eq!(p.list.len(), 1);
         assert_eq!(p.list[0].name, "Fine");
         assert_eq!(p.auth_errors.len(), 1);
+    }
+
+    // ---- A6d follow-up: the selection block ------
+    // A rejected explicit selection must not fall
+    // through to a substitute (the 4906606
+    // characterization); resolution returns the
+    // blocked stand-in, and `Session::send` refuses
+    // on it. These pins are the engine half — the
+    // panel and second-host pins live with their
+    // hosts.
+
+    #[test]
+    fn a6d_fix_rejections_are_recorded_structured_and_ride_the_merge() {
+        let p = AiProviders::from_toml_str(concat!(
+            "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\n",
+            "[[providers]]\nname = \"Fine\"\nbase_url = \"https://f.example/v1\"\n",
+        ));
+        assert_eq!(p.auth_rejections.len(), 1, "{:?}", p.auth_rejections);
+        assert_eq!(p.auth_rejections[0].name, "Broken");
+        assert!(
+            p.auth_rejections[0]
+                .reason
+                .contains("unrecognized auth value \"bogus\""),
+            "{}",
+            p.auth_rejections[0].reason
+        );
+        // The structured set rides the fallback
+        // merge exactly like the display messages.
+        let merged = p.merged_with_fallbacks(&[]);
+        assert_eq!(merged.auth_rejections.len(), 1);
+        assert_eq!(merged.auth_rejections[0].name, "Broken");
+    }
+
+    #[test]
+    fn a6d_fix_resolve_blocks_a_rejected_pick_and_selector() {
+        let text = concat!(
+            "provider = \"AlsoBroken\"\n",
+            "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n",
+            "[[providers]]\nname = \"AlsoBroken\"\nbase_url = \"https://a.example/v1\"\nauth = \"stored\"\nmodel = \"a/1\"\n",
+            "[[providers]]\nname = \"Local\"\nbase_url = \"https://l.example/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
+        );
+        let p = AiProviders::from_toml_str(text);
+        // The state pick names a rejected provider:
+        // blocked — NOT the selector's provider, NOT
+        // the first entry, NOT the default.
+        let cfg = p.resolve(Some("Broken"), None);
+        assert_eq!(cfg.provider_name, "Broken");
+        assert_eq!(cfg.base_url, "", "the blocked config has no endpoint");
+        let block = cfg.selection_block.expect("the block is carried");
+        assert_eq!(block.provider_name, "Broken");
+        assert!(block.reason.contains("unrecognized auth value"));
+        // No pick: the config selector names the
+        // other rejected provider — blocked the same
+        // way (the pick's absence does not unblock
+        // the selector's rejection).
+        let cfg = p.resolve(None, None);
+        assert_eq!(cfg.provider_name, "AlsoBroken");
+        let block = cfg.selection_block.expect("the block is carried");
+        assert!(block.reason.contains("requires a credential reference"));
+        // An unselected resolution (a pick naming a
+        // listed provider) is untouched by the
+        // rejections around it.
+        let cfg = p.resolve(Some("Local"), None);
+        assert_eq!(cfg.provider_name, "Local");
+        assert_eq!(cfg.base_url, "https://l.example/v1");
+        assert!(cfg.selection_block.is_none());
+    }
+
+    #[test]
+    fn a6d_fix_resolve_blocks_the_only_provider_instead_of_the_default() {
+        // The characterized scenario C at engine
+        // level: the rejected provider is the only
+        // one defined and the pick names it. The
+        // list's stand-in is the built-in default —
+        // resolution must NOT hand it out as the
+        // send target.
+        let p = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\n",
+        );
+        assert_eq!(p.list, vec![Provider::default_openrouter()]);
+        let cfg = p.resolve(Some("Broken"), None);
+        assert_eq!(cfg.provider_name, "Broken");
+        assert_ne!(cfg.base_url, DEFAULT_BASE_URL);
+        assert_eq!(cfg.base_url, "");
+        assert!(cfg.selection_block.is_some());
+        // With NO explicit selection, the same set
+        // resolves to the default exactly as before:
+        // the block belongs to the selection, not
+        // the set.
+        let cfg = p.resolve(None, None);
+        assert_eq!(cfg.provider_name, "OpenRouter");
+        assert!(cfg.selection_block.is_none());
+    }
+
+    #[test]
+    fn a6d_fix_resolve_keeps_the_deleted_provider_fallthrough() {
+        let text = concat!(
+            "provider = \"Local\"\n",
+            "[[providers]]\nname = \"Local\"\nbase_url = \"https://l.example/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
+            "[[providers]]\nname = \"Other\"\nbase_url = \"https://o.example/v1\"\napi_key_env = \"\"\nmodel = \"o/1\"\n",
+        );
+        let p = AiProviders::from_toml_str(text);
+        assert!(p.auth_rejections.is_empty());
+        // A pick naming a provider absent for a
+        // non-auth reason falls through to the
+        // selector, as it always has — no block.
+        let cfg = p.resolve(Some("Gone"), None);
+        assert_eq!(cfg.provider_name, "Local");
+        assert!(cfg.selection_block.is_none());
+        // With no selector either, the first entry.
+        let p = AiProviders::from_toml_str(concat!(
+            "[[providers]]\nname = \"Local\"\nbase_url = \"https://l.example/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
+            "[[providers]]\nname = \"Other\"\nbase_url = \"https://o.example/v1\"\napi_key_env = \"\"\nmodel = \"o/1\"\n",
+        ));
+        let cfg = p.resolve(Some("Gone"), None);
+        assert_eq!(cfg.provider_name, "Local");
+        assert!(cfg.selection_block.is_none());
+        // And a deleted pick in front of a REJECTED
+        // selector still blocks: the walk skips the
+        // absent name and stops at the rejection.
+        let p = AiProviders::from_toml_str(concat!(
+            "provider = \"Broken\"\n",
+            "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\n",
+            "[[providers]]\nname = \"Local\"\nbase_url = \"https://l.example/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
+        ));
+        let cfg = p.resolve(Some("Gone"), None);
+        assert_eq!(cfg.provider_name, "Broken");
+        assert!(cfg.selection_block.is_some());
     }
 
     #[test]

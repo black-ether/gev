@@ -154,6 +154,7 @@ fn cfg(base_url: &str) -> AiConfig {
         credential: String::new(),
         system_prompt_extra: String::new(),
         context_policy: gev::ai::ContextPolicy::Full,
+        selection_block: None,
     }
 }
 
