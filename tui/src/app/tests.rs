@@ -6800,24 +6800,25 @@ fn ai_worker_disconnect_surfaces_the_unexpected_end_notice() {
     assert_eq!(m.ai.session.history()[0].role, "user");
 }
 
-// ---- Stale transcript indices after a disconnect
-// (characterization for the separately scheduled
-// fix, rrg-stale-index-fix-brief.md) ----
+// ---- Transcript entry indices after a disconnect
+// (the stale-index fix, rrg-stale-index-fix-brief.md:
+// characterized first in a2abcbb, where this test
+// pinned the defective append-to-old-entries
+// behavior; the fix flipped exactly the two
+// expectations at the end) ----
 
 #[test]
-fn ai_disconnect_stale_indices_append_the_next_turn_to_the_old_entries() {
-    // CURRENT BEHAVIOR, pinned so the fix's flip is
-    // exactly the expectation change below: the
-    // Disconnected arm is the one terminal arm that
-    // does NOT reset the panel's thinking/answer
-    // entry indices (Notice, completion, error and
-    // cancel all reset or take them). The stale
-    // indices survive the disconnect, so the next
-    // send's deltas resolve them and append to the
-    // PREVIOUS turn's transcript entries instead of
-    // starting fresh ones. Display-only since A5d:
-    // history and the cancel claim read the
-    // session's accumulators, not the entries.
+fn ai_disconnect_resets_entry_indices_for_the_next_send() {
+    // The Disconnected arm resets the panel's
+    // thinking/answer entry indices with its notice,
+    // like every other terminal arm (Notice,
+    // completion, error and cancel all reset or take
+    // them). The next send's deltas therefore start
+    // fresh entries instead of resolving the dead
+    // turn's indices and appending to its entries.
+    // (The defect this guards was display-only since
+    // A5d: history and the cancel claim read the
+    // session's accumulators, not the entries.)
     let reasoning = sse_reasoning("second thought");
     let content = sse_content("Second answer.");
     let url = ai_stub(vec![ai_sse_events(&[
@@ -6850,8 +6851,8 @@ fn ai_disconnect_stale_indices_append_the_next_turn_to_the_old_entries() {
     assert_eq!(ai_answers(&m), vec!["First answer.".to_string()]);
     // The worker vanishes: the channel disconnects
     // without a Done. The turn ends with the notice
-    // and a collapsed thinking block — but (the
-    // defect) the entry indices are left in place.
+    // and a collapsed thinking block — and the entry
+    // indices are reset with the notice.
     drop(tx);
     m.poll_ai_events();
     assert!(!m.ai.streaming(), "the disconnect finished the turn");
@@ -6870,20 +6871,25 @@ fn ai_disconnect_stale_indices_append_the_next_turn_to_the_old_entries() {
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.streaming(), "the second send dispatched a request");
     ai_wait_idle(&mut m);
-    // THE DEFECT: there is still exactly ONE
-    // thinking entry and ONE answer entry, holding
-    // both turns' text concatenated — the second
-    // turn's reasoning and answer appended to the
-    // first turn's entries (which sit above the
-    // second question in the transcript).
+    // Each turn has its OWN thinking and answer
+    // entries: the second turn's reasoning and answer
+    // started fresh entries below its question,
+    // leaving the first turn's entries exactly as
+    // the disconnect left them.
     assert_eq!(
         ai_thinking_entries(&m),
-        vec![("ponderingsecond thought".to_string(), false)],
-        "the second turn's reasoning appended to the first turn's entry"
+        vec![
+            ("pondering".to_string(), false),
+            ("second thought".to_string(), false)
+        ],
+        "the second turn's reasoning got its own entry"
     );
     assert_eq!(
         ai_answers(&m),
-        vec!["First answer.Second answer.".to_string()],
-        "the second turn's answer appended to the first turn's entry"
+        vec![
+            "First answer.".to_string(),
+            "Second answer.".to_string()
+        ],
+        "the second turn's answer got its own entry"
     );
 }

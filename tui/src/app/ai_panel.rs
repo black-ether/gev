@@ -1884,15 +1884,20 @@ impl Model {
                 self.ai.answer_entry = None;
             }
             ai::Outcome::Disconnected => {
-                // The old disconnect branch, exactly:
-                // collapse and notice — the entry
-                // indices are NOT reset here (they are
-                // reset by the next completion or error,
-                // as before).
+                // Collapse and notice, and reset the
+                // entry indices like every other
+                // terminal arm (Notice, completion,
+                // error, cancel). Leaving them set was
+                // the stale-index defect: the next
+                // send's deltas resolved the dead turn's
+                // indices and appended to its entries
+                // instead of starting fresh ones.
                 self.ai_collapse_thinking();
                 self.ai.entries.push(AiEntry::Notice(
                     "error — the request ended unexpectedly".to_string(),
                 ));
+                self.ai.thinking_entry = None;
+                self.ai.answer_entry = None;
             }
             ai::Outcome::TurnEnded => {}
         }
