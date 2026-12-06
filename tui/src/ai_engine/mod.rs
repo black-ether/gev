@@ -79,10 +79,23 @@
 //! in this stage has no backend, so a `stored`
 //! provider refuses as store-unavailable rather
 //! than ever sending keyless.
+//! A6e-E1 extends that seam in `client` into the
+//! full store contract (envelope get, verified
+//! put, logical delete, the store-integrity
+//! failure class) and adds the file backend
+//! (`gevcard`): `gevcard.toml` on the A6c
+//! mechanism with the Unix mode hook, locked
+//! read-back verification, and a shared
+//! backend-independent contract suite. The
+//! backend is deliberately NOT installed in any
+//! host in E1 — `stored` still resolves against
+//! no store; policy resolution is E3 and live
+//! resolver wiring is E4.
 
 pub mod ailog;
 pub mod client;
 pub mod context;
+pub mod gevcard;
 pub mod paths;
 pub mod persist;
 pub mod retrieval;

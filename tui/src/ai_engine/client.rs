@@ -1433,24 +1433,269 @@ pub enum StoreError {
     Cancelled,
 }
 
+/// A secret value held by a credential store
+/// (A6e-E1). The wrapper exists so the value's
+/// formatting is controlled everywhere it can
+/// appear: there is deliberately **no derived
+/// `Debug`** — the hand-written impl prints a
+/// redaction marker, never the value — and no
+/// `Display`. The only ways to reach the value
+/// are the explicit accessors, which exist for
+/// the store backends and the resolver.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CredentialSecret(String);
+
+impl CredentialSecret {
+    /// Wrap a secret value. An empty value is not
+    /// a credential (the resolver already treats
+    /// an empty store answer as absent), and
+    /// control characters — newlines above all —
+    /// have no place in a key; both are refused
+    /// as store-integrity failures so a malformed
+    /// value can never be stored or read back as
+    /// if it were a credential.
+    pub fn new(value: impl Into<String>) -> Result<CredentialSecret, CredentialError> {
+        let value = value.into();
+        if value.is_empty() || value.chars().any(|c| c.is_control()) {
+            return Err(CredentialError::Integrity);
+        }
+        Ok(CredentialSecret(value))
+    }
+
+    /// The secret value, for the backend writing
+    /// it or the resolver dispatching with it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume the wrapper and return the value
+    /// (the resolver's hand-off shape).
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for CredentialSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialSecret([redacted])")
+    }
+}
+
+/// One stored credential (A6e-E1): the secret
+/// plus the endpoint origin it is bound to (the
+/// endpoint-origin binding from the D1 record).
+/// Both backends store this same logical record
+/// — the file backend as a TOML entry, the
+/// keyring backend (E2) as an opaque envelope
+/// string — so the contract suite exercises one
+/// shape. `Debug` is hand-written: the origin is
+/// not a secret and prints; the secret never
+/// does (it defers to [`CredentialSecret`]'s
+/// redacted impl).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CredentialEnvelope {
+    origin: String,
+    secret: CredentialSecret,
+}
+
+impl CredentialEnvelope {
+    /// Build an envelope from its parts. The
+    /// origin must be a non-empty, control-free
+    /// string (it is compared byte-exactly at
+    /// resolution in E4); the secret must satisfy
+    /// [`CredentialSecret::new`]. Violations are
+    /// store-integrity failures.
+    pub fn new(
+        origin: impl Into<String>,
+        secret: impl Into<String>,
+    ) -> Result<Self, CredentialError> {
+        let origin = origin.into();
+        if origin.is_empty() || origin.chars().any(|c| c.is_control()) {
+            return Err(CredentialError::Integrity);
+        }
+        Ok(CredentialEnvelope {
+            origin,
+            secret: CredentialSecret::new(secret)?,
+        })
+    }
+
+    /// The bound endpoint origin.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// The secret value's wrapper.
+    pub fn secret(&self) -> &CredentialSecret {
+        &self.secret
+    }
+}
+
+impl std::fmt::Debug for CredentialEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialEnvelope")
+            .field("origin", &self.origin)
+            .field("secret", &self.secret)
+            .finish()
+    }
+}
+
+/// Why a credential-store operation failed
+/// (A6e-E1): the D1 record's four failure
+/// classes — carried over from [`StoreError`] —
+/// plus the store-integrity class the E1 brief
+/// names. An unparseable or untrustworthy stored
+/// value is an **integrity** failure, never
+/// [`Absent`](CredentialError::Absent): folding
+/// it into absent would invite a later flow to
+/// overwrite a credential the user still has.
+/// No variant carries a secret value, a stored
+/// file's contents, or any payload an error
+/// message could leak.
+///
+/// [`Absent`](CredentialError::Absent)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialError {
+    /// No credential exists under the identifier.
+    Absent,
+    /// The store itself could not be reached
+    /// (no backend, service down, I/O failure).
+    Unavailable,
+    /// The store refused access (OS denial).
+    Denied,
+    /// The user cancelled the store's
+    /// authentication prompt.
+    Cancelled,
+    /// The stored data — or a value offered to
+    /// the store — is malformed, unparseable or
+    /// untrustworthy (including a store path
+    /// that fails the backend's safety checks).
+    Integrity,
+}
+
+impl From<StoreError> for CredentialError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Absent => CredentialError::Absent,
+            StoreError::Unavailable => CredentialError::Unavailable,
+            StoreError::Denied => CredentialError::Denied,
+            StoreError::Cancelled => CredentialError::Cancelled,
+        }
+    }
+}
+
+impl std::fmt::Display for CredentialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            CredentialError::Absent => "no credential exists under that identifier",
+            CredentialError::Unavailable => "the credential store is unavailable",
+            CredentialError::Denied => "the credential store refused access",
+            CredentialError::Cancelled => "the credential store prompt was cancelled",
+            CredentialError::Integrity => "the credential store's data is not trustworthy",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for CredentialError {}
+
+/// The outcome of a store write (A6e-E1): the
+/// A6c pre-commit / post-commit distinction at
+/// the store boundary. A write either fails
+/// (an `Err` — nothing was committed) or
+/// commits; a commit whose read-back
+/// verification or durability could not be
+/// confirmed is its own outcome — never
+/// reported as a clean success, never folded
+/// back into a failure that claims nothing was
+/// written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreWriteOutcome {
+    /// The write committed and read back equal
+    /// under the store's lock discipline.
+    Committed,
+    /// The write committed, but its verification
+    /// or durability could not be confirmed.
+    CommittedUnconfirmed,
+}
+
+/// The outcome of a store delete (A6e-E1).
+/// Deletion is **logical** deletion: the entry
+/// is removed from the store's records. No
+/// backend claims physical secure erasure of
+/// the underlying media.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreDeleteOutcome {
+    /// The entry existed and was removed; its
+    /// absence read back under the lock.
+    Deleted,
+    /// No entry existed under the identifier;
+    /// nothing was written. (The defined
+    /// delete-of-absent outcome the contract
+    /// pins.)
+    AlreadyAbsent,
+    /// The entry was removed by a commit whose
+    /// verification or durability could not be
+    /// confirmed.
+    DeletedUnconfirmed,
+}
+
 /// The gevcard credential-store seam (A6d): the
 /// resolver asks a store for the secret named by a
 /// stable credential identifier (D7) and gets back
 /// the value or one of the four failure classes.
-/// NO backend implements this yet — the keyring
-/// and file backends are A6e, behind this trait —
-/// so in this stage a `stored` provider resolves
-/// against no store at all and refuses as
-/// [`StoreError::Unavailable`] rather than ever
-/// sending keyless. The value a store returns
-/// exists only in the resolution outcome: it is
-/// handed to the worker call and the logger's
-/// scrub set, never into a config struct or a
-/// file (see `KeyResolution`).
+/// A6e-E1 extends the seam into the full store
+/// contract — envelope get, verified put, delete
+/// — as additional trait methods with unavailable
+/// defaults, so the A6d resolver-facing shape is
+/// unchanged and a read-only double still
+/// satisfies the trait. The file backend
+/// (`super::gevcard`) implements the full
+/// contract; the keyring backend (E2) will too,
+/// and both run the same contract suite. No host
+/// installs a backend in E1 — a `stored` provider
+/// still resolves against no store and refuses
+/// as [`StoreError::Unavailable`] rather than
+/// ever sending keyless. The value a store
+/// returns exists only in the resolution
+/// outcome: it is handed to the worker call and
+/// the logger's scrub set, never into a config
+/// struct or a file (see `KeyResolution`).
 pub trait CredentialStore: Send + Sync {
     /// Resolve the secret stored under the stable
     /// credential identifier `credential`.
     fn resolve_credential(&self, credential: &str) -> Result<String, StoreError>;
+
+    /// Fetch the full stored record (bound
+    /// origin + secret) under the identifier.
+    /// The default is a store that cannot do
+    /// this: [`CredentialError::Unavailable`].
+    fn get_credential(&self, credential: &str) -> Result<CredentialEnvelope, CredentialError> {
+        let _ = credential;
+        Err(CredentialError::Unavailable)
+    }
+
+    /// Store (or replace) the record under the
+    /// identifier, verified before success is
+    /// reported (see [`StoreWriteOutcome`]). The
+    /// default is a store that cannot do this:
+    /// [`CredentialError::Unavailable`].
+    fn put_credential(
+        &self,
+        credential: &str,
+        envelope: &CredentialEnvelope,
+    ) -> Result<StoreWriteOutcome, CredentialError> {
+        let _ = (credential, envelope);
+        Err(CredentialError::Unavailable)
+    }
+
+    /// Logically delete the record under the
+    /// identifier (see [`StoreDeleteOutcome`]).
+    /// The default is a store that cannot do
+    /// this: [`CredentialError::Unavailable`].
+    fn delete_credential(&self, credential: &str) -> Result<StoreDeleteOutcome, CredentialError> {
+        let _ = credential;
+        Err(CredentialError::Unavailable)
+    }
 }
 
 /// The outcome of resolving one provider's key

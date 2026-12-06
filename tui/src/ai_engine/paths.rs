@@ -98,3 +98,12 @@ pub fn theme_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf
 pub fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     config_file_path_with(get, "state.toml")
 }
+
+/// The gevcard credential store file's path
+/// under a given environment lookup:
+/// `<home>/.config/gev/gevcard.toml` — beside
+/// the other configuration files, under the
+/// same home resolution (A6e-E1).
+pub fn gevcard_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    config_file_path_with(get, "gevcard.toml")
+}

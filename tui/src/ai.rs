@@ -42,8 +42,9 @@ pub use crate::ai_engine::client::{
     spawn_request, spawn_request_traced, try_append_provider_to_config,
     AiConfig, AiEvent, AiProviders, AppendAttempt, AppendFailure,
     AppendOutcome, AuthMethod, AuthRejection, ChatMessage, ContextPolicy,
-    CredentialStore, KeyResolution, ModelInfo, Need, Provider,
-    SelectionBlock, StoreError, Usage, AI_TEMPLATE, DEFAULT_BASE_URL,
+    CredentialEnvelope, CredentialError, CredentialSecret, CredentialStore,
+    KeyResolution, ModelInfo, Need, Provider, SelectionBlock, StoreDeleteOutcome,
+    StoreError, StoreWriteOutcome, Usage, AI_TEMPLATE, DEFAULT_BASE_URL,
     DEFAULT_KEY_ENV, DEFAULT_MODEL,
 };
 
