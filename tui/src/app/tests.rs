@@ -4039,6 +4039,222 @@ fn a6d_rejected_provider_is_surfaced_at_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ------------------------------------------------
+// Pre-A6e characterization (Jojo's verification
+// requirement, 2026-12-06): when the EXPLICITLY
+// SELECTED provider is the one the loader rejects
+// for an invalid authentication definition, what
+// becomes active, what is the user shown, and
+// where would a send go? An authentication failure
+// must not silently select another provider and
+// transmit the user's request to an unintended
+// endpoint. These tests pin the behavior as built
+// — they characterize, they do not fix.
+// ------------------------------------------------
+
+#[test]
+fn char_rejected_state_pick_substitutes_first_provider_and_send_reaches_it() {
+    // The state pick names "Broken"; Broken's entry
+    // carries an unrecognized `auth` value and is
+    // rejected at load. Resolution falls through —
+    // pick (absent from the list) → no config
+    // selector → the first surviving entry — so
+    // "Local" becomes active, and a send transmits
+    // to Local's endpoint with no explicit user
+    // action after the rejection.
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Substitute answer."])]);
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let text = format!(
+        "[[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n\
+         [[providers]]\nname = \"Local\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"l/1\"\n"
+    );
+    let state = crate::state::AiSlice {
+        provider: Some("Broken".to_string()),
+        ..crate::state::AiSlice::default()
+    };
+    let (_home, mut m) = a6a_open_panel("char-pick", Some(&text), &state);
+    // The rejected entry never loads; Local is the
+    // whole list and the active provider.
+    assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
+    assert_eq!(m.ai.providers[0].name, "Local");
+    assert_eq!(m.ai.active_provider, 0);
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Local");
+    assert_eq!(cfg.base_url, url, "the session targets Local's endpoint");
+    // The user is shown exactly one notice: the
+    // rejection itself. Nothing states that the
+    // selection changed or names the substitute as
+    // its consequence.
+    let notices = ai_notices(&m);
+    assert_eq!(notices.len(), 1, "only the rejection notice: {notices:?}");
+    assert!(
+        notices[0].contains("provider \"Broken\"") && notices[0].contains("the entry was ignored"),
+        "the rejection is noticed: {}",
+        notices[0]
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("Local")),
+        "no notice names the substitute or the lost selection: {notices:?}"
+    );
+    // The stale pick is untouched by the open.
+    assert_eq!(m.state_ai.provider.as_deref(), Some("Broken"));
+    // A send goes out — to the substitute. The stub
+    // (Local's endpoint) receives the request and
+    // its answer lands in the transcript.
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    {
+        let bodies = lock_unpoisoned(&bodies);
+        assert_eq!(bodies.len(), 1, "exactly one request left the machine");
+        let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(body["model"], "l/1", "the substitute's model was used");
+    }
+    assert_eq!(ai_answers(&m), vec!["Substitute answer.".to_string()]);
+}
+
+#[test]
+fn char_rejected_config_selector_substitutes_first_provider() {
+    // The ai.toml `provider =` selector names
+    // "Broken"; Broken's entry is `auth = "stored"`
+    // with no credential reference and is rejected
+    // at load. With no state pick, resolution falls
+    // through the dead selector to the first
+    // surviving entry: "Local" is active and the
+    // session targets its endpoint.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let text = "provider = \"Broken\"\n\
+        [[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n\
+        [[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"stored\"\nmodel = \"b/1\"\n";
+    let (_home, m) = a6a_open_panel(
+        "char-selector",
+        Some(text),
+        &crate::state::AiSlice::default(),
+    );
+    assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
+    assert_eq!(m.ai.active_provider, 0);
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Local");
+    assert_eq!(cfg.base_url, "http://localhost:11434/v1");
+    let notices = ai_notices(&m);
+    assert_eq!(notices.len(), 1, "only the rejection notice: {notices:?}");
+    assert!(
+        notices[0].contains("provider \"Broken\"")
+            && notices[0].contains("requires a credential reference"),
+        "the rejection is noticed with its reason: {}",
+        notices[0]
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("Local")),
+        "no notice names the substitute or the lost selection: {notices:?}"
+    );
+}
+
+#[test]
+fn char_rejected_only_provider_stands_in_the_built_in_default() {
+    // The rejected provider is the ONLY one
+    // defined, and the state pick names it. The
+    // list comes back empty after rejection, so
+    // the built-in default stands in: the panel is
+    // armed to send to openrouter.ai — an endpoint
+    // in no user configuration — as soon as the
+    // default's key variable is present.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let _key_env = EnvRestore::set(
+        "OPENROUTER_API_KEY",
+        std::ffi::OsStr::new("char-test-key"),
+    );
+    let text = "[[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\napi_key_env = \"GEV_CHAR_BROKEN_KEY\"\nmodel = \"b/1\"\n";
+    let state = crate::state::AiSlice {
+        provider: Some("Broken".to_string()),
+        ..crate::state::AiSlice::default()
+    };
+    let (_home, m) = a6a_open_panel("char-only", Some(text), &state);
+    assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
+    assert_eq!(m.ai.providers[0].name, "OpenRouter");
+    assert_eq!(m.ai.active_provider, 0);
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "OpenRouter");
+    assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+    assert_eq!(cfg.model, ai::DEFAULT_MODEL);
+    assert_eq!(cfg.api_key_env, "OPENROUTER_API_KEY");
+    assert!(
+        ai::resolve_key(cfg).is_some(),
+        "with the default's key variable present, a send would dispatch"
+    );
+    // Exactly one notice — the rejection. No setup
+    // notice (the key resolves), and nothing says
+    // the built-in default is now active in place
+    // of the user's only provider.
+    let notices = ai_notices(&m);
+    assert_eq!(notices.len(), 1, "only the rejection notice: {notices:?}");
+    assert!(
+        notices[0].contains("provider \"Broken\""),
+        "the rejection is noticed: {}",
+        notices[0]
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("OpenRouter")),
+        "no notice names the stand-in: {notices:?}"
+    );
+    assert_eq!(m.state_ai.provider.as_deref(), Some("Broken"));
+}
+
+#[test]
+fn char_rejected_pick_persists_and_revives_when_the_definition_is_fixed() {
+    // The open never rewrites the pick: the stale
+    // selection stays in the AI slice (so the
+    // rejection — and the substitution — recurs on
+    // every launch), and when the user repairs the
+    // auth definition in ai.toml, the next open
+    // honors the original selection again with no
+    // re-selection step.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let broken = "[[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n\
+        [[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n";
+    let state = crate::state::AiSlice {
+        provider: Some("Broken".to_string()),
+        ..crate::state::AiSlice::default()
+    };
+    let (home, mut m) = a6a_open_panel("char-revive", Some(broken), &state);
+    assert_eq!(
+        m.ai.session.config().map(|c| c.provider_name.as_str()),
+        Some("Local"),
+        "the substitute is active while the pick is rejected"
+    );
+    assert_eq!(
+        m.state_ai.provider.as_deref(),
+        Some("Broken"),
+        "the open left the stale pick in place"
+    );
+    // The user fixes the definition (drops the
+    // invalid `auth` line) and reopens: the
+    // original selection revives.
+    let fixed = "[[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n\
+        [[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n";
+    home.write_ai_toml(fixed);
+    m.open_ai_panel();
+    assert_eq!(m.ai.providers.len(), 2, "{:?}", m.ai.providers);
+    assert_eq!(
+        m.ai.session.config().map(|c| c.provider_name.as_str()),
+        Some("Broken"),
+        "the repaired provider is the selection again"
+    );
+    assert_eq!(
+        m.ai.session.config().map(|c| c.base_url.as_str()),
+        Some("https://broken.example/v1")
+    );
+    assert_eq!(
+        ai_notices(&m)
+            .iter()
+            .filter(|n| n.contains("the entry was ignored"))
+            .count(),
+        1,
+        "the reopen added no new rejection — the one notice is the first open's"
+    );
+}
+
 /// Tests that point $HOME at a temp directory hold
 /// this lock for their whole body: HOME is
 /// process-global and the test threads run in
