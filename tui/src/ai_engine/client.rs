@@ -1506,6 +1506,177 @@ name = "NoEndpoint"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A6a characterization: the append safety matrix,
+    // completed. The two tests above pin the flat-file
+    // append, the missing file, a foreign table header,
+    // and unparseable content; the tests below pin the
+    // remaining cells the A6 management work will rely
+    // on. Expectations are derived from the documented
+    // rule (append only when the file parses and no
+    // table header other than `[[providers]]` appears).
+
+    fn a6a_append_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gev-a6a-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn a6a_provider(name: &str, base_url: &str) -> Provider {
+        Provider {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+        }
+    }
+
+    #[test]
+    fn append_provider_appends_to_a_providers_only_file() {
+        // A file whose only table headers are
+        // `[[providers]]` is the canonical safe case.
+        let dir = a6a_append_dir("provonly");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\napi_key_env = \"K1\"\nmodel = \"m1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::Appended
+        );
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(p.list.len(), 2);
+        assert_eq!(p.list[0].name, "One");
+        assert_eq!(p.list[1].name, "Two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_provider_refuses_a_foreign_table_after_providers_entries() {
+        // The foreign header need not come first: any
+        // non-`[[providers]]` header anywhere in the
+        // file refuses the append, and a refused append
+        // writes nothing.
+        let dir = a6a_append_dir("foreign-after");
+        let path = dir.join("ai.toml");
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n\n[other]\nx = 1\n";
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::FellBack
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_provider_with_a_duplicate_name_still_appends_and_the_first_wins() {
+        // The safety check is about table headers
+        // only: it performs NO name-uniqueness check.
+        // Appending a name the file already has
+        // succeeds — and the parse then keeps the
+        // FIRST entry with that name, so the appended
+        // duplicate is silently shadowed. (The panel's
+        // form refuses duplicates before ever reaching
+        // the append; this pins the engine-level
+        // behavior the form's check is load-bearing
+        // for.)
+        let dir = a6a_append_dir("dupname");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "[[providers]]\nname = \"Dup\"\nbase_url = \"https://first.example/v1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Dup", "https://second.example/v1")),
+            AppendOutcome::Appended
+        );
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(p.list.len(), 1, "the duplicate is shadowed: {:?}", p.list);
+        assert_eq!(p.list[0].base_url, "https://first.example/v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_provider_refuses_when_a_bracket_line_hides_in_a_multiline_string() {
+        // Documented conservative direction: a `[` at
+        // a line start inside a multi-line string is
+        // not a header, but the scan cannot tell — the
+        // file parses cleanly as TOML, yet the append
+        // still refuses (falls back).
+        let dir = a6a_append_dir("multiline");
+        let path = dir.join("ai.toml");
+        let original = "system_prompt_extra = \"\"\"\n[not a header\n\"\"\"\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(
+            toml::from_str::<toml::Value>(original).is_ok(),
+            "the fixture itself is valid TOML"
+        );
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::FellBack
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_provider_appends_to_an_empty_file() {
+        // An empty file parses as empty TOML and has
+        // no headers: safe, and the appended entry is
+        // then the file's only provider.
+        let dir = a6a_append_dir("empty");
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Only", "https://only.example/v1")),
+            AppendOutcome::Appended
+        );
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(p.list.len(), 1);
+        assert_eq!(p.list[0].name, "Only");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_provider_appends_when_the_providers_header_is_indented() {
+        // Leading whitespace before a header is legal
+        // TOML, and the scan trims line starts before
+        // its prefix check — so an indented
+        // `[[providers]]` header does not refuse.
+        let dir = a6a_append_dir("indented");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "  [[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::Appended
+        );
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(p.list.len(), 2);
+        assert_eq!(p.list[1].name, "Two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_provider_falls_back_when_the_path_is_a_directory() {
+        // A directory where the file belongs cannot be
+        // read as text: the same FellBack as a missing
+        // file, never a panic.
+        let dir = a6a_append_dir("dirpath");
+        assert_eq!(
+            append_provider_to_config(&dir, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::FellBack
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parse_models_reads_ids_context_and_free() {
         let body = r#"{"data": [

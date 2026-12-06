@@ -509,4 +509,90 @@ mod tests {
         assert_eq!(back.ai.model_for("Local"), Some("llama3.2"));
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn a6a_save_full_preserves_the_view_triple_across_ai_slice_writes() {
+        // A6a characterization: the state file is
+        // written wholesale by `save_full`, so an
+        // AI-slice change rewritten through the same
+        // writer must carry the view triple through
+        // untouched — and the whole state (triple +
+        // slice) must round-trip exactly at each step.
+        let dir = std::env::temp_dir().join(format!("gev-state-a6a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.toml");
+        let mut ai = AiSlice {
+            provider: Some("Local".to_string()),
+            ..AiSlice::default()
+        };
+        ai.set_model("OpenRouter", "vendor/x");
+        ai.providers.push(AddedProvider {
+            name: "Local".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+        });
+        save_full(&path, PresetId::Matrix, true, true, &ai);
+        let mut expected_ai = ai.clone();
+        expected_ai.models.sort();
+        assert_eq!(
+            load_from_path(&path),
+            PersistedState {
+                preset: Some(PresetId::Matrix),
+                compact: Some(true),
+                comments: Some(true),
+                ai: expected_ai,
+            },
+            "the full state round-trips"
+        );
+        // A second write that changes ONLY the AI
+        // slice (a new active provider and override —
+        // the shape of a switcher write) preserves
+        // the triple byte-for-byte in the re-read
+        // state.
+        let mut ai2 = ai.clone();
+        ai2.provider = Some("OpenRouter".to_string());
+        ai2.set_model("Local", "llama3.2");
+        save_full(&path, PresetId::Matrix, true, true, &ai2);
+        let back = load_from_path(&path);
+        assert_eq!(back.preset, Some(PresetId::Matrix));
+        assert_eq!(back.compact, Some(true));
+        assert_eq!(back.comments, Some(true));
+        let mut expected_ai2 = ai2.clone();
+        expected_ai2.models.sort();
+        assert_eq!(back.ai, expected_ai2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6a_save_full_round_trips_ai_strings_that_need_escaping() {
+        // A6a characterization: the writer escapes
+        // the AI slice's strings as TOML basic
+        // strings; values carrying quotes, backslashes
+        // and non-ASCII text must come back verbatim —
+        // provider/model names are user-typed and the
+        // management surface will lean on this
+        // round-trip.
+        let dir = std::env::temp_dir().join(format!("gev-state-a6a2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.toml");
+        let mut ai = AiSlice {
+            provider: Some("We \"ird\" \\ Name".to_string()),
+            ..AiSlice::default()
+        };
+        ai.set_model("We \"ird\" \\ Name", "vendor\\x");
+        ai.providers.push(AddedProvider {
+            name: "Uni→名".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: "m\"odel".to_string(),
+            api_key_env: "KEY\\ENV".to_string(),
+        });
+        save_full(&path, PresetId::Default, false, false, &ai);
+        let back = load_from_path(&path);
+        let mut expected = ai.clone();
+        expected.models.sort();
+        assert_eq!(back.ai, expected);
+        assert_eq!(back.ai.model_for("We \"ird\" \\ Name"), Some("vendor\\x"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
