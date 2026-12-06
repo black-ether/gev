@@ -2298,6 +2298,52 @@ name = "NoEndpoint"
     }
 
     #[test]
+    fn resolve_key_reads_the_named_variable_at_call_time() {
+        // A2 characterization: the key comes from the
+        // environment variable the provider names, read
+        // when asked — unset, empty, and whitespace-only
+        // all mean "no key"; a present value is trimmed.
+        // The variable name is unique to this test, so
+        // no other test can observe the mutation.
+        const VAR: &str = "GEV_A2_CHAR_KEY_ONE";
+        std::env::remove_var(VAR);
+        let provider = Provider {
+            name: "Char".to_string(),
+            base_url: "https://char.example/v1".to_string(),
+            model: "m".to_string(),
+            api_key_env: VAR.to_string(),
+        };
+        assert_eq!(resolve_provider_key(&provider), None, "unset");
+        std::env::set_var(VAR, "");
+        assert_eq!(resolve_provider_key(&provider), None, "empty");
+        std::env::set_var(VAR, "   ");
+        assert_eq!(resolve_provider_key(&provider), None, "whitespace only");
+        std::env::set_var(VAR, "  sk-char  ");
+        assert_eq!(
+            resolve_provider_key(&provider),
+            Some("sk-char".to_string()),
+            "a present value is trimmed"
+        );
+        std::env::remove_var(VAR);
+        // A provider naming no variable never has a key.
+        let keyless = Provider {
+            api_key_env: String::new(),
+            ..provider.clone()
+        };
+        assert_eq!(resolve_provider_key(&keyless), None);
+        // `resolve_key` reads the config's named
+        // variable the same way.
+        let cfg = AiConfig {
+            api_key_env: VAR.to_string(),
+            ..AiConfig::default()
+        };
+        assert_eq!(resolve_key(&cfg), None, "unset for the config too");
+        std::env::set_var(VAR, "sk-cfg");
+        assert_eq!(resolve_key(&cfg), Some("sk-cfg".to_string()));
+        std::env::remove_var(VAR);
+    }
+
+    #[test]
     fn usage_line_formats_present_parts() {
         let u = Usage {
             prompt_tokens: Some(1234),

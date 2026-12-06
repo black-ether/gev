@@ -4276,6 +4276,137 @@ impl Drop for TempAiHome {
     }
 }
 
+/// A temp HOME for the A2 config-loading
+/// characterization tests: the directory starts
+/// empty; the test writes (or doesn't) its own
+/// `.config/gev/ai.toml`. Hold `HOME_LOCK` for the
+/// whole test, like every $HOME-pointing test.
+struct ConfigHome {
+    dir: std::path::PathBuf,
+    old_home: Option<std::ffi::OsString>,
+}
+
+impl ConfigHome {
+    fn new(tag: &str) -> ConfigHome {
+        let dir = std::env::temp_dir().join(format!(
+            "gev-a2-config-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        ConfigHome { dir, old_home }
+    }
+
+    fn config_dir(&self) -> std::path::PathBuf {
+        self.dir.join(".config").join("gev")
+    }
+
+    fn ai_toml_path(&self) -> std::path::PathBuf {
+        self.config_dir().join("ai.toml")
+    }
+
+    fn write_ai_toml(&self, text: &str) {
+        std::fs::create_dir_all(self.config_dir()).unwrap();
+        std::fs::write(self.ai_toml_path(), text).unwrap();
+    }
+}
+
+impl Drop for ConfigHome {
+    fn drop(&mut self) {
+        match &self.old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn ai_config_path_resolves_under_home_config_dir() {
+    // A2 characterization: the default ai.toml
+    // location is `<home>/.config/gev/ai.toml` —
+    // beside theme.toml and state.toml.
+    let _guard = HOME_LOCK.lock().unwrap();
+    let home = ConfigHome::new("path");
+    assert_eq!(ai::ai_path(), Some(home.ai_toml_path()));
+}
+
+#[test]
+fn ai_config_missing_file_loads_the_built_in_defaults() {
+    let _guard = HOME_LOCK.lock().unwrap();
+    let _home = ConfigHome::new("missing");
+    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    assert_eq!(ai::load_config(), ai::AiConfig::default());
+}
+
+#[test]
+fn ai_config_file_loads_with_selector_and_per_field_fallback() {
+    let _guard = HOME_LOCK.lock().unwrap();
+    let home = ConfigHome::new("file");
+    home.write_ai_toml(
+        "provider = \"Second\"\n\
+         [[providers]]\nname = \"First\"\nbase_url = \"https://one.example/v1\"\nmodel = \"m1\"\napi_key_env = \"K1\"\n\
+         [[providers]]\nname = \"Second\"\nbase_url = \"https://two.example/v1\"\n",
+    );
+    let providers = ai::AiProviders::load();
+    assert_eq!(providers.list.len(), 2);
+    assert_eq!(providers.preferred.as_deref(), Some("Second"));
+    // The effective config follows the file's
+    // selector; fields the chosen entry omits stay
+    // as the entry leaves them (model unchosen, key
+    // env keyless) — no defaults are invented here.
+    let cfg = ai::load_config();
+    assert_eq!(cfg.provider_name, "Second");
+    assert_eq!(cfg.base_url, "https://two.example/v1");
+    assert_eq!(cfg.model, "", "an absent model stays unchosen");
+    assert_eq!(cfg.api_key_env, "", "an absent key env is keyless");
+    // Flat fields fill per field: only the model is
+    // overridden, the rest fall back to the defaults.
+    home.write_ai_toml("model = \"only/model\"\n");
+    let cfg = ai::load_config();
+    assert_eq!(cfg.model, "only/model");
+    assert_eq!(cfg.base_url, ai::AiConfig::default().base_url);
+    assert_eq!(cfg.api_key_env, ai::AiConfig::default().api_key_env);
+}
+
+#[test]
+fn ai_config_malformed_or_unreadable_file_loads_the_defaults() {
+    let _guard = HOME_LOCK.lock().unwrap();
+    let home = ConfigHome::new("bad");
+    home.write_ai_toml("this is = = not toml");
+    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    assert_eq!(ai::load_config(), ai::AiConfig::default());
+    // A directory where the file belongs cannot be
+    // read as text: defaults again, never a panic.
+    let _ = std::fs::remove_file(home.ai_toml_path());
+    std::fs::create_dir_all(home.ai_toml_path()).unwrap();
+    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    assert_eq!(ai::load_config(), ai::AiConfig::default());
+}
+
+#[test]
+fn ai_template_is_created_once_and_never_overwritten() {
+    let _guard = HOME_LOCK.lock().unwrap();
+    let home = ConfigHome::new("template");
+    let path = home.ai_toml_path();
+    assert!(!path.exists());
+    assert_eq!(ai::ensure_template(), Some(path.clone()));
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, ai::AI_TEMPLATE);
+    // The created template loads as the defaults.
+    assert_eq!(ai::AiProviders::load(), ai::AiProviders::default());
+    // An existing file — template or hand-edited —
+    // is never overwritten.
+    std::fs::write(&path, "model = \"mine\"\n").unwrap();
+    assert_eq!(ai::ensure_template(), Some(path.clone()));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "model = \"mine\"\n"
+    );
+}
+
 #[test]
 fn a_with_a_selection_asks_about_it_and_the_snapshot_survives_clearing() {
     let url = ai_stub(vec![ai_sse(&["Selection answer."])]);

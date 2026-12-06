@@ -698,13 +698,20 @@ pub fn state_path() -> Option<PathBuf> {
 }
 
 /// The path of a named file in gev's config directory
-/// (`<home>/.config/gev/<name>`) under the real
-/// environment — the shared resolution the AI config
-/// (`crate::ai`) uses for `ai.toml`, so every config
-/// file follows the same home chain.
+/// (`<home>/.config/gev/<name>`) under a given
+/// environment lookup — the shared resolution the AI
+/// config (`crate::ai`) uses for `ai.toml`, so every
+/// config file follows the same home chain.
+fn config_file_path_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Option<PathBuf> {
+    home_dir_with(get).map(|home| home.join(".config").join("gev").join(name))
+}
+
+/// `config_file_path_with` under the real environment.
 pub fn config_file_path(name: &str) -> Option<PathBuf> {
-    home_dir_with(&|n| std::env::var_os(n))
-        .map(|home| home.join(".config").join("gev").join(name))
+    config_file_path_with(&|n| std::env::var_os(n), name)
 }
 
 /// Load the theme from its default location. A missing
@@ -1673,6 +1680,45 @@ mod tests {
         );
         let env = fake_env(&[]);
         assert_eq!(state_path_with(&env), None);
+    }
+
+    #[test]
+    fn config_file_path_resolves_ai_toml_beside_theme_and_state() {
+        // A2 characterization: the AI config's path is
+        // the same home chain and the same directory as
+        // theme.toml / state.toml — only the file name
+        // differs. This composition is what
+        // `crate::ai::ai_path` resolves, pinned here on
+        // every branch of the chain, Windows shapes
+        // included (through the fake environment — the
+        // chain logic, not a live Windows machine).
+        let env = fake_env(&[("HOME", "/home/jo")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("/home/jo/.config/gev/ai.toml"))
+        );
+        // Windows branch: no HOME, USERPROFILE set.
+        let env = fake_env(&[("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/ai.toml"))
+        );
+        // Windows last resort: HOMEDRIVE + HOMEPATH.
+        let env = fake_env(&[("HOMEDRIVE", "C:"), ("HOMEPATH", "\\Users\\ncode")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/ai.toml"))
+        );
+        // An empty HOME falls through to USERPROFILE.
+        let env = fake_env(&[("HOME", ""), ("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/ai.toml"))
+        );
+        // Nothing resolves: no path (the AI config then
+        // loads as the built-in defaults).
+        let env = fake_env(&[]);
+        assert_eq!(config_file_path_with(&env, "ai.toml"), None);
     }
 
     #[test]
