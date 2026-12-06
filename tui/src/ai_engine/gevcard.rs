@@ -195,6 +195,10 @@ use super::persist::{self, PersistError, TransactOpts, VerifiedOutcome};
 #[cfg(windows)]
 mod winacl;
 
+mod keyring;
+
+pub use keyring::{KeyringCredentialStore, KeyringPersistence};
+
 /// The contention deadline for credential
 /// writes: the strict posture (management-class
 /// operations, D-A6c-2). On Unix the mode hook
@@ -899,7 +903,7 @@ mod tests {
         }
     }
 
-    fn run_contract_suite<S: CredentialStore>(store: &S) {
+    pub(crate) fn run_contract_suite<S: CredentialStore>(store: &S) {
         let first = envelope("https://api.example/v1", "fixture-secret-one");
         let second = envelope("https://other.example/v2", "fixture-secret-two");
 
