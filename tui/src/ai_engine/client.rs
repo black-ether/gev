@@ -1731,6 +1731,54 @@ name = "NoEndpoint"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A6c-3 characterization, written against the
+    // pre-adoption append (which writes the block
+    // with one physical `write_all` in append
+    // mode): a gev killed mid-append leaves the
+    // original bytes plus a truncated block. The
+    // file no longer parses, so every later append
+    // refuses — the file is wedged: no provider
+    // can ever be appended again, and every future
+    // add falls back to state, until the user
+    // hand-fixes the file. This pins the outcome
+    // the A6c-3 adoption eliminates: the atomic
+    // append-by-replacement can only ever leave
+    // the original bytes or the original plus the
+    // whole block, so the append path itself can
+    // no longer produce this state.
+    #[test]
+    fn a6c3_char_interrupted_append_wedges_ai_toml() {
+        let dir = a6a_append_dir("wedge");
+        let path = dir.join("ai.toml");
+        let original =
+            "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n";
+        // The state a killed physical append
+        // leaves: the whole original plus a prefix
+        // of the block it was writing (here cut
+        // mid-string, exactly where a torn
+        // `write_all` can stop).
+        let torn =
+            format!("{original}\n[[providers]]\nname = \"Torn\"\nbase_url = \"https://tor");
+        std::fs::write(&path, &torn).unwrap();
+        assert!(
+            toml::from_str::<toml::Value>(&torn).is_err(),
+            "the torn fixture does not parse"
+        );
+        let new = a6a_provider("Two", "https://two.example/v1");
+        assert_eq!(
+            append_provider_to_config(&path, &new),
+            AppendOutcome::FellBack
+        );
+        // Wedged: a second attempt refuses too,
+        // and neither attempt wrote anything.
+        assert_eq!(
+            append_provider_to_config(&path, &new),
+            AppendOutcome::FellBack
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), torn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parse_models_reads_ids_context_and_free() {
         let body = r#"{"data": [
