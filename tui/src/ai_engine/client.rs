@@ -1183,22 +1183,57 @@ fn provider_entry_present(value: &toml::Value, provider: &Provider) -> bool {
     })
 }
 
-/// The append safety gate, unchanged from the
-/// physical-append era (the A6a group-4 matrix
-/// is its contract): the file must exist, parse
-/// as TOML, and contain no table header other
-/// than `[[providers]]` (a value written under a
-/// trailing table header would silently land in
-/// that table, not in the new entry; a `[` at a
-/// line start inside a multi-line string also
-/// trips this check, which simply refuses — the
-/// safe direction). One check is new, ahead of
-/// the header scan: an entry with exactly this
-/// provider's fields already in the file makes
-/// the attempt [`AppendGate::AlreadyPresent`],
-/// so a retry after a committed-but-unconfirmed
-/// append resolves as complete instead of
-/// duplicating the entry.
+/// Whether a line (already start-trimmed) is
+/// exactly the `[gevcard]` table header, with an
+/// optional trailing comment: the one header the
+/// A6e-E3 extension admits (see `append_gate`).
+/// The spelling is exact — `[ gevcard ]` is the
+/// same table to TOML but not to this matcher,
+/// and the scan's discipline is to refuse what
+/// it cannot classify (the safe direction; the
+/// policy writer only ever writes the exact
+/// spelling). A `#` cannot appear inside a
+/// bare-key header, so cutting the line at its
+/// first `#` cannot misjudge a header line.
+fn is_gevcard_header_line(start_trimmed: &str) -> bool {
+    let head = start_trimmed.split('#').next().unwrap_or("");
+    head.trim_end() == "[gevcard]"
+}
+
+/// The append safety gate (the A6a group-4
+/// matrix is its contract): the file must exist,
+/// parse as TOML, and contain no table header
+/// other than `[[providers]]` (a value written
+/// under a trailing table header would silently
+/// land in that table, not in the new entry; a
+/// `[` at a line start inside a multi-line
+/// string also trips this check, which simply
+/// refuses — the safe direction).
+///
+/// **The A6e-E3 extension (narrow, and the only
+/// one):** a `[gevcard]` header is also
+/// admissible, but only in the file's leading
+/// region — before the first `[[providers]]`
+/// entry, the position the E3 template and the
+/// gevcard policy writer both use. There it is a
+/// sibling top-level table the appended block
+/// cannot land inside (the block carries its own
+/// `[[providers]]` header and lands at the end
+/// of the file). A `[gevcard]` header after any
+/// provider entry refuses exactly as before, as
+/// do all other foreign tables, `[[gevcard]]`,
+/// and every ambiguous shape; the gate gains no
+/// other admissible header and is still not a
+/// general TOML writer. The extension's cells
+/// are pinned by the `a6e3_append_*` matrix.
+///
+/// One check sits ahead of the header scan: an
+/// entry with exactly this provider's fields
+/// already in the file makes the attempt
+/// [`AppendGate::AlreadyPresent`], so a retry
+/// after a committed-but-unconfirmed append
+/// resolves as complete instead of duplicating
+/// the entry.
 fn append_gate(
     provider: &Provider,
 ) -> impl FnOnce(Option<&str>) -> Result<String, AppendGate> + '_ {
@@ -1212,11 +1247,20 @@ fn append_gate(
         if provider_entry_present(&value, provider) {
             return Err(AppendGate::AlreadyPresent);
         }
+        let mut providers_seen = false;
         for line in text.lines() {
             let t = line.trim_start();
-            if t.starts_with('[') && !t.starts_with("[[providers]]") {
-                return Err(AppendGate::Ineligible);
+            if !t.starts_with('[') {
+                continue;
             }
+            if t.starts_with("[[providers]]") {
+                providers_seen = true;
+                continue;
+            }
+            if !providers_seen && is_gevcard_header_line(t) {
+                continue;
+            }
+            return Err(AppendGate::Ineligible);
         }
         Ok(provider_block(provider))
     }
@@ -2803,6 +2847,185 @@ name = "NoEndpoint"
             append_provider_to_config(&dir, &a6a_provider("Two", "https://two.example/v1")),
             AppendOutcome::FellBack
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A6e-E3 gate-extension characterization: the
+    // append gate learns exactly one more admissible
+    // header — `[gevcard]`, and only in the file's
+    // leading region, before the first
+    // `[[providers]]` entry (the position the E3
+    // template and the policy writer both use).
+    // Written characterization-first against the
+    // pre-extension gate: the four admissible cells
+    // below FLIP from FellBack to Appended with the
+    // extension (recorded here per the A6b/A6c-3
+    // pattern); every refusal cell is unchanged
+    // pre- and post-extension.
+
+    #[test]
+    fn a6e3_append_appends_when_gevcard_precedes_providers() {
+        // FLIPPED CELL (E3 gate extension): before
+        // the extension this file refused like any
+        // foreign table. A `[gevcard]` table in the
+        // leading region is a sibling top-level
+        // table the appended block cannot land
+        // inside — the block carries its own
+        // `[[providers]]` header — so the append is
+        // now admitted.
+        let dir = a6a_append_dir("gevcard-before");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "[gevcard]\nstorage = \"auto\"\n\n[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::Appended
+        );
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(p.list.len(), 2);
+        assert_eq!(p.list[1].name, "Two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_appends_to_a_gevcard_only_file() {
+        // FLIPPED CELL (E3 gate extension): a file
+        // whose only table is `[gevcard]` (a policy
+        // pointer write created it before any
+        // provider existed) appends like the empty
+        // file did.
+        let dir = a6a_append_dir("gevcard-only");
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, "[gevcard]\nstorage = \"auto\"\nbackend = \"keyring\"\n").unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Only", "https://only.example/v1")),
+            AppendOutcome::Appended
+        );
+        let p = AiProviders::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(p.list.len(), 1);
+        assert_eq!(p.list[0].name, "Only");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_appends_when_the_gevcard_header_carries_a_comment() {
+        // FLIPPED CELL (E3 gate extension): a
+        // trailing comment is part of the header
+        // line, not a second shape — the matcher
+        // judges the header itself.
+        let dir = a6a_append_dir("gevcard-comment");
+        let path = dir.join("ai.toml");
+        std::fs::write(
+            &path,
+            "[gevcard] # credential storage policy\nstorage = \"auto\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Only", "https://only.example/v1")),
+            AppendOutcome::Appended
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_appends_when_the_gevcard_header_is_indented() {
+        // FLIPPED CELL (E3 gate extension): leading
+        // whitespace is the indented-`[[providers]]`
+        // pin's rule applied to the new header —
+        // the scan trims line starts first.
+        let dir = a6a_append_dir("gevcard-indented");
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, "  [gevcard]\nstorage = \"auto\"\n").unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Only", "https://only.example/v1")),
+            AppendOutcome::Appended
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_refuses_when_gevcard_follows_providers() {
+        // UNCHANGED cell: the extension admits
+        // `[gevcard]` in the leading region only. A
+        // `[gevcard]` table after provider entries
+        // refuses exactly as every foreign table
+        // there always has — the policy writer
+        // therefore never creates the table there
+        // (it inserts before the first header, or
+        // updates an existing table in place).
+        let dir = a6a_append_dir("gevcard-after");
+        let path = dir.join("ai.toml");
+        let original = "[[providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\n\n[gevcard]\nstorage = \"auto\"\n";
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::FellBack
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_refuses_gevcard_beside_a_foreign_table() {
+        // UNCHANGED cell: admitting `[gevcard]`
+        // admits nothing else — a foreign table
+        // anywhere still refuses, even with a
+        // well-placed `[gevcard]` beside it.
+        let dir = a6a_append_dir("gevcard-foreign");
+        let path = dir.join("ai.toml");
+        let original = "[gevcard]\nstorage = \"auto\"\n\n[other]\nx = 1\n";
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::FellBack
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_refuses_an_array_gevcard_header() {
+        // UNCHANGED cell: `[[gevcard]]` is a
+        // different shape (an array of tables), not
+        // the one admissible header.
+        let dir = a6a_append_dir("gevcard-array");
+        let path = dir.join("ai.toml");
+        let original = "[[gevcard]]\nstorage = \"auto\"\n";
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::FellBack
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a6e3_append_refuses_a_spaced_gevcard_header() {
+        // UNCHANGED cell (the conservative
+        // direction): `[ gevcard ]` is valid TOML
+        // for the same table, but the gate's
+        // textual matcher admits only the exact
+        // header spelling — the same discipline
+        // that refuses a bracket line it cannot
+        // classify. The policy writer only ever
+        // writes the exact spelling.
+        let dir = a6a_append_dir("gevcard-spaced");
+        let path = dir.join("ai.toml");
+        let original = "[ gevcard ]\nstorage = \"auto\"\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(
+            toml::from_str::<toml::Value>(original).is_ok(),
+            "the fixture itself is valid TOML"
+        );
+        assert_eq!(
+            append_provider_to_config(&path, &a6a_provider("Two", "https://two.example/v1")),
+            AppendOutcome::FellBack
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
