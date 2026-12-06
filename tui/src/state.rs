@@ -25,11 +25,30 @@
 //! Persistence is write-through, not write-on-exit:
 //! every change to the effective `(preset, compact,
 //! comments)` triple is saved as it happens, so a killed terminal
-//! leaves the file current. It is also best-effort end
-//! to end — a state file that cannot be read is treated
-//! as absent, one that cannot be written is silently
-//! not written, and nothing here ever panics, badges,
-//! or blocks the UI.
+//! leaves the file current.
+//!
+//! Since A6c-2 the writes go through the safe
+//! persistence mechanism (`crate::ai_engine::persist`):
+//! a write is a locked transaction that re-reads the
+//! file inside the lock and applies only the caller's
+//! field-level changes ([`StateOp`]) to the fresh
+//! contents, then replaces the file atomically. Two
+//! gev processes therefore cannot lose each other's
+//! updates the way the old wholesale serialization
+//! (held in memory from startup) could. Posture is
+//! the caller's policy, implemented in
+//! `app::Model::persist_state`: ordinary preferences
+//! use a short contention deadline and stay
+//! dirty/pending on failure (retried through the
+//! event loop, disclosed when they cannot land),
+//! while provider definitions are written strictly.
+//! A state file that cannot be *read* at startup is
+//! still treated as absent (see [`load`]); a file
+//! whose contents are malformed when a transaction
+//! re-reads it is backed up and rewritten from
+//! empty — the backup must succeed first, and the
+//! recovery is disclosed (see [`transact_state`]).
+//! Nothing here ever panics.
 //!
 //! Reading is per-field tolerant: a field that is
 //! missing, wrong-typed, or (for `preset`) names no
@@ -42,10 +61,12 @@
 //! `app::Model::attach_state`; `--dump` runs never
 //! reach it and neither read nor write this file.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::ai_engine::persist::{self, PersistError, TransactOpts, TransactOutcome};
 use crate::theme::{self, PresetId};
 
 /// The remembered choices, each field optional: a field
@@ -239,72 +260,424 @@ fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
         .collect()
 }
 
-/// Write the effective triple to the state file at its
-/// default location. Best-effort like everything here:
-/// an unresolvable home simply means nothing persists.
-pub fn save(preset: PresetId, compact: bool, comments: bool) {
-    if let Some(path) = theme::state_path() {
-        save_to_path(&path, preset, compact, comments);
-    }
+/// One field-level change to the state file: the
+/// unit a state transaction applies to the freshly
+/// re-read contents (amendment 2 — a transaction is
+/// a delta against the fresh file, never a
+/// re-serialization of a held copy, so concurrent
+/// changes to *other* fields survive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateOp {
+    SetPreset(PresetId),
+    SetCompact(bool),
+    SetComments(bool),
+    /// Set (or, with `None`, clear) the remembered
+    /// active AI provider.
+    SetAiProvider(Option<String>),
+    /// Set one provider's remembered model override.
+    SetAiModel {
+        provider: String,
+        model: String,
+    },
+    /// Replace the panel-added provider list (the
+    /// `[[ai_providers]]` fallback definitions).
+    SetAiProviders(Vec<AddedProvider>),
 }
 
-/// Write the effective triple to an explicit path,
-/// creating the config directory when needed. The file
-/// is machine-owned, so it is overwritten wholesale —
-/// and every failure is swallowed: persistence must
-/// never interrupt viewing.
-pub fn save_to_path(path: &Path, preset: PresetId, compact: bool, comments: bool) {
-    save_full(path, preset, compact, comments, &AiSlice::default());
-}
-
-/// Write the whole state — the view triple plus the AI
-/// slice — to an explicit path. With an empty AI slice
-/// the output is exactly the historical three lines, so
-/// a run that never touches the AI panel leaves the
-/// file byte-identical to what it has always been.
-pub fn save_full(
-    path: &Path,
-    preset: PresetId,
-    compact: bool,
-    comments: bool,
-    ai: &AiSlice,
-) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut text = format!(
-        "preset = \"{}\"\ncompact = {}\ncomments = {}\n",
-        preset.name(),
-        compact,
-        comments
-    );
-    if !ai.is_empty() {
-        if let Some(provider) = &ai.provider {
-            text.push_str(&format!("ai_provider = {}\n", basic_string(provider)));
+impl StateOp {
+    fn apply(&self, state: &mut PersistedState) {
+        match self {
+            StateOp::SetPreset(preset) => state.preset = Some(*preset),
+            StateOp::SetCompact(value) => state.compact = Some(*value),
+            StateOp::SetComments(value) => state.comments = Some(*value),
+            StateOp::SetAiProvider(provider) => state.ai.provider = provider.clone(),
+            StateOp::SetAiModel { provider, model } => state.ai.set_model(provider, model),
+            StateOp::SetAiProviders(providers) => state.ai.providers = providers.clone(),
         }
-        if !ai.models.is_empty() {
-            let mut models = ai.models.clone();
-            models.sort();
-            text.push_str("\n[ai_models]\n");
-            for (name, model) in models {
-                text.push_str(&format!(
-                    "{} = {}\n",
-                    basic_string(&name),
-                    basic_string(&model)
-                ));
+    }
+
+    /// Whether this op carries a provider
+    /// *definition* — the strict persistence class
+    /// (amendment 3). The fallback list is the only
+    /// state write that defines a provider (name,
+    /// endpoint, key environment); the active
+    /// provider pick and the model overrides are
+    /// selections over definitions and belong to
+    /// the preference class.
+    pub fn is_definition(&self) -> bool {
+        matches!(self, StateOp::SetAiProviders(_))
+    }
+}
+
+/// What a committed state transaction did: the
+/// outcome, the state the file now holds (the
+/// fresh contents with the ops applied — the
+/// caller's accurate "known" state), and the
+/// recovery facts the caller must disclose.
+#[derive(Debug)]
+pub struct StateCommit {
+    pub outcome: TransactOutcome,
+    pub state: PersistedState,
+    /// Malformed contents were found and backed up
+    /// to this path before the rewrite proceeded
+    /// from empty state (D-A6c-1). The caller
+    /// discloses the recovery.
+    pub backup: Option<PathBuf>,
+    /// The replace committed — the state above
+    /// **is** the file — but the post-commit
+    /// durability step failed, so the write counts
+    /// as persisted with its durability
+    /// unconfirmed (never as uncommitted).
+    pub durability_uncertain: bool,
+}
+
+/// A state transaction failure. Malformed
+/// *content* is not here: it is recovered inside
+/// the transaction (backup-and-proceed) and
+/// reported through [`StateCommit::backup`].
+#[derive(Debug)]
+pub enum StateError {
+    /// The sidecar lock file could not be opened
+    /// or created. Nothing was written.
+    LockUnavailable(io::Error),
+    /// Another process held the lock past the
+    /// deadline. Nothing was written; the
+    /// retryable failure class.
+    LockContended,
+    /// The file could not be re-read inside the
+    /// lock (permissions, I/O). Distinct from
+    /// malformed content: an unreadable file is
+    /// never backed up or replaced.
+    ReadFailed(io::Error),
+    /// The contents were malformed but the backup
+    /// write failed, so the transaction refused:
+    /// the original file is untouched (D-A6c-1:
+    /// the backup must succeed before
+    /// replacement).
+    BackupFailed(io::Error),
+    /// A failure before the atomic replace
+    /// committed. The file is untouched.
+    PreCommit(io::Error),
+}
+
+impl std::fmt::Display for StateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StateError::LockUnavailable(e) => {
+                write!(f, "the state lock file could not be opened: {e}")
+            }
+            StateError::LockContended => {
+                write!(f, "another gev process is updating the state file")
+            }
+            StateError::ReadFailed(e) => write!(f, "the state file could not be read: {e}"),
+            StateError::BackupFailed(e) => {
+                write!(f, "the corrupt state file could not be backed up: {e}")
+            }
+            StateError::PreCommit(e) => {
+                write!(f, "the state update failed before it was committed: {e}")
             }
         }
-        for provider in &ai.providers {
+    }
+}
+
+impl std::error::Error for StateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StateError::LockUnavailable(e)
+            | StateError::ReadFailed(e)
+            | StateError::BackupFailed(e)
+            | StateError::PreCommit(e) => Some(e),
+            StateError::LockContended => None,
+        }
+    }
+}
+
+/// The transform's private abort: the only
+/// refusal a state transform raises is the
+/// failed backup (everything else either
+/// proceeds or is a mechanism error).
+#[derive(Debug)]
+enum StateAbort {
+    BackupFailed(io::Error),
+}
+
+/// A parsed state file: the known state (through
+/// the tolerant per-field [`parse`]) plus the
+/// top-level keys this version does not know,
+/// carried through a rewrite so a newer gev's
+/// fields survive an older gev's writes
+/// (amendment 4). Unknown keys are split by
+/// shape: scalars render inside the scalar
+/// block, tables and arrays of tables render
+/// after the known tables. Two limitations,
+/// stated plainly: unknown keys *nested inside*
+/// the known tables (`[ai_models]`,
+/// `[[ai_providers]]` entries) are not carried
+/// (the tolerant parse owns those tables), and
+/// preserved unknowns are re-rendered in this
+/// writer's canonical position and formatting,
+/// not their original one.
+#[derive(Default)]
+struct ParsedFile {
+    state: PersistedState,
+    unknown_scalars: Vec<(String, toml::Value)>,
+    unknown_tables: Vec<(String, toml::Value)>,
+}
+
+const KNOWN_KEYS: [&str; 6] = [
+    "preset",
+    "compact",
+    "comments",
+    "ai_provider",
+    "ai_models",
+    "ai_providers",
+];
+
+/// Parse state text for a transaction. `Err`
+/// means the text is not a TOML document at all
+/// — the malformed-content case (the per-field
+/// tolerance lives one level down, in [`parse`],
+/// and never fails).
+fn parse_file(text: &str) -> Result<ParsedFile, ()> {
+    let value: toml::Value = toml::from_str(text).map_err(|_| ())?;
+    let mut file = ParsedFile {
+        state: parse(text),
+        ..ParsedFile::default()
+    };
+    if let Some(table) = value.as_table() {
+        for (key, val) in table {
+            if KNOWN_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            if is_table_class(val) {
+                file.unknown_tables.push((key.clone(), val.clone()));
+            } else {
+                file.unknown_scalars.push((key.clone(), val.clone()));
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn is_table_class(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Table(_) => true,
+        toml::Value::Array(items) => !items.is_empty() && items.iter().all(|item| item.is_table()),
+        _ => false,
+    }
+}
+
+/// Serialize a fragment of preserved unknown
+/// keys (a one-off table holding just them).
+/// A value that came out of a parsed document
+/// always serializes; the empty fallback exists
+/// only so a pathological value degrades to
+/// dropping the unknowns rather than failing
+/// the whole write.
+fn render_fragment(entries: &[(String, toml::Value)]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut map = toml::map::Map::new();
+    for (key, value) in entries {
+        map.insert(key.clone(), value.clone());
+    }
+    toml::to_string(&toml::Value::Table(map)).unwrap_or_default()
+}
+
+/// Render a state exactly as the historical
+/// writer did: the fields the state states, in
+/// the canonical order, with the AI slice's
+/// sections after the scalars. For a fully
+/// stated state the bytes are byte-identical to
+/// the pre-A6c-2 writer's output for the same
+/// logical state (the §9.2 equivalence the
+/// tests pin). Fields the state does not state
+/// are omitted — a transaction never invents
+/// values for fields its ops did not touch.
+fn render(state: &PersistedState, file: &ParsedFile) -> String {
+    let mut text = String::new();
+    if let Some(preset) = state.preset {
+        text.push_str(&format!("preset = \"{}\"\n", preset.name()));
+    }
+    if let Some(compact) = state.compact {
+        text.push_str(&format!("compact = {compact}\n"));
+    }
+    if let Some(comments) = state.comments {
+        text.push_str(&format!("comments = {comments}\n"));
+    }
+    let ai = &state.ai;
+    if let Some(provider) = &ai.provider {
+        text.push_str(&format!("ai_provider = {}\n", basic_string(provider)));
+    }
+    text.push_str(&render_fragment(&file.unknown_scalars));
+    if !ai.models.is_empty() {
+        let mut models = ai.models.clone();
+        models.sort();
+        text.push_str("\n[ai_models]\n");
+        for (name, model) in models {
             text.push_str(&format!(
-                "\n[[ai_providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\nmodel = {}\n",
-                basic_string(&provider.name),
-                basic_string(&provider.base_url),
-                basic_string(&provider.api_key_env),
-                basic_string(&provider.model),
+                "{} = {}\n",
+                basic_string(&name),
+                basic_string(&model)
             ));
         }
     }
-    let _ = std::fs::write(path, text);
+    for provider in &ai.providers {
+        text.push_str(&format!(
+            "\n[[ai_providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\nmodel = {}\n",
+            basic_string(&provider.name),
+            basic_string(&provider.base_url),
+            basic_string(&provider.api_key_env),
+            basic_string(&provider.model),
+        ));
+    }
+    for entry in &file.unknown_tables {
+        text.push('\n');
+        text.push_str(&render_fragment(std::slice::from_ref(entry)));
+    }
+    text
+}
+
+/// Write a byte-exact backup of a malformed
+/// state file beside it: `state.toml.bak`, then
+/// `state.toml.bak-1`, `-2`, … — the first name
+/// that does not exist, so an earlier incident's
+/// backup is never overwritten. The sequence is
+/// bounded at ten generations: far beyond any
+/// plausible run of corruption incidents, and
+/// the bound makes "every candidate blocked" a
+/// reachable refusal rather than an infinite
+/// search. The write is create-only and synced
+/// (the mechanism's [`persist::create_new_file`]);
+/// any I/O error fails the backup, and with it
+/// the transaction.
+fn write_backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let mut base_name = path.as_os_str().to_owned();
+    base_name.push(".bak");
+    let base = PathBuf::from(base_name);
+    for i in 0..10 {
+        let candidate = if i == 0 {
+            base.clone()
+        } else {
+            let mut name = base.as_os_str().to_owned();
+            name.push(format!("-{i}"));
+            PathBuf::from(name)
+        };
+        match persist::create_new_file(&candidate, bytes) {
+            Ok(true) => return Ok(candidate),
+            Ok(false) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many state file backups",
+    ))
+}
+
+/// Run one state transaction: apply `ops`, in
+/// order, to the state file at `path` through
+/// the safe persistence mechanism. The file is
+/// re-read inside the lock; the ops apply to
+/// *that* state; the result is rendered over
+/// the fresh contents (unknown fields
+/// preserved — see [`ParsedFile`]). When the
+/// rendered bytes equal the current bytes the
+/// transaction is [`TransactOutcome::Unchanged`]
+/// and no replacement or fsync happens.
+///
+/// Malformed contents (not UTF-8, or not a
+/// TOML document) are recovered, D-A6c-1: the
+/// original bytes are backed up beside the
+/// file (see [`write_backup`]) and the ops
+/// apply to the empty state; the backup path
+/// rides back in [`StateCommit::backup`] for
+/// the caller to disclose. If the backup
+/// cannot be written the transaction refuses
+/// with [`StateError::BackupFailed`] and the
+/// original is untouched. An *unreadable* file
+/// (a read error inside the lock) is a
+/// different fact: [`StateError::ReadFailed`],
+/// no backup, no replacement.
+pub fn transact_state(
+    path: &Path,
+    opts: &TransactOpts,
+    ops: &[StateOp],
+) -> Result<StateCommit, StateError> {
+    #[cfg(test)]
+    TRANSACT_COUNT.with(|count| count.set(count.get() + 1));
+    let mut produced: Option<(PersistedState, Option<PathBuf>)> = None;
+    let result = persist::transact_bytes(path, opts, |current| {
+        let (mut file, mut backup) = match current {
+            None => (ParsedFile::default(), None),
+            Some(bytes) => {
+                let parsed = std::str::from_utf8(bytes)
+                    .map_err(|_| ())
+                    .and_then(|text| parse_file(text));
+                match parsed {
+                    Ok(file) => (file, None),
+                    Err(()) => {
+                        // Malformed content:
+                        // backup-and-proceed.
+                        let backup_path =
+                            write_backup(path, bytes).map_err(StateAbort::BackupFailed)?;
+                        (ParsedFile::default(), Some(backup_path))
+                    }
+                }
+            }
+        };
+        let mut state = std::mem::take(&mut file.state);
+        for op in ops {
+            op.apply(&mut state);
+        }
+        let text = render(&state, &file);
+        produced = Some((state, backup.take()));
+        if current.is_some_and(|bytes| bytes == text.as_bytes()) {
+            Ok(None)
+        } else {
+            Ok(Some(text.into_bytes()))
+        }
+    });
+    let mut committed = |outcome: TransactOutcome, durability_uncertain: bool| {
+        let (state, backup) = produced.take().unwrap_or_default();
+        StateCommit {
+            outcome,
+            state,
+            backup,
+            durability_uncertain,
+        }
+    };
+    match result {
+        Ok(outcome) => Ok(committed(outcome, false)),
+        // The replace committed; only the
+        // durability confirmation failed. The
+        // produced state IS the file: report it
+        // as committed, flagged (amendment 5).
+        Err(PersistError::PostCommitDurability(_)) => Ok(committed(TransactOutcome::Written, true)),
+        Err(PersistError::Aborted(StateAbort::BackupFailed(e))) => Err(StateError::BackupFailed(e)),
+        Err(PersistError::LockUnavailable(e)) => Err(StateError::LockUnavailable(e)),
+        Err(PersistError::LockContended) => Err(StateError::LockContended),
+        Err(PersistError::ReadFailed(e)) => Err(StateError::ReadFailed(e)),
+        Err(PersistError::PreCommit(e)) => Err(StateError::PreCommit(e)),
+        Err(PersistError::MalformedContent) => {
+            unreachable!("the byte form imposes no UTF-8 condition")
+        }
+    }
+}
+
+// Test-only count of `transact_state` calls on
+// this thread (the per-action transaction
+// measurement in the app tests). Thread-local
+// so parallel tests never inflate each other.
+#[cfg(test)]
+thread_local! {
+    static TRANSACT_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn transact_count() -> u64 {
+    TRANSACT_COUNT.with(|count| count.get())
 }
 
 /// Escape a string as a TOML basic string (the subset
@@ -413,12 +786,21 @@ mod tests {
 
     #[test]
     fn save_then_load_round_trips_and_creates_the_directory() {
+        // A6c-2: the seed writer is the state
+        // transaction (the wholesale writers are
+        // gone); the assertions are the ones the
+        // old `save_to_path` test made.
         let dir = std::env::temp_dir().join(format!("gev-state-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // A nested path: save creates the config
-        // directory itself.
+        // A nested path: the transaction creates
+        // the config directory itself.
         let path = dir.join(".config").join("gev").join("state.toml");
-        save_to_path(&path, PresetId::Matrix, true, true);
+        let ops = [
+            StateOp::SetPreset(PresetId::Matrix),
+            StateOp::SetCompact(true),
+            StateOp::SetComments(true),
+        ];
+        transact_state(&path, &TransactOpts::default(), &ops).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "preset = \"Matrix\"\ncompact = true\ncomments = true\n"
@@ -432,8 +814,13 @@ mod tests {
                 ai: AiSlice::default(),
             }
         );
-        // A second save overwrites wholesale.
-        save_to_path(&path, PresetId::Default, false, false);
+        // A second write replaces the values.
+        let ops = [
+            StateOp::SetPreset(PresetId::Default),
+            StateOp::SetCompact(false),
+            StateOp::SetComments(false),
+        ];
+        transact_state(&path, &TransactOpts::default(), &ops).unwrap();
         assert_eq!(
             load_from_path(&path),
             PersistedState {
@@ -470,12 +857,38 @@ mod tests {
         assert_eq!(state.ai, AiSlice::default());
     }
 
+    /// Seed a state file with a full logical
+    /// state, expressed as the field-level ops a
+    /// caller composes (the A6c-2 replacement for
+    /// the removed wholesale writer in these
+    /// tests).
+    fn write_state(path: &Path, preset: PresetId, compact: bool, comments: bool, ai: &AiSlice) {
+        let mut ops = vec![
+            StateOp::SetPreset(preset),
+            StateOp::SetCompact(compact),
+            StateOp::SetComments(comments),
+            StateOp::SetAiProvider(ai.provider.clone()),
+            StateOp::SetAiProviders(ai.providers.clone()),
+        ];
+        for (provider, model) in &ai.models {
+            ops.push(StateOp::SetAiModel {
+                provider: provider.clone(),
+                model: model.clone(),
+            });
+        }
+        transact_state(path, &TransactOpts::default(), &ops).unwrap();
+    }
+
     #[test]
-    fn save_full_with_an_empty_ai_slice_is_the_historical_format() {
+    fn write_with_an_empty_ai_slice_is_the_historical_format() {
+        // The §9.2 byte-equivalence fixture: a
+        // transaction that states the full triple
+        // and nothing else produces exactly the
+        // historical three lines.
         let dir = std::env::temp_dir().join(format!("gev-state-ai0-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("state.toml");
-        save_full(&path, PresetId::Default, false, false, &AiSlice::default());
+        write_state(&path, PresetId::Default, false, false, &AiSlice::default());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "preset = \"Default\"\ncompact = false\ncomments = false\n"
@@ -484,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn save_full_round_trips_the_ai_slice() {
+    fn write_round_trips_the_ai_slice() {
         let dir = std::env::temp_dir().join(format!("gev-state-ai1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("state.toml");
@@ -501,23 +914,39 @@ mod tests {
             model: String::new(),
             api_key_env: String::new(),
         });
-        save_full(&path, PresetId::Bare, true, false, &ai);
+        write_state(&path, PresetId::Bare, true, false, &ai);
+        // The §9.2 byte-equivalence fixture for a
+        // full state: the transaction's bytes are
+        // the old wholesale writer's bytes for
+        // the same logical state, exactly.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "preset = \"Bare\"\ncompact = true\ncomments = false\nai_provider = \"Local\"\n\n[ai_models]\n\"Local\" = \"llama3.2\"\n\"OpenRouter\" = \"vendor/x\"\n\n[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"\"\n"
+        );
         let back = load_from_path(&path);
         assert_eq!(back.preset, Some(PresetId::Bare));
         ai.models.sort();
-        assert_eq!(back.ai, ai, "the slice round-trips (models canonicalised sorted)");
+        assert_eq!(
+            back.ai, ai,
+            "the slice round-trips (models canonicalised sorted)"
+        );
         assert_eq!(back.ai.model_for("Local"), Some("llama3.2"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn a6a_save_full_preserves_the_view_triple_across_ai_slice_writes() {
-        // A6a characterization: the state file is
-        // written wholesale by `save_full`, so an
-        // AI-slice change rewritten through the same
-        // writer must carry the view triple through
-        // untouched — and the whole state (triple +
-        // slice) must round-trip exactly at each step.
+    fn a6a_state_writes_preserve_the_view_triple_across_ai_slice_writes() {
+        // A6a characterization, re-based on the
+        // A6c-2 transaction writer (the wholesale
+        // `save_full` it originally pinned is
+        // removed): an AI-slice change must carry
+        // the view triple through untouched — now
+        // by construction, since the second write
+        // applies only AI-slice ops to the fresh
+        // file — and the whole state (triple +
+        // slice) must round-trip exactly at each
+        // step. The assertions are the A6a ones,
+        // unchanged.
         let dir = std::env::temp_dir().join(format!("gev-state-a6a1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("state.toml");
@@ -532,7 +961,7 @@ mod tests {
             model: String::new(),
             api_key_env: String::new(),
         });
-        save_full(&path, PresetId::Matrix, true, true, &ai);
+        write_state(&path, PresetId::Matrix, true, true, &ai);
         let mut expected_ai = ai.clone();
         expected_ai.models.sort();
         assert_eq!(
@@ -550,29 +979,36 @@ mod tests {
         // the shape of a switcher write) preserves
         // the triple byte-for-byte in the re-read
         // state.
-        let mut ai2 = ai.clone();
-        ai2.provider = Some("OpenRouter".to_string());
-        ai2.set_model("Local", "llama3.2");
-        save_full(&path, PresetId::Matrix, true, true, &ai2);
+        let ops = [
+            StateOp::SetAiProvider(Some("OpenRouter".to_string())),
+            StateOp::SetAiModel {
+                provider: "Local".to_string(),
+                model: "llama3.2".to_string(),
+            },
+        ];
+        transact_state(&path, &TransactOpts::default(), &ops).unwrap();
         let back = load_from_path(&path);
         assert_eq!(back.preset, Some(PresetId::Matrix));
         assert_eq!(back.compact, Some(true));
         assert_eq!(back.comments, Some(true));
-        let mut expected_ai2 = ai2.clone();
+        let mut expected_ai2 = ai.clone();
+        expected_ai2.provider = Some("OpenRouter".to_string());
+        expected_ai2.set_model("Local", "llama3.2");
         expected_ai2.models.sort();
         assert_eq!(back.ai, expected_ai2);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn a6a_save_full_round_trips_ai_strings_that_need_escaping() {
+    fn a6a_state_writes_round_trip_ai_strings_that_need_escaping() {
         // A6a characterization: the writer escapes
         // the AI slice's strings as TOML basic
         // strings; values carrying quotes, backslashes
         // and non-ASCII text must come back verbatim —
         // provider/model names are user-typed and the
         // management surface will lean on this
-        // round-trip.
+        // round-trip. (Re-based on the transaction
+        // writer in A6c-2; assertions unchanged.)
         let dir = std::env::temp_dir().join(format!("gev-state-a6a2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("state.toml");
@@ -587,12 +1023,347 @@ mod tests {
             model: "m\"odel".to_string(),
             api_key_env: "KEY\\ENV".to_string(),
         });
-        save_full(&path, PresetId::Default, false, false, &ai);
+        write_state(&path, PresetId::Default, false, false, &ai);
         let back = load_from_path(&path);
         let mut expected = ai.clone();
         expected.models.sort();
         assert_eq!(back.ai, expected);
         assert_eq!(back.ai.model_for("We \"ird\" \\ Name"), Some("vendor\\x"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------- A6c-2 adopter pins ----------
+
+    fn temp_state_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gev-state-a6c2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        (dir, path)
+    }
+
+    #[test]
+    fn transact_on_a_malformed_file_backs_up_and_proceeds() {
+        // D-A6c-1: malformed content is backed up
+        // byte-exactly, the ops apply to the empty
+        // state, and the commit reports the backup
+        // for the caller to disclose.
+        let (dir, path) = temp_state_dir("malformed");
+        let garbage = "broken [toml, definitely";
+        std::fs::write(&path, garbage).unwrap();
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        let backup = commit.backup.expect("the recovery is reported");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), garbage);
+        assert_eq!(backup.file_name().unwrap(), "state.toml.bak");
+        assert_eq!(commit.state.compact, Some(true));
+        assert_eq!(load_from_path(&path).compact, Some(true));
+        // A second incident keeps the first
+        // backup: the next name is taken.
+        std::fs::write(&path, "also [broken").unwrap();
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(false)],
+        )
+        .unwrap();
+        assert_eq!(
+            commit.backup.unwrap().file_name().unwrap(),
+            "state.toml.bak-1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state.toml.bak")).unwrap(),
+            garbage
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transact_refuses_when_the_backup_cannot_be_written() {
+        // D-A6c-1: the backup must succeed BEFORE
+        // replacement. Every candidate backup name
+        // exists as a directory, so each
+        // create-only backup write fails — the
+        // transaction refuses and the original is
+        // byte-identical.
+        let (dir, path) = temp_state_dir("backupfail");
+        let garbage = "broken [toml, definitely";
+        std::fs::write(&path, garbage).unwrap();
+        std::fs::create_dir(dir.join("state.toml.bak")).unwrap();
+        for i in 1..10 {
+            std::fs::create_dir(dir.join(format!("state.toml.bak-{i}"))).unwrap();
+        }
+        let err = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StateError::BackupFailed(_)),
+            "expected BackupFailed, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), garbage);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transact_distinguishes_unreadable_from_malformed() {
+        // An unreadable target (here: a directory
+        // where the file belongs) is ReadFailed —
+        // never backed up, never replaced. A path
+        // under a regular file fails before the
+        // commit point. Neither is the malformed
+        // path.
+        let (dir, path) = temp_state_dir("unreadable");
+        std::fs::create_dir(&path).unwrap();
+        let err = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StateError::ReadFailed(_)),
+            "expected ReadFailed, got {err:?}"
+        );
+        assert!(path.is_dir(), "the directory is untouched");
+        assert!(!dir.join("state.toml.bak").exists(), "no backup was made");
+
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "a file, not a directory").unwrap();
+        let impossible = blocker.join("state.toml");
+        let err = transact_state(
+            &impossible,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StateError::LockUnavailable(_) | StateError::PreCommit(_)
+            ),
+            "expected a pre-commit failure class, got {err:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transact_preserves_unknown_valid_fields() {
+        // Amendment 4: top-level keys this
+        // version does not know survive a write,
+        // in both shapes (scalar and table), and
+        // the render is stable — repeating the
+        // same op is Unchanged, no replacement.
+        let (dir, path) = temp_state_dir("unknown");
+        std::fs::write(
+            &path,
+            "preset = \"Matrix\"\ncompact = false\ncomments = false\nfuture_flag = true\nfuture_note = \"keep me\"\n\n[future_table]\nlevel = 3\n\n[[future_entries]]\nname = \"one\"\n",
+        )
+        .unwrap();
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        assert_eq!(commit.outcome, TransactOutcome::Written);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table["compact"], toml::Value::Boolean(true));
+        assert_eq!(table["future_flag"], toml::Value::Boolean(true));
+        assert_eq!(table["future_note"], toml::Value::String("keep me".into()));
+        assert_eq!(table["future_table"]["level"], toml::Value::Integer(3));
+        assert_eq!(
+            table["future_entries"][0]["name"],
+            toml::Value::String("one".into())
+        );
+        // Idempotent: the same op again renders
+        // the same bytes, so nothing is replaced.
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        assert_eq!(commit.outcome, TransactOutcome::Unchanged);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transact_with_no_effective_change_writes_nothing() {
+        // Safeguard: a transaction whose result
+        // equals the current bytes performs no
+        // replacement (the mechanism's Unchanged).
+        let (dir, path) = temp_state_dir("nochange");
+        write_state(&path, PresetId::Matrix, true, false, &AiSlice::default());
+        let before = std::fs::read_to_string(&path).unwrap();
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[
+                StateOp::SetCompact(true),
+                StateOp::SetPreset(PresetId::Matrix),
+            ],
+        )
+        .unwrap();
+        assert_eq!(commit.outcome, TransactOutcome::Unchanged);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The in-situ adoption latency: a full
+    /// state transaction (lock + fresh read +
+    /// render + fsync + rename + directory
+    /// fsync). Asserts only that every write
+    /// landed; prints the medians for the record
+    /// (`--nocapture`). Measured twice: in the
+    /// temp dir (tmpfs on this machine — fsync
+    /// is nearly free there, so the figure is a
+    /// floor) and in a scratch dir on the crate's
+    /// own filesystem (the real config-dir
+    /// conditions the panel's 100 ms preference
+    /// deadline lives against).
+    #[test]
+    fn state_transaction_latency_measurement() {
+        fn measure(path: &Path) -> std::time::Duration {
+            // Seeded compact=true so the first
+            // alternating write (false) is a real
+            // change, and every sample replaces.
+            write_state(path, PresetId::Default, true, false, &AiSlice::default());
+            const SAMPLES: u32 = 51;
+            let mut durations = Vec::new();
+            for i in 1..=SAMPLES {
+                let start = std::time::Instant::now();
+                let commit = transact_state(
+                    path,
+                    &TransactOpts::default(),
+                    &[StateOp::SetCompact(i % 2 == 0)],
+                )
+                .unwrap();
+                durations.push(start.elapsed());
+                assert_eq!(commit.outcome, TransactOutcome::Written);
+            }
+            assert_eq!(load_from_path(path).compact, Some(false));
+            durations.sort();
+            durations[SAMPLES as usize / 2]
+        }
+        let (dir, path) = temp_state_dir("latency");
+        let tmpfs_median = measure(&path);
+        std::fs::remove_dir_all(&dir).ok();
+        let local = std::env::current_dir()
+            .unwrap()
+            .join(format!(".gev-state-latency-{}", std::process::id()));
+        std::fs::create_dir_all(&local).unwrap();
+        let local_median = measure(&local.join("state.toml"));
+        std::fs::remove_dir_all(&local).ok();
+        eprintln!(
+            "state transaction latency: median {tmpfs_median:?} (temp dir) / {local_median:?} (crate filesystem) over 51 full transactions each (fsync discipline on)"
+        );
+    }
+
+    // ---------- same-slice two-process pin ----------
+    //
+    // Amendment 6 at the adopter level: two
+    // processes concurrently changing *different
+    // AI-slice fields* of the same state file —
+    // one sets a model override, the other the
+    // active provider — and both changes survive.
+    // The harness mirrors the mechanism suite's:
+    // this test binary re-executed with `--exact`,
+    // an env var selecting the child role, a file
+    // start gate instead of timing.
+
+    const CHILD_ENV: &str = "GEV_STATE_CHILD";
+    const CHILD_DIR_ENV: &str = "GEV_STATE_CHILD_DIR";
+
+    fn child_spec(test: &str) -> Option<(String, std::path::PathBuf)> {
+        let spec = std::env::var(CHILD_ENV).ok()?;
+        let (name, role) = spec.split_once(':')?;
+        if name != test {
+            return None;
+        }
+        let dir = std::env::var(CHILD_DIR_ENV).ok()?;
+        Some((role.to_string(), std::path::PathBuf::from(dir)))
+    }
+
+    #[test]
+    fn two_processes_disjoint_ai_slice_updates_both_survive() {
+        const TEST: &str = "two_processes_disjoint_ai_slice_updates_both_survive";
+        if let Some((role, dir)) = child_spec(TEST) {
+            let path = dir.join("state.toml");
+            // Wait for the start gate.
+            let gate = dir.join("go");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !gate.exists() {
+                assert!(std::time::Instant::now() < deadline, "gate never opened");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let opts = TransactOpts::new(std::time::Duration::from_secs(30));
+            for i in 1..=10 {
+                let op = if role == "model" {
+                    StateOp::SetAiModel {
+                        provider: "P".to_string(),
+                        model: format!("m{i}"),
+                    }
+                } else {
+                    StateOp::SetAiProvider(Some(format!("prov{i}")))
+                };
+                match transact_state(&path, &opts, &[op]) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("child {role} transaction {i} failed: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            }
+            std::process::exit(0);
+        }
+        let (dir, path) = temp_state_dir("twoproc");
+        write_state(&path, PresetId::Default, false, false, &AiSlice::default());
+        let spawn = |role: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "state::tests::two_processes_disjoint_ai_slice_updates_both_survive",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, format!("{TEST}:{role}"))
+                .env(CHILD_DIR_ENV, &dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let model_child = spawn("model");
+        let provider_child = spawn("provider");
+        std::fs::write(dir.join("go"), "").unwrap();
+        for (child, role) in [(model_child, "model"), (provider_child, "provider")] {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "child {role} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let back = load_from_path(&path);
+        assert_eq!(
+            back.ai.model_for("P"),
+            Some("m10"),
+            "the model writer's final override survives"
+        );
+        assert_eq!(
+            back.ai.provider.as_deref(),
+            Some("prov10"),
+            "the provider writer's final pick survives"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

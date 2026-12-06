@@ -371,6 +371,197 @@ fn compact_flag_overrides_a_stored_false_and_persists_the_true() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Hold the state file's sidecar lock from the
+/// test, so panel writes contend exactly as they
+/// would against another gev process holding it.
+fn hold_state_lock(path: &std::path::Path) -> std::fs::File {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(std::path::PathBuf::from(name))
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn a6c2_pending_write_retries_and_lands_the_latest_intent() {
+    // A6c-2: a preference write that loses the
+    // lock race leaves the change pending — the
+    // in-memory choice stands, nothing lands —
+    // and the event-loop retry applies the
+    // *latest* intention (two toggles coalesce)
+    // in a single transaction once the lock frees.
+    let (dir, path) = state_home("a6c2-pending");
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    let lock = hold_state_lock(&path);
+    press(&mut m, KeyCode::Char('c'));
+    assert!(m.compact, "the toggle applies in memory at once");
+    assert!(!path.exists(), "the contended write landed nothing");
+    press(&mut m, KeyCode::Char('c'));
+    assert!(!m.compact, "the second toggle is the latest intent");
+    drop(lock);
+    let before = crate::state::transact_count();
+    m.poll_state_pending();
+    assert_eq!(
+        crate::state::transact_count() - before,
+        1,
+        "the retry is one transaction for the coalesced intent"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "preset = \"Default\"\ncompact = false\ncomments = false\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a6c2_permanent_state_failure_is_disclosed_and_stops_retrying() {
+    // A6c-2: a permanent failure (here the state
+    // path's parent is a regular file, so no lock
+    // or directory can ever be created) discloses
+    // on the status line at once and is NOT
+    // retried by the poll path — the transaction
+    // count stays frozen across polls.
+    let dir = std::env::temp_dir().join(format!("gev-a6c2-perm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, "a file, not a directory").unwrap();
+    let path = blocker.join("state.toml");
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path), PersistedState::default(), false);
+    press(&mut m, KeyCode::Char('c'));
+    assert!(m.compact);
+    let status = m.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("preferences could not be saved"),
+        "the failure is disclosed: {status}"
+    );
+    let before = crate::state::transact_count();
+    m.poll_state_pending();
+    m.poll_state_pending();
+    assert_eq!(
+        crate::state::transact_count(),
+        before,
+        "a permanent failure is not retried on the poll path"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a6c2_exit_flush_makes_a_bounded_final_attempt() {
+    // A6c-2: on exit, pending state gets one
+    // bounded final attempt; while the lock is
+    // still held it fails and the failure is
+    // disclosed (the return value drives the
+    // exit redraw), and once the lock frees the
+    // same attempt lands the change silently.
+    let (dir, path) = state_home("a6c2-exit");
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    let lock = hold_state_lock(&path);
+    press(&mut m, KeyCode::Char('c'));
+    assert!(m.compact);
+    assert!(
+        m.flush_state_on_exit(),
+        "the failed final attempt asks for the disclosure redraw"
+    );
+    let status = m.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("could not be saved"),
+        "the exit failure is disclosed: {status}"
+    );
+    assert!(!path.exists(), "still nothing landed");
+    drop(lock);
+    assert!(
+        !m.flush_state_on_exit(),
+        "a landed flush has nothing to disclose"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "preset = \"Default\"\ncompact = true\ncomments = false\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a6c2_transactions_per_user_action() {
+    // A6c-2 measurement: one user action is one
+    // state transaction (per persistence class
+    // with changes outstanding). Counted through
+    // the state layer's test counter on this
+    // thread.
+    let (dir, path) = state_home("a6c2-count");
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    let count = crate::state::transact_count;
+    let n = count();
+    press(&mut m, KeyCode::Char('c'));
+    assert_eq!(count() - n, 1, "compact toggle: one transaction");
+    let n = count();
+    press(&mut m, KeyCode::Char('t'));
+    assert_eq!(count() - n, 1, "theme cycle: one transaction");
+    // Provider pick and model pick through the
+    // switcher, as in the A6a panel pins.
+    open_ai(&mut m, "http://127.0.0.1:9");
+    m.ai.providers.push(ai::Provider {
+        name: "second".to_string(),
+        base_url: "http://127.0.0.1:9".to_string(),
+        model: "second/model".to_string(),
+        api_key_env: String::new(),
+    });
+    m.ai.models_cache
+        .push(("second".to_string(), Ok(stub_models())));
+    let n = count();
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.ai.active_provider, 1);
+    assert_eq!(count() - n, 1, "provider pick: one transaction");
+    let n = count();
+    press(&mut m, KeyCode::Char('f'));
+    press(&mut m, KeyCode::Char('r'));
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.state_ai.model_for("second"), Some("vendor/free-one:free"));
+    assert_eq!(count() - n, 1, "model pick: one transaction");
+    std::fs::remove_dir_all(&dir).ok();
+
+    // A fallback-provider add is the one action
+    // that spans both classes: the strict
+    // definition write, then the preference write
+    // carrying the pick of the new provider.
+    let dir = std::env::temp_dir().join(format!("gev-a6c2-countfb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join(".config").join("gev");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();
+    let state_path = dir.join("state.toml");
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let _home_env = EnvRestore::set("HOME", dir.as_os_str());
+    let mut m = two_root_model();
+    m.attach_state(Some(state_path.clone()), PersistedState::default(), false);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    let n = count();
+    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "");
+    assert_eq!(
+        count() - n,
+        2,
+        "fallback add: the strict definitions, then the pick"
+    );
+    let back = crate::state::load_from_path(&state_path);
+    assert_eq!(back.ai.providers.len(), 1, "the definition landed");
+    assert_eq!(
+        back.ai.provider.as_deref(),
+        Some("Local"),
+        "the pick landed"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A Python file whose comments form three sections,
 /// with one code line before the first of them (a root
 /// gap line in either view).
@@ -4498,10 +4689,27 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
     // state.rs; this pins that the PANEL's writes
     // go through it with the model's effective
     // triple, not a reconstructed one.)
+    //
+    // A6c-2 setup note: the stored state is seeded
+    // into the file before attaching. The old
+    // wholesale writer serialized the model's
+    // memory, so the original setup could hand
+    // attach a state the file never held; the
+    // transaction writer applies ops to the file's
+    // fresh contents, so the premise production
+    // always satisfies — attach's `stored` IS the
+    // file's loaded state (main loads it from this
+    // path) — is made true here explicitly. The
+    // assertions below are the A6a ones, unchanged.
     let dir = std::env::temp_dir().join(format!("gev-a6a-g3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.toml");
+    std::fs::write(
+        &path,
+        "preset = \"Matrix\"\ncompact = true\ncomments = false\nai_provider = \"stub\"\n",
+    )
+    .unwrap();
     let stored = PersistedState {
         preset: Some(crate::theme::PresetId::Matrix),
         compact: Some(true),

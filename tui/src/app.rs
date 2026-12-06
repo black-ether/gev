@@ -107,6 +107,17 @@ pub struct Model {
     /// never a key.
     state_ai: crate::state::AiSlice,
     state_ai_known: Option<crate::state::AiSlice>,
+    /// The pending-write bookkeeping for the state
+    /// transactions (A6c-2): how many poll-driven
+    /// retries the outstanding preference diff has
+    /// had, and whether retries have stopped (a
+    /// permanent failure, or the budget spent) until
+    /// the next explicit change. The pending set
+    /// itself is not stored — it is the diff between
+    /// the effective state and the known pair above,
+    /// recomputed whenever a write is attempted.
+    state_pending_attempts: u32,
+    state_pending_stuck: bool,
     /// Which outline is on screen (see `ViewKind`).
     pub view: ViewKind,
     /// The comments view's data for the loaded file,
@@ -375,6 +386,8 @@ impl Model {
             state_known: None,
             state_ai: crate::state::AiSlice::default(),
             state_ai_known: None,
+            state_pending_attempts: 0,
+            state_pending_stuck: false,
             view: ViewKind::Structure,
             comments: None,
             parked_expanded: HashSet::new(),

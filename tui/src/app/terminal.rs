@@ -163,6 +163,10 @@ fn event_loop(
             model.refresh_rehighlight_if_due();
             model.poll_theme_file();
             model.poll_ai_events();
+            // A state write that lost its lock race
+            // retries on this same cadence (A6c-2) —
+            // no separate timer.
+            model.poll_state_pending();
             continue;
         }
         match event::read()? {
@@ -171,6 +175,14 @@ fn event_loop(
                     continue;
                 }
                 if model.handle_key(key) {
+                    // Normal exit: pending state gets
+                    // its bounded final attempt; a
+                    // disclosure it raises is drawn
+                    // once, so the final frame (which
+                    // stays on screen) carries it.
+                    if model.flush_state_on_exit() {
+                        let _ = terminal.draw(|f| draw(f, model));
+                    }
                     return Ok(());
                 }
             }

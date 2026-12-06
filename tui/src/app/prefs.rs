@@ -1,9 +1,30 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
-use crate::state::PersistedState;
+use crate::ai_engine::persist::TransactOpts;
+use crate::state::{PersistedState, StateCommit, StateError, StateOp};
 use crate::theme::PresetId;
 
 use super::{file_signature, Model, ViewKind};
+
+/// The lock-wait budget for an ordinary preference
+/// write (D-A6c-2): short, because the write rides
+/// a keypress — contention past this leaves the
+/// change pending for the event-loop retry rather
+/// than stalling the editor.
+const PREF_DEADLINE: Duration = Duration::from_millis(100);
+/// The lock-wait budget for a strict write
+/// (provider definitions): an explicit management
+/// action, so it may wait properly.
+const STRICT_DEADLINE: Duration = Duration::from_secs(2);
+/// The lock-wait budget for the bounded final
+/// attempt on normal exit, per class.
+const EXIT_DEADLINE: Duration = Duration::from_millis(500);
+/// The bounded pending-retry budget: poll-driven
+/// attempts after the action that caused the
+/// change, before the failure is disclosed and
+/// the retries stop until the next change.
+const MAX_PENDING_ATTEMPTS: u32 = 30;
 
 impl Model {
     /// `c`: flip compact mode (root line rows shown or
@@ -106,31 +127,249 @@ impl Model {
         }
     }
 
-    /// Write the effective `(preset, compact, comments)`
-    /// triple to the state file — when this run persists
-    /// (see `attach_state`) and the triple actually moved
-    /// since the file's known contents. Best-effort by
-    /// construction (see `crate::state`): a failed write
-    /// is swallowed and the triple still counts as known,
-    /// so a broken state path costs at most one attempt
-    /// per change, never a retry loop or a message.
-    pub(super) fn persist_state(&mut self) {
-        let Some(path) = self.state_path.clone() else {
-            return;
-        };
+    /// The field-level changes the state file is
+    /// owed, derived by diffing the effective state
+    /// (the theme triple and `state_ai`) against
+    /// what the file is known to hold. Split by
+    /// persistence class: provider *definitions*
+    /// (the fallback list) are strict; everything
+    /// else — the view triple, the active-provider
+    /// pick, the model overrides — is preference
+    /// class. An unpinned known (a partially stated
+    /// file at attach) diffs as "every field",
+    /// which is how the historical
+    /// complete-the-triple first write falls out.
+    /// The diff *is* the pending set: it recomputes
+    /// from the known/intended pair, so a failed
+    /// write leaves exactly the unlanded fields
+    /// outstanding — coalesced to the latest intent
+    /// by construction, never a stale snapshot.
+    fn state_ops(&self) -> (Vec<StateOp>, Vec<StateOp>) {
+        let mut strict = Vec::new();
+        let mut pref = Vec::new();
         let triple = (
             self.theme_set.active(),
             self.compact,
             self.view == ViewKind::Comments,
         );
-        if self.state_known == Some(triple)
-            && self.state_ai_known.as_ref() == Some(&self.state_ai)
+        if self.state_known != Some(triple) {
+            let (kp, kc, km) = match self.state_known {
+                Some((p, c, m)) => (Some(p), Some(c), Some(m)),
+                None => (None, None, None),
+            };
+            if kp != Some(triple.0) {
+                pref.push(StateOp::SetPreset(triple.0));
+            }
+            if kc != Some(triple.1) {
+                pref.push(StateOp::SetCompact(triple.1));
+            }
+            if km != Some(triple.2) {
+                pref.push(StateOp::SetComments(triple.2));
+            }
+        }
+        if let Some(known_ai) = &self.state_ai_known {
+            if known_ai.provider != self.state_ai.provider {
+                pref.push(StateOp::SetAiProvider(self.state_ai.provider.clone()));
+            }
+            for (name, model) in &self.state_ai.models {
+                if known_ai.model_for(name) != Some(model.as_str()) {
+                    pref.push(StateOp::SetAiModel {
+                        provider: name.clone(),
+                        model: model.clone(),
+                    });
+                }
+            }
+            if known_ai.providers != self.state_ai.providers {
+                strict.push(StateOp::SetAiProviders(self.state_ai.providers.clone()));
+            }
+        }
+        (strict, pref)
+    }
+
+    /// Fold a committed state transaction back
+    /// into the known state: the file now holds
+    /// exactly `commit.state` (the fresh contents
+    /// with the ops applied), so the known pair
+    /// adopts it wholesale. Returns the disclosure
+    /// the commit carries, if any — a recovery
+    /// (a backup was taken) or an uncertain
+    /// durability — for the caller to put on the
+    /// status line.
+    fn note_state_commit(&mut self, commit: &StateCommit) -> Option<String> {
+        self.state_known = match (
+            commit.state.preset,
+            commit.state.compact,
+            commit.state.comments,
+        ) {
+            (Some(preset), Some(compact), Some(comments)) => Some((preset, compact, comments)),
+            _ => None,
+        };
+        self.state_ai_known = Some(commit.state.ai.clone());
+        if let Some(backup) = &commit.backup {
+            let name = backup
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "state.toml.bak".to_string());
+            return Some(format!(
+                "state file was corrupt — backed up to {name} and rewritten"
+            ));
+        }
+        if commit.durability_uncertain {
+            return Some("state saved — durability unconfirmed".to_string());
+        }
+        None
+    }
+
+    /// Attempt the outstanding state transactions:
+    /// the strict class (when `include_strict`)
+    /// and the preference class, each as ONE
+    /// transaction applying its ops to the fresh
+    /// file. Returns true when a disclosure was
+    /// put on the status line (the exit path
+    /// redraws once for it).
+    ///
+    /// Failure handling (D-A6c-2): a strict
+    /// failure is disclosed and the diff stays
+    /// outstanding (the next `persist_state`
+    /// retries it — strict writes never silently
+    /// downgrade to pending). A preference failure
+    /// leaves the diff outstanding as
+    /// dirty/pending: contention is retried
+    /// through the event loop up to
+    /// [`MAX_PENDING_ATTEMPTS`] attempts, a
+    /// permanent failure discloses at once and
+    /// stops the retries until the next explicit
+    /// change. A commit with uncertain durability
+    /// counts as persisted — it is folded into
+    /// the known state like any commit, with its
+    /// disclosure.
+    fn flush_state(
+        &mut self,
+        include_strict: bool,
+        strict_deadline: Duration,
+        pref_deadline: Duration,
+    ) -> bool {
+        let Some(path) = self.state_path.clone() else {
+            return false;
+        };
+        let (strict_ops, pref_ops) = self.state_ops();
+        let mut disclosed = false;
+        if include_strict && !strict_ops.is_empty() {
+            let opts = TransactOpts::new(strict_deadline);
+            match crate::state::transact_state(&path, &opts, &strict_ops) {
+                Ok(commit) => {
+                    if let Some(message) = self.note_state_commit(&commit) {
+                        self.status = Some(message);
+                        disclosed = true;
+                    }
+                }
+                Err(e) => {
+                    self.status = Some(format!("provider could not be saved: {e}"));
+                    disclosed = true;
+                }
+            }
+        }
+        if !pref_ops.is_empty() {
+            let opts = TransactOpts::new(pref_deadline);
+            match crate::state::transact_state(&path, &opts, &pref_ops) {
+                Ok(commit) => {
+                    self.state_pending_attempts = 0;
+                    self.state_pending_stuck = false;
+                    if let Some(message) = self.note_state_commit(&commit) {
+                        self.status = Some(message);
+                        disclosed = true;
+                    }
+                }
+                Err(StateError::LockContended) => {
+                    self.state_pending_attempts += 1;
+                    if self.state_pending_attempts >= MAX_PENDING_ATTEMPTS {
+                        self.state_pending_stuck = true;
+                        self.status = Some(
+                            "preferences could not be saved — the state file stayed busy"
+                                .to_string(),
+                        );
+                        disclosed = true;
+                    }
+                }
+                Err(e) => {
+                    self.state_pending_stuck = true;
+                    self.status = Some(format!("preferences could not be saved: {e}"));
+                    disclosed = true;
+                }
+            }
+        }
+        disclosed
+    }
+
+    /// Persist the effective state — when this run
+    /// persists (see `attach_state`) and something
+    /// actually moved since the file's known
+    /// contents. Called by every user action that
+    /// changes the triple or the AI slice; each
+    /// call is one transaction per persistence
+    /// class with changes outstanding. A fresh
+    /// change also re-arms the pending-retry
+    /// budget (see `flush_state`).
+    pub(super) fn persist_state(&mut self) {
+        if self.state_path.is_none() {
+            return;
+        }
+        self.state_pending_attempts = 0;
+        self.state_pending_stuck = false;
+        self.flush_state(true, STRICT_DEADLINE, PREF_DEADLINE);
+    }
+
+    /// One event-loop retry of the outstanding
+    /// preference diff (called on poll timeouts,
+    /// the theme poll's cadence — no new thread,
+    /// no scheduler). Strict writes do not ride
+    /// the poll path: their 2-second deadline
+    /// must never block the loop, and their
+    /// failures were already disclosed at the
+    /// action that caused them; the next
+    /// `persist_state` retries them.
+    pub(super) fn poll_state_pending(&mut self) {
+        if self.state_path.is_none()
+            || self.state_pending_stuck
+            || self.state_pending_attempts >= MAX_PENDING_ATTEMPTS
         {
             return;
         }
-        crate::state::save_full(&path, triple.0, triple.1, triple.2, &self.state_ai);
-        self.state_known = Some(triple);
-        self.state_ai_known = Some(self.state_ai.clone());
+        let (_, pref_ops) = self.state_ops();
+        if pref_ops.is_empty() {
+            return;
+        }
+        self.flush_state(false, STRICT_DEADLINE, PREF_DEADLINE);
+    }
+
+    /// The bounded final persistence attempt on
+    /// normal exit: one transaction per class
+    /// with [`EXIT_DEADLINE`] as the lock wait,
+    /// whatever the retry budget says. The exit
+    /// attempt is the last chance, so anything
+    /// still outstanding afterwards is disclosed
+    /// even when the flush itself stayed silent
+    /// (a contention failure under the retry
+    /// budget says nothing mid-session; at exit
+    /// there is no later retry to wait for).
+    /// Returns true when a disclosure was put on
+    /// the status line — the caller redraws once,
+    /// so the final frame (which stays on screen)
+    /// carries it.
+    pub(super) fn flush_state_on_exit(&mut self) -> bool {
+        if self.state_path.is_none() {
+            return false;
+        }
+        let mut disclosed = self.flush_state(true, EXIT_DEADLINE, EXIT_DEADLINE);
+        let (strict_ops, pref_ops) = self.state_ops();
+        if !strict_ops.is_empty() || !pref_ops.is_empty() {
+            if !disclosed {
+                self.status =
+                    Some("preferences could not be saved before exit".to_string());
+            }
+            disclosed = true;
+        }
+        disclosed
     }
 
     /// The `t` key (view mode): cycle the theme preset —

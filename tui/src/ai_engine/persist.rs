@@ -1292,6 +1292,54 @@ mod tests {
         assert_eq!(residue(&dir, "state.toml"), Vec::<String>::new());
     }
 
+    /// Windows only (A6c-2): renaming over a file
+    /// held open without delete sharing fails, so
+    /// the replace takes its bounded retry path
+    /// and the transaction surfaces `PreCommit`
+    /// with the target untouched and no temp
+    /// residue; once the handle closes, the same
+    /// transaction succeeds. This is the one
+    /// mechanism branch the Linux suite cannot
+    /// exercise — Unix rename replaces over open
+    /// files freely.
+    #[cfg(windows)]
+    #[test]
+    fn rename_over_an_open_target_retries_then_refuses() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        // FILE_SHARE_READ: share for reading
+        // only — delete sharing is not granted,
+        // so a rename over the held file is
+        // refused for as long as we hold it.
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+        let dir = TestDir::new("win-rename-open");
+        let target = dir.target("state.toml");
+        std::fs::write(&target, "alpha = 0\n").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&target)
+            .unwrap();
+        let err = transact(&target, &opts(), |cur| {
+            Ok::<_, String>(Some(set_line(cur.unwrap(), "alpha", "1")))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, PersistError::PreCommit(_)),
+            "expected the rename refusal as PreCommit, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha = 0\n");
+        assert_eq!(residue(&dir, "state.toml"), Vec::<String>::new());
+        drop(holder);
+        let outcome = transact(&target, &opts(), |cur| {
+            Ok::<_, String>(Some(set_line(cur.unwrap(), "alpha", "1")))
+        })
+        .unwrap();
+        assert_eq!(outcome, TransactOutcome::Written);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha = 1\n");
+    }
+
     /// The sidecar's name is the target's name
     /// plus `.lock`, beside the target — the
     /// stable identity the whole design rests
