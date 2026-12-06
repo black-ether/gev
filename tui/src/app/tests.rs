@@ -3934,7 +3934,7 @@ fn switching_is_disabled_while_a_request_streams() {
         "the status explains: {status}"
     );
     drop(tx);
-    m.ai.session.stop_request();
+    m.ai.session.cancel();
 }
 
 /// Drive the add-provider form: open the dropdown,
@@ -6773,7 +6773,7 @@ fn ai_worker_disconnect_surfaces_the_unexpected_end_notice() {
     // notice and finish the turn, never hang.
     let mut m = two_root_model();
     open_ai(&mut m, "http://127.0.0.1:9/v1");
-    m.ai.session.push_history(ai::ChatMessage::user("q".to_string()));
+    m.ai.session.seed_history(ai::ChatMessage::user("q".to_string()));
     m.ai.entries.push(AiEntry::Thinking {
         text: "pondering".to_string(),
         expanded: true,

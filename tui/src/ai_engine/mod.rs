@@ -34,10 +34,14 @@
 //! event drain in with it: `Session::poll` owns the
 //! stream accumulation, the finish logic and the
 //! NEED fetch/cap machinery, and returns ordered
-//! presentation outcomes the host applies verbatim;
-//! only cancellation still lives host-side, reaching
-//! the state through the session's marked A5d
-//! transitional accessors.
+//! presentation outcomes the host applies verbatim.
+//! A5d completes the lifecycle: `Session::cancel`
+//! (the log claim built from the stream
+//! accumulators, the turn close, the request stop,
+//! the history rules) and `Session::reset` are
+//! session-owned, the transitional accessors are
+//! gone, and the host's session surface is the
+//! permanent interface plus a test-only seam.
 
 pub mod ailog;
 pub mod client;

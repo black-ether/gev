@@ -467,7 +467,7 @@ impl Model {
         // in-flight request, the loop counters, the
         // log turn's cancelled close) is the session's;
         // the display half is dropped here.
-        self.ai.session.clear_conversation();
+        self.ai.session.reset();
         self.ai.entries.clear();
         self.ai.target = None;
         self.ai.target_path = None;
@@ -1899,92 +1899,33 @@ impl Model {
     }
 
     /// Cancel the in-flight request (Esc while
-    /// streaming): the partial answer stays, marked
-    /// cancelled, and enters history; with no answer
-    /// text yet, the pending question leaves history
-    /// instead, so the wire record stays well-formed.
+    /// streaming): the session claims the request's
+    /// log end from its own accumulators, closes the
+    /// turn, stops the request and applies the history
+    /// rules — the partial answer stays as the
+    /// assistant's message; with no answer text yet,
+    /// the pending question leaves history instead, so
+    /// the wire record stays well-formed. What remains
+    /// here is the transcript's half: collapse the
+    /// thinking block, and mark the answer entry
+    /// cancelled when the request had produced one —
+    /// or, when it never did, note the cancellation.
     fn ai_cancel(&mut self) {
-        // Research logging: the panel claims the
-        // in-flight request's end with whatever partial
-        // response has arrived (the worker, still
-        // blocked on the stream, would otherwise claim
-        // it later and less completely), and the turn
-        // closes as cancelled. The claim's log facts
-        // (ids, timings) come from the session; the
-        // partial texts are scraped from the entries
-        // here, as before.
-        if let Some(claim) = self.ai.session.cancel_claim() {
-            let content = self
-                .ai
-                .answer_entry
-                .and_then(|i| match self.ai.entries.get(i) {
-                    Some(AiEntry::Answer { text, .. }) => Some(text.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let reasoning = self
-                .ai
-                .thinking_entry
-                .and_then(|i| match self.ai.entries.get(i) {
-                    Some(AiEntry::Thinking { text, .. }) => Some(text.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let duration_ms = claim
-                .started
-                .map(|t| t.elapsed().as_millis() as u64)
-                .unwrap_or(0);
-            let ttft_ms = claim
-                .started
-                .zip(claim.first_event)
-                .map(|(a, b)| b.duration_since(a).as_millis() as u64);
-            claim.logger.request_end(ailog::RequestEnd {
-                turn_id: claim.turn_id,
-                request_id: claim.request_id,
-                outcome: "cancelled",
-                status: None,
-                duration_ms,
-                time_to_first_token_ms: ttft_ms,
-                usage: None,
-                error: None,
-                response: Some(ailog::ResponseData {
-                    content,
-                    reasoning,
-                    need_line: None,
-                    partial: true,
-                }),
-            });
-            self.ai.session.close_turn_cancelled();
-        }
-        self.ai.session.stop_request();
+        let report = self.ai.session.cancel();
         self.ai_collapse_thinking();
         self.ai.thinking_entry = None;
-        match self.ai.answer_entry.take() {
-            Some(i) => {
-                let mut text = String::new();
-                if let Some(AiEntry::Answer {
-                    text: t, cancelled, ..
-                }) = self.ai.entries.get_mut(i)
+        let aidx = self.ai.answer_entry.take();
+        if report.answer_had_text {
+            if let Some(i) = aidx {
+                if let Some(AiEntry::Answer { cancelled, .. }) =
+                    self.ai.entries.get_mut(i)
                 {
                     *cancelled = true;
-                    text = t.clone();
-                }
-                if !text.is_empty() {
-                    self.ai
-                        .session
-                        .push_history(ai::ChatMessage::assistant(text));
-                } else if matches!(self.ai.session.history().last(), Some(m) if m.role == "user")
-                {
-                    self.ai.session.pop_history();
                 }
             }
-            None => {
-                if matches!(self.ai.session.history().last(), Some(m) if m.role == "user") {
-                    self.ai.session.pop_history();
-                }
-                self.ai.entries
-                    .push(AiEntry::Notice("cancelled".to_string()));
-            }
+        } else if aidx.is_none() {
+            self.ai.entries
+                .push(AiEntry::Notice("cancelled".to_string()));
         }
     }
 

@@ -22,19 +22,24 @@
 //! `poll_ai_events` / `ai_finish_done` / `ai_do_fetch`
 //! bodies with the state references re-homed and the
 //! presentation effects returned as outcomes instead
-//! of performed. Cancellation and the conversation
-//! clear/reset's host half still live with the host
-//! this stage, reading and writing session state
-//! through the narrow accessors below; every such
-//! accessor is marked with the stage that removes it
-//! (A5d: cancel + clear/reset finish the move).
+//! of performed. A5d completes the move: `cancel`
+//! (the panel's `ai_cancel` engine half — the log
+//! claim built from the stream accumulators, the
+//! turn's cancelled close, the request stop, the
+//! history rules) and `reset` (the conversation
+//! clear) are session-owned too, and the host's
+//! session surface is the permanent interface below
+//! plus a `#[cfg(test)]` seam. The host keeps only
+//! the presentation effects of a cancel (entry
+//! marking, the "cancelled" notice), driven by the
+//! returned [`CancelReport`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::ailog::{AiLogger, RequestTrace, TargetInfo};
+use super::ailog::{AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
 use super::client::{
     parse_need, request_body_bytes, resolve_key, spawn_request_traced, AiConfig, AiEvent,
     ChatMessage, Need, Usage,
@@ -194,21 +199,23 @@ enum PollEnd {
     Redispatched,
 }
 
-/// The research-log facts a host-side cancellation
-/// claim is built from (A5d transitional; see
-/// `Session::cancel_claim`).
-pub struct CancelClaim {
-    /// The session logger the claim is recorded on.
-    pub logger: Arc<AiLogger>,
-    /// The active turn's log id.
-    pub turn_id: u64,
-    /// The in-flight request's per-turn id.
-    pub request_id: u64,
-    /// The in-flight request's dispatch instant.
-    pub started: Option<Instant>,
-    /// When the request's first streamed event
-    /// reached the host.
-    pub first_event: Option<Instant>,
+/// What a host needs to know after a
+/// [`Session::cancel`]: the session has already
+/// claimed the request's log end, closed the turn,
+/// stopped the request and applied the history
+/// rules; what remains host-side is presentation.
+pub struct CancelReport {
+    /// The cancelled request had produced answer
+    /// text: the partial stands (the host marks its
+    /// answer entry cancelled). With no answer text,
+    /// the pending question has left the history and
+    /// the host shows its "cancelled" notice instead.
+    /// This is the old answer-entry distinction,
+    /// observed from the accumulator side: the
+    /// transport never emits an empty delta, so an
+    /// answer entry exists host-side exactly when
+    /// this is true.
+    pub answer_had_text: bool,
 }
 
 /// One AI conversation's engine-owned state. Exactly
@@ -443,16 +450,22 @@ impl Session {
         self.cancel = Some(cancel);
     }
 
-    /// Drop the conversation's engine-owned contents —
-    /// history, any in-flight request, the loop
-    /// counters and the cap warning — without a word.
-    /// An open log turn closes as cancelled; the
+    /// Reset the conversation: drop its engine-owned
+    /// contents — history, any in-flight request, the
+    /// loop counters and the cap warning — without a
+    /// word. An open log turn closes as cancelled; the
     /// in-flight request's own end is claimed by its
-    /// worker when it notices the cancellation. The
-    /// host calls this from its conversation clear /
-    /// reset paths and drops its own display state
-    /// alongside.
-    pub fn clear_conversation(&mut self) {
+    /// worker when it notices the cancellation (or
+    /// lands late against the finalized turn — the
+    /// logger's `turn_amend` path, unchanged). The
+    /// host calls this from its conversation clear
+    /// path and from its reload reset, and drops its
+    /// own display state alongside. The configuration
+    /// snapshot, the logger and the log id sequences
+    /// survive: they belong to the gev session, not
+    /// the conversation (and turn ids must never be
+    /// reused while the logger remembers them).
+    pub fn reset(&mut self) {
         self.close_turn_cancelled();
         if let Some(c) = &self.cancel {
             c.store(true, Ordering::Relaxed);
@@ -468,16 +481,74 @@ impl Session {
     }
 
     /// Close the active log turn as `cancelled`, when
-    /// one is open (used by `clear_conversation`).
-    ///
-    /// A5d transitional as a host-called step: the
-    /// host's cancel path claims the in-flight
-    /// request's end first, then closes the turn
-    /// through here. Session-internal from A5d.
-    pub fn close_turn_cancelled(&mut self) {
+    /// one is open (used by `cancel` and `reset`).
+    /// Session-internal since A5d.
+    fn close_turn_cancelled(&mut self) {
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
+    }
+
+    /// Cancel the in-flight request: the panel's old
+    /// `ai_cancel` engine half, in its original order.
+    /// The research log's `request_end` is claimed
+    /// from here, with the partial response taken from
+    /// the stream accumulators (the worker, still
+    /// blocked on the stream, would otherwise claim it
+    /// later and less completely; the logger's claim
+    /// set makes this exactly-once either way), and
+    /// the turn closes as cancelled. The request is
+    /// then stopped — its flag set, its receiver
+    /// dropped, so nothing it sends afterwards can
+    /// reach a later request or conversation — and
+    /// the history rules apply: a partial answer is
+    /// kept as the assistant's message; with no answer
+    /// text, the pending user message leaves history
+    /// instead, so the wire record stays well-formed.
+    /// The request's accumulation is consumed by the
+    /// claim and the history push, and cleared.
+    pub fn cancel(&mut self) -> CancelReport {
+        if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn) {
+            let duration_ms = self
+                .log_req_started
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let ttft_ms = self
+                .log_req_started
+                .zip(self.log_first_event)
+                .map(|(a, b)| b.duration_since(a).as_millis() as u64);
+            log.request_end(RequestEnd {
+                turn_id: tid,
+                request_id: self.log_req_seq,
+                outcome: "cancelled",
+                status: None,
+                duration_ms,
+                time_to_first_token_ms: ttft_ms,
+                usage: None,
+                error: None,
+                response: Some(ResponseData {
+                    content: self.cur_answer.clone(),
+                    reasoning: self.cur_reasoning.clone(),
+                    need_line: None,
+                    partial: true,
+                }),
+            });
+        }
+        self.close_turn_cancelled();
+        if let Some(c) = &self.cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.rx = None;
+        self.cancel = None;
+        let answer_had_text = !self.cur_answer.is_empty();
+        if answer_had_text {
+            let text = std::mem::take(&mut self.cur_answer);
+            self.history.push(ChatMessage::assistant(text));
+        } else if matches!(self.history.last(), Some(m) if m.role == "user") {
+            self.history.pop();
+        }
+        self.cur_reasoning.clear();
+        CancelReport { answer_had_text }
     }
 
     // ---- The drain (A5c) ------------------------------
@@ -697,56 +768,12 @@ impl Session {
         self.dispatch();
     }
 
-    // ---- A5d transitional accessors -------------------
-    // What remains host-side until A5d: the cancel
-    // path (and the clear/reset paths that already
-    // call `clear_conversation` / `close_turn_
-    // cancelled`). Each accessor below exists only
-    // for it and names A5d as its removal stage. None
-    // is part of the session's permanent host
-    // interface.
-
-    /// Append a message to the history (a partial
-    /// answer kept on cancel). A5d (the cancel path,
-    /// its last host-side writer, moves in then).
-    pub fn push_history(&mut self, message: ChatMessage) {
-        self.history.push(message);
-    }
-
-    /// Drop the history's last message (a pending
-    /// question whose request was cancelled before
-    /// any answer text). A5d.
-    pub fn pop_history(&mut self) -> Option<ChatMessage> {
-        self.history.pop()
-    }
-
-    /// The research-log facts the host's cancellation
-    /// claim is built from — `None` when logging is
-    /// off or no turn is open. Read-only: the claim's
-    /// turn is closed through `close_turn_cancelled`
-    /// afterwards. A5d (the cancel path moves in).
-    pub fn cancel_claim(&self) -> Option<CancelClaim> {
-        let log = self.log.clone()?;
-        let tid = self.log_turn?;
-        Some(CancelClaim {
-            logger: log,
-            turn_id: tid,
-            request_id: self.log_req_seq,
-            started: self.log_req_started,
-            first_event: self.log_first_event,
-        })
-    }
-
-    /// Stop the in-flight request: set its cancel
-    /// flag and drop the receiver and flag. A5d (the
-    /// cancel path moves in).
-    pub fn stop_request(&mut self) {
-        if let Some(c) = &self.cancel {
-            c.store(true, Ordering::Relaxed);
-        }
-        self.rx = None;
-        self.cancel = None;
-    }
+    // ---- Test seam ----------------------------------
+    // Not part of the host interface: the suite
+    // stages mid-conversation states (a bare channel
+    // for a streaming or vanished worker, a seeded
+    // history) that the production paths reach only
+    // through a live dispatch.
 
     /// Install an in-flight request's channel pair
     /// without dispatching (test seam: the suite
@@ -756,5 +783,14 @@ impl Session {
     pub fn install_request(&mut self, rx: Receiver<AiEvent>, cancel: Arc<AtomicBool>) {
         self.rx = Some(rx);
         self.cancel = Some(cancel);
+    }
+
+    /// Seed the history with one message without a
+    /// send (test seam: the drain-level disconnect
+    /// pin stages the conversation a bare channel
+    /// then acts on).
+    #[cfg(test)]
+    pub fn seed_history(&mut self, message: ChatMessage) {
+        self.history.push(message);
     }
 }
