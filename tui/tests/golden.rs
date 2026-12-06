@@ -99,6 +99,19 @@ fn check_cases(cases: &[(&str, &str)], compact: bool) {
                 path.display()
             )
         });
+        // The fixture's bytes depend on checkout line-ending
+        // conversion: a Windows checkout with core.autocrlf=true
+        // serves CRLF for an unpinned text file. The dump is LF
+        // by construction (rows joined with '\n' over input rrg
+        // already normalized), so normalize the fixture side
+        // only — every other byte (whitespace, indentation,
+        // line numbers, trailing spaces) is still compared
+        // exactly, and a generation-side ending change still
+        // fails. `.gitattributes` also pins these fixtures to
+        // eol=lf; this normalization is the backstop for an
+        // existing CRLF checkout the attributes have not
+        // rewritten.
+        let expected = expected.replace("\r\n", "\n");
         assert_eq!(
             actual, expected,
             "golden diverged for {display} (golden file {name}); \
