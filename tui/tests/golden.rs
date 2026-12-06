@@ -72,10 +72,6 @@ fn golden_path(name: &str) -> PathBuf {
 /// pins the flag's output shape.
 const COMPACT_CASES: &[(&str, &str)] = &[("../fixtures/python/sample.py", "sample.py.compact.txt")];
 
-fn dump_for(display: &str) -> String {
-    dump_for_mode(display, false)
-}
-
 fn dump_for_mode(display: &str, compact: bool) -> String {
     // Fail with a message naming the expected path when the
     // source file is missing (it lives outside this crate, or
