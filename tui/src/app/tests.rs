@@ -4348,6 +4348,187 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
     );
 }
 
+/// The A6g step-3 fixture: a temp HOME whose
+/// ai.toml pins the gevcard file backend and
+/// holds the given stored providers; state is
+/// attached at the home's state path so the
+/// management paths are live. The config dir is
+/// made posture-compliant for the file store
+/// (0755), as the gevcard fixtures do.
+fn a6g_credential_home(tag: &str, providers_toml: &str) -> (ConfigHome, Model) {
+    let home = ConfigHome::new(tag);
+    home.write_ai_toml(&format!(
+        "{providers_toml}\n[gevcard]\nstorage = \"file\"\n"
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            home.config_dir(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let state_path = home.config_dir().join("state.toml");
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(state_path),
+        crate::state::PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    (home, m)
+}
+
+#[test]
+fn a6g_credential_form_consent_flow_stores_the_key_masked() {
+    // A6g step 3, panel half: Ctrl+K on a stored
+    // provider opens the credential form; saving
+    // runs WITHOUT consent first, the flow's
+    // plaintext refusal arms the form's explicit
+    // consent prompt, a stray key stands it down
+    // (nothing stored), and only the prompt's own
+    // 'y' stores the key — into the file backend,
+    // bound to the provider's origin.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_credential_home(
+        "a6g-cred-consent",
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    assert!(m.ai.dropdown.is_some());
+    press_ctrl(&mut m, KeyCode::Char('k'));
+    assert!(m.ai.dropdown.is_none(), "the form replaced the dropdown");
+    let form = m.ai.credential_form.as_ref().expect("the credential form opened");
+    assert_eq!(form.credential, "vault-main");
+    for c in "sk-secret-1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter);
+    let form = m.ai.credential_form.as_ref().expect("the form stays open for consent");
+    assert!(form.consent_prompt, "the plaintext refusal armed the consent prompt");
+    // A stray key stands the prompt down; the key
+    // is NOT stored.
+    press(&mut m, KeyCode::Char('x'));
+    let form = m.ai.credential_form.as_ref().expect("the form is still open");
+    assert!(!form.consent_prompt);
+    assert!(
+        form.error.as_deref().is_some_and(|e| e.contains("not approved")),
+        "the stand-down is stated: {:?}",
+        form.error
+    );
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .expect("the file policy installs a store");
+    assert!(
+        matches!(
+            store.get_credential("vault-main"),
+            Err(ai::CredentialError::Absent)
+        ),
+        "nothing was stored without consent"
+    );
+    // Save again and approve at the prompt.
+    press(&mut m, KeyCode::Enter);
+    let form = m.ai.credential_form.as_ref().expect("the form stays open for consent");
+    assert!(form.consent_prompt);
+    press(&mut m, KeyCode::Char('y'));
+    assert!(m.ai.credential_form.is_none(), "the form closed on the store");
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("credential vault-main for Vault stored")),
+        "the store is announced: {notices:?}"
+    );
+    let envelope = store.get_credential("vault-main").expect("the key resolves");
+    assert_eq!(envelope.origin(), "http://127.0.0.1:9");
+    assert_eq!(envelope.secret().as_str(), "sk-secret-1");
+}
+
+#[test]
+fn a6g_credential_form_delete_reports_the_store_outcome() {
+    // Ctrl+D in the credential form deletes
+    // through the management wrapper: the
+    // deletion is announced, and the store no
+    // longer holds the credential.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_credential_home(
+        "a6g-cred-delete",
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+    );
+    let envelope =
+        ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-to-delete").unwrap();
+    crate::manage::setup_credential(
+        &home.ai_toml_path(),
+        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        "vault-main",
+        &envelope,
+    )
+    .unwrap();
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('k'));
+    assert!(m.ai.credential_form.is_some());
+    press_ctrl(&mut m, KeyCode::Char('d'));
+    assert!(m.ai.credential_form.is_none(), "the form closed on the deletion");
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("the stored credential vault-main was deleted")),
+        "the deletion is announced: {notices:?}"
+    );
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store.get_credential("vault-main"),
+        Err(ai::CredentialError::Absent)
+    ));
+}
+
+#[test]
+fn a6g_credential_form_delete_refuses_while_another_provider_references_it() {
+    // The still-referenced protection at the
+    // panel: two providers share one credential;
+    // deleting it from the first provider's form
+    // is refused, naming the second, and the
+    // credential survives.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_credential_home(
+        "a6g-cred-shared",
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"shared\"\nmodel = \"v/1\"\n\n[[providers]]\nname = \"VaultTwo\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"shared\"\nmodel = \"v/2\"\n",
+    );
+    let envelope =
+        ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-shared").unwrap();
+    crate::manage::setup_credential(
+        &home.ai_toml_path(),
+        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        "shared",
+        &envelope,
+    )
+    .unwrap();
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('k'));
+    assert!(m.ai.credential_form.is_some());
+    press_ctrl(&mut m, KeyCode::Char('d'));
+    let form = m.ai.credential_form.as_ref().expect("the form stays open on the refusal");
+    assert!(
+        form.error
+            .as_deref()
+            .is_some_and(|e| e.contains("still referenced by VaultTwo")),
+        "the refusal names the other provider: {:?}",
+        form.error
+    );
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    assert!(
+        store.get_credential("shared").is_ok(),
+        "the credential survives the refused deletion"
+    );
+}
+
 #[test]
 fn a6d_fix_rejected_config_selector_blocks_the_send() {
     // Scenario B, flipped. The ai.toml `provider =`

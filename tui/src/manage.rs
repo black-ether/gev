@@ -1009,6 +1009,130 @@ pub fn select_provider(ai_path: &Path, state_path: &Path, name: &str) -> SelectO
     }
 }
 
+// ---- credential operations (A6g step 3) ----
+
+/// The outcome of [`delete_stored_credential`].
+#[derive(Debug)]
+pub enum CredentialDeleteOutcome {
+    /// The store answered the deletion; its own
+    /// outcome class rides along (deleted,
+    /// already absent, or deleted-but-unconfirmed
+    /// — reported as the store reported it, never
+    /// rounded up to a cleaner story).
+    Deleted(client::StoreDeleteOutcome),
+    /// A provider OTHER than the requester still
+    /// references this credential; deleting it
+    /// would break them, so nothing was deleted.
+    /// The referencing names are listed.
+    StillReferenced { by: Vec<String> },
+    /// The persisted policy selects no store
+    /// (unresolved `auto`, no pointer): no
+    /// credential can live anywhere, so there is
+    /// nothing to delete.
+    NoStoreInstalled,
+    /// The policy could not be read, or the
+    /// store itself failed; the failure's own
+    /// wording rides along.
+    StoreFailed(String),
+}
+
+/// Store a credential through the E3 setup flow,
+/// under the management lock (A6g step 3,
+/// carried requirement 3): the panel's
+/// credential creation goes through here so it
+/// participates in the management concurrency
+/// policy instead of racing provider operations.
+/// The backends offered to the flow are the ones
+/// the resolver itself would use (the keyring
+/// store, and the file store beside `ai.toml` —
+/// the `installed_store` construction), and the
+/// plaintext consent is the caller's explicit
+/// input, exactly as the E3 contract requires:
+/// this wrapper neither manufactures nor infers
+/// it.
+pub fn setup_credential(
+    ai_path: &Path,
+    consent: crate::ai_engine::gevcard::PlaintextConsent,
+    credential: &str,
+    envelope: &client::CredentialEnvelope,
+) -> Result<crate::ai_engine::gevcard::SetupOutcome, ManageFailure> {
+    use crate::ai_engine::gevcard::{
+        FileCredentialStore, KeyringCandidate, SetupStores,
+    };
+    let _lock = acquire_management_lock(ai_path)?;
+    let keyring = crate::ai_engine::gevcard::KeyringCredentialStore::new();
+    let persistence = keyring.persistence();
+    let dir = ai_path.parent().unwrap_or_else(|| Path::new(""));
+    let file = FileCredentialStore::new(dir.join("gevcard.toml"));
+    let stores = SetupStores {
+        keyring: Some(KeyringCandidate {
+            store: &keyring,
+            persistence,
+        }),
+        file: Some(&file),
+    };
+    Ok(crate::ai_engine::gevcard::setup_store_credential(
+        ai_path, &stores, consent, credential, envelope,
+    ))
+}
+
+/// Delete a stored credential through the
+/// policy-selected store, under the management
+/// lock (A6g step 3, carried requirement 3). The
+/// reference check runs INSIDE the lock, over
+/// both homes' current definitions: a credential
+/// another provider (besides
+/// `requesting_provider`) still references is
+/// never deleted under it — the concurrent-
+/// deletion protocol the A6 plan records
+/// (a removal reports a credential orphaned or
+/// still-referenced; it is this explicit
+/// operation, and only it, that deletes). The
+/// requester's own reference does not block the
+/// deletion: removing the credential one's own
+/// provider uses is the operation's purpose, and
+/// its consequence (that provider then has no
+/// key) is the caller's to surface.
+pub fn delete_stored_credential(
+    ai_path: &Path,
+    state_path: &Path,
+    credential: &str,
+    requesting_provider: &str,
+) -> Result<CredentialDeleteOutcome, ManageFailure> {
+    let _lock = acquire_management_lock(ai_path)?;
+    let file = AiProviders::load_from(ai_path);
+    let state = state::load_from_path(state_path);
+    let mut by: Vec<String> = Vec::new();
+    for p in &file.list {
+        if p.auth == AuthMethod::Stored
+            && p.credential == credential
+            && p.name != requesting_provider
+        {
+            by.push(p.name.clone());
+        }
+    }
+    for p in &state.ai.providers {
+        if p.auth == AuthMethod::Stored
+            && p.credential == credential
+            && p.name != requesting_provider
+        {
+            by.push(p.name.clone());
+        }
+    }
+    if !by.is_empty() {
+        return Ok(CredentialDeleteOutcome::StillReferenced { by });
+    }
+    let store = match crate::ai_engine::gevcard::installed_store(ai_path) {
+        Ok(Some(store)) => store,
+        Ok(None) => return Ok(CredentialDeleteOutcome::NoStoreInstalled),
+        Err(e) => return Ok(CredentialDeleteOutcome::StoreFailed(e.to_string())),
+    };
+    match store.delete_credential(credential) {
+        Ok(outcome) => Ok(CredentialDeleteOutcome::Deleted(outcome)),
+        Err(e) => Ok(CredentialDeleteOutcome::StoreFailed(e.to_string())),
+    }
+}
+
 // ---- add_provider ----
 
 /// The definition half of an [`add_provider`]
@@ -5164,6 +5288,175 @@ mod tests {
         // selection again, still refuses.
         let cfg = send_path_cfg(&ai, &state_path, Some("Gone"));
         assert!(cfg.selection_block.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn a6g_envelope() -> CredentialEnvelope {
+        CredentialEnvelope::new("https://api.example", "sk-test-value").unwrap()
+    }
+
+    /// The file credential store refuses a
+    /// group/other-writable directory (its
+    /// posture rule); model a compliant fixture
+    /// directory explicitly, as the gevcard
+    /// fixtures do (an inherited umask of 0002
+    /// would otherwise leave the dir 0775).
+    fn a6g_store_dir(tag: &str) -> PathBuf {
+        let dir = test_dir(tag);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a6g_setup_credential_requires_consent_for_the_file_backend_and_stores_under_policy() {
+        // A6g step 3 (carried requirement 3): the
+        // setup wrapper delegates to the E3 flow —
+        // consent semantics included. The policy
+        // pins the file backend: without approval
+        // the flow refuses and stores nothing;
+        // with approval the credential lands and
+        // the resolver's store reads it back.
+        use crate::ai_engine::gevcard::{PlaintextConsent, SetupOutcome, SetupRefusal};
+        let dir = a6g_store_dir("setup-credential");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"P\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[gevcard]\nstorage = \"file\"\n",
+        );
+        let envelope = a6g_envelope();
+        let outcome = setup_credential(&ai, PlaintextConsent::Withheld, "cred-x", &envelope)
+            .expect("the wrapper itself runs");
+        assert!(
+            matches!(
+                outcome,
+                SetupOutcome::Refused(SetupRefusal::PlaintextNotApproved)
+            ),
+            "{outcome:?}"
+        );
+        let store = crate::ai_engine::gevcard::installed_store(&ai)
+            .unwrap()
+            .expect("the file policy installs a store");
+        assert!(matches!(
+            store.get_credential("cred-x"),
+            Err(CredentialError::Absent)
+        ));
+        let outcome = setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope)
+            .expect("the wrapper itself runs");
+        assert!(
+            matches!(outcome, SetupOutcome::Complete { .. }),
+            "{outcome:?}"
+        );
+        let stored = store.get_credential("cred-x").expect("the credential resolves");
+        assert_eq!(stored, envelope);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_credential_wrappers_take_the_management_lock() {
+        // Both wrappers acquire the management
+        // lock through the A6f-3 join point: with
+        // the lock held, each reports the typed
+        // contention failure instead of proceeding.
+        use crate::ai_engine::gevcard::PlaintextConsent;
+        let dir = test_dir("credential-lock");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", "");
+        let guard =
+            persist::acquire_lock_guard(&management_lock_target(&ai), Duration::from_secs(30))
+                .unwrap();
+        let envelope = a6g_envelope();
+        let outcome = setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope);
+        assert!(
+            matches!(outcome, Err(ManageFailure::ManagementLockContended)),
+            "{outcome:?}"
+        );
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P");
+        assert!(
+            matches!(outcome, Err(ManageFailure::ManagementLockContended)),
+            "{outcome:?}"
+        );
+        drop(guard);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_delete_stored_credential_reports_references_and_store_outcomes() {
+        // The deletion wrapper: another provider's
+        // reference refuses the deletion (the
+        // requester's own does not); with the way
+        // clear, the store's own outcome classes
+        // are reported as they come.
+        use crate::ai_engine::client::StoreDeleteOutcome;
+        use crate::ai_engine::gevcard::PlaintextConsent;
+        let dir = a6g_store_dir("delete-credential");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"P1\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[[providers]]\nname = \"P2\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[gevcard]\nstorage = \"file\"\n",
+        );
+        let state_path = write(&dir, "state.toml", "");
+        let envelope = a6g_envelope();
+        setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope).unwrap();
+        // P2 still references it: refused, named.
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
+        assert!(
+            matches!(&outcome, CredentialDeleteOutcome::StillReferenced { by } if by == &vec!["P2".to_string()]),
+            "{outcome:?}"
+        );
+        // A requester that is neither referencer
+        // is refused by both names — the check is
+        // over references, not over the caller.
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P2").unwrap();
+        assert!(
+            matches!(&outcome, CredentialDeleteOutcome::StillReferenced { by } if by == &vec!["P1".to_string()]),
+            "{outcome:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Only the requester references it: the
+        // deletion goes through, and the store's
+        // classes surface one by one.
+        let dir = a6g_store_dir("delete-credential-solo");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"P1\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[gevcard]\nstorage = \"file\"\n",
+        );
+        let state_path = write(&dir, "state.toml", "");
+        setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope).unwrap();
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CredentialDeleteOutcome::Deleted(StoreDeleteOutcome::Deleted)
+            ),
+            "{outcome:?}"
+        );
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CredentialDeleteOutcome::Deleted(StoreDeleteOutcome::AlreadyAbsent)
+            ),
+            "{outcome:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // No policy, no pointer: no store is
+        // installed, and the wrapper says so
+        // instead of inventing a backend.
+        let dir = test_dir("delete-credential-nostore");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", "");
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
+        assert!(
+            matches!(outcome, CredentialDeleteOutcome::NoStoreInstalled),
+            "{outcome:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

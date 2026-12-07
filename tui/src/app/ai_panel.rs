@@ -155,6 +155,14 @@ pub struct AiPanel {
     pub(super) models_cache: Vec<(String, Result<Vec<ai::ModelInfo>, String>)>,
     /// The add-provider form, while open.
     pub(super) form: Option<ProviderForm>,
+    /// The stored-credential form, while open
+    /// (A6g step 3): masked key entry for one
+    /// stored provider's credential, driven
+    /// through the management layer's credential
+    /// wrappers. The key lives here only while
+    /// the form is open and is never rendered,
+    /// logged, or persisted by the panel.
+    pub(super) credential_form: Option<CredentialForm>,
     /// A provider selection whose management-layer
     /// write reported Pending (A6g step 2): the
     /// pick — and the removal-block lift it may
@@ -221,6 +229,26 @@ pub(super) struct ProviderForm {
     fields: [String; 4],
     field: usize,
     cursor: usize,
+    pub(super) error: Option<String>,
+}
+
+/// The stored-credential form's state (A6g
+/// step 3): the provider and credential
+/// reference it acts on, the masked key entry
+/// (chars, with a char-index cursor), whether
+/// the plaintext-consent prompt is armed (the
+/// setup flow refused for want of approval and
+/// the form is asking, explicitly), and an
+/// error to show. Consent is never inferred:
+/// the prompt is a separate keypress, and only
+/// it retries the save with approval.
+#[derive(Debug)]
+pub(super) struct CredentialForm {
+    provider: String,
+    pub(super) credential: String,
+    key: String,
+    cursor: usize,
+    pub(super) consent_prompt: bool,
     pub(super) error: Option<String>,
 }
 
@@ -764,6 +792,7 @@ impl Model {
         self.ai.answer_entry = None;
         self.ai.dropdown = None;
         self.ai.form = None;
+        self.ai.credential_form = None;
     }
 
     /// Reset the AI conversation (a reload adopted a
@@ -1825,7 +1854,7 @@ impl Model {
     /// request streams, switching is disabled — the
     /// status line says why.
     pub(super) fn ai_toggle_dropdown(&mut self) {
-        if self.ai.form.is_some() {
+        if self.ai.form.is_some() || self.ai.credential_form.is_some() {
             return;
         }
         if self.ai.dropdown.is_some() {
@@ -1974,6 +2003,11 @@ impl Model {
         match key.code {
             KeyCode::Esc => self.ai.dropdown = None,
             KeyCode::Char('p' | 'P') if ctrl => self.ai.dropdown = None,
+            KeyCode::Char('k' | 'K') if ctrl => {
+                if let Some(idx) = self.dropdown_target_provider() {
+                    self.ai_open_credential_form(idx);
+                }
+            }
             KeyCode::Up => {
                 if let Some(d) = &mut self.ai.dropdown {
                     d.selected = d.selected.saturating_sub(1);
@@ -2254,6 +2288,371 @@ impl Model {
         }
     }
 
+    /// The provider an operation key in the
+    /// dropdown acts on: the selected row's
+    /// provider, or — when a model row of the
+    /// active provider is selected — the active
+    /// provider (its models are what the row
+    /// belongs to). The add row has no provider.
+    fn dropdown_target_provider(&self) -> Option<usize> {
+        let items = self.dropdown_items();
+        let selected = self.ai.dropdown.as_ref().map(|d| d.selected)?;
+        match items.get(selected).copied() {
+            Some(DropItem::Provider(i)) => Some(i),
+            Some(DropItem::Model(_)) | Some(DropItem::CurrentModel) => {
+                Some(self.ai.active_provider)
+            }
+            _ => None,
+        }
+    }
+
+    /// Open the stored-credential form for a
+    /// provider (A6g step 3): only a `stored`
+    /// provider has a credential to manage — for
+    /// any other the key press is answered with a
+    /// notice saying so, in the panel.
+    fn ai_open_credential_form(&mut self, idx: usize) {
+        let Some(provider) = self.ai.providers.get(idx).cloned() else {
+            return;
+        };
+        if provider.auth != ai::AuthMethod::Stored || provider.credential.is_empty() {
+            self.ai_notice(format!(
+                "{} does not use a stored credential — there is no credential to manage",
+                provider.name
+            ));
+            return;
+        }
+        self.ai.dropdown = None;
+        self.ai.credential_form = Some(CredentialForm {
+            provider: provider.name.clone(),
+            credential: provider.credential.clone(),
+            key: String::new(),
+            cursor: 0,
+            consent_prompt: false,
+            error: None,
+        });
+    }
+
+    /// Keys while the stored-credential form is
+    /// open: it owns them all. While the consent
+    /// prompt is armed it owns them differently:
+    /// `y` approves plaintext storage and retries
+    /// the save; any other key stands down (the
+    /// save does not happen).
+    fn handle_credential_form_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self
+            .ai
+            .credential_form
+            .as_ref()
+            .is_some_and(|f| f.consent_prompt)
+        {
+            match key.code {
+                KeyCode::Char('y') => self.ai_credential_save(true),
+                _ => {
+                    if let Some(f) = &mut self.ai.credential_form {
+                        f.consent_prompt = false;
+                        f.error = Some(
+                            "plaintext storage was not approved — the key was not stored"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc => self.ai.credential_form = None,
+            KeyCode::Enter => self.ai_credential_save(false),
+            KeyCode::Char('d' | 'D') if ctrl => self.ai_credential_delete(),
+            KeyCode::Backspace => {
+                if let Some(f) = &mut self.ai.credential_form {
+                    f.error = None;
+                    if f.cursor > 0 {
+                        let pos = f.cursor - 1;
+                        let mut chars: Vec<char> = f.key.chars().collect();
+                        chars.remove(pos);
+                        f.key = chars.into_iter().collect();
+                        f.cursor = pos;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(f) = &mut self.ai.credential_form {
+                    f.error = None;
+                    let pos = f.cursor;
+                    let mut chars: Vec<char> = f.key.chars().collect();
+                    if pos < chars.len() {
+                        chars.remove(pos);
+                        f.key = chars.into_iter().collect();
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(f) = &mut self.ai.credential_form {
+                    f.cursor = f.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(f) = &mut self.ai.credential_form {
+                    let n = f.key.chars().count();
+                    f.cursor = (f.cursor + 1).min(n);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(f) = &mut self.ai.credential_form {
+                    f.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(f) = &mut self.ai.credential_form {
+                    f.cursor = f.key.chars().count();
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(f) = &mut self.ai.credential_form {
+                    f.error = None;
+                    let pos = f.cursor;
+                    let byte = f
+                        .key
+                        .char_indices()
+                        .nth(pos)
+                        .map(|(b, _)| b)
+                        .unwrap_or(f.key.len());
+                    f.key.insert(byte, c);
+                    f.cursor = pos + 1;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Save the credential form's key through the
+    /// management layer's setup wrapper (A6g
+    /// step 3). `approved` is the explicit
+    /// plaintext consent, true only from the
+    /// consent prompt's own keypress. Outcomes
+    /// are reported as they come: a refusal for
+    /// want of approval arms the consent prompt;
+    /// a partial landing (credential stored, the
+    /// policy pointer not persisted) is announced
+    /// as the partial success it is.
+    fn ai_credential_save(&mut self, approved: bool) {
+        let Some(form) = self.ai.credential_form.take() else {
+            return;
+        };
+        let fail = |form: CredentialForm, msg: String, m: &mut Model| {
+            m.ai.credential_form = Some(CredentialForm {
+                error: Some(msg),
+                ..form
+            });
+        };
+        if form.key.is_empty() {
+            fail(form, "enter the key first".to_string(), self);
+            return;
+        }
+        if form.key.chars().any(|c| c.is_control()) {
+            fail(
+                form,
+                "the key contains characters a credential cannot hold".to_string(),
+                self,
+            );
+            return;
+        }
+        let Some(provider) = self
+            .ai
+            .providers
+            .iter()
+            .find(|p| p.name == form.provider)
+            .cloned()
+        else {
+            let msg = format!("provider {} is no longer in the list", form.provider);
+            fail(form, msg, self);
+            return;
+        };
+        // The envelope binds the key to the
+        // provider's CURRENT endpoint origin (the
+        // E4 origin binding): a key stored for one
+        // endpoint never resolves for another.
+        let Some(origin) = ai::endpoint_origin(&provider.base_url) else {
+            fail(
+                form,
+                format!(
+                    "{}'s endpoint has no usable origin — the key cannot be bound to it",
+                    provider.name
+                ),
+                self,
+            );
+            return;
+        };
+        let envelope = match ai::CredentialEnvelope::new(origin.canonical(), form.key.clone()) {
+            Ok(envelope) => envelope,
+            Err(e) => {
+                fail(form, format!("the key cannot be stored: {e}"), self);
+                return;
+            }
+        };
+        let Some((ai_path, _)) = self.manage_paths() else {
+            fail(
+                form,
+                "no config location is available — the credential cannot be saved".to_string(),
+                self,
+            );
+            return;
+        };
+        let consent = if approved {
+            crate::ai_engine::gevcard::PlaintextConsent::Approved
+        } else {
+            crate::ai_engine::gevcard::PlaintextConsent::Withheld
+        };
+        use crate::ai_engine::gevcard::{SetupOutcome, SetupRefusal};
+        match crate::manage::setup_credential(&ai_path, consent, &form.credential, &envelope) {
+            Ok(SetupOutcome::Complete { report, .. }) => {
+                let backend = match report.backend {
+                    crate::ai_engine::gevcard::StorageBackend::Keyring => "the keyring",
+                    crate::ai_engine::gevcard::StorageBackend::File => {
+                        "the plaintext file backend (gevcard.toml)"
+                    }
+                };
+                let how = match report.credential {
+                    crate::ai_engine::gevcard::CredentialHalf::AlreadyStored => {
+                        "was already stored"
+                    }
+                    crate::ai_engine::gevcard::CredentialHalf::Stored(
+                        ai::StoreWriteOutcome::CommittedUnconfirmed,
+                    ) => "stored — durability unconfirmed",
+                    crate::ai_engine::gevcard::CredentialHalf::Stored(
+                        ai::StoreWriteOutcome::Committed,
+                    ) => "stored",
+                };
+                self.ai_notice(format!(
+                    "credential {} for {} {how} in {backend}",
+                    form.credential, form.provider
+                ));
+            }
+            Ok(SetupOutcome::Partial {
+                report,
+                pointer_failure,
+            }) => {
+                let backend = match report.backend {
+                    crate::ai_engine::gevcard::StorageBackend::Keyring => "the keyring",
+                    crate::ai_engine::gevcard::StorageBackend::File => {
+                        "the plaintext file backend (gevcard.toml)"
+                    }
+                };
+                self.ai_notice(format!(
+                    "credential {} for {} was stored in {backend}, but the storage pointer could not be saved: {pointer_failure} — the credential may not be found until the [gevcard] policy in ai.toml is repaired",
+                    form.credential, form.provider
+                ));
+            }
+            Ok(SetupOutcome::Refused(SetupRefusal::PlaintextNotApproved)) => {
+                // The one refusal that is a question,
+                // not an answer: arm the explicit
+                // consent prompt on the still-open
+                // form.
+                self.ai.credential_form = Some(CredentialForm {
+                    consent_prompt: true,
+                    error: None,
+                    ..form
+                });
+            }
+            Ok(SetupOutcome::Refused(refusal)) => {
+                fail(form, format!("the credential was not stored: {refusal}"), self);
+            }
+            Err(failure) => {
+                fail(
+                    form,
+                    format!("the credential could not be saved: {failure}"),
+                    self,
+                );
+            }
+        }
+    }
+
+    /// Delete the credential the form acts on,
+    /// through the management layer's deletion
+    /// wrapper (A6g step 3): the store's own
+    /// outcome classes are reported as they come,
+    /// and a still-referenced refusal names the
+    /// providers that keep the credential alive.
+    fn ai_credential_delete(&mut self) {
+        let Some(form) = self.ai.credential_form.take() else {
+            return;
+        };
+        let fail = |form: CredentialForm, msg: String, m: &mut Model| {
+            m.ai.credential_form = Some(CredentialForm {
+                error: Some(msg),
+                ..form
+            });
+        };
+        let Some((ai_path, state_path)) = self.manage_paths() else {
+            fail(
+                form,
+                "no config location is available — the credential cannot be deleted"
+                    .to_string(),
+                self,
+            );
+            return;
+        };
+        use crate::manage::CredentialDeleteOutcome;
+        match crate::manage::delete_stored_credential(
+            &ai_path,
+            &state_path,
+            &form.credential,
+            &form.provider,
+        ) {
+            Ok(CredentialDeleteOutcome::Deleted(ai::StoreDeleteOutcome::Deleted)) => {
+                self.ai_notice(format!(
+                    "the stored credential {} was deleted — {} now has no key in the store",
+                    form.credential, form.provider
+                ));
+            }
+            Ok(CredentialDeleteOutcome::Deleted(ai::StoreDeleteOutcome::AlreadyAbsent)) => {
+                self.ai_notice(format!(
+                    "the stored credential {} was already absent — nothing to delete",
+                    form.credential
+                ));
+            }
+            Ok(CredentialDeleteOutcome::Deleted(
+                ai::StoreDeleteOutcome::DeletedUnconfirmed,
+            )) => {
+                self.ai_notice(format!(
+                    "the stored credential {} was deleted — the deletion could not be confirmed",
+                    form.credential
+                ));
+            }
+            Ok(CredentialDeleteOutcome::StillReferenced { by }) => {
+                fail(
+                    form,
+                    format!(
+                        "the credential is still referenced by {} — it was not deleted",
+                        by.join(", ")
+                    ),
+                    self,
+                );
+            }
+            Ok(CredentialDeleteOutcome::NoStoreInstalled) => {
+                fail(
+                    form,
+                    "no credential store is in force under the current [gevcard] policy — nothing to delete"
+                        .to_string(),
+                    self,
+                );
+            }
+            Ok(CredentialDeleteOutcome::StoreFailed(msg)) => {
+                fail(form, format!("the credential could not be deleted: {msg}"), self);
+            }
+            Err(failure) => {
+                fail(
+                    form,
+                    format!("the credential could not be deleted: {failure}"),
+                    self,
+                );
+            }
+        }
+    }
+
     /// Drain the in-flight request's events (called on
     /// every event-loop iteration and poll timeout).
     /// The drain itself — event consumption, stream
@@ -2502,6 +2901,9 @@ impl Model {
         // form own the keys while either is open.
         if self.ai.dropdown.is_some() {
             return self.handle_dropdown_key(key);
+        }
+        if self.ai.credential_form.is_some() {
+            return self.handle_credential_form_key(key);
         }
         if self.ai.form.is_some() {
             return self.handle_form_key(key);
@@ -2916,6 +3318,70 @@ impl Model {
         )
     }
 
+    /// Render the stored-credential form into the
+    /// panel's inner rect; returns the text cursor
+    /// position in the masked key field. The key
+    /// itself is NEVER rendered — one bullet per
+    /// char is all that ever reaches the screen.
+    fn render_credential_form(
+        &self,
+        frame: &mut Frame,
+        inner: Rect,
+        ui: &crate::theme::UiTheme,
+    ) -> (u16, u16) {
+        use unicode_width::UnicodeWidthChar as _;
+        let form = self.ai.credential_form.as_ref().expect("the form is open");
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        let masked: String = form.key.chars().map(|_| '•').collect();
+        let mut lines: Vec<Line<'static>> = vec![
+            Line::from(Span::styled(
+                format!(" stored credential — {}", form.provider),
+                accent,
+            )),
+            Line::from(vec![
+                Span::styled(" Credential : ".to_string(), muted),
+                Span::raw(form.credential.clone()),
+            ]),
+            Line::from(vec![
+                Span::styled(" Key        : ".to_string(), accent),
+                Span::raw(if form.key.is_empty() {
+                    "the key — it is never shown or written to a config file".to_string()
+                } else {
+                    masked
+                }),
+            ]),
+            Line::from(""),
+        ];
+        if form.consent_prompt {
+            lines.push(Line::from(Span::styled(
+                " storing this key would use the plaintext file backend (gevcard.toml, owner-only permissions) — press y to approve, any other key to cancel",
+                accent,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                " Enter store the key · Ctrl+D delete the stored key · Esc cancel — the key goes to the credential store only, bound to this provider's endpoint",
+                muted,
+            )));
+        }
+        if let Some(error) = &form.error {
+            lines.push(Line::from(Span::styled(format!(" ! {error}"), accent)));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+        let before: usize = form
+            .key
+            .chars()
+            .take(form.cursor)
+            .map(|c| c.width().unwrap_or(0))
+            .sum();
+        (
+            (inner.x + 14 + before as u16).min(inner.x + inner.width.saturating_sub(1)),
+            (inner.y + 2).min(inner.y + inner.height.saturating_sub(1)),
+        )
+    }
+
     pub(super) fn render_ai_panel(&mut self, frame: &mut Frame, rect: Rect) -> Option<(u16, u16)> {
         let ui = self.theme.ui().clone();
         // The title is the provider/model chip: clicking
@@ -2961,6 +3427,11 @@ impl Model {
         if self.ai.form.is_some() {
             self.ai.thinking_hits.clear();
             return Some(self.render_ai_form(frame, inner, &ui));
+        }
+        // So does the stored-credential form.
+        if self.ai.credential_form.is_some() {
+            self.ai.thinking_hits.clear();
+            return Some(self.render_credential_form(frame, inner, &ui));
         }
         let width = inner.width as usize;
         let (input_lines, cursor_line, cursor_col) = self.ai_input_render(width);
