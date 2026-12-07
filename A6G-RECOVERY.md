@@ -1,0 +1,86 @@
+# A6g Recovery Document
+
+Purpose: the durable recovery record for A6g (editor integration:
+the AI panel adopts the shared management engine). It does not depend
+on any agent's conversation history or memory. After any runtime
+restart, read this file first, then inspect `git status` and the
+latest commit, and reconcile the filesystem before resuming.
+
+Last updated: 2026-12-07 (Asia/Shanghai), at stage start.
+
+## Branches and revisions
+
+- A6f-3 is ACCEPTED and CLOSED (Jojo, 2026-12-07; Windows and macOS
+  verification passed). Staged tip: `origin/windows-w5-verify` @
+  `a46d46a`. Records: `A6F2-RECOVERY.md`, `A6F3-RECOVERY.md`.
+- Implementation line: `refactor/app-modularization` in
+  `~/workspace/rrg-refactor`. Remote WIP branch: `wip/a6g-checkpoint`
+  (based on `a46d46a`). `windows-w5-verify` stays reserved for the
+  reviewed checkpoint at stage end. The refactor line cannot be
+  pushed from this VM (workflow scope); checkpoints reach the remote
+  as cherry-picks on the WIP branch.
+
+## Scope
+
+The editor's AI panel adopts the A6f management layer: provider
+add/edit/remove/rename, provider switching, model discovery,
+connection testing, and gevcard credential setup/deletion route
+through `manage.rs` and the engine operations. The panel keeps
+presentation only — forms, wording, notices. No validation,
+persistence, credential-resolution, or provider-management logic is
+duplicated in the panel. Existing panel behavior is preserved except
+where a management outcome's truthful reporting requires a notice
+the old flow could not express.
+
+## Carried requirements (Jojo, 2026-12-07, at A6g dispatch)
+
+1. Explicit provider selection lifts applicable provider blocks;
+   model selection does not. (The A6f-3 block records' lifecycle
+   completes here: the panel switcher's explicit provider selection
+   routes through the management layer, which performs the lift.)
+2. NameVacated: removing an active provider must not implicitly
+   authorize transmission to another provider — whether the
+   replacement is a state fallback, a shadowed definition, or the
+   built-in default. (Extends the A6f-3 block rule beyond
+   Promoted/DefaultRestored aftermaths.)
+3. Credential-reference creation and deletion participate in the
+   management-level concurrency policy (the advisory lock whose join
+   point A6f-3 exposed as `manage::acquire_management_lock`).
+4. Unknown nested state data is preserved semantically (the deferred
+   A6f-1 state-renderer gap: unknown keys nested inside
+   `[[ai_providers]]` entries). Semantic preservation, not byte-exact
+   formatting, and no state span writer — as previously agreed.
+   This correction is INDEPENDENTLY checkpointed (its own commit and
+   verification, separable from the integration steps).
+5. Preserve masked credential entry, explicit plaintext consent,
+   actionable errors, and truthful partial-success reporting in the
+   editor flows.
+
+## Acceptance deliverable
+
+A concise manual verification procedure through the actual editor
+interface — provider creation, credential storage, connection
+testing, authenticated conversation, restart persistence, editing,
+switching, removal — with the expected outcome at each step, for
+Jojo's Windows acceptance run. Delivered as
+`A6G-MANUAL-VERIFICATION.md` in this repository.
+
+## Verification bars
+
+- Root 259; tui lib 716 baseline + stated delta per target (Windows
+  expectation derived from the verified lib 713 / total 749);
+  bin 7; integration 29; goldens byte-unchanged; no new
+  dependencies; no repo-wide fmt; `ai_engine/` free of `crate::`
+  code references.
+- PTY smokes 21/21 at full counts (the AI smoke is the panel parity
+  net); new panel-visible behavior is covered by smokes where
+  practical, otherwise by the manual procedure — stated explicitly.
+- The stage stops after delivery for Jojo's review and
+  cross-platform verification. A6h does not begin.
+
+## Exact next action
+
+Coordinator implements A6g in functional steps on the refactor line,
+committing per step (the state-renderer correction as its own
+independent step); Ether verifies each step first-hand, cherry-picks
+to `wip/a6g-checkpoint`, pushes, and updates this document.
