@@ -318,6 +318,15 @@ pub(super) struct ModelEntryForm {
 pub(super) enum FormMode {
     Add,
     Edit { original: String },
+    /// The preset setup page (follow-up 5): a
+    /// preset was picked in the preset menu, and
+    /// this page — preset name as title, the
+    /// masked API-key row and Auth only — is
+    /// confirmed BEFORE anything is created. Its
+    /// confirm runs the same add chain as the
+    /// custom form's, with the key typed on the
+    /// page itself.
+    PresetSetup,
 }
 
 /// The provider presets (A6g completion,
@@ -331,8 +340,11 @@ pub(super) enum FormMode {
 /// preset menu lists the real presets that are
 /// not already set up, plus Custom; picking a
 /// preset creates the provider at once (name +
-/// endpoint from the preset) and lands in the
-/// masked key entry — no form is shown.
+/// endpoint from the preset) and, since
+/// follow-up 5, opens a minimal setup page
+/// carrying the masked key entry on the page
+/// itself — nothing is created before its
+/// confirm.
 pub(super) const PROVIDER_PRESETS: [(&str, &str); 2] = [
     ("OpenRouter", "https://openrouter.ai/api/v1"),
     ("Custom", ""),
@@ -354,25 +366,52 @@ pub(super) const PROVIDER_PRESETS: [(&str, &str); 2] = [
 pub(super) enum FormField {
     Name,
     BaseUrl,
+    ApiKey,
     Auth,
     Env,
     ReplaceKey,
     DeleteKey,
 }
 
-/// The provider form's state (follow-up 4 shape):
-/// Auth defaults to Stored; a Stored provider
-/// shows NO credential-id field (the management
-/// layer generates the id internally) and NO env
-/// field. The form collects an env var's NAME
-/// only — never a key itself; keys are entered
-/// afterwards in the masked credential form.
+/// The provider form's state (follow-up 4 shape,
+/// follow-up 5's key row): Auth defaults to
+/// Stored; a Stored provider shows NO
+/// credential-id field (the management layer
+/// generates the id internally) and NO env field.
+/// In the ADD flows (the custom form and the
+/// preset setup page) the form also carries the
+/// API key itself in a masked row — the key is
+/// entered on the same page as the rest of the
+/// setup and stored by the confirm, through the
+/// same store-with-consent helper the credential
+/// form uses. (Edit forms never carry a key:
+/// replacement there goes through the credential
+/// form, as before.)
 #[derive(Debug)]
 pub(super) struct ProviderForm {
     name: String,
     base_url: String,
     pub(super) auth: ai::AuthMethod,
     api_key_env: String,
+    /// The API key typed into the add flows'
+    /// masked row (follow-up 5). Rendered as
+    /// bullets only; never written anywhere but
+    /// the credential store.
+    api_key: String,
+    /// The plaintext-consent prompt is armed
+    /// inside this form (follow-up 5): the
+    /// confirm's key store was refused for want
+    /// of approval and the form is asking, in
+    /// place. Only the prompt's own 'y' retries
+    /// the store with approval.
+    pub(super) consent_prompt: bool,
+    /// The credential reference of the provider
+    /// this form's confirm ALREADY created
+    /// (follow-up 5): once the add has landed, a
+    /// further confirm retries ONLY the key
+    /// store — the provider is never re-added.
+    /// `None` until the add half succeeds.
+    created_credential: Option<String>,
     /// The edit target matches a preset (by name
     /// or endpoint): the minimal view — key rows
     /// + Auth only, and the confirm never touches
@@ -391,6 +430,23 @@ impl ProviderForm {
     /// The rows the form currently shows, in
     /// focus order.
     fn visible_fields(&self) -> Vec<FormField> {
+        if matches!(self.mode, FormMode::PresetSetup) {
+            // The preset setup page (follow-up 5):
+            // the masked key row first (Stored
+            // only), then Auth, then the env row
+            // Auth's Env choice reveals. Nothing
+            // else — the preset supplies the name
+            // and endpoint.
+            let mut fields = Vec::new();
+            if self.auth == ai::AuthMethod::Stored {
+                fields.push(FormField::ApiKey);
+            }
+            fields.push(FormField::Auth);
+            if self.auth == ai::AuthMethod::Env {
+                fields.push(FormField::Env);
+            }
+            return fields;
+        }
         let stored_edit = matches!(self.mode, FormMode::Edit { .. })
             && self.auth == ai::AuthMethod::Stored;
         if self.preset_provider {
@@ -409,7 +465,19 @@ impl ProviderForm {
             }
             return fields;
         }
-        let mut fields = vec![FormField::Name, FormField::BaseUrl, FormField::Auth];
+        // The custom flows (follow-up 5's order):
+        // Name → Base URL → API key → Auth, with
+        // the env row AFTER Auth when Env is the
+        // method — each method's dependent row
+        // sits next to the Auth row that summons
+        // it. The key row exists only in an ADD
+        // (an edit replaces its key through the
+        // credential form instead).
+        let mut fields = vec![FormField::Name, FormField::BaseUrl];
+        if matches!(self.mode, FormMode::Add) && self.auth == ai::AuthMethod::Stored {
+            fields.push(FormField::ApiKey);
+        }
+        fields.push(FormField::Auth);
         if self.auth == ai::AuthMethod::Env {
             fields.push(FormField::Env);
         }
@@ -443,6 +511,7 @@ impl ProviderForm {
         match field {
             FormField::Name => Some(&self.name),
             FormField::BaseUrl => Some(&self.base_url),
+            FormField::ApiKey => Some(&self.api_key),
             FormField::Env => Some(&self.api_key_env),
             _ => None,
         }
@@ -453,6 +522,7 @@ impl ProviderForm {
         match field {
             FormField::Name => Some(&mut self.name),
             FormField::BaseUrl => Some(&mut self.base_url),
+            FormField::ApiKey => Some(&mut self.api_key),
             FormField::Env => Some(&mut self.api_key_env),
             _ => None,
         }
@@ -472,6 +542,19 @@ impl ProviderForm {
             || (self.auth == ai::AuthMethod::Env
                 && self.api_key_env.trim() != current.api_key_env)
     }
+}
+
+/// The outcome of one store attempt through
+/// the shared store-with-consent helper
+/// (follow-up 5): the key landed (its notices
+/// already emitted), the store is waiting on
+/// explicit plaintext consent, or it failed with
+/// the wording the calling surface should
+/// present.
+enum StoreAttempt {
+    Stored,
+    ConsentNeeded,
+    Failed(String),
 }
 
 /// Whether a definition IS a preset provider
@@ -2730,6 +2813,9 @@ impl Model {
             base_url: String::new(),
             auth: ai::AuthMethod::Stored,
             api_key_env: String::new(),
+            api_key: String::new(),
+            consent_prompt: false,
+            created_credential: None,
             preset_provider: false,
             field: 0,
             cursor: 0,
@@ -2739,135 +2825,38 @@ impl Model {
         });
     }
 
-    /// Add a preset provider (the preset menu's
-    /// preset row; follow-up 4): NO form is shown —
-    /// the preset supplies the name and endpoint,
-    /// Auth is Stored with an internally generated
-    /// credential id, and the flow lands directly
-    /// in the masked key entry. The add runs
-    /// through the management layer exactly like a
-    /// form-confirmed add; every outcome is
-    /// reported as a notice (a raced duplicate
-    /// included — it is a notice here, never a
-    /// form error).
+    /// Open the preset SETUP PAGE (the preset
+    /// menu's preset row; follow-up 4's pick,
+    /// follow-up 5's page): the preset supplies
+    /// the name and endpoint, and the page carries
+    /// only the masked API-key row and Auth —
+    /// the key is entered on the same page as the
+    /// rest of the setup. NOTHING is created
+    /// before the page's confirm (Esc leaves no
+    /// provider behind); the confirm runs the
+    /// shared add chain (`ai_form_confirm_add`),
+    /// key store included.
     fn ai_add_preset(&mut self, preset: usize) {
         let Some((name, url)) = PROVIDER_PRESETS.get(preset) else {
             return;
         };
         let (name, url) = (name.to_string(), url.to_string());
         self.ai.dropdown = None;
-        let Some((ai_path, state_path)) = self.manage_paths() else {
-            self.ai_notice(
-                "provider management is unavailable (no state location)".to_string(),
-            );
-            return;
-        };
-        let credential = crate::manage::generate_credential_id(&ai_path, &state_path, &name);
-        let provider = ai::Provider {
-            name: name.clone(),
+        self.ai.form = Some(ProviderForm {
+            name,
             base_url: url,
-            model: String::new(),
-            api_key_env: String::new(),
             auth: ai::AuthMethod::Stored,
-            credential,
-        };
-        use crate::manage::{AddDefinition, ManageFailure};
-        let outcome = crate::manage::add_provider(&ai_path, &state_path, &provider);
-        if let Some(backup) = &outcome.state_backup {
-            self.ai_notice(format!(
-                "the state file was malformed and was backed up to {}",
-                backup.display()
-            ));
-        }
-        match outcome.definition {
-            AddDefinition::Rejected(failure) => {
-                self.ai_notice(format!(
-                    "provider {name} could not be added: {}",
-                    Self::validation_wording(&failure, &name)
-                ));
-                return;
-            }
-            AddDefinition::Failed(ManageFailure::Append(failure)) => {
-                self.ai_notice(format!(
-                    "provider could not be saved to ai.toml: {failure}"
-                ));
-                return;
-            }
-            AddDefinition::Failed(failure) => {
-                self.ai_notice(format!("provider could not be saved: {failure}"));
-                return;
-            }
-            AddDefinition::Appended {
-                durability_uncertain,
-            } => {
-                if durability_uncertain {
-                    self.ai_notice(format!(
-                        "provider {name} added (saved to ai.toml — durability unconfirmed)"
-                    ));
-                } else {
-                    self.ai_notice(format!("provider {name} added (saved to ai.toml)"));
-                }
-            }
-            AddDefinition::StoredInState {
-                durability_uncertain,
-            } => {
-                if durability_uncertain {
-                    self.ai_notice(format!(
-                        "provider {name} added (stored in state.toml — durability unconfirmed)"
-                    ));
-                } else {
-                    self.ai_notice(format!(
-                        "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
-                    ));
-                }
-            }
-            AddDefinition::AlreadyCommitted => {
-                self.ai_notice(format!("provider {name} added (already saved)"));
-            }
-        }
-        match outcome.selection {
-            crate::manage::SelectionHalf::Pending => {
-                self.ai.pending_select = Some(PendingSelect {
-                    name: name.clone(),
-                    attempts: 0,
-                });
-                self.ai_notice(format!(
-                    "making {name} the active provider is still unconfirmed; it will be retried"
-                ));
-            }
-            crate::manage::SelectionHalf::Failed(reason) => {
-                self.ai_notice(format!(
-                    "provider {name} was added, but it could not be made the active provider: {reason}"
-                ));
-            }
-            _ => {}
-        }
-        // Land on the new provider and prompt for
-        // its key: a fresh Stored provider's
-        // credential is absent by construction, so
-        // the provider-driven prompt opens the
-        // masked entry at once.
-        self.ai_reload_state();
-        self.ai_reresolve();
-        if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
-            self.ai.active_provider = idx;
-        }
-        self.state_ai.provider = Some(name.clone());
-        if self
-            .ai
-            .selection_block
-            .as_ref()
-            .is_some_and(|b| b.provider_name == name)
-        {
-            self.ai.selection_block = None;
-        }
-        self.ai_apply_provider();
-        if !self.ai_maybe_prompt_credential(self.ai.active_provider) {
-            // The prompt did not open (a store class
-            // reported itself inside the check): fall
-            // back to discovery, as a switch does.
-            self.ai_fetch_models();
-        }
+            api_key_env: String::new(),
+            api_key: String::new(),
+            consent_prompt: false,
+            created_credential: None,
+            preset_provider: true,
+            field: 0,
+            cursor: 0,
+            error: None,
+            mode: FormMode::PresetSetup,
+            key_delete_armed: false,
+        });
     }
 
     /// Open the manual model-entry prompt (the
@@ -3144,6 +3133,32 @@ impl Model {
     /// owns them all.
     fn handle_form_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The in-form plaintext-consent prompt
+        // (follow-up 5) owns the keys while armed,
+        // exactly as the credential form's does:
+        // 'y' approves and retries the key store;
+        // any other key stands it down (the store
+        // does not happen; the already-created
+        // provider stays, unauthenticated).
+        if self.ai.form.as_ref().is_some_and(|f| f.consent_prompt) {
+            match key.code {
+                KeyCode::Char('y') => {
+                    if let Some(form) = self.ai.form.take() {
+                        self.ai_form_store_key(form, true);
+                    }
+                }
+                _ => {
+                    if let Some(f) = &mut self.ai.form {
+                        f.consent_prompt = false;
+                        f.error = Some(
+                            "plaintext storage was not approved — the key was not stored"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            return false;
+        }
         let current = self.ai.form.as_ref().map(|f| f.current_field());
         match key.code {
             KeyCode::Esc => self.ai.form = None,
@@ -3253,6 +3268,16 @@ impl Model {
             ];
             let pos = ORDER.iter().position(|m| *m == f.auth).unwrap_or(0);
             f.auth = ORDER[(pos as i32 + delta).rem_euclid(3) as usize];
+            // The visible rows move with the method
+            // (follow-up 5's order: the key row
+            // exists only under Stored, the env row
+            // only under Env), so the Auth row's
+            // index changes under the focus —
+            // re-land the focus on Auth itself.
+            let fields = f.visible_fields();
+            if let Some(pos) = fields.iter().position(|x| *x == FormField::Auth) {
+                f.field = pos;
+            }
             f.cursor = 0;
         }
     }
@@ -3405,7 +3430,7 @@ impl Model {
             return;
         };
         match &form.mode {
-            FormMode::Add => self.ai_form_confirm_add(form),
+            FormMode::Add | FormMode::PresetSetup => self.ai_form_confirm_add(form),
             FormMode::Edit { original } => {
                 let original = original.clone();
                 self.ai_form_confirm_edit(form, &original);
@@ -3452,6 +3477,15 @@ impl Model {
     /// with its models loading — the flow the
     /// form has always presented.
     fn ai_form_confirm_add(&mut self, form: ProviderForm) {
+        // Follow-up 5: once this form's add has
+        // landed, a further confirm retries ONLY
+        // the key store (the consent retry, or a
+        // retry after a failed store) — the
+        // provider is never re-added.
+        if form.created_credential.is_some() {
+            self.ai_form_store_key(form, false);
+            return;
+        }
         let name = form.name.trim().to_string();
         let base_url = form.base_url.trim().trim_end_matches('/').to_string();
         // No model from the form (follow-up 4): the
@@ -3489,6 +3523,32 @@ impl Model {
             auth,
             credential,
         };
+        // The same-page key (follow-up 5) is
+        // validated BEFORE anything is created —
+        // the credential form's own pre-store
+        // checks, applied to the form's endpoint:
+        // a key that could never be stored fails
+        // the confirm with nothing created, rather
+        // than stranding a provider behind it.
+        if auth == ai::AuthMethod::Stored && !form.api_key.is_empty() {
+            if form.api_key.chars().any(|c| c.is_control()) {
+                self.ai_form_fail(
+                    form,
+                    "the key contains characters a credential cannot hold".to_string(),
+                );
+                return;
+            }
+            if ai::endpoint_origin(&provider.base_url).is_none() {
+                self.ai_form_fail(
+                    form,
+                    format!(
+                        "{}'s endpoint has no usable origin — the key cannot be bound to it",
+                        provider.name
+                    ),
+                );
+                return;
+            }
+        }
         use crate::manage::{AddDefinition, ManageFailure};
         let outcome = crate::manage::add_provider(&ai_path, &state_path, &provider);
         if let Some(backup) = &outcome.state_backup {
@@ -3605,14 +3665,23 @@ impl Model {
             self.ai.selection_block = None;
         }
         self.ai_apply_provider();
-        // A new Stored provider has no credential
-        // yet by construction: the provider-driven
-        // prompt (A6g completion) opens the masked
-        // key entry immediately — no shortcut key,
-        // no TOML edit. Model discovery waits for
-        // the key (it runs when the key stores).
-        if auth == ai::AuthMethod::Stored && self.ai_maybe_prompt_credential(self.ai.active_provider)
-        {
+        // The same-page key store (follow-up 5):
+        // a Stored add whose page carried a typed
+        // key stores it NOW, through the shared
+        // store-with-consent helper — the separate
+        // credential form never opens in a setup
+        // flow. A consent refusal reopens THIS
+        // form with the prompt armed (the provider
+        // is already created; a later confirm
+        // retries only the store). An empty key
+        // row skips the store entirely: the
+        // provider is created unauthenticated and
+        // the provider-driven re-prompt remains
+        // the fallback when it is next selected.
+        if auth == ai::AuthMethod::Stored && !form.api_key.is_empty() {
+            let mut form = form;
+            form.created_credential = Some(provider.credential.clone());
+            self.ai_form_store_key(form, false);
             return;
         }
         // The setup flow lands in the MODEL
@@ -3863,6 +3932,9 @@ impl Model {
             base_url: provider.base_url.clone(),
             auth: provider.auth,
             api_key_env: provider.api_key_env.clone(),
+            api_key: String::new(),
+            consent_prompt: false,
+            created_credential: None,
             preset_provider,
             field: 0,
             cursor,
@@ -4240,78 +4312,50 @@ impl Model {
         false
     }
 
-    /// Save the credential form's key through the
-    /// management layer's setup wrapper (A6g
-    /// step 3). `approved` is the explicit
-    /// plaintext consent, true only from the
-    /// consent prompt's own keypress. Outcomes
-    /// are reported as they come: a refusal for
-    /// want of approval arms the consent prompt;
-    /// a partial landing (credential stored, the
-    /// policy pointer not persisted) is announced
-    /// as the partial success it is.
-    fn ai_credential_save(&mut self, approved: bool) {
-        let Some(form) = self.ai.credential_form.take() else {
-            return;
-        };
-        let fail = |form: CredentialForm, msg: String, m: &mut Model| {
-            m.ai.credential_form = Some(CredentialForm {
-                error: Some(msg),
-                ..form
-            });
-        };
-        if form.key.is_empty() {
-            fail(form, "enter the key first".to_string(), self);
-            return;
-        }
-        if form.key.chars().any(|c| c.is_control()) {
-            fail(
-                form,
+    /// Store a key through the management layer's
+    /// setup wrapper — THE store-with-consent step
+    /// (A6g step 3, factored by follow-up 5 so the
+    /// credential form and the provider form's
+    /// same-page key row share exactly one
+    /// implementation): envelope construction
+    /// under the endpoint-origin binding, consent
+    /// threading (`approved` is true only from a
+    /// consent prompt's own 'y'), and the
+    /// outcome-to-notice mapping for the landed
+    /// cases (complete and partial alike). The
+    /// caller owns what happens next for each
+    /// class: discovery after a store, arming its
+    /// consent prompt, or presenting the failure.
+    fn ai_store_key(
+        &mut self,
+        provider_name: &str,
+        base_url: &str,
+        credential: &str,
+        key: &str,
+        approved: bool,
+    ) -> StoreAttempt {
+        if key.chars().any(|c| c.is_control()) {
+            return StoreAttempt::Failed(
                 "the key contains characters a credential cannot hold".to_string(),
-                self,
             );
-            return;
         }
-        let Some(provider) = self
-            .ai
-            .providers
-            .iter()
-            .find(|p| p.name == form.provider)
-            .cloned()
-        else {
-            let msg = format!("provider {} is no longer in the list", form.provider);
-            fail(form, msg, self);
-            return;
-        };
         // The envelope binds the key to the
         // provider's CURRENT endpoint origin (the
         // E4 origin binding): a key stored for one
         // endpoint never resolves for another.
-        let Some(origin) = ai::endpoint_origin(&provider.base_url) else {
-            fail(
-                form,
-                format!(
-                    "{}'s endpoint has no usable origin — the key cannot be bound to it",
-                    provider.name
-                ),
-                self,
-            );
-            return;
+        let Some(origin) = ai::endpoint_origin(base_url) else {
+            return StoreAttempt::Failed(format!(
+                "{provider_name}'s endpoint has no usable origin — the key cannot be bound to it"
+            ));
         };
-        let envelope = match ai::CredentialEnvelope::new(origin.canonical(), form.key.clone()) {
+        let envelope = match ai::CredentialEnvelope::new(origin.canonical(), key.to_string()) {
             Ok(envelope) => envelope,
-            Err(e) => {
-                fail(form, format!("the key cannot be stored: {e}"), self);
-                return;
-            }
+            Err(e) => return StoreAttempt::Failed(format!("the key cannot be stored: {e}")),
         };
         let Some((ai_path, _)) = self.manage_paths() else {
-            fail(
-                form,
+            return StoreAttempt::Failed(
                 "no config location is available — the credential cannot be saved".to_string(),
-                self,
             );
-            return;
         };
         let consent = if approved {
             crate::ai_engine::gevcard::PlaintextConsent::Approved
@@ -4319,7 +4363,7 @@ impl Model {
             crate::ai_engine::gevcard::PlaintextConsent::Withheld
         };
         use crate::ai_engine::gevcard::{SetupOutcome, SetupRefusal};
-        match crate::manage::setup_credential(&ai_path, consent, &form.credential, &envelope) {
+        match crate::manage::setup_credential(&ai_path, consent, credential, &envelope) {
             Ok(SetupOutcome::Complete { report, .. }) => {
                 let backend = match report.backend {
                     crate::ai_engine::gevcard::StorageBackend::Keyring => "the keyring",
@@ -4339,12 +4383,9 @@ impl Model {
                     ) => "stored",
                 };
                 self.ai_notice(format!(
-                    "credential {} for {} {how} in {backend}",
-                    form.credential, form.provider
+                    "credential {credential} for {provider_name} {how} in {backend}"
                 ));
-                // Discovery follows storage
-                // automatically (A6g completion).
-                self.ai_after_credential_stored(&form.provider, form.setup_flow);
+                StoreAttempt::Stored
             }
             Ok(SetupOutcome::Partial {
                 report,
@@ -4357,32 +4398,119 @@ impl Model {
                     }
                 };
                 self.ai_notice(format!(
-                    "credential {} for {} was stored in {backend}, but the storage pointer could not be saved: {pointer_failure} — the credential may not be found until the [gevcard] policy in ai.toml is repaired",
-                    form.credential, form.provider
+                    "credential {credential} for {provider_name} was stored in {backend}, but the storage pointer could not be saved: {pointer_failure} — the credential may not be found until the [gevcard] policy in ai.toml is repaired"
                 ));
-                self.ai_after_credential_stored(&form.provider, form.setup_flow);
+                StoreAttempt::Stored
             }
             Ok(SetupOutcome::Refused(SetupRefusal::PlaintextNotApproved)) => {
                 // The one refusal that is a question,
-                // not an answer: arm the explicit
-                // consent prompt on the still-open
-                // form.
+                // not an answer: the caller arms its
+                // explicit consent prompt.
+                StoreAttempt::ConsentNeeded
+            }
+            Ok(SetupOutcome::Refused(refusal)) => {
+                StoreAttempt::Failed(format!("the credential was not stored: {refusal}"))
+            }
+            Err(failure) => {
+                StoreAttempt::Failed(format!("the credential could not be saved: {failure}"))
+            }
+        }
+    }
+
+    /// The provider form's same-page key store
+    /// (follow-up 5): the form's confirm created
+    /// the provider (its reference is in
+    /// `created_credential`), and this step stores
+    /// the key typed on the page, through the
+    /// shared helper. A landed store closes the
+    /// flow into discovery + the model dropdown
+    /// (the setup landing); a consent refusal
+    /// reopens the form with its prompt armed; a
+    /// failure reopens it with the error — a later
+    /// confirm retries only this store.
+    fn ai_form_store_key(&mut self, form: ProviderForm, approved: bool) {
+        let credential = form.created_credential.clone().unwrap_or_default();
+        let name = form.name.trim().to_string();
+        match self.ai_store_key(
+            &name,
+            form.base_url.trim().trim_end_matches('/'),
+            &credential,
+            &form.api_key,
+            approved,
+        ) {
+            StoreAttempt::Stored => {
+                self.ai_after_credential_stored(&name, true);
+            }
+            StoreAttempt::ConsentNeeded => {
+                let mut form = form;
+                form.consent_prompt = true;
+                form.error = None;
+                self.ai.form = Some(form);
+            }
+            StoreAttempt::Failed(msg) => {
+                let mut form = form;
+                form.consent_prompt = false;
+                form.error = Some(msg);
+                self.ai.form = Some(form);
+            }
+        }
+    }
+
+    /// Save the credential form's key (A6g step 3):
+    /// the store itself is the shared helper's
+    /// (`ai_store_key`); this surface owns its
+    /// empty-key rule, the provider lookup (the
+    /// envelope binds to the listed provider's
+    /// current endpoint), and its outcome shapes —
+    /// a refusal for want of approval arms the
+    /// form's consent prompt; a partial landing is
+    /// announced as the partial success it is (in
+    /// the helper's notices).
+    fn ai_credential_save(&mut self, approved: bool) {
+        let Some(form) = self.ai.credential_form.take() else {
+            return;
+        };
+        let fail = |form: CredentialForm, msg: String, m: &mut Model| {
+            m.ai.credential_form = Some(CredentialForm {
+                error: Some(msg),
+                ..form
+            });
+        };
+        if form.key.is_empty() {
+            fail(form, "enter the key first".to_string(), self);
+            return;
+        }
+        let Some(provider) = self
+            .ai
+            .providers
+            .iter()
+            .find(|p| p.name == form.provider)
+            .cloned()
+        else {
+            let msg = format!("provider {} is no longer in the list", form.provider);
+            fail(form, msg, self);
+            return;
+        };
+        match self.ai_store_key(
+            &form.provider,
+            &provider.base_url,
+            &form.credential,
+            &form.key,
+            approved,
+        ) {
+            StoreAttempt::Stored => {
+                // Discovery follows storage
+                // automatically (A6g completion).
+                self.ai_after_credential_stored(&form.provider, form.setup_flow);
+            }
+            StoreAttempt::ConsentNeeded => {
                 self.ai.credential_form = Some(CredentialForm {
                     consent_prompt: true,
                     error: None,
                     ..form
                 });
             }
-            Ok(SetupOutcome::Refused(refusal)) => {
-                fail(form, format!("the credential was not stored: {refusal}"), self);
-            }
-            Err(failure) => {
-                fail(
-                    form,
-                    format!("the credential could not be saved: {failure}"),
-                    self,
-                );
-            }
+            StoreAttempt::Failed(msg) => fail(form, msg, self),
         }
     }
 
@@ -5404,6 +5532,7 @@ impl Model {
         let muted = Style::default().fg(Color::DarkGray);
         let title = match &form.mode {
             FormMode::Add => " add provider".to_string(),
+            FormMode::PresetSetup => format!(" add provider — {}", form.name),
             FormMode::Edit { original } => format!(" edit provider — {original}"),
         };
         let mut lines: Vec<Line<'static>> =
@@ -5430,6 +5559,15 @@ impl Model {
                     form.base_url.clone(),
                     Some("e.g. http://localhost:11434/v1"),
                 ),
+                FormField::ApiKey => (
+                    "API key",
+                    // The key itself is NEVER
+                    // rendered (follow-up 5): one
+                    // bullet per typed char is all
+                    // that reaches the screen.
+                    "•".repeat(form.api_key.chars().count()),
+                    Some("the key — masked; kept in the credential store, never in a config file"),
+                ),
                 FormField::Auth => (
                     "Auth",
                     match form.auth {
@@ -5439,7 +5577,11 @@ impl Model {
                     },
                     Some(match form.auth {
                         ai::AuthMethod::Stored => {
-                            "←/→ change — how the key is kept, not the key itself; after saving, a masked prompt asks for the key"
+                            if matches!(form.mode, FormMode::Add | FormMode::PresetSetup) {
+                                "←/→ change — how the key is kept, not the key itself; Stored takes the key right here, in the API key row (masked)"
+                            } else {
+                                "←/→ change — how the key is kept, not the key itself; after saving, a masked prompt asks for the key"
+                            }
                         }
                         ai::AuthMethod::Env => {
                             "←/→ change — the key stays in your shell, named by the next field"
@@ -5510,10 +5652,20 @@ impl Model {
         }
         self.ai.form_hits = hits;
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " Tab/↑/↓ move · ←/→ change a choice · click a row to jump to it · Enter confirm · Esc cancel — stored is the default: after saving, the key itself is asked for (masked) and never written to a config file",
-            muted,
-        )));
+        if form.consent_prompt {
+            // The in-form consent question
+            // (follow-up 5): the same wording the
+            // credential form asks with.
+            lines.push(Line::from(Span::styled(
+                " storing this key would use the plaintext file backend (gevcard.toml, owner-only permissions) — press y to approve, any other key to cancel",
+                accent,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                " Tab/↑/↓ move · ←/→ change a choice · click a row to jump to it · Enter confirm · Esc cancel — stored is the default: a stored key is typed right here (masked) and never written to a config file",
+                muted,
+            )));
+        }
         if let Some(error) = &form.error {
             lines.push(Line::from(Span::styled(format!(" ! {error}"), accent)));
         }
