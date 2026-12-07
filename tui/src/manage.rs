@@ -915,6 +915,100 @@ fn activate(state_path: &Path, name: &str) -> (SelectionHalf, Option<PathBuf>) {
     }
 }
 
+/// The outcome of [`select_provider`].
+#[derive(Debug)]
+pub enum SelectOutcome {
+    /// The selection (and any block lift it
+    /// carried) is on disk.
+    Landed {
+        /// A removal block named this provider
+        /// and the selection lifted it.
+        lifted_block: bool,
+        durability_uncertain: bool,
+    },
+    /// The state write did not land before the
+    /// preference deadline (contention). Nothing
+    /// was written; the caller may retry the
+    /// selection — the intent is unchanged.
+    Pending {
+        /// A removal block names this provider
+        /// (judged on the fresh state the write
+        /// contended with — the lift is still
+        /// owed).
+        lifted_block: bool,
+    },
+    /// The selection could not be performed.
+    Failed(ManageFailure),
+}
+
+/// Record an explicit provider selection (A6g
+/// step 2, carried requirement 1): the state pick
+/// moves to `name`, and a removal block recorded
+/// against THAT name lifts in the same
+/// transaction — an explicit selection is what
+/// every block waits for. The lift is
+/// name-scoped: blocks recorded against other
+/// names are untouched (contrast `activate`,
+/// where a newly added provider's selection
+/// clears every block — the add is a stronger
+/// act, pinned at A6f-3). A model selection is
+/// not a provider selection and never comes
+/// through here.
+///
+/// The pick is a selection, not a definition:
+/// `name` is not required to resolve to a listed
+/// provider (the historical pick semantics — an
+/// absent pick falls through at resolution). The
+/// whole operation runs under the management
+/// lock, like every management write, and the
+/// state write is preference-class.
+pub fn select_provider(ai_path: &Path, state_path: &Path, name: &str) -> SelectOutcome {
+    let _lock = match acquire_management_lock(ai_path) {
+        Ok(lock) => lock,
+        Err(failure) => return SelectOutcome::Failed(failure),
+    };
+    let opts = TransactOpts::new(PREF_DEADLINE);
+    let result = state::transact_state_with(state_path, &opts, |fresh| {
+        let lifted = fresh.ai.blocked.iter().any(|b| b.name == name);
+        let mut ops = Vec::new();
+        if fresh.ai.provider.as_deref() != Some(name) {
+            ops.push(StateOp::SetAiProvider(Some(name.to_string())));
+        }
+        if lifted {
+            let blocked: Vec<BlockedSelection> = fresh
+                .ai
+                .blocked
+                .iter()
+                .filter(|b| b.name != name)
+                .cloned()
+                .collect();
+            ops.push(StateOp::SetAiBlocked(blocked));
+        }
+        Ok::<_, std::convert::Infallible>((ops, lifted))
+    });
+    match result {
+        Ok((commit, lifted)) => SelectOutcome::Landed {
+            lifted_block: lifted,
+            durability_uncertain: commit.durability_uncertain,
+        },
+        Err(StateTxError::Aborted(never)) => match never {},
+        Err(StateTxError::Failed(StateError::LockContended)) => {
+            // The lift question is answered from a
+            // plain read: the retry needs to know
+            // whether a block is at stake.
+            let lifted = state::load_from_path(state_path)
+                .ai
+                .blocked
+                .iter()
+                .any(|b| b.name == name);
+            SelectOutcome::Pending {
+                lifted_block: lifted,
+            }
+        }
+        Err(StateTxError::Failed(e)) => SelectOutcome::Failed(ManageFailure::State(e)),
+    }
+}
+
 // ---- add_provider ----
 
 /// The definition half of an [`add_provider`]
@@ -4984,6 +5078,92 @@ mod tests {
         let cfg = send_path_cfg(&ai, &state_path, Some("Stays"));
         assert_eq!(cfg.provider_name, "Stays");
         assert!(cfg.selection_block.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_select_provider_lifts_its_own_names_block() {
+        // A6g carried requirement 1, management
+        // half: the removal of the selected "Twin"
+        // promoted its shadowed twin and blocked
+        // the name (the A6f-3 fixture). An explicit
+        // selection of the name through
+        // select_provider lifts the block and sets
+        // the pick in one transaction — and a send
+        // for the name then resolves to the
+        // standing definition.
+        let dir = test_dir("select-lifts-block");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "ai_provider = \"Twin\"\n{}{}",
+            fallback_block("Twin", "https://a.test/v1"),
+            fallback_block("Twin", "https://b.test/v1")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let outcome = remove_provider(&ai, &state_path, "Twin", None);
+        assert!(outcome.selection_blocked);
+        let outcome = select_provider(&ai, &state_path, "Twin");
+        assert!(
+            matches!(
+                outcome,
+                SelectOutcome::Landed {
+                    lifted_block: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let state = state::load_from_path(&state_path);
+        assert!(state.ai.blocked.is_empty(), "the block lifted");
+        assert_eq!(state.ai.provider.as_deref(), Some("Twin"));
+        let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
+        assert_eq!(cfg.provider_name, "Twin");
+        assert_eq!(cfg.base_url, "https://b.test/v1");
+        assert!(cfg.selection_block.is_none(), "a send resolves after the lift");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_select_provider_leaves_other_names_blocks_in_force() {
+        // Name-scoping: selecting "Stays" does not
+        // touch the block recorded against "Gone";
+        // the record outlives the selection, and
+        // the fallthrough guard still answers for
+        // the blocked name when nothing is
+        // selected.
+        let dir = test_dir("select-name-scoped");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "ai_provider = \"Gone\"\n{}{}",
+            fallback_block("Gone", "https://gone.test/v1"),
+            fallback_block("Stays", "https://stays.test/v1")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let outcome = remove_provider(&ai, &state_path, "Gone", None);
+        assert!(outcome.selection_blocked);
+        let outcome = select_provider(&ai, &state_path, "Stays");
+        assert!(
+            matches!(
+                outcome,
+                SelectOutcome::Landed {
+                    lifted_block: false,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.blocked.len(), 1, "Gone's block stands");
+        assert_eq!(state.ai.blocked[0].name, "Gone");
+        assert_eq!(state.ai.provider.as_deref(), Some("Stays"));
+        // The selection resolves for itself...
+        let cfg = send_path_cfg(&ai, &state_path, Some("Stays"));
+        assert_eq!(cfg.provider_name, "Stays");
+        assert!(cfg.selection_block.is_none());
+        // ...while the blocked name, named as a
+        // selection again, still refuses.
+        let cfg = send_path_cfg(&ai, &state_path, Some("Gone"));
+        assert!(cfg.selection_block.is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 

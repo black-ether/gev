@@ -11,6 +11,7 @@
 //! protocol and client live in `crate::ai`; the
 //! research logger is `crate::ailog`.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -154,6 +155,16 @@ pub struct AiPanel {
     pub(super) models_cache: Vec<(String, Result<Vec<ai::ModelInfo>, String>)>,
     /// The add-provider form, while open.
     pub(super) form: Option<ProviderForm>,
+    /// A provider selection whose management-layer
+    /// write reported Pending (A6g step 2): the
+    /// pick — and the removal-block lift it may
+    /// carry — is retried on the poll path until
+    /// it lands, fails, or the attempt budget runs
+    /// out and the failure is announced. The
+    /// session-side selection stands meanwhile
+    /// (the historical preference behaviour); only
+    /// the disk record is outstanding.
+    pub(super) pending_select: Option<PendingSelect>,
     /// The key-setup notice has been shown for the
     /// current panel open (it is a notice inside the
     /// panel now, once per open — the panel itself
@@ -164,6 +175,15 @@ pub struct AiPanel {
     /// when the logger is created). The logger itself,
     /// once created, is attached to the session.
     log_dir_cfg: Option<String>,
+}
+
+/// A provider selection awaiting its
+/// management-layer retry (see
+/// `AiPanel::pending_select`).
+#[derive(Debug)]
+pub(super) struct PendingSelect {
+    name: String,
+    attempts: u32,
 }
 
 /// The provider/model switcher dropdown's state: a
@@ -547,6 +567,99 @@ impl Model {
             Ok(Some(store)) => self.ai.session.attach_store(store),
             Ok(None) => {}
             Err(e) => self.ai_notice(format!("ai.toml: {e}")),
+        }
+    }
+
+    /// The two paths every management-layer
+    /// operation needs (A6g): the config file (the
+    /// management lock's anchor and the file home)
+    /// and the state file (the fallback home and
+    /// the selection records). `None` when either
+    /// is unlocatable — the panel then keeps its
+    /// historical in-memory behaviour for picks
+    /// and cannot offer the management operations
+    /// at all (their callers say so).
+    fn manage_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        let ai_path = ai::ai_path()?;
+        // The attached state path only — the same
+        // discipline `persist_state` follows (no
+        // state attached, no state writes), so a
+        // host that never attached state never
+        // writes any.
+        let state_path = self.state_path.clone()?;
+        Some((ai_path, state_path))
+    }
+
+    /// Re-read the AI slice from the state file
+    /// after a management-layer operation wrote it
+    /// directly, adopting the result as both the
+    /// working slice and the known slice (so the
+    /// preference diff in `persist_state` starts
+    /// from the truth the operation left). The
+    /// panel's own outstanding preference writes
+    /// are recomputed against the adopted slice by
+    /// the usual diff.
+    fn ai_reload_state(&mut self) {
+        let Some(path) = self.state_path.clone() else {
+            return;
+        };
+        let fresh = crate::state::load_from_path(&path).ai;
+        self.state_ai = fresh.clone();
+        self.state_ai_known = Some(fresh);
+    }
+
+    /// Retry an outstanding provider selection
+    /// (A6g step 2) on the poll path, with the
+    /// preference retry budget the state writer
+    /// uses. A landed retry announces a block lift
+    /// it carried; exhaustion or failure is
+    /// announced as what it is — the selection was
+    /// never saved, and a block it meant to lift
+    /// still stands on disk.
+    fn poll_pending_select(&mut self) {
+        let Some(mut pending) = self.ai.pending_select.take() else {
+            return;
+        };
+        let Some((ai_path, state_path)) = self.manage_paths() else {
+            self.ai.pending_select = Some(pending);
+            return;
+        };
+        match crate::manage::select_provider(&ai_path, &state_path, &pending.name) {
+            crate::manage::SelectOutcome::Landed {
+                lifted_block,
+                durability_uncertain,
+            } => {
+                self.ai_reload_state();
+                if lifted_block {
+                    self.ai_notice(format!(
+                        "{} selected — its removal block is lifted",
+                        pending.name
+                    ));
+                }
+                if durability_uncertain {
+                    self.ai_notice(format!(
+                        "the selection of {} was saved — durability unconfirmed",
+                        pending.name
+                    ));
+                }
+            }
+            crate::manage::SelectOutcome::Pending { .. } => {
+                pending.attempts += 1;
+                if pending.attempts >= 30 {
+                    self.ai_notice(format!(
+                        "the selection of {} could not be saved after repeated attempts — it is not recorded, and any block on it still stands",
+                        pending.name
+                    ));
+                } else {
+                    self.ai.pending_select = Some(pending);
+                }
+            }
+            crate::manage::SelectOutcome::Failed(failure) => {
+                self.ai_notice(format!(
+                    "the selection of {} could not be saved: {failure}",
+                    pending.name
+                ));
+            }
         }
     }
 
@@ -1733,17 +1846,85 @@ impl Model {
         self.ai_fetch_models();
     }
 
-    /// Switch the active provider: persist the choice,
-    /// re-resolve the config, and load its models (the
-    /// dropdown stays open on the provider's row).
+    /// Switch the active provider: record the
+    /// choice through the management layer (A6g
+    /// step 2 — the pick write and the removal-
+    /// block lift it may carry are one management
+    /// operation; the panel never touches the
+    /// block records itself), re-resolve the
+    /// config, and load its models (the dropdown
+    /// stays open on the provider's row).
+    ///
+    /// The session-side selection stands whatever
+    /// the write's outcome (the historical
+    /// preference behaviour): a Pending write is
+    /// retried on the poll path and its failure is
+    /// announced if it never lands; a Failed write
+    /// is announced at once. When no management
+    /// paths exist the pick keeps the historical
+    /// in-memory + preference-write path.
     fn ai_switch_provider(&mut self, idx: usize) {
         if idx >= self.ai.providers.len() {
             return;
         }
         self.ai.active_provider = idx;
         let name = self.ai.providers[idx].name.clone();
+        match self.manage_paths() {
+            Some((ai_path, state_path)) => {
+                match crate::manage::select_provider(&ai_path, &state_path, &name) {
+                    crate::manage::SelectOutcome::Landed {
+                        lifted_block,
+                        durability_uncertain,
+                    } => {
+                        self.ai_reload_state();
+                        if lifted_block {
+                            self.ai_notice(format!(
+                                "{name} selected — its removal block is lifted"
+                            ));
+                        }
+                        if durability_uncertain {
+                            self.ai_notice(format!(
+                                "the selection of {name} was saved — durability unconfirmed"
+                            ));
+                        }
+                    }
+                    crate::manage::SelectOutcome::Pending { .. } => {
+                        self.ai.pending_select = Some(PendingSelect {
+                            name: name.clone(),
+                            attempts: 0,
+                        });
+                        self.ai_notice(format!(
+                            "selecting {name} — saving the choice is still unconfirmed; it will be retried"
+                        ));
+                    }
+                    crate::manage::SelectOutcome::Failed(failure) => {
+                        self.ai_notice(format!(
+                            "the selection of {name} could not be saved: {failure}"
+                        ));
+                    }
+                }
+            }
+            None => {
+                self.state_ai.provider = Some(name.clone());
+                self.persist_state();
+            }
+        }
+        // The explicit selection supersedes an
+        // armed block on this name in the session,
+        // whatever the write's outcome (the disk
+        // lift is the management layer's, reported
+        // above; a selection of a DIFFERENT name
+        // disarms through ai_apply_provider's
+        // moved-on rule, as before).
         self.state_ai.provider = Some(name.clone());
-        self.persist_state();
+        if self
+            .ai
+            .selection_block
+            .as_ref()
+            .is_some_and(|b| b.provider_name == name)
+        {
+            self.ai.selection_block = None;
+        }
         self.ai_apply_provider();
         self.ai_fetch_models();
         if let Some(d) = &mut self.ai.dropdown {
@@ -2083,6 +2264,7 @@ impl Model {
     /// the transcript, in order.
     pub fn poll_ai_events(&mut self) {
         self.poll_ai_models();
+        self.poll_pending_select();
         // The host document for a possible NEED fetch,
         // built from the live fields by path — not via
         // `active_sections()`, whose whole-`self`

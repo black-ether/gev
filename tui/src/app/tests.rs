@@ -4192,6 +4192,162 @@ fn a6d_fix_rejected_state_pick_blocks_the_send_and_a_switch_lifts_it() {
     assert_eq!(ai_answers(&m), vec!["Chosen answer.".to_string()]);
 }
 
+/// The A6g step-2 fixture: a temp HOME whose
+/// state file holds a fallback provider "Twin"
+/// (at `twin_url`), the pick naming it, and a
+/// removal block recorded against it (the
+/// NameVacated-with-fallback shape: the file
+/// definition was removed while selected; the
+/// state definition stands). The panel opens
+/// blocked. Returns the home, the model (state
+/// attached at the home's state path, so the
+/// management paths are live), and the state
+/// path.
+fn a6g_blocked_panel(
+    tag: &str,
+    twin_url: &str,
+) -> (ConfigHome, Model, std::path::PathBuf) {
+    let home = ConfigHome::new(tag);
+    home.write_ai_toml(
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
+    );
+    let state_path = home.config_dir().join("state.toml");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    std::fs::write(
+        &state_path,
+        format!(
+            "ai_provider = \"Twin\"\n\n[[ai_providers]]\nname = \"Twin\"\nbase_url = \"{twin_url}\"\napi_key_env = \"\"\nmodel = \"twin/m\"\n\n[[ai_blocked]]\nname = \"Twin\"\nreason = \"provider \\\"Twin\\\" was removed and nothing stands under its name; sends stay blocked until a provider is explicitly selected\"\n"
+        ),
+    )
+    .unwrap();
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(state_path.clone()),
+        crate::state::load_from_path(&state_path),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    (home, m, state_path)
+}
+
+#[test]
+fn a6g_switch_to_a_blocked_provider_lifts_its_block_and_a_send_resolves() {
+    // A6g carried requirement 1, panel half: the
+    // panel opens on the blocked stand-in for the
+    // removed-but-selected "Twin" (its state
+    // definition stands in the list). Explicitly
+    // selecting Twin in the switcher routes
+    // through the management layer, which lifts
+    // the block on disk; the session then
+    // resolves Twin and a send reaches its
+    // endpoint (the recording stub).
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Lifted answer."])]);
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, state_path) = a6g_blocked_panel("a6g-lift", &url);
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Twin");
+    assert!(
+        cfg.selection_block.is_some(),
+        "the panel opens blocked on the removed selection"
+    );
+    // Pre-seed the model caches so opening the
+    // switcher fires no /models fetch.
+    m.ai.models_cache
+        .push(("Twin".to_string(), Ok(Vec::new())));
+    m.ai.models_cache
+        .push(("Alpha".to_string(), Ok(Vec::new())));
+    // The dropdown opens with the selection on
+    // the active row — Twin's. Enter selects it.
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    assert!(m.ai.dropdown.is_some());
+    press(&mut m, KeyCode::Enter);
+    // The lift landed on disk, through manage.
+    let state = crate::state::load_from_path(&state_path);
+    assert!(
+        state.ai.blocked.is_empty(),
+        "the explicit selection lifted the block on disk"
+    );
+    assert_eq!(state.ai.provider.as_deref(), Some("Twin"));
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().any(|n| n.contains("removal block is lifted")),
+        "the lift is announced: {notices:?}"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Twin");
+    assert_eq!(cfg.base_url, url);
+    assert!(cfg.selection_block.is_none(), "the session resolves Twin now");
+    press(&mut m, KeyCode::Esc);
+    // And a send goes out — to Twin, the provider
+    // the user just explicitly selected.
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    {
+        let bodies = lock_unpoisoned(&bodies);
+        assert_eq!(bodies.len(), 1, "exactly one request left the machine");
+        let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(body["model"], "twin/m");
+    }
+    assert_eq!(ai_answers(&m), vec!["Lifted answer.".to_string()]);
+}
+
+#[test]
+fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
+    // A6g carried requirement 1, the negative
+    // half: picking a MODEL for the blocked
+    // provider is not a provider selection — the
+    // block record stays on disk, the session
+    // stays blocked, and a send still refuses.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, state_path) =
+        a6g_blocked_panel("a6g-model-nolift", "http://127.0.0.1:9/v1");
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert!(cfg.selection_block.is_some(), "the panel opens blocked");
+    m.ai.models_cache.push((
+        "Twin".to_string(),
+        Ok(vec![ai::ModelInfo {
+            id: "twin/other".to_string(),
+            context_length: None,
+            free: false,
+        }]),
+    ));
+    m.ai.models_cache
+        .push(("Alpha".to_string(), Ok(Vec::new())));
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    assert!(m.ai.dropdown.is_some());
+    // Rows: Alpha, Twin, + add provider…, then
+    // Twin's model row. Two Downs land on it.
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    // The model override was recorded...
+    assert_eq!(m.state_ai.model_for("Twin"), Some("twin/other"));
+    // ...and nothing else moved: the block stands
+    // on disk and in the session.
+    let state = crate::state::load_from_path(&state_path);
+    assert_eq!(state.ai.blocked.len(), 1, "the block was not lifted");
+    assert_eq!(state.ai.blocked[0].name, "Twin");
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert!(
+        cfg.selection_block.is_some(),
+        "a model pick leaves the session blocked"
+    );
+    // A send still refuses, with the block's
+    // refusal notice.
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert!(ai_answers(&m).is_empty(), "no answer arrived");
+    assert!(
+        m.ai.session.history_is_empty(),
+        "a refused send records no turn"
+    );
+}
+
 #[test]
 fn a6d_fix_rejected_config_selector_blocks_the_send() {
     // Scenario B, flipped. The ai.toml `provider =`
