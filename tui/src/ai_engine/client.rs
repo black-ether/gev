@@ -279,6 +279,15 @@ impl Provider {
 /// so EVERY host resolving through the engine
 /// inherits it; `Session::send` refuses on it
 /// before any other check.
+///
+/// The same shape carries the A6f-3 removal blocks
+/// (see `AiProviders::selection_blocks`): the reason
+/// there is the removal's own wording, and the lift
+/// is the management layer clearing the record (an
+/// explicit selection landing through a management
+/// operation, or the name's definition being
+/// re-asserted or removed) — resolution itself only
+/// ever reads the set it is handed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionBlock {
     /// The explicitly selected provider's name.
@@ -430,6 +439,21 @@ pub struct AiProviders {
     /// against these names to enforce the
     /// no-substitution block (A6d follow-up).
     pub auth_rejections: Vec<AuthRejection>,
+    /// Selection blocks recorded by provider
+    /// removals (A6f-3, carried requirement 4): a
+    /// removal promoted a shadowed definition — or
+    /// restored the built-in default — under a
+    /// name that was the selected provider, and
+    /// the management layer recorded a block so
+    /// the name stays un-sendable until an
+    /// explicit selection. The parser never
+    /// produces these (they are not file facts);
+    /// the host threads them in from the state
+    /// file's `[[ai_blocked]]` records after the
+    /// merge, and [`AiProviders::resolve`] enforces
+    /// them through the same blocked stand-in as
+    /// an auth rejection.
+    pub selection_blocks: Vec<SelectionBlock>,
 }
 
 impl Default for AiProviders {
@@ -442,6 +466,7 @@ impl Default for AiProviders {
             context_policy: ContextPolicy::default(),
             auth_errors: Vec::new(),
             auth_rejections: Vec::new(),
+            selection_blocks: Vec::new(),
         }
     }
 }
@@ -491,6 +516,7 @@ impl AiProviders {
                 .unwrap_or_default(),
             auth_errors: Vec::new(),
             auth_rejections: Vec::new(),
+            selection_blocks: Vec::new(),
         };
         // The v1 flat provider, synthesised from the
         // flat resolution (defaults per missing field).
@@ -672,12 +698,41 @@ impl AiProviders {
     /// reason (deleted, renamed, never existed) is
     /// not in the rejection set and falls through
     /// exactly as it always has.
+    ///
+    /// A6f-3 adds the removal blocks
+    /// (`selection_blocks`) to the same walk, with
+    /// the same stand-in: a selection naming a
+    /// blocked name stops there — BEFORE the list
+    /// lookup, because the definition now standing
+    /// under that name (a promoted shadowed twin)
+    /// is precisely what must not be sent to. The
+    /// fallthrough is guarded too, for these
+    /// blocks only: when no selection names a
+    /// listed provider, resolution still stops if
+    /// the stand-in it would use IS the blocked
+    /// name (the promoted twin standing first), or
+    /// is the built-in default standing alone while
+    /// a block names a provider no longer in the
+    /// list (the removed selection's name, whose
+    /// sends the default would otherwise silently
+    /// inherit). Auth rejections deliberately do
+    /// NOT extend to the fallthrough — the A6d pin
+    /// stands: with no explicit selection, a
+    /// rejected provider's set resolves to the
+    /// default exactly as before.
     pub fn resolve(
         &self,
         active: Option<&str>,
         model_override: Option<&str>,
     ) -> AiConfig {
         for name in [active, self.preferred.as_deref()].into_iter().flatten() {
+            if let Some(block) = self
+                .selection_blocks
+                .iter()
+                .find(|b| b.provider_name == name)
+            {
+                return blocked_config(block, &self.system_prompt_extra, self.context_policy);
+            }
             if let Some(provider) = self.provider_named(name) {
                 return config_for(
                     provider,
@@ -702,6 +757,22 @@ impl AiProviders {
             .first()
             .cloned()
             .unwrap_or_else(Provider::default_openrouter);
+        if let Some(block) = self
+            .selection_blocks
+            .iter()
+            .find(|b| b.provider_name == provider.name)
+        {
+            return blocked_config(block, &self.system_prompt_extra, self.context_policy);
+        }
+        if provider == Provider::default_openrouter() && self.list.len() == 1 {
+            if let Some(block) = self
+                .selection_blocks
+                .iter()
+                .find(|b| self.provider_named(&b.provider_name).is_none())
+            {
+                return blocked_config(block, &self.system_prompt_extra, self.context_policy);
+            }
+        }
         config_for(
             &provider,
             model_override,
@@ -4478,6 +4549,67 @@ name = "NoEndpoint"
         let cfg = p.resolve(Some("Gone"), None);
         assert_eq!(cfg.provider_name, "Broken");
         assert!(cfg.selection_block.is_some());
+    }
+
+    #[test]
+    fn a6f3_resolve_enforces_removal_blocks() {
+        // The set as it stands after a removal
+        // promoted a shadowed twin: the twin
+        // (endpoint two) is the effective "Twin",
+        // and the removal recorded a block on the
+        // name (A6f-3, carried requirement 4).
+        let text = "[[providers]]\nname = \"Twin\"\nbase_url = \"https://two.example/v1\"\nmodel = \"t/2\"\n\n[[providers]]\nname = \"Other\"\nbase_url = \"https://o.example/v1\"\nmodel = \"o/1\"\n";
+        let mut p = AiProviders::from_toml_str(text);
+        p.selection_blocks = vec![SelectionBlock {
+            provider_name: "Twin".to_string(),
+            reason: "provider \"Twin\" was removed and a different definition now stands under its name".to_string(),
+        }];
+        // A selection naming the blocked name stops
+        // BEFORE the list lookup: the promoted twin
+        // is listed, and is not sent to.
+        let cfg = p.resolve(Some("Twin"), None);
+        assert_eq!(cfg.provider_name, "Twin");
+        assert_eq!(cfg.base_url, "", "the blocked config has no endpoint");
+        assert!(cfg.selection_block.is_some());
+        // The fallthrough stops too: with no
+        // selection, the first entry IS the blocked
+        // name.
+        let cfg = p.resolve(None, None);
+        assert!(cfg.selection_block.is_some());
+        // A model override is not a provider
+        // selection: it does not lift the block.
+        let cfg = p.resolve(Some("Twin"), Some("another-model"));
+        assert!(cfg.selection_block.is_some());
+        // The block is name-scoped: an explicit
+        // selection of a different provider
+        // resolves normally.
+        let cfg = p.resolve(Some("Other"), None);
+        assert_eq!(cfg.provider_name, "Other");
+        assert_eq!(cfg.base_url, "https://o.example/v1");
+        assert!(cfg.selection_block.is_none());
+
+        // The default stand-in: the set is the
+        // built-in default alone and the block
+        // names a provider no longer in the list —
+        // the default does not silently inherit the
+        // removed selection's sends.
+        let mut p = AiProviders::from_toml_str("");
+        p.selection_blocks = vec![SelectionBlock {
+            provider_name: "Gone".to_string(),
+            reason: "provider \"Gone\" was removed and the built-in default provider now stands in".to_string(),
+        }];
+        let cfg = p.resolve(None, None);
+        assert_eq!(
+            cfg.selection_block
+                .as_ref()
+                .map(|b| b.provider_name.as_str()),
+            Some("Gone")
+        );
+        // Explicitly selecting the default itself
+        // is an explicit selection, and resolves.
+        let cfg = p.resolve(Some("OpenRouter"), None);
+        assert!(cfg.selection_block.is_none());
+        assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
     }
 
     #[test]

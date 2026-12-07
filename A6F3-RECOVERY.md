@@ -229,16 +229,58 @@ management lock:
   transaction validation (duplicate + empty endpoint).
   Targeted batch: `manage::` 45/45.
 
+- Step (d) DONE: `remove_provider` is fully operational for the
+  ai.toml home. `RemoveDefinition::ReportAndPoint` retired for
+  `Unmanaged { home, reason }`; `RemoveOutcome` gains
+  `selector_cleared` and `selection_blocked`. The file-home
+  removal is a verified span transaction (aftermath + credential
+  fate computed inside the lock over fresh bytes and fresh state
+  fallbacks; the selector clearing rides the same write); the
+  state-side cleanup (pick, override, block) is a following
+  preference transaction (`removal_cleanup_in_state`). The
+  state-home removal computes its block inside its own
+  transaction and reports whether the selector phase is owed;
+  the selector is cleared exactly when the removal changed what
+  the name resolves to (a shadowed state entry's removal leaves
+  a selector pointing at the standing file entry untouched).
+  Retries route through `remove_from_file`'s Absent path, which
+  judges owed cleanup/selector work on fresh reads and completes
+  it under an AlreadyApplied outcome.
+  Requirement 4 landed as designed: state `[[ai_blocked]]`
+  records (`BlockedSelection`, `StateOp::SetAiBlocked` —
+  selection class, empty list renders nothing, pre-A6f-3 state
+  bytes unchanged); engine `AiProviders.selection_blocks`
+  (parser never produces them) enforced in `resolve` — the walk
+  checks blocks before the list lookup, and the fallthrough is
+  guarded for removal blocks only (stand-in is the blocked name,
+  or the default standing alone while a block names an absent
+  provider); the A6d auth-rejection fallthrough pin is untouched.
+  One panel line threads the records into the merged set at
+  open (flagged for the report: the smallest extension inside
+  the established boundaries; A6g owns panel integration).
+  Block lifecycle, all in this layer: set by removals
+  (promotion/default + was-selected via pick or selector);
+  cleared by an add's activation (all), by a landed edit of the
+  blocked name, by a rename whose pick migrates (all) or whose
+  definition is re-asserted (own name), and by a later removal
+  of the standing definition under the name.
+  One A6f-2 pin flipped as prescribed:
+  `a6f2_remove_of_a_file_provider_is_report_and_point_and_cleans_nothing`
+  → `a6f3_remove_of_a_file_provider_lands_and_cleans_up`.
+  New pins: client resolve enforcement (walk, fallthrough,
+  model-override non-lift, name-scoping, default stand-in);
+  state blocked round-trip; manage — file promotion block with
+  a Session::send refusal, state promotion block in-transaction
+  + edit lift, selector-selected promotion (clear + block),
+  unselected removal sets no block, cleanup-pending retry,
+  selector-pending retry, shadowed-selector protection,
+  unmanaged removal cleans nothing, add-activation lift.
+  Targeted batches: `manage::` + `state::` + `client::` 161/161.
+
 ## Exact next action
 
-Step (d): adopt the writer in `remove_provider` for the ai.toml
-home (selector clearing rides the definition transaction;
-pick/override cleanup + the requirement-4 block ride a state
-selection transaction; the owed-selection retry resolves
-AlreadyApplied and completes the selection half), retire
-`RemoveDefinition::ReportAndPoint` for `Unmanaged`, and land
-requirement 4: the state `[[ai_blocked]]` record
-(`AiSlice.blocked` + `StateOp::SetAiBlocked`), the engine's
-`AiProviders.selection_blocks` + `resolve` checks, the one-line
-panel threading in `open_ai_panel`, and the removal paths
-setting/clearing blocks per the recorded rules.
+Step (e): full verification — root suite, tui suites per target
+(lib/bin/integration), goldens byte-unchanged, all 21 PTY smokes
+against the corrected comments fixture — then the stage report.
+No further implementation is expected; any failure found is
+fixed as its own commit with the step recorded here.

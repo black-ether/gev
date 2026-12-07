@@ -112,6 +112,26 @@ pub struct AddedProvider {
     pub credential: String,
 }
 
+/// A provider name under a selection block
+/// (A6f-3, carried requirement 4): a removal
+/// promoted a shadowed definition — or restored
+/// the built-in default — under a name that was
+/// the selected provider, so the name's sends
+/// stay blocked (the engine's `selection_block`
+/// refusal) until the user explicitly selects a
+/// provider. The record is management-owned
+/// selection state: it is written and cleared by
+/// the provider-management layer's rules (see
+/// `crate::manage`), never by the panel, and it
+/// carries the reason the block was set so the
+/// refusal can say why. Names only, plus the
+/// reason — never a key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlockedSelection {
+    pub name: String,
+    pub reason: String,
+}
+
 /// The AI slice of the state file: the active provider
 /// name, per-provider model overrides (provider name →
 /// model id), and any panel-added providers stored here
@@ -121,13 +141,19 @@ pub struct AiSlice {
     pub provider: Option<String>,
     pub models: Vec<(String, String)>,
     pub providers: Vec<AddedProvider>,
+    /// Selection blocks set by provider removals
+    /// (A6f-3): see [`BlockedSelection`].
+    pub blocked: Vec<BlockedSelection>,
 }
 
 impl AiSlice {
     /// Nothing remembered: the writer then emits
     /// exactly the pre-AI three-line state file.
     pub fn is_empty(&self) -> bool {
-        self.provider.is_none() && self.models.is_empty() && self.providers.is_empty()
+        self.provider.is_none()
+            && self.models.is_empty()
+            && self.providers.is_empty()
+            && self.blocked.is_empty()
     }
 
     /// The remembered model override for a provider.
@@ -160,6 +186,7 @@ struct RawState {
     ai_provider: Option<toml::Value>,
     ai_models: Option<toml::Value>,
     ai_providers: Option<toml::Value>,
+    ai_blocked: Option<toml::Value>,
 }
 
 /// Load the persisted state from its default location
@@ -208,8 +235,40 @@ fn parse(text: &str) -> PersistedState {
                 .map(str::to_string),
             models: parse_ai_models(raw.ai_models.as_ref()),
             providers: parse_ai_providers(raw.ai_providers.as_ref()),
+            blocked: parse_ai_blocked(raw.ai_blocked.as_ref()),
         },
     }
+}
+
+/// The `[[ai_blocked]]` array (A6f-3): selection
+/// blocks recorded by provider removals. Entries
+/// with a usable name only; the reason rides
+/// verbatim (it is the refusal's wording). This
+/// file's tolerant discipline applies as
+/// elsewhere: a malformed entry is dropped, its
+/// siblings still apply.
+fn parse_ai_blocked(value: Option<&toml::Value>) -> Vec<BlockedSelection> {
+    let Some(entries) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let table = entry.as_table()?;
+            let name = table
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let reason = table
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            Some(BlockedSelection { name, reason })
+        })
+        .collect()
 }
 
 /// The `[ai_models]` table: string → string entries
@@ -315,6 +374,12 @@ pub enum StateOp {
     /// Replace the panel-added provider list (the
     /// `[[ai_providers]]` fallback definitions).
     SetAiProviders(Vec<AddedProvider>),
+    /// Replace the selection-block list (the
+    /// `[[ai_blocked]]` records, A6f-3). A
+    /// selection-class write, not a definition:
+    /// it changes what a *name* may send to,
+    /// never what a provider is.
+    SetAiBlocked(Vec<BlockedSelection>),
 }
 
 impl StateOp {
@@ -329,6 +394,7 @@ impl StateOp {
                 state.ai.models.retain(|(name, _)| name != provider)
             }
             StateOp::SetAiProviders(providers) => state.ai.providers = providers.clone(),
+            StateOp::SetAiBlocked(blocked) => state.ai.blocked = blocked.clone(),
         }
     }
 
@@ -481,13 +547,14 @@ struct ParsedFile {
     unknown_tables: Vec<(String, toml::Value)>,
 }
 
-const KNOWN_KEYS: [&str; 6] = [
+const KNOWN_KEYS: [&str; 7] = [
     "preset",
     "compact",
     "comments",
     "ai_provider",
     "ai_models",
     "ai_providers",
+    "ai_blocked",
 ];
 
 /// Parse state text for a transaction. `Err`
@@ -607,6 +674,13 @@ fn render(state: &PersistedState, file: &ParsedFile) -> String {
             basic_string(&provider.api_key_env),
             auth_lines,
             basic_string(&provider.model),
+        ));
+    }
+    for blocked in &ai.blocked {
+        text.push_str(&format!(
+            "\n[[ai_blocked]]\nname = {}\nreason = {}\n",
+            basic_string(&blocked.name),
+            basic_string(&blocked.reason),
         ));
     }
     for entry in &file.unknown_tables {
@@ -855,6 +929,53 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a6f3_blocked_records_parse_render_and_round_trip() {
+        // Parse: the [[ai_blocked]] records read
+        // tolerantly (a nameless entry drops, its
+        // sibling stands).
+        let state = parse(
+            "[[ai_blocked]]\nname = \"Twin\"\nreason = \"removed; a twin stands in\"\n\n[[ai_blocked]]\nreason = \"no name\"\n",
+        );
+        assert_eq!(
+            state.ai.blocked,
+            vec![BlockedSelection {
+                name: "Twin".to_string(),
+                reason: "removed; a twin stands in".to_string(),
+            }]
+        );
+        // Render + reparse: a transaction carrying
+        // the op writes the section, and the file
+        // loads back to the same slice. With no
+        // records, the section is absent entirely
+        // (the pre-A6f-3 bytes are unchanged).
+        let dir = std::env::temp_dir().join(format!("gev-state-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        let opts = TransactOpts::new(std::time::Duration::from_secs(2));
+        transact_state(
+            &path,
+            &opts,
+            &[StateOp::SetAiBlocked(vec![BlockedSelection {
+                name: "Twin".to_string(),
+                reason: "removed".to_string(),
+            }])],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("[[ai_blocked]]\nname = \"Twin\"\nreason = \"removed\"\n"),
+            "{text}"
+        );
+        assert_eq!(load_from_path(&path).ai.blocked.len(), 1);
+        transact_state(&path, &opts, &[StateOp::SetAiBlocked(Vec::new())]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("ai_blocked"), "{text}");
+        assert!(load_from_path(&path).ai.blocked.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn parse_reads_both_fields() {

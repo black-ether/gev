@@ -323,7 +323,24 @@ impl Model {
                 credential: added.credential.clone(),
             })
             .collect();
-        let merged = parsed.merged_with_fallbacks(&fallbacks);
+        let mut merged = parsed.merged_with_fallbacks(&fallbacks);
+        // A6f-3 (carried requirement 4): the removal
+        // blocks the management layer recorded in
+        // state join the set here, so the resolution
+        // below enforces them through the same
+        // blocked stand-in as an auth rejection. This
+        // threading line is the panel's whole part in
+        // the mechanism; the records' lifecycle
+        // (set/cleared) is the management layer's.
+        merged.selection_blocks = self
+            .state_ai
+            .blocked
+            .iter()
+            .map(|b| ai::SelectionBlock {
+                provider_name: b.name.clone(),
+                reason: b.reason.clone(),
+            })
+            .collect();
         self.ai.providers = merged.list.clone();
         self.ai.system_extra = merged.system_prompt_extra.clone();
         self.ai.context_policy = merged.context_policy;

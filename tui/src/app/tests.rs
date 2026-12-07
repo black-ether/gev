@@ -5189,6 +5189,7 @@ fn a6a_engine_config(
         context_policy: parsed.context_policy,
         auth_errors: parsed.auth_errors.clone(),
         auth_rejections: parsed.auth_rejections.clone(),
+        selection_blocks: parsed.selection_blocks.clone(),
     };
     let pick = merged.resolve(state.provider.as_deref(), None);
     merged.resolve(
