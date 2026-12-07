@@ -93,34 +93,42 @@ code; the draft is not accepted merely because it compiles.
 
 - `cargo check --tests` at `ce6c539`: CLEAN.
 - Lib test suite (677 tests at `ce6c539`; baseline before the draft was
-  637): two runs were attempted. BOTH recorded exactly 536 tests completed,
-  0 failures, and no final summary; both processes terminated before
-  completion. The completed sets are BYTE-IDENTICAL between the two runs
-  (logs: `~/workspace/a6f2-libtest.log`, `~/workspace/a6f2-libtest2.log`).
-  Identical completed sets at identical counts across runs with different
-  wall-clock profiles indicate a DETERMINISTIC STALL in the remaining
-  ~141 tests rather than random restart timing — one or more tests hang
-  and occupy the harness thread pool. Prime suspects: the new cross-home
-  concurrency tests (the persistence layer uses blocking `File::lock` on
-  sidecar lock files; opposite lock ordering across ai.toml/state.toml or
-  a double-lock through separate handles would deadlock). NOT YET
-  CONFIRMED — see "Unresolved issues".
+  637): two runs recorded exactly 536 tests completed, 0 failures, no
+  final summary, with BYTE-IDENTICAL completed sets (logs:
+  `~/workspace/a6f2-libtest.log`, `~/workspace/a6f2-libtest2.log`).
+- THE 536 STALL IS RESOLVED (2026-12-07). Root cause: a bug in the
+  draft's own race-test harness, NOT in production code and NOT the
+  runtime. The four `a6f2_race_*` tests re-invoke the test binary as
+  child processes, passing a spec `"<test-path>:<role>"` in the
+  `GEV_MANAGE_CHILD` env var; the child branch parsed it with
+  `spec.split_once(':')`, which splits at the first colon — inside
+  `manage::tests::...` — so `want_test` was `"manage"`, never matched,
+  and every child re-entered the parent branch and spawned its own
+  children: unbounded recursive process spawning. The tree starved the
+  suite at a deterministic point (536) and left 10,501 orphan
+  `gev-manage-race-*` directories in /tmp (cleaned up 2026-12-07; the
+  process floods may also have contributed to the day's runtime
+  instability — noted as a possibility, not established).
+- Fix: one line, test code only — `split_once(':')` → `rsplit_once(':')`
+  in `child_main` (the role is the final segment). After the fix: all
+  four race tests pass standalone in under a second each; the manage
+  module passes 33/33 serially; the FULL lib suite passes 677/677 in
+  parallel, 0 failures, 24.83s (log: `~/workspace/a6f2-libtest3.log`);
+  zero leftover test directories. The race assertions hold under the
+  fixed harness — the first positive evidence for audit area 2 (the
+  cross-home operations raced correctly in all four scenarios), though
+  the formal per-area audit below still stands.
 - No other suites (root, bin, integration) and no PTY smokes have been run
   against the draft.
 
 ## Unresolved issues
 
-1. THE 536 STALL (investigation is the immediate next action; do not
-   re-run the whole suite blindly):
-   - Compute the never-completed set: test binary `--list` minus the 536
-     recorded completions.
-   - Run the new management and cross-home concurrency tests independently
-     with bounded execution time; compare serial (`--test-threads=1`) and
-     parallel execution.
-   - Investigate deadlocks, inconsistent lock ordering between the two
-     homes, indefinite waits, and child-process cleanup.
-   - Distinguish confirmed runtime termination from a test that stopped
-     making progress, and record the conclusion here.
+1. (RESOLVED 2026-12-07 — see "Verification results so far". The stall
+   was a deterministic test-harness defect, distinguished from runtime
+   termination by: identical completed sets across runs, all four race
+   tests hanging standalone, a remove test passing standalone, 10,501
+   orphan test directories, and the full suite completing in 24.83s
+   after a one-line harness fix.)
 2. Runtime instability: the VM/daemon restarted repeatedly on 2026-12-07,
    killing two implementer sessions and several test runs. Build artifacts
    are not durable across restarts (`tui/target/debug/deps/` was found
@@ -133,7 +141,7 @@ code; the draft is not accepted merely because it compiles.
 ## Remaining requirements for A6f-2 acceptance
 
 - All seven audit areas verified against the brief and the six safeguards.
-- The 536 stall explained and resolved.
+- ~~The 536 stall explained and resolved.~~ DONE 2026-12-07.
 - Final regression at the audited final revision: root suite (baseline
   259), tui suites (lib baseline 637 + audited delta; bin 7; integration
   29), Windows-expected counts stated per target, goldens byte-unchanged,
@@ -162,7 +170,12 @@ code; the draft is not accepted merely because it compiles.
 
 ## Exact next action
 
-Investigate the 536 stall per "Unresolved issues" item 1: rebuild the lib
-test binary, list its tests, diff against the 536 recorded completions,
-and run the never-completed new tests (management + cross-home
-concurrency) individually under bounded timeouts, serial and parallel.
+Begin audit area 1 (management contract and validation) per the audit
+plan: read `tui/src/manage.rs` in full against brief §1/§7 and the
+safeguards, run the area's targeted tests as a bounded batch, record the
+result here against the exact revision, then commit and push the
+checkpoint. Areas 2–7 follow in order; area 2 already has preliminary
+positive evidence from the stall investigation (four race scenarios
+green under the fixed harness) but still requires its own audit pass —
+in particular whether validation reads the effective two-home set at the
+decision point, and what residual cross-home window remains.
