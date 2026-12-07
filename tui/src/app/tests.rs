@@ -4414,23 +4414,24 @@ fn a6g_credential_home(tag: &str, providers_toml: &str) -> (ConfigHome, Model) {
 
 #[test]
 fn a6g_credential_form_consent_flow_stores_the_key_masked() {
-    // A6g step 3, panel half: Ctrl+K on a stored
-    // provider opens the credential form; saving
-    // runs WITHOUT consent first, the flow's
-    // plaintext refusal arms the form's explicit
-    // consent prompt, a stray key stands it down
-    // (nothing stored), and only the prompt's own
-    // 'y' stores the key — into the file backend,
-    // bound to the provider's origin.
+    // A6g step 3, panel half, as reshaped by the
+    // A6g completion: the panel opens ON a stored
+    // provider whose credential is absent, so the
+    // masked credential form is ALREADY open (the
+    // provider-driven prompt — no Ctrl+K anywhere
+    // in this flow). Saving runs WITHOUT consent
+    // first, the flow's plaintext refusal arms the
+    // form's explicit consent prompt, a stray key
+    // stands it down (nothing stored), and only
+    // the prompt's own 'y' stores the key — into
+    // the file backend, bound to the provider's
+    // origin.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (home, mut m) = a6g_credential_home(
         "a6g-cred-consent",
         "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
     );
-    press_ctrl(&mut m, KeyCode::Char('p'));
-    assert!(m.ai.dropdown.is_some());
-    press_ctrl(&mut m, KeyCode::Char('k'));
-    assert!(m.ai.dropdown.is_none(), "the form replaced the dropdown");
+    assert!(m.ai.dropdown.is_none(), "no dropdown — the prompt replaced it");
     let form = m.ai.credential_form.as_ref().expect("the credential form opened");
     assert_eq!(form.credential, "vault-main");
     for c in "sk-secret-1".chars() {
@@ -5396,7 +5397,15 @@ fn form_test_panel(tag: &str) -> (ConfigHome, Model) {
 }
 
 /// Drive the add-provider form: open the dropdown,
-/// choose "+ add provider…", type the four fields.
+/// choose "+ add provider…", and fill it in. The
+/// A6g-completion form opens on the Preset row
+/// (OpenRouter prefilled); this helper walks to a
+/// Custom provider with the given name/endpoint,
+/// then chooses the method the legacy arguments
+/// mean: a non-empty `env` is an Env provider
+/// naming that variable; an empty one is a None
+/// (keyless) provider. (Stored — the form's own
+/// default — has its own dedicated tests.)
 fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str, model: &str) {
     press_ctrl(m, KeyCode::Char('p'));
     // The add row sits right after the providers.
@@ -5411,12 +5420,26 @@ fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str, model
             press(m, KeyCode::Char(c));
         }
     };
+    // Preset row: cycle OpenRouter → Custom (the
+    // prefilled name/endpoint clear), then Name.
+    press(m, KeyCode::Right);
+    press(m, KeyCode::Tab);
     type_text(m, name);
     press(m, KeyCode::Tab);
     type_text(m, base_url);
     press(m, KeyCode::Tab);
-    type_text(m, env);
-    press(m, KeyCode::Tab);
+    // Auth row: Stored is the default. Env is one
+    // cycle, None is two.
+    if env.is_empty() {
+        press(m, KeyCode::Right);
+        press(m, KeyCode::Right);
+        press(m, KeyCode::Tab);
+    } else {
+        press(m, KeyCode::Right);
+        press(m, KeyCode::Tab);
+        type_text(m, env);
+        press(m, KeyCode::Tab);
+    }
     type_text(m, model);
     press(m, KeyCode::Enter);
 }
@@ -5556,6 +5579,14 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());
+    // Past the Preset row to Name (A6g completion:
+    // the form opens on Preset, with OpenRouter's
+    // name prefilled — clear it first).
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::End);
+    for _ in 0..10 {
+        press(&mut m, KeyCode::Backspace);
+    }
     // Name duplicates the existing "stub" provider.
     for c in "stub".chars() {
         press(&mut m, KeyCode::Char(c));

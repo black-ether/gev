@@ -1009,6 +1009,87 @@ pub fn select_provider(ai_path: &Path, state_path: &Path, name: &str) -> SelectO
     }
 }
 
+// ---- credential-id generation (A6g completion) ----
+
+/// The slug a generated credential id is built
+/// from: the provider name lowercased, runs of
+/// non-alphanumeric characters folded to one `-`,
+/// leading/trailing `-` trimmed. An empty result
+/// (a name with no alphanumeric characters at all)
+/// falls back to `provider`, so the id is never
+/// empty — the store's one requirement.
+fn credential_id_slug(provider_name: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for c in provider_name.chars() {
+        if c.is_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.extend(c.to_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if slug.is_empty() {
+        "provider".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Generate a credential identifier for a provider
+/// that is switching to (or being created with)
+/// stored authentication (A6g completion): the id
+/// is INTERNAL — the user never types, sees as a
+/// form field, or manages it — so it is minted
+/// here, in the management layer, by one rule.
+/// The first candidate is `<slug>-main`; on a
+/// collision with ANY existing definition's
+/// credential the suffix advances `-2`, `-3`, …
+/// The collision check reads the un-deduped view
+/// of `ai.toml` (`all_definitions_from_toml_str`,
+/// so a shadowed twin's reference counts) plus
+/// the `state.toml` fallback list — every home a
+/// definition can live in. Read-only: nothing is
+/// written, and no lock is taken (the caller's
+/// add/edit operation runs under the management
+/// lock immediately after; a same-id race would
+/// need two gev processes creating same-named
+/// providers in the same instant, and the store
+/// itself treats a re-put under one id as a
+/// replacement, never a cross-provider leak —
+/// the envelope's origin binding still governs
+/// where the key may be sent).
+pub fn generate_credential_id(ai_path: &Path, state_path: &Path, provider_name: &str) -> String {
+    let mut taken: Vec<String> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(ai_path) {
+        for p in client::AiProviders::all_definitions_from_toml_str(&text) {
+            if !p.credential.is_empty() {
+                taken.push(p.credential);
+            }
+        }
+    }
+    for p in &crate::state::load_from_path(state_path).ai.providers {
+        if !p.credential.is_empty() {
+            taken.push(p.credential.clone());
+        }
+    }
+    let slug = credential_id_slug(provider_name);
+    let first = format!("{slug}-main");
+    if !taken.iter().any(|t| t == &first) {
+        return first;
+    }
+    for n in 2.. {
+        let candidate = format!("{slug}-main-{n}");
+        if !taken.iter().any(|t| t == &candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("the suffix space is unbounded")
+}
+
 // ---- credential operations (A6g step 3) ----
 
 /// The outcome of [`delete_stored_credential`].
@@ -3639,6 +3720,46 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
 mod tests {
     use super::*;
     use crate::ai_engine::client::{CredentialEnvelope, StoreError};
+
+    #[test]
+    fn a6g_completion_generated_credential_id_slugs_and_suffixes() {
+        // The generated id is internal: slug of the
+        // provider name + `-main`; a collision with
+        // ANY existing reference — including a
+        // SHADOWED twin's (the un-deduped view) and
+        // a state fallback's — advances the suffix.
+        let dir = test_dir("a6g-genid");
+        let ai_path = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"Vault\"\nbase_url = \"http://a/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\n\n[[providers]]\nname = \"Vault\"\nbase_url = \"http://b/v1\"\nauth = \"stored\"\ncredential = \"vault-main-2\"\n",
+        );
+        let state_path = write(
+            &dir,
+            "state.toml",
+            "[[ai_providers]]\nname = \"Cellar\"\nbase_url = \"http://c/v1\"\nauth = \"stored\"\ncredential = \"cellar-main\"\n",
+        );
+        assert_eq!(
+            generate_credential_id(&ai_path, &state_path, "Fresh Provider"),
+            "fresh-provider-main"
+        );
+        assert_eq!(
+            generate_credential_id(&ai_path, &state_path, "Vault"),
+            "vault-main-3",
+            "both the effective and the shadowed vault-main references count"
+        );
+        assert_eq!(
+            generate_credential_id(&ai_path, &state_path, "Cellar"),
+            "cellar-main-2",
+            "a state fallback's reference counts"
+        );
+        assert_eq!(
+            generate_credential_id(&ai_path, &state_path, "!!!"),
+            "provider-main",
+            "a name with no alphanumerics still mints a non-empty id"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("gev-manage-{tag}-{}", std::process::id()));

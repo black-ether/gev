@@ -248,18 +248,135 @@ pub(super) enum FormMode {
     Edit { original: String },
 }
 
-/// The provider form's state: four text fields
-/// (Name, Base URL, API key env var, Model), the
-/// focused field, its cursor (a char index), and a
-/// validation error to show. The form collects the key
-/// env var's NAME only — never the key itself.
+/// The provider form's presets (A6g completion):
+/// exactly two — OpenRouter (gev's built-in
+/// default, from the engine's default/template)
+/// and Custom. Every other provider (Moyu,
+/// DeepSeek, a local server, …) is something the
+/// user sets up themselves as a Custom provider
+/// with their own endpoint; there are
+/// deliberately no other presets. Choosing
+/// OpenRouter fills the Name and Base URL fields
+/// (both stay editable); Custom fills nothing.
+pub(super) const PROVIDER_PRESETS: [(&str, &str); 2] = [
+    ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("Custom", ""),
+];
+
+/// The preset index a definition's endpoint
+/// matches, or Custom when it matches none.
+fn preset_index_for(base_url: &str) -> usize {
+    PROVIDER_PRESETS
+        .iter()
+        .position(|(_, url)| !url.is_empty() && *url == base_url)
+        .unwrap_or(PROVIDER_PRESETS.len() - 1)
+}
+
+/// One focusable row of the provider form (A6g
+/// completion). The visible set is dynamic: the
+/// env-name row exists only under Env auth, and
+/// the stored-key action rows only in an edit of
+/// a Stored provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FormField {
+    Preset,
+    Name,
+    BaseUrl,
+    Auth,
+    Env,
+    Model,
+    ReplaceKey,
+    DeleteKey,
+}
+
+/// The provider form's state (A6g completion):
+/// Preset → Name → Base URL → Auth → (env-name,
+/// Env only) → Model, plus — in an edit whose
+/// Auth is Stored — the stored-key action rows.
+/// Auth defaults to Stored; a Stored provider
+/// shows NO credential-id field (the management
+/// layer generates the id internally) and NO env
+/// field. The form collects an env var's NAME
+/// only — never a key itself; keys are entered
+/// afterwards in the masked credential form.
 #[derive(Debug)]
 pub(super) struct ProviderForm {
-    fields: [String; 4],
+    preset: usize,
+    name: String,
+    base_url: String,
+    auth: ai::AuthMethod,
+    api_key_env: String,
+    model: String,
+    /// Index into `visible_fields()`.
     field: usize,
     cursor: usize,
     pub(super) error: Option<String>,
     mode: FormMode,
+    /// The Delete-key row's two-press arm.
+    key_delete_armed: bool,
+}
+
+impl ProviderForm {
+    /// The rows the form currently shows, in
+    /// focus order.
+    fn visible_fields(&self) -> Vec<FormField> {
+        let mut fields = vec![
+            FormField::Preset,
+            FormField::Name,
+            FormField::BaseUrl,
+            FormField::Auth,
+        ];
+        if self.auth == ai::AuthMethod::Env {
+            fields.push(FormField::Env);
+        }
+        fields.push(FormField::Model);
+        if matches!(self.mode, FormMode::Edit { .. }) && self.auth == ai::AuthMethod::Stored {
+            fields.push(FormField::ReplaceKey);
+            fields.push(FormField::DeleteKey);
+        }
+        fields
+    }
+
+    /// The focused row.
+    fn current_field(&self) -> FormField {
+        let fields = self.visible_fields();
+        fields.get(self.field).copied().unwrap_or(FormField::Name)
+    }
+
+    /// The text of a text row, when the row is one.
+    fn text(&self, field: FormField) -> Option<&str> {
+        match field {
+            FormField::Name => Some(&self.name),
+            FormField::BaseUrl => Some(&self.base_url),
+            FormField::Env => Some(&self.api_key_env),
+            FormField::Model => Some(&self.model),
+            _ => None,
+        }
+    }
+
+    /// Mutable text of a text row.
+    fn text_mut(&mut self, field: FormField) -> Option<&mut String> {
+        match field {
+            FormField::Name => Some(&mut self.name),
+            FormField::BaseUrl => Some(&mut self.base_url),
+            FormField::Env => Some(&mut self.api_key_env),
+            FormField::Model => Some(&mut self.model),
+            _ => None,
+        }
+    }
+
+    /// Whether the form's values differ from the
+    /// saved definition it edits (the key-action
+    /// rows act on the SAVED definition, so they
+    /// refuse while an edit is unsaved).
+    fn is_dirty(&self, current: &ai::Provider) -> bool {
+        self.name.trim() != current.name
+            || self.base_url.trim().trim_end_matches('/') != current.base_url
+            || self.auth != current.auth
+            || (self.auth == ai::AuthMethod::Env
+                && self.api_key_env.trim() != current.api_key_env)
+            || self.model.trim() != current.model
+    }
 }
 
 /// The stored-credential form's state (A6g
@@ -280,6 +397,16 @@ pub(super) struct CredentialForm {
     cursor: usize,
     pub(super) consent_prompt: bool,
     pub(super) error: Option<String>,
+    /// Opened by the provider-driven setup flow
+    /// (A6g completion: a provider was selected or
+    /// saved with its credential absent), as
+    /// opposed to an explicit key-management open
+    /// (Ctrl+K / the edit form's key rows). A
+    /// successful store in setup flow reopens the
+    /// switcher on the discovered models; a cancel
+    /// announces the provider is left
+    /// unauthenticated.
+    pub(super) setup_flow: bool,
 }
 
 impl AiPanel {
@@ -574,6 +701,17 @@ impl Model {
                 self.ai_notice(ai_setup_notice(&cfg));
                 self.ai.setup_notice_shown = true;
             }
+        }
+        // The panel opening on a provider is a
+        // selection of it (A6g completion): a
+        // stored provider whose credential is
+        // absent gets the masked key entry
+        // automatically — unless a selection block
+        // is armed, in which case no listed
+        // provider's state may drive anything.
+        if selected.selection_block.is_none() {
+            let idx = self.ai.active_provider;
+            self.ai_maybe_prompt_credential(idx);
         }
     }
 
@@ -2009,6 +2147,17 @@ impl Model {
             self.ai.selection_block = None;
         }
         self.ai_apply_provider();
+        // The provider-driven credential check
+        // (A6g completion): selecting a stored
+        // provider whose credential is absent opens
+        // the masked key entry instead of fetching
+        // models keylessly and noticing. Other
+        // classes (store down, origin mismatch, an
+        // Env offer) report inside the check and
+        // the switch continues as before.
+        if self.ai_maybe_prompt_credential(idx) {
+            return;
+        }
         self.ai_fetch_models();
         if let Some(d) = &mut self.ai.dropdown {
             d.selected = idx;
@@ -2114,12 +2263,24 @@ impl Model {
                     Some(DropItem::Provider(i)) => self.ai_switch_provider(i),
                     Some(DropItem::AddProvider) => {
                         self.ai.dropdown = None;
+                        // The ordinary setup (A6g
+                        // completion): preset first
+                        // (OpenRouter preselected, so
+                        // its name + endpoint are
+                        // prefilled), Stored auth by
+                        // default.
                         self.ai.form = Some(ProviderForm {
-                            fields: [String::new(), String::new(), String::new(), String::new()],
+                            preset: 0,
+                            name: PROVIDER_PRESETS[0].0.to_string(),
+                            base_url: PROVIDER_PRESETS[0].1.to_string(),
+                            auth: ai::AuthMethod::Stored,
+                            api_key_env: String::new(),
+                            model: String::new(),
                             field: 0,
                             cursor: 0,
                             error: None,
                             mode: FormMode::Add,
+                            key_delete_armed: false,
                         });
                     }
                     Some(DropItem::Model(i)) => self.ai_pick_model(i),
@@ -2162,35 +2323,50 @@ impl Model {
     /// owns them all.
     fn handle_form_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let current = self.ai.form.as_ref().map(|f| f.current_field());
         match key.code {
             KeyCode::Esc => self.ai.form = None,
             KeyCode::Tab => self.ai_form_step(1),
             KeyCode::BackTab => self.ai_form_step(-1),
-            KeyCode::Enter => {
-                let last = self
-                    .ai
-                    .form
-                    .as_ref()
-                    .is_some_and(|f| f.field == 3);
-                if last {
-                    self.ai_form_confirm();
-                } else {
-                    self.ai_form_step(1);
+            KeyCode::Enter => match current {
+                Some(FormField::ReplaceKey) => self.ai_form_replace_key(),
+                Some(FormField::DeleteKey) => self.ai_form_delete_key(),
+                Some(FormField::Model) => {
+                    let last = self
+                        .ai
+                        .form
+                        .as_ref()
+                        .is_some_and(|f| f.field + 1 == f.visible_fields().len());
+                    if last {
+                        self.ai_form_confirm();
+                    } else {
+                        self.ai_form_step(1);
+                    }
                 }
-            }
+                _ => self.ai_form_step(1),
+            },
             KeyCode::Backspace => self.ai_form_delete(-1),
             KeyCode::Delete => self.ai_form_delete(1),
-            KeyCode::Left => {
-                if let Some(f) = &mut self.ai.form {
-                    f.cursor = f.cursor.saturating_sub(1);
+            KeyCode::Left => match current {
+                Some(FormField::Preset) => self.ai_form_cycle_preset(-1),
+                Some(FormField::Auth) => self.ai_form_cycle_auth(-1),
+                _ => {
+                    if let Some(f) = &mut self.ai.form {
+                        f.cursor = f.cursor.saturating_sub(1);
+                    }
                 }
-            }
-            KeyCode::Right => {
-                if let Some(f) = &mut self.ai.form {
-                    let n = f.fields[f.field].chars().count();
-                    f.cursor = (f.cursor + 1).min(n);
+            },
+            KeyCode::Right => match current {
+                Some(FormField::Preset) => self.ai_form_cycle_preset(1),
+                Some(FormField::Auth) => self.ai_form_cycle_auth(1),
+                _ => {
+                    if let Some(f) = &mut self.ai.form {
+                        let field = f.current_field();
+                        let n = f.text(field).map(|t| t.chars().count()).unwrap_or(0);
+                        f.cursor = (f.cursor + 1).min(n);
+                    }
                 }
-            }
+            },
             KeyCode::Home => {
                 if let Some(f) = &mut self.ai.form {
                     f.cursor = 0;
@@ -2198,52 +2374,120 @@ impl Model {
             }
             KeyCode::End => {
                 if let Some(f) = &mut self.ai.form {
-                    f.cursor = f.fields[f.field].chars().count();
+                    let field = f.current_field();
+                    f.cursor = f.text(field).map(|t| t.chars().count()).unwrap_or(0);
                 }
             }
-            KeyCode::Char(c) if !ctrl => {
-                if let Some(f) = &mut self.ai.form {
-                    f.error = None;
-                    let pos = f.cursor;
-                    let text = &mut f.fields[f.field];
-                    let byte = text
-                        .char_indices()
-                        .nth(pos)
-                        .map(|(b, _)| b)
-                        .unwrap_or(text.len());
-                    text.insert(byte, c);
-                    f.cursor = pos + 1;
+            KeyCode::Char(_) if !ctrl => match current {
+                Some(FormField::Preset) => self.ai_form_cycle_preset(1),
+                Some(FormField::Auth) => self.ai_form_cycle_auth(1),
+                Some(field) => {
+                    if let Some(f) = &mut self.ai.form {
+                        f.error = None;
+                        f.key_delete_armed = false;
+                        let pos = f.cursor;
+                        if let Some(text) = f.text_mut(field) {
+                            let byte = text
+                                .char_indices()
+                                .nth(pos)
+                                .map(|(b, _)| b)
+                                .unwrap_or(text.len());
+                            let c = match key.code {
+                                KeyCode::Char(c) => c,
+                                _ => unreachable!(),
+                            };
+                            text.insert(byte, c);
+                            f.cursor = pos + 1;
+                        }
+                    }
                 }
-            }
+                None => {}
+            },
             _ => {}
         }
         false
     }
 
-    /// Move the form's focus by one field (wrapping),
-    /// landing the cursor at the field's end.
-    fn ai_form_step(&mut self, delta: i32) {
+    /// Cycle the form's preset (A6g completion):
+    /// landing on a named preset fills Name and
+    /// Base URL (both stay editable); landing on
+    /// Custom clears a fill that still equals a
+    /// preset's, and leaves anything the user
+    /// typed alone.
+    fn ai_form_cycle_preset(&mut self, delta: i32) {
         if let Some(f) = &mut self.ai.form {
-            let next = (f.field as i32 + delta).rem_euclid(4);
-            f.field = next as usize;
-            f.cursor = f.fields[f.field].chars().count();
+            f.error = None;
+            let n = PROVIDER_PRESETS.len() as i32;
+            f.preset = (f.preset as i32 + delta).rem_euclid(n) as usize;
+            let (pname, purl) = PROVIDER_PRESETS[f.preset];
+            if !purl.is_empty() {
+                f.name = pname.to_string();
+                f.base_url = purl.to_string();
+            } else {
+                if PROVIDER_PRESETS.iter().any(|(_, u)| *u == f.base_url) {
+                    f.base_url = String::new();
+                }
+                if PROVIDER_PRESETS.iter().any(|(nm, _)| *nm == f.name) {
+                    f.name = String::new();
+                }
+            }
+            f.cursor = 0;
         }
     }
 
-    /// Delete one char before (`dir < 0`) or after the
-    /// form cursor in the focused field.
+    /// Cycle the form's authentication method
+    /// (Stored → Env → None, wrapping). Stored is
+    /// the form's default; the visible rows follow
+    /// the method (the env row exists only under
+    /// Env, the key rows only under Stored in an
+    /// edit).
+    fn ai_form_cycle_auth(&mut self, delta: i32) {
+        if let Some(f) = &mut self.ai.form {
+            f.error = None;
+            f.key_delete_armed = false;
+            const ORDER: [ai::AuthMethod; 3] = [
+                ai::AuthMethod::Stored,
+                ai::AuthMethod::Env,
+                ai::AuthMethod::None,
+            ];
+            let pos = ORDER.iter().position(|m| *m == f.auth).unwrap_or(0);
+            f.auth = ORDER[(pos as i32 + delta).rem_euclid(3) as usize];
+            f.cursor = 0;
+        }
+    }
+
+    /// Move the form's focus by one row (wrapping
+    /// over the VISIBLE rows), landing the cursor
+    /// at the row text's end.
+    fn ai_form_step(&mut self, delta: i32) {
+        if let Some(f) = &mut self.ai.form {
+            let len = f.visible_fields().len() as i32;
+            f.field = (f.field as i32 + delta).rem_euclid(len) as usize;
+            f.key_delete_armed = false;
+            let field = f.current_field();
+            f.cursor = f.text(field).map(|t| t.chars().count()).unwrap_or(0);
+        }
+    }
+
+    /// Delete one char before (`dir < 0`) or after
+    /// the form cursor in the focused TEXT row
+    /// (choice and action rows have no text).
     fn ai_form_delete(&mut self, dir: i32) {
         if let Some(f) = &mut self.ai.form {
             f.error = None;
+            let field = f.current_field();
+            let cursor = f.cursor;
+            let Some(text) = f.text_mut(field) else {
+                return;
+            };
             let pos = if dir < 0 {
-                if f.cursor == 0 {
+                if cursor == 0 {
                     return;
                 }
-                f.cursor - 1
+                cursor - 1
             } else {
-                f.cursor
+                cursor
             };
-            let text = &mut f.fields[f.field];
             let mut chars: Vec<char> = text.chars().collect();
             if pos < chars.len() {
                 chars.remove(pos);
@@ -2251,6 +2495,94 @@ impl Model {
                 if dir < 0 {
                     f.cursor -= 1;
                 }
+            }
+        }
+    }
+
+    /// The edit form's Replace-key row (A6g
+    /// completion): key replacement lives in the
+    /// edit interface, not behind a shortcut. The
+    /// row acts on the SAVED definition, so an
+    /// unsaved edit is refused with the reason;
+    /// a clean form closes and the masked
+    /// credential form opens for the provider.
+    fn ai_form_replace_key(&mut self) {
+        let Some(form) = self.ai.form.take() else {
+            return;
+        };
+        let FormMode::Edit { original } = &form.mode else {
+            return;
+        };
+        let original = original.clone();
+        let Some(current) = self
+            .ai
+            .providers
+            .iter()
+            .find(|p| p.name == original)
+            .cloned()
+        else {
+            self.ai_form_fail(form, format!("provider {original} is no longer in the list"));
+            return;
+        };
+        if form.is_dirty(&current) {
+            self.ai_form_fail(
+                form,
+                "save this edit first (Enter on the last field), then reopen the edit form to manage the key"
+                    .to_string(),
+            );
+            return;
+        }
+        if let Some(idx) = self.ai.providers.iter().position(|p| p.name == original) {
+            self.ai_open_credential_form_inner(idx, false);
+        }
+    }
+
+    /// The edit form's Delete-key row (A6g
+    /// completion): two-press, like the other
+    /// destructive panel operations. The deletion
+    /// itself runs through the management layer's
+    /// wrapper (the shared helper the credential
+    /// form's Ctrl+D uses) — the still-referenced
+    /// protection included.
+    fn ai_form_delete_key(&mut self) {
+        let Some(mut form) = self.ai.form.take() else {
+            return;
+        };
+        let FormMode::Edit { original } = &form.mode else {
+            return;
+        };
+        let original = original.clone();
+        let Some(current) = self
+            .ai
+            .providers
+            .iter()
+            .find(|p| p.name == original)
+            .cloned()
+        else {
+            self.ai_form_fail(form, format!("provider {original} is no longer in the list"));
+            return;
+        };
+        if form.is_dirty(&current) {
+            self.ai_form_fail(
+                form,
+                "save this edit first (Enter on the last field), then reopen the edit form to manage the key"
+                    .to_string(),
+            );
+            return;
+        }
+        if !form.key_delete_armed {
+            form.key_delete_armed = true;
+            form.error = Some(format!(
+                "press Enter again to delete the stored key for {original} — the provider stays, unauthenticated"
+            ));
+            self.ai.form = Some(form);
+            return;
+        }
+        match self.ai_delete_credential(&original, &current.credential) {
+            Ok(notice) => self.ai_notice(notice),
+            Err(msg) => {
+                form.key_delete_armed = false;
+                self.ai_form_fail(form, msg);
             }
         }
     }
@@ -2319,28 +2651,39 @@ impl Model {
     /// with its models loading — the flow the
     /// form has always presented.
     fn ai_form_confirm_add(&mut self, form: ProviderForm) {
-        let name = form.fields[0].trim().to_string();
-        let base_url = form.fields[1].trim().trim_end_matches('/').to_string();
-        let api_key_env = form.fields[2].trim().to_string();
-        let model = form.fields[3].trim().to_string();
-        // The form collects an env variable name (or
-        // none): the method is the derivation from it,
-        // exactly the shape the form has always made.
-        let auth = ai::AuthMethod::derive(&api_key_env);
-        let provider = ai::Provider {
-            name: name.clone(),
-            base_url,
-            model,
-            api_key_env,
-            auth,
-            credential: String::new(),
-        };
+        let name = form.name.trim().to_string();
+        let base_url = form.base_url.trim().trim_end_matches('/').to_string();
+        let model = form.model.trim().to_string();
+        // The form's chosen method (A6g completion):
+        // Stored is the default and carries an
+        // internally generated credential id (the
+        // user never sees or manages it); Env keeps
+        // the typed variable NAME; None sends no
+        // key. No derivation from the env field —
+        // the method is what the form says it is.
+        let auth = form.auth;
         let Some((ai_path, state_path)) = self.manage_paths() else {
             self.ai_form_fail(
                 form,
                 "provider management is unavailable (no state location)".to_string(),
             );
             return;
+        };
+        let (api_key_env, credential) = match auth {
+            ai::AuthMethod::Stored => (
+                String::new(),
+                crate::manage::generate_credential_id(&ai_path, &state_path, &name),
+            ),
+            ai::AuthMethod::Env => (form.api_key_env.trim().to_string(), String::new()),
+            ai::AuthMethod::None => (String::new(), String::new()),
+        };
+        let provider = ai::Provider {
+            name: name.clone(),
+            base_url,
+            model,
+            api_key_env,
+            auth,
+            credential,
         };
         use crate::manage::{AddDefinition, ManageFailure};
         let outcome = crate::manage::add_provider(&ai_path, &state_path, &provider);
@@ -2458,6 +2801,16 @@ impl Model {
             self.ai.selection_block = None;
         }
         self.ai_apply_provider();
+        // A new Stored provider has no credential
+        // yet by construction: the provider-driven
+        // prompt (A6g completion) opens the masked
+        // key entry immediately — no shortcut key,
+        // no TOML edit. Model discovery waits for
+        // the key (it runs when the key stores).
+        if auth == ai::AuthMethod::Stored && self.ai_maybe_prompt_credential(self.ai.active_provider)
+        {
+            return;
+        }
         self.ai.dropdown = Some(AiDropdown {
             filter: String::new(),
             selected: self.ai.active_provider,
@@ -2497,10 +2850,10 @@ impl Model {
             );
             return;
         };
-        let name = form.fields[0].trim().to_string();
-        let base_url = form.fields[1].trim().trim_end_matches('/').to_string();
-        let api_key_env = form.fields[2].trim().to_string();
-        let model = form.fields[3].trim().to_string();
+        let name = form.name.trim().to_string();
+        let base_url = form.base_url.trim().trim_end_matches('/').to_string();
+        let api_key_env = form.api_key_env.trim().to_string();
+        let model = form.model.trim().to_string();
         let mut edit = crate::manage::ProviderEdit::default();
         if name != current.name {
             edit.new_name = Some(name.clone());
@@ -2508,11 +2861,54 @@ impl Model {
         if base_url != current.base_url {
             edit.base_url = Some(base_url);
         }
-        if api_key_env != current.api_key_env {
-            edit.api_key_env = Some(api_key_env);
-        }
         if model != current.model {
             edit.model = Some(model);
+        }
+        // The method change (A6g completion): an
+        // explicit form choice, never a derivation
+        // and never silent. To Stored mints an
+        // internal credential id when the definition
+        // carries none (an existing reference — a
+        // hand-written one included — is kept); away
+        // from Stored clears the reference and
+        // deletes NOTHING from the store (the old
+        // credential is reported by the usual fate
+        // paths if it ends up orphaned). The env
+        // NAME rides along whenever the form's
+        // method is Env and it changed.
+        let became_stored = form.auth == ai::AuthMethod::Stored && current.auth != form.auth;
+        if form.auth != current.auth {
+            edit.auth = Some(form.auth.as_str().to_string());
+            match form.auth {
+                ai::AuthMethod::Stored => {
+                    if current.credential.is_empty() {
+                        let Some((ai_path, state_path)) = self.manage_paths() else {
+                            self.ai_form_fail(
+                                form,
+                                "provider management is unavailable (no state location)"
+                                    .to_string(),
+                            );
+                            return;
+                        };
+                        edit.credential = Some(crate::manage::generate_credential_id(
+                            &ai_path,
+                            &state_path,
+                            &name,
+                        ));
+                    }
+                }
+                ai::AuthMethod::Env => {
+                    edit.credential = Some(String::new());
+                    if api_key_env != current.api_key_env {
+                        edit.api_key_env = Some(api_key_env);
+                    }
+                }
+                ai::AuthMethod::None => {
+                    edit.credential = Some(String::new());
+                }
+            }
+        } else if form.auth == ai::AuthMethod::Env && api_key_env != current.api_key_env {
+            edit.api_key_env = Some(api_key_env);
         }
         if edit == crate::manage::ProviderEdit::default() {
             self.ai_notice(format!("{original}: nothing changed"));
@@ -2596,7 +2992,7 @@ impl Model {
         // panel's voice.
         if outcome.facts.origin_rebind_required {
             self.ai_notice(format!(
-                "{name}'s endpoint changed — its stored credential stays bound to the old endpoint and will be refused until the key is stored again (Ctrl+P, then Ctrl+K)"
+                "{name}'s endpoint changed — its stored credential stays bound to the old endpoint and will be refused until the key is stored again (Ctrl+P, Ctrl+E, then the edit form's Replace-key row)"
             ));
         }
         if outcome.facts.shadowed {
@@ -2624,31 +3020,55 @@ impl Model {
         }
         self.ai_reload_state();
         self.ai_reresolve();
+        // Landing after an edit (A6g completion):
+        // a conversion to Stored with no credential
+        // yet opens the masked key entry at once;
+        // an edit of the ACTIVE provider re-runs
+        // the selection check (its credential may
+        // have become absent — e.g. a re-pointed
+        // endpoint is NOT that case: it reports as
+        // an origin mismatch and never prompts).
+        if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
+            if became_stored || idx == self.ai.active_provider {
+                self.ai_maybe_prompt_credential(idx);
+            }
+        }
     }
 
     /// Open the provider form in edit mode for a
     /// provider (A6g step 4), prefilled with its
-    /// current definition.
+    /// current definition (A6g completion: the
+    /// preset row is derived from its endpoint,
+    /// the Auth row from its method, and the focus
+    /// starts on the Name row, as before).
     fn ai_open_edit_form(&mut self, idx: usize) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
         };
         self.ai.dropdown = None;
         let cursor = provider.name.chars().count();
-        self.ai.form = Some(ProviderForm {
-            fields: [
-                provider.name.clone(),
-                provider.base_url.clone(),
-                provider.api_key_env.clone(),
-                provider.model.clone(),
-            ],
+        let mut form = ProviderForm {
+            preset: preset_index_for(&provider.base_url),
+            name: provider.name.clone(),
+            base_url: provider.base_url.clone(),
+            auth: provider.auth,
+            api_key_env: provider.api_key_env.clone(),
+            model: provider.model.clone(),
             field: 0,
             cursor,
             error: None,
             mode: FormMode::Edit {
                 original: provider.name.clone(),
             },
-        });
+            key_delete_armed: false,
+        };
+        // Focus starts on Name (the second row).
+        form.field = form
+            .visible_fields()
+            .iter()
+            .position(|f| *f == FormField::Name)
+            .unwrap_or(0);
+        self.ai.form = Some(form);
     }
 
     /// The provider an operation key in the
@@ -2669,22 +3089,59 @@ impl Model {
         }
     }
 
-    /// Open the stored-credential form for a
-    /// provider (A6g step 3): only a `stored`
-    /// provider has a credential to manage — for
-    /// any other the key press is answered with a
-    /// notice saying so, in the panel.
+    /// Ctrl+K (A6g step 3, reshaped by the A6g
+    /// completion): on a `stored` provider it opens
+    /// the credential form, as before — an optional
+    /// shortcut, never a required step. On an Env
+    /// or None provider it is the CONVERSION path:
+    /// the provider's edit form opens with Auth
+    /// preselected to Stored (an explicit user
+    /// choice, never a silent migration); confirming
+    /// the edit lands the method change through the
+    /// management layer and chains to the key entry.
     fn ai_open_credential_form(&mut self, idx: usize) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
         };
-        if provider.auth != ai::AuthMethod::Stored || provider.credential.is_empty() {
+        if provider.auth != ai::AuthMethod::Stored {
+            let name = provider.name.clone();
+            self.ai_open_edit_form(idx);
+            if let Some(f) = &mut self.ai.form {
+                f.auth = ai::AuthMethod::Stored;
+                // Land the focus on the Auth row so
+                // the preselection is what the user
+                // sees first.
+                let fields = f.visible_fields();
+                if let Some(pos) = fields.iter().position(|x| *x == FormField::Auth) {
+                    f.field = pos;
+                }
+                f.cursor = 0;
+            }
             self.ai_notice(format!(
-                "{} does not use a stored credential — there is no credential to manage",
+                "{name}: converting to stored authentication — confirm the edit, then enter the key"
+            ));
+            return;
+        }
+        if provider.credential.is_empty() {
+            self.ai_notice(format!(
+                "{} uses stored authentication but names no credential — its definition is invalid",
                 provider.name
             ));
             return;
         }
+        self.ai_open_credential_form_inner(idx, false);
+    }
+
+    /// Open the masked credential form for a stored
+    /// provider (shared by Ctrl+K, the edit form's
+    /// key rows, and the provider-driven prompt).
+    /// `setup_flow` marks the provider-driven opens:
+    /// a successful store then runs model discovery
+    /// and reopens the switcher on the models.
+    fn ai_open_credential_form_inner(&mut self, idx: usize, setup_flow: bool) {
+        let Some(provider) = self.ai.providers.get(idx).cloned() else {
+            return;
+        };
         self.ai.dropdown = None;
         self.ai.credential_form = Some(CredentialForm {
             provider: provider.name.clone(),
@@ -2693,7 +3150,140 @@ impl Model {
             cursor: 0,
             consent_prompt: false,
             error: None,
+            setup_flow,
         });
+    }
+
+    /// The provider-driven credential check (A6g
+    /// completion, the core of the approved
+    /// changes): run when a provider is SELECTED —
+    /// a dropdown switch, an add/edit landing, or
+    /// the panel opening on it. A Stored provider
+    /// whose credential is genuinely ABSENT opens
+    /// the masked key entry automatically. Every
+    /// other failure class is reported as itself
+    /// and NEVER prompts for a key: the store being
+    /// unavailable/denied/cancelled/damaged, an
+    /// origin mismatch (the credential exists and
+    /// is withheld — nothing is transmitted), and
+    /// an insecure destination. An Env provider
+    /// whose variable is missing is OFFERED
+    /// conversion to Stored (the Ctrl+K path in
+    /// the switcher — an explicit choice, never
+    /// silent). A None provider never prompts.
+    /// Returns true when the credential form opened.
+    fn ai_maybe_prompt_credential(&mut self, idx: usize) -> bool {
+        if self.ai.form.is_some() || self.ai.credential_form.is_some() {
+            return false;
+        }
+        let Some(provider) = self.ai.providers.get(idx).cloned() else {
+            return false;
+        };
+        let store = self.ai.session.credential_store().map(|s| s.as_ref());
+        match provider.auth {
+            ai::AuthMethod::Stored => {
+                if provider.credential.is_empty() {
+                    return false;
+                }
+                use ai::KeyResolution;
+                match ai::resolve_provider_key_live(&provider, store) {
+                    KeyResolution::Key(_) | KeyResolution::NoKey => false,
+                    KeyResolution::CredentialAbsent => {
+                        self.ai_open_credential_form_inner(idx, true);
+                        true
+                    }
+                    KeyResolution::StoreUnavailable => {
+                        self.ai_notice(format!(
+                            "{}: the credential store isn't available, so its stored key can't be read — check the [gevcard] storage policy in ai.toml; no key was requested",
+                            provider.name
+                        ));
+                        false
+                    }
+                    KeyResolution::StoreDenied => {
+                        self.ai_notice(format!(
+                            "{}: the credential store refused access to its stored key — no key was requested",
+                            provider.name
+                        ));
+                        false
+                    }
+                    KeyResolution::StoreCancelled => {
+                        self.ai_notice(format!(
+                            "{}: credential store access was cancelled — no key was requested",
+                            provider.name
+                        ));
+                        false
+                    }
+                    KeyResolution::StoreIntegrity => {
+                        self.ai_notice(format!(
+                            "{}: the stored credential's data is damaged or untrustworthy, so nothing was sent — no key was requested",
+                            provider.name
+                        ));
+                        false
+                    }
+                    KeyResolution::OriginMismatch => {
+                        self.ai_notice(format!(
+                            "{} now points at {}, but its stored credential was bound to a different endpoint — it will not be sent there, and no key was requested; store the key again from the provider's edit form to bind it to this endpoint",
+                            provider.name, provider.base_url
+                        ));
+                        false
+                    }
+                    KeyResolution::InsecureDestination => {
+                        self.ai_notice(format!(
+                            "{} uses plain HTTP ({}), and a stored credential is only ever sent over HTTPS (loopback HTTP is fine) — no key was requested",
+                            provider.name, provider.base_url
+                        ));
+                        false
+                    }
+                    KeyResolution::Missing => false,
+                }
+            }
+            ai::AuthMethod::Env => {
+                if ai::resolve_provider_key_live(&provider, store) == ai::KeyResolution::Missing {
+                    self.ai_notice(format!(
+                        "{}: {} is not set — to switch this provider to a stored key instead, press Ctrl+P, select {}, and press Ctrl+K (an explicit conversion; nothing changes until you confirm the edit)",
+                        provider.name, provider.api_key_env, provider.name
+                    ));
+                }
+                false
+            }
+            ai::AuthMethod::None => false,
+        }
+    }
+
+    /// After a credential stores successfully
+    /// (A6g completion): model discovery runs
+    /// automatically for that provider — the
+    /// `/models` fetch only, never a chat request
+    /// and never the billable connection test. A
+    /// stale cached list is dropped first, so the
+    /// discovery uses the just-stored key. In
+    /// setup flow the switcher reopens on the
+    /// provider, its models loading, so the next
+    /// step is picking one; if discovery fails the
+    /// switcher's current-model row and the form's
+    /// Model field remain the manual path — the
+    /// flow never dead-ends on discovery.
+    fn ai_after_credential_stored(&mut self, provider_name: &str, setup_flow: bool) {
+        self.ai
+            .models_cache
+            .retain(|(n, _)| n != provider_name);
+        if self.ai.models_for.as_deref() == Some(provider_name) {
+            self.ai.models_for = None;
+            self.ai.models_rx = None;
+        }
+        let Some(idx) = self.ai.providers.iter().position(|p| p.name == provider_name) else {
+            return;
+        };
+        if idx != self.ai.active_provider {
+            return;
+        }
+        self.ai_fetch_models();
+        if setup_flow {
+            self.ai.dropdown = Some(AiDropdown {
+                filter: String::new(),
+                selected: idx,
+            });
+        }
     }
 
     /// Keys while the stored-credential form is
@@ -2725,7 +3315,24 @@ impl Model {
             return false;
         }
         match key.code {
-            KeyCode::Esc => self.ai.credential_form = None,
+            KeyCode::Esc => {
+                // Cancelling the provider-driven
+                // prompt (A6g completion): the
+                // provider stays configured and
+                // selected, unauthenticated — and
+                // selecting it again reopens this
+                // prompt. (An explicit key-management
+                // open cancels silently, as before:
+                // a key may well already be stored.)
+                if let Some(form) = self.ai.credential_form.take() {
+                    if form.setup_flow {
+                        self.ai_notice(format!(
+                            "{}: no key stored — it stays configured but unauthenticated; select it again to enter a key",
+                            form.provider
+                        ));
+                    }
+                }
+            }
             KeyCode::Enter => self.ai_credential_save(false),
             KeyCode::Char('d' | 'D') if ctrl => self.ai_credential_delete(),
             KeyCode::Backspace => {
@@ -2893,6 +3500,9 @@ impl Model {
                     "credential {} for {} {how} in {backend}",
                     form.credential, form.provider
                 ));
+                // Discovery follows storage
+                // automatically (A6g completion).
+                self.ai_after_credential_stored(&form.provider, form.setup_flow);
             }
             Ok(SetupOutcome::Partial {
                 report,
@@ -2908,6 +3518,7 @@ impl Model {
                     "credential {} for {} was stored in {backend}, but the storage pointer could not be saved: {pointer_failure} — the credential may not be found until the [gevcard] policy in ai.toml is repaired",
                     form.credential, form.provider
                 ));
+                self.ai_after_credential_stored(&form.provider, form.setup_flow);
             }
             Ok(SetupOutcome::Refused(SetupRefusal::PlaintextNotApproved)) => {
                 // The one refusal that is a question,
@@ -2933,85 +3544,79 @@ impl Model {
         }
     }
 
-    /// Delete the credential the form acts on,
-    /// through the management layer's deletion
-    /// wrapper (A6g step 3): the store's own
-    /// outcome classes are reported as they come,
-    /// and a still-referenced refusal names the
-    /// providers that keep the credential alive.
-    fn ai_credential_delete(&mut self) {
-        let Some(form) = self.ai.credential_form.take() else {
-            return;
-        };
-        let fail = |form: CredentialForm, msg: String, m: &mut Model| {
-            m.ai.credential_form = Some(CredentialForm {
-                error: Some(msg),
-                ..form
-            });
-        };
+    /// Delete a stored credential through the
+    /// management layer's deletion wrapper (A6g
+    /// step 3), shared by the credential form's
+    /// Ctrl+D and the edit form's Delete-key row
+    /// (A6g completion — one implementation, two
+    /// surfaces). `Ok` carries the notice for a
+    /// landed deletion (the store's own outcome
+    /// classes reported as they came); `Err`
+    /// carries the refusal wording (a
+    /// still-referenced refusal names the providers
+    /// that keep the credential alive).
+    fn ai_delete_credential(
+        &mut self,
+        provider_name: &str,
+        credential: &str,
+    ) -> Result<String, String> {
         let Some((ai_path, state_path)) = self.manage_paths() else {
-            fail(
-                form,
+            return Err(
                 "no config location is available — the credential cannot be deleted"
                     .to_string(),
-                self,
             );
-            return;
         };
         use crate::manage::CredentialDeleteOutcome;
         match crate::manage::delete_stored_credential(
             &ai_path,
             &state_path,
-            &form.credential,
-            &form.provider,
+            credential,
+            provider_name,
         ) {
-            Ok(CredentialDeleteOutcome::Deleted(ai::StoreDeleteOutcome::Deleted)) => {
-                self.ai_notice(format!(
-                    "the stored credential {} was deleted — {} now has no key in the store",
-                    form.credential, form.provider
-                ));
-            }
+            Ok(CredentialDeleteOutcome::Deleted(ai::StoreDeleteOutcome::Deleted)) => Ok(format!(
+                "the stored credential {credential} was deleted — {provider_name} now has no key in the store"
+            )),
             Ok(CredentialDeleteOutcome::Deleted(ai::StoreDeleteOutcome::AlreadyAbsent)) => {
-                self.ai_notice(format!(
-                    "the stored credential {} was already absent — nothing to delete",
-                    form.credential
-                ));
+                Ok(format!(
+                    "the stored credential {credential} was already absent — nothing to delete"
+                ))
             }
             Ok(CredentialDeleteOutcome::Deleted(
                 ai::StoreDeleteOutcome::DeletedUnconfirmed,
-            )) => {
-                self.ai_notice(format!(
-                    "the stored credential {} was deleted — the deletion could not be confirmed",
-                    form.credential
-                ));
-            }
-            Ok(CredentialDeleteOutcome::StillReferenced { by }) => {
-                fail(
-                    form,
-                    format!(
-                        "the credential is still referenced by {} — it was not deleted",
-                        by.join(", ")
-                    ),
-                    self,
-                );
-            }
-            Ok(CredentialDeleteOutcome::NoStoreInstalled) => {
-                fail(
-                    form,
-                    "no credential store is in force under the current [gevcard] policy — nothing to delete"
-                        .to_string(),
-                    self,
-                );
-            }
+            )) => Ok(format!(
+                "the stored credential {credential} was deleted — the deletion could not be confirmed"
+            )),
+            Ok(CredentialDeleteOutcome::StillReferenced { by }) => Err(format!(
+                "the credential is still referenced by {} — it was not deleted",
+                by.join(", ")
+            )),
+            Ok(CredentialDeleteOutcome::NoStoreInstalled) => Err(
+                "no credential store is in force under the current [gevcard] policy — nothing to delete"
+                    .to_string(),
+            ),
             Ok(CredentialDeleteOutcome::StoreFailed(msg)) => {
-                fail(form, format!("the credential could not be deleted: {msg}"), self);
+                Err(format!("the credential could not be deleted: {msg}"))
             }
-            Err(failure) => {
-                fail(
-                    form,
-                    format!("the credential could not be deleted: {failure}"),
-                    self,
-                );
+            Err(failure) => Err(format!("the credential could not be deleted: {failure}")),
+        }
+    }
+
+    /// Delete the credential the form acts on
+    /// (A6g step 3): the shared helper's outcome,
+    /// mapped to this form's shapes — a landed
+    /// deletion closes the form with its notice; a
+    /// refusal reopens it with the error.
+    fn ai_credential_delete(&mut self) {
+        let Some(form) = self.ai.credential_form.take() else {
+            return;
+        };
+        match self.ai_delete_credential(&form.provider.clone(), &form.credential.clone()) {
+            Ok(notice) => self.ai_notice(notice),
+            Err(msg) => {
+                self.ai.credential_form = Some(CredentialForm {
+                    error: Some(msg),
+                    ..form
+                });
             }
         }
     }
@@ -3864,13 +4469,6 @@ impl Model {
             .fg(ui.accent)
             .add_modifier(Modifier::BOLD);
         let muted = Style::default().fg(Color::DarkGray);
-        const LABELS: [&str; 4] = ["Name", "Base URL", "API key env", "Model"];
-        const HINTS: [&str; 4] = [
-            "e.g. Ollama (local)",
-            "e.g. http://localhost:11434/v1",
-            "the env var NAME — never the key itself",
-            "optional — or pick later with Ctrl+P",
-        ];
         let title = match &form.mode {
             FormMode::Add => " add provider".to_string(),
             FormMode::Edit { original } => format!(" edit provider — {original}"),
@@ -3878,15 +4476,89 @@ impl Model {
         let mut lines: Vec<Line<'static>> =
             vec![Line::from(Span::styled(title, accent))];
         let mut cursor = (inner.x, inner.y);
-        for (i, label) in LABELS.iter().enumerate() {
-            let value = &form.fields[i];
+        // The visible rows (A6g completion): each
+        // row's label, shown value (or its hint when
+        // empty), and whether it takes text.
+        let rows: Vec<(&str, String, Option<&str>)> = form
+            .visible_fields()
+            .iter()
+            .map(|field| match field {
+                FormField::Preset => (
+                    "Preset",
+                    PROVIDER_PRESETS[form.preset].0.to_string(),
+                    Some("←/→ choose — fills name + endpoint"),
+                ),
+                FormField::Name => (
+                    "Name",
+                    form.name.clone(),
+                    Some("e.g. Ollama (local)"),
+                ),
+                FormField::BaseUrl => (
+                    "Base URL",
+                    form.base_url.clone(),
+                    Some("e.g. http://localhost:11434/v1"),
+                ),
+                FormField::Auth => (
+                    "Auth",
+                    match form.auth {
+                        ai::AuthMethod::Stored => "stored".to_string(),
+                        ai::AuthMethod::Env => "env".to_string(),
+                        ai::AuthMethod::None => "none".to_string(),
+                    },
+                    Some(match form.auth {
+                        ai::AuthMethod::Stored => {
+                            "←/→ change — the key is asked for after saving and kept in the credential store"
+                        }
+                        ai::AuthMethod::Env => {
+                            "←/→ change — the key stays in your shell, named by the next field"
+                        }
+                        ai::AuthMethod::None => "←/→ change — no key is sent",
+                    }),
+                ),
+                FormField::Env => (
+                    "API key env",
+                    form.api_key_env.clone(),
+                    Some("the env var NAME — never the key itself"),
+                ),
+                FormField::Model => (
+                    "Model",
+                    form.model.clone(),
+                    Some("optional — or pick from the discovered list after setup"),
+                ),
+                FormField::ReplaceKey => (
+                    "Stored key",
+                    "Enter — replace the stored key".to_string(),
+                    None,
+                ),
+                FormField::DeleteKey => (
+                    "Stored key",
+                    if form.key_delete_armed {
+                        "Enter again — really delete the stored key".to_string()
+                    } else {
+                        "Enter — delete the stored key".to_string()
+                    },
+                    None,
+                ),
+            })
+            .collect();
+        for (i, (label, value, hint)) in rows.iter().enumerate() {
             let active = i == form.field;
             let label_style = if active { accent } else { muted };
             let mut spans = vec![Span::styled(format!(" {label:<12}: "), label_style)];
             if value.is_empty() {
-                spans.push(Span::styled(HINTS[i].to_string(), muted));
+                spans.push(Span::styled(hint.unwrap_or("").to_string(), muted));
             } else {
                 spans.push(Span::raw(value.clone()));
+                if active {
+                    if let Some(hint) = hint {
+                        if matches!(
+                            form.current_field(),
+                            FormField::Preset | FormField::Auth
+                        ) {
+                            spans.push(Span::styled(format!("  ({hint})"), muted));
+                        }
+                    }
+                }
             }
             if active {
                 let before: usize = value
@@ -3903,7 +4575,7 @@ impl Model {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            " Tab next field · Enter confirm · Esc cancel — only the env var NAME is stored; the key stays in your shell",
+            " Tab next field · ←/→ change a choice · Enter confirm · Esc cancel — stored is the default: after saving, the key itself is asked for (masked) and never written to a config file",
             muted,
         )));
         if let Some(error) = &form.error {
