@@ -659,6 +659,9 @@ fn blocked_reason(name: &str, aftermath: &EffectiveAftermath) -> String {
         EffectiveAftermath::DefaultRestored => format!(
             "provider \"{name}\" was removed and the built-in default provider now stands in; sends stay blocked until a provider is explicitly selected"
         ),
+        EffectiveAftermath::NameVacated => format!(
+            "provider \"{name}\" was removed and nothing stands under its name; sends stay blocked until a provider is explicitly selected"
+        ),
         _ => format!(
             "provider \"{name}\" was removed; sends to that name stay blocked until a provider is explicitly selected"
         ),
@@ -2814,19 +2817,27 @@ fn remove_from_state(
         let selector_named = file.preferred.as_deref() == Some(name);
         let selector_owed =
             selector_named && aftermath != EffectiveAftermath::NoEffectiveChange;
-        // The requirement-4 block (A6f-3): a
-        // promotion or a default restoration
+        // The requirement-4 block (A6f-3,
+        // extended at A6g step 1): a promotion, a
+        // default restoration, OR a vacated name
         // under a name that was the selected
         // provider (the state pick, or the
         // ai.toml selector) blocks the name until
-        // an explicit selection. It rides this
+        // an explicit selection. The NameVacated
+        // extension is the same rule's completion:
+        // removing the selected provider must not
+        // implicitly authorize transmission to
+        // whatever the fallthrough would hand the
+        // session instead. It rides this
         // transaction, with the cleanup it
         // belongs to. A stale block on the name
         // (from an earlier removal) is replaced,
         // never duplicated.
         let selection_blocked = matches!(
             aftermath,
-            EffectiveAftermath::Promoted { .. } | EffectiveAftermath::DefaultRestored
+            EffectiveAftermath::Promoted { .. }
+                | EffectiveAftermath::DefaultRestored
+                | EffectiveAftermath::NameVacated
         ) && (pick_cleared || selector_named);
         let mut blocked: Vec<BlockedSelection> = fresh
             .ai
@@ -2963,7 +2974,9 @@ fn removal_cleanup_in_state(
         let overrides_dropped = fresh.ai.models.iter().any(|(n, _)| n == name);
         let block_owed = matches!(
             aftermath,
-            EffectiveAftermath::Promoted { .. } | EffectiveAftermath::DefaultRestored
+            EffectiveAftermath::Promoted { .. }
+                | EffectiveAftermath::DefaultRestored
+                | EffectiveAftermath::NameVacated
         ) && (pick_cleared || selector_named_it);
         let mut blocked: Vec<BlockedSelection> = fresh
             .ai
@@ -3336,7 +3349,9 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
             let block_exists = state_now.ai.blocked.iter().any(|b| b.name == name);
             let blockable = matches!(
                 aftermath_now,
-                EffectiveAftermath::Promoted { .. } | EffectiveAftermath::DefaultRestored
+                EffectiveAftermath::Promoted { .. }
+                    | EffectiveAftermath::DefaultRestored
+                    | EffectiveAftermath::NameVacated
             );
             let cleanup_owed = state_now.ai.provider.as_deref() == Some(name)
                 || state_now.ai.models.iter().any(|(n, _)| n == name)
@@ -4884,6 +4899,91 @@ mod tests {
         let state = state::load_from_path(&state_path);
         assert!(state.ai.blocked.is_empty());
         assert_eq!(state.ai.provider.as_deref(), Some("A"), "the pick is untouched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_remove_state_namevacated_selected_blocks() {
+        // A6g carried requirement 2, state home:
+        // the removed fallback was the pick; other
+        // definitions remain standing (the file's
+        // "Existing", the fallback "Stays"), so the
+        // aftermath is NameVacated — and the block
+        // is set all the same (A6f-3 set it only
+        // for Promoted / DefaultRestored). The
+        // removal must not implicitly authorize
+        // transmission to whatever stands instead.
+        let dir = test_dir("remove-state-namevacated-block");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "ai_provider = \"Gone\"\n{}{}",
+            fallback_block("Gone", "https://gone.test/v1"),
+            fallback_block("Stays", "https://stays.test/v1")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let outcome = remove_provider(&ai, &state_path, "Gone", None);
+        assert!(matches!(
+            outcome.definition,
+            RemoveDefinition::Removed { home: Home::State, .. }
+        ));
+        assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
+        assert!(outcome.selection_blocked, "the vacated selected name blocks");
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.blocked.len(), 1);
+        assert_eq!(state.ai.blocked[0].name, "Gone");
+        assert!(
+            state.ai.blocked[0].reason.contains("nothing stands under its name"),
+            "the reason states the vacated shape: {}",
+            state.ai.blocked[0].reason
+        );
+        // The pick was cleared by the removal, so
+        // the send path reaches the fallthrough —
+        // and the guard stops it there rather than
+        // handing the session to "Existing".
+        let cfg = send_path_cfg(&ai, &state_path, None);
+        assert!(
+            cfg.selection_block.is_some(),
+            "the fallthrough refuses while the block stands"
+        );
+        // An explicit selection of a standing
+        // provider resolves normally (the block is
+        // name-scoped).
+        let cfg = send_path_cfg(&ai, &state_path, Some("Stays"));
+        assert_eq!(cfg.provider_name, "Stays");
+        assert!(cfg.selection_block.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_remove_file_namevacated_selector_selected_blocks() {
+        // A6g carried requirement 2, file home:
+        // the ai.toml selector selects the removed
+        // provider; another file provider remains,
+        // so the aftermath is NameVacated. The
+        // selector is cleared and the block is set
+        // by the cleanup transaction.
+        let dir = test_dir("remove-file-namevacated-block");
+        let ai_text = "provider = \"Gone\"\n\n[[providers]]\nname = \"Gone\"\nbase_url = \"https://gone.test/v1\"\napi_key_env = \"GONE_KEY\"\nmodel = \"m1\"\n\n[[providers]]\nname = \"Stays\"\nbase_url = \"https://stays.test/v1\"\napi_key_env = \"STAYS_KEY\"\nmodel = \"m2\"\n";
+        let ai = write(&dir, "ai.toml", ai_text);
+        let state_path = write(&dir, "state.toml", "");
+        let outcome = remove_provider(&ai, &state_path, "Gone", None);
+        assert!(matches!(
+            outcome.definition,
+            RemoveDefinition::Removed { home: Home::AiToml, .. }
+        ));
+        assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
+        assert!(outcome.selector_cleared);
+        assert!(outcome.selection_blocked, "the vacated selected name blocks");
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.blocked.len(), 1);
+        assert_eq!(state.ai.blocked[0].name, "Gone");
+        // The fallthrough refuses; an explicit
+        // selection resolves.
+        let cfg = send_path_cfg(&ai, &state_path, None);
+        assert!(cfg.selection_block.is_some());
+        let cfg = send_path_cfg(&ai, &state_path, Some("Stays"));
+        assert_eq!(cfg.provider_name, "Stays");
+        assert!(cfg.selection_block.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 

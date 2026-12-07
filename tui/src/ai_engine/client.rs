@@ -711,11 +711,18 @@ impl AiProviders {
     /// listed provider, resolution still stops if
     /// the stand-in it would use IS the blocked
     /// name (the promoted twin standing first), or
-    /// is the built-in default standing alone while
-    /// a block names a provider no longer in the
-    /// list (the removed selection's name, whose
-    /// sends the default would otherwise silently
-    /// inherit). Auth rejections deliberately do
+    /// — A6g step 1 generalizes this from the
+    /// built-in default standing alone to ANY
+    /// stand-in — a block names a provider no
+    /// longer in the list: the removed selection's
+    /// name, whose sends no other provider (a
+    /// listed one, a state fallback, or the
+    /// default) may silently inherit. A block only
+    /// ever exists for a name that was the
+    /// selection when it was removed, so an
+    /// absent-named block in the fallthrough means
+    /// the walk fell through past the removed
+    /// selection. Auth rejections deliberately do
     /// NOT extend to the fallthrough — the A6d pin
     /// stands: with no explicit selection, a
     /// rejected provider's set resolves to the
@@ -764,14 +771,12 @@ impl AiProviders {
         {
             return blocked_config(block, &self.system_prompt_extra, self.context_policy);
         }
-        if provider == Provider::default_openrouter() && self.list.len() == 1 {
-            if let Some(block) = self
-                .selection_blocks
-                .iter()
-                .find(|b| self.provider_named(&b.provider_name).is_none())
-            {
-                return blocked_config(block, &self.system_prompt_extra, self.context_policy);
-            }
+        if let Some(block) = self
+            .selection_blocks
+            .iter()
+            .find(|b| self.provider_named(&b.provider_name).is_none())
+        {
+            return blocked_config(block, &self.system_prompt_extra, self.context_policy);
         }
         config_for(
             &provider,
@@ -4610,6 +4615,67 @@ name = "NoEndpoint"
         let cfg = p.resolve(Some("OpenRouter"), None);
         assert!(cfg.selection_block.is_none());
         assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn a6g_resolve_fallthrough_guard_covers_any_stand_in() {
+        // A6g step 1 (carried requirement 2): the
+        // fallthrough guard A6f-3 built for the
+        // built-in default standing alone now fires
+        // for ANY stand-in when a block names a
+        // provider no longer in the list — the
+        // removed selection's sends are inherited
+        // by nobody implicitly.
+        let gone_block = SelectionBlock {
+            provider_name: "Gone".to_string(),
+            reason: "provider \"Gone\" was removed and nothing stands under its name".to_string(),
+        };
+        // Stand-in: another listed provider.
+        let text = "[[providers]]\nname = \"Alpha\"\nbase_url = \"https://a.example/v1\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"https://b.example/v1\"\nmodel = \"b/1\"\n";
+        let mut p = AiProviders::from_toml_str(text);
+        p.selection_blocks = vec![gone_block.clone()];
+        let cfg = p.resolve(None, None);
+        assert_eq!(
+            cfg.selection_block.as_ref().map(|b| b.provider_name.as_str()),
+            Some("Gone"),
+            "the listed stand-in does not inherit the removed selection"
+        );
+        // Stand-in: a state fallback (a merged-in
+        // entry is a list entry like any other).
+        let file = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"https://a.example/v1\"\nmodel = \"a/1\"\n",
+        );
+        let fallback = Provider {
+            name: "Fallback".to_string(),
+            base_url: "https://f.example/v1".to_string(),
+            model: "f/1".to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
+        };
+        let mut p = file.merged_with_fallbacks(&[fallback]);
+        p.selection_blocks = vec![gone_block.clone()];
+        let cfg = p.resolve(None, None);
+        assert!(cfg.selection_block.is_some(), "the fallback stand-in is guarded too");
+        // The guard is name-scoped and selection
+        // beats it: explicitly selecting a listed
+        // provider resolves, block notwithstanding.
+        let cfg = p.resolve(Some("Fallback"), None);
+        assert_eq!(cfg.provider_name, "Fallback");
+        assert!(cfg.selection_block.is_none());
+        // A block naming a LISTED provider does
+        // not extend to a different stand-in: the
+        // walk's own stop and the stand-in stop
+        // (above, in the A6f-3 pin) are the only
+        // listed-name enforcements.
+        let mut p = AiProviders::from_toml_str(text);
+        p.selection_blocks = vec![SelectionBlock {
+            provider_name: "Beta".to_string(),
+            reason: "provider \"Beta\" was removed and a different definition now stands under its name".to_string(),
+        }];
+        let cfg = p.resolve(None, None);
+        assert_eq!(cfg.provider_name, "Alpha");
+        assert!(cfg.selection_block.is_none());
     }
 
     #[test]
