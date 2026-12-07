@@ -123,6 +123,18 @@ pub struct AiPanel {
     /// on a row focuses it, cycles a choice row, or
     /// triggers a key-action row (follow-up 3).
     pub(super) form_hits: Vec<(u16, FormField)>,
+    /// The chip's provider/model segment spans
+    /// from the last draw: (first column, one past
+    /// the last column) on the panel's title row —
+    /// a click on the provider segment opens the
+    /// provider dropdown, a click on the model
+    /// segment opens the model dropdown
+    /// (follow-up 4).
+    pub(super) chip_provider_span: Option<(u16, u16)>,
+    pub(super) chip_model_span: Option<(u16, u16)>,
+    /// The manual model-entry prompt, while open
+    /// (follow-up 4).
+    pub(super) model_entry: Option<ModelEntryForm>,
     /// Transcript line count / visible lines at the
     /// last draw — the scroll arithmetic's inputs.
     last_total: usize,
@@ -222,12 +234,31 @@ pub(super) struct PendingSelect {
     attempts: u32,
 }
 
-/// The provider/model switcher dropdown's state: a
-/// filter typed over the model list, and the selected
-/// row's index into the item list (see
-/// `Model::dropdown_items`).
+/// Which list the switcher dropdown is showing
+/// (follow-up 4, Jojo: "make add provider a drop
+/// down menu; make the model selection a separate
+/// drop down menu after it"): the switcher is
+/// THREE lists behind one widget — the provider
+/// list, the model list for the active provider,
+/// and the add-provider preset menu. Tab (or →)
+/// moves provider → model, Tab (or ←) moves back;
+/// the preset menu is reached from the provider
+/// list's "+ add provider…" row and Esc returns
+/// to the provider list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DropMode {
+    Providers,
+    Models,
+    Presets,
+}
+
+/// The switcher dropdown's state: which list it
+/// shows, a filter typed over the model list, and
+/// the selected row's index into the item list
+/// (see `Model::dropdown_items`).
 #[derive(Debug)]
 pub(super) struct AiDropdown {
+    pub(super) mode: DropMode,
     filter: String,
     selected: usize,
 }
@@ -237,7 +268,8 @@ pub(super) struct AiDropdown {
 pub(super) enum DropItem {
     /// A provider (index into `AiPanel::providers`).
     Provider(usize),
-    /// The "+ add provider…" row.
+    /// The "+ add provider…" row (provider list):
+    /// opens the preset menu.
     AddProvider,
     /// The "replace key" row (follow-up 3): shown
     /// only while the ACTIVE provider is a Stored
@@ -250,6 +282,31 @@ pub(super) enum DropItem {
     /// The current effective model, shown alone when
     /// the fetch failed.
     CurrentModel,
+    /// A preset in the add-provider menu
+    /// (follow-up 4): an index into
+    /// `PROVIDER_PRESETS`. Only presets that are
+    /// NOT already set up ever appear.
+    Preset(usize),
+    /// The preset menu's "Custom…" row: opens the
+    /// reduced custom add form.
+    CustomAdd,
+    /// The model list's "type a model name…" row
+    /// (follow-up 4): shown when discovery failed
+    /// or offered nothing — opens the single-field
+    /// manual model entry.
+    ManualModel,
+}
+
+/// The manual model-entry prompt's state
+/// (follow-up 4): one text field, opened from the
+/// model dropdown when discovery could not supply
+/// a list. Confirming saves the typed model
+/// through the same per-provider persistence a
+/// model pick uses.
+#[derive(Debug)]
+pub(super) struct ModelEntryForm {
+    text: String,
+    cursor: usize,
 }
 
 /// What the provider form is doing (A6g step 4):
@@ -263,51 +320,47 @@ pub(super) enum FormMode {
     Edit { original: String },
 }
 
-/// The provider form's presets (A6g completion):
-/// exactly two — OpenRouter (gev's built-in
-/// default, from the engine's default/template)
-/// and Custom. Every other provider (Moyu,
-/// DeepSeek, a local server, …) is something the
-/// user sets up themselves as a Custom provider
-/// with their own endpoint; there are
-/// deliberately no other presets. Choosing
-/// OpenRouter fills the Name and Base URL fields
-/// (both stay editable); Custom fills nothing.
+/// The provider presets (A6g completion,
+/// follow-up 4): exactly two entries — OpenRouter
+/// (gev's built-in default, from the engine's
+/// default/template) and Custom. Every other
+/// provider (Moyu, DeepSeek, a local server, …)
+/// is something the user sets up themselves as a
+/// Custom provider with their own endpoint;
+/// there are deliberately no other presets. The
+/// preset menu lists the real presets that are
+/// not already set up, plus Custom; picking a
+/// preset creates the provider at once (name +
+/// endpoint from the preset) and lands in the
+/// masked key entry — no form is shown.
 pub(super) const PROVIDER_PRESETS: [(&str, &str); 2] = [
     ("OpenRouter", "https://openrouter.ai/api/v1"),
     ("Custom", ""),
 ];
 
-/// The preset index a definition's endpoint
-/// matches, or Custom when it matches none.
-fn preset_index_for(base_url: &str) -> usize {
-    PROVIDER_PRESETS
-        .iter()
-        .position(|(_, url)| !url.is_empty() && *url == base_url)
-        .unwrap_or(PROVIDER_PRESETS.len() - 1)
-}
-
-/// One focusable row of the provider form (A6g
-/// completion). The visible set is dynamic: the
-/// env-name row exists only under Env auth, and
-/// the stored-key action rows only in an edit of
-/// a Stored provider.
+/// One focusable row of the provider form. The
+/// visible set is dynamic (follow-up 4): the
+/// add-Custom form shows Name → Base URL → Auth;
+/// a custom provider's edit adds the stored-key
+/// action rows under Stored; a PRESET provider's
+/// edit shows ONLY the key rows and Auth — its
+/// name and endpoint are the preset's and are
+/// not editable here. The env-name row exists
+/// only under Env auth. There is no Preset row
+/// (the preset is chosen in the preset menu) and
+/// no Model row anywhere (models live in the
+/// model dropdown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FormField {
-    Preset,
     Name,
     BaseUrl,
     Auth,
     Env,
-    Model,
     ReplaceKey,
     DeleteKey,
 }
 
-/// The provider form's state (A6g completion):
-/// Preset → Name → Base URL → Auth → (env-name,
-/// Env only) → Model, plus — in an edit whose
-/// Auth is Stored — the stored-key action rows.
+/// The provider form's state (follow-up 4 shape):
 /// Auth defaults to Stored; a Stored provider
 /// shows NO credential-id field (the management
 /// layer generates the id internally) and NO env
@@ -316,12 +369,15 @@ pub(super) enum FormField {
 /// afterwards in the masked credential form.
 #[derive(Debug)]
 pub(super) struct ProviderForm {
-    preset: usize,
     name: String,
     base_url: String,
     pub(super) auth: ai::AuthMethod,
     api_key_env: String,
-    model: String,
+    /// The edit target matches a preset (by name
+    /// or endpoint): the minimal view — key rows
+    /// + Auth only, and the confirm never touches
+    /// name/base_url/model.
+    preset_provider: bool,
     /// Index into `visible_fields()`.
     field: usize,
     pub(super) cursor: usize,
@@ -335,21 +391,45 @@ impl ProviderForm {
     /// The rows the form currently shows, in
     /// focus order.
     fn visible_fields(&self) -> Vec<FormField> {
-        let mut fields = vec![
-            FormField::Preset,
-            FormField::Name,
-            FormField::BaseUrl,
-            FormField::Auth,
-        ];
+        let stored_edit = matches!(self.mode, FormMode::Edit { .. })
+            && self.auth == ai::AuthMethod::Stored;
+        if self.preset_provider {
+            // The minimal preset edit (follow-up 4):
+            // API KEY rows first, then Auth — nothing
+            // else is shown because nothing else can
+            // be changed here.
+            let mut fields = Vec::new();
+            if stored_edit {
+                fields.push(FormField::ReplaceKey);
+                fields.push(FormField::DeleteKey);
+            }
+            fields.push(FormField::Auth);
+            if self.auth == ai::AuthMethod::Env {
+                fields.push(FormField::Env);
+            }
+            return fields;
+        }
+        let mut fields = vec![FormField::Name, FormField::BaseUrl, FormField::Auth];
         if self.auth == ai::AuthMethod::Env {
             fields.push(FormField::Env);
         }
-        fields.push(FormField::Model);
-        if matches!(self.mode, FormMode::Edit { .. }) && self.auth == ai::AuthMethod::Stored {
+        if stored_edit {
             fields.push(FormField::ReplaceKey);
             fields.push(FormField::DeleteKey);
         }
         fields
+    }
+
+    /// The last row that CONFIRMS the form when
+    /// Enter lands on it: the last non-key-action
+    /// row (Enter on a key row triggers the row
+    /// instead, as before).
+    fn confirm_field(&self) -> FormField {
+        self.visible_fields()
+            .into_iter()
+            .filter(|f| !matches!(f, FormField::ReplaceKey | FormField::DeleteKey))
+            .last()
+            .unwrap_or(FormField::Auth)
     }
 
     /// The focused row.
@@ -364,7 +444,6 @@ impl ProviderForm {
             FormField::Name => Some(&self.name),
             FormField::BaseUrl => Some(&self.base_url),
             FormField::Env => Some(&self.api_key_env),
-            FormField::Model => Some(&self.model),
             _ => None,
         }
     }
@@ -375,7 +454,6 @@ impl ProviderForm {
             FormField::Name => Some(&mut self.name),
             FormField::BaseUrl => Some(&mut self.base_url),
             FormField::Env => Some(&mut self.api_key_env),
-            FormField::Model => Some(&mut self.model),
             _ => None,
         }
     }
@@ -383,15 +461,30 @@ impl ProviderForm {
     /// Whether the form's values differ from the
     /// saved definition it edits (the key-action
     /// rows act on the SAVED definition, so they
-    /// refuse while an edit is unsaved).
+    /// refuse while an edit is unsaved). A preset
+    /// provider's name/endpoint are not the form's
+    /// business, so they never count as dirty.
     fn is_dirty(&self, current: &ai::Provider) -> bool {
-        self.name.trim() != current.name
-            || self.base_url.trim().trim_end_matches('/') != current.base_url
+        (!self.preset_provider
+            && (self.name.trim() != current.name
+                || self.base_url.trim().trim_end_matches('/') != current.base_url))
             || self.auth != current.auth
             || (self.auth == ai::AuthMethod::Env
                 && self.api_key_env.trim() != current.api_key_env)
-            || self.model.trim() != current.model
     }
+}
+
+/// Whether a definition IS a preset provider
+/// (follow-up 4): its name or its endpoint
+/// matches a real preset (the Custom entry,
+/// whose endpoint is empty, never matches).
+/// Preset providers get the preset menu's
+/// set-up check and the minimal edit view.
+fn provider_matches_preset(p: &ai::Provider) -> bool {
+    PROVIDER_PRESETS.iter().any(|(name, url)| {
+        !url.is_empty()
+            && (p.name == *name || p.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
+    })
 }
 
 /// The stored-credential form's state (A6g
@@ -2076,47 +2169,112 @@ impl Model {
         }
     }
 
-    /// The dropdown's selectable rows, in display
-    /// order: every provider, the add-provider row,
-    /// then the active provider's models that match
-    /// the filter (the filter never hides a provider).
-    /// A failed fetch contributes the current model as
-    /// the only model row; a pending one contributes
-    /// none.
-    pub(super) fn dropdown_items(&self) -> Vec<DropItem> {
-        let mut items: Vec<DropItem> = (0..self.ai.providers.len())
-            .map(DropItem::Provider)
+    /// The dropdown's current list (follow-up 4):
+    /// the provider list unless a dropdown is open
+    /// in another mode.
+    fn dropdown_mode(&self) -> DropMode {
+        self.ai
+            .dropdown
+            .as_ref()
+            .map(|d| d.mode)
+            .unwrap_or(DropMode::Providers)
+    }
+
+    /// Whether any provider is set up at all: the
+    /// model dropdown exists only then, and the
+    /// chip shows "-/-" for its model segment
+    /// while none is (follow-up 4).
+    fn has_provider(&self) -> bool {
+        !self.ai.providers.is_empty()
+    }
+
+    /// Whether a real preset (an index into
+    /// `PROVIDER_PRESETS` other than Custom) is
+    /// already set up (follow-up 4): a provider in
+    /// the effective list carries its name OR its
+    /// endpoint. A set-up preset never appears in
+    /// the preset menu — there is no menu path
+    /// that ends in "provider already exists".
+    fn preset_is_setup(&self, preset: usize) -> bool {
+        let Some((name, url)) = PROVIDER_PRESETS.get(preset) else {
+            return false;
+        };
+        if url.is_empty() {
+            return false;
+        }
+        self.ai.providers.iter().any(|p| {
+            p.name == *name || p.base_url.trim_end_matches('/') == url.trim_end_matches('/')
+        })
+    }
+
+    /// The preset menu's rows (follow-up 4): every
+    /// real preset that is NOT already set up,
+    /// then "Custom…" — always present, even when
+    /// every preset is set up.
+    fn preset_menu_items(&self) -> Vec<DropItem> {
+        let mut items: Vec<DropItem> = (0..PROVIDER_PRESETS.len())
+            .filter(|i| !PROVIDER_PRESETS[*i].1.is_empty() && !self.preset_is_setup(*i))
+            .map(DropItem::Preset)
             .collect();
-        items.push(DropItem::AddProvider);
-        // The replace-key row (follow-up 3): the
-        // active provider's key management,
-        // discoverable from the switcher itself —
-        // only a Stored active provider has a key
-        // to replace. It sits with the provider
-        // rows (before the models), and the model
-        // filter never applies to it, exactly as
-        // it never applies to the provider rows.
-        if let Some(active) = self.ai.providers.get(self.ai.active_provider) {
-            if active.auth == ai::AuthMethod::Stored && !active.credential.is_empty() {
-                items.push(DropItem::ReplaceKey);
-            }
-        }
-        if let Some(models) = self.ai_models_ok() {
-            let filter = self
-                .ai
-                .dropdown
-                .as_ref()
-                .map(|d| d.filter.to_lowercase())
-                .unwrap_or_default();
-            for (i, m) in models.iter().enumerate() {
-                if filter.is_empty() || m.id.to_lowercase().contains(&filter) {
-                    items.push(DropItem::Model(i));
-                }
-            }
-        } else if self.ai_models_err().is_some() {
-            items.push(DropItem::CurrentModel);
-        }
+        items.push(DropItem::CustomAdd);
         items
+    }
+
+    /// The dropdown's selectable rows for its
+    /// current mode (follow-up 4):
+    /// - Providers: every provider, the
+    ///   add-provider row, and the replace-key row
+    ///   (Stored active provider only, follow-up 3).
+    /// - Models: the active provider's models that
+    ///   match the filter; a failed fetch
+    ///   contributes the current model plus the
+    ///   manual-entry row; a pending one
+    ///   contributes none (the status line says
+    ///   "loading…").
+    /// - Presets: the preset menu (see
+    ///   `preset_menu_items`).
+    pub(super) fn dropdown_items(&self) -> Vec<DropItem> {
+        match self.dropdown_mode() {
+            DropMode::Providers => {
+                let mut items: Vec<DropItem> = (0..self.ai.providers.len())
+                    .map(DropItem::Provider)
+                    .collect();
+                items.push(DropItem::AddProvider);
+                if let Some(active) = self.ai.providers.get(self.ai.active_provider) {
+                    if active.auth == ai::AuthMethod::Stored && !active.credential.is_empty() {
+                        items.push(DropItem::ReplaceKey);
+                    }
+                }
+                items
+            }
+            DropMode::Models => {
+                if !self.has_provider() {
+                    return Vec::new();
+                }
+                let mut items = Vec::new();
+                if let Some(models) = self.ai_models_ok() {
+                    let filter = self
+                        .ai
+                        .dropdown
+                        .as_ref()
+                        .map(|d| d.filter.to_lowercase())
+                        .unwrap_or_default();
+                    for (i, m) in models.iter().enumerate() {
+                        if filter.is_empty() || m.id.to_lowercase().contains(&filter) {
+                            items.push(DropItem::Model(i));
+                        }
+                    }
+                    if models.is_empty() {
+                        items.push(DropItem::ManualModel);
+                    }
+                } else if self.ai_models_err().is_some() {
+                    items.push(DropItem::CurrentModel);
+                    items.push(DropItem::ManualModel);
+                }
+                items
+            }
+            DropMode::Presets => self.preset_menu_items(),
+        }
     }
 
     /// Keep the dropdown's selection inside its item
@@ -2133,12 +2291,92 @@ impl Model {
         }
     }
 
-    /// Open or close the switcher dropdown (the panel
-    /// chip's click and Ctrl+P both land here). While a
-    /// request streams, switching is disabled — the
-    /// status line says why.
+    /// Open the switcher on a given list, or switch
+    /// the open switcher to it (follow-up 4). The
+    /// selection lands on the list's natural first
+    /// row: the active provider, the current model,
+    /// the first menu entry. Opening the model list
+    /// kicks off discovery for the active provider.
+    fn ai_open_dropdown(&mut self, mode: DropMode) {
+        let selected = match mode {
+            DropMode::Providers => self.ai.active_provider,
+            DropMode::Models => {
+                let items = self.model_items_for_open();
+                items
+                    .iter()
+                    .position(|i| matches!(i, DropItem::Model(_) | DropItem::CurrentModel))
+                    .unwrap_or(0)
+            }
+            DropMode::Presets => 0,
+        };
+        self.ai.dropdown = Some(AiDropdown {
+            mode,
+            filter: String::new(),
+            selected,
+        });
+        if mode == DropMode::Models {
+            self.ai_fetch_models();
+            // The fetch may have been cached already;
+            // recompute the landing row against the
+            // real item list.
+            let items = self.dropdown_items();
+            if let Some(d) = &mut self.ai.dropdown {
+                d.selected = items
+                    .iter()
+                    .position(|i| matches!(i, DropItem::Model(_) | DropItem::CurrentModel))
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    /// The model list's items as they would be with
+    /// the dropdown in Models mode (the landing-row
+    /// computation in `ai_open_dropdown`).
+    fn model_items_for_open(&self) -> Vec<DropItem> {
+        if !self.has_provider() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        if let Some(models) = self.ai_models_ok() {
+            for i in 0..models.len() {
+                items.push(DropItem::Model(i));
+            }
+            if models.is_empty() {
+                items.push(DropItem::ManualModel);
+            }
+        } else if self.ai_models_err().is_some() {
+            items.push(DropItem::CurrentModel);
+            items.push(DropItem::ManualModel);
+        }
+        items
+    }
+
+    /// Move the open switcher to another list
+    /// (follow-up 4: Tab/→ and Tab/← in the
+    /// dropdown). The model list refuses to open
+    /// while no provider is set up — it says so
+    /// instead of opening an empty list. Switching
+    /// lists never lifts a selection block: only
+    /// an explicit provider selection does.
+    fn ai_switch_dropdown_mode(&mut self, mode: DropMode) {
+        if mode == DropMode::Models && !self.has_provider() {
+            self.ai_notice(
+                "no provider is set up yet — add one first (the + add provider… row)"
+                    .to_string(),
+            );
+            return;
+        }
+        self.ai_open_dropdown(mode);
+    }
+
+    /// Open or close the PROVIDER dropdown (the
+    /// panel chip's provider segment and Ctrl+P
+    /// both land here; follow-up 4 split the
+    /// switcher — the model list has its own
+    /// toggle). While a request streams, switching
+    /// is disabled — the status line says why.
     pub(super) fn ai_toggle_dropdown(&mut self) {
-        if self.ai.form.is_some() || self.ai.credential_form.is_some() {
+        if self.ai.form.is_some() || self.ai.credential_form.is_some() || self.ai.model_entry.is_some() {
             return;
         }
         if self.ai.dropdown.is_some() {
@@ -2152,11 +2390,37 @@ impl Model {
             );
             return;
         }
-        self.ai.dropdown = Some(AiDropdown {
-            filter: String::new(),
-            selected: self.ai.active_provider,
-        });
-        self.ai_fetch_models();
+        self.ai_open_dropdown(DropMode::Providers);
+    }
+
+    /// Open or close the MODEL dropdown (the chip's
+    /// model segment; follow-up 4). It exists only
+    /// once a provider is set up — with none, the
+    /// chip shows "-/-" and this says why instead
+    /// of opening.
+    pub(super) fn ai_toggle_model_dropdown(&mut self) {
+        if self.ai.form.is_some() || self.ai.credential_form.is_some() || self.ai.model_entry.is_some() {
+            return;
+        }
+        if self.ai.dropdown.as_ref().map(|d| d.mode) == Some(DropMode::Models) {
+            self.ai.dropdown = None;
+            return;
+        }
+        if self.ai.streaming() {
+            self.status = Some(
+                "model switching is disabled while a request is streaming — Esc cancels it"
+                    .to_string(),
+            );
+            return;
+        }
+        if !self.has_provider() {
+            self.ai_notice(
+                "no provider is set up yet — set one up first (Ctrl+P, then + add provider…)"
+                    .to_string(),
+            );
+            return;
+        }
+        self.ai_open_dropdown(DropMode::Models);
     }
 
     /// Switch the active provider: record the
@@ -2252,7 +2516,9 @@ impl Model {
         }
         self.ai_fetch_models();
         if let Some(d) = &mut self.ai.dropdown {
-            d.selected = idx;
+            if d.mode == DropMode::Providers {
+                d.selected = idx;
+            }
         }
         if let Some(cfg) = self.ai.session.config().cloned() {
             if cfg.wants_key() && self.ai_key_for(&cfg).is_none() {
@@ -2292,9 +2558,18 @@ impl Model {
     }
 
     /// Keys while the switcher dropdown is open: it
-    /// owns them all.
+    /// owns them all. The dropdown is one of three
+    /// lists (follow-up 4): Tab/→ moves provider →
+    /// model, Tab/← moves back, Esc in the preset
+    /// menu returns to the provider list (Esc
+    /// elsewhere closes, as Ctrl+P does everywhere).
+    /// The operation keys (Del, Ctrl+T) are
+    /// provider-list operations; in the other lists
+    /// they say so instead of acting on a provider
+    /// the user is not looking at.
     fn handle_dropdown_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let mode = self.dropdown_mode();
         // The operation keys (A6g steps 3–4) run
         // first: they manage their own arm state.
         // Every other key disarms both armed
@@ -2302,7 +2577,12 @@ impl Model {
         match key.code {
             KeyCode::Delete => {
                 self.ai.test_arm = None;
-                if let Some(idx) = self.dropdown_target_provider() {
+                if mode != DropMode::Providers {
+                    self.ai_notice(
+                        "provider operations live in the provider list — Tab switches lists"
+                            .to_string(),
+                    );
+                } else if let Some(idx) = self.dropdown_target_provider() {
                     self.ai_remove_provider(idx);
                 } else {
                     // No provider under the selected
@@ -2315,7 +2595,12 @@ impl Model {
             }
             KeyCode::Char('t' | 'T') if ctrl => {
                 self.ai.remove_arm = None;
-                if let Some(idx) = self.dropdown_target_provider() {
+                if mode != DropMode::Providers {
+                    self.ai_notice(
+                        "provider operations live in the provider list — Tab switches lists"
+                            .to_string(),
+                    );
+                } else if let Some(idx) = self.dropdown_target_provider() {
                     self.ai_test_connection(idx);
                 } else {
                     // No provider under the selected
@@ -2337,15 +2622,43 @@ impl Model {
         // is armed on must not cancel the
         // confirmation — with the old disarm-on-any-
         // key, Del → arrow → Del re-armed forever
-        // and read as completely broken. Every
-        // other key still disarms both arms.
-        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+        // and read as completely broken. List
+        // switches (Tab/←/→) do not disarm either —
+        // they are navigation in the same sense.
+        // Every other key still disarms both arms.
+        if !matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
+        ) {
             self.ai.remove_arm = None;
             self.ai.test_arm = None;
         }
         match key.code {
-            KeyCode::Esc => self.ai.dropdown = None,
+            KeyCode::Esc => {
+                if mode == DropMode::Presets {
+                    // The preset menu is a submenu of
+                    // the provider list: Esc steps
+                    // back to it rather than closing.
+                    self.ai_open_dropdown(DropMode::Providers);
+                } else {
+                    self.ai.dropdown = None;
+                }
+            }
             KeyCode::Char('p' | 'P') if ctrl => self.ai.dropdown = None,
+            KeyCode::Tab | KeyCode::Right => {
+                match mode {
+                    DropMode::Providers => self.ai_switch_dropdown_mode(DropMode::Models),
+                    DropMode::Models => self.ai_switch_dropdown_mode(DropMode::Providers),
+                    DropMode::Presets => self.ai_switch_dropdown_mode(DropMode::Providers),
+                }
+            }
+            KeyCode::BackTab | KeyCode::Left => {
+                match mode {
+                    DropMode::Models => self.ai_switch_dropdown_mode(DropMode::Providers),
+                    DropMode::Providers => self.ai_switch_dropdown_mode(DropMode::Models),
+                    DropMode::Presets => self.ai_switch_dropdown_mode(DropMode::Providers),
+                }
+            }
             KeyCode::Up => {
                 if let Some(d) = &mut self.ai.dropdown {
                     d.selected = d.selected.saturating_sub(1);
@@ -2366,43 +2679,315 @@ impl Model {
                 }
             }
             KeyCode::Backspace => {
-                if let Some(d) = &mut self.ai.dropdown {
-                    d.filter.pop();
+                if mode == DropMode::Models {
+                    if let Some(d) = &mut self.ai.dropdown {
+                        d.filter.pop();
+                    }
+                    self.ai_dropdown_refilter_select();
                 }
-                self.ai_dropdown_refilter_select();
             }
             KeyCode::Char(c) if !ctrl => {
-                if let Some(d) = &mut self.ai.dropdown {
-                    d.filter.push(c);
+                match mode {
+                    DropMode::Models => {
+                        if let Some(d) = &mut self.ai.dropdown {
+                            d.filter.push(c);
+                        }
+                        self.ai_dropdown_refilter_select();
+                    }
+                    DropMode::Providers => {
+                        // Typing in the provider list
+                        // is a model search (the
+                        // combined list's old
+                        // behaviour): it switches to
+                        // the model list with the
+                        // typed filter.
+                        if self.has_provider() {
+                            self.ai_open_dropdown(DropMode::Models);
+                            if let Some(d) = &mut self.ai.dropdown {
+                                d.filter.push(c);
+                            }
+                            self.ai_dropdown_refilter_select();
+                        }
+                    }
+                    DropMode::Presets => {}
                 }
-                self.ai_dropdown_refilter_select();
             }
             _ => {}
         }
         false
     }
 
-    /// Open the add-provider form (the dropdown's
-    /// "+ add provider…" row, by Enter or by click):
-    /// the ordinary setup (A6g completion) — preset
-    /// first (OpenRouter preselected, so its name +
-    /// endpoint are prefilled), Stored auth by
-    /// default.
+    /// Open the add-CUSTOM form (the preset menu's
+    /// "Custom…" row, by Enter or by click;
+    /// follow-up 4): Name + Base URL + Auth only —
+    /// Custom was already chosen in the menu, and
+    /// the model is picked later in the model
+    /// dropdown. Stored auth by default.
     fn ai_open_add_form(&mut self) {
         self.ai.dropdown = None;
         self.ai.form = Some(ProviderForm {
-            preset: 0,
-            name: PROVIDER_PRESETS[0].0.to_string(),
-            base_url: PROVIDER_PRESETS[0].1.to_string(),
+            name: String::new(),
+            base_url: String::new(),
             auth: ai::AuthMethod::Stored,
             api_key_env: String::new(),
-            model: String::new(),
+            preset_provider: false,
             field: 0,
             cursor: 0,
             error: None,
             mode: FormMode::Add,
             key_delete_armed: false,
         });
+    }
+
+    /// Add a preset provider (the preset menu's
+    /// preset row; follow-up 4): NO form is shown —
+    /// the preset supplies the name and endpoint,
+    /// Auth is Stored with an internally generated
+    /// credential id, and the flow lands directly
+    /// in the masked key entry. The add runs
+    /// through the management layer exactly like a
+    /// form-confirmed add; every outcome is
+    /// reported as a notice (a raced duplicate
+    /// included — it is a notice here, never a
+    /// form error).
+    fn ai_add_preset(&mut self, preset: usize) {
+        let Some((name, url)) = PROVIDER_PRESETS.get(preset) else {
+            return;
+        };
+        let (name, url) = (name.to_string(), url.to_string());
+        self.ai.dropdown = None;
+        let Some((ai_path, state_path)) = self.manage_paths() else {
+            self.ai_notice(
+                "provider management is unavailable (no state location)".to_string(),
+            );
+            return;
+        };
+        let credential = crate::manage::generate_credential_id(&ai_path, &state_path, &name);
+        let provider = ai::Provider {
+            name: name.clone(),
+            base_url: url,
+            model: String::new(),
+            api_key_env: String::new(),
+            auth: ai::AuthMethod::Stored,
+            credential,
+        };
+        use crate::manage::{AddDefinition, ManageFailure};
+        let outcome = crate::manage::add_provider(&ai_path, &state_path, &provider);
+        if let Some(backup) = &outcome.state_backup {
+            self.ai_notice(format!(
+                "the state file was malformed and was backed up to {}",
+                backup.display()
+            ));
+        }
+        match outcome.definition {
+            AddDefinition::Rejected(failure) => {
+                self.ai_notice(format!(
+                    "provider {name} could not be added: {}",
+                    Self::validation_wording(&failure, &name)
+                ));
+                return;
+            }
+            AddDefinition::Failed(ManageFailure::Append(failure)) => {
+                self.ai_notice(format!(
+                    "provider could not be saved to ai.toml: {failure}"
+                ));
+                return;
+            }
+            AddDefinition::Failed(failure) => {
+                self.ai_notice(format!("provider could not be saved: {failure}"));
+                return;
+            }
+            AddDefinition::Appended {
+                durability_uncertain,
+            } => {
+                if durability_uncertain {
+                    self.ai_notice(format!(
+                        "provider {name} added (saved to ai.toml — durability unconfirmed)"
+                    ));
+                } else {
+                    self.ai_notice(format!("provider {name} added (saved to ai.toml)"));
+                }
+            }
+            AddDefinition::StoredInState {
+                durability_uncertain,
+            } => {
+                if durability_uncertain {
+                    self.ai_notice(format!(
+                        "provider {name} added (stored in state.toml — durability unconfirmed)"
+                    ));
+                } else {
+                    self.ai_notice(format!(
+                        "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
+                    ));
+                }
+            }
+            AddDefinition::AlreadyCommitted => {
+                self.ai_notice(format!("provider {name} added (already saved)"));
+            }
+        }
+        match outcome.selection {
+            crate::manage::SelectionHalf::Pending => {
+                self.ai.pending_select = Some(PendingSelect {
+                    name: name.clone(),
+                    attempts: 0,
+                });
+                self.ai_notice(format!(
+                    "making {name} the active provider is still unconfirmed; it will be retried"
+                ));
+            }
+            crate::manage::SelectionHalf::Failed(reason) => {
+                self.ai_notice(format!(
+                    "provider {name} was added, but it could not be made the active provider: {reason}"
+                ));
+            }
+            _ => {}
+        }
+        // Land on the new provider and prompt for
+        // its key: a fresh Stored provider's
+        // credential is absent by construction, so
+        // the provider-driven prompt opens the
+        // masked entry at once.
+        self.ai_reload_state();
+        self.ai_reresolve();
+        if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
+            self.ai.active_provider = idx;
+        }
+        self.state_ai.provider = Some(name.clone());
+        if self
+            .ai
+            .selection_block
+            .as_ref()
+            .is_some_and(|b| b.provider_name == name)
+        {
+            self.ai.selection_block = None;
+        }
+        self.ai_apply_provider();
+        if !self.ai_maybe_prompt_credential(self.ai.active_provider) {
+            // The prompt did not open (a store class
+            // reported itself inside the check): fall
+            // back to discovery, as a switch does.
+            self.ai_fetch_models();
+        }
+    }
+
+    /// Open the manual model-entry prompt (the
+    /// model list's "type a model name…" row;
+    /// follow-up 4), prefilled with the current
+    /// effective model so the common case is an
+    /// edit, not a retype.
+    fn ai_open_model_entry(&mut self) {
+        let current = self
+            .ai
+            .session
+            .config()
+            .map(|c| c.model.clone())
+            .unwrap_or_default();
+        self.ai.dropdown = None;
+        let cursor = current.chars().count();
+        self.ai.model_entry = Some(ModelEntryForm {
+            text: current,
+            cursor,
+        });
+    }
+
+    /// Confirm the manual model entry: the typed
+    /// model is saved for the active provider
+    /// through the same per-provider persistence a
+    /// model pick uses (`state_ai.set_model` +
+    /// `persist_state`). An empty entry is a
+    /// notice, not a save — it would clear the
+    /// provider's model silently.
+    fn ai_model_entry_confirm(&mut self) {
+        let Some(entry) = self.ai.model_entry.take() else {
+            return;
+        };
+        let id = entry.text.trim().to_string();
+        if id.is_empty() {
+            self.ai_notice("no model was entered — nothing was saved".to_string());
+            return;
+        }
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            return;
+        };
+        let name = provider.name.clone();
+        self.state_ai.set_model(&name, &id);
+        self.persist_state();
+        self.ai_apply_provider();
+        self.ai_notice(format!("model switched to {id} ({name})"));
+    }
+
+    /// Keys while the manual model-entry prompt is
+    /// open: it owns them all (text editing, Enter
+    /// confirms, Esc cancels).
+    fn handle_model_entry_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.ai.model_entry = None,
+            KeyCode::Enter => self.ai_model_entry_confirm(),
+            KeyCode::Backspace => {
+                if let Some(e) = &mut self.ai.model_entry {
+                    if e.cursor > 0 {
+                        let byte = e
+                            .text
+                            .char_indices()
+                            .nth(e.cursor - 1)
+                            .map(|(b, _)| b)
+                            .unwrap_or(0);
+                        e.text.remove(byte);
+                        e.cursor -= 1;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(e) = &mut self.ai.model_entry {
+                    let byte = e
+                        .text
+                        .char_indices()
+                        .nth(e.cursor)
+                        .map(|(b, _)| b)
+                        .unwrap_or(e.text.len());
+                    if byte < e.text.len() {
+                        e.text.remove(byte);
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(e) = &mut self.ai.model_entry {
+                    e.cursor = e.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(e) = &mut self.ai.model_entry {
+                    let n = e.text.chars().count();
+                    e.cursor = (e.cursor + 1).min(n);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(e) = &mut self.ai.model_entry {
+                    e.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(e) = &mut self.ai.model_entry {
+                    e.cursor = e.text.chars().count();
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(e) = &mut self.ai.model_entry {
+                    let pos = e.cursor;
+                    let byte = e
+                        .text
+                        .char_indices()
+                        .nth(pos)
+                        .map(|(b, _)| b)
+                        .unwrap_or(e.text.len());
+                    e.text.insert(byte, c);
+                    e.cursor = pos + 1;
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Enter on a switcher-dropdown row — "open
@@ -2447,13 +3032,20 @@ impl Model {
                     self.ai_switch_provider(i);
                 }
             }
-            DropItem::AddProvider => self.ai_open_add_form(),
+            DropItem::AddProvider => {
+                // The add row opens the preset menu
+                // (follow-up 4), not a form.
+                self.ai_open_dropdown(DropMode::Presets);
+            }
+            DropItem::Preset(i) => self.ai_add_preset(i),
+            DropItem::CustomAdd => self.ai_open_add_form(),
             DropItem::ReplaceKey => {
                 let idx = self.ai.active_provider;
                 self.ai_open_credential_form_inner(idx, false);
             }
             DropItem::Model(i) => self.ai_pick_model(i),
             DropItem::CurrentModel => self.ai.dropdown = None,
+            DropItem::ManualModel => self.ai_open_model_entry(),
         }
     }
 
@@ -2508,7 +3100,6 @@ impl Model {
             f.field = pos;
         }
         match field {
-            FormField::Preset => self.ai_form_cycle_preset(1),
             FormField::Auth => self.ai_form_cycle_auth(1),
             FormField::ReplaceKey => self.ai_form_replace_key(),
             FormField::DeleteKey => self.ai_form_delete_key(),
@@ -2566,18 +3157,28 @@ impl Model {
             KeyCode::Enter => match current {
                 Some(FormField::ReplaceKey) => self.ai_form_replace_key(),
                 Some(FormField::DeleteKey) => self.ai_form_delete_key(),
-                // Enter on Model confirms, as it
-                // always has — in a Stored edit the
-                // key rows sit AFTER Model and are
-                // reached with Tab, never by
-                // Enter-ing through them.
-                Some(FormField::Model) => self.ai_form_confirm(),
+                // Enter on the last non-key row
+                // confirms (follow-up 4: there is no
+                // Model row any more — in the add
+                // form and a custom edit that is Auth
+                // or the Env row under it; in the
+                // preset edit it is Auth/Env, the key
+                // rows sitting BEFORE them and
+                // reached directly, never by
+                // Enter-ing through).
+                Some(field) if self
+                    .ai
+                    .form
+                    .as_ref()
+                    .is_some_and(|f| f.confirm_field() == field) =>
+                {
+                    self.ai_form_confirm()
+                }
                 _ => self.ai_form_step(1),
             },
             KeyCode::Backspace => self.ai_form_delete(-1),
             KeyCode::Delete => self.ai_form_delete(1),
             KeyCode::Left => match current {
-                Some(FormField::Preset) => self.ai_form_cycle_preset(-1),
                 Some(FormField::Auth) => self.ai_form_cycle_auth(-1),
                 _ => {
                     if let Some(f) = &mut self.ai.form {
@@ -2586,7 +3187,6 @@ impl Model {
                 }
             },
             KeyCode::Right => match current {
-                Some(FormField::Preset) => self.ai_form_cycle_preset(1),
                 Some(FormField::Auth) => self.ai_form_cycle_auth(1),
                 _ => {
                     if let Some(f) = &mut self.ai.form {
@@ -2608,7 +3208,6 @@ impl Model {
                 }
             }
             KeyCode::Char(_) if !ctrl => match current {
-                Some(FormField::Preset) => self.ai_form_cycle_preset(1),
                 Some(FormField::Auth) => self.ai_form_cycle_auth(1),
                 Some(field) => {
                     if let Some(f) = &mut self.ai.form {
@@ -2635,33 +3234,6 @@ impl Model {
             _ => {}
         }
         false
-    }
-
-    /// Cycle the form's preset (A6g completion):
-    /// landing on a named preset fills Name and
-    /// Base URL (both stay editable); landing on
-    /// Custom clears a fill that still equals a
-    /// preset's, and leaves anything the user
-    /// typed alone.
-    fn ai_form_cycle_preset(&mut self, delta: i32) {
-        if let Some(f) = &mut self.ai.form {
-            f.error = None;
-            let n = PROVIDER_PRESETS.len() as i32;
-            f.preset = (f.preset as i32 + delta).rem_euclid(n) as usize;
-            let (pname, purl) = PROVIDER_PRESETS[f.preset];
-            if !purl.is_empty() {
-                f.name = pname.to_string();
-                f.base_url = purl.to_string();
-            } else {
-                if PROVIDER_PRESETS.iter().any(|(_, u)| *u == f.base_url) {
-                    f.base_url = String::new();
-                }
-                if PROVIDER_PRESETS.iter().any(|(nm, _)| *nm == f.name) {
-                    f.name = String::new();
-                }
-            }
-            f.cursor = 0;
-        }
     }
 
     /// Cycle the form's authentication method
@@ -2882,7 +3454,10 @@ impl Model {
     fn ai_form_confirm_add(&mut self, form: ProviderForm) {
         let name = form.name.trim().to_string();
         let base_url = form.base_url.trim().trim_end_matches('/').to_string();
-        let model = form.model.trim().to_string();
+        // No model from the form (follow-up 4): the
+        // model is chosen afterwards in the model
+        // dropdown (or typed via its manual row).
+        let model = String::new();
         // The form's chosen method (A6g completion):
         // Stored is the default and carries an
         // internally generated credential id (the
@@ -3040,11 +3615,11 @@ impl Model {
         {
             return;
         }
-        self.ai.dropdown = Some(AiDropdown {
-            filter: String::new(),
-            selected: self.ai.active_provider,
-        });
-        self.ai_fetch_models();
+        // The setup flow lands in the MODEL
+        // dropdown (follow-up 4): discovery runs
+        // for the new provider and picking the
+        // model is the next step.
+        self.ai_open_dropdown(DropMode::Models);
         if let Some(cfg) = self.ai.session.config().cloned() {
             if cfg.wants_key() && self.ai_key_for(&cfg).is_none() {
                 self.ai_notice(format!(
@@ -3082,16 +3657,18 @@ impl Model {
         let name = form.name.trim().to_string();
         let base_url = form.base_url.trim().trim_end_matches('/').to_string();
         let api_key_env = form.api_key_env.trim().to_string();
-        let model = form.model.trim().to_string();
         let mut edit = crate::manage::ProviderEdit::default();
-        if name != current.name {
-            edit.new_name = Some(name.clone());
-        }
-        if base_url != current.base_url {
-            edit.base_url = Some(base_url);
-        }
-        if model != current.model {
-            edit.model = Some(model);
+        // A preset provider's name and endpoint are
+        // the preset's (follow-up 4): the minimal
+        // edit never sends them (nor a model — the
+        // model lives in the model dropdown now).
+        if !form.preset_provider {
+            if name != current.name {
+                edit.new_name = Some(name.clone());
+            }
+            if base_url != current.base_url {
+                edit.base_url = Some(base_url);
+            }
         }
         // The method change (A6g completion): an
         // explicit form choice, never a derivation
@@ -3266,23 +3843,27 @@ impl Model {
 
     /// Open the provider form in edit mode for a
     /// provider (A6g step 4), prefilled with its
-    /// current definition (A6g completion: the
-    /// preset row is derived from its endpoint,
-    /// the Auth row from its method, and the focus
-    /// starts on the Name row, as before).
+    /// current definition. Follow-up 4: a provider
+    /// that matches a preset gets the MINIMAL view
+    /// (key rows + Auth only — its name and
+    /// endpoint are the preset's and are not
+    /// editable here, and there is no Model row);
+    /// a custom provider's edit shows Name + Base
+    /// URL + Auth + the key rows. Focus starts on
+    /// the first row of whichever view opens.
     fn ai_open_edit_form(&mut self, idx: usize) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
         };
         self.ai.dropdown = None;
+        let preset_provider = provider_matches_preset(&provider);
         let cursor = provider.name.chars().count();
-        let mut form = ProviderForm {
-            preset: preset_index_for(&provider.base_url),
+        let form = ProviderForm {
             name: provider.name.clone(),
             base_url: provider.base_url.clone(),
             auth: provider.auth,
             api_key_env: provider.api_key_env.clone(),
-            model: provider.model.clone(),
+            preset_provider,
             field: 0,
             cursor,
             error: None,
@@ -3291,12 +3872,6 @@ impl Model {
             },
             key_delete_armed: false,
         };
-        // Focus starts on Name (the second row).
-        form.field = form
-            .visible_fields()
-            .iter()
-            .position(|f| *f == FormField::Name)
-            .unwrap_or(0);
         self.ai.form = Some(form);
     }
 
@@ -3545,10 +4120,11 @@ impl Model {
         }
         self.ai_fetch_models();
         if setup_flow {
-            self.ai.dropdown = Some(AiDropdown {
-                filter: String::new(),
-                selected: idx,
-            });
+            // Setup continues in the MODEL dropdown
+            // (follow-up 4): the provider is set up,
+            // its models are loading, and picking
+            // one is the next step.
+            self.ai_open_dropdown(DropMode::Models);
         }
     }
 
@@ -4368,6 +4944,9 @@ impl Model {
         if self.ai.credential_form.is_some() {
             return self.handle_credential_form_key(key);
         }
+        if self.ai.model_entry.is_some() {
+            return self.handle_model_entry_key(key);
+        }
         if self.ai.form.is_some() {
             return self.handle_form_key(key);
         }
@@ -4653,11 +5232,19 @@ impl Model {
             .get(self.ai.active_provider)
             .map(|p| p.name.clone())
             .unwrap_or_default();
-        let mut header = format!(" providers · models for {active_name}");
-        if !filter.is_empty() {
+        let mode = self.dropdown_mode();
+        let mut header = match mode {
+            DropMode::Providers => {
+                format!(" providers · Enter open · Del remove · ^T test · Tab → models")
+            }
+            DropMode::Models => format!(" models for {active_name} · Tab → providers"),
+            DropMode::Presets => {
+                " add provider — pick a preset (its name + endpoint are handled for you), or Custom…"
+                    .to_string()
+            }
+        };
+        if mode == DropMode::Models && !filter.is_empty() {
             header.push_str(&format!(" · filter: {filter}"));
-        } else {
-            header.push_str(" · Enter open · Del remove · ^T test");
         }
         let mut rows: Vec<(Option<usize>, Line<'static>)> =
             vec![(None, Line::from(Span::styled(header, muted)))];
@@ -4692,7 +5279,11 @@ impl Model {
         }
         let mut status_shown = false;
         for (item_idx, item) in items.iter().enumerate() {
-            if matches!(item, DropItem::Model(_) | DropItem::CurrentModel) && !status_shown {
+            if matches!(
+                item,
+                DropItem::Model(_) | DropItem::CurrentModel | DropItem::ManualModel
+            ) && !status_shown
+            {
                 status_shown = true;
                 if let Some(err) = self.ai_models_err() {
                     rows.push((
@@ -4742,10 +5333,18 @@ impl Model {
                         .unwrap_or_default();
                     format!(" {cur} (current)")
                 }
+                DropItem::Preset(i) => {
+                    let (name, url) = PROVIDER_PRESETS[*i];
+                    format!(" {name} — {url}")
+                }
+                DropItem::CustomAdd => {
+                    " Custom… — your own name + endpoint".to_string()
+                }
+                DropItem::ManualModel => " type a model name…".to_string(),
             };
             rows.push((Some(item_idx), Line::from(Span::styled(text, style))));
         }
-        if !status_shown {
+        if !status_shown && mode == DropMode::Models {
             if self.ai_models_err().is_none() && self.ai_models_ok().is_none() {
                 rows.push((
                     None,
@@ -4798,20 +5397,6 @@ impl Model {
         ui: &crate::theme::UiTheme,
     ) -> (u16, u16) {
         use unicode_width::UnicodeWidthChar as _;
-        // Record the row hits for the mouse
-        // (follow-up 3): the title takes the first
-        // inner row, so field row `i` renders at
-        // `inner.y + 1 + i`.
-        self.ai.form_hits = self
-            .ai
-            .form
-            .as_ref()
-            .expect("the form is open")
-            .visible_fields()
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (inner.y + 1 + i as u16, *f))
-            .collect();
         let form = self.ai.form.as_ref().expect("the form is open");
         let accent = Style::default()
             .fg(ui.accent)
@@ -4824,18 +5409,17 @@ impl Model {
         let mut lines: Vec<Line<'static>> =
             vec![Line::from(Span::styled(title, accent))];
         let mut cursor = (inner.x, inner.y);
-        // The visible rows (A6g completion): each
+        // The visible rows (follow-up 4): each
         // row's label, shown value (or its hint when
-        // empty), and whether it takes text.
+        // empty), and whether it takes text. A
+        // preset provider's edit leads with an
+        // "API KEY:" section header over the key
+        // rows — the whole view is those rows plus
+        // Auth, per Jojo's sketch.
         let rows: Vec<(&str, String, Option<&str>)> = form
             .visible_fields()
             .iter()
             .map(|field| match field {
-                FormField::Preset => (
-                    "Preset",
-                    PROVIDER_PRESETS[form.preset].0.to_string(),
-                    Some("←/→ choose — fills name + endpoint"),
-                ),
                 FormField::Name => (
                     "Name",
                     form.name.clone(),
@@ -4868,11 +5452,6 @@ impl Model {
                     form.api_key_env.clone(),
                     Some("the env var NAME — never the key itself"),
                 ),
-                FormField::Model => (
-                    "Model",
-                    form.model.clone(),
-                    Some("optional — or pick from the discovered list after setup"),
-                ),
                 FormField::ReplaceKey => (
                     "Replace key",
                     "Enter — type a new key (masked entry opens)".to_string(),
@@ -4889,7 +5468,17 @@ impl Model {
                 ),
             })
             .collect();
+        // Record the row hits for the mouse as the
+        // lines are built (follow-up 3's pattern,
+        // follow-up 4's extra header line): a
+        // field's hit row is the terminal row its
+        // line lands on.
+        let mut hits: Vec<(u16, FormField)> = Vec::new();
         for (i, (label, value, hint)) in rows.iter().enumerate() {
+            let field = form.visible_fields()[i];
+            if form.preset_provider && field == FormField::ReplaceKey {
+                lines.push(Line::from(Span::styled(" API KEY:".to_string(), accent)));
+            }
             let active = i == form.field;
             let label_style = if active { accent } else { muted };
             let mut spans = vec![Span::styled(format!(" {label:<12}: "), label_style)];
@@ -4899,15 +5488,13 @@ impl Model {
                 spans.push(Span::raw(value.clone()));
                 if active {
                     if let Some(hint) = hint {
-                        if matches!(
-                            form.current_field(),
-                            FormField::Preset | FormField::Auth
-                        ) {
+                        if matches!(form.current_field(), FormField::Auth) {
                             spans.push(Span::styled(format!("  ({hint})"), muted));
                         }
                     }
                 }
             }
+            hits.push((inner.y + lines.len() as u16, field));
             if active {
                 let before: usize = value
                     .chars()
@@ -4916,11 +5503,12 @@ impl Model {
                     .sum();
                 cursor = (
                     inner.x + 15 + before as u16,
-                    inner.y + 1 + i as u16,
+                    inner.y + lines.len() as u16,
                 );
             }
             lines.push(Line::from(spans));
         }
+        self.ai.form_hits = hits;
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             " Tab/↑/↓ move · ←/→ change a choice · click a row to jump to it · Enter confirm · Esc cancel — stored is the default: after saving, the key itself is asked for (masked) and never written to a config file",
@@ -4933,6 +5521,61 @@ impl Model {
         (
             cursor.0.min(inner.x + inner.width.saturating_sub(1)),
             cursor.1.min(inner.y + inner.height.saturating_sub(1)),
+        )
+    }
+
+    /// Render the manual model-entry prompt into
+    /// the panel's inner rect (follow-up 4): one
+    /// text field for a model id, used when the
+    /// endpoint's discovery failed or offered
+    /// nothing. Returns the text cursor position.
+    fn render_model_entry(
+        &self,
+        frame: &mut Frame,
+        inner: Rect,
+        ui: &crate::theme::UiTheme,
+    ) -> (u16, u16) {
+        use unicode_width::UnicodeWidthChar as _;
+        let entry = self.ai.model_entry.as_ref().expect("the prompt is open");
+        let accent = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        let provider = self
+            .ai
+            .providers
+            .get(self.ai.active_provider)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let lines: Vec<Line<'static>> = vec![
+            Line::from(Span::styled(
+                format!(" model for {provider} — type a model name"),
+                accent,
+            )),
+            Line::from(vec![
+                Span::styled(" Model      : ".to_string(), accent),
+                Span::raw(if entry.text.is_empty() {
+                    "the model id, exactly as the provider names it".to_string()
+                } else {
+                    entry.text.clone()
+                }),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                " Enter save this model · Esc cancel — discovery could not supply a list, so the name is typed instead of picked",
+                muted,
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
+        let before: usize = entry
+            .text
+            .chars()
+            .take(entry.cursor)
+            .map(|c| c.width().unwrap_or(0))
+            .sum();
+        (
+            (inner.x + 14 + before as u16).min(inner.x + inner.width.saturating_sub(1)),
+            (inner.y + 1).min(inner.y + inner.height.saturating_sub(1)),
         )
     }
 
@@ -5002,10 +5645,16 @@ impl Model {
 
     pub(super) fn render_ai_panel(&mut self, frame: &mut Frame, rect: Rect) -> Option<(u16, u16)> {
         let ui = self.theme.ui().clone();
-        // The title is the provider/model chip: clicking
-        // it (or Ctrl+P) opens the switcher.
+        // The title is the provider/model chip
+        // (follow-up 4): clicking its provider
+        // segment opens the provider dropdown, its
+        // model segment the model dropdown (Ctrl+P
+        // opens the provider one). With no provider
+        // set up, the model segment shows "-/-" —
+        // there is nothing a model could belong to.
+        let no_provider = !self.has_provider();
         let (provider_name, model_name, key_missing) = match self.ai.session.config() {
-            Some(c) => (
+            Some(c) if !no_provider => (
                 c.provider_name.clone(),
                 if c.model.trim().is_empty() {
                     "(no model)".to_string()
@@ -5014,8 +5663,23 @@ impl Model {
                 },
                 c.wants_key() && self.ai_key_for(c).is_none(),
             ),
-            None => (String::new(), String::new(), false),
+            _ => ("no provider".to_string(), "-/-".to_string(), false),
         };
+        // Record the segments' column spans for the
+        // mouse hit test: the title is
+        // " ask · <provider> · <model> …" on the
+        // border row (rect.y), starting at rect.x.
+        {
+            use unicode_width::UnicodeWidthStr as _;
+            let prefix_w = " ask · ".width() as u16;
+            let provider_w = provider_name.width() as u16;
+            let model_start = rect.x + prefix_w + provider_w + " · ".width() as u16;
+            self.ai.chip_provider_span = Some((rect.x + prefix_w, rect.x + prefix_w + provider_w));
+            self.ai.chip_model_span = Some((
+                model_start,
+                model_start + model_name.width() as u16,
+            ));
+        }
         let title = if self.ai.streaming() {
             format!(
                 " ask · {provider_name} · {model_name} · streaming — Esc cancels "
@@ -5055,6 +5719,14 @@ impl Model {
             self.ai.dropdown_hits.clear();
             self.ai.form_hits.clear();
             return Some(self.render_credential_form(frame, inner, &ui));
+        }
+        // And the manual model-entry prompt
+        // (follow-up 4).
+        if self.ai.model_entry.is_some() {
+            self.ai.thinking_hits.clear();
+            self.ai.dropdown_hits.clear();
+            self.ai.form_hits.clear();
+            return Some(self.render_model_entry(frame, inner, &ui));
         }
         let width = inner.width as usize;
         let (input_lines, cursor_line, cursor_col) = self.ai_input_render(width);

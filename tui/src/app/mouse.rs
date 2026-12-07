@@ -440,10 +440,25 @@ impl Model {
     /// `press_end` and never reaches this dispatch.
     fn panel_click_release(&mut self, column: u16, row: u16) {
         if self.ai.outer_rect.is_some_and(|r| row == r.y) {
-            self.ai_toggle_dropdown();
+            // The chip is two segments (follow-up 4):
+            // the model segment opens the model
+            // dropdown, anywhere else on the title
+            // row opens the provider dropdown.
+            if self
+                .ai
+                .chip_model_span
+                .is_some_and(|(start, end)| column >= start && column < end)
+            {
+                self.ai_toggle_model_dropdown();
+            } else {
+                self.ai_toggle_dropdown();
+            }
             return;
         }
         if self.ai.credential_form.is_some() {
+            return;
+        }
+        if self.ai.model_entry.is_some() {
             return;
         }
         if self.ai.form.is_some() {

@@ -548,7 +548,7 @@ fn a6c2_transactions_per_user_action() {
     m.attach_state(Some(state_path.clone()), PersistedState::default(), false);
     open_ai(&mut m, "http://127.0.0.1:9");
     let n = count();
-    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "");
+    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "");
     // A6g flip (was 2): the add now runs through
     // the management layer, whose state-home add
     // lands the strict definition and the pick in
@@ -4373,10 +4373,13 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
         .push(("Alpha".to_string(), Ok(Vec::new())));
     press_ctrl(&mut m, KeyCode::Char('p'));
     assert!(m.ai.dropdown.is_some());
-    // Rows: Alpha, Twin, + add provider…, then
-    // Twin's model row. Two Downs land on it.
-    press(&mut m, KeyCode::Down);
-    press(&mut m, KeyCode::Down);
+    // Follow-up 4: models live in their own list.
+    // Tab moves the switcher to Twin's models; the
+    // first row is the cached model. (Entering the
+    // model list is not a provider selection
+    // either — the block assertions below cover
+    // the pick; the mode switch changes nothing.)
+    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
     // The model override was recorded...
     assert_eq!(m.state_ai.model_for("Twin"), Some("twin/other"));
@@ -4644,14 +4647,15 @@ fn a6g_ops_home(tag: &str, ai_toml: &str) -> (ConfigHome, Model) {
 }
 
 #[test]
-fn a6g_edit_form_changes_a_model_through_the_management_layer() {
-    // A6g step 4, as reshaped by follow-up 3:
-    // Enter on the active provider's row opens
-    // the form in edit mode; confirming a changed
-    // model lands the edit in ai.toml through
-    // manage (the span writer — the rest of the
-    // file is untouched), and the panel's working
-    // list reflects it.
+fn a6g_model_change_lives_in_the_model_dropdown_not_the_edit_form() {
+    // Follow-up 4 replaced the A6g step-4 pin
+    // "edit form changes a model through the
+    // management layer": the edit form has NO
+    // Model row any more — the model is chosen in
+    // the model dropdown, where a pick persists
+    // as the per-provider state override and the
+    // definition in ai.toml is untouched. This
+    // pin states both halves.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (home, mut m) = a6g_ops_home(
         "a6g-edit",
@@ -4660,29 +4664,53 @@ fn a6g_edit_form_changes_a_model_through_the_management_layer() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the edit form opened");
-    // Field 3 (Model): Tab through, clear, retype.
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = draw_text(&mut m, 80, 24);
+    let fields: Vec<FormField> = m.ai.form_hits.iter().map(|(_, f)| *f).collect();
+    assert_eq!(
+        fields,
+        vec![FormField::Name, FormField::BaseUrl, FormField::Auth],
+        "the custom edit form is Name + Base URL + Auth — no Model row"
+    );
+    press(&mut m, KeyCode::Esc);
+    // The model change itself: seed discovery's
+    // answer, open the model list, pick a/2.
+    m.ai.models_cache.push((
+        "Alpha".to_string(),
+        Ok(vec![
+            ai::ModelInfo {
+                id: "a/1".to_string(),
+                context_length: None,
+                free: false,
+            },
+            ai::ModelInfo {
+                id: "a/2".to_string(),
+                context_length: None,
+                free: false,
+            },
+        ]),
+    ));
+    press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Tab);
-    press(&mut m, KeyCode::Tab);
-    press(&mut m, KeyCode::Tab);
-    for _ in 0..3 {
-        press(&mut m, KeyCode::Backspace);
-    }
-    for c in "a/2".chars() {
-        press(&mut m, KeyCode::Char(c));
-    }
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
-    assert!(m.ai.form.is_none(), "the form closed on the landed edit");
+    assert_eq!(
+        m.state_ai.model_for("Alpha"),
+        Some("a/2"),
+        "the pick persisted as the per-provider override"
+    );
     let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
-    assert!(text.contains("model = \"a/2\""), "the edit landed: {text}");
-    assert!(text.contains("name = \"Alpha\""), "the entry is intact: {text}");
+    assert!(
+        text.contains("model = \"a/1\""),
+        "the definition's model is untouched by a pick: {text}"
+    );
     let notices = ai_notices(&m);
     assert!(
         notices
             .iter()
-            .any(|n| n.contains("provider Alpha saved (in ai.toml)")),
-        "the save is announced: {notices:?}"
+            .any(|n| n.contains("model switched to a/2 (Alpha)")),
+        "the pick is announced: {notices:?}"
     );
-    assert_eq!(m.ai.providers[0].model, "a/2", "the working list reflects the edit");
 }
 
 #[test]
@@ -4714,7 +4742,9 @@ fn a6g_edit_form_rename_migrates_the_pick() {
     for c in "Beta".chars() {
         press(&mut m, KeyCode::Char(c));
     }
-    press(&mut m, KeyCode::Tab);
+    // Follow-up 4 form shape: Name → Base URL →
+    // Auth, and Enter on Auth (the last row)
+    // confirms.
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
@@ -4908,10 +4938,11 @@ fn a6gc_add_form_stored_default_generates_the_id_and_prompts_for_the_key() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    // Follow-up 4: the add row opens the preset
+    // menu; "Custom…" opens the reduced form.
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
-    // Preset row: cycle OpenRouter → Custom.
-    press(&mut m, KeyCode::Right);
-    press(&mut m, KeyCode::Tab);
     for c in "Vault".chars() {
         press(&mut m, KeyCode::Char(c));
     }
@@ -4919,12 +4950,9 @@ fn a6gc_add_form_stored_default_generates_the_id_and_prompts_for_the_key() {
     for c in "http://127.0.0.1:9/v1".chars() {
         press(&mut m, KeyCode::Char(c));
     }
-    // Auth row: leave the Stored default. Model row:
+    // Auth row: leave the Stored default — Enter
+    // on it (the last row) confirms.
     press(&mut m, KeyCode::Tab);
-    press(&mut m, KeyCode::Tab);
-    for c in "v/1".chars() {
-        press(&mut m, KeyCode::Char(c));
-    }
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_none(), "the provider form closed on the add");
     let form = m
@@ -4991,8 +5019,8 @@ fn a6gc_add_form_generated_id_steps_past_an_existing_reference() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
-    press(&mut m, KeyCode::Right);
-    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
     for c in "Vault".chars() {
         press(&mut m, KeyCode::Char(c));
     }
@@ -5000,7 +5028,6 @@ fn a6gc_add_form_generated_id_steps_past_an_existing_reference() {
     for c in "http://127.0.0.1:9/v1".chars() {
         press(&mut m, KeyCode::Char(c));
     }
-    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
     let form = m
@@ -5251,12 +5278,11 @@ fn a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt(
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the edit form opened for the conversion");
     // Focus starts on Name: Tab past Base URL to
-    // the Auth row, cycle Env → Stored (Left), Tab
-    // to Model, Enter confirms.
+    // the Auth row, cycle Env → Stored (Left);
+    // Enter on Auth (now the last row) confirms.
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Left);
-    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_none(), "the conversion edit landed");
     let form = m
@@ -5344,12 +5370,12 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
         "the key is present: no prompt at open"
     );
     // Replace: Enter on the active row, Tab from
-    // Name past Base URL, Auth and Model to the
-    // Replace-key row.
+    // Name past Base URL and Auth to the
+    // Replace-key row (follow-up 4: no Model row).
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the edit form opened");
-    for _ in 0..4 {
+    for _ in 0..3 {
         press(&mut m, KeyCode::Tab);
     }
     press(&mut m, KeyCode::Enter);
@@ -5374,7 +5400,7 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());
-    for _ in 0..5 {
+    for _ in 0..4 {
         press(&mut m, KeyCode::Tab);
     }
     press(&mut m, KeyCode::Enter);
@@ -5445,7 +5471,17 @@ fn a6gc_form_up_down_arrows_step_focus_like_tab() {
         "a6gc-form-arrows",
         "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
     );
+    // Follow-up 4 drive: the add row opens the
+    // preset menu; "Custom…" opens the reduced
+    // add form (Name + Base URL + Auth).
     press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(
+        m.ai.dropdown.as_ref().map(|d| d.mode),
+        Some(crate::app::ai_panel::DropMode::Presets),
+        "the add row opened the preset menu"
+    );
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     let focus = |m: &Model| {
@@ -5454,27 +5490,27 @@ fn a6gc_form_up_down_arrows_step_focus_like_tab() {
             .expect("the form is open")
             .current_field()
     };
-    assert_eq!(focus(&m), FormField::Preset, "the add form opens on Preset");
+    assert_eq!(focus(&m), FormField::Name, "the add form opens on Name");
     press(&mut m, KeyCode::Down);
-    assert_eq!(focus(&m), FormField::Name, "Down steps forward");
+    assert_eq!(focus(&m), FormField::BaseUrl, "Down steps forward");
     press(&mut m, KeyCode::Down);
-    assert_eq!(focus(&m), FormField::BaseUrl);
+    assert_eq!(focus(&m), FormField::Auth);
     press(&mut m, KeyCode::Up);
-    assert_eq!(focus(&m), FormField::Name, "Up steps back");
+    assert_eq!(focus(&m), FormField::BaseUrl, "Up steps back");
     // Parity with Tab/BackTab from the same row.
     press(&mut m, KeyCode::Tab);
-    assert_eq!(focus(&m), FormField::BaseUrl, "Tab == Down");
+    assert_eq!(focus(&m), FormField::Auth, "Tab == Down");
     press(&mut m, KeyCode::BackTab);
-    assert_eq!(focus(&m), FormField::Name, "BackTab == Up");
+    assert_eq!(focus(&m), FormField::BaseUrl, "BackTab == Up");
     // The wrap is Tab's too: Down from the last
-    // visible row (Model, under Stored) lands back
-    // on Preset, and Up from Preset wraps to Model.
-    press(&mut m, KeyCode::Up);
-    assert_eq!(focus(&m), FormField::Preset);
-    press(&mut m, KeyCode::Up);
-    assert_eq!(focus(&m), FormField::Model, "Up wraps over the top");
+    // visible row (Auth, under Stored) lands back
+    // on Name, and Up from Name wraps to Auth.
     press(&mut m, KeyCode::Down);
-    assert_eq!(focus(&m), FormField::Preset, "Down wraps over the bottom");
+    assert_eq!(focus(&m), FormField::Auth);
+    press(&mut m, KeyCode::Down);
+    assert_eq!(focus(&m), FormField::Name, "Down wraps over the bottom");
+    press(&mut m, KeyCode::Up);
+    assert_eq!(focus(&m), FormField::Auth, "Up wraps over the top");
     press(&mut m, KeyCode::Esc);
 }
 
@@ -5514,13 +5550,17 @@ fn a6gc_dropdown_click_picks_a_model_and_the_add_row_opens_the_form() {
     // A click on a model row picks it (the choice
     // persists as the per-provider override, as an
     // Enter pick does); a click on "+ add provider…"
-    // opens the add form.
+    // opens the preset menu (follow-up 4), and a
+    // click on its "Custom…" row opens the add form.
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
     open_ai(&mut m, "http://127.0.0.1:9");
     m.ai.models_cache
         .push(("stub".to_string(), Ok(stub_models())));
     press_ctrl(&mut m, KeyCode::Char('p'));
+    // Follow-up 4: models live in their own list —
+    // Tab moves the switcher to it.
+    press(&mut m, KeyCode::Tab);
     let _ = draw_text(&mut m, 80, 24);
     let row = dropdown_row_of(&m, DropItem::Model(1));
     let col = m.ai.rect.expect("the panel was drawn").x + 2;
@@ -5535,6 +5575,14 @@ fn a6gc_dropdown_click_picks_a_model_and_the_add_row_opens_the_form() {
     let _ = draw_text(&mut m, 80, 24);
     let row = dropdown_row_of(&m, DropItem::AddProvider);
     panel_click(&mut m, col, row);
+    assert_eq!(
+        m.ai.dropdown.as_ref().map(|d| d.mode),
+        Some(crate::app::ai_panel::DropMode::Presets),
+        "the add row opened the preset menu"
+    );
+    let _ = draw_text(&mut m, 80, 24);
+    let row = dropdown_row_of(&m, DropItem::CustomAdd);
+    panel_click(&mut m, col, row);
     assert!(m.ai.dropdown.is_none());
     assert!(m.ai.form.is_some(), "the add form opened from the click");
     press(&mut m, KeyCode::Esc);
@@ -5544,9 +5592,10 @@ fn a6gc_dropdown_click_picks_a_model_and_the_add_row_opens_the_form() {
 fn a6gc_form_click_focuses_fields_cycles_choices_and_places_the_cursor() {
     // Clicking a form row focuses it: a text row
     // takes its text cursor from the click column,
-    // the Auth row cycles the method, the Preset
-    // row cycles the preset (and its name/endpoint
-    // fill follows).
+    // the Auth row cycles the method. (Follow-up
+    // 4: the form is the reduced add-Custom form —
+    // there is no Preset row to cycle any more;
+    // the preset lives in the preset menu.)
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m) = a6g_credential_home(
         "a6gc-form-click",
@@ -5556,13 +5605,18 @@ fn a6gc_form_click_focuses_fields_cycles_choices_and_places_the_cursor() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
+    // Give the Name row a value to click into.
+    for c in "Custom".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
     let _ = draw_text(&mut m, 80, 24);
     let inner_x = m.ai.rect.expect("the panel was drawn").x;
     // Name row, clicked two columns into the value
-    // ("OpenRouter" — the value starts 15 columns
-    // into the row): focus lands there and so does
-    // the text cursor.
+    // (the value starts 15 columns into the row):
+    // focus lands there and so does the text cursor.
     let row = form_row_of(&m, FormField::Name);
     panel_click(&mut m, inner_x + 15 + 2, row);
     let form = m.ai.form.as_ref().expect("the form is open");
@@ -5574,32 +5628,6 @@ fn a6gc_form_click_focuses_fields_cycles_choices_and_places_the_cursor() {
     let form = m.ai.form.as_ref().expect("the form is open");
     assert_eq!(form.current_field(), FormField::Auth);
     assert_eq!(form.auth, ai::AuthMethod::Env, "the click cycled Auth");
-    // Preset row: a click cycles OpenRouter →
-    // Custom, clearing the preset's name fill; a
-    // second click cycles back and refills it.
-    let _ = draw_text(&mut m, 80, 24);
-    let row = form_row_of(&m, FormField::Preset);
-    panel_click(&mut m, inner_x + 2, row);
-    let lines = draw_text(&mut m, 80, 24);
-    let name_line = lines
-        .iter()
-        .find(|l| l.contains("Name"))
-        .expect("the Name row rendered");
-    assert!(
-        !name_line.contains("OpenRouter"),
-        "Custom cleared the preset fill: {name_line:?}"
-    );
-    let row = form_row_of(&m, FormField::Preset);
-    panel_click(&mut m, inner_x + 2, row);
-    let lines = draw_text(&mut m, 80, 24);
-    let name_line = lines
-        .iter()
-        .find(|l| l.contains("Name"))
-        .expect("the Name row rendered");
-    assert!(
-        name_line.contains("OpenRouter"),
-        "cycling back refilled the preset: {name_line:?}"
-    );
     press(&mut m, KeyCode::Esc);
 }
 
@@ -6195,14 +6223,15 @@ fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
         m.ai.session.credential_store().is_none(),
         "no backend chosen yet: no store is installed"
     );
-    // Add Vault (Custom preset, the stub endpoint,
-    // Auth left at the Stored default).
+    // Add Vault (the preset menu's Custom…, the
+    // stub endpoint, Auth left at the Stored
+    // default).
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
-    press(&mut m, KeyCode::Right);
-    press(&mut m, KeyCode::Tab);
     for c in "Vault".chars() {
         press(&mut m, KeyCode::Char(c));
     }
@@ -6210,7 +6239,6 @@ fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
     for c in url.chars() {
         press(&mut m, KeyCode::Char(c));
     }
-    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
     let form = m
@@ -6683,6 +6711,10 @@ fn stub_models() -> Vec<ai::ModelInfo> {
 
 #[test]
 fn dropdown_lists_providers_then_models_and_a_pick_persists_the_override() {
+    // Follow-up 4 shape: Ctrl+P opens the PROVIDER
+    // list (providers + add row — no models in
+    // it); Tab moves the switcher to the MODEL
+    // list for the active provider.
     let mut m = two_root_model();
     open_ai(&mut m, "http://127.0.0.1:9");
     m.ai.models_cache
@@ -6691,26 +6723,22 @@ fn dropdown_lists_providers_then_models_and_a_pick_persists_the_override() {
     assert!(m.ai.dropdown.is_some(), "Ctrl+P opens the switcher");
     assert_eq!(
         m.dropdown_items(),
+        vec![DropItem::Provider(0), DropItem::AddProvider,]
+    );
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(
+        m.dropdown_items(),
         vec![
-            DropItem::Provider(0),
-            DropItem::AddProvider,
             DropItem::Model(0),
             DropItem::Model(1),
             DropItem::Model(2),
         ]
     );
-    // Typing filters the models (never the
-    // providers) and lands on the first match.
+    // Typing filters the models and lands on the
+    // first match.
     press(&mut m, KeyCode::Char('f'));
     press(&mut m, KeyCode::Char('r'));
-    assert_eq!(
-        m.dropdown_items(),
-        vec![
-            DropItem::Provider(0),
-            DropItem::AddProvider,
-            DropItem::Model(1),
-        ]
-    );
+    assert_eq!(m.dropdown_items(), vec![DropItem::Model(1),]);
     // Enter picks it: the override is remembered in
     // the state slice, the effective config follows,
     // and the dropdown closes.
@@ -6741,13 +6769,13 @@ fn dropdown_after_a_failed_fetch_shows_the_error_and_the_current_model() {
         Err("HTTP 500: boom".to_string()),
     ));
     press_ctrl(&mut m, KeyCode::Char('p'));
+    // Follow-up 4: the failed fetch's rows live in
+    // the MODEL list — the current model, plus the
+    // manual-entry row discovery's failure earns.
+    press(&mut m, KeyCode::Tab);
     assert_eq!(
         m.dropdown_items(),
-        vec![
-            DropItem::Provider(0),
-            DropItem::AddProvider,
-            DropItem::CurrentModel,
-        ]
+        vec![DropItem::CurrentModel, DropItem::ManualModel,]
     );
     m.ai.last_visible = 10; // as a draw would have set it
     let text: String = m
@@ -6851,20 +6879,33 @@ fn form_test_panel(tag: &str) -> (ConfigHome, Model) {
 }
 
 /// Drive the add-provider form: open the dropdown,
-/// choose "+ add provider…", and fill it in. The
-/// A6g-completion form opens on the Preset row
-/// (OpenRouter prefilled); this helper walks to a
-/// Custom provider with the given name/endpoint,
-/// then chooses the method the legacy arguments
-/// mean: a non-empty `env` is an Env provider
-/// naming that variable; an empty one is a None
-/// (keyless) provider. (Stored — the form's own
-/// default — has its own dedicated tests.)
-fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str, model: &str) {
+/// choose "+ add provider…" (which opens the preset
+/// menu, follow-up 4), choose "Custom…", and fill
+/// in the reduced form (Name + Base URL + Auth —
+/// no model: that is picked afterwards in the
+/// model dropdown). The method the legacy
+/// arguments mean: a non-empty `env` is an Env
+/// provider naming that variable; an empty one is
+/// a None (keyless) provider. (Stored — the
+/// form's own default — has its own dedicated
+/// tests.)
+fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str) {
     press_ctrl(m, KeyCode::Char('p'));
     // The add row sits right after the providers.
     let providers = m.ai.providers.len();
     for _ in 0..providers {
+        press(m, KeyCode::Down);
+    }
+    press(m, KeyCode::Enter);
+    // The preset menu: walk to "Custom…" wherever
+    // it sits (presets already set up are hidden,
+    // so its row moves).
+    let items = m.dropdown_items();
+    let custom_pos = items
+        .iter()
+        .position(|i| *i == DropItem::CustomAdd)
+        .expect("the preset menu always offers Custom…");
+    for _ in 0..custom_pos {
         press(m, KeyCode::Down);
     }
     press(m, KeyCode::Enter);
@@ -6874,28 +6915,23 @@ fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str, model
             press(m, KeyCode::Char(c));
         }
     };
-    // Preset row: cycle OpenRouter → Custom (the
-    // prefilled name/endpoint clear), then Name.
-    press(m, KeyCode::Right);
-    press(m, KeyCode::Tab);
     type_text(m, name);
     press(m, KeyCode::Tab);
     type_text(m, base_url);
     press(m, KeyCode::Tab);
     // Auth row: Stored is the default. Env is one
-    // cycle, None is two.
+    // cycle, None is two. Enter on the last row
+    // (Auth, or the Env row under Env) confirms.
     if env.is_empty() {
         press(m, KeyCode::Right);
         press(m, KeyCode::Right);
-        press(m, KeyCode::Tab);
+        press(m, KeyCode::Enter);
     } else {
         press(m, KeyCode::Right);
         press(m, KeyCode::Tab);
         type_text(m, env);
-        press(m, KeyCode::Tab);
+        press(m, KeyCode::Enter);
     }
-    type_text(m, model);
-    press(m, KeyCode::Enter);
 }
 
 #[test]
@@ -6918,7 +6954,7 @@ fn form_add_provider_falls_back_to_state_when_ai_toml_cannot_be_appended() {
         false,
     );
     open_ai(&mut m, "http://127.0.0.1:9");
-    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
+    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "");
     drop(home_env);
     assert!(m.ai.form.is_none(), "the form closed on confirm");
     assert_eq!(m.state_ai.providers.len(), 1);
@@ -6963,7 +6999,7 @@ fn form_add_provider_appends_to_a_plain_ai_toml() {
         false,
     );
     open_ai(&mut m, "http://127.0.0.1:9");
-    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
+    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "");
     drop(home_env);
     assert!(m.state_ai.providers.is_empty(), "nothing went to state");
     let after = std::fs::read_to_string(cfg_dir.join("ai.toml")).unwrap();
@@ -6995,7 +7031,7 @@ fn form_add_provider_surfaces_an_append_failure_without_falling_back() {
     let mut m = two_root_model();
     m.attach_state(Some(state_path.clone()), PersistedState::default(), false);
     open_ai(&mut m, "http://127.0.0.1:9");
-    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
+    form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "");
     drop(home_env);
     let form =
         m.ai.form
@@ -7032,15 +7068,12 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    // Follow-up 4: the add row opens the preset
+    // menu; "Custom…" opens the form (on Name,
+    // empty).
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());
-    // Past the Preset row to Name (A6g completion:
-    // the form opens on Preset, with OpenRouter's
-    // name prefilled — clear it first).
-    press(&mut m, KeyCode::Tab);
-    press(&mut m, KeyCode::End);
-    for _ in 0..10 {
-        press(&mut m, KeyCode::Backspace);
-    }
     // Name duplicates the existing "stub" provider.
     for c in "stub".chars() {
         press(&mut m, KeyCode::Char(c));
@@ -7049,7 +7082,6 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
     for c in "http://x/v1".chars() {
         press(&mut m, KeyCode::Char(c));
     }
-    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
     let form = m.ai.form.as_ref().expect("the form stayed open");
@@ -7577,7 +7609,7 @@ fn form_rejects_an_empty_name_and_typing_clears_the_error() {
     // as soon as the user types again.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m) = form_test_panel("form-empty-name");
-    form_add_provider(&mut m, "", "http://x.example/v1", "", "");
+    form_add_provider(&mut m, "", "http://x.example/v1", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
         form.error.as_deref(),
@@ -7600,7 +7632,7 @@ fn form_rejects_an_empty_or_whitespace_only_base_url() {
     // whitespace-only URL is as empty as no URL.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m) = form_test_panel("form-empty-url");
-    form_add_provider(&mut m, "Local", "", "", "");
+    form_add_provider(&mut m, "Local", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
         form.error.as_deref(),
@@ -7608,7 +7640,7 @@ fn form_rejects_an_empty_or_whitespace_only_base_url() {
     );
     assert_eq!(m.ai.providers.len(), 1);
     press(&mut m, KeyCode::Esc);
-    form_add_provider(&mut m, "Local", "   ", "", "");
+    form_add_provider(&mut m, "Local", "   ", "");
     let form = m.ai.form.as_ref().expect("the form stayed open again");
     assert_eq!(
         form.error.as_deref(),
@@ -7628,7 +7660,7 @@ fn form_rejects_a_duplicate_name_case_insensitively() {
     // names the name as typed (trimmed).
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m) = form_test_panel("form-dup-case");
-    form_add_provider(&mut m, "STUB", "http://x.example/v1", "", "");
+    form_add_provider(&mut m, "STUB", "http://x.example/v1", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
         form.error.as_deref(),
@@ -7665,13 +7697,16 @@ fn form_trims_every_field_and_strips_trailing_url_slashes() {
         "  Local  ",
         "http://localhost:11434/v1///",
         "  GEV_A6A_FORM_KEY  ",
-        "  llama3.1  ",
     );
     drop(home_env);
     assert!(m.ai.form.is_none(), "the form closed on confirm");
+    // Follow-up 4: the form has no Model field —
+    // the stored entry's model is empty (the model
+    // is chosen in the model dropdown); the fields
+    // the form still owns are trimmed as before.
     assert_eq!(
         m.state_ai.providers,
-        vec![a6a_added("Local", "http://localhost:11434/v1", "llama3.1", "GEV_A6A_FORM_KEY")],
+        vec![a6a_added("Local", "http://localhost:11434/v1", "", "GEV_A6A_FORM_KEY")],
         "the stored entry carries the trimmed fields"
     );
     let active = &m.ai.providers[m.ai.active_provider];
@@ -7746,7 +7781,7 @@ fn a6f1_form_duplicate_check_covers_fallback_names_case_insensitively() {
     if m.ai.credential_form.is_some() {
         press(&mut m, KeyCode::Esc);
     }
-    form_add_provider(&mut m, "SOLO", "http://x.example/v1", "", "");
+    form_add_provider(&mut m, "SOLO", "http://x.example/v1", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
         form.error.as_deref(),
@@ -7803,7 +7838,7 @@ fn a6f1_form_validation_precedes_the_home_decision() {
     if m.ai.credential_form.is_some() {
         press(&mut m, KeyCode::Esc);
     }
-    form_add_provider(&mut m, "local", "http://x.example/v1", "", "");
+    form_add_provider(&mut m, "local", "http://x.example/v1", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
         form.error.as_deref(),
