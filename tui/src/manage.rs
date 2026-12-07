@@ -118,15 +118,18 @@
 //!   structure here carries one — credential
 //!   *references* only.
 //!
-//! Stage shape (A6f-2): `add_provider` covers
-//! both homes; `edit_provider` /
-//! `remove_provider` are full for the state
-//! home and report-and-point for the `ai.toml`
-//! home (the span writer that makes file-defined
-//! providers editable is A6f-3, OD-2/OD-6).
-//! Rename is the `new_name` field of an edit,
-//! with the pick/override migration the brief
-//! mandates (OD-3).
+//! Stage shape: `add_provider` covers both
+//! homes (A6f-2). `edit_provider` is full for
+//! both homes since A6f-3 (the state home
+//! through its transaction renderer, the
+//! `ai.toml` home through the span writer);
+//! `remove_provider` is full for the state home
+//! and report-and-point for the `ai.toml` home
+//! until A6f-3's removal step lands it. Rename
+//! is the `new_name` field of an edit, with the
+//! pick/override migration the brief mandates
+//! (OD-3) and — since A6f-3 — the `ai.toml`
+//! selector migration (see [`edit_provider`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -134,7 +137,8 @@ use std::time::Duration;
 use crate::ai_engine::client::{
     self, AiProviders, AppendFailure, AuthMethod, CredentialError, CredentialStore, Provider,
 };
-use crate::ai_engine::persist::{self, PersistError, TransactOpts};
+use crate::ai_engine::persist::{self, PersistError, TransactOpts, VerifiedOutcome};
+use crate::ai_engine::spanwrite::{self, SelectorVerdict, SpanVerdict};
 use crate::state::{self, AddedProvider, StateError, StateOp, StateTxError};
 
 /// The strict deadline for definition writes:
@@ -459,6 +463,220 @@ fn name_conflict(
 fn effective_list(file: &AiProviders, fallbacks: &[AddedProvider]) -> Vec<Provider> {
     let fb: Vec<Provider> = fallbacks.iter().map(provider_from_added).collect();
     file.merged_with_fallbacks(&fb).list
+}
+
+/// Combine two attempted selection halves into
+/// the weaker verdict (the §7 rule: an outcome
+/// reports the worst of what its parts did).
+/// `NotApplicable` / `NotAttempted` contribute
+/// nothing when the other half attempted.
+fn combine_selection(a: SelectionHalf, b: SelectionHalf) -> SelectionHalf {
+    fn rank(h: &SelectionHalf) -> u8 {
+        match h {
+            SelectionHalf::Failed(_) => 5,
+            SelectionHalf::Pending => 4,
+            SelectionHalf::Landed {
+                durability_uncertain: true,
+            } => 3,
+            SelectionHalf::Landed {
+                durability_uncertain: false,
+            } => 2,
+            SelectionHalf::NotAttempted => 1,
+            SelectionHalf::NotApplicable => 0,
+        }
+    }
+    if rank(&a) >= rank(&b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// What the ai.toml selector migration did, as
+/// a phase of a rename (A6f-3, carried
+/// requirement 3).
+enum SelectorMigration {
+    /// The file's selector did not name the old
+    /// name (it names another provider, or there
+    /// is none): nothing was owed.
+    NotOwed,
+    /// The selector already names the new name:
+    /// the goal state holds, nothing was
+    /// written by this phase.
+    AlreadyCurrent,
+    /// The selector was rewritten to the new
+    /// name.
+    Landed { durability_uncertain: bool },
+    /// The selector write did not land
+    /// (contention at the strict deadline). It
+    /// is still owed; a retry of the rename
+    /// attempts it again.
+    Pending,
+    /// The selector write failed or its span is
+    /// unprovable; the reason says which. The
+    /// definition half stands as reported.
+    Failed(String),
+}
+
+impl SelectorMigration {
+    /// This phase's contribution to the
+    /// operation's selection half, when it has
+    /// one (`NotOwed` contributes nothing).
+    fn half(&self) -> Option<SelectionHalf> {
+        match self {
+            SelectorMigration::NotOwed => None,
+            SelectorMigration::AlreadyCurrent => Some(SelectionHalf::Landed {
+                durability_uncertain: false,
+            }),
+            SelectorMigration::Landed {
+                durability_uncertain,
+            } => Some(SelectionHalf::Landed {
+                durability_uncertain: *durability_uncertain,
+            }),
+            SelectorMigration::Pending => Some(SelectionHalf::Pending),
+            SelectorMigration::Failed(reason) => Some(SelectionHalf::Failed(reason.clone())),
+        }
+    }
+
+    /// Whether this phase performed the
+    /// migration (the selector named the old
+    /// name at its decision point and names the
+    /// new name now, by this phase's write).
+    fn migrated(&self) -> bool {
+        matches!(self, SelectorMigration::Landed { .. })
+    }
+}
+
+/// Migrate the `ai.toml` top-level selector from
+/// `old` to `new` as its own span transaction
+/// (the selection-phase form, for a rename whose
+/// definition lives in the state home — a
+/// file-home rename's selector rides its
+/// definition transaction instead). The decision
+/// is made on the file's fresh bytes inside the
+/// lock, and the committed bytes are verified
+/// against the intended parse before the lock
+/// releases (the `transact_verified`
+/// discipline), so the verdict is about the
+/// bytes this transaction committed.
+fn migrate_selector(ai_path: &Path, old: &str, new: &str) -> SelectorMigration {
+    let produced: std::rc::Rc<std::cell::RefCell<Option<(Vec<Provider>, Option<String>)>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let verdict: std::rc::Rc<std::cell::RefCell<Option<SelectorMigration>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let opts = TransactOpts::new(STRICT_DEADLINE);
+    let result = persist::transact_verified(
+        ai_path,
+        &opts,
+        |current| {
+            let Some(text) = current else {
+                *verdict.borrow_mut() = Some(SelectorMigration::NotOwed);
+                return Ok(None);
+            };
+            let parsed = AiProviders::from_toml_str(text);
+            match parsed.preferred.as_deref() {
+                Some(p) if p == new => {
+                    *verdict.borrow_mut() = Some(SelectorMigration::AlreadyCurrent);
+                    Ok(None)
+                }
+                Some(p) if p == old => match spanwrite::span_rewrite_selector(text, old, new) {
+                    SelectorVerdict::Applied(next_text) => {
+                        let after = AiProviders::from_toml_str(&next_text);
+                        *produced.borrow_mut() =
+                            Some((after.list.clone(), after.preferred.clone()));
+                        *verdict.borrow_mut() = Some(SelectorMigration::Landed {
+                            durability_uncertain: false,
+                        });
+                        Ok(Some(next_text))
+                    }
+                    SelectorVerdict::AlreadyCurrent => {
+                        *verdict.borrow_mut() = Some(SelectorMigration::AlreadyCurrent);
+                        Ok(None)
+                    }
+                    SelectorVerdict::NotPresent => {
+                        *verdict.borrow_mut() = Some(SelectorMigration::NotOwed);
+                        Ok(None)
+                    }
+                    SelectorVerdict::Unmanaged(reason) => Err(reason),
+                },
+                _ => {
+                    *verdict.borrow_mut() = Some(SelectorMigration::NotOwed);
+                    Ok(None)
+                }
+            }
+        },
+        |committed| {
+            let binding = produced.borrow();
+            let Some((list, preferred)) = binding.as_ref() else {
+                return false;
+            };
+            let after = AiProviders::from_toml_str(committed);
+            after.list == *list && after.preferred == *preferred
+        },
+    );
+    match result {
+        Ok(VerifiedOutcome::Verified) => verdict
+            .borrow_mut()
+            .take()
+            .unwrap_or(SelectorMigration::NotOwed),
+        Ok(VerifiedOutcome::Unconfirmed) => SelectorMigration::Landed {
+            durability_uncertain: true,
+        },
+        Ok(VerifiedOutcome::Unchanged) => verdict
+            .borrow_mut()
+            .take()
+            .unwrap_or(SelectorMigration::NotOwed),
+        Err(PersistError::PostCommitDurability(_)) => SelectorMigration::Landed {
+            durability_uncertain: true,
+        },
+        Err(PersistError::Aborted(reason)) => SelectorMigration::Failed(reason),
+        Err(PersistError::LockContended) => SelectorMigration::Pending,
+        Err(PersistError::MalformedContent) => SelectorMigration::Failed(
+            "ai.toml is not valid UTF-8 text — its selector cannot be proven".to_string(),
+        ),
+        Err(e) => SelectorMigration::Failed(e.to_string()),
+    }
+}
+
+/// The state-side selection migration a
+/// file-home rename owes (the pick and the model
+/// override follow the new name), as a
+/// preference-class transaction computed from
+/// the fresh state.
+fn rename_selection_in_state(
+    state_path: &Path,
+    old: &str,
+    new: &str,
+) -> (SelectionHalf, Option<PathBuf>) {
+    let opts = TransactOpts::new(PREF_DEADLINE);
+    let result = state::transact_state_with(state_path, &opts, |fresh| {
+        let mut ops = Vec::new();
+        if fresh.ai.provider.as_deref() == Some(old) {
+            ops.push(StateOp::SetAiProvider(Some(new.to_string())));
+        }
+        if let Some(model) = fresh.ai.model_for(old) {
+            let model = model.to_string();
+            ops.push(StateOp::RemoveAiModel {
+                provider: old.to_string(),
+            });
+            ops.push(StateOp::SetAiModel {
+                provider: new.to_string(),
+                model,
+            });
+        }
+        Ok::<_, std::convert::Infallible>((ops, ()))
+    });
+    match result {
+        Ok((commit, ())) => (
+            SelectionHalf::Landed {
+                durability_uncertain: commit.durability_uncertain,
+            },
+            commit.backup,
+        ),
+        Err(StateTxError::Aborted(never)) => match never {},
+        Err(StateTxError::Failed(StateError::LockContended)) => (SelectionHalf::Pending, None),
+        Err(StateTxError::Failed(e)) => (SelectionHalf::Failed(e.to_string()), None),
+    }
 }
 
 /// Run the separate preference-class selection
@@ -839,12 +1057,14 @@ pub enum EditDefinition {
     /// by parsed-state comparison): nothing was
     /// written again.
     AlreadyApplied { home: Home },
-    /// The definition lives in `ai.toml`, whose
-    /// edit path is the A6f-3 span writer: in
-    /// this stage the operation reports the home
-    /// and points the host at the file — it does
-    /// not edit it. Nothing was written.
-    ReportAndPoint { home: Home },
+    /// The definition lives in `ai.toml` but its
+    /// span is not provable by the span writer
+    /// (A6f-3): the file or the entry is outside
+    /// the writer's provable boundary, and the
+    /// reason says why. Nothing was written; the
+    /// host points the user at the file to edit
+    /// by hand.
+    Unmanaged { home: Home, reason: String },
     /// No definition with the addressed name
     /// exists in the addressed home.
     NotFound,
@@ -882,6 +1102,16 @@ pub struct EditFacts {
     /// effective provider under that name is the
     /// other home's, unchanged.
     pub shadowed: bool,
+    /// A rename migrated the `ai.toml` top-level
+    /// selector (`provider = "..."`) from the old
+    /// name to the new one (A6f-3, carried
+    /// requirement 3): the selector named the
+    /// renamed provider when the operation began
+    /// and names the new name now. The write
+    /// itself is reported in the outcome's
+    /// selection half; this fact records that the
+    /// migration was this operation's to make.
+    pub selector_migrated: bool,
 }
 
 /// The outcome of [`edit_provider`].
@@ -1040,22 +1270,27 @@ enum EditValue {
 /// (the state renderer's unknown-key
 /// preservation is untouched by this layer).
 ///
-/// The state home is fully operational; a
-/// definition in `ai.toml` resolves as
-/// [`EditDefinition::ReportAndPoint`] in this
-/// stage (the span writer is A6f-3). Rename (the
-/// edit's `new_name`) migrates the state-side
-/// selection in the same transaction: the pick
-/// follows when it names the provider, and a
-/// model override keyed by the old name is
-/// re-keyed (replacing a stale override keyed
-/// by the new name, should one exist). The
-/// `ai.toml` config selector (`provider = "..."`)
-/// is not selection state this operation owns —
-/// a rename of a file-defined provider is
-/// report-and-point here in any case, and for a
-/// state-defined provider the selector names a
-/// file-side choice the host surfaces.
+/// Both homes are fully operational (A6f-3):
+/// the state home edits through its transaction
+/// renderer; the `ai.toml` home edits through
+/// the span writer (`ai_engine::spanwrite`)
+/// inside a verified span transaction, and a
+/// definition whose span is not provable
+/// resolves as [`EditDefinition::Unmanaged`] —
+/// nothing written, the host points at the file.
+/// Rename (the edit's `new_name`) migrates the
+/// selection: the state-side pick and model
+/// overrides follow the new name (in the
+/// definition's own transaction in the state
+/// home; in a separate preference-class
+/// transaction for a file-home rename), and the
+/// `ai.toml` top-level selector migrates too
+/// when it names the renamed provider (carried
+/// requirement 3) — riding the definition
+/// transaction for a file-home rename, as a
+/// selection-phase span transaction for a
+/// state-home rename — reported in the selection
+/// half and in [`EditFacts::selector_migrated`].
 ///
 /// `store`, when supplied, is consulted *after*
 /// the edit lands for one fact only: whether a
@@ -1162,19 +1397,44 @@ fn edit_provider_locked(
         );
     }
     if target == Home::AiToml {
-        return (
-            EditOutcome {
-                definition: EditDefinition::ReportAndPoint {
-                    home: Home::AiToml,
-                },
-                selection: SelectionHalf::NotAttempted,
-                facts: EditFacts::default(),
-                state_backup: None,
-            },
-            None,
-        );
+        return edit_in_file(ai_path, state_path, name, edit);
     }
-    edit_in_state(ai_path, state_path, name, edit)
+    let (mut outcome, credential_change) = edit_in_state(ai_path, state_path, name, edit);
+    // A state-home rename's selector migration is
+    // a selection-phase span transaction on
+    // ai.toml (the definition's own transaction
+    // could not carry it — different file). It
+    // runs whenever the rename landed or was
+    // already in effect, so a retry after a
+    // pending selector write attempts it again.
+    if renaming_applies(name, edit)
+        && matches!(
+            outcome.definition,
+            EditDefinition::Edited { .. } | EditDefinition::AlreadyApplied { .. }
+        )
+    {
+        let migration = migrate_selector(ai_path, name, new_name.unwrap_or_default());
+        if migration.migrated() {
+            outcome.facts.selector_migrated = true;
+        }
+        if let Some(half) = migration.half() {
+            let base = match outcome.selection {
+                SelectionHalf::NotApplicable => SelectionHalf::NotAttempted,
+                ref other => other.clone(),
+            };
+            outcome.selection = combine_selection(base, half);
+        }
+    }
+    (outcome, credential_change)
+}
+
+/// Whether an edit renames the provider to a
+/// different, non-empty name.
+fn renaming_applies(name: &str, edit: &ProviderEdit) -> bool {
+    edit.new_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|n| !n.is_empty() && n != name)
 }
 
 /// The state-home edit: one strict transaction
@@ -1218,6 +1478,7 @@ fn edit_in_state(
                                     .list
                                     .iter()
                                     .any(|p| p.name == existing.name),
+                                selector_migrated: false,
                             };
                             let credential_change = (existing.auth == AuthMethod::Stored
                                 && edit.credential.is_some())
@@ -1254,6 +1515,7 @@ fn edit_in_state(
                 && next.base_url != current.base_url,
             credential_resolves: None,
             shadowed,
+            selector_migrated: false,
         };
         if next == current {
             return Ok((Vec::new(), (EditValue::AlreadyApplied, facts, None)));
@@ -1365,6 +1627,450 @@ fn edit_in_state(
             state_backup: commit.backup,
         },
         credential_change,
+    )
+}
+
+/// A refusal raised inside the file-home edit's
+/// span transaction.
+enum FileEditRefusal {
+    NotFound,
+    Validation(ValidationFailure),
+    Duplicate(Home),
+    Unmanaged(String),
+}
+
+/// Whether a file-home rename's selector
+/// migration rode its definition transaction.
+enum SelectorRide {
+    /// The selector did not name the old name.
+    NotOwed,
+    /// The selector already named the new name.
+    AlreadyCurrent,
+    /// The rewrite rode this transaction's write.
+    Rode,
+}
+
+/// What the file-home edit's transaction
+/// decided, carried out beside the commit.
+struct FileEditValue {
+    edited: bool,
+    facts: EditFacts,
+    credential_change: Option<String>,
+    ride: SelectorRide,
+}
+
+/// The file-home edit (A6f-3): one strict,
+/// verified span transaction on `ai.toml`. The
+/// edit is validated as a unit against the
+/// file's fresh bytes inside the lock (the same
+/// `apply_edit` interpretation as the state
+/// home), duplicate validation for a rename runs
+/// against both homes at the same decision
+/// point, and the span writer produces the new
+/// bytes — or refuses them as unmanaged, in
+/// which case nothing is written. A rename's
+/// selector migration rides this transaction
+/// (same file: the definition and its selector
+/// land or fail together, so no intermediate
+/// state has the entry renamed under a stale
+/// selector); the state-side pick/override
+/// migration runs afterwards as the rename's
+/// selection phase.
+fn edit_in_file(
+    ai_path: &Path,
+    state_path: &Path,
+    name: &str,
+    edit: &ProviderEdit,
+) -> (EditOutcome, Option<String>) {
+    let new_name = edit.new_name.as_deref().map(str::trim).unwrap_or("");
+    let renaming = !new_name.is_empty() && new_name != name;
+    let produced: std::rc::Rc<
+        std::cell::RefCell<Option<(Vec<Provider>, Option<String>, FileEditValue)>>,
+    > = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let opts = TransactOpts::new(STRICT_DEADLINE);
+    let result = persist::transact_verified(
+        ai_path,
+        &opts,
+        {
+            let produced = produced.clone();
+            move |current| -> Result<Option<String>, FileEditRefusal> {
+                let Some(text) = current else {
+                    return Err(FileEditRefusal::NotFound);
+                };
+                let parsed = AiProviders::from_toml_str(text);
+                // Resolve the addressed definition
+                // and the edit's post-state, or the
+                // landed-rename re-attempt.
+                let (current_p, next) =
+                    match parsed.list.iter().position(|p| p.name == name) {
+                        Some(pos) => {
+                            let current_p = parsed.list[pos].clone();
+                            let next = provider_from_added(
+                                &apply_edit(&added_from_provider(&current_p), edit)
+                                    .map_err(FileEditRefusal::Validation)?,
+                            );
+                            if next.name != current_p.name {
+                                let conflict = parsed.list.iter().enumerate().any(|(i, p)| {
+                                    i != pos && p.name.eq_ignore_ascii_case(&next.name)
+                                });
+                                if conflict {
+                                    return Err(FileEditRefusal::Duplicate(Home::AiToml));
+                                }
+                                let fallbacks =
+                                    state::load_from_path(state_path).ai.providers;
+                                if fallbacks
+                                    .iter()
+                                    .any(|p| p.name.eq_ignore_ascii_case(&next.name))
+                                {
+                                    return Err(FileEditRefusal::Duplicate(Home::State));
+                                }
+                            }
+                            (current_p, next)
+                        }
+                        None => {
+                            if renaming {
+                                if let Some(existing) =
+                                    parsed.list.iter().find(|p| p.name == new_name)
+                                {
+                                    if edit_already_reflected(
+                                        &added_from_provider(existing),
+                                        edit,
+                                    ) {
+                                        let existing = existing.clone();
+                                        let facts = EditFacts {
+                                            origin_rebind_required: edit.base_url.is_some()
+                                                && existing.auth == AuthMethod::Stored,
+                                            credential_resolves: None,
+                                            shadowed: false,
+                                            selector_migrated: false,
+                                        };
+                                        let credential_change =
+                                            (existing.auth == AuthMethod::Stored
+                                                && edit.credential.is_some())
+                                            .then(|| existing.credential.clone());
+                                        let value = FileEditValue {
+                                            edited: false,
+                                            facts,
+                                            credential_change,
+                                            ride: SelectorRide::NotOwed,
+                                        };
+                                        // The selector may
+                                        // still be owed
+                                        // (a hand edit
+                                        // restored the old
+                                        // name): fall
+                                        // through to the
+                                        // selector step
+                                        // with the current
+                                        // text as the base.
+                                        let mut value = value;
+                                        let mut final_text = text.to_string();
+                                        match parsed.preferred.as_deref() {
+                                            Some(p) if p == name => {
+                                                match spanwrite::span_rewrite_selector(
+                                                    text,
+                                                    name,
+                                                    new_name,
+                                                ) {
+                                                    SelectorVerdict::Applied(t2) => {
+                                                        final_text = t2;
+                                                        value.ride = SelectorRide::Rode;
+                                                    }
+                                                    SelectorVerdict::AlreadyCurrent => {
+                                                        value.ride =
+                                                            SelectorRide::AlreadyCurrent;
+                                                    }
+                                                    SelectorVerdict::NotPresent => {}
+                                                    SelectorVerdict::Unmanaged(reason) => {
+                                                        return Err(FileEditRefusal::Unmanaged(
+                                                            reason,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Some(p) if p == new_name => {
+                                                value.ride = SelectorRide::AlreadyCurrent;
+                                            }
+                                            _ => {}
+                                        }
+                                        let after = AiProviders::from_toml_str(&final_text);
+                                        *produced.borrow_mut() = Some((
+                                            after.list.clone(),
+                                            after.preferred.clone(),
+                                            value,
+                                        ));
+                                        return Ok(
+                                            if final_text != text {
+                                                Some(final_text)
+                                            } else {
+                                                None
+                                            },
+                                        );
+                                    }
+                                    return Err(FileEditRefusal::Duplicate(Home::AiToml));
+                                }
+                                let fallbacks = state::load_from_path(state_path).ai.providers;
+                                if fallbacks.iter().any(|p| p.name == new_name) {
+                                    return Err(FileEditRefusal::Duplicate(Home::State));
+                                }
+                            }
+                            return Err(FileEditRefusal::NotFound);
+                        }
+                    };
+                let facts = EditFacts {
+                    origin_rebind_required: current_p.auth == AuthMethod::Stored
+                        && next.auth == AuthMethod::Stored
+                        && next.base_url != current_p.base_url,
+                    credential_resolves: None,
+                    shadowed: false,
+                    selector_migrated: false,
+                };
+                let pre_ref =
+                    (current_p.auth == AuthMethod::Stored).then(|| current_p.credential.clone());
+                let post_ref =
+                    (next.auth == AuthMethod::Stored).then(|| next.credential.clone());
+                let credential_change = if post_ref != pre_ref { post_ref } else { None };
+                // The definition write itself.
+                let (mut final_text, edited) = match spanwrite::span_edit(text, name, &next) {
+                    SpanVerdict::Applied(t) => (t, true),
+                    SpanVerdict::AlreadyApplied => (text.to_string(), false),
+                    SpanVerdict::Unmanaged(reason) => {
+                        return Err(FileEditRefusal::Unmanaged(reason));
+                    }
+                };
+                // The selector migration rides the
+                // same write (see the fn doc).
+                let mut ride = SelectorRide::NotOwed;
+                if renaming {
+                    match parsed.preferred.as_deref() {
+                        Some(p) if p == name => {
+                            match spanwrite::span_rewrite_selector(&final_text, name, new_name) {
+                                SelectorVerdict::Applied(t2) => {
+                                    final_text = t2;
+                                    ride = SelectorRide::Rode;
+                                }
+                                SelectorVerdict::AlreadyCurrent => {
+                                    ride = SelectorRide::AlreadyCurrent;
+                                }
+                                SelectorVerdict::NotPresent => {}
+                                SelectorVerdict::Unmanaged(reason) => {
+                                    return Err(FileEditRefusal::Unmanaged(reason));
+                                }
+                            }
+                        }
+                        Some(p) if p == new_name => {
+                            ride = SelectorRide::AlreadyCurrent;
+                        }
+                        _ => {}
+                    }
+                }
+                let after = AiProviders::from_toml_str(&final_text);
+                let value = FileEditValue {
+                    edited,
+                    facts,
+                    credential_change,
+                    ride,
+                };
+                *produced.borrow_mut() =
+                    Some((after.list.clone(), after.preferred.clone(), value));
+                Ok(if final_text != text {
+                    Some(final_text)
+                } else {
+                    None
+                })
+            }
+        },
+        {
+            let produced = produced.clone();
+            move |committed: &str| {
+                let binding = produced.borrow();
+                let Some((list, preferred, _)) = binding.as_ref() else {
+                    return false;
+                };
+                let after = AiProviders::from_toml_str(committed);
+                after.list == *list && after.preferred == *preferred
+            }
+        },
+    );
+    let (durability_uncertain, value) = match result {
+        Ok(VerifiedOutcome::Verified) => (false, produced.borrow_mut().take().map(|(_, _, v)| v)),
+        Ok(VerifiedOutcome::Unchanged) => (false, produced.borrow_mut().take().map(|(_, _, v)| v)),
+        Ok(VerifiedOutcome::Unconfirmed) => {
+            (true, produced.borrow_mut().take().map(|(_, _, v)| v))
+        }
+        Err(PersistError::PostCommitDurability(_)) => {
+            (true, produced.borrow_mut().take().map(|(_, _, v)| v))
+        }
+        Err(PersistError::Aborted(FileEditRefusal::NotFound)) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::NotFound,
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::Aborted(FileEditRefusal::Validation(failure))) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Rejected(failure),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::Aborted(FileEditRefusal::Duplicate(existing_home))) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Rejected(ValidationFailure::DuplicateName {
+                        name: new_name.to_string(),
+                        existing_home,
+                    }),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::Aborted(FileEditRefusal::Unmanaged(reason))) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Unmanaged {
+                        home: Home::AiToml,
+                        reason,
+                    },
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::MalformedContent) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Unmanaged {
+                        home: Home::AiToml,
+                        reason: "ai.toml is not valid UTF-8 text — its spans cannot be proven"
+                            .to_string(),
+                    },
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::LockUnavailable(e)) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Failed(ManageFailure::Append(
+                        AppendFailure::LockUnavailable(e),
+                    )),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::LockContended) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Failed(ManageFailure::Append(
+                        AppendFailure::LockContended,
+                    )),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::ReadFailed(e)) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Failed(ManageFailure::Append(
+                        AppendFailure::ReadFailed(e),
+                    )),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+        Err(PersistError::PreCommit(e)) => {
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Failed(ManageFailure::Append(
+                        AppendFailure::PreCommit(e),
+                    )),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
+        }
+    };
+    let Some(value) = value else {
+        // A committed transaction always ran its
+        // transform; reaching here would mean the
+        // mechanism broke its own contract.
+        return (
+            EditOutcome {
+                definition: EditDefinition::Failed(ManageFailure::Append(
+                    AppendFailure::PreCommit(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "the edit transaction committed without a verdict",
+                    )),
+                )),
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            },
+            None,
+        );
+    };
+    // The rename's state-side selection phase.
+    let (selection, state_backup) = if renaming {
+        let (half, backup) = rename_selection_in_state(state_path, name, new_name);
+        let selector_half = match &value.ride {
+            SelectorRide::Rode => SelectionHalf::Landed {
+                durability_uncertain,
+            },
+            SelectorRide::AlreadyCurrent => SelectionHalf::Landed {
+                durability_uncertain: false,
+            },
+            SelectorRide::NotOwed => SelectionHalf::NotApplicable,
+        };
+        (combine_selection(half, selector_half), backup)
+    } else {
+        (SelectionHalf::NotApplicable, None)
+    };
+    let mut facts = value.facts;
+    facts.selector_migrated = matches!(value.ride, SelectorRide::Rode);
+    (
+        EditOutcome {
+            definition: if value.edited {
+                EditDefinition::Edited {
+                    home: Home::AiToml,
+                    durability_uncertain,
+                }
+            } else {
+                EditDefinition::AlreadyApplied { home: Home::AiToml }
+            },
+            selection,
+            facts,
+            state_backup,
+        },
+        value.credential_change,
     )
 }
 
@@ -2411,7 +3117,14 @@ mod tests {
     }
 
     #[test]
-    fn a6f2_edit_of_a_file_provider_is_report_and_point() {
+    fn a6f3_edit_of_a_file_provider_lands_via_the_span_writer() {
+        // The A6f-2 report-and-point pin, flipped
+        // by A6f-3's adoption (OD-2/OD-6): the
+        // edit now LANDS in ai.toml through the
+        // span writer — only the model line
+        // changes — and the state file is
+        // untouched (a non-rename edit has no
+        // selection component).
         let dir = test_dir("edit-rap");
         let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
         let state_path = write(&dir, "state.toml", "preset = \"Matrix\"\n");
@@ -2424,18 +3137,32 @@ mod tests {
         assert!(
             matches!(
                 outcome.definition,
-                EditDefinition::ReportAndPoint {
-                    home: Home::AiToml
+                EditDefinition::Edited {
+                    home: Home::AiToml,
+                    durability_uncertain: false
                 }
             ),
             "{:?}",
             outcome.definition
         );
+        assert_eq!(outcome.selection, SelectionHalf::NotApplicable);
         assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before);
-        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ELIGIBLE_AI);
+        let expected = ELIGIBLE_AI.replace("model = \"m0\"", "model = \"m9\"");
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), expected);
+        // A retry of the same edit resolves
+        // already-applied by parsed state.
+        let outcome = edit_provider(&ai, &state_path, "Existing", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::AlreadyApplied { home: Home::AiToml }
+            ),
+            "{:?}",
+            outcome.definition
+        );
         // Addressed at ai.toml but defined only
-        // in state: a plain absence, never a
-        // report-and-point at the wrong home.
+        // in state: a plain absence, never an
+        // edit at the wrong home.
         let state_path2 = write(
             &dir,
             "state2.toml",
@@ -2454,6 +3181,257 @@ mod tests {
             "{:?}",
             outcome.definition
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const SELECTOR_AI: &str = "provider = \"Two\"\n\n[[providers]]\nname = \"One\"\nbase_url = \"https://one.test/v1\"\napi_key_env = \"ONE_KEY\"\nmodel = \"m1\"\n\n[[providers]]\nname = \"Two\"\nbase_url = \"https://two.test/v1\"\napi_key_env = \"TWO_KEY\"\nmodel = \"m2\"\n";
+
+    #[test]
+    fn a6f3_file_rename_migrates_the_selector_pick_and_override() {
+        // Carried requirement 3, file home: the
+        // selector names the renamed provider, so
+        // it migrates — riding the definition
+        // transaction (the file shows the new
+        // name in both places, atomically) — and
+        // the state pick/override follow in the
+        // selection phase.
+        let dir = test_dir("edit-file-rename-selector");
+        let ai = write(&dir, "ai.toml", SELECTOR_AI);
+        let state_path = write(
+            &dir,
+            "state.toml",
+            "ai_provider = \"Two\"\n\n[ai_models]\n\"Two\" = \"custom-m\"\n",
+        );
+        let edit = ProviderEdit {
+            new_name: Some("TwoEU".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Two", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Edited { home: Home::AiToml, .. }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(outcome.facts.selector_migrated);
+        assert_eq!(
+            outcome.selection,
+            SelectionHalf::Landed {
+                durability_uncertain: false
+            }
+        );
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(text.contains("provider = \"TwoEU\""), "{text}");
+        assert!(text.contains("name = \"TwoEU\""));
+        let parsed = AiProviders::from_toml_str(&text);
+        assert_eq!(parsed.preferred.as_deref(), Some("TwoEU"));
+        assert_eq!(parsed.list.len(), 2);
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.provider.as_deref(), Some("TwoEU"));
+        assert_eq!(state.ai.model_for("TwoEU"), Some("custom-m"));
+        assert_eq!(state.ai.model_for("Two"), None);
+        // A retry resolves already-applied and
+        // reports no fresh migration.
+        let outcome = edit_provider(&ai, &state_path, "Two", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::AlreadyApplied { home: Home::AiToml }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(!outcome.facts.selector_migrated);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f3_file_rename_leaves_a_selector_naming_another_provider() {
+        // The selector names "One"; renaming "Two"
+        // is not the selector's business.
+        let dir = test_dir("edit-file-rename-selector-other");
+        let ai_text = SELECTOR_AI.replace("provider = \"Two\"", "provider = \"One\"");
+        let ai = write(&dir, "ai.toml", &ai_text);
+        let state_path = dir.join("state.toml");
+        let edit = ProviderEdit {
+            new_name: Some("TwoEU".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Two", None, &edit, None);
+        assert!(matches!(
+            outcome.definition,
+            EditDefinition::Edited { home: Home::AiToml, .. }
+        ));
+        assert!(!outcome.facts.selector_migrated);
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(text.contains("provider = \"One\""), "{text}");
+        assert_eq!(
+            AiProviders::from_toml_str(&text).preferred.as_deref(),
+            Some("One")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f3_state_rename_migrates_the_ai_toml_selector() {
+        // Carried requirement 3, state home: the
+        // definition transaction cannot carry the
+        // selector (different file), so the
+        // migration runs as a selection-phase span
+        // transaction — and lands.
+        let dir = test_dir("edit-state-rename-selector");
+        let ai = write(&dir, "ai.toml", SELECTOR_AI);
+        let state_path = write(
+            &dir,
+            "state.toml",
+            &fallback_block("Beta", "https://beta.test/v1"),
+        );
+        // Point the selector at the state
+        // provider for this scenario.
+        let ai_text = SELECTOR_AI.replace("provider = \"Two\"", "provider = \"Beta\"");
+        std::fs::write(&ai, &ai_text).unwrap();
+        let edit = ProviderEdit {
+            new_name: Some("BetaEU".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Beta", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Edited { home: Home::State, .. }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(outcome.facts.selector_migrated);
+        assert_eq!(
+            outcome.selection,
+            SelectionHalf::Landed {
+                durability_uncertain: false
+            }
+        );
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(text.contains("provider = \"BetaEU\""), "{text}");
+        // The file's provider definitions are
+        // untouched by the selector write.
+        assert_eq!(AiProviders::from_toml_str(&text).list.len(), 2);
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers[0].name, "BetaEU");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f3_state_rename_with_an_unprovable_selector_fails_only_the_selection_half() {
+        // The selector uses a quoted key: the
+        // parser reads it, the writer cannot
+        // locate it. §7: the definition half
+        // stands (the rename landed in state);
+        // the selection half reports the failure
+        // distinctly, and the file is unchanged.
+        let dir = test_dir("edit-state-rename-selector-unmanaged");
+        let ai_text = SELECTOR_AI.replace("provider = \"Two\"", "\"provider\" = \"Beta\"");
+        let ai = write(&dir, "ai.toml", &ai_text);
+        let state_path = write(
+            &dir,
+            "state.toml",
+            &fallback_block("Beta", "https://beta.test/v1"),
+        );
+        let edit = ProviderEdit {
+            new_name: Some("BetaEU".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Beta", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Edited { home: Home::State, .. }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(!outcome.facts.selector_migrated);
+        assert!(
+            matches!(outcome.selection, SelectionHalf::Failed(_)),
+            "{:?}",
+            outcome.selection
+        );
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text);
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers[0].name, "BetaEU");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f3_edit_of_an_unprovable_file_entry_is_unmanaged_and_writes_nothing() {
+        // A quoted `name` key: the parser reads
+        // the entry, the writer cannot locate its
+        // field line — the per-entry unmanaged
+        // boundary, surfaced as a typed outcome.
+        let dir = test_dir("edit-file-unmanaged");
+        let ai_text = "[[providers]]\n\"name\" = \"Quoted\"\nbase_url = \"https://q.test/v1\"\nmodel = \"qm\"\n";
+        let ai = write(&dir, "ai.toml", ai_text);
+        let state_path = dir.join("state.toml");
+        let edit = ProviderEdit {
+            model: Some("qm2".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Quoted", None, &edit, None);
+        match &outcome.definition {
+            EditDefinition::Unmanaged { home, reason } => {
+                assert_eq!(*home, Home::AiToml);
+                assert!(reason.contains("name"), "{reason}");
+            }
+            other => panic!("expected Unmanaged, got {other:?}"),
+        }
+        assert_eq!(outcome.selection, SelectionHalf::NotAttempted);
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text);
+        assert!(!state_path.exists(), "an unmanaged edit writes nothing anywhere");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f3_file_edit_validation_runs_inside_the_transaction() {
+        let dir = test_dir("edit-file-validation");
+        let ai = write(&dir, "ai.toml", SELECTOR_AI);
+        let state_path = dir.join("state.toml");
+        // A rename onto an existing file name is
+        // a duplicate refusal; the file is
+        // unchanged.
+        let edit = ProviderEdit {
+            new_name: Some("one".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Two", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Rejected(ValidationFailure::DuplicateName {
+                    existing_home: Home::AiToml,
+                    ..
+                })
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), SELECTOR_AI);
+        // An edit whose result empties the
+        // endpoint is refused the same way.
+        let edit = ProviderEdit {
+            base_url: Some(String::new()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Two", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Rejected(ValidationFailure::EmptyBaseUrl)
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), SELECTOR_AI);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2862,7 +3840,7 @@ mod tests {
             EditDefinition::AlreadyApplied { .. } => "already",
             EditDefinition::Rejected(ValidationFailure::DuplicateName { .. }) => "duplicate",
             EditDefinition::Rejected(_) => "rejected",
-            EditDefinition::ReportAndPoint { .. } => "report-and-point",
+            EditDefinition::Unmanaged { .. } => "unmanaged",
             EditDefinition::NotFound => "not-found",
             EditDefinition::Failed(_) => "failed",
         }

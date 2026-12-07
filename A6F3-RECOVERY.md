@@ -206,13 +206,39 @@ management lock:
   including the amended edge cell (the probe's mechanical-rule
   expectation deliberately NOT carried over, per safeguard 4).
 
+- Step (c) DONE: `edit_provider` is fully operational for the
+  ai.toml home. `EditDefinition::ReportAndPoint` retired in favor
+  of `Edited` / `AlreadyApplied` / `Unmanaged { home, reason }`;
+  the file-home edit is one strict verified span transaction
+  (`edit_in_file`): `apply_edit` validation and cross-home
+  duplicate checks inside the lock, span verdicts mapped to
+  outcomes, PostCommitDurability → Edited{durability_uncertain}.
+  Selector migration (requirement 3) lives in this layer only:
+  a file-home rename's selector rewrite rides the definition
+  transaction (same file, atomic); a state-home rename's runs as
+  a selection-phase span transaction (`migrate_selector`).
+  `EditFacts.selector_migrated` added; selection halves combine
+  weakest-wins (`combine_selection`). One A6f-2 pin flipped as
+  prescribed: `a6f2_edit_of_a_file_provider_is_report_and_point`
+  → `a6f3_edit_of_a_file_provider_lands_via_the_span_writer`
+  (its NotFound half retained verbatim). Six new pins: file
+  rename migrating selector+pick+override (incl. retry),
+  selector naming another provider untouched, state rename
+  migrating the selector, unprovable selector failing only the
+  selection half, per-entry Unmanaged writing nothing, in-
+  transaction validation (duplicate + empty endpoint).
+  Targeted batch: `manage::` 45/45.
+
 ## Exact next action
 
-Step (c): adopt the writer in `edit_provider` for the ai.toml
-home — replace `EditDefinition::ReportAndPoint` with landed /
-already-applied / `Unmanaged` outcomes, run the span transaction
-via `persist::transact_verified`, and implement selector
-migration on rename (rides the definition transaction for a
-file-home rename; a selection-phase transaction for a state-home
-rename), reported in the selection half with
-`EditFacts.selector_migrated`.
+Step (d): adopt the writer in `remove_provider` for the ai.toml
+home (selector clearing rides the definition transaction;
+pick/override cleanup + the requirement-4 block ride a state
+selection transaction; the owed-selection retry resolves
+AlreadyApplied and completes the selection half), retire
+`RemoveDefinition::ReportAndPoint` for `Unmanaged`, and land
+requirement 4: the state `[[ai_blocked]]` record
+(`AiSlice.blocked` + `StateOp::SetAiBlocked`), the engine's
+`AiProviders.selection_blocks` + `resolve` checks, the one-line
+panel threading in `open_ai_panel`, and the removal paths
+setting/clearing blocks per the recorded rules.
