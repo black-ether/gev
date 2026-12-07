@@ -4361,22 +4361,24 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
 /// holds the given stored providers; state is
 /// attached at the home's state path so the
 /// management paths are live. The config dir is
-/// made posture-compliant for the file store
-/// (0755), as the gevcard fixtures do.
+/// put under the controlled fixture descriptor
+/// on every platform, through the E4
+/// test-support mechanism (0755 on Unix; the
+/// controlled ACL on Windows, where a directory
+/// created under %TEMP% inherits ACEs the file
+/// store's posture rule rightly refuses — the
+/// E1 finding). Production enforcement is
+/// untouched: the fixture earns approval on the
+/// descriptor's merits.
 fn a6g_credential_home(tag: &str, providers_toml: &str) -> (ConfigHome, Model) {
     let home = ConfigHome::new(tag);
     home.write_ai_toml(&format!(
         "{providers_toml}\n[gevcard]\nstorage = \"file\"\n"
     ));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            home.config_dir(),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+        &home.config_dir(),
+    )
+    .unwrap();
     let state_path = home.config_dir().join("state.toml");
     let mut m = two_root_model();
     m.attach_state(
@@ -4467,13 +4469,20 @@ fn a6g_credential_form_delete_reports_the_store_outcome() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-to-delete").unwrap();
-    crate::manage::setup_credential(
+    let setup = crate::manage::setup_credential(
         &home.ai_toml_path(),
         crate::ai_engine::gevcard::PlaintextConsent::Approved,
         "vault-main",
         &envelope,
     )
     .unwrap();
+    assert!(
+        matches!(
+            setup,
+            crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+        ),
+        "the fixture setup completes, not merely returns: {setup:?}"
+    );
     press_ctrl(&mut m, KeyCode::Char('p'));
     press_ctrl(&mut m, KeyCode::Char('k'));
     assert!(m.ai.credential_form.is_some());
@@ -4509,13 +4518,20 @@ fn a6g_credential_form_delete_refuses_while_another_provider_references_it() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-shared").unwrap();
-    crate::manage::setup_credential(
+    let setup = crate::manage::setup_credential(
         &home.ai_toml_path(),
         crate::ai_engine::gevcard::PlaintextConsent::Approved,
         "shared",
         &envelope,
     )
     .unwrap();
+    assert!(
+        matches!(
+            setup,
+            crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+        ),
+        "the fixture setup completes, not merely returns: {setup:?}"
+    );
     press_ctrl(&mut m, KeyCode::Char('p'));
     press_ctrl(&mut m, KeyCode::Char('k'));
     assert!(m.ai.credential_form.is_some());
@@ -4721,12 +4737,25 @@ fn a6g_connection_test_discloses_then_reports_both_steps() {
     // possibly-billable chat step and runs
     // nothing; the second runs the test, and the
     // poll path reports the two steps separately
-    // (here both fail — the endpoint is a dead
-    // loopback port, refused at once).
+    // (here both fail — deterministically, against
+    // a local stub that answers both requests
+    // with HTTP 500; the A6g follow-up replaced a
+    // dead-loopback-port version whose
+    // connection-refused timing assumption did
+    // not hold on Windows).
     let _guard = lock_unpoisoned(&HOME_LOCK);
+    let failure_body = "{\"error\":{\"message\":\"stub failure\"}}";
+    let failure = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        failure_body.len(),
+        failure_body
+    );
+    let url = ai_stub(vec![failure.clone(), failure]);
     let (_home, mut m) = a6g_ops_home(
         "a6g-test-conn",
-        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
+        &format!(
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"a/1\"\n"
+        ),
     );
     press_ctrl(&mut m, KeyCode::Char('p'));
     press_ctrl(&mut m, KeyCode::Char('t'));
