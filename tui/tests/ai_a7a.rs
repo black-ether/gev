@@ -36,7 +36,7 @@
 //!    in A7A-RECOVERY.md.)
 
 use gev::ai::{AiConfig, AiProviders, AuthMethod, Provider, SelectionBlock};
-use gev::state::{self, AddedProvider, AiSlice, BlockedSelection};
+use gev::aistate::{self, AddedProvider, AiSlice, BlockedSelection};
 use std::path::PathBuf;
 
 fn test_dir(tag: &str) -> PathBuf {
@@ -90,7 +90,7 @@ fn assemble_manage_shape(
     state_path: &std::path::Path,
     pick: Option<&str>,
 ) -> AiConfig {
-    let slice = state::load_from_path(state_path).ai;
+    let slice = aistate::load_from_path(state_path);
     let parsed = AiProviders::load_from(ai);
     let fallbacks: Vec<Provider> = slice.providers.iter().map(provider_from_added).collect();
     let mut merged = parsed.merged_with_fallbacks(&fallbacks);
@@ -144,22 +144,22 @@ fn fixture(tag: &str, slice: &AiSlice) -> (PathBuf, PathBuf, PathBuf) {
     // what a host's writes leave behind.
     let mut ops = Vec::new();
     if let Some(p) = &slice.provider {
-        ops.push(state::StateOp::SetAiProvider(Some(p.clone())));
+        ops.push(aistate::AiStateOp::SetAiProvider(Some(p.clone())));
     }
     for (provider, model) in &slice.models {
-        ops.push(state::StateOp::SetAiModel {
+        ops.push(aistate::AiStateOp::SetAiModel {
             provider: provider.clone(),
             model: model.clone(),
         });
     }
     if !slice.providers.is_empty() {
-        ops.push(state::StateOp::SetAiProviders(slice.providers.clone()));
+        ops.push(aistate::AiStateOp::SetAiProviders(slice.providers.clone()));
     }
     if !slice.blocked.is_empty() {
-        ops.push(state::StateOp::SetAiBlocked(slice.blocked.clone()));
+        ops.push(aistate::AiStateOp::SetAiBlocked(slice.blocked.clone()));
     }
     if !ops.is_empty() {
-        state::transact_state(&state_path, &gev::ai_engine::persist::TransactOpts::default(), &ops)
+        aistate::transact_state(&state_path, &gev::ai_engine::persist::TransactOpts::default(), &ops)
             .unwrap();
     }
     (dir, ai, state_path)

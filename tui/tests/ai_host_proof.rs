@@ -27,7 +27,7 @@
 //!    removed at the end.
 //! 2. Selection through `manage::select_provider`
 //!    plus a per-provider model pick written through
-//!    the state transaction surface (`StateOp::
+//!    the AI-owner state transaction surface (`AiStateOp::
 //!    SetAiModel` — the same state the panel's picks
 //!    land in), resolved through
 //!    `AiProviders::resolve` over the merged set a
@@ -65,7 +65,7 @@ use gev::manage::{
     AddDefinition, CredentialDeleteOutcome, EditDefinition, ProviderEdit, RemoveDefinition,
     SelectOutcome, SelectionHalf,
 };
-use gev::state::{self, AddedProvider, AiSlice, StateOp};
+use gev::aistate::{self, AddedProvider, AiSlice, AiStateOp};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -349,7 +349,7 @@ fn provider_from_added(added: &AddedProvider) -> Provider {
 /// implementation, with the removal blocks the
 /// state slice records threaded into resolution.
 fn effective_set(ai: &std::path::Path, state_path: &std::path::Path) -> AiProviders {
-    let slice = state::load_from_path(state_path).ai;
+    let slice = aistate::load_from_path(state_path);
     effective_set_with_slice(ai, &slice)
 }
 
@@ -372,7 +372,7 @@ fn effective_set_with_slice(ai: &std::path::Path, slice: &AiSlice) -> AiProvider
 /// per-provider model override the state slice
 /// remembers.
 fn host_cfg(ai: &std::path::Path, state_path: &std::path::Path) -> gev::ai::AiConfig {
-    let slice = state::load_from_path(state_path).ai;
+    let slice = aistate::load_from_path(state_path);
     let merged = effective_set_with_slice(ai, &slice);
     merged.resolve(
         slice.provider.as_deref(),
@@ -614,12 +614,12 @@ fn second_host_drives_the_full_management_lifecycle() {
     );
     // The model pick, through the same state
     // transaction surface the panel's picks land in.
-    let (commit, ()) = state::transact_state_with(
+    let (commit, ()) = aistate::transact_state_with(
         &state_path,
         &TransactOpts::default(),
         |_fresh| {
             Ok::<_, std::convert::Infallible>((
-                vec![StateOp::SetAiModel {
+                vec![AiStateOp::SetAiModel {
                     provider: "Host Alpha".to_string(),
                     model: "stub/alpha-9".to_string(),
                 }],
@@ -1016,7 +1016,7 @@ fn removed_selected_provider_blocks_instead_of_substituting() {
     assert!(cfg.selection_block.is_none());
     // And the removed name, named as a selection
     // again, still refuses: the block record stood.
-    let slice = state::load_from_path(&state_path).ai;
+    let slice = aistate::load_from_path(&state_path);
     let merged = effective_set_with_slice(&ai, &slice);
     let cfg = merged.resolve(Some("Gone"), None);
     assert_eq!(cfg.provider_name, "Gone");

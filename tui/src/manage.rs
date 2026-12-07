@@ -140,7 +140,7 @@ use crate::ai_engine::client::{
 };
 use crate::ai_engine::persist::{self, PersistError, TransactOpts, VerifiedOutcome};
 use crate::ai_engine::spanwrite::{self, SelectorVerdict, SpanVerdict};
-use crate::state::{self, AddedProvider, BlockedSelection, StateError, StateOp, StateTxError};
+use crate::aistate::{self, AddedProvider, AiStateOp, BlockedSelection, StateError, StateTxError};
 
 /// The strict deadline for definition writes:
 /// the persistence classes' management deadline
@@ -794,18 +794,18 @@ fn clear_block_in_state(
     name: &str,
 ) -> Option<(SelectionHalf, Option<PathBuf>)> {
     let opts = TransactOpts::new(PREF_DEADLINE);
-    let result = state::transact_state_with(state_path, &opts, |fresh| {
-        if !fresh.ai.blocked.iter().any(|b| b.name == name) {
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
+        if !fresh.blocked.iter().any(|b| b.name == name) {
             return Ok::<_, std::convert::Infallible>((Vec::new(), false));
         }
         let blocked: Vec<BlockedSelection> = fresh
-            .ai
+            
             .blocked
             .iter()
             .filter(|b| b.name != name)
             .cloned()
             .collect();
-        Ok((vec![StateOp::SetAiBlocked(blocked)], true))
+        Ok((vec![AiStateOp::SetAiBlocked(blocked)], true))
     });
     match result {
         Ok((commit, true)) => Some((
@@ -834,18 +834,18 @@ fn rename_selection_in_state(
     new: &str,
 ) -> (SelectionHalf, Option<PathBuf>) {
     let opts = TransactOpts::new(PREF_DEADLINE);
-    let result = state::transact_state_with(state_path, &opts, |fresh| {
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
         let mut ops = Vec::new();
-        let pick_migrates = fresh.ai.provider.as_deref() == Some(old);
+        let pick_migrates = fresh.provider.as_deref() == Some(old);
         if pick_migrates {
-            ops.push(StateOp::SetAiProvider(Some(new.to_string())));
+            ops.push(AiStateOp::SetAiProvider(Some(new.to_string())));
         }
-        if let Some(model) = fresh.ai.model_for(old) {
+        if let Some(model) = fresh.model_for(old) {
             let model = model.to_string();
-            ops.push(StateOp::RemoveAiModel {
+            ops.push(AiStateOp::RemoveAiModel {
                 provider: old.to_string(),
             });
-            ops.push(StateOp::SetAiModel {
+            ops.push(AiStateOp::SetAiModel {
                 provider: new.to_string(),
                 model,
             });
@@ -860,15 +860,15 @@ fn rename_selection_in_state(
             Vec::new()
         } else {
             fresh
-                .ai
+                
                 .blocked
                 .iter()
                 .filter(|b| b.name != old)
                 .cloned()
                 .collect()
         };
-        if blocked != fresh.ai.blocked {
-            ops.push(StateOp::SetAiBlocked(blocked));
+        if blocked != fresh.blocked {
+            ops.push(AiStateOp::SetAiBlocked(blocked));
         }
         Ok::<_, std::convert::Infallible>((ops, ()))
     });
@@ -895,10 +895,10 @@ fn activate(state_path: &Path, name: &str) -> (SelectionHalf, Option<PathBuf>) {
     // (A6f-3): any recorded selection blocks lift
     // with it — the user has chosen a provider,
     // which is what every block waits for.
-    let result = state::transact_state_with(state_path, &opts, |fresh| {
-        let mut ops = vec![StateOp::SetAiProvider(Some(name.to_string()))];
-        if !fresh.ai.blocked.is_empty() {
-            ops.push(StateOp::SetAiBlocked(Vec::new()));
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
+        let mut ops = vec![AiStateOp::SetAiProvider(Some(name.to_string()))];
+        if !fresh.blocked.is_empty() {
+            ops.push(AiStateOp::SetAiBlocked(Vec::new()));
         }
         Ok::<_, std::convert::Infallible>((ops, ()))
     });
@@ -968,21 +968,21 @@ pub fn select_provider(ai_path: &Path, state_path: &Path, name: &str) -> SelectO
         Err(failure) => return SelectOutcome::Failed(failure),
     };
     let opts = TransactOpts::new(PREF_DEADLINE);
-    let result = state::transact_state_with(state_path, &opts, |fresh| {
-        let lifted = fresh.ai.blocked.iter().any(|b| b.name == name);
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
+        let lifted = fresh.blocked.iter().any(|b| b.name == name);
         let mut ops = Vec::new();
-        if fresh.ai.provider.as_deref() != Some(name) {
-            ops.push(StateOp::SetAiProvider(Some(name.to_string())));
+        if fresh.provider.as_deref() != Some(name) {
+            ops.push(AiStateOp::SetAiProvider(Some(name.to_string())));
         }
         if lifted {
             let blocked: Vec<BlockedSelection> = fresh
-                .ai
+                
                 .blocked
                 .iter()
                 .filter(|b| b.name != name)
                 .cloned()
                 .collect();
-            ops.push(StateOp::SetAiBlocked(blocked));
+            ops.push(AiStateOp::SetAiBlocked(blocked));
         }
         Ok::<_, std::convert::Infallible>((ops, lifted))
     });
@@ -996,8 +996,7 @@ pub fn select_provider(ai_path: &Path, state_path: &Path, name: &str) -> SelectO
             // The lift question is answered from a
             // plain read: the retry needs to know
             // whether a block is at stake.
-            let lifted = state::load_from_path(state_path)
-                .ai
+            let lifted = aistate::load_from_path(state_path)
                 .blocked
                 .iter()
                 .any(|b| b.name == name);
@@ -1071,7 +1070,7 @@ pub fn generate_credential_id(ai_path: &Path, state_path: &Path, provider_name: 
             }
         }
     }
-    for p in &crate::state::load_from_path(state_path).ai.providers {
+    for p in &crate::aistate::load_from_path(state_path).providers {
         if !p.credential.is_empty() {
             taken.push(p.credential.clone());
         }
@@ -1194,7 +1193,7 @@ pub fn delete_stored_credential(
     let file = AiProviders::load_from(ai_path);
     let file_text = std::fs::read_to_string(ai_path).unwrap_or_default();
     let all_definitions = AiProviders::all_definitions_from_toml_str(&file_text);
-    let state = state::load_from_path(state_path);
+    let state = aistate::load_from_path(state_path);
     let mut by: Vec<String> = Vec::new();
     for p in file.list.iter().chain(all_definitions.iter()) {
         if p.auth == AuthMethod::Stored
@@ -1205,7 +1204,7 @@ pub fn delete_stored_credential(
             by.push(p.name.clone());
         }
     }
-    for p in &state.ai.providers {
+    for p in &state.providers {
         if p.auth == AuthMethod::Stored
             && p.credential == credential
             && p.name != requesting_provider
@@ -1272,7 +1271,7 @@ pub struct AddOutcome {
     /// the operation and backed up to this path
     /// before the write proceeded from empty
     /// (the state layer's recovery, disclosed —
-    /// see `state::transact_state`).
+    /// see `aistate::transact_state`).
     pub state_backup: Option<PathBuf>,
 }
 
@@ -1310,7 +1309,7 @@ fn management_append(
         match inner(current) {
             Ok(block) => {
                 let file = AiProviders::from_toml_str(text.unwrap_or_default());
-                let fallbacks = state::load_from_path(&state_path).ai.providers;
+                let fallbacks = aistate::load_from_path(&state_path).providers;
                 if let Some(home) = name_conflict(&file.list, &fallbacks, &name, None) {
                     return Err(MgmtGate::Duplicate(home));
                 }
@@ -1477,40 +1476,40 @@ fn add_to_state(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOu
     let candidate = added_from_provider(provider);
     let name = provider.name.clone();
     let opts = TransactOpts::new(STRICT_DEADLINE);
-    let result = state::transact_state_with(state_path, &opts, |fresh| {
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
         // Activation is an explicit selection
         // landing (A6f-3): recorded selection
         // blocks lift with it, in whichever
         // branch lands.
-        let block_clear: Vec<StateOp> = if fresh.ai.blocked.is_empty() {
+        let block_clear: Vec<AiStateOp> = if fresh.blocked.is_empty() {
             Vec::new()
         } else {
-            vec![StateOp::SetAiBlocked(Vec::new())]
+            vec![AiStateOp::SetAiBlocked(Vec::new())]
         };
-        if fresh.ai.providers.iter().any(|p| *p == candidate) {
+        if fresh.providers.iter().any(|p| *p == candidate) {
             // The exact definition is already
             // stored: the already-committed
             // resolution. The activation is
             // (re-)applied — it is idempotent,
             // and a previous attempt's pick may
             // not have landed.
-            let mut ops = if fresh.ai.provider.as_deref() == Some(name.as_str()) {
+            let mut ops = if fresh.provider.as_deref() == Some(name.as_str()) {
                 Vec::new()
             } else {
-                vec![StateOp::SetAiProvider(Some(name.clone()))]
+                vec![AiStateOp::SetAiProvider(Some(name.clone()))]
             };
             ops.extend(block_clear);
             return Ok((ops, true));
         }
         let file = AiProviders::load_from(ai_path);
-        if let Some(home) = name_conflict(&file.list, &fresh.ai.providers, &name, None) {
+        if let Some(home) = name_conflict(&file.list, &fresh.providers, &name, None) {
             return Err(StateRefusal::Duplicate(home));
         }
-        let mut list = fresh.ai.providers.clone();
+        let mut list = fresh.providers.clone();
         list.push(candidate.clone());
         let mut ops = vec![
-            StateOp::SetAiProviders(list),
-            StateOp::SetAiProvider(Some(name.clone())),
+            AiStateOp::SetAiProviders(list),
+            AiStateOp::SetAiProvider(Some(name.clone())),
         ];
         ops.extend(block_clear);
         Ok((ops, false))
@@ -1892,11 +1891,11 @@ fn edit_provider_locked(
     edit: &ProviderEdit,
 ) -> (EditOutcome, Option<String>) {
     let file = AiProviders::load_from(ai_path);
-    let state_now = state::load_from_path(state_path);
+    let state_now = aistate::load_from_path(state_path);
     let new_name = edit.new_name.as_deref().map(str::trim);
     let Some(target) = target_home(
         &file,
-        &state_now.ai.providers,
+        &state_now.providers,
         name,
         new_name,
         home,
@@ -1918,7 +1917,7 @@ fn edit_provider_locked(
     // definition does not live in.
     let present_in_target = |n: &str| match target {
         Home::AiToml => file.list.iter().any(|p| p.name == n),
-        Home::State => state_now.ai.providers.iter().any(|p| p.name == n),
+        Home::State => state_now.providers.iter().any(|p| p.name == n),
     };
     if home.is_some()
         && !present_in_target(name)
@@ -1988,8 +1987,8 @@ fn edit_in_state(
     edit: &ProviderEdit,
 ) -> (EditOutcome, Option<String>) {
     let opts = TransactOpts::new(STRICT_DEADLINE);
-    let result = state::transact_state_with(state_path, &opts, |fresh| {
-        let idx = fresh.ai.providers.iter().position(|p| p.name == name);
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
+        let idx = fresh.providers.iter().position(|p| p.name == name);
         let Some(idx) = idx else {
             // A landed rename, re-attempted: the
             // old name is gone, but an entry under
@@ -2004,7 +2003,7 @@ fn edit_in_state(
                 let new_name = raw_new.trim();
                 if !new_name.is_empty() {
                     if let Some(existing) =
-                        fresh.ai.providers.iter().find(|p| p.name == new_name)
+                        fresh.providers.iter().find(|p| p.name == new_name)
                     {
                         if edit_already_reflected(existing, edit) {
                             let file = AiProviders::load_from(ai_path);
@@ -2026,14 +2025,14 @@ fn edit_in_state(
                             // its selection block, if
                             // one stands, lifts.
                             let blocked: Vec<BlockedSelection> = fresh
-                                .ai
+                                
                                 .blocked
                                 .iter()
                                 .filter(|b| b.name != existing.name)
                                 .cloned()
                                 .collect();
-                            let ops = if blocked != fresh.ai.blocked {
-                                vec![StateOp::SetAiBlocked(blocked)]
+                            let ops = if blocked != fresh.blocked {
+                                vec![AiStateOp::SetAiBlocked(blocked)]
                             } else {
                                 Vec::new()
                             };
@@ -2052,12 +2051,12 @@ fn edit_in_state(
             }
             return Err(StateRefusal::NotFound);
         };
-        let current = fresh.ai.providers[idx].clone();
+        let current = fresh.providers[idx].clone();
         let next = apply_edit(&current, edit).map_err(StateRefusal::Validation)?;
         let file = AiProviders::load_from(ai_path);
         if next.name != current.name {
             if let Some(home) =
-                name_conflict(&file.list, &fresh.ai.providers, &next.name, Some(idx))
+                name_conflict(&file.list, &fresh.providers, &next.name, Some(idx))
             {
                 return Err(StateRefusal::Duplicate(home));
             }
@@ -2077,20 +2076,20 @@ fn edit_in_state(
         // migrates is an explicit selection
         // landing, so every block lifts with it.
         let pick_migrates = next.name != current.name
-            && fresh.ai.provider.as_deref() == Some(current.name.as_str());
+            && fresh.provider.as_deref() == Some(current.name.as_str());
         let blocked_after: Vec<BlockedSelection> = if pick_migrates {
             Vec::new()
         } else {
             fresh
-                .ai
+                
                 .blocked
                 .iter()
                 .filter(|b| b.name != current.name)
                 .cloned()
                 .collect()
         };
-        let block_op = if blocked_after != fresh.ai.blocked {
-            Some(StateOp::SetAiBlocked(blocked_after))
+        let block_op = if blocked_after != fresh.blocked {
+            Some(AiStateOp::SetAiBlocked(blocked_after))
         } else {
             None
         };
@@ -2098,19 +2097,19 @@ fn edit_in_state(
             let ops = block_op.into_iter().collect::<Vec<_>>();
             return Ok((ops, (EditValue::AlreadyApplied, facts, None)));
         }
-        let mut list = fresh.ai.providers.clone();
+        let mut list = fresh.providers.clone();
         list[idx] = next.clone();
-        let mut ops = vec![StateOp::SetAiProviders(list)];
+        let mut ops = vec![AiStateOp::SetAiProviders(list)];
         if next.name != current.name {
-            if fresh.ai.provider.as_deref() == Some(current.name.as_str()) {
-                ops.push(StateOp::SetAiProvider(Some(next.name.clone())));
+            if fresh.provider.as_deref() == Some(current.name.as_str()) {
+                ops.push(AiStateOp::SetAiProvider(Some(next.name.clone())));
             }
-            if let Some(model) = fresh.ai.model_for(&current.name) {
+            if let Some(model) = fresh.model_for(&current.name) {
                 let model = model.to_string();
-                ops.push(StateOp::RemoveAiModel {
+                ops.push(AiStateOp::RemoveAiModel {
                     provider: current.name.clone(),
                 });
-                ops.push(StateOp::SetAiModel {
+                ops.push(AiStateOp::SetAiModel {
                     provider: next.name.clone(),
                     model,
                 });
@@ -2298,7 +2297,7 @@ fn edit_in_file(
                                     return Err(FileEditRefusal::Duplicate(Home::AiToml));
                                 }
                                 let fallbacks =
-                                    state::load_from_path(state_path).ai.providers;
+                                    aistate::load_from_path(state_path).providers;
                                 if fallbacks
                                     .iter()
                                     .any(|p| p.name.eq_ignore_ascii_case(&next.name))
@@ -2390,7 +2389,7 @@ fn edit_in_file(
                                     }
                                     return Err(FileEditRefusal::Duplicate(Home::AiToml));
                                 }
-                                let fallbacks = state::load_from_path(state_path).ai.providers;
+                                let fallbacks = aistate::load_from_path(state_path).providers;
                                 if fallbacks.iter().any(|p| p.name == new_name) {
                                     return Err(FileEditRefusal::Duplicate(Home::State));
                                 }
@@ -3017,9 +3016,9 @@ fn remove_provider_locked(
     home: Option<Home>,
 ) -> RemoveOutcome {
     let file = AiProviders::load_from(ai_path);
-    let state_now = state::load_from_path(state_path);
+    let state_now = aistate::load_from_path(state_path);
     let in_file = file.list.iter().any(|p| p.name == name);
-    let in_state = state_now.ai.providers.iter().any(|p| p.name == name);
+    let in_state = state_now.providers.iter().any(|p| p.name == name);
     let absent = |present_in: Option<Home>| RemoveOutcome {
         definition: match (home, present_in) {
             (Some(_), Some(other)) => RemoveDefinition::NotFound {
@@ -3111,21 +3110,21 @@ fn remove_from_state(
     name: &str,
 ) -> (RemoveOutcome, bool) {
     let opts = TransactOpts::new(STRICT_DEADLINE);
-    let compute = |fresh: &state::PersistedState| -> Result<
-        (Vec<StateOp>, RemoveValue),
+    let compute = |fresh: &aistate::AiSlice| -> Result<
+        (Vec<AiStateOp>, RemoveValue),
         std::convert::Infallible,
     > {
-        let Some(idx) = fresh.ai.providers.iter().position(|p| p.name == name) else {
+        let Some(idx) = fresh.providers.iter().position(|p| p.name == name) else {
             return Ok((Vec::new(), RemoveValue::Absent));
         };
-        let removed = fresh.ai.providers[idx].clone();
-        let mut post = fresh.ai.providers.clone();
+        let removed = fresh.providers[idx].clone();
+        let mut post = fresh.providers.clone();
         post.remove(idx);
         let file = AiProviders::load_from(ai_path);
-        let aftermath = removal_aftermath(&file.list, &fresh.ai.providers, &post, &removed);
+        let aftermath = removal_aftermath(&file.list, &fresh.providers, &post, &removed);
         let fate = credential_fate(&file.list, &post, &removed);
-        let pick_cleared = fresh.ai.provider.as_deref() == Some(name);
-        let overrides_dropped = fresh.ai.models.iter().any(|(n, _)| n == name);
+        let pick_cleared = fresh.provider.as_deref() == Some(name);
+        let overrides_dropped = fresh.models.iter().any(|(n, _)| n == name);
         let selector_named = file.preferred.as_deref() == Some(name);
         let selector_owed =
             selector_named && aftermath != EffectiveAftermath::NoEffectiveChange;
@@ -3152,7 +3151,7 @@ fn remove_from_state(
                 | EffectiveAftermath::NameVacated
         ) && (pick_cleared || selector_named);
         let mut blocked: Vec<BlockedSelection> = fresh
-            .ai
+            
             .blocked
             .iter()
             .filter(|b| b.name != name)
@@ -3164,17 +3163,17 @@ fn remove_from_state(
                 reason: blocked_reason(name, &aftermath),
             });
         }
-        let mut ops = vec![StateOp::SetAiProviders(post)];
+        let mut ops = vec![AiStateOp::SetAiProviders(post)];
         if pick_cleared {
-            ops.push(StateOp::SetAiProvider(None));
+            ops.push(AiStateOp::SetAiProvider(None));
         }
         if overrides_dropped {
-            ops.push(StateOp::RemoveAiModel {
+            ops.push(AiStateOp::RemoveAiModel {
                 provider: name.to_string(),
             });
         }
-        if blocked != fresh.ai.blocked {
-            ops.push(StateOp::SetAiBlocked(blocked));
+        if blocked != fresh.blocked {
+            ops.push(AiStateOp::SetAiBlocked(blocked));
         }
         Ok((
             ops,
@@ -3188,7 +3187,7 @@ fn remove_from_state(
             },
         ))
     };
-    let result = state::transact_state_with(state_path, &opts, compute);
+    let result = aistate::transact_state_with(state_path, &opts, compute);
     match result {
         Ok((commit, RemoveValue::Removed {
             aftermath,
@@ -3281,9 +3280,9 @@ fn removal_cleanup_in_state(
     aftermath: &EffectiveAftermath,
 ) -> (SelectionHalf, CleanupFacts, Option<PathBuf>) {
     let opts = TransactOpts::new(PREF_DEADLINE);
-    let result = state::transact_state_with(state_path, &opts, |fresh| {
-        let pick_cleared = fresh.ai.provider.as_deref() == Some(name);
-        let overrides_dropped = fresh.ai.models.iter().any(|(n, _)| n == name);
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
+        let pick_cleared = fresh.provider.as_deref() == Some(name);
+        let overrides_dropped = fresh.models.iter().any(|(n, _)| n == name);
         let block_owed = matches!(
             aftermath,
             EffectiveAftermath::Promoted { .. }
@@ -3291,7 +3290,7 @@ fn removal_cleanup_in_state(
                 | EffectiveAftermath::NameVacated
         ) && (pick_cleared || selector_named_it);
         let mut blocked: Vec<BlockedSelection> = fresh
-            .ai
+            
             .blocked
             .iter()
             .filter(|b| b.name != name)
@@ -3305,15 +3304,15 @@ fn removal_cleanup_in_state(
         }
         let mut ops = Vec::new();
         if pick_cleared {
-            ops.push(StateOp::SetAiProvider(None));
+            ops.push(AiStateOp::SetAiProvider(None));
         }
         if overrides_dropped {
-            ops.push(StateOp::RemoveAiModel {
+            ops.push(AiStateOp::RemoveAiModel {
                 provider: name.to_string(),
             });
         }
-        if blocked != fresh.ai.blocked {
-            ops.push(StateOp::SetAiBlocked(blocked));
+        if blocked != fresh.blocked {
+            ops.push(AiStateOp::SetAiBlocked(blocked));
         }
         Ok::<_, std::convert::Infallible>((
             ops,
@@ -3424,7 +3423,7 @@ fn file_remove_definition_tx(
                         return Err(FileRemoveRefusal::Unmanaged(reason));
                     }
                 };
-                let fallbacks = state::load_from_path(state_path).ai.providers;
+                let fallbacks = aistate::load_from_path(state_path).providers;
                 let post_parsed = AiProviders::from_toml_str(&out_text);
                 let pre = effective_list(&parsed, &fallbacks);
                 let post = effective_list(&post_parsed, &fallbacks);
@@ -3634,9 +3633,9 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
             // block records that it landed), or a
             // block the cleanup still owes.
             let file = AiProviders::load_from(ai_path);
-            let state_now = state::load_from_path(state_path);
+            let state_now = aistate::load_from_path(state_path);
             let selector_named_it = file.preferred.as_deref() == Some(name);
-            let effective = effective_list(&file, &state_now.ai.providers);
+            let effective = effective_list(&file, &state_now.providers);
             // The aftermath as it now stands,
             // judged directly over the current
             // effective list (what a landed
@@ -3658,17 +3657,17 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
             } else {
                 EffectiveAftermath::NameVacated
             };
-            let block_exists = state_now.ai.blocked.iter().any(|b| b.name == name);
+            let block_exists = state_now.blocked.iter().any(|b| b.name == name);
             let blockable = matches!(
                 aftermath_now,
                 EffectiveAftermath::Promoted { .. }
                     | EffectiveAftermath::DefaultRestored
                     | EffectiveAftermath::NameVacated
             );
-            let cleanup_owed = state_now.ai.provider.as_deref() == Some(name)
-                || state_now.ai.models.iter().any(|(n, _)| n == name)
+            let cleanup_owed = state_now.provider.as_deref() == Some(name)
+                || state_now.models.iter().any(|(n, _)| n == name)
                 || (blockable
-                    && (state_now.ai.provider.as_deref() == Some(name) || selector_named_it)
+                    && (state_now.provider.as_deref() == Some(name) || selector_named_it)
                     && !block_exists);
             let selector_owed = selector_named_it
                 && !file.list.iter().any(|p| p.name == name)
@@ -3837,7 +3836,7 @@ mod tests {
         let text = std::fs::read_to_string(&ai).unwrap();
         assert!(text.starts_with(ELIGIBLE_AI), "original bytes preserved");
         assert!(text.contains("name = \"NewOne\""));
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.provider.as_deref(), Some("NewOne"));
         assert!(state.ai.providers.is_empty(), "nothing fell back to state");
         std::fs::remove_dir_all(&dir).ok();
@@ -3868,7 +3867,7 @@ mod tests {
             "activation rides the state transaction"
         );
         assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text, "ai.toml untouched");
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.providers[0].name, "Fallback");
         assert_eq!(state.ai.provider.as_deref(), Some("Fallback"));
@@ -3965,7 +3964,7 @@ mod tests {
         );
         let state_path = write(&dir, "state.toml", &fallback_block("STUB", "https://b.test/v1"));
         let file = AiProviders::load_from(&ai);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         let effective = effective_list(&file, &state.ai.providers);
         assert_eq!(effective.len(), 2, "the merge keeps both spellings");
         let outcome = add_provider(&ai, &state_path, &provider("stub", "https://c.test/v1"));
@@ -4060,7 +4059,7 @@ mod tests {
             "{:?}",
             second.definition
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.provider.as_deref(), Some("Once"));
         std::fs::remove_dir_all(&dir).ok();
@@ -4142,7 +4141,7 @@ mod tests {
                 durability_uncertain: false
             }
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.provider.as_deref(), Some("Pending"));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4172,7 +4171,7 @@ mod tests {
             outcome.definition
         );
         assert_eq!(outcome.selection, SelectionHalf::NotApplicable);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         let entry = &state.ai.providers[0];
         assert_eq!(entry.base_url, "https://t2.test/v1");
         assert_eq!(entry.model, "m2");
@@ -4214,7 +4213,7 @@ mod tests {
             "{:?}",
             outcome.definition
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers[0].auth, AuthMethod::Env, "no silent method change");
         // stored WITH a reference: lands.
         let edit = ProviderEdit {
@@ -4228,7 +4227,7 @@ mod tests {
             "{:?}",
             outcome.definition
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers[0].auth, AuthMethod::Stored);
         assert_eq!(state.ai.providers[0].credential, "cred-1");
         // Emptying the reference under `stored`
@@ -4246,7 +4245,7 @@ mod tests {
             "{:?}",
             outcome.definition
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers[0].credential, "cred-1");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4274,7 +4273,7 @@ mod tests {
             outcome.facts.origin_rebind_required,
             "the outcome carries the origin-rebinding consequence as a fact"
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers[0].base_url, "https://new.test/v1");
         assert_eq!(
             state.ai.providers[0].credential, "cred-1",
@@ -4470,7 +4469,7 @@ mod tests {
         let parsed = AiProviders::from_toml_str(&text);
         assert_eq!(parsed.preferred.as_deref(), Some("TwoEU"));
         assert_eq!(parsed.list.len(), 2);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.provider.as_deref(), Some("TwoEU"));
         assert_eq!(state.ai.model_for("TwoEU"), Some("custom-m"));
         assert_eq!(state.ai.model_for("Two"), None);
@@ -4559,7 +4558,7 @@ mod tests {
         // The file's provider definitions are
         // untouched by the selector write.
         assert_eq!(AiProviders::from_toml_str(&text).list.len(), 2);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers[0].name, "BetaEU");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4600,7 +4599,7 @@ mod tests {
             outcome.selection
         );
         assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers[0].name, "BetaEU");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4704,7 +4703,7 @@ mod tests {
         );
         assert!(outcome.facts.shadowed);
         let file = AiProviders::load_from(&ai);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         let effective = effective_list(&file, &state.ai.providers);
         assert_eq!(effective[0].model, "mf", "the file's definition still stands effective");
         std::fs::remove_dir_all(&dir).ok();
@@ -4736,7 +4735,7 @@ mod tests {
             },
             "the migration rides the rename's transaction"
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers[0].name, "New");
         assert_eq!(state.ai.provider.as_deref(), Some("New"), "the pick followed");
         assert_eq!(state.ai.model_for("New"), Some("mx"), "the override followed");
@@ -4816,7 +4815,7 @@ mod tests {
             "{:?}",
             retry.definition
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.providers[0].name, "New");
         assert_eq!(state.ai.providers[0].model, "m2");
@@ -4880,7 +4879,7 @@ mod tests {
         assert!(outcome.overrides_dropped);
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert_eq!(outcome.credential, CredentialFate::NotApplicable);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.provider, None);
         assert_eq!(state.ai.model_for("Gone"), None);
         assert_eq!(state.ai.providers.len(), 1);
@@ -4916,7 +4915,7 @@ mod tests {
             }),
             "promotion is disclosed, with the endpoint that now stands in"
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.providers[0].base_url, "https://two.test/v1");
         std::fs::remove_dir_all(&dir).ok();
@@ -5030,7 +5029,7 @@ mod tests {
         // so the default does not silently inherit
         // the removed selection's sends.
         assert!(outcome.selection_blocked);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.provider, None, "the pick was cleared");
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Existing");
@@ -5051,7 +5050,7 @@ mod tests {
         state_path: &Path,
         pick: Option<&str>,
     ) -> crate::ai_engine::client::AiConfig {
-        let state = state::load_from_path(state_path);
+        let state = crate::state::load_from_path(state_path);
         let parsed = AiProviders::load_from(ai);
         let fallbacks: Vec<Provider> =
             state.ai.providers.iter().map(provider_from_added).collect();
@@ -5108,7 +5107,7 @@ mod tests {
         );
         assert!(outcome.pick_cleared);
         assert!(outcome.selection_blocked, "the block is recorded, not just disclosed");
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.provider, None);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Twin");
@@ -5173,7 +5172,7 @@ mod tests {
             })
         );
         assert!(outcome.selection_blocked);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         // A send for the name refuses...
         let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
@@ -5191,7 +5190,7 @@ mod tests {
             outcome.definition,
             EditDefinition::Edited { home: Home::State, .. }
         ));
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert!(state.ai.blocked.is_empty(), "the edit lifted the block");
         let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
         assert_eq!(cfg.provider_name, "Twin");
@@ -5225,7 +5224,7 @@ mod tests {
         assert!(outcome.selection_blocked);
         let parsed = AiProviders::load_from(&ai);
         assert_eq!(parsed.preferred, None, "the selector no longer names the name");
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Twin");
         // And the name is blocked on the send
@@ -5248,7 +5247,7 @@ mod tests {
         ));
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert!(!outcome.selection_blocked);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert!(state.ai.blocked.is_empty());
         assert_eq!(state.ai.provider.as_deref(), Some("A"), "the pick is untouched");
         std::fs::remove_dir_all(&dir).ok();
@@ -5280,7 +5279,7 @@ mod tests {
         ));
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert!(outcome.selection_blocked, "the vacated selected name blocks");
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Gone");
         assert!(
@@ -5326,7 +5325,7 @@ mod tests {
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert!(outcome.selector_cleared);
         assert!(outcome.selection_blocked, "the vacated selected name blocks");
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Gone");
         // The fallthrough refuses; an explicit
@@ -5371,7 +5370,7 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert!(state.ai.blocked.is_empty(), "the block lifted");
         assert_eq!(state.ai.provider.as_deref(), Some("Twin"));
         let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
@@ -5410,7 +5409,7 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.blocked.len(), 1, "Gone's block stands");
         assert_eq!(state.ai.blocked[0].name, "Gone");
         assert_eq!(state.ai.provider.as_deref(), Some("Stays"));
@@ -5715,7 +5714,7 @@ mod tests {
         );
         assert_eq!(outcome.selection, SelectionHalf::Pending);
         assert!(!outcome.pick_cleared);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(
             state.ai.provider.as_deref(),
             Some("Twin"),
@@ -5739,7 +5738,7 @@ mod tests {
             outcome.selection_blocked,
             "the block the first attempt owed is now recorded"
         );
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(state.ai.provider, None);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Twin");
@@ -5843,7 +5842,7 @@ mod tests {
         }
         assert_eq!(outcome.selection, SelectionHalf::NotAttempted);
         assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text);
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert_eq!(
             state.ai.provider.as_deref(),
             Some("Quoted"),
@@ -5865,13 +5864,13 @@ mod tests {
         let state_path = write(&dir, "state.toml", "ai_provider = \"Only\"\n");
         let outcome = remove_provider(&ai, &state_path, "Only", None);
         assert!(outcome.selection_blocked);
-        assert_eq!(state::load_from_path(&state_path).ai.blocked.len(), 1);
+        assert_eq!(crate::state::load_from_path(&state_path).ai.blocked.len(), 1);
         let outcome = add_provider(&ai, &state_path, &provider("NewOne", "https://new.test/v1"));
         assert!(matches!(
             outcome.definition,
             AddDefinition::Appended { .. }
         ));
-        let state = state::load_from_path(&state_path);
+        let state = crate::state::load_from_path(&state_path);
         assert!(
             state.ai.blocked.is_empty(),
             "the activation lifted every recorded block"
@@ -6198,7 +6197,7 @@ mod tests {
         let mut tags = [a.as_str(), b.as_str()];
         tags.sort();
         assert_eq!(tags, ["duplicate", "stored"]);
-        let state = state::load_from_path(&dir.join("state.toml"));
+        let state = crate::state::load_from_path(&dir.join("state.toml"));
         assert_eq!(
             state
                 .ai
@@ -6232,7 +6231,7 @@ mod tests {
             ["duplicate", "edited"],
             "the state transaction serializes the renames: the second validation sees the first's new name"
         );
-        let state = state::load_from_path(&dir.join("state.toml"));
+        let state = crate::state::load_from_path(&dir.join("state.toml"));
         let names: Vec<&str> = state
             .ai
             .providers
@@ -6263,7 +6262,7 @@ mod tests {
         write(&dir, "state.toml", &state_text);
         let (a, b) = race_pair(RACE_CRED, &dir);
         assert_eq!((a.as_str(), b.as_str()), ("edited", "edited"));
-        let state = state::load_from_path(&dir.join("state.toml"));
+        let state = crate::state::load_from_path(&dir.join("state.toml"));
         let cred_of = |n: &str| {
             state
                 .ai
@@ -6308,7 +6307,7 @@ mod tests {
             "exactly one creation lands across homes: add={a}, rename={b}"
         );
         let file = AiProviders::load_from(&ai);
-        let state = state::load_from_path(&dir.join("state.toml"));
+        let state = crate::state::load_from_path(&dir.join("state.toml"));
         let in_file = file.list.iter().filter(|p| p.name == "Racer").count();
         let in_state = state
             .ai

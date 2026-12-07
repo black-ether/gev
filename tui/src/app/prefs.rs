@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::ai_engine::persist::TransactOpts;
+use crate::aistate::AiStateOp;
 use crate::state::{PersistedState, StateCommit, StateError, StateOp};
 use crate::theme::PresetId;
 
@@ -135,11 +136,13 @@ impl Model {
     /// owed, derived by diffing the effective state
     /// (the theme triple and `state_ai`) against
     /// what the file is known to hold. Split by
-    /// persistence class: provider *definitions*
-    /// (the fallback list) are strict; everything
-    /// else — the view triple, the active-provider
-    /// pick, the model overrides — is preference
-    /// class. An unpinned known (a partially stated
+    /// persistence class and, since A7b, by owner:
+    /// provider *definitions* (the fallback list)
+    /// are strict (AI owner); everything else —
+    /// the view triple (viewer owner), the
+    /// active-provider pick and the model
+    /// overrides (AI owner) — is preference class.
+    /// An unpinned known (a partially stated
     /// file at attach) diffs as "every field",
     /// which is how the historical
     /// complete-the-triple first write falls out.
@@ -148,9 +151,10 @@ impl Model {
     /// write leaves exactly the unlanded fields
     /// outstanding — coalesced to the latest intent
     /// by construction, never a stale snapshot.
-    fn state_ops(&self) -> (Vec<StateOp>, Vec<StateOp>) {
+    fn state_ops(&self) -> (Vec<AiStateOp>, Vec<StateOp>, Vec<AiStateOp>) {
         let mut strict = Vec::new();
         let mut pref = Vec::new();
+        let mut ai_pref = Vec::new();
         let triple = (
             self.theme_set.active(),
             self.compact,
@@ -173,21 +177,21 @@ impl Model {
         }
         if let Some(known_ai) = &self.state_ai_known {
             if known_ai.provider != self.state_ai.provider {
-                pref.push(StateOp::SetAiProvider(self.state_ai.provider.clone()));
+                ai_pref.push(AiStateOp::SetAiProvider(self.state_ai.provider.clone()));
             }
             for (name, model) in &self.state_ai.models {
                 if known_ai.model_for(name) != Some(model.as_str()) {
-                    pref.push(StateOp::SetAiModel {
+                    ai_pref.push(AiStateOp::SetAiModel {
                         provider: name.clone(),
                         model: model.clone(),
                     });
                 }
             }
             if known_ai.providers != self.state_ai.providers {
-                strict.push(StateOp::SetAiProviders(self.state_ai.providers.clone()));
+                strict.push(AiStateOp::SetAiProviders(self.state_ai.providers.clone()));
             }
         }
-        (strict, pref)
+        (strict, pref, ai_pref)
     }
 
     /// Fold a committed state transaction back
@@ -228,9 +232,15 @@ impl Model {
     /// the strict class (when `include_strict`)
     /// and the preference class, each as ONE
     /// transaction applying its ops to the fresh
-    /// file. Returns true when a disclosure was
-    /// put on the status line (the exit path
-    /// redraws once for it).
+    /// file. Since A7b the preference class runs
+    /// as one transaction per owner — the viewer's
+    /// ops through `crate::state`, the AI owner's
+    /// through `crate::aistate` — both through the
+    /// shared machinery, each applying only its
+    /// owner's keys to the fresh file. Returns
+    /// true when a disclosure was put on the
+    /// status line (the exit path redraws once
+    /// for it).
     ///
     /// Failure handling (D-A6c-2): a strict
     /// failure is disclosed and the diff stays
@@ -256,11 +266,11 @@ impl Model {
         let Some(path) = self.state_path.clone() else {
             return false;
         };
-        let (strict_ops, pref_ops) = self.state_ops();
+        let (strict_ops, pref_ops, ai_pref_ops) = self.state_ops();
         let mut disclosed = false;
         if include_strict && !strict_ops.is_empty() {
             let opts = TransactOpts::new(strict_deadline);
-            match crate::state::transact_state(&path, &opts, &strict_ops) {
+            match crate::aistate::transact_state(&path, &opts, &strict_ops) {
                 Ok(commit) => {
                     if let Some(message) = self.note_state_commit(&commit) {
                         self.status = Some(message);
@@ -275,31 +285,61 @@ impl Model {
         }
         if !pref_ops.is_empty() {
             let opts = TransactOpts::new(pref_deadline);
-            match crate::state::transact_state(&path, &opts, &pref_ops) {
-                Ok(commit) => {
-                    self.state_pending_attempts = 0;
-                    self.state_pending_stuck = false;
-                    if let Some(message) = self.note_state_commit(&commit) {
-                        self.status = Some(message);
-                        disclosed = true;
-                    }
-                }
-                Err(StateError::LockContended) => {
-                    self.state_pending_attempts += 1;
-                    if self.state_pending_attempts >= MAX_PENDING_ATTEMPTS {
-                        self.state_pending_stuck = true;
-                        self.status = Some(
-                            "preferences could not be saved — the state file stayed busy"
-                                .to_string(),
-                        );
-                        disclosed = true;
-                    }
-                }
-                Err(e) => {
-                    self.state_pending_stuck = true;
-                    self.status = Some(format!("preferences could not be saved: {e}"));
+            let result = crate::state::transact_state(&path, &opts, &pref_ops);
+            if self.note_pref_result(result) {
+                disclosed = true;
+            }
+        }
+        if !ai_pref_ops.is_empty() {
+            let opts = TransactOpts::new(pref_deadline);
+            let result = crate::aistate::transact_state(&path, &opts, &ai_pref_ops);
+            if self.note_pref_result(result) {
+                disclosed = true;
+            }
+        }
+        disclosed
+    }
+
+    /// The preference-class posture, shared by the
+    /// two owners' preference transactions (A7b:
+    /// since the split, the viewer's preference ops
+    /// and the AI owner's preference ops run as
+    /// separate transactions through the shared
+    /// machinery; the posture is one rule for
+    /// both): a commit folds into the known state
+    /// and clears the retry budget; contention
+    /// counts toward the bounded retry budget and
+    /// discloses only when it is exhausted; any
+    /// other failure discloses at once and stops
+    /// the retries until the next explicit change.
+    /// Returns true when a disclosure was put on
+    /// the status line.
+    fn note_pref_result(&mut self, result: Result<StateCommit, StateError>) -> bool {
+        let mut disclosed = false;
+        match result {
+            Ok(commit) => {
+                self.state_pending_attempts = 0;
+                self.state_pending_stuck = false;
+                if let Some(message) = self.note_state_commit(&commit) {
+                    self.status = Some(message);
                     disclosed = true;
                 }
+            }
+            Err(StateError::LockContended) => {
+                self.state_pending_attempts += 1;
+                if self.state_pending_attempts >= MAX_PENDING_ATTEMPTS {
+                    self.state_pending_stuck = true;
+                    self.status = Some(
+                        "preferences could not be saved — the state file stayed busy"
+                            .to_string(),
+                    );
+                    disclosed = true;
+                }
+            }
+            Err(e) => {
+                self.state_pending_stuck = true;
+                self.status = Some(format!("preferences could not be saved: {e}"));
+                disclosed = true;
             }
         }
         disclosed
@@ -339,8 +379,8 @@ impl Model {
         {
             return;
         }
-        let (_, pref_ops) = self.state_ops();
-        if pref_ops.is_empty() {
+        let (_, pref_ops, ai_pref_ops) = self.state_ops();
+        if pref_ops.is_empty() && ai_pref_ops.is_empty() {
             return;
         }
         self.flush_state(false, STRICT_DEADLINE, PREF_DEADLINE);
@@ -365,8 +405,8 @@ impl Model {
             return false;
         }
         let mut disclosed = self.flush_state(true, EXIT_DEADLINE, EXIT_DEADLINE);
-        let (strict_ops, pref_ops) = self.state_ops();
-        if !strict_ops.is_empty() || !pref_ops.is_empty() {
+        let (strict_ops, pref_ops, ai_pref_ops) = self.state_ops();
+        if !strict_ops.is_empty() || !pref_ops.is_empty() || !ai_pref_ops.is_empty() {
             if !disclosed {
                 self.status =
                     Some("preferences could not be saved before exit".to_string());

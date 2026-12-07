@@ -1078,7 +1078,7 @@ impl Model {
         let Some(path) = self.state_path.clone() else {
             return;
         };
-        let fresh = crate::state::load_from_path(&path).ai;
+        let fresh = crate::aistate::load_from_path(&path);
         self.state_ai = fresh.clone();
         self.state_ai_known = Some(fresh);
     }

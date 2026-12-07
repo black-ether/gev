@@ -9,6 +9,7 @@
 
 pub mod ai;
 pub mod ai_engine;
+pub mod aistate;
 // The research logger lives behind the `ai_engine`
 // boundary (A1); this re-export preserves the historical
 // `crate::ailog` path so no call site changes.
@@ -26,5 +27,6 @@ pub mod model;
 pub mod outline;
 pub mod rawfile;
 pub mod state;
+pub(crate) mod statefile;
 pub mod textsel;
 pub mod theme;

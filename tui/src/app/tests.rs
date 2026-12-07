@@ -339,7 +339,7 @@ fn stored_custom_without_a_theme_file_falls_back_to_default() {
             preset: Some("Custom".to_string()),
             compact: Some(true),
             comments: None,
-            ai: crate::state::AiSlice::default(),
+            ai: crate::aistate::AiSlice::default(),
         },
         false,
     );
@@ -4145,9 +4145,9 @@ fn a6d_fix_rejected_state_pick_blocks_the_send_and_a_switch_lifts_it() {
         "[[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n\
          [[providers]]\nname = \"Local\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"l/1\"\n"
     );
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-pick", Some(&text), &state);
     // The rejected entry never loads; Local is the
@@ -6869,7 +6869,7 @@ fn a6d_fix_rejected_config_selector_blocks_the_send() {
     let (_home, mut m) = a6a_open_panel(
         "fix-selector",
         Some(&text),
-        &crate::state::AiSlice::default(),
+        &crate::aistate::AiSlice::default(),
     );
     assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
     let cfg = m.ai.session.config().expect("a config is applied");
@@ -6936,9 +6936,9 @@ fn a6d_fix_rejected_only_provider_blocks_instead_of_the_built_in_default() {
         std::ffi::OsStr::new("char-test-key"),
     );
     let text = "[[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\napi_key_env = \"GEV_CHAR_BROKEN_KEY\"\nmodel = \"b/1\"\n";
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-only", Some(text), &state);
     assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
@@ -7008,9 +7008,9 @@ fn a6d_fix_rejected_pick_persists_blocked_and_revives_when_the_definition_is_fix
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let broken = "[[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n\
         [[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n";
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("fix-revive", Some(broken), &state);
     assert_eq!(
@@ -7085,9 +7085,9 @@ fn a6d_fix_repairing_the_definition_lifts_the_block_and_sends_to_the_repaired_pr
         "[[providers]]\nname = \"Broken\"\nbase_url = \"{url}\"\nauth = \"bogus\"\napi_key_env = \"\"\nmodel = \"b/1\"\n\
          [[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n"
     );
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("fix-repair", Some(&broken), &state);
     assert!(
@@ -7145,9 +7145,9 @@ fn a6d_fix_deleted_pick_falls_through_with_a_substitution_notice() {
     let text = format!(
         "[[providers]]\nname = \"Local\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"l/1\"\n"
     );
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Gone".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-deleted", Some(&text), &state);
     let cfg = m.ai.session.config().expect("a config is applied");
@@ -7678,7 +7678,7 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
 fn a6a_open_panel(
     tag: &str,
     ai_toml: Option<&str>,
-    state: &crate::state::AiSlice,
+    state: &crate::aistate::AiSlice,
 ) -> (ConfigHome, Model) {
     let home = ConfigHome::new(tag);
     if let Some(text) = ai_toml {
@@ -7708,8 +7708,8 @@ fn a6a_prov(name: &str, base_url: &str, model: &str, api_key_env: &str) -> ai::P
 }
 
 /// A state-fallback provider literal.
-fn a6a_added(name: &str, base_url: &str, model: &str, api_key_env: &str) -> crate::state::AddedProvider {
-    crate::state::AddedProvider {
+fn a6a_added(name: &str, base_url: &str, model: &str, api_key_env: &str) -> crate::aistate::AddedProvider {
+    crate::aistate::AddedProvider {
         name: name.to_string(),
         base_url: base_url.to_string(),
         model: model.to_string(),
@@ -7731,7 +7731,7 @@ fn a6a_merge_file_only_with_selector() {
     // `provider` selector picks the active entry.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = format!("system_prompt_extra = \"be terse\"\n{A6A_TWO_PROVIDERS}");
-    let (_home, m) = a6a_open_panel("a6a-g1-file", Some(&text), &crate::state::AiSlice::default());
+    let (_home, m) = a6a_open_panel("a6a-g1-file", Some(&text), &crate::aistate::AiSlice::default());
     assert_eq!(
         m.ai.providers,
         vec![
@@ -7756,10 +7756,10 @@ fn a6a_merge_name_clash_file_wins() {
     // the file's entry.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"Local\"\nbase_url = \"https://file.example/v1\"\napi_key_env = \"FILE_KEY\"\nmodel = \"file/m\"\n";
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Local".to_string()),
         providers: vec![a6a_added("Local", "https://state.example/v1", "state/m", "STATE_KEY")],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-clash", Some(text), &state);
     assert_eq!(
@@ -7777,9 +7777,9 @@ fn a6a_merge_fallback_only_provider_appends_with_its_fields() {
     // fields carried across verbatim.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "SOLO_KEY")],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-fallback", Some(text), &state);
     assert_eq!(
@@ -7799,7 +7799,7 @@ fn a6a_merge_empty_inputs_yield_the_built_in_default() {
     // slice merge to exactly the built-in default
     // provider, active.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (_home, m) = a6a_open_panel("a6a-g1-empty", None, &crate::state::AiSlice::default());
+    let (_home, m) = a6a_open_panel("a6a-g1-empty", None, &crate::aistate::AiSlice::default());
     assert_eq!(m.ai.providers, vec![ai::Provider::default_openrouter()]);
     assert_eq!(m.ai.active_provider, 0);
 }
@@ -7811,10 +7811,10 @@ fn a6a_merge_state_pick_selects_a_fallback_provider() {
     // provider's position in the merged list.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Solo".to_string()),
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "")],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-pickfb", Some(text), &state);
     assert_eq!(m.ai.providers.len(), 2);
@@ -7827,9 +7827,9 @@ fn a6a_merge_stale_state_pick_falls_back_to_the_selector() {
     // the merged list is ignored; the config's
     // selector decides instead.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         provider: Some("Gone".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-stale", Some(A6A_TWO_PROVIDERS), &state);
     assert_eq!(m.ai.providers.len(), 2);
@@ -7846,9 +7846,9 @@ fn a6a_merge_clash_check_is_case_sensitive() {
     // facts are pinned, here and in group 5.)
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"Mixed\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         providers: vec![a6a_added("mixed", "http://state.example/v1", "state/m", "")],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-case", Some(text), &state);
     assert_eq!(
@@ -7867,12 +7867,12 @@ fn a6a_merge_duplicate_state_fallbacks_keep_the_first() {
     // the growing list, so only the first joins.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         providers: vec![
             a6a_added("Dup", "http://first.example/v1", "first/m", ""),
             a6a_added("Dup", "http://second.example/v1", "second/m", ""),
         ],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-dupfb", Some(text), &state);
     assert_eq!(
@@ -7895,7 +7895,7 @@ fn a6a_merge_duplicate_state_fallbacks_keep_the_first() {
 /// remembered override applied.
 fn a6a_engine_config(
     parsed: &ai::AiProviders,
-    state: &crate::state::AiSlice,
+    state: &crate::aistate::AiSlice,
 ) -> ai::AiConfig {
     let mut list = parsed.list.clone();
     for added in &state.providers {
@@ -7936,7 +7936,7 @@ fn a6a_engine_config(
 fn a6a_assert_equivalent(
     tag: &str,
     ai_toml: Option<&str>,
-    state: &crate::state::AiSlice,
+    state: &crate::aistate::AiSlice,
 ) -> (ai::AiConfig, ai::AiConfig) {
     let (_home, m) = a6a_open_panel(tag, ai_toml, state);
     let parsed = ai::load_providers();
@@ -7957,7 +7957,7 @@ fn a6a_equiv_selector_active_with_a_model_override() {
     // remembered override for Beta beats its file
     // model — identically on both paths.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let mut state = crate::state::AiSlice::default();
+    let mut state = crate::aistate::AiSlice::default();
     state.set_model("Beta", "picked/beta");
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-sel", Some(A6A_TWO_PROVIDERS), &state);
     assert_eq!(panel.provider_name, "Beta");
@@ -7972,10 +7972,10 @@ fn a6a_equiv_state_pick_of_a_fallback_provider_with_override() {
     // its remembered override.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let mut state = crate::state::AiSlice {
+    let mut state = crate::aistate::AiSlice {
         provider: Some("Solo".to_string()),
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "")],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     state.set_model("Solo", "picked/solo");
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-fb", Some(text), &state);
@@ -7992,9 +7992,9 @@ fn a6a_equiv_stale_pick_and_blank_override_fall_back() {
     // hold) is ignored by both — the provider's own
     // model stands.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let mut state = crate::state::AiSlice {
+    let mut state = crate::aistate::AiSlice {
         provider: Some("Gone".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     state.set_model("Beta", "   ");
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-blank", Some(A6A_TWO_PROVIDERS), &state);
@@ -8008,7 +8008,7 @@ fn a6a_equiv_override_for_another_provider_is_inert() {
     // that is not the active one affects neither
     // path — overrides are per-provider by name.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let mut state = crate::state::AiSlice::default();
+    let mut state = crate::aistate::AiSlice::default();
     state.set_model("Beta", "picked/beta");
     let text = "provider = \"Alpha\"\n[[providers]]\nname = \"Alpha\"\nbase_url = \"https://alpha.example/v1\"\nmodel = \"alpha/m1\"\n[[providers]]\nname = \"Beta\"\nbase_url = \"https://beta.example/v1\"\nmodel = \"beta/m2\"\n";
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-inert", Some(text), &state);
@@ -8063,9 +8063,9 @@ fn a6a_equiv_padded_model_override_unified_trimmed() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let text = "[[providers]]\nname = \"Pad\"\nbase_url = \"https://pad.example/v1\"\nmodel = \"pad/default\"\n";
-    let mut state = crate::state::AiSlice {
+    let mut state = crate::aistate::AiSlice {
         provider: Some("Pad".to_string()),
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     state.set_model("Pad", "  picked/padded  ");
     let (_home, m) = a6a_open_panel("a6a-g2-pad", Some(text), &state);
@@ -8124,9 +8124,9 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
         preset: Some("Matrix".to_string()),
         compact: Some(true),
         comments: Some(false),
-        ai: crate::state::AiSlice {
+        ai: crate::aistate::AiSlice {
             provider: Some("stub".to_string()),
-            ..crate::state::AiSlice::default()
+            ..crate::aistate::AiSlice::default()
         },
     };
     let mut m = two_root_model();
@@ -8305,9 +8305,9 @@ fn a6f1_form_duplicate_check_covers_fallback_names_case_insensitively() {
     // the merge, which is the list a management
     // `add` will validate against.)
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "")],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("a6f1-dupfb", None, &state);
     // A6g: the form's confirm runs through the
@@ -8367,9 +8367,9 @@ fn a6f1_form_validation_precedes_the_home_decision() {
     // of either home; it runs against the
     // effective list first.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let state = crate::state::AiSlice {
+    let state = crate::aistate::AiSlice {
         providers: vec![a6a_added("Local", "http://local.example/v1", "local/m", "")],
-        ..crate::state::AiSlice::default()
+        ..crate::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("a6f1-valfirst", Some("[other]\nx = 1\n"), &state);
     // A6g: as in the pin above — the fallback the
@@ -8438,14 +8438,14 @@ fn a6f1_shadowed_fallback_survives_a_panel_state_write() {
     )
     .unwrap();
     let stored = PersistedState {
-        ai: crate::state::AiSlice {
+        ai: crate::aistate::AiSlice {
             providers: vec![a6a_added(
                 "Local",
                 "https://state.example/v1",
                 "state/m",
                 "STATE_KEY",
             )],
-            ..crate::state::AiSlice::default()
+            ..crate::aistate::AiSlice::default()
         },
         ..PersistedState::default()
     };

@@ -1,0 +1,623 @@
+//! The AI slice of the persisted state: the AI
+//! panel's remembered choices — the active
+//! provider pick, per-provider model overrides,
+//! panel-added provider definitions that live in
+//! `state.toml` instead of `ai.toml`, and the
+//! selection blocks provider removals record.
+//!
+//! This module is one of the state file's two
+//! logical owners (A7b): it owns exactly the four
+//! AI keys (`ai_provider`, `ai_models`,
+//! `ai_providers`, `ai_blocked`). The viewer keys
+//! (`preset`, `compact`, `comments`) belong to
+//! [`crate::state`]. Both owners write through
+//! the one shared transaction machinery in
+//! [`crate::statefile`] — the same lock, the same
+//! corruption recovery, the same unknown-field
+//! preservation — and each owner's op type names
+//! only its own keys, so a write through one
+//! owner cannot touch the other owner's fields.
+//! Only NAMES live here — provider names, model
+//! ids, and the NAMES of key environment
+//! variables; a key itself is never state.
+
+use std::path::{Path, PathBuf};
+
+use crate::ai_engine::client::{interpret_auth, AuthMethod};
+use crate::ai_engine::persist::TransactOpts;
+use crate::state::PersistedState;
+use crate::statefile::{self, OpApply};
+
+pub use crate::statefile::{StateCommit, StateError, StateTxError};
+
+/// A provider the user added from the AI panel that
+/// could not be appended to `ai.toml` (or has not been
+/// yet): the same fields an `ai.toml` `[[providers]]`
+/// entry carries — the four originals plus, since
+/// A6d, the authentication method and the credential
+/// reference, so a fallback definition is the same
+/// definition whichever file holds it. References
+/// and env names only: a key itself is never state.
+#[derive(Debug, Clone, Default)]
+pub struct AddedProvider {
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub auth: AuthMethod,
+    pub credential: String,
+    /// Keys inside this entry that the state layer
+    /// does not know (A6g step 0): hand-added or
+    /// future fields, carried as parsed values so a
+    /// state rewrite re-renders them semantically
+    /// instead of dropping them (the gap A6f-1
+    /// recorded). Preservation cargo only — never
+    /// interpreted, and deliberately NOT part of
+    /// the entry's identity: equality (below) and
+    /// every management decision compare the six
+    /// definition fields alone, exactly as before
+    /// this field existed.
+    pub unknown: Vec<(String, toml::Value)>,
+}
+
+impl PartialEq for AddedProvider {
+    /// Definition identity: the six known fields.
+    /// The preserved unknowns ride along on
+    /// whichever side a transaction carries; they
+    /// are not a difference a state op is emitted
+    /// for (no panel or management flow edits
+    /// them), so they stay out of the comparison —
+    /// the same stance `PersistedState`'s derived
+    /// equality takes toward unknown TOP-LEVEL
+    /// keys, which live outside the state entirely.
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.base_url == other.base_url
+            && self.model == other.model
+            && self.api_key_env == other.api_key_env
+            && self.auth == other.auth
+            && self.credential == other.credential
+    }
+}
+
+impl Eq for AddedProvider {}
+
+/// A provider name under a selection block
+/// (A6f-3, carried requirement 4): a removal
+/// promoted a shadowed definition — or restored
+/// the built-in default — under a name that was
+/// the selected provider, so the name's sends
+/// stay blocked (the engine's `selection_block`
+/// refusal) until the user explicitly selects a
+/// provider. The record is management-owned
+/// selection state: it is written and cleared by
+/// the provider-management layer's rules (see
+/// `crate::manage`), never by the panel, and it
+/// carries the reason the block was set so the
+/// refusal can say why. Names only, plus the
+/// reason — never a key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlockedSelection {
+    pub name: String,
+    pub reason: String,
+}
+
+/// The AI slice of the state file: the active provider
+/// name, per-provider model overrides (provider name →
+/// model id), and any panel-added providers stored here
+/// instead of `ai.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AiSlice {
+    pub provider: Option<String>,
+    pub models: Vec<(String, String)>,
+    pub providers: Vec<AddedProvider>,
+    /// Selection blocks set by provider removals
+    /// (A6f-3): see [`BlockedSelection`].
+    pub blocked: Vec<BlockedSelection>,
+}
+
+impl AiSlice {
+    /// Nothing remembered: the writer then emits
+    /// exactly the pre-AI three-line state file.
+    pub fn is_empty(&self) -> bool {
+        self.provider.is_none()
+            && self.models.is_empty()
+            && self.providers.is_empty()
+            && self.blocked.is_empty()
+    }
+
+    /// The remembered model override for a provider.
+    pub fn model_for(&self, provider: &str) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|(name, _)| name == provider)
+            .map(|(_, model)| model.as_str())
+    }
+
+    /// Set (or replace) a provider's model override.
+    pub fn set_model(&mut self, provider: &str, model: &str) {
+        if let Some(entry) = self.models.iter_mut().find(|(name, _)| name == provider) {
+            entry.1 = model.to_string();
+        } else {
+            self.models.push((provider.to_string(), model.to_string()));
+        }
+    }
+}
+
+/// Load the AI slice from its default location
+/// (the state file beside the theme file). No
+/// resolvable home, no file, or an
+/// unreadable/corrupt file all yield the empty
+/// slice — absence is the ordinary case, never
+/// an error.
+pub fn load() -> AiSlice {
+    match crate::state::path() {
+        Some(path) => load_from_path(&path),
+        None => AiSlice::default(),
+    }
+}
+
+/// Load the AI slice from an explicit state-file
+/// path (the injectable core the tests use, so
+/// no test ever touches the real `$HOME`).
+pub fn load_from_path(path: &Path) -> AiSlice {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_ai(&text),
+        Err(_) => AiSlice::default(),
+    }
+}
+
+/// Parse the AI slice out of state text. Never
+/// panics: any content yields some `AiSlice`
+/// (a document that does not parse as TOML at
+/// all yields the empty slice).
+pub fn parse_ai(text: &str) -> AiSlice {
+    match toml::from_str::<toml::Value>(text) {
+        Ok(doc) => parse_ai_value(&doc),
+        Err(_) => AiSlice::default(),
+    }
+}
+
+/// The AI slice of a parsed state document: the
+/// per-field tolerant read of the four AI keys
+/// (a field that is missing or wrong-typed is
+/// ignored while its valid siblings still apply).
+pub(crate) fn parse_ai_value(doc: &toml::Value) -> AiSlice {
+    AiSlice {
+        provider: doc
+            .get("ai_provider")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        models: parse_ai_models(doc.get("ai_models")),
+        providers: parse_ai_providers(doc.get("ai_providers")),
+        blocked: parse_ai_blocked(doc.get("ai_blocked")),
+    }
+}
+
+/// The `[[ai_blocked]]` array (A6f-3): selection
+/// blocks recorded by provider removals. Entries
+/// with a usable name only; the reason rides
+/// verbatim (it is the refusal's wording). This
+/// file's tolerant discipline applies as
+/// elsewhere: a malformed entry is dropped, its
+/// siblings still apply.
+fn parse_ai_blocked(value: Option<&toml::Value>) -> Vec<BlockedSelection> {
+    let Some(entries) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let table = entry.as_table()?;
+            let name = table
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let reason = table
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            Some(BlockedSelection { name, reason })
+        })
+        .collect()
+}
+
+/// The `[ai_models]` table: string → string entries
+/// only, sorted by provider name so the in-memory
+/// shape is canonical (the writer sorts identically,
+/// which keeps write-then-compare stable).
+fn parse_ai_models(value: Option<&toml::Value>) -> Vec<(String, String)> {
+    let Some(table) = value.and_then(|v| v.as_table()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = table
+        .iter()
+        .filter_map(|(name, model)| {
+            model
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|m| (name.clone(), m.to_string()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The `[[ai_providers]]` array: entries with a usable
+/// name and endpoint only; the other fields default to
+/// empty (unchosen model, keyless). The authentication
+/// fields are interpreted by the engine's one
+/// implementation (`interpret_auth`, A6d): an entry
+/// whose explicit auth shape is invalid is dropped —
+/// this file's established discipline for unusable
+/// entries, and the strict posture (a stored entry
+/// without its credential reference is never carried
+/// as keyless). Entries written before A6d carry no
+/// auth fields and derive exactly as they always did.
+fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
+    let Some(entries) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let table = entry.as_table()?;
+            let field = |key: &str| {
+                table
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let opt_field = |key: &str| {
+                table
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            let name = field("name");
+            let base_url = field("base_url");
+            if name.is_empty() || base_url.is_empty() {
+                return None;
+            }
+            let api_key_env = field("api_key_env");
+            let (auth, credential) =
+                interpret_auth(opt_field("auth"), &api_key_env, opt_field("credential")).ok()?;
+            // Keys beyond the six known ones are
+            // preservation cargo (A6g step 0): kept
+            // as parsed values so the renderer can
+            // re-emit them semantically (see
+            // `AddedProvider::unknown`).
+            const KNOWN_ENTRY_KEYS: [&str; 6] =
+                ["name", "base_url", "model", "api_key_env", "auth", "credential"];
+            let unknown: Vec<(String, toml::Value)> = table
+                .iter()
+                .filter(|(key, _)| !KNOWN_ENTRY_KEYS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            Some(AddedProvider {
+                name,
+                base_url,
+                model: field("model"),
+                api_key_env,
+                auth,
+                credential,
+                unknown,
+            })
+        })
+        .collect()
+}
+
+/// One field-level change to the AI slice: the
+/// unit an AI-owner state transaction applies to
+/// the freshly re-read contents. These are the
+/// only ops the AI owner can emit — the viewer
+/// keys are not nameable here (A7b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiStateOp {
+    /// Set (or, with `None`, clear) the remembered
+    /// active AI provider.
+    SetAiProvider(Option<String>),
+    /// Set one provider's remembered model override.
+    SetAiModel {
+        provider: String,
+        model: String,
+    },
+    /// Drop one provider's remembered model override
+    /// (A6f-2: the selection cleanup a provider
+    /// removal performs, and the source half of a
+    /// rename's override migration). Dropping an
+    /// override that does not exist is a no-op.
+    RemoveAiModel { provider: String },
+    /// Replace the panel-added provider list (the
+    /// `[[ai_providers]]` fallback definitions).
+    SetAiProviders(Vec<AddedProvider>),
+    /// Replace the selection-block list (the
+    /// `[[ai_blocked]]` records, A6f-3). A
+    /// selection-class write, not a definition:
+    /// it changes what a *name* may send to,
+    /// never what a provider is.
+    SetAiBlocked(Vec<BlockedSelection>),
+}
+
+impl AiStateOp {
+    fn apply(&self, ai: &mut AiSlice) {
+        match self {
+            AiStateOp::SetAiProvider(provider) => ai.provider = provider.clone(),
+            AiStateOp::SetAiModel { provider, model } => ai.set_model(provider, model),
+            AiStateOp::RemoveAiModel { provider } => {
+                ai.models.retain(|(name, _)| name != provider)
+            }
+            AiStateOp::SetAiProviders(providers) => ai.providers = providers.clone(),
+            AiStateOp::SetAiBlocked(blocked) => ai.blocked = blocked.clone(),
+        }
+    }
+
+    /// Whether this op carries a provider
+    /// *definition* — the strict persistence class
+    /// (amendment 3). The fallback list is the only
+    /// state write that defines a provider (name,
+    /// endpoint, key environment); the active
+    /// provider pick and the model overrides are
+    /// selections over definitions and belong to
+    /// the preference class.
+    pub fn is_definition(&self) -> bool {
+        matches!(self, AiStateOp::SetAiProviders(_))
+    }
+}
+
+impl OpApply for AiStateOp {
+    fn apply(&self, state: &mut PersistedState) {
+        self.apply(&mut state.ai);
+    }
+}
+
+/// Run one AI-owner state transaction: apply
+/// `ops`, in order, to the state file at `path`
+/// through the shared transaction machinery
+/// ([`crate::statefile`]) — the same lock,
+/// fresh-read, corruption recovery and
+/// unknown-field preservation the viewer owner
+/// writes through; the ops name AI keys only,
+/// so the viewer keys and every unknown field
+/// are carried through untouched.
+pub fn transact_state(
+    path: &Path,
+    opts: &TransactOpts,
+    ops: &[AiStateOp],
+) -> Result<StateCommit, StateError> {
+    statefile::transact_ops(path, opts, ops)
+}
+
+/// Run one AI-owner state transaction whose ops
+/// are *computed from the freshly re-read AI
+/// slice, inside the lock* (A6f-2): the
+/// computation receives the fresh [`AiSlice`] —
+/// the same contents the returned ops then apply
+/// to — so a caller can validate against the AI
+/// state as it stands at the decision point (the
+/// provider-management layer's
+/// validation-inside-the-transaction rule) and
+/// refuse with its own typed reason, which
+/// rides back as [`StateTxError::Aborted`] with
+/// nothing written. Everything else is
+/// [`transact_state`]'s machinery, shared. The
+/// computation also returns a value (facts
+/// gathered from the fresh slice), which rides
+/// back beside the commit.
+pub fn transact_state_with<T, E>(
+    path: &Path,
+    opts: &TransactOpts,
+    compute: impl FnOnce(&AiSlice) -> Result<(Vec<AiStateOp>, T), E>,
+) -> Result<(StateCommit, T), StateTxError<E>> {
+    statefile::transact(path, opts, |fresh: &PersistedState| {
+        compute(&fresh.ai)
+    })
+}
+
+/// The state file's path, re-exported for the
+/// AI owner's callers (the resolution itself is
+/// the viewer owner's — one file, one path).
+pub fn path() -> Option<PathBuf> {
+    crate::state::path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_state_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gev-aistate-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        (dir, path)
+    }
+
+    // The two-process harness (mirrors the state
+    // suite's): this test binary re-executed with
+    // `--exact`, an env var selecting the child
+    // role, a file start gate instead of timing.
+
+    const CHILD_ENV: &str = "GEV_STATE_CHILD";
+    const CHILD_DIR_ENV: &str = "GEV_STATE_CHILD_DIR";
+
+    fn child_spec(test: &str) -> Option<(String, std::path::PathBuf)> {
+        let spec = std::env::var(CHILD_ENV).ok()?;
+        let (name, role) = spec.split_once(':')?;
+        if name != test {
+            return None;
+        }
+        let dir = std::env::var(CHILD_DIR_ENV).ok()?;
+        Some((role.to_string(), std::path::PathBuf::from(dir)))
+    }
+
+    #[test]
+    fn a6f3_blocked_records_parse_render_and_round_trip() {
+        // Parse: the [[ai_blocked]] records read
+        // tolerantly (a nameless entry drops, its
+        // sibling stands).
+        let slice = parse_ai(
+            "[[ai_blocked]]\nname = \"Twin\"\nreason = \"removed; a twin stands in\"\n\n[[ai_blocked]]\nreason = \"no name\"\n",
+        );
+        assert_eq!(
+            slice.blocked,
+            vec![BlockedSelection {
+                name: "Twin".to_string(),
+                reason: "removed; a twin stands in".to_string(),
+            }]
+        );
+        // Render + reparse: a transaction carrying
+        // the op writes the section, and the file
+        // loads back to the same slice. With no
+        // records, the section is absent entirely
+        // (the pre-A6f-3 bytes are unchanged).
+        let dir = std::env::temp_dir().join(format!("gev-state-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        let opts = TransactOpts::new(std::time::Duration::from_secs(2));
+        transact_state(
+            &path,
+            &opts,
+            &[AiStateOp::SetAiBlocked(vec![BlockedSelection {
+                name: "Twin".to_string(),
+                reason: "removed".to_string(),
+            }])],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("[[ai_blocked]]\nname = \"Twin\"\nreason = \"removed\"\n"),
+            "{text}"
+        );
+        assert_eq!(load_from_path(&path).blocked.len(), 1);
+        transact_state(&path, &opts, &[AiStateOp::SetAiBlocked(Vec::new())]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("ai_blocked"), "{text}");
+        assert!(load_from_path(&path).blocked.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+
+    #[test]
+    fn two_processes_disjoint_ai_slice_updates_both_survive() {
+        const TEST: &str = "two_processes_disjoint_ai_slice_updates_both_survive";
+        if let Some((role, dir)) = child_spec(TEST) {
+            let path = dir.join("state.toml");
+            // Wait for the start gate.
+            let gate = dir.join("go");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !gate.exists() {
+                assert!(std::time::Instant::now() < deadline, "gate never opened");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let opts = TransactOpts::new(std::time::Duration::from_secs(30));
+            for i in 1..=10 {
+                let op = if role == "model" {
+                    AiStateOp::SetAiModel {
+                        provider: "P".to_string(),
+                        model: format!("m{i}"),
+                    }
+                } else {
+                    AiStateOp::SetAiProvider(Some(format!("prov{i}")))
+                };
+                match transact_state(&path, &opts, &[op]) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("child {role} transaction {i} failed: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            }
+            std::process::exit(0);
+        }
+        let (dir, path) = temp_state_dir("twoproc");
+        // Seed: an existing file carrying only the
+        // viewer triple (written here as bytes; the
+        // children exercise the AI owner alone).
+        std::fs::write(&path, "preset = \"Default\"\ncompact = false\ncomments = false\n").unwrap();
+        let spawn = |role: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "aistate::tests::two_processes_disjoint_ai_slice_updates_both_survive",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, format!("{TEST}:{role}"))
+                .env(CHILD_DIR_ENV, &dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let model_child = spawn("model");
+        let provider_child = spawn("provider");
+        std::fs::write(dir.join("go"), "").unwrap();
+        for (child, role) in [(model_child, "model"), (provider_child, "provider")] {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "child {role} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let back = load_from_path(&path);
+        assert_eq!(
+            back.model_for("P"),
+            Some("m10"),
+            "the model writer's final override survives"
+        );
+        assert_eq!(
+            back.provider.as_deref(),
+            Some("prov10"),
+            "the provider writer's final pick survives"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+
+    #[test]
+    fn a7a_ai_only_state_file_render_bytes() {
+        // No viewer key stated: the file is exactly
+        // the AI slice's sections, with no leading
+        // viewer lines and no invented defaults —
+        // the shape a second host's state file takes
+        // when the viewer has never written to it.
+        let (dir, path) = temp_state_dir("a7a-ai-only");
+        let ops = [
+            AiStateOp::SetAiProvider(Some("Local".to_string())),
+            AiStateOp::SetAiModel {
+                provider: "Local".to_string(),
+                model: "llama3.2".to_string(),
+            },
+            AiStateOp::SetAiProviders(vec![AddedProvider {
+                name: "Local".to_string(),
+                base_url: "http://localhost:11434/v1".to_string(),
+                model: String::new(),
+                api_key_env: "LOCAL_KEY".to_string(),
+                auth: AuthMethod::Env,
+                credential: String::new(),
+                unknown: Vec::new(),
+            }]),
+            AiStateOp::SetAiBlocked(vec![BlockedSelection {
+                name: "Twin".to_string(),
+                reason: "removed".to_string(),
+            }]),
+        ];
+        transact_state(&path, &TransactOpts::default(), &ops).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ai_provider = \"Local\"\n\n[ai_models]\n\"Local\" = \"llama3.2\"\n\n[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"LOCAL_KEY\"\nmodel = \"\"\n\n[[ai_blocked]]\nname = \"Twin\"\nreason = \"removed\"\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+}
