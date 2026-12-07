@@ -118,8 +118,27 @@ code; the draft is not accepted merely because it compiles.
   fixed harness — the first positive evidence for audit area 2 (the
   cross-home operations raced correctly in all four scenarios), though
   the formal per-area audit below still stands.
-- No other suites (root, bin, integration) and no PTY smokes have been run
-  against the draft.
+- FULL VERIFICATION at the audited revision (2026-12-07, after the
+  harness safeguard and the cross-home-window documentation below):
+  root suite 259/259 (lib 195, integration 64 across targets); tui lib
+  682/682 (baseline 637 + 40 draft + 5 child-spec pins), tui bin 7/7,
+  tui integration 29/29; goldens byte-unchanged (golden tests are in the
+  suites); no new dependencies (no Cargo.toml/lock change in the draft);
+  `ai_engine/` has zero `crate::` code references (two doc-comment
+  mentions of `crate::manage` only). PTY smokes: 20/21 pass outright;
+  the comments smoke passes 7/8 with the single failing check
+  ("start-line gutter present") failing IDENTICALLY on the pre-draft
+  baseline binary — a fixture-reconstruction fidelity issue (the
+  /tmp fixture was wiped by a restart and rebuilt from the smoke's
+  assertions), not a behavior change; A6f-2 touches no display code.
+- A Windows-target `cargo check --all-targets` is NOT runnable on this
+  VM: the tree-sitter grammars' C build scripts require the MSVC
+  librarian (`lib.exe`), which does not exist here. Mitigation: the
+  draft contains zero `cfg(windows)` code and no platform-specific
+  surface (grep-verified over the draft diff); Jojo's Windows suite run
+  remains the gate, as throughout the programme. Expected Windows
+  counts at the staged revision: lib 679 (634 baseline + 45), total
+  715.
 
 ## Unresolved issues
 
@@ -170,6 +189,67 @@ code; the draft is not accepted merely because it compiles.
 
 ## Audit progress
 
+- ALL SEVEN AREAS AUDITED (2026-12-07, Ether, first-hand code read of
+  `manage.rs` and the `test_connection` code in `client.rs` against the
+  brief and the six safeguards):
+  1. Management contract and validation — SOUND. Typed outcomes in the
+     AppendAttempt style; input validation up front; duplicate
+     validation inside each transaction against fresh bytes plus the
+     other home read at the decision point; auth interpreted by the
+     single `interpret_auth`; case-insensitive name conflicts (OD-1)
+     while the merge stays case-sensitive. The crate-level placement
+     (outside `ai_engine`) is the two-home composition point and is
+     argued in the module doc.
+  2. Cross-home concurrency and transaction boundaries — SOUND with
+     one characterized residual window, now documented in the module
+     doc: no operation holds both files' locks (no cross-file lock
+     ordering exists to deadlock); same-home races are pinned
+     exactly-one-lands by the child-process tests; two simultaneous
+     adds of one name aimed at DIFFERENT homes can both pass
+     validation, yielding a cross-home duplicate the merge shadows
+     deterministically (file wins; no send is misrouted; later
+     operations see the name as taken).
+  3. Provider addition — SOUND. The management add composes the
+     unchanged low-level append with in-closure validation (a refusal
+     discards the block); fallback to state happens only on gate
+     ineligibility, never on failure; activation is a distinct half
+     (Landed / Pending / Failed) and a retry resolves the definition
+     as already-committed and re-attempts activation.
+  4. Provider editing and rename migration — SOUND. Edits validate the
+     resulting definition as a unit; rename migrates the pick and
+     re-keys the model override in the same transaction (OD-3);
+     ai.toml edits are report-and-point (A6f-3); the shadowed fact and
+     the origin-rebind fact are reported; the credential-resolves fact
+     is gathered after commit, outside the lock (a store may prompt),
+     with store errors reported as unknown, never as `false`. Minor
+     observation: on a rename re-attempt, `origin_rebind_required` is
+     approximated from the edit request (the pre-edit endpoint is
+     unknowable then); it over-reports toward safety. The ai.toml
+     `provider = "..."` config selector is not migrated by rename —
+     documented in the code as outside this operation's ownership
+     (host surface; editor integration is A6g).
+  5. Provider removal and credential-reference reporting — SOUND.
+     The aftermath disclosure is complete (no effective change / name
+     vacated / promoted shadowed definition with home and endpoint /
+     built-in default restored); credential fate scans both homes
+     including shadowed definitions (still-referenced with names /
+     orphaned / not applicable); removal never deletes a credential
+     (D7); pick and override cleanup ride the removal transaction;
+     report-and-point runs no cleanup; wrong-home addressing returns
+     NotFound naming the home that holds the definition.
+  6. Connection testing — SOUND. Engine operation beside
+     `list_models`, not through Session; two separately reported steps
+     with D5's usable/caveat rule encoded in the report's shape; the
+     key is received resolved (nothing is resolved inside), the
+     stored-auth redirect discipline applies on both steps (redirects
+     not followed), error strings are the transports' own (key-free),
+     the chat step is bounded (75s, cancelled on timeout), and the
+     billing disclosure is in the operation's contract with
+     `chat_attempted` recording whether the chat step ran.
+  7. Partial-success recovery — SOUND. Definition and selection halves
+     are distinct in every outcome; Pending carries the retry contract
+     (pinned); durability uncertainty is flagged on landed halves;
+     malformed-state backups are disclosed on outcomes.
 - Test-harness safeguard (Jojo, 2026-12-07): DONE. The race-child gate
   in `manage.rs` now fails explicitly when the `GEV_MANAGE_CHILD` marker
   is present but malformed (no separator, missing/unknown role) or names
@@ -182,12 +262,9 @@ code; the draft is not accepted merely because it compiles.
 
 ## Exact next action
 
-Begin audit area 1 (management contract and validation) per the audit
-plan: read `tui/src/manage.rs` in full against brief §1/§7 and the
-safeguards, run the area's targeted tests as a bounded batch, record the
-result here against the exact revision, then commit and push the
-checkpoint. Areas 2–7 follow in order; area 2 already has preliminary
-positive evidence from the stall investigation (four race scenarios
-green under the fixed harness) but still requires its own audit pass —
-in particular whether validation reads the effective two-home set at the
-decision point, and what residual cross-home window remains.
+A6f-2 is STAGED on `windows-w5-verify` for Jojo's acceptance and
+Windows verification (expected Windows counts: lib 679, total 715).
+Nothing further proceeds until Jojo accepts. On acceptance, A6f-2
+closes; A6f-3 (the hybrid span writer, per the ratified OD-2 and the
+comment-preservation safeguard) is briefed in
+`~/workspace/rrg-a6f-brief.md` §2/§8 and begins only on Jojo's go.
