@@ -69,7 +69,7 @@ use gev::aistate::{self, AddedProvider, AiSlice, AiStateOp};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,12 +80,31 @@ const CHAT_REPLY: &str = "Alpha answers from the second host.";
 
 // ---- Stub server ------------------------------------
 //
-// A dispatching stub in the ai_stored.rs pattern:
-// it serves until dropped, answering `/models`
-// with a fixed JSON list and `/chat/completions`
-// with one SSE reply, and records every request
-// head and body it receives — including any
-// connection a refusal case should never make.
+// A dispatching stub: it serves until dropped,
+// answering `/models` with a fixed JSON list and
+// `/chat/completions` with one SSE reply, and
+// records every request head and body it receives
+// — including any connection a refusal case should
+// never make.
+//
+// Connection discipline (see
+// A7B-WINDOWS-FAILURE-RECORD.md): the listener is
+// BLOCKING and accepted streams are read with
+// blocking reads, exactly as in the ai_client /
+// ai_session / ai_stored fixtures. The earlier
+// shape — a non-blocking listener polled in a
+// loop, with read errors swallowed by a silent
+// `break` — could abandon a connection whose
+// request bytes had not arrived yet: on Windows
+// an accepted socket inherits the listening
+// socket's non-blocking mode, so the first read
+// could return WouldBlock, the head was never
+// completed, and the connection was dropped with
+// no response and nothing recorded. A connection
+// that still dies before a complete request is
+// read is now COUNTED (`Stub::dropped`), never
+// silently swallowed, so a recurrence is asserted
+// on by the stub's own name.
 
 fn scrub_proxy_env() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -111,8 +130,10 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 struct Stub {
     base_url: String,
+    addr: std::net::SocketAddr,
     heads: Arc<Mutex<Vec<String>>>,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    dropped: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -139,16 +160,78 @@ fn sse_reply(text: &str) -> String {
     )
 }
 
+/// Serve one accepted connection: read the whole
+/// request (head, then the body per
+/// Content-Length), record it, and write the
+/// dispatched response. Returns false when the
+/// connection died before a complete request was
+/// read or the response could not be written —
+/// the caller counts it as dropped rather than
+/// letting it pass silently.
+fn serve_connection(
+    stream: &mut std::net::TcpStream,
+    models_body: &str,
+    chat_response: &str,
+    seen_heads: &Mutex<Vec<String>>,
+    seen_bodies: &Mutex<Vec<Vec<u8>>>,
+) -> bool {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let body_at = body_at.unwrap();
+    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < body_at + len {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return false,
+        }
+    }
+    lock_unpoisoned(seen_bodies).push(buf[body_at..body_at + len].to_vec());
+    lock_unpoisoned(seen_heads).push(head.clone());
+    let response = if head.contains("/models") {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            models_body.len(),
+            models_body
+        )
+    } else {
+        chat_response.to_string()
+    };
+    stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
 fn start_stub(reply_text: &str, model_ids: &[&str]) -> Stub {
     scrub_proxy_env();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let heads = Arc::new(Mutex::new(Vec::new()));
     let bodies = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let seen_heads = heads.clone();
     let seen_bodies = bodies.clone();
+    let dropped_count = dropped.clone();
     let stop_flag = stop.clone();
     let models_body = {
         let data: Vec<serde_json::Value> = model_ids
@@ -160,69 +243,40 @@ fn start_stub(reply_text: &str, model_ids: &[&str]) -> Stub {
     let chat_response = sse_reply(reply_text);
     let handle = std::thread::spawn(move || {
         while !stop_flag.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(10)))
-                        .unwrap();
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let mut body_at = None;
-                    while body_at.is_none() {
-                        match stream.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                buf.extend_from_slice(&chunk[..n]);
-                                if let Some(pos) = find(&buf, b"\r\n\r\n") {
-                                    body_at = Some(pos + 4);
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let Some(body_at) = body_at else { continue };
-                    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
-                    let len: usize = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .and_then(|v| v.trim().parse().ok())
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < body_at + len {
-                        match stream.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                            Err(_) => break,
-                        }
-                    }
-                    lock_unpoisoned(&seen_bodies)
-                        .push(buf[body_at..body_at + len].to_vec());
-                    lock_unpoisoned(&seen_heads).push(head.clone());
-                    let response = if head.contains("/models") {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            models_body.len(),
-                            models_body
-                        )
-                    } else {
-                        chat_response.clone()
-                    };
-                    stream.write_all(response.as_bytes()).unwrap();
-                    stream.flush().unwrap();
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
                 Err(_) => break,
+            };
+            // The Drop wake-up connection: accepted
+            // after the stop flag was set, never read.
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            // A genuinely blocking stream (the
+            // listener above is blocking), so the
+            // read timeout works as a bound on a
+            // stalled client — never as a race
+            // against a request still in flight.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            if !serve_connection(
+                &mut stream,
+                &models_body,
+                &chat_response,
+                &seen_heads,
+                &seen_bodies,
+            ) {
+                dropped_count.fetch_add(1, Ordering::SeqCst);
             }
         }
     });
     Stub {
         base_url: format!("http://{addr}/v1"),
+        addr,
         heads,
         bodies,
+        dropped,
         stop,
         handle: Some(handle),
     }
@@ -246,11 +300,26 @@ impl Stub {
             .filter(|h| h.contains("/models"))
             .collect()
     }
+
+    /// Connections the stub abandoned before a
+    /// complete request was read (or whose
+    /// response could not be written). A healthy
+    /// run drops none; the lifecycle test asserts
+    /// on this so a stub-side failure is named as
+    /// one instead of surfacing as a client error.
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for Stub {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept with a throwaway
+        // connection so the stub thread can see the
+        // stop flag and exit; the thread accepts it
+        // and breaks without reading it.
+        let _ = std::net::TcpStream::connect(self.addr);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -460,9 +529,37 @@ fn drive(session: &mut Session, doc: &dyn HostDocument) -> Vec<Outcome> {
     }
 }
 
+/// Summarise a turn's outcomes for a failure
+/// message: every non-delta outcome in order —
+/// the notices carry the session's own error text
+/// (a failed request surfaces as `error — …` with
+/// no completion at all) — with the provisional
+/// delta volume counted beside them. Deltas are
+/// answer material in flight, not diagnostics.
+fn outcome_summary(outcomes: &[Outcome]) -> String {
+    let mut parts = Vec::new();
+    let mut delta_bytes = 0usize;
+    for o in outcomes {
+        match o {
+            Outcome::AnswerDelta(s) | Outcome::ReasoningDelta(s) => {
+                delta_bytes += s.len();
+            }
+            other => parts.push(format!("{other:?}")),
+        }
+    }
+    format!(
+        "[{}] (plus {delta_bytes} provisional delta bytes)",
+        parts.join(", ")
+    )
+}
+
 /// One authenticated conversation with the stub:
 /// send, drive to the committed Final, and return
-/// what the clean host rendered.
+/// what the clean host rendered. A turn that ends
+/// without a committed Final — a failed or refused
+/// request — panics HERE, naming the session's own
+/// outcomes, so an empty render can never again
+/// reach a call-site assert without its reason.
 fn converse(
     cfg: &gev::ai::AiConfig,
     store: Option<Arc<dyn gev::ai::CredentialStore>>,
@@ -482,6 +579,17 @@ fn converse(
     let outcomes = drive(&mut session, &EmptyDoc);
     let mut host = CleanHost::default();
     host.apply(&outcomes);
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            Outcome::AnswerCompleted {
+                disposition: gev::ai::AnswerDisposition::Final,
+                ..
+            }
+        )),
+        "the turn produced no committed Final answer; session outcomes: {}",
+        outcome_summary(&outcomes)
+    );
     host.stdout
 }
 
@@ -710,6 +818,11 @@ fn second_host_drives_the_full_management_lifecycle() {
             .any(|b| String::from_utf8_lossy(b).contains("What does alpha do?")),
         "the chat request body carries the host's question"
     );
+    assert_eq!(
+        stub.dropped(),
+        0,
+        "the stub dropped no connection on the first host generation"
+    );
 
     // -- Row 6: restart persistence ---------------------
     // Everything in memory is dropped; the host is
@@ -733,6 +846,11 @@ fn second_host_drives_the_full_management_lifecycle() {
     let chat_heads = stub.chat_heads();
     assert_eq!(chat_heads.len(), 2, "one chat request per host generation");
     assert!(bearer(&chat_heads[1]).contains(ALPHA_SECRET));
+    assert_eq!(
+        stub.dropped(),
+        0,
+        "the stub dropped no connection across the restart either"
+    );
 
     // -- Row 1 (close): removal -------------------------
     let outcome = gev::manage::remove_provider(&ai, &state_path, "Host Beta", None);
@@ -816,7 +934,12 @@ fn stored_credential_refuses_a_repointed_endpoint() {
 fn stored_auth_never_falls_back_to_the_env_variable() {
     let home = TempDir::new("nofallback");
     let stub = start_stub("never used", &[]);
-    let _decoy = EnvGuard::set("GEV_A6H_DECOY_KEY", DECOY);
+    // This test's OWN decoy variable: the lifecycle
+    // test sets (and on drop removes) a different
+    // one, and two guards on a single name could
+    // remove each other's precondition mid-flight
+    // when the tests run in parallel.
+    let _decoy = EnvGuard::set("GEV_A6H_DECOY_KEY_NOFALLBACK", DECOY);
     home.write_file_policy();
     let (ai, state_path) = (home.ai(), home.state());
 
@@ -825,7 +948,7 @@ fn stored_auth_never_falls_back_to_the_env_variable() {
         name: "Delta".to_string(),
         base_url: stub.base_url.clone(),
         model: "stub/delta".to_string(),
-        api_key_env: "GEV_A6H_DECOY_KEY".to_string(),
+        api_key_env: "GEV_A6H_DECOY_KEY_NOFALLBACK".to_string(),
         auth: AuthMethod::Stored,
         credential: delta_id,
     };
