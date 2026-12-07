@@ -4851,6 +4851,76 @@ name = "NoEndpoint"
     }
 
     #[test]
+    fn e4_discovery_resolution_enforces_the_same_destination_rules() {
+        // Model discovery resolves a bare provider
+        // (`resolve_provider_key_live` — the call
+        // the panel's model fetch and the
+        // standalone hosts make before any config
+        // exists). It funnels into the same live
+        // resolution as chat, and these pins hold
+        // its own entry point to the same
+        // destination rules — origin binding and
+        // the HTTPS rule are enforced for
+        // discovery, not only for sends (the
+        // cfg-shaped pins above cover the send
+        // entry; the redirect pins for both
+        // transports are
+        // `e4_stored_chat_request_never_follows_a_redirect`
+        // and
+        // `e4_stored_model_fetch_never_follows_a_redirect`).
+        let provider = |base_url: &str| {
+            AiProviders::from_toml_str(&format!(
+                "[[providers]]\nname = \"S\"\nbase_url = \"{base_url}\"\nauth = \"stored\"\ncredential = \"s-main\"\n"
+            ))
+            .list
+            .into_iter()
+            .next()
+            .unwrap()
+        };
+        // A mismatched bound origin refuses: the
+        // credential exists and is withheld from
+        // the re-pointed endpoint.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "https://api.example.com",
+            "sk-live",
+        )));
+        assert_eq!(
+            resolve_provider_key_live(
+                &provider("https://evil.example.net/v1"),
+                Some(&store)
+            ),
+            KeyResolution::OriginMismatch
+        );
+        // A remote-HTTP destination refuses as
+        // insecure, even when the bound origin
+        // agrees with it.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "http://api.example.com",
+            "sk-live",
+        )));
+        assert_eq!(
+            resolve_provider_key_live(
+                &provider("http://api.example.com/v1"),
+                Some(&store)
+            ),
+            KeyResolution::InsecureDestination
+        );
+        // Loopback HTTP resolves — the local
+        // model-server case the rule excepts.
+        let store = LiveStore::new(Ok(e4_envelope(
+            "http://127.0.0.1:8787",
+            "sk-local",
+        )));
+        assert_eq!(
+            resolve_provider_key_live(
+                &provider("http://127.0.0.1:8787/v1"),
+                Some(&store)
+            ),
+            KeyResolution::Key("sk-local".to_string())
+        );
+    }
+
+    #[test]
     fn e4_live_resolution_maps_every_store_class() {
         let cfg = e4_stored_cfg("https://api.example.com/v1");
         let run = |answer: Result<CredentialEnvelope, CredentialError>| {
