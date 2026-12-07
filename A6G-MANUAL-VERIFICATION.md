@@ -16,13 +16,23 @@ Conventions: "the chip" is the panel title (`ask · <provider> ·
 transcript. Config files live in `%USERPROFILE%\.config\gev\`
 (`ai.toml`, `state.toml`, `gevcard.toml`).
 
-**Mouse and arrows work too** (follow-up 3): every switcher row and
-every provider-form row is clickable — a click on a switcher row does
-exactly what `Enter` on it does, and a click on a form row focuses
-it (a click on the Preset/Auth rows cycles them, a click in a text
+**Mouse and arrows work too** (follow-ups 3–4): every dropdown row
+and every provider-form row is clickable — a click on a dropdown row
+does exactly what `Enter` on it does, and a click on a form row
+focuses it (a click on the Auth row cycles it, a click in a text
 row places the cursor). In the provider form, `↑`/`↓` move between
 fields exactly like `Tab`/`Shift+Tab`. The steps below name keys;
 the mouse equivalents are interchangeable with them.
+
+**Two dropdowns** (follow-up 4): the switcher is split. `Ctrl+P`
+opens the **provider dropdown** (providers, the replace-key row,
+`+ add provider…`). `Tab` (or `→`) inside it moves to the **model
+dropdown** for the active provider; `Tab`/`←` there moves back.
+Clicking the chip works segment by segment too: the provider name
+opens the provider dropdown, the model name opens the model
+dropdown. With no provider set up, the chip's model segment reads
+`-/-` and there is no model dropdown. Model choice lives ONLY in
+the model dropdown — no form has a Model field any more.
 
 ## 0. Clean configuration
 
@@ -69,40 +79,49 @@ the mouse equivalents are interchangeable with them.
      stored in …` (the keyring, or the plaintext file backend). The
      identifier `openrouter-main` is the template default's own; you
      never typed it and never need it.
-2. **Expect:** the switcher reopens on OpenRouter with its **model
-   list loading, then populated** — discovery ran automatically once
-   the key was stored. No chat request was sent and no connection
-   test was required. Arrow to a model, press `Enter`.
-   **Expect:** notice `model switched to <id> (OpenRouter)`; the chip
-   shows the model. (The switcher's header reads
-   `providers · models for OpenRouter · Enter open · Del remove · ^T test`.)
-   While OpenRouter is the active provider, the switcher also shows
-   a `replace key — OpenRouter` row (used in §6) — a stored
+2. **Expect:** the **model dropdown opens by itself** on OpenRouter
+   with its **model list loading, then populated** — discovery ran
+   automatically once the key was stored. No chat request was sent
+   and no connection test was required. Arrow to a model, press
+   `Enter`. **Expect:** notice `model switched to <id> (OpenRouter)`;
+   the chip shows the model. (The model dropdown's header reads
+   `models for OpenRouter · Tab providers · type to filter · Enter pick`.)
+   While OpenRouter is the active provider, the **provider**
+   dropdown (`Ctrl+P`, or `Tab` back from the model dropdown) also
+   shows a `replace key — OpenRouter` row (used in §6) — a stored
    provider's key management, right in the switcher.
    *If discovery fails or the endpoint has no model list:* the
-   switcher shows the current-model row instead — reopen the edit
-   form (`Enter` on OpenRouter's row) and type the model id into
-   the Model field. The flow does not dead-end.
+   model dropdown shows the current-model row and a
+   `type a model name…` row — pick that row and type the model id;
+   it saves exactly like a pick. The flow does not dead-end.
 3. Close the dropdown (`Esc`), click a section, type a question,
    press `Enter`. **Expect:** the send preview, then the streamed
    answer with its usage line.
 
 ## 2. Provider 2 — a Custom provider (your other endpoint), a different key
 
-1. `Ctrl+P`, arrow to `+ add provider…`, `Enter`.
-2. On the **Preset** row press `→` once: the preset becomes
-   **Custom**, and the prefilled Name/Base URL clear. `Tab` to Name
-   and type your provider's name (e.g. `Moyu` or `DeepSeek` — any
-   provider other than OpenRouter is set up as Custom). `Tab` to
-   Base URL and type **its endpoint yourself** (e.g.
+1. `Ctrl+P`, arrow to `+ add provider…`, `Enter`. **Expect:** a
+   **preset menu** opens (`add provider — pick a preset …`). Note
+   what is NOT in it: OpenRouter. It is already set up (provider 1),
+   so the menu hides it — a preset that cannot be set up is never
+   offered. Only `Custom…` remains. (On a config where OpenRouter
+   was not set up, the menu would list it, and picking it would
+   skip the form entirely: the provider is created at once and the
+   masked key entry opens — a preset pick is key-only.)
+2. `Enter` on `Custom…`. **Expect:** the add form opens with exactly
+   three rows: **Name**, **Base URL**, **Auth** (no Preset row, no
+   Model row). Type your provider's name (e.g. `Moyu` or `DeepSeek`
+   — any provider other than OpenRouter is set up as Custom).
+   `Tab` to Base URL and type **its endpoint yourself** (e.g.
    `https://www.moyu.cn/v1`, or DeepSeek's endpoint). Auth stays
    `stored`.
-3. `Tab` to Model, `Enter`. **Expect:** `provider <name> added …`,
+3. `Tab` to Auth, `Enter`. **Expect:** `provider <name> added …`,
    then the masked key entry opens by itself, as in step 1.
 4. Type **this provider's own key** (different from provider 1's),
    `Enter`, approve the plaintext prompt with `y` if it appears.
    **Expect:** `credential <name>-main for <name> stored in …`, the
-   switcher reopens, and **this provider's** models load. Pick one.
+   **model dropdown** opens, and **this provider's** models load.
+   Pick one.
 5. Ask a question. **Expect:** a streamed answer. Each provider's key
    went only to its own endpoint — that is the origin binding: a key
    stored for one endpoint is refused, never sent, at another.
@@ -110,9 +129,12 @@ the mouse equivalents are interchangeable with them.
 ## 3. The automatic prompt, on purpose (cancel and re-select)
 
 1. `Ctrl+P`, press `Enter` on provider 1's row to switch to it,
-   then `Enter` again to open its edit form. In the edit form,
-   `Tab` past Model to the **Delete key — Enter — delete the stored
-   key** row. Press `Enter` (the row arms: `press Enter again to
+   then `Enter` again to open its edit form. OpenRouter matches a
+   preset, so its edit form is the **minimal view**: an `API KEY:`
+   section with **Replace key** and **Delete key** rows, and the
+   **Auth** row — no Name, no Base URL, no Model (those are the
+   preset's, not editable here). `Tab` once to the **Delete key**
+   row. Press `Enter` (the row arms: `press Enter again to
    delete…`), press `Enter` again.
    **Expect:** notice `the stored credential openrouter-main was
    deleted — OpenRouter now has no key in the store`. The provider
@@ -156,10 +178,14 @@ the mouse equivalents are interchangeable with them.
    if asked. **Expect:** `credential <name>-main for <name> stored
    in …`, and discovery refreshes for the provider. (The same
    replace also lives in the edit form's Replace-key row.)
-2. **Edit a field:** reopen provider 2's edit form, change the Model
-   to another id, `Enter` on the Model row. **Expect:** notice
-   `provider <name> saved (in ai.toml)`. (Renaming also works from
-   this form; the selection follows the rename.)
+2. **Edit a field:** reopen provider 2's edit form (a Custom
+   provider, so it shows Name + Base URL + Auth + the key rows —
+   still no Model row anywhere), change the Base URL, `Enter` on
+   the Auth row. **Expect:** notice `provider <name> saved (in
+   ai.toml)`. (Renaming also works from this form; the selection
+   follows the rename.) Changing the **model** is not done here:
+   it lives in the model dropdown (`Tab` from the provider
+   dropdown), or its `type a model name…` row.
 3. **Remove:** `Ctrl+P`, select provider 2's row, press `Delete`.
    **Expect:** the switcher itself shows, under its header,
    `press Del again to remove <name> — this cannot be undone`
@@ -175,15 +201,18 @@ the mouse equivalents are interchangeable with them.
 ## 7. Optional: the billable connection test
 
 `Ctrl+T` works with the panel open, with or without the switcher:
-in the switcher it tests the selected provider row; without the
-switcher it tests the active provider. **Expect:** notice
+in the provider dropdown it tests the selected provider row;
+without the switcher it tests the active provider. **Expect:** notice
 `testing <name> sends one minimal chat request, which can incur a
-provider charge — press Ctrl+T again to run it` (in the switcher,
-the armed state also shows under its header). Nothing has been
+provider charge — press Ctrl+T again to run it` (in the provider
+dropdown, the armed state also shows under its header). Nothing has been
 sent. Press `Ctrl+T` again to run it: the models step and the chat
 step report separately. On the `+ add provider…` row, `Ctrl+T`
 (and `Delete`) answer `select a provider row to …` — they never
-silently do nothing. This test is **never** part of setup.
+silently do nothing. In the model dropdown and the preset menu,
+`Delete`/`Ctrl+T` answer `provider operations live in the provider
+list — Tab switches lists` — they act on providers only. This test
+is **never** part of setup.
 
 ## Failure classes you may meet (each reports as itself; only a
 ## genuinely missing credential ever opens the key entry)

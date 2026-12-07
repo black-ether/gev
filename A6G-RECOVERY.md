@@ -699,3 +699,158 @@ below).
   new pins is an obvious fixture against loopback stubs or dead
   loopback ports; no real credential appears anywhere.
   **A6h NOT begun.**
+
+## Completion follow-up 4 (2026-12-07, Jojo: "let's simplify the provider setup")
+
+Staged on `windows-w5-verify` / `wip/a6g-checkpoint`: core
+`03f12e9`, pins `df316a0`, docs at this section's commit. A panel
+UI rework only — every persistence/credential operation still
+goes through `manage.rs` / gevcard unchanged; no new management
+logic, no new dependencies. **A6h NOT begun.**
+
+### The switcher splits into two dropdowns (+ a preset menu mode)
+
+- `AiDropdown` gains `DropMode { Providers, Models, Presets }`.
+  Ctrl+P opens the PROVIDER dropdown: provider rows, the Stored
+  active provider's replace-key row, `+ add provider…`. The MODEL
+  dropdown lists the active provider's discovered models, the
+  current-model row, and the manual-entry row (below). The chip
+  click splits by segment: `chip_provider_span` /
+  `chip_model_span` are recorded at render; clicking the provider
+  segment opens the provider dropdown, the model segment the
+  model dropdown.
+- **Keyboard route to the model dropdown (the documented one
+  choice): Tab / → inside the provider dropdown moves to the
+  model dropdown; Tab / ← there moves back.** Both headers state
+  it (`Tab models` / `Tab providers`). Ctrl+P always opens the
+  provider dropdown (from the model dropdown it steps back to
+  providers). Typing a filter char in the provider dropdown also
+  crosses to the model list with that filter, as the combined
+  list behaved. Esc steps Presets → Providers → closed.
+- **The `-/-` rule (documented choice):** the chip renders
+  `ask · <provider> · <model>`; with no provider set up the
+  provider segment reads `no provider` and the model segment is
+  exactly `-/-`, and the model dropdown refuses with a notice
+  (`no provider is set up yet — Ctrl+P picks one; models follow`).
+  A provider with no model chosen yet keeps the existing
+  `(no model)` affordance in the model segment.
+- After a successful setup (key stored in setup flow, or a
+  provider added), the MODEL dropdown opens — the setup flow's
+  landing, as before, now the model list proper.
+- Del/Ctrl+T act in the provider dropdown only; in the model
+  list / preset menu they answer `provider operations live in
+  the provider list — Tab switches lists` (never silent). Arms
+  still render inside the dropdown; arrows and list switches do
+  not disarm. Block-lift semantics untouched: only provider-row
+  selections call `manage::select_provider`; entering the model
+  dropdown and picking a model never lift a block (pinned).
+
+### Add provider = preset menu, set-up presets hidden
+
+- `+ add provider…` opens the preset menu (the dropdown's
+  Presets mode). A preset is listed only when NOT set up:
+  `preset_is_setup` checks the effective provider list by name
+  OR by base_url (trimmed, exact) — a differently-named provider
+  on the preset's endpoint hides it. With every preset set up
+  the menu shows only `Custom…`. There is no greyed-out row and
+  no preset path that can end in "provider already exists";
+  manage's duplicate validation remains the backstop, reachable
+  only through Custom names.
+- **Preset pick = key only:** the pick calls
+  `manage::add_provider` immediately (preset name + endpoint,
+  Auth = Stored, `generate_credential_id`), shows NO form, and
+  chains into the existing provider-driven masked key entry;
+  after the key stores, discovery runs and the model dropdown
+  opens. An add failure is a notice, never a form. Cancel leaves
+  the provider configured but unauthenticated (existing).
+- **Add-Custom form = Name + Base URL + Auth only** (the Preset
+  and Model rows are gone). Confirm → `add_provider` → key entry
+  → discovery → model dropdown, exactly like the preset path.
+  Note (observed while pinning): against a config whose ai.toml
+  ends in a `[gevcard]` table, the append gate declines and
+  manage persists the definition in state.toml — the notice
+  says so; pre-existing manage behaviour, unchanged.
+
+### Forms: the Model row is gone; preset providers get the minimal edit
+
+- `FormField::Preset` and `FormField::Model` are deleted. Model
+  choice lives only in the model dropdown and its new
+  **manual-entry row**: shown when discovery failed or returned
+  nothing, it opens a single-field prompt (prefilled with the
+  current model) whose confirm saves through the same
+  per-provider persistence as a pick (`state_ai.set_model` +
+  persist + re-apply); an empty entry saves nothing.
+- A provider matching a preset (name OR endpoint, vs any
+  non-Custom preset) opens the **minimal edit view** (Jojo's
+  sketch): an `API KEY:` header, Replace key / Delete key rows
+  (Stored only), and the Auth row — cycling Auth to Env reveals
+  the env-name field, to None hides the key rows. Name, Base URL
+  and Model are never shown and never sent in the edit spec
+  (`preset_provider` short-circuits them; the form's dirty check
+  likewise ignores them).
+- A Custom provider's edit keeps Name + Base URL + Auth (+ env
+  field, + key rows). In every form, Enter on the last non-key
+  row confirms (for Env auth that is the env-name field itself —
+  it is the final row; the PTY smoke drive found this the hard
+  way and now exercises it).
+
+### Pins
+
+New (6): `a6gc_preset_menu_hides_a_setup_preset_by_name_and_by_url`
+(menu contents by name, by URL, and when absent),
+`a6gc_preset_pick_creates_the_provider_with_no_form_and_prompts_for_the_key`,
+`a6gc_preset_provider_edit_shows_only_key_rows_and_auth` (rendered
+hit list is exactly [ReplaceKey, DeleteKey, Auth] under the
+`API KEY:` header), `a6gc_no_provider_chip_shows_dash_and_model_dropdown_refuses`,
+`a6gc_manual_model_entry_saves_a_typed_model_when_discovery_failed`,
+`a6gc_setup_flow_opens_the_model_dropdown_after_the_key_stores`.
+
+Drives updated, assertions intact where the behaviour still
+exists: `dropdown_lists_providers_then_models_and_a_pick_persists_the_override`
+(split lists), `dropdown_after_a_failed_fetch_shows_the_error_and_the_current_model`
+(error rows now in the model list, manual row added),
+`a6g_model_pick_on_a_blocked_provider_lifts_nothing` (Tab to the
+model list; the lift assertions unchanged),
+`a6g_edit_form_rename_migrates_the_pick` (Enter on Auth confirms),
+`a6gc_edit_form_replaces_and_deletes_the_stored_key`,
+`a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt`,
+`a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session`,
+the follow-up-3 mouse/Enter pins, and the shared `form_add_provider`
+helper (menu → Custom… walk). One pin's asserted behaviour was
+REMOVED by this spec and the pin rewritten to state the new one:
+`a6g_edit_form_changes_a_model_through_the_management_layer` →
+`a6g_model_change_lives_in_the_model_dropdown_not_the_edit_form`
+(the edit form renders Name + Base URL + Auth only; a dropdown
+pick persists as the state override and leaves the definition's
+model untouched).
+
+### Verification (Ether, first-hand, Linux, 2026-12-07)
+
+- Root: 259/259 (lib 195, bin 0, cli 46, extraction_comments 9,
+  extraction_stats 3, property 4, snapshots 2).
+- Tui (`cargo test --all-targets`): lib 772/772 (766 at
+  `d3629b6` + 6 new pins), bin 7/7, integration 29/29
+  (ai_client 6, ai_real_provider 2, ai_session 5, ai_stored 3,
+  golden 2, highlight 9, state_cli 2). Zero failures. Expected
+  Windows counts: lib 769 (772 − the same 3 Linux-only lib
+  tests), tui total 805.
+- AI PTY smoke: RUN for this follow-up — 67/67 checks passed
+  against the release binary built from this tree (scratch copy
+  + log in `~/workspace/a6g-followup4-smoke/`; the harness at
+  `~/workspace/rrg-tui-screenshots/pty_ai_smoke.py` had its BIN
+  repointed only in the scratch copy, but its switcher drives
+  were updated in place for the split: Tab to the model list,
+  the preset-menu check — one check more than follow-up 3's 66 —
+  the Custom… pick, and the reduced form confirmed from the
+  env-name row). This also closes the follow-up-3 section's
+  "smoke NOT run" disclosure for that follow-up's tree (run
+  separately at 66/66; see the follow-up-3 smoke scratch).
+- `A6G-MANUAL-VERIFICATION.md` updated: the two-dropdown
+  conventions + Tab route, §1's model-dropdown landing and the
+  manual-entry fallback, §2 rewritten for the preset menu (with
+  the hidden-OpenRouter expectation called out) and the reduced
+  Custom form, §3's minimal preset edit view, §6's model rule,
+  §7's provider-list-only Del/Ctrl+T. Secret hygiene: every key
+  string in the new pins is an obvious fixture against loopback
+  stubs or dead loopback ports; no real credential appears
+  anywhere. **A6h NOT begun.**
