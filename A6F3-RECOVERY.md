@@ -6,7 +6,8 @@ not depend on any agent's conversation history or memory. After any
 runtime restart, read this file first, then inspect `git status` and
 the latest commit, and reconcile the filesystem before resuming.
 
-Last updated: 2026-12-07 (Asia/Shanghai), at stage start.
+Last updated: 2026-12-07 (Asia/Shanghai), step (a): the advisory-lock
+assessment is recorded below and the lock is adopted.
 
 ## Branches and revisions
 
@@ -73,10 +74,128 @@ deleted when their attachment is uncertain.
 - The stage stops after delivery for Jojo's review and
   cross-platform verification. A6g does not begin.
 
+## Advisory-lock assessment (carried requirement 1) — ADOPTED
+
+The window (characterized at A6f-2, in `manage.rs`'s module doc):
+each management transaction validates against its own home's fresh
+bytes plus a fresh read of the other home, and no operation holds
+both files' locks at once — so two simultaneous same-name adds aimed
+at *different* homes can both pass validation, yielding a cross-home
+duplicate (merge-shadowed deterministically; no send misrouted).
+
+The assessed shape, and the verdict on each element:
+
+- **One lock, acquired first.** A single advisory lock on a
+  dedicated target in the configuration directory (the file name
+  `gev-management` beside `ai.toml`; its sidecar
+  `gev-management.lock` is what is actually locked, through the
+  persistence mechanism's new public guard,
+  `persist::acquire_lock_guard`). Every public management operation
+  (`add_provider`, `edit_provider`, `remove_provider`) acquires it
+  before any file transaction. The target is derived from
+  `ai.toml`'s parent directory — both homes live in that directory
+  (the engine's `paths` module), and the management tests' layout
+  matches. The lock target is deliberately NOT either file's own
+  sidecar: the inner transactions take those, and re-taking one
+  would self-deadlock.
+- **Bounded, typed contention.** Acquisition is bounded by the
+  strict deadline (2 s, the definition class's own bound). Contention
+  past the deadline and an unopenable lock file are typed outcomes
+  (`ManageFailure::ManagementLockContended` /
+  `ManagementLockUnavailable`), reported in each operation's
+  established failure variant with nothing written — never a hang,
+  never a silent proceed.
+- **File locks only beneath it, never more than one at a time.**
+  Verified against the A6f-2 implementation: every operation
+  composes its file transactions strictly sequentially (append or
+  state transaction, then — separately — the selection transaction);
+  each transaction releases its file lock before the next begins.
+  No operation holds two file locks simultaneously, and none is
+  held while acquiring the management lock (it is already held).
+- **No re-entry.** No public management operation calls another;
+  the lock is not re-entrant and never needs to be. The one
+  outward call in the layer — the edit path's credential-store
+  consultation — happens *after* the guard is dropped (the store
+  may prompt; no lock of any kind is held across a prompt, the
+  A6f-2 discipline extended to the new lock).
+- **Why no lock-ordering deadlock can arise.** A deadlock needs a
+  cycle of waits. Here the wait graph has one shape: a process
+  waits either (a) on the management lock, holding nothing, or
+  (b) on a single file lock while holding the management lock and
+  making bounded progress toward releasing both. No process ever
+  waits on the management lock while holding a file lock, and no
+  process ever waits on a second file lock while holding a first —
+  so no cycle exists. Writers outside the management layer (the
+  panel's own state writes, a hand editor) never take the
+  management lock, so they cannot join a cycle either; their writes
+  are still handled correctly because every management decision
+  reads fresh bytes inside its file transaction (unchanged).
+- **Residual, stated plainly.** The lock is advisory: it binds
+  gev's management operations and future participants that take
+  the join point below — not arbitrary external editors of the
+  files. A hand edit landing mid-operation is absorbed by the
+  fresh-read discipline exactly as before. What the lock
+  eliminates is the *management-versus-management* window, which
+  is the window A6f-2 characterized.
+
+**Verdict: the assessment holds; the lock is adopted** for every
+public management operation. The race suite is re-pinned (the four
+child-process races stay green under serialization) and a
+mixed-home race is added: one child adds a name through the
+`ai.toml` append path while the other renames a state-home provider
+to the same name, pinning exactly-one-lands across homes — the
+window's own shape.
+
+## Credential concurrency policy (carried requirement 2)
+
+One policy, one join point. Reference-affecting operations — any
+operation that creates or deletes the association between a
+provider definition and a stored credential — run under the same
+management lock:
+
+- In this stage, the reference-affecting operations are the
+  reference-changing edits and the removals whose outcomes compute
+  a credential fate; both are public management operations and
+  therefore already run under the lock (their fate/reference
+  decisions are computed from fresh bytes inside the file
+  transaction, beneath the lock).
+- The join point for future work is
+  `manage::acquire_management_lock` — the public acquisition of
+  the same lock, bounded by the same strict deadline with the
+  same typed contention outcomes. The credential store's setup
+  surface (storing a credential for a provider, deleting a
+  credential a definition references — a future stage's work,
+  not built here) takes this lock around its reference-affecting
+  section, so a credential can never be deleted in the gap
+  between a removal's fate scan and its commit, nor created
+  against a definition that is mid-rename. No per-operation
+  improvisation: a future operation that affects a reference and
+  does not take this lock is outside the policy, visibly.
+
+## Audit progress
+
+- Step (a) DONE (this record): advisory lock adopted
+  (`persist::acquire_lock_guard` + `manage::acquire_management_lock`),
+  all three public operations run under it, the edit path's store
+  consultation moved outside the guard, module doc updated (the
+  cross-home window bullet replaced by the lock discipline; the
+  credential policy recorded). Race suite: the four A6f-2 races
+  re-pinned green under serialization; mixed-home race added
+  (`a6f3_race_mixed_home_add_and_rename_exactly_one_lands`).
+  Targeted batch: `manage::` + `persist::` tests, 63/63.
+  One A6f-2 pin flipped, prescribed by requirement 1:
+  `a6f2_add_append_failure_never_falls_back_to_state` staged an
+  unreachable configuration directory (ai.toml's parent is a regular
+  file) and expected the append's failure taxonomy; the management
+  lock is now acquired first, so the same condition surfaces as
+  `ManageFailure::ManagementLockUnavailable`. The pin's substance
+  (typed failure, no fallback write, nothing in state) is unchanged
+  and still asserted; the test's comment records the flip.
+
 ## Exact next action
 
-Coordinator implements A6f-3 in functional steps on the refactor
-line, committing per step; Ether verifies each step first-hand,
-cherry-picks to `wip/a6f3-checkpoint`, pushes, and updates this
-document. First step: the advisory-lock assessment (requirement 1),
-recorded here before adoption.
+Step (b): the span writer core — a new `ai_engine/spanwrite.rs`
+(the A6f-1 probe ported to production, with the ambiguous-comment
+amendment: a comment block whose attachment is uncertain is
+preserved, not removed), its corpus pin suite, and the selector
+line read/rewrite/clear operations requirement 3 builds on.

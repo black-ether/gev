@@ -410,6 +410,54 @@ fn acquire_lock<E>(lock_file: &File, deadline: Duration) -> Result<(), PersistEr
     }
 }
 
+/// A held advisory lock on a target's sidecar,
+/// as a standalone guard (A6f-3): the same lock
+/// the transactions take, exposed for an adopter
+/// whose critical section spans *several*
+/// transactions (the provider-management layer
+/// serializes whole operations that compose
+/// transactions on two different files). The
+/// lock is held while the guard lives and
+/// released when it drops — the handle closing
+/// is the release, exactly as in a transaction,
+/// and a dying process releases it the same way,
+/// via the OS. The target file itself is never
+/// read or written through this API; only its
+/// sidecar is opened (created if absent) and
+/// locked. The sidecar is never deleted (the
+/// module docs' rule).
+pub struct LockGuard {
+    _file: File,
+}
+
+/// Acquire the sidecar lock for `path` as a
+/// standalone advisory guard, waiting at most
+/// `deadline` (the [`acquire_lock`] discipline:
+/// a bounded `try_lock` loop, then
+/// [`PersistError::LockContended`]; an
+/// unopenable sidecar is
+/// [`PersistError::LockUnavailable`]). The
+/// target's parent directory is created if
+/// absent, as a transaction would create it.
+pub fn acquire_lock_guard(
+    path: &Path,
+    deadline: Duration,
+) -> Result<LockGuard, PersistError<std::convert::Infallible>> {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(PersistError::PreCommit)?;
+    }
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path_for(path))
+        .map_err(PersistError::LockUnavailable)?;
+    acquire_lock(&lock_file, deadline)?;
+    Ok(LockGuard { _file: lock_file })
+}
+
 /// Remove orphaned temp files for this target,
 /// best-effort. Called with the lock held, after
 /// acquisition and before this transaction

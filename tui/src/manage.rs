@@ -35,23 +35,57 @@
 //!   no-name-check behavior; the management add
 //!   composes it with this validation in one
 //!   gate closure.
-//! - **The cross-home window, stated plainly.**
-//!   Each transaction validates against its own
-//!   home's fresh bytes plus a fresh read of the
-//!   other home at the decision point; no
-//!   operation holds both files' locks at once
-//!   (there is deliberately no cross-file lock
-//!   ordering to get wrong). Two *simultaneous*
-//!   adds of the same name aimed at *different*
-//!   homes can therefore both pass validation —
-//!   each read the other home before the other's
-//!   commit landed. The result is a cross-home
-//!   duplicate: the merge shadows one
-//!   deterministically (the file wins), no send
-//!   is misrouted, and any later management
-//!   operation sees the name as taken. Races
-//!   within one home are pinned to exactly-one-
-//!   lands by the child-process race tests.
+//! - **One management lock, acquired first
+//!   (A6f-3).** A6f-2 characterized a cross-home
+//!   window: each transaction validated against
+//!   its own home's fresh bytes plus a fresh
+//!   read of the other home, so two simultaneous
+//!   same-name adds aimed at *different* homes
+//!   could both pass validation and land a
+//!   cross-home duplicate. The A6f-3 assessment
+//!   (recorded in `A6F3-RECOVERY.md`) adopted a
+//!   single advisory lock that closes it: every
+//!   public operation in this module acquires
+//!   the management lock — a dedicated target in
+//!   the configuration directory, never either
+//!   file's own sidecar — *first*, bounded by
+//!   the strict deadline, with contention and
+//!   unavailability as typed failures
+//!   ([`ManageFailure::ManagementLockContended`]
+//!   / `ManagementLockUnavailable`). Beneath it,
+//!   an operation's file transactions run
+//!   strictly sequentially — never more than
+//!   one file lock held at a time, and no file
+//!   lock is ever held while acquiring the
+//!   management lock — so no lock-ordering cycle
+//!   can exist; no public operation calls
+//!   another, so the (non-re-entrant) lock is
+//!   never re-taken. The lock is advisory: it
+//!   binds management operations (and the
+//!   credential policy's participants, below),
+//!   not external editors of the files, whose
+//!   writes the fresh-read discipline inside
+//!   each transaction continues to absorb. The
+//!   child-process race tests pin exactly-one-
+//!   lands within a home and — new in A6f-3 —
+//!   across homes.
+//! - **Credential concurrency policy (A6f-3).**
+//!   Reference-affecting operations — anything
+//!   that creates or deletes the association
+//!   between a provider definition and a stored
+//!   credential — run under the same management
+//!   lock. In this module that is automatic:
+//!   the reference-changing edits and the
+//!   removals that compute a credential fate
+//!   are public operations here. The join point
+//!   for work outside this module (the
+//!   credential store's setup surface, a future
+//!   stage) is [`acquire_management_lock`]: it
+//!   takes the same lock, under the same
+//!   deadline and typed contention outcomes,
+//!   around its reference-affecting section.
+//!   There is one policy, not per-operation
+//!   improvisation.
 //! - **Strict posture for definitions.** Every
 //!   definition write uses the strict (2-second)
 //!   deadline; a persistence failure is a typed
@@ -114,6 +148,65 @@ const STRICT_DEADLINE: Duration = Duration::from_secs(2);
 /// the same 100 ms: a pick that cannot land at
 /// once is pending, not failed).
 const PREF_DEADLINE: Duration = Duration::from_millis(100);
+
+/// The management lock's target: a dedicated
+/// file name in the configuration directory
+/// (`ai.toml`'s parent — both homes live there),
+/// never either managed file itself: an
+/// operation's inner transactions take the
+/// files' own sidecars, and re-taking one of
+/// those here would self-deadlock. Only the
+/// target's sidecar (`gev-management.lock`) is
+/// ever created; the target itself never exists.
+fn management_lock_target(ai_path: &Path) -> PathBuf {
+    match ai_path.parent() {
+        Some(parent) => parent.join("gev-management"),
+        None => PathBuf::from("gev-management"),
+    }
+}
+
+/// A held management lock (A6f-3): the advisory
+/// lock that serializes management operations
+/// across both provider homes. Held for the
+/// whole of one public operation in this module;
+/// released when it drops. See the module doc
+/// for the discipline (acquired first, file
+/// locks only beneath it, never two at once).
+pub struct ManagementLock {
+    _guard: persist::LockGuard,
+}
+
+/// Acquire the management lock, bounded by the
+/// strict deadline: contention past it and an
+/// unopenable sidecar are the typed
+/// [`ManageFailure`] lock outcomes, with nothing
+/// written.
+///
+/// This is also the **join point of the
+/// credential concurrency policy** (see the
+/// module doc): an operation outside this
+/// module that creates or deletes the
+/// association between a provider definition
+/// and a stored credential — the credential
+/// store's setup surface, when it lands — calls
+/// this first and holds the lock across its
+/// reference-affecting section, so it serializes
+/// against the definition operations here
+/// exactly as they serialize against each other.
+pub fn acquire_management_lock(ai_path: &Path) -> Result<ManagementLock, ManageFailure> {
+    match persist::acquire_lock_guard(&management_lock_target(ai_path), STRICT_DEADLINE) {
+        Ok(guard) => Ok(ManagementLock { _guard: guard }),
+        Err(PersistError::LockContended) => Err(ManageFailure::ManagementLockContended),
+        Err(PersistError::LockUnavailable(e)) => {
+            Err(ManageFailure::ManagementLockUnavailable(e))
+        }
+        Err(PersistError::PreCommit(e)) => Err(ManageFailure::ManagementLockUnavailable(e)),
+        Err(e) => Err(ManageFailure::ManagementLockUnavailable(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            e.to_string(),
+        ))),
+    }
+}
 
 /// Which file holds a provider definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +285,15 @@ impl std::fmt::Display for ValidationFailure {
 pub enum ManageFailure {
     Append(AppendFailure),
     State(StateError),
+    /// The management lock (A6f-3) was held by
+    /// another management operation past the
+    /// strict deadline. Nothing was written; the
+    /// retryable failure class.
+    ManagementLockContended,
+    /// The management lock's sidecar file could
+    /// not be opened or created. Nothing was
+    /// written.
+    ManagementLockUnavailable(std::io::Error),
 }
 
 impl std::fmt::Display for ManageFailure {
@@ -199,6 +301,12 @@ impl std::fmt::Display for ManageFailure {
         match self {
             ManageFailure::Append(e) => write!(f, "{e}"),
             ManageFailure::State(e) => write!(f, "{e}"),
+            ManageFailure::ManagementLockContended => {
+                write!(f, "another gev process is managing providers")
+            }
+            ManageFailure::ManagementLockUnavailable(e) => {
+                write!(f, "the provider-management lock could not be opened: {e}")
+            }
         }
     }
 }
@@ -547,7 +655,27 @@ enum StateRefusal {
 /// an uncertain commit resolves the definition
 /// as already-committed and attempts the
 /// activation again.
+///
+/// The whole operation runs under the
+/// management lock (A6f-3, see the module doc):
+/// contention on it is a typed failure with
+/// nothing written.
 pub fn add_provider(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOutcome {
+    let _lock = match acquire_management_lock(ai_path) {
+        Ok(lock) => lock,
+        Err(failure) => {
+            return AddOutcome {
+                definition: AddDefinition::Failed(failure),
+                selection: SelectionHalf::NotAttempted,
+                state_backup: None,
+            };
+        }
+    };
+    add_provider_locked(ai_path, state_path, provider)
+}
+
+/// [`add_provider`] under the management lock.
+fn add_provider_locked(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOutcome {
     let provider = normalized(provider);
     if let Some(failure) = validate_new(&provider) {
         return AddOutcome {
@@ -933,10 +1061,16 @@ enum EditValue {
 /// the edit lands for one fact only: whether a
 /// changed credential reference resolves
 /// ([`EditFacts::credential_resolves`]). It is
-/// never consulted inside the transaction (a
-/// store may prompt; a lock is not held across
-/// a prompt), and no key value is ever read
-/// into an outcome.
+/// never consulted inside the transaction, nor
+/// while the management lock is held (a store
+/// may prompt; no lock is held across a
+/// prompt), and no key value is ever read into
+/// an outcome.
+///
+/// The operation itself runs under the
+/// management lock (A6f-3, see the module doc):
+/// contention on it is a typed failure with
+/// nothing written.
 pub fn edit_provider(
     ai_path: &Path,
     state_path: &Path,
@@ -945,6 +1079,45 @@ pub fn edit_provider(
     edit: &ProviderEdit,
     store: Option<&dyn CredentialStore>,
 ) -> EditOutcome {
+    let lock = match acquire_management_lock(ai_path) {
+        Ok(lock) => lock,
+        Err(failure) => {
+            return EditOutcome {
+                definition: EditDefinition::Failed(failure),
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            };
+        }
+    };
+    let (mut outcome, credential_change) =
+        edit_provider_locked(ai_path, state_path, name, home, edit);
+    // The store consultation happens here —
+    // after the operation, with the management
+    // lock released (see the doc above).
+    drop(lock);
+    if let (Some(store), Some(reference)) = (store, &credential_change) {
+        outcome.facts.credential_resolves = match store.get_credential(reference) {
+            Ok(_) => Some(true),
+            Err(CredentialError::Absent) => Some(false),
+            Err(_) => None,
+        };
+    }
+    outcome
+}
+
+/// [`edit_provider`] under the management
+/// lock. Returns the outcome plus the changed
+/// credential reference (if any) whose
+/// resolution fact the caller gathers once the
+/// lock is released.
+fn edit_provider_locked(
+    ai_path: &Path,
+    state_path: &Path,
+    name: &str,
+    home: Option<Home>,
+    edit: &ProviderEdit,
+) -> (EditOutcome, Option<String>) {
     let file = AiProviders::load_from(ai_path);
     let state_now = state::load_from_path(state_path);
     let new_name = edit.new_name.as_deref().map(str::trim);
@@ -955,12 +1128,15 @@ pub fn edit_provider(
         new_name,
         home,
     ) else {
-        return EditOutcome {
-            definition: EditDefinition::NotFound,
-            selection: SelectionHalf::NotAttempted,
-            facts: EditFacts::default(),
-            state_backup: None,
-        };
+        return (
+            EditOutcome {
+                definition: EditDefinition::NotFound,
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            },
+            None,
+        );
     };
     // An explicitly addressed home that does not
     // hold the definition (nor a landed rename's
@@ -975,36 +1151,44 @@ pub fn edit_provider(
         && !present_in_target(name)
         && !new_name.is_some_and(|n| present_in_target(n))
     {
-        return EditOutcome {
-            definition: EditDefinition::NotFound,
-            selection: SelectionHalf::NotAttempted,
-            facts: EditFacts::default(),
-            state_backup: None,
-        };
+        return (
+            EditOutcome {
+                definition: EditDefinition::NotFound,
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            },
+            None,
+        );
     }
     if target == Home::AiToml {
-        return EditOutcome {
-            definition: EditDefinition::ReportAndPoint {
-                home: Home::AiToml,
+        return (
+            EditOutcome {
+                definition: EditDefinition::ReportAndPoint {
+                    home: Home::AiToml,
+                },
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
             },
-            selection: SelectionHalf::NotAttempted,
-            facts: EditFacts::default(),
-            state_backup: None,
-        };
+            None,
+        );
     }
-    edit_in_state(ai_path, state_path, name, edit, store)
+    edit_in_state(ai_path, state_path, name, edit)
 }
 
 /// The state-home edit: one strict transaction
 /// computing the new list (and any rename
-/// migration) from the fresh state.
+/// migration) from the fresh state. Returns
+/// the outcome plus the changed credential
+/// reference (if any) for the caller's
+/// post-lock store consultation.
 fn edit_in_state(
     ai_path: &Path,
     state_path: &Path,
     name: &str,
     edit: &ProviderEdit,
-    store: Option<&dyn CredentialStore>,
-) -> EditOutcome {
+) -> (EditOutcome, Option<String>) {
     let opts = TransactOpts::new(STRICT_DEADLINE);
     let result = state::transact_state_with(state_path, &opts, |fresh| {
         let idx = fresh.ai.providers.iter().position(|p| p.name == name);
@@ -1103,80 +1287,85 @@ fn edit_in_state(
         let credential_change = if post_ref != pre_ref { post_ref } else { None };
         Ok((ops, (EditValue::Edited, facts, credential_change)))
     });
-    let (commit, (value, mut facts, credential_change)) = match result {
+    let (commit, (value, facts, credential_change)) = match result {
         Ok(pair) => pair,
         Err(StateTxError::Aborted(StateRefusal::NotFound)) => {
-            return EditOutcome {
-                definition: EditDefinition::NotFound,
-                selection: SelectionHalf::NotAttempted,
-                facts: EditFacts::default(),
-                state_backup: None,
-            };
+            return (
+                EditOutcome {
+                    definition: EditDefinition::NotFound,
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
         }
         Err(StateTxError::Aborted(StateRefusal::Duplicate(existing_home))) => {
-            return EditOutcome {
-                definition: EditDefinition::Rejected(ValidationFailure::DuplicateName {
-                    name: edit
-                        .new_name
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or_default()
-                        .to_string(),
-                    existing_home,
-                }),
-                selection: SelectionHalf::NotAttempted,
-                facts: EditFacts::default(),
-                state_backup: None,
-            };
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Rejected(ValidationFailure::DuplicateName {
+                        name: edit
+                            .new_name
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_string(),
+                        existing_home,
+                    }),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
         }
         Err(StateTxError::Aborted(StateRefusal::Validation(failure))) => {
-            return EditOutcome {
-                definition: EditDefinition::Rejected(failure),
-                selection: SelectionHalf::NotAttempted,
-                facts: EditFacts::default(),
-                state_backup: None,
-            };
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Rejected(failure),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
         }
         Err(StateTxError::Failed(e)) => {
-            return EditOutcome {
-                definition: EditDefinition::Failed(ManageFailure::State(e)),
-                selection: SelectionHalf::NotAttempted,
-                facts: EditFacts::default(),
-                state_backup: None,
-            };
+            return (
+                EditOutcome {
+                    definition: EditDefinition::Failed(ManageFailure::State(e)),
+                    selection: SelectionHalf::NotAttempted,
+                    facts: EditFacts::default(),
+                    state_backup: None,
+                },
+                None,
+            );
         }
     };
-    // The credential fact is gathered after the
-    // commit, outside the lock (see the
-    // operation's doc).
-    if let (Some(store), Some(reference)) = (store, &credential_change) {
-        facts.credential_resolves = match store.get_credential(reference) {
-            Ok(_) => Some(true),
-            Err(CredentialError::Absent) => Some(false),
-            Err(_) => None,
-        };
-    }
     let renamed = edit.new_name.is_some();
-    EditOutcome {
-        definition: match value {
-            EditValue::Edited => EditDefinition::Edited {
-                home: Home::State,
-                durability_uncertain: commit.durability_uncertain,
+    (
+        EditOutcome {
+            definition: match value {
+                EditValue::Edited => EditDefinition::Edited {
+                    home: Home::State,
+                    durability_uncertain: commit.durability_uncertain,
+                },
+                EditValue::AlreadyApplied => EditDefinition::AlreadyApplied {
+                    home: Home::State,
+                },
             },
-            EditValue::AlreadyApplied => EditDefinition::AlreadyApplied {
-                home: Home::State,
+            selection: if renamed {
+                SelectionHalf::Landed {
+                    durability_uncertain: commit.durability_uncertain,
+                }
+            } else {
+                SelectionHalf::NotApplicable
             },
+            facts,
+            state_backup: commit.backup,
         },
-        selection: if renamed {
-            SelectionHalf::Landed {
-                durability_uncertain: commit.durability_uncertain,
-            }
-        } else {
-            SelectionHalf::NotApplicable
-        },
-        facts,
-        state_backup: commit.backup,
-    }
+        credential_change,
+    )
 }
 
 // ---- remove_provider ----
@@ -1439,7 +1628,37 @@ enum RemoveValue {
 /// this stage (the span writer is A6f-3), and
 /// no cleanup runs for it — the provider still
 /// exists.
+///
+/// The whole operation runs under the
+/// management lock (A6f-3, see the module doc):
+/// contention on it is a typed failure with
+/// nothing written.
 pub fn remove_provider(
+    ai_path: &Path,
+    state_path: &Path,
+    name: &str,
+    home: Option<Home>,
+) -> RemoveOutcome {
+    let _lock = match acquire_management_lock(ai_path) {
+        Ok(lock) => lock,
+        Err(failure) => {
+            return RemoveOutcome {
+                definition: RemoveDefinition::Failed(failure),
+                selection: SelectionHalf::NotAttempted,
+                credential: CredentialFate::NotApplicable,
+                aftermath: None,
+                pick_cleared: false,
+                overrides_dropped: false,
+                state_backup: None,
+            };
+        }
+    };
+    remove_provider_locked(ai_path, state_path, name, home)
+}
+
+/// [`remove_provider`] under the management
+/// lock.
+fn remove_provider_locked(
     ai_path: &Path,
     state_path: &Path,
     name: &str,
@@ -1901,18 +2120,26 @@ mod tests {
 
     #[test]
     fn a6f2_add_append_failure_never_falls_back_to_state() {
-        // ai.toml's parent is a regular file: the
-        // append's lock cannot be created. The
-        // failure is reported as the failure it
-        // is (A6c-3) — the state home is NOT
-        // written as a silent substitute.
+        // ai.toml's parent is a regular file: no
+        // lock can be created there. The failure
+        // is reported as the failure it is — the
+        // state home is NOT written as a silent
+        // substitute. (A6f-3: the management lock
+        // is acquired first, so this condition
+        // now surfaces in its taxonomy rather
+        // than the append's; the pin's substance
+        // — a typed failure, nothing written
+        // anywhere — is unchanged.)
         let dir = test_dir("add-append-fail");
         let blocker = write(&dir, "blocker", "not a directory");
         let ai = blocker.join("ai.toml");
         let state_path = dir.join("state.toml");
         let outcome = add_provider(&ai, &state_path, &provider("Nope", "https://x.test/v1"));
         assert!(
-            matches!(outcome.definition, AddDefinition::Failed(ManageFailure::Append(_))),
+            matches!(
+                outcome.definition,
+                AddDefinition::Failed(ManageFailure::ManagementLockUnavailable(_))
+            ),
             "{:?}",
             outcome.definition
         );
@@ -2615,6 +2842,8 @@ mod tests {
     const RACE_ADD_STATE: &str = "manage::tests::a6f2_race_adds_in_state_exactly_one_lands";
     const RACE_RENAME: &str = "manage::tests::a6f2_race_renames_to_one_name_exactly_one_lands";
     const RACE_CRED: &str = "manage::tests::a6f2_race_disjoint_credential_edits_both_land";
+    const RACE_MIXED: &str =
+        "manage::tests::a6f3_race_mixed_home_add_and_rename_exactly_one_lands";
 
     fn add_outcome_tag(outcome: &AddOutcome) -> &'static str {
         match &outcome.definition {
@@ -2721,6 +2950,27 @@ mod tests {
                     ..ProviderEdit::default()
                 };
                 edit_outcome_tag(&edit_provider(&ai, &state_path, from, None, &edit, None))
+            }
+            RACE_MIXED => {
+                rendezvous(&dir, role);
+                if role == "a" {
+                    // The ai.toml home: an append
+                    // through the gate.
+                    add_outcome_tag(&add_provider(
+                        &ai,
+                        &state_path,
+                        &provider("Racer", "https://a.test/v1"),
+                    ))
+                } else {
+                    // The state home: a rename of
+                    // the state provider "Beta" to
+                    // the same name.
+                    let edit = ProviderEdit {
+                        new_name: Some("Racer".to_string()),
+                        ..ProviderEdit::default()
+                    };
+                    edit_outcome_tag(&edit_provider(&ai, &state_path, "Beta", None, &edit, None))
+                }
             }
             RACE_CRED => {
                 rendezvous(&dir, role);
@@ -2936,6 +3186,51 @@ mod tests {
         };
         assert_eq!(cred_of("P1"), "c1-new", "no lost update on P1");
         assert_eq!(cred_of("P2"), "c2-new", "no lost update on P2");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f3_race_mixed_home_add_and_rename_exactly_one_lands() {
+        if child_main(RACE_MIXED) {
+            return;
+        }
+        // The A6f-2 cross-home window's own shape:
+        // one child creates the name "Racer" in
+        // ai.toml (the append path), the other
+        // creates it in state.toml (a rename of
+        // "Beta"). Before the management lock,
+        // both validations could pass — each read
+        // the other home before the other's
+        // commit landed. Under the lock the
+        // operations serialize: exactly one
+        // lands, the other is refused as a
+        // duplicate, under every interleaving.
+        let dir = test_dir("race-mixed");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        write(
+            &dir,
+            "state.toml",
+            &fallback_block("Beta", "https://beta.test/v1"),
+        );
+        let (a, b) = race_pair(RACE_MIXED, &dir);
+        assert!(
+            (a == "appended" && b == "duplicate") || (a == "duplicate" && b == "edited"),
+            "exactly one creation lands across homes: add={a}, rename={b}"
+        );
+        let file = AiProviders::load_from(&ai);
+        let state = state::load_from_path(&dir.join("state.toml"));
+        let in_file = file.list.iter().filter(|p| p.name == "Racer").count();
+        let in_state = state
+            .ai
+            .providers
+            .iter()
+            .filter(|p| p.name == "Racer")
+            .count();
+        assert_eq!(
+            in_file + in_state,
+            1,
+            "exactly one definition named Racer exists across both homes"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
