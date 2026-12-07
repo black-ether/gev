@@ -1319,7 +1319,7 @@ mod tests {
 
     const CHILD_ENV: &str = "GEV_PERSIST_CHILD";
     const CHILD_DIR_ENV: &str = "GEV_PERSIST_CHILD_DIR";
-    const TEST_PREFIX: &str = "ai_engine::persist::tests::";
+    const TEST_PREFIX: &str = "persist::tests::";
 
     /// If this process is a spawned child for
     /// `test`, return its (role, dir); the

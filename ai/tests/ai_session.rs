@@ -39,11 +39,10 @@
 //! committed only on a `Final` disposition, so no
 //! NEED protocol text can leak into clean output.
 
-use gev::ai::{
-    AiProviders, AnswerDisposition, ChatMessage, HostDocument, Outcome, Refusal,
-    SectionEntry, SendOutcome, Session,
-};
-use gev::ailog::{AiLogger, TargetInfo};
+use gev_ai::client::{AiProviders, ChatMessage};
+use gev_ai::retrieval::{HostDocument, SectionEntry};
+use gev_ai::session::{AnswerDisposition, Outcome, Refusal, SendOutcome, Session};
+use gev_ai::ailog::{AiLogger, TargetInfo};
 use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -210,7 +209,7 @@ impl Drop for TempDir {
 /// Load the config through the engine's own loading
 /// path: a temp `ai.toml` pointing at the stub,
 /// keyless, resolved by `AiProviders`.
-fn load_stub_config(dir: &TempDir, base_url: &str) -> gev::ai::AiConfig {
+fn load_stub_config(dir: &TempDir, base_url: &str) -> gev_ai::client::AiConfig {
     let path = dir.0.join("ai.toml");
     std::fs::write(
         &path,
@@ -228,8 +227,8 @@ fn load_stub_config(dir: &TempDir, base_url: &str) -> gev::ai::AiConfig {
 /// panel builds: the system content, the Session's
 /// own history, and the new user message (which is
 /// the one `send` commits to history).
-fn pending(session: &Session, cfg: &gev::ai::AiConfig, question: &str) -> Vec<ChatMessage> {
-    let mut messages = vec![ChatMessage::system(gev::ai::system_content(cfg))];
+fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(gev_ai::context::system_content(cfg))];
     messages.extend(session.history().iter().cloned());
     messages.push(ChatMessage::user(question.to_string()));
     messages
@@ -442,7 +441,7 @@ fn session_drives_a_need_conversation_without_a_panel() {
     // later log call is the session's or the worker's.
     let log_base = tmp.0.join("logs");
     let logger = AiLogger::create(&log_base).expect("the log session creates");
-    logger.add_secret(gev::ai::resolve_key(&cfg).as_deref());
+    logger.add_secret(gev_ai::client::resolve_key(&cfg).as_deref());
     logger.session_start(serde_json::json!({
         "host": "a5e-test",
         "provider": cfg.provider_name,

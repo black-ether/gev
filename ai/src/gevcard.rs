@@ -1298,7 +1298,7 @@ mod tests {
 
     const CHILD_ENV: &str = "GEV_GEVCARD_CHILD";
     const CHILD_DIR_ENV: &str = "GEV_GEVCARD_CHILD_DIR";
-    const TEST_PREFIX: &str = "ai_engine::gevcard::tests::";
+    const TEST_PREFIX: &str = "gevcard::tests::";
 
     fn child_spec(test: &str) -> Option<(String, PathBuf)> {
         let spec = std::env::var(CHILD_ENV).ok()?;
@@ -1639,7 +1639,7 @@ mod tests {
                 .args(["--reuid=65534", "--regid=65534", "--clear-groups"])
                 .arg(&bin)
                 .args([
-                    "ai_engine::gevcard::tests::nobody_store_child",
+                    "gevcard::tests::nobody_store_child",
                     "--exact",
                     "--test-threads=1",
                     "--nocapture",

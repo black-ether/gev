@@ -878,7 +878,7 @@ mod tests {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "ai_engine::gevcard::keyring::tests::keyring_native_smoke_opt_in",
+                "gevcard::keyring::tests::keyring_native_smoke_opt_in",
                 "--test-threads=1",
                 "--nocapture",
             ])

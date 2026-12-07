@@ -23,12 +23,19 @@ path = "src/lib.rs"
 # directories under controlled descriptors.
 # Non-default — a release build never enables
 # it; the dev-dependency self-reference below
-# turns it on for test builds only.
-test-support = []
+# turns it on for test builds only. Since A7c
+# gevcard lives in gev-ai, so this feature now
+# forwards to gev-ai's own `test-support`.
+test-support = ["gev-ai/test-support"]
 
 [dependencies]
 # Pinned exactly (=x.y.z), following the repo's DECISION.md convention.
 rrg = { version = "0.1.0", path = ".." }
+# A7c: the AI engine, extracted to the standalone
+# gev-ai package (../ai). gev reaches it through the
+# `pub use gev_ai as ai_engine;` re-export shim in
+# src/lib.rs at this checkpoint.
+gev-ai = { version = "0.1.0", path = "../ai" }
 ratatui = { version = "=0.30.2", features = ["crossterm_0_29"] }
 crossterm = "=0.29.0"
 # Display-width measurement for the view-mode clip marker:

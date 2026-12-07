@@ -7,7 +7,8 @@
 //! covered by the PTY smoke and the app unit tests;
 //! here the wire behaviour is pinned directly.
 
-use gev::ai::{self, AiConfig, AiEvent, ChatMessage};
+use gev_ai::client as ai;
+use gev_ai::client::{AiConfig, AiEvent, ChatMessage};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,10 +151,10 @@ fn cfg(base_url: &str) -> AiConfig {
         model: "stub/model".to_string(),
         // An env var that is never set: keyless mode.
         api_key_env: "GEV_TEST_KEY_THAT_IS_UNSET".to_string(),
-        auth: gev::ai::AuthMethod::Env,
+        auth: gev_ai::client::AuthMethod::Env,
         credential: String::new(),
         system_prompt_extra: String::new(),
-        context_policy: gev::ai::ContextPolicy::Full,
+        context_policy: gev_ai::client::ContextPolicy::Full,
         selection_block: None,
     }
 }

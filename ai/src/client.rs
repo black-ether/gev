@@ -4146,7 +4146,7 @@ credential = "cred-c"
 
     const APPEND_CHILD_ENV: &str = "GEV_CLIENT_CHILD";
     const APPEND_CHILD_DIR_ENV: &str = "GEV_CLIENT_CHILD_DIR";
-    const CLIENT_TEST_PREFIX: &str = "ai_engine::client::tests::";
+    const CLIENT_TEST_PREFIX: &str = "client::tests::";
 
     fn append_child_spec(test: &str) -> Option<(String, std::path::PathBuf)> {
         let spec = std::env::var(APPEND_CHILD_ENV).ok()?;
@@ -5908,7 +5908,7 @@ credential = "cred-c"
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "ai_engine::client::tests::e4_characterize_default_agent_post_redirect_attempt",
+                "client::tests::e4_characterize_default_agent_post_redirect_attempt",
                 "--test-threads=1",
                 "--nocapture",
             ])

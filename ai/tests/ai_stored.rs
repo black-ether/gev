@@ -37,15 +37,17 @@
 //!    each refuses with its typed class and zero
 //!    requests leave the machine.
 
-use gev::ai::{
+use gev_ai::client::{
     AiProviders, ChatMessage, CredentialEnvelope, CredentialError, CredentialStore,
-    HostDocument, Outcome, Refusal, SectionEntry, SendOutcome, Session, StoreError,
+    StoreError,
 };
-use gev::ai_engine::gevcard::{
+use gev_ai::retrieval::{HostDocument, SectionEntry};
+use gev_ai::session::{Outcome, Refusal, SendOutcome, Session};
+use gev_ai::gevcard::{
     installed_store, setup_store_credential, FileCredentialStore, PlaintextConsent,
     SetupOutcome, SetupStores,
 };
-use gev::ailog::{AiLogger, TargetInfo};
+use gev_ai::ailog::{AiLogger, TargetInfo};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -194,7 +196,7 @@ impl TempDir {
         // mode, on Windows the intended directory
         // descriptor — not of whatever the host's
         // temp folder bequeathed it.
-        gev::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
             .unwrap();
         TempDir(dir)
     }
@@ -208,8 +210,8 @@ impl Drop for TempDir {
 
 // ---- The test host (the A5e shapes) -----------------
 
-fn pending(session: &Session, cfg: &gev::ai::AiConfig, question: &str) -> Vec<ChatMessage> {
-    let mut messages = vec![ChatMessage::system(gev::ai::system_content(cfg))];
+fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(gev_ai::context::system_content(cfg))];
     messages.extend(session.history().iter().cloned());
     messages.push(ChatMessage::user(question.to_string()));
     messages
@@ -251,7 +253,7 @@ impl CleanHost {
             match o {
                 Outcome::AnswerDelta(s) => self.pending.push_str(s),
                 Outcome::AnswerCompleted { disposition, .. } => {
-                    if *disposition == gev::ai::AnswerDisposition::Final {
+                    if *disposition == gev_ai::session::AnswerDisposition::Final {
                         self.stdout.push_str(&self.pending);
                     }
                     self.pending.clear();
@@ -391,7 +393,7 @@ fn stored_provider_runs_the_full_path_in_a_second_host() {
         .expect("the policy loads")
         .expect("the file backend is in force");
     let cfg = AiProviders::load_from(&ai_path).resolve(Some("Stub"), None);
-    assert_eq!(cfg.auth, gev::ai::AuthMethod::Stored);
+    assert_eq!(cfg.auth, gev_ai::client::AuthMethod::Stored);
     assert!(cfg.wants_key());
 
     let mut session = Session::new();
@@ -428,7 +430,7 @@ fn stored_provider_runs_the_full_path_in_a_second_host() {
     let final_usage = outcomes.iter().find_map(|o| match o {
         Outcome::AnswerCompleted {
             usage,
-            disposition: gev::ai::AnswerDisposition::Final,
+            disposition: gev_ai::session::AnswerDisposition::Final,
         } => usage.clone(),
         _ => None,
     });
@@ -604,7 +606,7 @@ impl CredentialStore for FixedStore {
     }
 }
 
-fn stored_cfg(dir: &TempDir, base_url: &str) -> gev::ai::AiConfig {
+fn stored_cfg(dir: &TempDir, base_url: &str) -> gev_ai::client::AiConfig {
     let ai_path = write_stored_ai_toml(dir, base_url);
     AiProviders::load_from(&ai_path).resolve(Some("Stub"), None)
 }

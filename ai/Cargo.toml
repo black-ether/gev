@@ -1,0 +1,65 @@
+[package]
+name = "gev-ai"
+version = "0.1.0"
+edition = "2021"
+description = "gev's AI engine: provider configuration, authentication, credential storage (gevcard) and the conversation session — independent of the viewer"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/black-ether/rrg"
+keywords = ["ai", "llm", "credentials", "openai-compatible"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "gev_ai"
+path = "src/lib.rs"
+
+[features]
+# Test support (A6e-E4 follow-up, moved with gevcard
+# in A7c): compiles gevcard's doc-hidden test-support
+# module so integration tests can stage fixture
+# directories under controlled descriptors.
+# Non-default — a release build never enables it; the
+# dev-dependency self-reference below turns it on for
+# test builds only.
+test-support = []
+
+[dependencies]
+# Pinned exactly (=x.y.z), following the repo's DECISION.md
+# convention. Every pin and feature set below is inherited
+# unchanged from gev's manifest at the A7c extraction: the
+# versions the moved modules were built and verified
+# against in gev are the versions they build against here.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+toml = "=1.2.3"
+# The HTTP client for the OpenAI-compatible
+# chat-completions call (client transport / discovery):
+# blocking, no async runtime; the rustls feature keeps
+# the TLS stack in Rust (ring provider).
+ureq = { version = "=3.1.4", features = ["rustls", "json"] }
+# gevcard keyring backend (A6e-E2): native OS credential
+# storage — Windows Credential Manager, macOS Keychain,
+# Linux Secret Service — behind the engine's
+# CredentialStore contract. keyring-core is the same
+# release's core library, linked directly because the
+# mock store the shared contract suite runs against and
+# the store API the backend builds entries through live
+# there (see gev's manifest note at the extraction).
+keyring = "=4.2.0"
+keyring-core = "=1.1.0"
+
+[target.'cfg(windows)'.dependencies]
+# gevcard file backend (A6e-E1 follow-up): Windows ACL
+# enforcement/verification for credential files — the
+# one sanctioned platform dependency, target-gated to
+# Windows: non-Windows builds never compile it. The
+# version and feature set are gev's, unchanged; the
+# features are the minimum the ACL code (winacl) uses.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[dev-dependencies]
+# Self-reference (the standard pattern, not a new
+# crate): test builds compile the lib with the
+# `test-support` feature on, so the integration tests
+# can reach gevcard's doc-hidden fixture surface.
+# Dev-only — it enters no default or release build.
+gev-ai = { path = ".", features = ["test-support"] }

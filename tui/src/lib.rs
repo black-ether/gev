@@ -8,7 +8,13 @@
 //! output. It modifies no `rrg` code.
 
 pub mod ai;
-pub mod ai_engine;
+// A7c re-export shim: the AI engine now lives in the
+// standalone `gev-ai` package (../ai); this re-export
+// preserves the historical `crate::ai_engine` path so
+// no call site changes at this checkpoint. The shim
+// is temporary — call sites migrate off it and it is
+// removed in A7d.
+pub use gev_ai as ai_engine;
 pub mod aistate;
 // The research logger lives behind the `ai_engine`
 // boundary (A1); this re-export preserves the historical

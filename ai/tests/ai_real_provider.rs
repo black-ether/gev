@@ -131,15 +131,14 @@
 //! everything except the real network leg is
 //! exercised on every run.
 
-use gev::ai::{
-    AiProviders, ChatMessage, CredentialEnvelope, HostDocument, Outcome, SectionEntry,
-    SendOutcome, Session,
-};
-use gev::ai_engine::gevcard::{
+use gev_ai::client::{AiProviders, ChatMessage, CredentialEnvelope};
+use gev_ai::retrieval::{HostDocument, SectionEntry};
+use gev_ai::session::{Outcome, SendOutcome, Session};
+use gev_ai::gevcard::{
     installed_store, setup_store_credential, FileCredentialStore, PlaintextConsent,
     SetupOutcome, SetupStores,
 };
-use gev::ailog::{AiLogger, TargetInfo};
+use gev_ai::ailog::{AiLogger, TargetInfo};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -185,7 +184,7 @@ impl TempDir {
         // platform, so the file store staged in
         // it is judged on a descriptor the test
         // chose.
-        gev::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
             .unwrap();
         TempDir(dir)
     }
@@ -213,7 +212,7 @@ impl TempDir {
             .unwrap()
             .join(format!("gev-e4-real-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        gev::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
             .unwrap();
         TempDir(dir)
     }
@@ -241,8 +240,8 @@ impl HostDocument for EmptyDoc {
     }
 }
 
-fn pending(session: &Session, cfg: &gev::ai::AiConfig, question: &str) -> Vec<ChatMessage> {
-    let mut messages = vec![ChatMessage::system(gev::ai::system_content(cfg))];
+fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(gev_ai::context::system_content(cfg))];
     messages.extend(session.history().iter().cloned());
     messages.push(ChatMessage::user(question.to_string()));
     messages
@@ -272,7 +271,7 @@ fn final_answer(outcomes: &[Outcome]) -> String {
         match o {
             Outcome::AnswerDelta(s) => pending.push_str(s),
             Outcome::AnswerCompleted { disposition, .. } => {
-                if *disposition == gev::ai::AnswerDisposition::Final {
+                if *disposition == gev_ai::session::AnswerDisposition::Final {
                     stdout.push_str(&pending);
                 }
                 pending.clear();
@@ -312,7 +311,7 @@ fn stage(
     base_url: &str,
     model: &str,
     key: &str,
-) -> (Session, gev::ai::AiConfig, PathBuf) {
+) -> (Session, gev_ai::client::AiConfig, PathBuf) {
     let ai_path = dir.0.join("ai.toml");
     std::fs::write(
         &ai_path,
@@ -421,10 +420,10 @@ fn real_provider_procedure_opt_in() {
         .credential_store()
         .expect("the store is installed")
         .clone();
-    let resolved = gev::ai::resolve_provider_key_live(provider, Some(store.as_ref()));
+    let resolved = gev_ai::client::resolve_provider_key_live(provider, Some(store.as_ref()));
     let key_for_models = resolved.into_key();
     assert!(key_for_models.is_some(), "the discovery key resolves");
-    match gev::ai::list_models_stored(&base_url, key_for_models.as_deref()) {
+    match gev_ai::client::list_models_stored(&base_url, key_for_models.as_deref()) {
         Ok(models) => {
             eprintln!(
                 "e4 real-provider: model discovery returned {} models",
@@ -452,7 +451,7 @@ fn real_provider_procedure_opt_in() {
     // store; the temp directory (config, store
     // file, logs) goes with the TempDir guard.
     let file_store = FileCredentialStore::new(dir.0.join("gevcard.toml"));
-    use gev::ai::CredentialStore as _;
+    use gev_ai::client::CredentialStore as _;
     let _ = file_store.delete_credential("real-main");
     eprintln!("e4 real-provider: credential deleted; procedure complete");
 }
@@ -564,10 +563,10 @@ fn real_provider_procedure_rehearsal_against_a_local_stub() {
         .credential_store()
         .expect("the store is installed")
         .clone();
-    let resolved = gev::ai::resolve_provider_key_live(provider, Some(store.as_ref()));
+    let resolved = gev_ai::client::resolve_provider_key_live(provider, Some(store.as_ref()));
     let key = resolved.into_key().expect("the dummy key resolves");
     assert_eq!(key, DUMMY);
-    let models = gev::ai::list_models_stored(&base_url, Some(&key))
+    let models = gev_ai::client::list_models_stored(&base_url, Some(&key))
         .expect("the stub's model list fetches");
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "stub/model");
