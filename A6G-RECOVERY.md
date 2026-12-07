@@ -6,7 +6,48 @@ on any agent's conversation history or memory. After any runtime
 restart, read this file first, then inspect `git status` and the
 latest commit, and reconcile the filesystem before resuming.
 
-Last updated: 2026-12-07 (Asia/Shanghai), at stage start.
+Last updated: 2026-12-07 (Asia/Shanghai), at implementation
+completion (Ether's verification + checkpoint staging remain).
+
+## Progress (2026-12-07, implementation line)
+
+All five steps are implemented and committed on
+`refactor/app-modularization`:
+
+- Step 0 — `238c779`: state-renderer preservation of unknown keys
+  nested in `[[ai_providers]]` entries (independent commit; the
+  A6f-1 evidence pin flipped to a preservation pin, plus shape
+  round-trip pins). tui lib 716 → 717.
+- Step 1 — `1b94453`: NameVacated removals of the selected provider
+  set a block (both homes + the file-home retry path); the resolve
+  fallthrough guard generalized to any stand-in. Lib 717 → 720.
+- Step 2 — `4ef991e`: `manage::select_provider` (pick + name-scoped
+  block lift in one transaction) and the panel switcher's adoption
+  (reload/re-resolve, Pending retry on the poll path, lift
+  announced). Lib 720 → 724.
+- Step 3 — `7e3c03d`: credential wrappers under the management
+  lock (`setup_credential`, `delete_stored_credential` — reference
+  check inside the lock) and the panel's masked credential form
+  (Ctrl+K; explicit consent prompt on PlaintextNotApproved;
+  Ctrl+D deletion with the store's outcome classes). Lib 724 → 730.
+- Step 4 — `db39d63`: panel operations adoption — add/edit/remove/
+  connection-test all through manage; the panel's own validation,
+  duplicate check, append/fallback hand-off and push deleted;
+  edit (Ctrl+E), remove (Delete ×2), and connection test (Ctrl+T
+  ×2, billing disclosure first) are new panel surfaces in the
+  panel's existing idiom; `ai_reresolve` factored out of the open.
+  Lib 730 → 735.
+- Step 5: `A6G-MANUAL-VERIFICATION.md` (this stage's acceptance
+  deliverable) + full verification (below).
+
+Verification status at implementation completion (Linux, this VM):
+tui lib 735/735; the remaining suites and the 21 PTY smokes are
+recorded in the implementer's report to the coordinator. Windows
+expectation: lib 732 / total 768 (the +19 Linux delta over the
+A6f-3 close applied to the verified Windows lib 713 / total 749).
+NOT yet accepted: Jojo's Windows run (with the manual procedure)
+and Hana's macOS verification gate acceptance, as with every A6
+stage. A6h has not begun.
 
 ## Branches and revisions
 
