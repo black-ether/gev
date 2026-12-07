@@ -24,6 +24,15 @@ row places the cursor). In the provider form, `↑`/`↓` move between
 fields exactly like `Tab`/`Shift+Tab`. The steps below name keys;
 the mouse equivalents are interchangeable with them.
 
+**Same-page key entry** (follow-up 5): in the ADD flows the API
+key is a masked row in the setup form/page itself — the custom
+form's rows are Name → Base URL → API key → Auth, and a preset
+pick opens a setup page carrying only the key row and Auth. One
+confirm creates the provider and stores the key; the separate
+`stored credential` entry form now appears only when an EXISTING
+unauthenticated provider is selected (its re-prompt) or for
+Replace key.
+
 **Two dropdowns** (follow-up 4): the switcher is split. `Ctrl+P`
 opens the **provider dropdown** (providers, the replace-key row,
 `+ add provider…`). `Tab` (or `→`) inside it moves to the **model
@@ -106,22 +115,29 @@ the model dropdown — no form has a Model field any more.
    so the menu hides it — a preset that cannot be set up is never
    offered. Only `Custom…` remains. (On a config where OpenRouter
    was not set up, the menu would list it, and picking it would
-   skip the form entirely: the provider is created at once and the
-   masked key entry opens — a preset pick is key-only.)
+   open a minimal **setup page** — just an **API key** row and
+   **Auth**, under the preset's name; nothing is created until
+   that page confirms, and `Esc` leaves nothing behind.)
 2. `Enter` on `Custom…`. **Expect:** the add form opens with exactly
-   three rows: **Name**, **Base URL**, **Auth** (no Preset row, no
-   Model row). Type your provider's name (e.g. `Moyu` or `DeepSeek`
-   — any provider other than OpenRouter is set up as Custom).
-   `Tab` to Base URL and type **its endpoint yourself** (e.g.
-   `https://www.moyu.cn/v1`, or DeepSeek's endpoint). Auth stays
-   `stored`.
-3. `Tab` to Auth, `Enter`. **Expect:** `provider <name> added …`,
-   then the masked key entry opens by itself, as in step 1.
-4. Type **this provider's own key** (different from provider 1's),
-   `Enter`, approve the plaintext prompt with `y` if it appears.
-   **Expect:** `credential <name>-main for <name> stored in …`, the
-   **model dropdown** opens, and **this provider's** models load.
-   Pick one.
+   four rows, in this order: **Name**, **Base URL**, **API key**,
+   **Auth** (no Preset row, no Model row). Type your provider's
+   name (e.g. `Moyu` or `DeepSeek` — any provider other than
+   OpenRouter is set up as Custom). `Tab` to Base URL and type
+   **its endpoint yourself** (e.g. `https://www.moyu.cn/v1`, or
+   DeepSeek's endpoint).
+3. `Tab` to the **API key** row and type **this provider's own
+   key** (different from provider 1's). **Expect:** one `•` per
+   character — the key is a row in this same form now
+   (follow-up 5); no separate key entry opens after setup. Auth
+   stays `stored`.
+4. `Tab` to Auth, `Enter` — the ONE confirm. **Expect:**
+   `provider <name> added …`; if the plaintext consent prompt
+   appears, it appears **inside this same form** (press `y` to
+   approve; any other key stores no key and leaves the provider
+   created but unauthenticated — it is not rolled back). Then
+   `credential <name>-main for <name> stored in …`, the **model
+   dropdown** opens, and **this provider's** models load. Pick
+   one.
 5. Ask a question. **Expect:** a streamed answer. Each provider's key
    went only to its own endpoint — that is the origin binding: a key
    stored for one endpoint is refused, never sent, at another.

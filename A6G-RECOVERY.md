@@ -854,3 +854,128 @@ model untouched).
   string in the new pins is an obvious fixture against loopback
   stubs or dead loopback ports; no real credential appears
   anywhere. **A6h NOT begun.**
+
+## Completion follow-up 5 (2026-12-07, Jojo: "can we just add it in the same page?")
+
+Jojo: "the masked key still come up after the provider setup, can we
+just add it in the same page?" — and his field-order correction for
+the custom form: **Name → Base URL → API key → Auth**. The masked
+key entry is now a row in the setup page/form itself; the separate
+credential form no longer opens during ADD/SETUP. It remains only
+for (a) the provider-driven re-prompt when an existing
+unauthenticated Stored provider is selected, and (b) Replace key
+from the edit view / the switcher's replace-key row.
+
+### Design
+
+- **Custom add form** (ProviderForm, mode Add): rows are exactly
+  Name → Base URL → API key → Auth under Stored. The API-key row
+  is masked (one bullet per char; the raw key is never rendered —
+  pinned against the drawn buffer). Cycling Auth to Env removes
+  the key row and reveals the env-name row AFTER Auth (its
+  dependent field); None shows neither. ONE confirm (Enter on the
+  last row) runs `manage::add_provider`, then — if a key was
+  typed — the key store. The typed key is pre-validated before
+  anything is created (control chars; endpoint origin), using the
+  credential form's own checks, so an unstorable key fails the
+  confirm with nothing created.
+- **Preset pick** opens a minimal **setup page** (mode
+  PresetSetup): the preset's name as title, rows exactly
+  [API key, Auth] (Auth cyclable; Env reveals the env row after
+  Auth; None removes the key row). NOTHING is created before its
+  confirm — Esc leaves no provider behind (follow-up 4's
+  pick-creates-immediately behaviour is replaced). Its confirm
+  runs the same add chain as the custom form's.
+- **Create-then-store, consent inside the page.** The order is:
+  create the provider, then store the key. The plaintext-consent
+  prompt arms INSIDE the provider form (same wording as the
+  credential form's; only its own 'y' retries with Approved). A
+  non-'y' answer stores no key and does NOT roll the provider
+  back — it stays created-but-unauthenticated with the truthful
+  notice, and a later confirm on the reopened form retries ONLY
+  the store (the form records the created credential reference;
+  the provider is never re-added). An empty key row on confirm
+  creates the provider unauthenticated, no error, and the
+  provider-driven re-prompt on selection remains the fallback.
+  Partial-success notices keep the existing wording classes
+  (stored / was already stored / stored — durability
+  unconfirmed / pointer-failed partial), all emitted by the
+  shared helper.
+- **One store implementation.** The store-with-consent step is
+  factored into `ai_store_key` (envelope under the origin
+  binding, consent threading, landed-outcome notices); the
+  credential form's save and the provider form's same-page store
+  (`ai_form_store_key`) both call it. No duplicated credential or
+  management logic; `manage.rs`/gevcard untouched.
+
+### Pins
+
+New: `a6gc_setup_page_consent_declined_stores_no_key_and_keeps_the_provider`
+(the consent consequence above),
+`a6gc_empty_key_confirm_creates_an_unauthenticated_provider_in_both_setup_flows`,
+`a6gc_add_form_env_order_places_the_env_row_after_auth`
+([Name, BaseUrl, Auth, Env]).
+Rewritten: `a6gc_add_form_stored_default_generates_the_id_and_prompts_for_the_key`
+→ `a6gc_add_form_stored_default_stores_the_key_typed_on_the_same_page`
+(exact Stored field order [Name, BaseUrl, ApiKey, Auth] via the
+rendered row hits; the raw key asserted absent from the drawn
+buffer and from state.toml; in-form consent; the key resolvable
+after one confirm; the credential form asserted never open), and
+`a6gc_preset_pick_creates_the_provider_with_no_form_and_prompts_for_the_key`
+→ `a6gc_preset_pick_opens_a_setup_page_and_creates_nothing_before_confirm`
+(rows [ApiKey, Auth]; Esc creates nothing; confirm creates +
+stores; persistence/resolution assertions intact).
+Drives updated for the new field order, assertions intact:
+`a6gc_add_form_generated_id_steps_past_an_existing_reference`
+(empty key row stepped over; asserts no credential form opens),
+`a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session`
+(key typed in the form; in-form consent check),
+`a6gc_form_up_down_arrows_step_focus_like_tab` (focus order now
+passes through ApiKey), `form_rejects_a_duplicate_name_and_an_empty_endpoint`,
+and the shared `form_add_provider` helper. One production fix the
+new order required: cycling Auth re-lands the focus on the Auth
+row (the visible rows move with the method, so the row's index
+changes under the focus).
+
+### The disappearing-OpenRouter investigation — CLOSED at Jojo's call
+
+Follow-up 5's session first investigated Jojo's
+disappearing-OpenRouter report: NOT reproduced on Linux across
+four panel-level variants (template config, both add paths, both
+landings, restart, discovery+model pick+switching); no speculative
+fix shipped. Jojo has since waived the diagnosis — his words:
+"leave it be then, not a big issue" — so the investigation is
+CLOSED at his call: no fix shipped, and no diagnosis is awaited
+any more; if it recurs he will reopen it. (The keyring backend
+path cannot be exercised on this VM.)
+
+### Verification (Ether, first-hand, Linux, 2026-12-07)
+
+- Root: 259/259 (lib 195, bin 0, cli 46, extraction_comments 9,
+  extraction_stats 3, property 4, snapshots 2).
+- Tui (`cargo test --all-targets`): lib 775/775 (772 at
+  `aa87115` + 3 net new pins), bin 7/7, integration 29/29
+  (ai_client 6, ai_real_provider 2, ai_session 5, ai_stored 3,
+  golden 2, highlight 9, state_cli 2). Zero failures. Expected
+  Windows counts: lib 772 (775 − the same 3 Linux-only lib
+  tests), tui total 808.
+- AI PTY smoke: RUN — 67/67 checks passed against the release
+  binary built from this tree (scratch copy + log in
+  `~/workspace/a6g-followup5-smoke/`; the canonical harness at
+  `~/workspace/rrg-tui-screenshots/pty_ai_smoke.py` updated in
+  place for follow-up 5's form order — its switcher session adds
+  the second provider as Env, stepping over the new API-key row).
+  Honest scope note: the smoke's add drive exercises the new
+  field ORDER (it steps over the key row), but it does not type a
+  key into the same-page row — that path is covered by the unit
+  pins above, not by the smoke.
+- `A6G-MANUAL-VERIFICATION.md` updated: a same-page-key-entry
+  convention note (follow-up 5), and §2 rewritten (four-row form
+  in the new order, key typed in the form, consent inside the
+  form, preset-pick parenthetical now describes the setup page).
+  §0/§1 and §3 are unchanged in substance — provider 1's setup
+  and the on-purpose re-prompt still use the credential form,
+  which is exactly the surface that remains for an existing
+  provider. Secret hygiene: every key string in the new pins is
+  an obvious fixture against loopback stubs or dead loopback
+  ports; no real credential appears anywhere. **A6h NOT begun.**
