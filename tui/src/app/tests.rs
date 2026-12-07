@@ -4370,15 +4370,36 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
 /// E1 finding). Production enforcement is
 /// untouched: the fixture earns approval on the
 /// descriptor's merits.
+///
+/// ORDER MATTERS (A6g follow-up, Jojo's Windows
+/// verification): the descriptor is applied to
+/// the EMPTY directory, before ai.toml is
+/// written — the construction sequence the
+/// management-level fixtures use. The intended
+/// descriptor's ACEs carry no inheritance
+/// flags, and replacing a directory's DACL with
+/// a protected one recomputes the inherited
+/// ACEs of files already inside it: a
+/// pre-existing ai.toml, whose DACL was purely
+/// inherited, is left with an empty DACL and
+/// every later read fails PermissionDenied
+/// (observed on Windows as
+/// Refused(Policy(Unreadable(PermissionDenied)))).
+/// A file created AFTER the descriptor instead
+/// receives the creator token's default DACL
+/// and stays readable and writable, and files
+/// created later still (state.toml, the
+/// management lock) are in that same class.
 fn a6g_credential_home(tag: &str, providers_toml: &str) -> (ConfigHome, Model) {
     let home = ConfigHome::new(tag);
-    home.write_ai_toml(&format!(
-        "{providers_toml}\n[gevcard]\nstorage = \"file\"\n"
-    ));
+    std::fs::create_dir_all(home.config_dir()).unwrap();
     crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
+    home.write_ai_toml(&format!(
+        "{providers_toml}\n[gevcard]\nstorage = \"file\"\n"
+    ));
     let state_path = home.config_dir().join("state.toml");
     let mut m = two_root_model();
     m.attach_state(
