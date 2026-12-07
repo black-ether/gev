@@ -1919,4 +1919,233 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    // ---------- A7a characterisation pins ----------
+    //
+    // The baselines the A7 extraction relies on,
+    // pinned before anything moves (plan §8, A7a):
+    // the state file's render bytes for a fully
+    // stated file and an AI-only file, and the
+    // cross-owner concurrency behaviour R1 requires
+    // A7b to preserve. These pins describe CURRENT
+    // behaviour; a later checkpoint that re-bases
+    // one (render order only — semantics never)
+    // must name it.
+
+    #[test]
+    fn a7a_fully_stated_state_file_render_bytes() {
+        // Every known key stated at once: the
+        // viewer triple, the AI pick, two model
+        // overrides, two fallback definitions (one
+        // Stored, carrying its auth lines; one Env,
+        // keeping the legacy bytes), and one
+        // selection-block record. The bytes below
+        // are the single writer's canonical render —
+        // the baseline A7b's two-owner split must
+        // reproduce semantically, and byte-for-byte
+        // wherever its pins are not re-based by name.
+        let (dir, path) = temp_state_dir("a7a-full");
+        let ops = [
+            StateOp::SetPreset(PresetId::Matrix),
+            StateOp::SetCompact(true),
+            StateOp::SetComments(false),
+            StateOp::SetAiProvider(Some("Vault".to_string())),
+            StateOp::SetAiModel {
+                provider: "Vault".to_string(),
+                model: "vault/m2".to_string(),
+            },
+            StateOp::SetAiModel {
+                provider: "Local".to_string(),
+                model: "llama3.2".to_string(),
+            },
+            StateOp::SetAiProviders(vec![
+                AddedProvider {
+                    name: "Vault".to_string(),
+                    base_url: "https://vault.example/v1".to_string(),
+                    model: "vault/m1".to_string(),
+                    api_key_env: String::new(),
+                    auth: AuthMethod::Stored,
+                    credential: "vault-main".to_string(),
+                    unknown: Vec::new(),
+                },
+                AddedProvider {
+                    name: "Local".to_string(),
+                    base_url: "http://localhost:11434/v1".to_string(),
+                    model: String::new(),
+                    api_key_env: "LOCAL_KEY".to_string(),
+                    auth: AuthMethod::Env,
+                    credential: String::new(),
+                    unknown: Vec::new(),
+                },
+            ]),
+            StateOp::SetAiBlocked(vec![BlockedSelection {
+                name: "Twin".to_string(),
+                reason: "removed".to_string(),
+            }]),
+        ];
+        transact_state(&path, &TransactOpts::default(), &ops).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "preset = \"Matrix\"\ncompact = true\ncomments = false\nai_provider = \"Vault\"\n\n[ai_models]\n\"Local\" = \"llama3.2\"\n\"Vault\" = \"vault/m2\"\n\n[[ai_providers]]\nname = \"Vault\"\nbase_url = \"https://vault.example/v1\"\napi_key_env = \"\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"vault/m1\"\n\n[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"LOCAL_KEY\"\nmodel = \"\"\n\n[[ai_blocked]]\nname = \"Twin\"\nreason = \"removed\"\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a7a_ai_only_state_file_render_bytes() {
+        // No viewer key stated: the file is exactly
+        // the AI slice's sections, with no leading
+        // viewer lines and no invented defaults —
+        // the shape a second host's state file takes
+        // when the viewer has never written to it.
+        let (dir, path) = temp_state_dir("a7a-ai-only");
+        let ops = [
+            StateOp::SetAiProvider(Some("Local".to_string())),
+            StateOp::SetAiModel {
+                provider: "Local".to_string(),
+                model: "llama3.2".to_string(),
+            },
+            StateOp::SetAiProviders(vec![AddedProvider {
+                name: "Local".to_string(),
+                base_url: "http://localhost:11434/v1".to_string(),
+                model: String::new(),
+                api_key_env: "LOCAL_KEY".to_string(),
+                auth: AuthMethod::Env,
+                credential: String::new(),
+                unknown: Vec::new(),
+            }]),
+            StateOp::SetAiBlocked(vec![BlockedSelection {
+                name: "Twin".to_string(),
+                reason: "removed".to_string(),
+            }]),
+        ];
+        transact_state(&path, &TransactOpts::default(), &ops).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ai_provider = \"Local\"\n\n[ai_models]\n\"Local\" = \"llama3.2\"\n\n[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"LOCAL_KEY\"\nmodel = \"\"\n\n[[ai_blocked]]\nname = \"Twin\"\nreason = \"removed\"\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a7a_two_processes_viewer_and_ai_writes_preserve_each_other_and_unknowns() {
+        // R1's baseline, characterised before the
+        // split: two processes writing DISJOINT
+        // owner key sets to the same state.toml —
+        // one the viewer triple, the other the AI
+        // pick and a model override — through the
+        // one transaction machinery, while the file
+        // also carries an unknown top-level scalar,
+        // an unknown top-level table, and an unknown
+        // field nested inside an [[ai_providers]]
+        // entry. Both writers' final values land,
+        // and every unknown survives semantically.
+        // (The same-slice companion pin is
+        // `two_processes_disjoint_ai_slice_updates_both_survive`.)
+        const TEST: &str =
+            "a7a_two_processes_viewer_and_ai_writes_preserve_each_other_and_unknowns";
+        if let Some((role, dir)) = child_spec(TEST) {
+            let path = dir.join("state.toml");
+            let gate = dir.join("go");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !gate.exists() {
+                assert!(std::time::Instant::now() < deadline, "gate never opened");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let opts = TransactOpts::new(std::time::Duration::from_secs(30));
+            for i in 1..=10 {
+                // Each branch's ops are built and
+                // consumed inside the branch (the
+                // provider/model strings are
+                // per-iteration temporaries).
+                let result = if role == "viewer" {
+                    transact_state(
+                        &path,
+                        &opts,
+                        &[
+                            StateOp::SetCompact(i % 2 == 0),
+                            StateOp::SetComments(true),
+                        ],
+                    )
+                } else {
+                    transact_state(
+                        &path,
+                        &opts,
+                        &[
+                            StateOp::SetAiProvider(Some(format!("prov{i}"))),
+                            StateOp::SetAiModel {
+                                provider: "P".to_string(),
+                                model: format!("m{i}"),
+                            },
+                        ],
+                    )
+                };
+                match result {
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("child {role} transaction {i} failed: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            }
+            std::process::exit(0);
+        }
+        let (dir, path) = temp_state_dir("a7a-twoproc");
+        std::fs::write(
+            &path,
+            "preset = \"Default\"\ncompact = false\ncomments = false\nfuture_note = \"keep me\"\n\n[[ai_providers]]\nname = \"Solo\"\nbase_url = \"https://solo.example/v1\"\napi_key_env = \"\"\nmodel = \"solo/m\"\nx_future_field = \"hand-added\"\n\n[future_table]\nlevel = 3\n",
+        )
+        .unwrap();
+        let spawn = |role: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "state::tests::a7a_two_processes_viewer_and_ai_writes_preserve_each_other_and_unknowns",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, format!("{TEST}:{role}"))
+                .env(CHILD_DIR_ENV, &dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let viewer_child = spawn("viewer");
+        let ai_child = spawn("ai");
+        std::fs::write(dir.join("go"), "").unwrap();
+        for (child, role) in [(viewer_child, "viewer"), (ai_child, "ai")] {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "child {role} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // Both owners' final values landed.
+        let back = load_from_path(&path);
+        assert_eq!(back.compact, Some(true), "the viewer writer's final compact");
+        assert_eq!(back.comments, Some(true), "the viewer writer's comments");
+        assert_eq!(
+            back.ai.provider.as_deref(),
+            Some("prov10"),
+            "the AI writer's final pick"
+        );
+        assert_eq!(back.ai.model_for("P"), Some("m10"));
+        // And the unknowns — top-level scalar,
+        // top-level table, and the field nested
+        // inside the fallback entry — all survived
+        // both writers, semantically.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table["future_note"], toml::Value::String("keep me".into()));
+        assert_eq!(table["future_table"]["level"], toml::Value::Integer(3));
+        let entry = &table["ai_providers"][0];
+        assert_eq!(entry["name"], toml::Value::String("Solo".into()));
+        assert_eq!(
+            entry["x_future_field"],
+            toml::Value::String("hand-added".into())
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
