@@ -113,6 +113,16 @@ pub struct AiPanel {
     /// Thinking-header rows from the last draw:
     /// (terminal row, entry index).
     pub(super) thinking_hits: Vec<(u16, usize)>,
+    /// Switcher-dropdown rows from the last draw:
+    /// (terminal row, dropdown item) — a plain
+    /// click on a row is the mouse twin of Enter
+    /// on it (A6g completion follow-up 3).
+    pub(super) dropdown_hits: Vec<(u16, DropItem)>,
+    /// Provider-form rows from the last draw:
+    /// (terminal row, form field) — a plain click
+    /// on a row focuses it, cycles a choice row, or
+    /// triggers a key-action row (follow-up 3).
+    pub(super) form_hits: Vec<(u16, FormField)>,
     /// Transcript line count / visible lines at the
     /// last draw — the scroll arithmetic's inputs.
     last_total: usize,
@@ -2317,28 +2327,7 @@ impl Model {
                 let selected = self.ai.dropdown.as_ref().map(|d| d.selected);
                 match selected.and_then(|s| items.get(s).copied()) {
                     Some(DropItem::Provider(i)) => self.ai_switch_provider(i),
-                    Some(DropItem::AddProvider) => {
-                        self.ai.dropdown = None;
-                        // The ordinary setup (A6g
-                        // completion): preset first
-                        // (OpenRouter preselected, so
-                        // its name + endpoint are
-                        // prefilled), Stored auth by
-                        // default.
-                        self.ai.form = Some(ProviderForm {
-                            preset: 0,
-                            name: PROVIDER_PRESETS[0].0.to_string(),
-                            base_url: PROVIDER_PRESETS[0].1.to_string(),
-                            auth: ai::AuthMethod::Stored,
-                            api_key_env: String::new(),
-                            model: String::new(),
-                            field: 0,
-                            cursor: 0,
-                            error: None,
-                            mode: FormMode::Add,
-                            key_delete_armed: false,
-                        });
-                    }
+                    Some(DropItem::AddProvider) => self.ai_open_add_form(),
                     Some(DropItem::Model(i)) => self.ai_pick_model(i),
                     Some(DropItem::CurrentModel) => self.ai.dropdown = None,
                     None => {}
@@ -2359,6 +2348,112 @@ impl Model {
             _ => {}
         }
         false
+    }
+
+    /// Open the add-provider form (the dropdown's
+    /// "+ add provider…" row, by Enter or by click):
+    /// the ordinary setup (A6g completion) — preset
+    /// first (OpenRouter preselected, so its name +
+    /// endpoint are prefilled), Stored auth by
+    /// default.
+    fn ai_open_add_form(&mut self) {
+        self.ai.dropdown = None;
+        self.ai.form = Some(ProviderForm {
+            preset: 0,
+            name: PROVIDER_PRESETS[0].0.to_string(),
+            base_url: PROVIDER_PRESETS[0].1.to_string(),
+            auth: ai::AuthMethod::Stored,
+            api_key_env: String::new(),
+            model: String::new(),
+            field: 0,
+            cursor: 0,
+            error: None,
+            mode: FormMode::Add,
+            key_delete_armed: false,
+        });
+    }
+
+    /// A plain click on a switcher-dropdown row
+    /// (follow-up 3): the mouse twin of Enter on
+    /// that row. A provider row switches through
+    /// the same path a key Enter takes (so the
+    /// provider-driven credential prompt still
+    /// fires), a model row picks the model, the
+    /// current-model row closes, and the add row
+    /// opens the add form. Armed operations are
+    /// disarmed first, exactly as a non-operation
+    /// keypress in the dropdown disarms them.
+    pub(super) fn ai_dropdown_click(&mut self, item: DropItem) {
+        self.ai.remove_arm = None;
+        self.ai.test_arm = None;
+        // Land the dropdown's selection on the
+        // clicked row, as if the user had arrowed
+        // to it before pressing Enter.
+        if let Some(pos) = self.dropdown_items().iter().position(|i| *i == item) {
+            if let Some(d) = &mut self.ai.dropdown {
+                d.selected = pos;
+            }
+        }
+        match item {
+            DropItem::Provider(i) => self.ai_switch_provider(i),
+            DropItem::AddProvider => self.ai_open_add_form(),
+            DropItem::Model(i) => self.ai_pick_model(i),
+            DropItem::CurrentModel => self.ai.dropdown = None,
+        }
+    }
+
+    /// A plain click on a provider-form row
+    /// (follow-up 3): focus the row. A text row
+    /// takes the text cursor from the click column
+    /// (the value starts at a fixed offset — the
+    /// label is ` {label:<12}: `, 15 columns — and
+    /// the renderer positions the cursor by display
+    /// width, so the click maps back the same way,
+    /// clamped to the text). The Preset/Auth choice
+    /// rows cycle forward, as a Right-arrow press
+    /// does; the Replace/Delete key rows trigger
+    /// their Enter actions (Delete's two-press arm
+    /// still applies: a first click arms, a second
+    /// confirms).
+    pub(super) fn ai_form_click(&mut self, field: FormField, column: u16) {
+        use unicode_width::UnicodeWidthChar as _;
+        let Some(pos) = self
+            .ai
+            .form
+            .as_ref()
+            .and_then(|f| f.visible_fields().iter().position(|x| *x == field))
+        else {
+            return;
+        };
+        if let Some(f) = &mut self.ai.form {
+            f.field = pos;
+        }
+        match field {
+            FormField::Preset => self.ai_form_cycle_preset(1),
+            FormField::Auth => self.ai_form_cycle_auth(1),
+            FormField::ReplaceKey => self.ai_form_replace_key(),
+            FormField::DeleteKey => self.ai_form_delete_key(),
+            _ => {
+                let inner_x = self.ai.rect.map(|r| r.x).unwrap_or(0);
+                let want = column.saturating_sub(inner_x + 15) as usize;
+                if let Some(f) = &mut self.ai.form {
+                    f.key_delete_armed = false;
+                    let mut idx = 0usize;
+                    let mut width = 0usize;
+                    if let Some(text) = f.text(field) {
+                        for c in text.chars() {
+                            let cw = c.width().unwrap_or(0);
+                            if width + cw > want {
+                                break;
+                            }
+                            width += cw;
+                            idx += 1;
+                        }
+                    }
+                    f.cursor = idx;
+                }
+            }
+        }
     }
 
     /// After a filter edit, land the selection on the
@@ -2384,6 +2479,11 @@ impl Model {
             KeyCode::Esc => self.ai.form = None,
             KeyCode::Tab => self.ai_form_step(1),
             KeyCode::BackTab => self.ai_form_step(-1),
+            // Up/Down are Tab/BackTab's twins
+            // (follow-up 3): the same wrapping step
+            // over the visible rows.
+            KeyCode::Up => self.ai_form_step(-1),
+            KeyCode::Down => self.ai_form_step(1),
             KeyCode::Enter => match current {
                 Some(FormField::ReplaceKey) => self.ai_form_replace_key(),
                 Some(FormField::DeleteKey) => self.ai_form_delete_key(),
@@ -4429,6 +4529,18 @@ impl Model {
     /// when the list is loading / failed / filtered
     /// empty, then the model rows.
     pub(super) fn ai_dropdown_lines(&self, ui: &crate::theme::UiTheme) -> Vec<Line<'static>> {
+        self.ai_dropdown_lines_and_hits(ui).0
+    }
+
+    /// The dropdown's rendered lines plus its click
+    /// hits: (line offset within the returned lines,
+    /// dropdown item) for every selectable row —
+    /// header and status lines carry no hit
+    /// (follow-up 3).
+    fn ai_dropdown_lines_and_hits(
+        &self,
+        ui: &crate::theme::UiTheme,
+    ) -> (Vec<Line<'static>>, Vec<(usize, DropItem)>) {
         let muted = Style::default().fg(Color::DarkGray);
         let selected_style = Style::default().fg(Color::Black).bg(ui.accent);
         let dropdown = self.ai.dropdown.as_ref();
@@ -4524,33 +4636,52 @@ impl Model {
         // Window around the selected row.
         let total = rows.len();
         let visible = self.ai.last_visible.max(1);
-        if total <= visible {
-            return rows.into_iter().map(|(_, line)| line).collect();
-        }
-        let sel_row = rows
+        let start = if total <= visible {
+            0
+        } else {
+            let sel_row = rows
+                .iter()
+                .position(|(idx, _)| *idx == Some(selected))
+                .unwrap_or(0);
+            sel_row
+                .saturating_sub(visible - 1)
+                .min(total.saturating_sub(visible))
+        };
+        let windowed: Vec<(Option<usize>, Line<'static>)> =
+            rows.into_iter().skip(start).take(visible).collect();
+        let hits: Vec<(usize, DropItem)> = windowed
             .iter()
-            .position(|(idx, _)| *idx == Some(selected))
-            .unwrap_or(0);
-        let start = sel_row
-            .saturating_sub(visible - 1)
-            .min(total.saturating_sub(visible));
-        rows.into_iter()
-            .skip(start)
-            .take(visible)
-            .map(|(_, line)| line)
-            .collect()
+            .enumerate()
+            .filter_map(|(off, (idx, _))| idx.map(|i| (off, items[i])))
+            .collect();
+        let lines = windowed.into_iter().map(|(_, line)| line).collect();
+        (lines, hits)
     }
 
     /// Render the add-provider form into the panel's
     /// inner rect; returns the text cursor position for
     /// the focused field.
     fn render_ai_form(
-        &self,
+        &mut self,
         frame: &mut Frame,
         inner: Rect,
         ui: &crate::theme::UiTheme,
     ) -> (u16, u16) {
         use unicode_width::UnicodeWidthChar as _;
+        // Record the row hits for the mouse
+        // (follow-up 3): the title takes the first
+        // inner row, so field row `i` renders at
+        // `inner.y + 1 + i`.
+        self.ai.form_hits = self
+            .ai
+            .form
+            .as_ref()
+            .expect("the form is open")
+            .visible_fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (inner.y + 1 + i as u16, *f))
+            .collect();
         let form = self.ai.form.as_ref().expect("the form is open");
         let accent = Style::default()
             .fg(ui.accent)
@@ -4662,7 +4793,7 @@ impl Model {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            " Tab next field · ←/→ change a choice · Enter confirm · Esc cancel — stored is the default: after saving, the key itself is asked for (masked) and never written to a config file",
+            " Tab/↑/↓ move · ←/→ change a choice · click a row to jump to it · Enter confirm · Esc cancel — stored is the default: after saving, the key itself is asked for (masked) and never written to a config file",
             muted,
         )));
         if let Some(error) = &form.error {
@@ -4778,16 +4909,21 @@ impl Model {
         self.ai.outer_rect = Some(rect);
         if inner.width == 0 || inner.height == 0 {
             self.ai.thinking_hits.clear();
+            self.ai.dropdown_hits.clear();
+            self.ai.form_hits.clear();
             return None;
         }
         // The add-provider form takes the whole panel.
         if self.ai.form.is_some() {
             self.ai.thinking_hits.clear();
+            self.ai.dropdown_hits.clear();
             return Some(self.render_ai_form(frame, inner, &ui));
         }
         // So does the stored-credential form.
         if self.ai.credential_form.is_some() {
             self.ai.thinking_hits.clear();
+            self.ai.dropdown_hits.clear();
+            self.ai.form_hits.clear();
             return Some(self.render_credential_form(frame, inner, &ui));
         }
         let width = inner.width as usize;
@@ -4809,7 +4945,16 @@ impl Model {
         // below it stay live).
         if self.ai.dropdown.is_some() {
             self.ai.thinking_hits.clear();
-            let lines = self.ai_dropdown_lines(&ui);
+            self.ai.form_hits.clear();
+            let (lines, hits) = self.ai_dropdown_lines_and_hits(&ui);
+            // The hits land on the lines' terminal
+            // rows, clamped to the transcript area
+            // the lines render into (follow-up 3).
+            self.ai.dropdown_hits = hits
+                .into_iter()
+                .filter(|(off, _)| (*off as u16) < transcript_h)
+                .map(|(off, item)| (inner.y + off as u16, item))
+                .collect();
             frame.render_widget(
                 Paragraph::new(lines),
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
@@ -4834,6 +4979,8 @@ impl Model {
                 None
             };
         }
+        self.ai.dropdown_hits.clear();
+        self.ai.form_hits.clear();
         let start = self.ai.scroll;
         let mut hits: Vec<(u16, usize)> = Vec::new();
         let mut rendered: Vec<Line> = Vec::new();

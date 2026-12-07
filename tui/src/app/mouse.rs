@@ -427,14 +427,45 @@ impl Model {
     /// click on the title row is the provider/model
     /// chip — it toggles the switcher dropdown; a click
     /// on a thinking header toggles that block. While
-    /// the dropdown or the form is open, other panel
-    /// clicks do nothing.
-    fn panel_click_release(&mut self, _column: u16, row: u16) {
+    /// the switcher dropdown is open, a click on a
+    /// rendered row acts as Enter on that row; while
+    /// the provider form is open, a click on a field
+    /// row focuses or triggers it (A6g completion
+    /// follow-up 3 — the hits were recorded at render
+    /// time, the same pattern as the thinking hits).
+    /// The credential form takes precedence over both
+    /// and treats clicks as inert (its single key
+    /// field needs no mouse). Only plain clicks land
+    /// here at all: a drag became a text selection in
+    /// `press_end` and never reaches this dispatch.
+    fn panel_click_release(&mut self, column: u16, row: u16) {
         if self.ai.outer_rect.is_some_and(|r| row == r.y) {
             self.ai_toggle_dropdown();
             return;
         }
-        if self.ai.dropdown.is_some() || self.ai.form.is_some() {
+        if self.ai.credential_form.is_some() {
+            return;
+        }
+        if self.ai.form.is_some() {
+            if let Some(&(_, field)) = self
+                .ai
+                .form_hits
+                .iter()
+                .find(|(rw, _)| *rw == row)
+            {
+                self.ai_form_click(field, column);
+            }
+            return;
+        }
+        if self.ai.dropdown.is_some() {
+            if let Some(&(_, item)) = self
+                .ai
+                .dropdown_hits
+                .iter()
+                .find(|(rw, _)| *rw == row)
+            {
+                self.ai_dropdown_click(item);
+            }
             return;
         }
         if let Some(&(_, entry)) = self
