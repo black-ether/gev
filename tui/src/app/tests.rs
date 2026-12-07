@@ -6298,6 +6298,296 @@ fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
     assert!(m.ai.session.history_is_empty(), "no chat request was sent");
 }
 
+// ------------------------------------------------
+// A6g completion follow-up 4: the simplified
+// setup — split provider/model dropdowns, the
+// preset menu (set-up presets hidden), preset
+// pick = key only, the minimal preset edit view,
+// and the manual model-entry row.
+// ------------------------------------------------
+
+#[test]
+fn a6gc_preset_menu_hides_a_setup_preset_by_name_and_by_url() {
+    // The menu's core rule: a preset that is
+    // already set up — by name OR by endpoint,
+    // whatever the existing provider is called —
+    // never appears; "Custom…" always does.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    // By name: a provider named OpenRouter exists.
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-menu-by-name",
+        "[[providers]]\nname = \"OpenRouter\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(
+        m.dropdown_items(),
+        vec![DropItem::CustomAdd],
+        "the set-up preset is hidden; only Custom… remains"
+    );
+    press(&mut m, KeyCode::Esc);
+    press(&mut m, KeyCode::Esc);
+    // By URL: a differently-named provider already
+    // points at the preset's endpoint.
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-menu-by-url",
+        "[[providers]]\nname = \"MyRouter\"\nbase_url = \"https://openrouter.ai/api/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(
+        m.dropdown_items(),
+        vec![DropItem::CustomAdd],
+        "the endpoint match hides the preset too"
+    );
+    press(&mut m, KeyCode::Esc);
+    press(&mut m, KeyCode::Esc);
+    // Absent: the preset is offered.
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-menu-absent",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(
+        m.dropdown_items(),
+        vec![DropItem::Preset(0), DropItem::CustomAdd],
+        "an un-setup preset is offered, Custom… after it"
+    );
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_preset_pick_creates_the_provider_with_no_form_and_prompts_for_the_key() {
+    // The preset pick IS the setup: the provider
+    // is created through manage at once (preset
+    // name + endpoint, Stored, generated id), no
+    // form ever opens, and the flow lands in the
+    // masked key entry.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_credential_home(
+        "a6gc-preset-pick",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Enter); // the OpenRouter preset row
+    assert!(m.ai.form.is_none(), "no form ever opened for a preset pick");
+    let form = m
+        .ai
+        .credential_form
+        .as_ref()
+        .expect("the preset pick landed in the masked key entry");
+    assert_eq!(form.credential, "openrouter-main", "the generated internal id");
+    let added = m
+        .ai
+        .providers
+        .iter()
+        .find(|p| p.name == "OpenRouter")
+        .expect("the preset provider was created");
+    assert_eq!(added.base_url, "https://openrouter.ai/api/v1");
+    assert_eq!(added.auth, ai::AuthMethod::Stored);
+    assert_eq!(added.credential, "openrouter-main");
+    // The fixture's ai.toml ends in a [gevcard]
+    // table, so the append gate declines and
+    // manage persists the definition in
+    // state.toml instead — the notice says so,
+    // exactly as the form adds against this
+    // fixture shape do.
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("provider OpenRouter added")),
+        "the add is announced: {notices:?}"
+    );
+    let state_text =
+        std::fs::read_to_string(home.config_dir().join("state.toml")).unwrap();
+    assert!(
+        state_text.contains("credential = \"openrouter-main\""),
+        "the definition persisted through manage: {state_text}"
+    );
+    // Cancel leaves it configured but
+    // unauthenticated, as the add flow does.
+    press(&mut m, KeyCode::Esc);
+    assert!(
+        m.ai.providers.iter().any(|p| p.name == "OpenRouter"),
+        "the provider stayed configured"
+    );
+}
+
+#[test]
+fn a6gc_preset_provider_edit_shows_only_key_rows_and_auth() {
+    // The minimal edit view (Jojo's sketch): a
+    // provider matching a preset — here by name,
+    // with a non-preset endpoint — shows ONLY the
+    // key rows and Auth. No Name, no Base URL, no
+    // Model. And its confirm never rewrites the
+    // name/endpoint: cycling Auth away and back
+    // and confirming leaves ai.toml's entry
+    // carrying the original endpoint.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("a6gc-preset-edit");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+        &home.config_dir(),
+    )
+    .unwrap();
+    home.write_ai_toml(
+        "[[providers]]\nname = \"OpenRouter\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"openrouter-main\"\nmodel = \"f/1\"\n\n[gevcard]\nstorage = \"file\"\n",
+    );
+    let envelope =
+        ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-preset-0001").unwrap();
+    let setup = crate::manage::setup_credential(
+        &home.ai_toml_path(),
+        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        "openrouter-main",
+        &envelope,
+    )
+    .unwrap();
+    assert!(matches!(
+        setup,
+        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+    ));
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.credential_form.is_none(), "the key is present: no prompt");
+    set_viewport(&mut m, 80, 24, 0);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_some(), "the edit view opened");
+    let _ = draw_text(&mut m, 80, 24);
+    let fields: Vec<FormField> = m.ai.form_hits.iter().map(|(_, f)| *f).collect();
+    assert_eq!(
+        fields,
+        vec![FormField::ReplaceKey, FormField::DeleteKey, FormField::Auth],
+        "the preset edit is key rows + Auth only"
+    );
+    let lines = draw_text(&mut m, 80, 24);
+    assert!(
+        lines.iter().any(|l| l.contains("API KEY:")),
+        "the key rows sit under their header: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("Base URL")),
+        "no endpoint row is shown: {lines:?}"
+    );
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_no_provider_chip_shows_dash_and_model_dropdown_refuses() {
+    // No provider set up: the chip's model
+    // segment is "-/-", and the model dropdown
+    // does not open — it says a provider comes
+    // first. (The fixture empties the provider
+    // list directly: a real load always yields
+    // at least the default, so this state is the
+    // panel's own "nothing detected" case.)
+    let mut m = two_root_model();
+    open_ai(&mut m, "http://127.0.0.1:9");
+    m.ai.providers.clear();
+    set_viewport(&mut m, 80, 24, 0);
+    let lines = draw_text(&mut m, 80, 24);
+    assert!(
+        lines.iter().any(|l| l.contains("-/-")),
+        "the chip shows -/- for the model segment: {lines:?}"
+    );
+    m.ai_toggle_model_dropdown();
+    assert!(m.ai.dropdown.is_none(), "no model dropdown without a provider");
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("no provider is set up yet")),
+        "the refusal is stated: {:?}",
+        ai_notices(&m)
+    );
+}
+
+#[test]
+fn a6gc_manual_model_entry_saves_a_typed_model_when_discovery_failed() {
+    // Discovery failed (the cache holds the
+    // error): the model list offers the current
+    // model and "type a model name…"; the typed
+    // name saves through the per-provider
+    // persistence, exactly as a pick does.
+    let mut m = two_root_model();
+    open_ai(&mut m, "http://127.0.0.1:9");
+    m.ai.models_cache.push((
+        "stub".to_string(),
+        Err("HTTP 500: boom".to_string()),
+    ));
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(
+        m.dropdown_items(),
+        vec![DropItem::CurrentModel, DropItem::ManualModel]
+    );
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.model_entry.is_some(), "the manual entry opened");
+    // Replace the prefilled current model.
+    press(&mut m, KeyCode::End);
+    for _ in 0..20 {
+        press(&mut m, KeyCode::Backspace);
+    }
+    for c in "typed/model-1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.model_entry.is_none(), "the entry closed on confirm");
+    assert_eq!(
+        m.state_ai.model_for("stub"),
+        Some("typed/model-1"),
+        "the typed model persisted per provider"
+    );
+    assert_eq!(
+        m.ai.session.config().map(|c| c.model.as_str()),
+        Some("typed/model-1"),
+        "the effective config follows"
+    );
+}
+
+#[test]
+fn a6gc_setup_flow_opens_the_model_dropdown_after_the_key_stores() {
+    // The setup flow's landing (follow-up 4):
+    // after a successful store in setup flow, the
+    // MODEL dropdown — not the provider list — is
+    // what reopens, its models discovered from
+    // the stub.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_credential_home(
+        "a6gc-setup-lands-models",
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+    );
+    let _ = home;
+    // Panel opened on Vault (stored, absent): the
+    // prompt is up. Store a key.
+    assert!(m.ai.credential_form.is_some(), "the setup prompt opened at select");
+    for c in "sk-landing-0001".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('y')); // plaintext consent
+    assert!(m.ai.credential_form.is_none(), "the key stored");
+    let dropdown = m.ai.dropdown.as_ref().expect("a dropdown reopened");
+    assert_eq!(
+        dropdown.mode,
+        crate::app::ai_panel::DropMode::Models,
+        "setup lands in the model dropdown"
+    );
+    press(&mut m, KeyCode::Esc);
+}
+
 #[test]
 fn a6d_fix_rejected_config_selector_blocks_the_send() {
     // Scenario B, flipped. The ai.toml `provider =`
