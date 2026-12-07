@@ -152,6 +152,61 @@ Jojo's Windows acceptance run. Delivered as
   in this VM's real `~/.config/gev/` during test runs — the lock's
   designed first-use behavior; no real config content was touched.
 
+## Follow-up: Jojo's Windows verification of `3b15299` FAILED — corrected
+
+Jojo's Windows run at the staged tip: 726 passed, 6 failed (Hana's
+hosted Windows/macOS/Linux CI passed). His inspection identified
+the causes; the corrections are commits `7b5f54e` and `bd20729`:
+
+1. Credential fixtures (Windows ACL): `a6g_credential_home`
+   (app tests) and `a6g_store_dir` (manage tests) secured their
+   directories only under `cfg(unix)`; on Windows the directories
+   inherited %TEMP% ACLs the file store's posture rule refuses
+   (the E1 finding, recurring in the new fixtures). Both now route
+   through the E4 mechanism,
+   `gevcard::test_support::apply_controlled_directory_descriptor`,
+   on every platform. The remaining A6g fixtures were audited:
+   every other A6g credential test reaches the file store through
+   one of these two helpers; no other fixture creates a
+   file-store directory. Production ACL enforcement is untouched.
+2. Setup-outcome assertions: the credential deletion tests'
+   fixture setups unwrapped only the outer Result; a refused
+   setup (Ok(Refused)) went unnoticed until later assertions
+   failed. All four setup sites (two manage, two panel) now
+   assert the inner `SetupOutcome::Complete`.
+3. Connection test: `a6g_connection_test_discloses_then_reports_both_steps`
+   relied on port 9 refusing immediately (~2s poll) — not true on
+   Windows. It now runs against the suite's local stub answering
+   both steps with a deterministic HTTP 500; the billing
+   disclosure and separate-outcome assertions are preserved, and
+   the completion wait stays bounded.
+4. Shadowed-definition confirmation (Jojo's requirement): a new
+   pin covers both shadow shapes. The STATE shape already
+   protected the credential; the FILE shape did NOT — the
+   parser's first-wins dedup keeps shadowed file entries out of
+   the effective list the deletion scan read, so deletion
+   proceeded and would have left the shadowed twin dangling on
+   promotion. Fixed in production code: the parser's entry
+   interpretation is extracted into one shared function, and
+   `AiProviders::all_definitions_from_toml_str` exposes the
+   un-deduped definitions view (same interpretation; unusable and
+   auth-rejected entries excluded); the deletion scan reads both
+   views. The effective parse's observable behavior is unchanged
+   (the full parser pin set passes unmodified). Adjacent
+   observation, NOT fixed here (Jojo to direct): the removal
+   path's credential-fate report scans the same deduped list, so
+   a credential referenced only by a shadowed file twin would be
+   reported Orphaned by a removal — advisory only (removals never
+   delete; the deletion boundary itself now refuses), but the
+   report can be made exact with the same view.
+- Ether's verification of the corrected revision (first-hand):
+  root 259/259; tui lib 737 (735 + 2 new pins), bin 7,
+  integration 29; zero failures; PTY smokes 21/21 PASS.
+  Expected Windows counts: lib 734, total 770. The corrected
+  revision is staged on `windows-w5-verify` for Jojo's Windows
+  re-verification, after which he performs the manual editor
+  verification before accepting A6g.
+
 ## Exact next action
 
 Coordinator implements A6g in functional steps on the refactor line,
