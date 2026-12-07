@@ -23,7 +23,10 @@ audit under a restart-resilient workflow (see "Workflow rules" below).
   `.github/workflows/test.yml` changes (commits `46aae92`, `6efb0ae`) and
   this VM's token lacks the `workflow` scope. The WIP branch's tree is
   verified identical to the refactor line's tree at the corresponding
-  checkpoint.
+  checkpoint EXCEPT `.github/workflows/test.yml`: the refactor line
+  carries the W4 `tui-test` job (from `6efb0ae`) that the verify base
+  does not have — that difference is deliberate, and it is what makes
+  the WIP branch pushable from this VM.
 - `windows-w5-verify` is RESERVED for reviewed checkpoints only. Nothing
   from the A6f-2 draft goes there until Jojo's review.
 - Known-good programme checkpoint: tag `checkpoint/post-w6-known-good`.
