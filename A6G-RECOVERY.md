@@ -246,3 +246,132 @@ Coordinator implements A6g in functional steps on the refactor line,
 committing per step (the state-renderer correction as its own
 independent step); Ether verifies each step first-hand, cherry-picks
 to `wip/a6g-checkpoint`, pushes, and updates this document.
+
+## Completion: manual acceptance FAILED at b28d5f2 — the authentication interface, completed (2026-12-07)
+
+Jojo's manual editor verification at `b28d5f2` (automated tests all
+passing) exposed an incomplete workflow: the add/edit form could only
+create Env/None providers (auth derived from `api_key_env`, credential
+always empty), so Ctrl+K — gated on `auth == Stored &&
+!credential.is_empty()` — refused for DeepSeek, and stored auth
+required hand-editing `ai.toml`. Investigation (code, first-hand):
+the OpenRouter row showing credential `moyu-main` originates in
+Jojo's persisted definition itself — parse/merge and
+`dropdown_target_provider`/`ai_open_credential_form` map 1:1 per
+provider, no cross-provider leak exists in code — and that
+credential's Moyu-origin binding correctly refused transmission to
+OpenRouter's endpoint. No credential was sent to an unintended
+endpoint.
+
+Jojo approved the completion proposal WITH CHANGES (brief:
+`~/workspace/rrg-a6g-completion-brief.md`, its overriding section
+governs): provider-driven credential prompt (not Ctrl+K), Stored the
+default with internally generated ids, no billable step in setup,
+failure classes distinct, presets = OpenRouter + Custom ONLY (Jojo,
+2026-12-07: no DeepSeek preset, no Moyu preset — every other provider
+is a Custom setup with a user-supplied endpoint). A6h NOT begun.
+
+### What landed (commits on `windows-w5-verify` + `wip/a6g-checkpoint`)
+
+- `620fd36` (core):
+  - `manage::generate_credential_id` — the one new manage-side
+    function: slug of the provider name + `-main`, collision-checked
+    against the un-deduped `all_definitions_from_toml_str` view plus
+    state fallbacks, then `-2`, `-3`, … The id is internal: never a
+    form field, never user-managed.
+  - Provider form restructured: Preset (OpenRouter / Custom) → Name
+    → Base URL → Auth (default Stored; Env reveals the env-name row;
+    None shows neither) → Model. Add/edit confirm pass the CHOSEN
+    method (plus the generated id for Stored) to
+    `manage::add_provider` / `manage::edit_provider` — no derivation
+    from the env field, no silent migration in either direction
+    (switching away from Stored clears the reference in the
+    definition and deletes nothing from the store).
+  - Provider-driven prompt: `ai_maybe_prompt_credential` runs when a
+    provider is selected (dropdown switch, add-form landing,
+    edit-form landing/conversion, panel open). Only a genuinely
+    ABSENT stored credential opens the masked key entry
+    automatically. StoreUnavailable/Denied/Cancelled/Integrity,
+    OriginMismatch and InsecureDestination each report as themselves
+    and never prompt. An Env provider whose variable is missing is
+    offered conversion to Stored (notice + the Ctrl+K path opens the
+    edit form with Stored preselected — an explicit choice). None
+    never prompts.
+  - On successful storage, model discovery runs automatically
+    (`ai_fetch_models` — the `/models` fetch only; no chat request,
+    no `test_connection`), the stale cache entry is dropped first,
+    and in setup flow the switcher reopens on the discovered models.
+    Discovery failure leaves the current-model row and the form's
+    Model field as the manual path. Cancelling the prompt (Esc)
+    leaves the provider configured but unauthenticated with a
+    truthful notice; re-selection reopens it.
+  - Key replacement/deletion live in the EDIT form (Replace-key /
+    Delete-key rows, Tab-reached; Enter on Model always confirms).
+    Deletion shares `ai_delete_credential` with the credential
+    form's Ctrl+D — one implementation over
+    `manage::delete_stored_credential`. Ctrl+K remains only as an
+    optional shortcut (stored) / conversion entry (Env/None).
+  - Reused unchanged: `setup_credential`, `delete_stored_credential`,
+    `test_connection` (still optional, still two-step disclosed),
+    gevcard consent (Withheld first; only the prompt's `y` retries
+    Approved), origin binding, the advisory lock, partial-success
+    notices. No new dependencies.
+- `f028e56` (tests): nine new panel pins (`a6gc_*`) — add-form
+  Stored default + generated id, id collision suffix, selection
+  prompt + cancel/re-prompt, storage→discovery with NO chat request
+  (stub-verified: transcript holds notices only, session history
+  empty), store-unavailable and origin-mismatch report their class
+  and never prompt, Env-missing conversion offer + Ctrl+K conversion
+  landing, None never prompts, edit-form replace/delete key rows.
+  One new manage pin for id generation (slug, shadowed-twin and
+  state-fallback collisions). Two characterization tests updated for
+  the completion's added open-time notices (the Env conversion
+  offer; the store-class report) — their original pins (setup-notice
+  wording, send refusals) stand, shifted by one notice. The legacy
+  form helper and the duplicate-name test were re-driven for the
+  Preset-first form.
+
+### Verification (Ether, first-hand, Linux, 2026-12-07)
+
+- Root: 259/259 (lib 195, bin 0, cli 46, extraction_comments 9,
+  extraction_stats 3, + 4 + 2 across the remaining targets).
+- Tui (cargo test --all-targets): lib 747/747 (737 at b28d5f2 + 10
+  new: 9 panel `a6gc_*` + 1 manage generation pin), bin 7/7,
+  integration 29/29 (ai_client 6, ai_real_provider 2, ai_session 5,
+  ai_stored 3, golden 2, highlight 9, state_cli 2). Zero failures.
+  Expected Windows lib count: 744 (747 − the 3 Linux-only lib tests
+  the b28d5f2 delta of 737→734 implies); expected Windows total 780.
+- PTY smokes (run against this stage's release binary; the harness
+  copies in `/tmp/a6gc-smokes` differ from
+  `~/workspace/rrg-tui-screenshots` only in the binary path): 20/21
+  fully pass — AI smoke 66/66 (its switcher section was re-driven
+  for the new Preset-first form, in the canonical
+  `~/workspace/rrg-tui-screenshots/pty_ai_smoke.py` as well), arrow
+  13/13, chrome 15/15, clip-marker 13/13, comments-view 24/24,
+  create 25/25, edit-clipboard 15/15, edit-live 11/11, edit-mouse
+  19/19, edit-renumber 13/13, edit-select 23/23, edit-word 23/23,
+  edit-wrap 19/19, fallback 20/20, find 28/28, header-colour 14/14,
+  state-persistence 13/13, theme-switcher 20/20, truthful-compact
+  19/19. The comments smoke passes 7/8 against a RECONSTRUCTED
+  `/tmp/tui-comments/sample.rs` (the original fixture was not on
+  this VM): the one failure is its exact start-line-gutter string
+  for the struct row — a fixture-shape mismatch in a
+  display-defaults smoke this stage does not touch, recorded here
+  rather than rounded up.
+- Secret hygiene: every key string in the new tests/docs is an
+  obvious fixture (`sk-…-0001` style) against loopback stubs or dead
+  loopback ports; no real credential appears in any log, fixture or
+  document produced in this stage. The discovery pin's key goes only
+  to a 127.0.0.1 stub in the test process.
+
+### What remains
+
+Jojo's Windows verification (test suite) and his manual acceptance
+per the rewritten `A6G-MANUAL-VERIFICATION.md` — clean config, two
+providers (OpenRouter preset + one Custom) with separate credentials,
+automatic prompts, model selection, switching, persistence across
+quitting gev AND the terminal, with no TOML editing, no environment
+variables and no Ctrl+K. The orphan-report patch
+(`~/workspace/rrg-a6g-orphan-report-fix.patch`) remains prepared,
+verified and UNAPPLIED — Jojo's call, independent of this stage.
+**A6h NOT begun.**
