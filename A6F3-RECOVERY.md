@@ -192,10 +192,27 @@ management lock:
   (typed failure, no fallback write, nothing in state) is unchanged
   and still asserted; the test's comment records the flip.
 
+- Step (b) DONE: `ai_engine/spanwrite.rs` — the A6f-1 probe ported
+  to production (scanner, parser mirror with self-check,
+  modeled post-states, round-trip-verified verdicts), with the
+  ambiguous-comment amendment implemented in the scan (a comment
+  block abutting content above it is preserved; blank/header/BOF
+  above the block keeps it attached) and the selector operations
+  (`span_rewrite_selector` — value-token-only replacement, trailing
+  comment survives; `span_clear_selector` — line deletion under
+  the seam rule). The probe's own corpus tests in `client` are
+  untouched (A6f-1's record); the production suite duplicates the
+  corpus against the real writer: 16/16 targeted tests pass,
+  including the amended edge cell (the probe's mechanical-rule
+  expectation deliberately NOT carried over, per safeguard 4).
+
 ## Exact next action
 
-Step (b): the span writer core — a new `ai_engine/spanwrite.rs`
-(the A6f-1 probe ported to production, with the ambiguous-comment
-amendment: a comment block whose attachment is uncertain is
-preserved, not removed), its corpus pin suite, and the selector
-line read/rewrite/clear operations requirement 3 builds on.
+Step (c): adopt the writer in `edit_provider` for the ai.toml
+home — replace `EditDefinition::ReportAndPoint` with landed /
+already-applied / `Unmanaged` outcomes, run the span transaction
+via `persist::transact_verified`, and implement selector
+migration on rename (rides the definition transaction for a
+file-home rename; a selection-phase transaction for a state-home
+rename), reported in the selection half with
+`EditFacts.selector_migrated`.

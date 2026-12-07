@@ -104,6 +104,17 @@
 //! write the state file as well as this
 //! engine's config, and this boundary does not
 //! reach back into the crate.
+//! A6f-3 adds the span writer (`spanwrite`):
+//! the production form of the A6f-1 probe —
+//! span-scoped edits and removals of individual
+//! `[[providers]]` entries in `ai.toml`, plus
+//! the top-level selector line — which the
+//! management layer composes into full
+//! edit/remove operations for file-defined
+//! providers. The writer proves every span
+//! against the real parser before touching it
+//! and refuses (as `Unmanaged`) what it cannot
+//! prove; it writes nothing itself.
 
 pub mod ailog;
 pub mod client;
@@ -113,3 +124,4 @@ pub mod paths;
 pub mod persist;
 pub mod retrieval;
 pub mod session;
+pub mod spanwrite;

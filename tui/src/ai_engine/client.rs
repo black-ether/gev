@@ -1128,8 +1128,10 @@ pub enum AppendAttempt {
 }
 
 /// Escape a string as a TOML basic string (the subset
-/// the appended entry needs).
-fn toml_basic_string(value: &str) -> String {
+/// the appended entry needs). Shared with the span
+/// writer (A6f-3), which writes field lines under the
+/// same discipline.
+pub(super) fn toml_basic_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {
