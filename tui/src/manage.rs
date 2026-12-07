@@ -2634,21 +2634,57 @@ mod tests {
         }
     }
 
+    /// What a `GEV_MANAGE_CHILD` marker means for
+    /// the test asking: not a child at all, or a
+    /// child with this role. A marker that is
+    /// present but malformed, or that names a
+    /// different test, is a hard failure — never a
+    /// fall-through to parent behavior. (The
+    /// fall-through is what let misrecognized
+    /// children spawn children of their own,
+    /// recursively, in the original draft.)
+    enum ChildSpec {
+        NotAChild,
+        Child(String),
+    }
+
+    fn child_spec_for(spec: Option<&str>, test: &str) -> ChildSpec {
+        let Some(spec) = spec else {
+            return ChildSpec::NotAChild;
+        };
+        let Some((want_test, role)) = spec.rsplit_once(':') else {
+            panic!(
+                "{CHILD_ENV} is set but malformed: expected \
+                 '<test-path>:<role>', got {spec:?}"
+            );
+        };
+        if role != "a" && role != "b" {
+            panic!(
+                "{CHILD_ENV} is set but malformed: role must be \
+                 'a' or 'b', got {role:?}"
+            );
+        }
+        if want_test != test {
+            panic!(
+                "{CHILD_ENV} names {want_test:?} but this test is \
+                 {test:?}; refusing to fall through to parent behavior"
+            );
+        }
+        ChildSpec::Child(role.to_string())
+    }
+
     /// The child branch: when this process was
     /// spawned as a race child for `test`,
     /// perform the role, record its outcome tag,
     /// and report `true` (the calling test then
     /// returns, passing trivially).
     fn child_main(test: &str) -> bool {
-        let Ok(spec) = std::env::var(CHILD_ENV) else {
+        let ChildSpec::Child(role) =
+            child_spec_for(std::env::var(CHILD_ENV).ok().as_deref(), test)
+        else {
             return false;
         };
-        let Some((want_test, role)) = spec.rsplit_once(':') else {
-            return false;
-        };
-        if want_test != test {
-            return false;
-        }
+        let role = role.as_str();
         let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).unwrap());
         let ai = dir.join("ai.toml");
         let state_path = dir.join("state.toml");
@@ -2735,6 +2771,43 @@ mod tests {
         wait_child(a, dir, "a");
         wait_child(b, dir, "b");
         (outcome_of(dir, "a"), outcome_of(dir, "b"))
+    }
+
+    #[test]
+    fn a6f2_child_spec_absent_marker_is_not_a_child() {
+        assert!(matches!(
+            child_spec_for(None, RACE_ADD_FILE),
+            ChildSpec::NotAChild
+        ));
+    }
+
+    #[test]
+    fn a6f2_child_spec_matching_marker_yields_the_role() {
+        let spec = format!("{RACE_ADD_FILE}:b");
+        assert!(matches!(
+            child_spec_for(Some(&spec), RACE_ADD_FILE),
+            ChildSpec::Child(ref role) if role == "b"
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "malformed")]
+    fn a6f2_child_spec_without_a_role_is_a_hard_failure() {
+        let _ = child_spec_for(Some(RACE_ADD_FILE), RACE_ADD_FILE);
+    }
+
+    #[test]
+    #[should_panic(expected = "malformed")]
+    fn a6f2_child_spec_with_an_unknown_role_is_a_hard_failure() {
+        let spec = format!("{RACE_ADD_FILE}:c");
+        let _ = child_spec_for(Some(&spec), RACE_ADD_FILE);
+    }
+
+    #[test]
+    #[should_panic(expected = "refusing to fall through to parent behavior")]
+    fn a6f2_child_spec_naming_another_test_is_a_hard_failure() {
+        let spec = format!("{RACE_ADD_STATE}:a");
+        let _ = child_spec_for(Some(&spec), RACE_ADD_FILE);
     }
 
     #[test]
