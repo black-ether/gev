@@ -306,6 +306,12 @@ pub enum StateOp {
         provider: String,
         model: String,
     },
+    /// Drop one provider's remembered model override
+    /// (A6f-2: the selection cleanup a provider
+    /// removal performs, and the source half of a
+    /// rename's override migration). Dropping an
+    /// override that does not exist is a no-op.
+    RemoveAiModel { provider: String },
     /// Replace the panel-added provider list (the
     /// `[[ai_providers]]` fallback definitions).
     SetAiProviders(Vec<AddedProvider>),
@@ -319,6 +325,9 @@ impl StateOp {
             StateOp::SetComments(value) => state.comments = Some(*value),
             StateOp::SetAiProvider(provider) => state.ai.provider = provider.clone(),
             StateOp::SetAiModel { provider, model } => state.ai.set_model(provider, model),
+            StateOp::RemoveAiModel { provider } => {
+                state.ai.models.retain(|(name, _)| name != provider)
+            }
             StateOp::SetAiProviders(providers) => state.ai.providers = providers.clone(),
         }
     }
@@ -419,13 +428,34 @@ impl std::error::Error for StateError {
     }
 }
 
-/// The transform's private abort: the only
-/// refusal a state transform raises is the
-/// failed backup (everything else either
-/// proceeds or is a mechanism error).
+/// The transform's private abort channel: the
+/// failed backup (the mechanism's own refusal)
+/// plus, for a computed transaction, the
+/// caller's refusal — kept as two variants so
+/// the caller's reason is never mistaken for a
+/// mechanism failure.
 #[derive(Debug)]
-enum StateAbort {
+enum StateAbort<E> {
     BackupFailed(io::Error),
+    Caller(E),
+}
+
+/// Why a computed state transaction
+/// ([`transact_state_with`]) did not commit:
+/// the caller's own refusal, kept distinct from
+/// a failure of the state mechanism itself.
+#[derive(Debug)]
+pub enum StateTxError<E> {
+    /// The caller's computation refused the
+    /// fresh state (a validation verdict, a
+    /// missing target). Nothing was written.
+    Aborted(E),
+    /// The state mechanism failed (lock, read,
+    /// backup, pre-commit). Nothing was written,
+    /// or — for a caller's refusal discovered
+    /// only after the fact — see the operation's
+    /// own outcome types.
+    Failed(StateError),
 }
 
 /// A parsed state file: the known state (through
@@ -652,9 +682,58 @@ pub fn transact_state(
     opts: &TransactOpts,
     ops: &[StateOp],
 ) -> Result<StateCommit, StateError> {
+    let ops = ops.to_vec();
+    let compute = move |_: &PersistedState| -> Result<(Vec<StateOp>, ()), std::convert::Infallible> {
+        Ok((ops, ()))
+    };
+    match transact_state_impl(path, opts, compute) {
+        Ok((commit, ())) => Ok(commit),
+        Err(StateTxError::Failed(e)) => Err(e),
+        Err(StateTxError::Aborted(never)) => match never {},
+    }
+}
+
+/// Run one state transaction whose ops are
+/// *computed from the freshly re-read state,
+/// inside the lock* (A6f-2): the computation
+/// receives the fresh [`PersistedState`] — the
+/// same contents the returned ops then apply
+/// to — so a caller can validate against the
+/// state as it stands at the decision point
+/// (the provider-management layer's
+/// validation-inside-the-transaction rule) and
+/// refuse with its own typed reason, which
+/// rides back as [`StateTxError::Aborted`]
+/// with nothing written. Everything else —
+/// malformed-content recovery, unknown-key
+/// preservation, the committed-with-uncertain-
+/// durability rule — is [`transact_state`]'s
+/// machinery, shared: this is the same
+/// transaction with a computed delta, not a
+/// second writer. The computation also returns
+/// a value (facts gathered from the fresh
+/// state), which rides back beside the commit.
+pub fn transact_state_with<T, E>(
+    path: &Path,
+    opts: &TransactOpts,
+    compute: impl FnOnce(&PersistedState) -> Result<(Vec<StateOp>, T), E>,
+) -> Result<(StateCommit, T), StateTxError<E>> {
+    transact_state_impl(path, opts, compute)
+}
+
+/// The shared body of [`transact_state`] and
+/// [`transact_state_with`]: one locked
+/// transaction, the delta computed from the
+/// fresh contents.
+fn transact_state_impl<T, E>(
+    path: &Path,
+    opts: &TransactOpts,
+    compute: impl FnOnce(&PersistedState) -> Result<(Vec<StateOp>, T), E>,
+) -> Result<(StateCommit, T), StateTxError<E>> {
     #[cfg(test)]
     TRANSACT_COUNT.with(|count| count.set(count.get() + 1));
     let mut produced: Option<(PersistedState, Option<PathBuf>)> = None;
+    let mut computed: Option<T> = None;
     let result = persist::transact_bytes(path, opts, |current| {
         let (mut file, mut backup) = match current {
             None => (ParsedFile::default(), None),
@@ -674,8 +753,10 @@ pub fn transact_state(
                 }
             }
         };
+        let (ops, value) = compute(&file.state).map_err(StateAbort::Caller)?;
+        computed = Some(value);
         let mut state = std::mem::take(&mut file.state);
-        for op in ops {
+        for op in &ops {
             op.apply(&mut state);
         }
         let text = render(&state, &file);
@@ -696,17 +777,34 @@ pub fn transact_state(
         }
     };
     match result {
-        Ok(outcome) => Ok(committed(outcome, false)),
+        Ok(outcome) => Ok((
+            committed(outcome, false),
+            computed.expect("a committed transaction ran its computation"),
+        )),
         // The replace committed; only the
         // durability confirmation failed. The
         // produced state IS the file: report it
         // as committed, flagged (amendment 5).
-        Err(PersistError::PostCommitDurability(_)) => Ok(committed(TransactOutcome::Written, true)),
-        Err(PersistError::Aborted(StateAbort::BackupFailed(e))) => Err(StateError::BackupFailed(e)),
-        Err(PersistError::LockUnavailable(e)) => Err(StateError::LockUnavailable(e)),
-        Err(PersistError::LockContended) => Err(StateError::LockContended),
-        Err(PersistError::ReadFailed(e)) => Err(StateError::ReadFailed(e)),
-        Err(PersistError::PreCommit(e)) => Err(StateError::PreCommit(e)),
+        Err(PersistError::PostCommitDurability(_)) => Ok((
+            committed(TransactOutcome::Written, true),
+            computed.expect("a committed transaction ran its computation"),
+        )),
+        Err(PersistError::Aborted(StateAbort::BackupFailed(e))) => {
+            Err(StateTxError::Failed(StateError::BackupFailed(e)))
+        }
+        Err(PersistError::Aborted(StateAbort::Caller(e))) => Err(StateTxError::Aborted(e)),
+        Err(PersistError::LockUnavailable(e)) => {
+            Err(StateTxError::Failed(StateError::LockUnavailable(e)))
+        }
+        Err(PersistError::LockContended) => {
+            Err(StateTxError::Failed(StateError::LockContended))
+        }
+        Err(PersistError::ReadFailed(e)) => {
+            Err(StateTxError::Failed(StateError::ReadFailed(e)))
+        }
+        Err(PersistError::PreCommit(e)) => {
+            Err(StateTxError::Failed(StateError::PreCommit(e)))
+        }
         Err(PersistError::MalformedContent) => {
             unreachable!("the byte form imposes no UTF-8 condition")
         }

@@ -21,6 +21,7 @@ pub mod fallback;
 pub mod find;
 pub mod help;
 pub mod highlight;
+pub mod manage;
 pub mod model;
 pub mod outline;
 pub mod rawfile;

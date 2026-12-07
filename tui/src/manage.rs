@@ -1,0 +1,2851 @@
+//! Provider management (A6f-2): the operations a
+//! host performs on provider *definitions* — add,
+//! edit, remove, rename — as opposed to the
+//! per-send resolution the engine performs over
+//! them. This layer is shared by every host (the
+//! editor's panel adopts it in A6g; a standalone
+//! host in A6h) the way the A6b extraction made
+//! resolution shared: one implementation of the
+//! rules, hosts differ only in presentation.
+//!
+//! It lives at crate level, outside `ai_engine`,
+//! for one structural reason: a definition lives
+//! in one of two homes — `ai.toml` (the engine's
+//! config file) or the `state.toml` fallback list
+//! (the state layer's file) — and an operation
+//! must be able to write either, while
+//! `ai_engine` may not reach back into the crate
+//! (the boundary rule: no `crate::` references
+//! inside `ai_engine/`). The composition point
+//! is here.
+//!
+//! The rules this layer owns (the A6f brief and
+//! the ratified A6f-1 decisions):
+//!
+//! - **Validation lives here, inside the
+//!   transaction.** Duplicate-name validation is
+//!   evaluated against fresh bytes inside the
+//!   write's own lock, against the *effective*
+//!   list — both homes — read at the decision
+//!   point. Names conflict case-insensitively
+//!   (OD-1 = I-3: the merge itself stays
+//!   case-sensitive; management is stricter than
+//!   the merge, never looser). The low-level
+//!   append keeps its characterized
+//!   no-name-check behavior; the management add
+//!   composes it with this validation in one
+//!   gate closure.
+//! - **Strict posture for definitions.** Every
+//!   definition write uses the strict (2-second)
+//!   deadline; a persistence failure is a typed
+//!   failure outcome, never folded into a
+//!   success-shaped one and never silently
+//!   converted into a fallback write. Selection
+//!   writes (the active-provider pick, model
+//!   overrides) are the preference class, and
+//!   their half of an outcome is reported
+//!   distinctly from the definition half —
+//!   including when it is still pending.
+//! - **Removal discloses.** A removal's outcome
+//!   names what becomes effective under the
+//!   removed provider's name — a promoted
+//!   shadowed definition (with its endpoint), or
+//!   the restored built-in default — and reports
+//!   the removed credential reference's fate
+//!   (still referenced / orphaned) without ever
+//!   deleting the credential itself (D7).
+//! - **Auth discipline (A6d).** Auth edits are
+//!   interpreted by `interpret_auth` inside the
+//!   transaction; no edit silently changes a
+//!   provider's method, `stored` requires a
+//!   non-empty credential reference, and a
+//!   `base_url` change on a stored provider is
+//!   reported as the origin-rebinding fact it
+//!   is (A6f does not re-bind).
+//! - **No secrets.** No operation takes a secret
+//!   value as an argument, and no outcome or
+//!   structure here carries one — credential
+//!   *references* only.
+//!
+//! Stage shape (A6f-2): `add_provider` covers
+//! both homes; `edit_provider` /
+//! `remove_provider` are full for the state
+//! home and report-and-point for the `ai.toml`
+//! home (the span writer that makes file-defined
+//! providers editable is A6f-3, OD-2/OD-6).
+//! Rename is the `new_name` field of an edit,
+//! with the pick/override migration the brief
+//! mandates (OD-3).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::ai_engine::client::{
+    self, AiProviders, AppendFailure, AuthMethod, CredentialError, CredentialStore, Provider,
+};
+use crate::ai_engine::persist::{self, PersistError, TransactOpts};
+use crate::state::{self, AddedProvider, StateError, StateOp, StateTxError};
+
+/// The strict deadline for definition writes:
+/// the persistence classes' management deadline
+/// (the append's and the panel's strict writes
+/// use the same 2 seconds).
+const STRICT_DEADLINE: Duration = Duration::from_secs(2);
+/// The preference-class deadline for a selection
+/// write that rides separately from its
+/// definition write (the panel's pick writes use
+/// the same 100 ms: a pick that cannot land at
+/// once is pending, not failed).
+const PREF_DEADLINE: Duration = Duration::from_millis(100);
+
+/// Which file holds a provider definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    /// `ai.toml`, the engine's config file.
+    AiToml,
+    /// The `state.toml` fallback list.
+    State,
+}
+
+impl std::fmt::Display for Home {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Home::AiToml => write!(f, "ai.toml"),
+            Home::State => write!(f, "state.toml"),
+        }
+    }
+}
+
+/// A management validation refusal: the
+/// operation was understood and refused on the
+/// definition's merits, before (or inside) its
+/// transaction. Distinct from a persistence
+/// failure ([`ManageFailure`]) — nothing about
+/// the store is broken; the request itself is
+/// not admissible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationFailure {
+    /// The provider name is empty (after
+    /// trimming).
+    EmptyName,
+    /// The endpoint is empty (after trimming).
+    EmptyBaseUrl,
+    /// The `stored` method requires a non-empty
+    /// credential reference.
+    StoredWithoutCredential,
+    /// An explicit `auth` value `interpret_auth`
+    /// rejects; the reason is its own wording.
+    InvalidAuth(String),
+    /// A provider with this name (compared
+    /// case-insensitively) already exists in the
+    /// effective list; `existing_home` says
+    /// which home holds the conflicting
+    /// definition.
+    DuplicateName {
+        name: String,
+        existing_home: Home,
+    },
+}
+
+impl std::fmt::Display for ValidationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ValidationFailure::EmptyName => write!(f, "the provider name is empty"),
+            ValidationFailure::EmptyBaseUrl => write!(f, "the provider endpoint is empty"),
+            ValidationFailure::StoredWithoutCredential => {
+                write!(f, "auth = \"stored\" requires a credential reference")
+            }
+            ValidationFailure::InvalidAuth(reason) => write!(f, "{reason}"),
+            ValidationFailure::DuplicateName {
+                name,
+                existing_home,
+            } => write!(
+                f,
+                "a provider named \"{name}\" already exists (in {existing_home})"
+            ),
+        }
+    }
+}
+
+/// A persistence failure under a management
+/// operation: the write itself failed, in one
+/// of the two homes' established taxonomies.
+/// Never folded into a success-shaped outcome.
+#[derive(Debug)]
+pub enum ManageFailure {
+    Append(AppendFailure),
+    State(StateError),
+}
+
+impl std::fmt::Display for ManageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManageFailure::Append(e) => write!(f, "{e}"),
+            ManageFailure::State(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// The selection half of a management outcome:
+/// what happened to the *selection* state (the
+/// active-provider pick, the per-provider model
+/// overrides) as distinct from the definition.
+/// Reported separately whenever the two halves
+/// can diverge (§7): a landed definition with a
+/// pending pick is a different fact from a full
+/// success, and an outcome never reports an
+/// undifferentiated success for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionHalf {
+    /// The operation has no selection component
+    /// (an edit that is not a rename).
+    NotApplicable,
+    /// The selection half did not run in this
+    /// call — the definition half was refused or
+    /// failed first, or (a re-attempt's reading)
+    /// it had nothing to do.
+    NotAttempted,
+    /// The selection state landed (in the same
+    /// transaction as the definition when they
+    /// share a file; in its own preference-class
+    /// transaction otherwise).
+    Landed {
+        /// The selection write committed but its
+        /// durability confirmation failed — it
+        /// **is** the file, flagged as the
+        /// committed-with-uncertainty rule
+        /// requires.
+        durability_uncertain: bool,
+    },
+    /// The selection write did not land
+    /// (contention at the preference deadline).
+    /// It is still owed: the definition half is
+    /// in effect without it, and the host
+    /// retries or re-issues the operation (the
+    /// definition half then resolves as
+    /// already-committed and the selection half
+    /// is attempted again).
+    Pending,
+    /// The selection write failed outright; the
+    /// reason is the state layer's own wording.
+    /// The definition half stands as reported.
+    Failed(String),
+}
+
+// ---- Shared helpers ----
+
+/// The same definition in the engine's shape.
+fn provider_from_added(p: &AddedProvider) -> Provider {
+    Provider {
+        name: p.name.clone(),
+        base_url: p.base_url.clone(),
+        model: p.model.clone(),
+        api_key_env: p.api_key_env.clone(),
+        auth: p.auth,
+        credential: p.credential.clone(),
+    }
+}
+
+/// The same definition in the state file's
+/// shape.
+fn added_from_provider(p: &Provider) -> AddedProvider {
+    AddedProvider {
+        name: p.name.clone(),
+        base_url: p.base_url.clone(),
+        model: p.model.clone(),
+        api_key_env: p.api_key_env.clone(),
+        auth: p.auth,
+        credential: p.credential.clone(),
+    }
+}
+
+/// Trim a definition's fields the way both
+/// parsers do (and strip the endpoint's
+/// trailing slashes), so a definition means the
+/// same thing whichever home it lands in.
+fn normalized(provider: &Provider) -> Provider {
+    Provider {
+        name: provider.name.trim().to_string(),
+        base_url: provider
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string(),
+        model: provider.model.trim().to_string(),
+        api_key_env: provider.api_key_env.trim().to_string(),
+        auth: provider.auth,
+        credential: provider.credential.trim().to_string(),
+    }
+}
+
+/// The input-only validation of a whole new
+/// definition (the checks that do not depend on
+/// file state; the duplicate check is separate
+/// because it must run inside the transaction).
+fn validate_new(provider: &Provider) -> Option<ValidationFailure> {
+    if provider.name.is_empty() {
+        return Some(ValidationFailure::EmptyName);
+    }
+    if provider.base_url.is_empty() {
+        return Some(ValidationFailure::EmptyBaseUrl);
+    }
+    if provider.auth == AuthMethod::Stored && provider.credential.is_empty() {
+        return Some(ValidationFailure::StoredWithoutCredential);
+    }
+    None
+}
+
+/// Does `name` conflict (case-insensitively,
+/// OD-1) with a definition in either home's raw
+/// list? The lists are the homes' *own*
+/// definitions, not the merged effective list:
+/// a shadowed definition still owns its name —
+/// the merge hides it, but a second definition
+/// under its name would be a duplicate the
+/// operation must not create. `exclude_idx`
+/// exempts the state entry being edited (by its
+/// position in the fresh list); a file entry is
+/// never the target of an A6f-2 edit, so the
+/// file list needs no exemption.
+fn name_conflict(
+    file_list: &[Provider],
+    fallbacks: &[AddedProvider],
+    name: &str,
+    exclude_idx: Option<usize>,
+) -> Option<Home> {
+    if file_list
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(name))
+    {
+        return Some(Home::AiToml);
+    }
+    if fallbacks.iter().enumerate().any(|(i, p)| {
+        Some(i) != exclude_idx && p.name.eq_ignore_ascii_case(name)
+    }) {
+        return Some(Home::State);
+    }
+    None
+}
+
+/// The effective provider list for a pair of
+/// homes read fresh: the file's set merged with
+/// the state fallbacks under the one merge
+/// implementation.
+fn effective_list(file: &AiProviders, fallbacks: &[AddedProvider]) -> Vec<Provider> {
+    let fb: Vec<Provider> = fallbacks.iter().map(provider_from_added).collect();
+    file.merged_with_fallbacks(&fb).list
+}
+
+/// Run the separate preference-class selection
+/// transaction (the pick write an `ai.toml`-home
+/// operation owes after its definition lands)
+/// and report its half.
+fn activate(state_path: &Path, name: &str) -> (SelectionHalf, Option<PathBuf>) {
+    let opts = TransactOpts::new(PREF_DEADLINE);
+    let op = StateOp::SetAiProvider(Some(name.to_string()));
+    match state::transact_state(state_path, &opts, &[op]) {
+        Ok(commit) => (
+            SelectionHalf::Landed {
+                durability_uncertain: commit.durability_uncertain,
+            },
+            commit.backup,
+        ),
+        Err(StateError::LockContended) => (SelectionHalf::Pending, None),
+        Err(e) => (SelectionHalf::Failed(e.to_string()), None),
+    }
+}
+
+// ---- add_provider ----
+
+/// The definition half of an [`add_provider`]
+/// outcome.
+#[derive(Debug)]
+pub enum AddDefinition {
+    /// Appended to `ai.toml` as a new
+    /// `[[providers]]` entry (the gate's rules
+    /// decided eligibility; every original byte
+    /// preserved).
+    Appended {
+        durability_uncertain: bool,
+    },
+    /// Stored in the `state.toml` fallback list
+    /// (the append gate found `ai.toml`
+    /// ineligible — the established fallback
+    /// decision, now with its validation inside
+    /// the state transaction).
+    StoredInState {
+        durability_uncertain: bool,
+    },
+    /// The definition was already in effect
+    /// exactly as given (a re-attempt after a
+    /// committed-but-unconfirmed write, resolved
+    /// by exact comparison): nothing was written
+    /// again.
+    AlreadyCommitted,
+    /// Validation refused the definition.
+    Rejected(ValidationFailure),
+    /// The write itself failed.
+    Failed(ManageFailure),
+}
+
+/// The outcome of [`add_provider`]: the
+/// definition half and the selection half (the
+/// activation of the new provider) reported
+/// distinctly.
+#[derive(Debug)]
+pub struct AddOutcome {
+    pub definition: AddDefinition,
+    pub selection: SelectionHalf,
+    /// A malformed state file was found during
+    /// the operation and backed up to this path
+    /// before the write proceeded from empty
+    /// (the state layer's recovery, disclosed —
+    /// see `state::transact_state`).
+    pub state_backup: Option<PathBuf>,
+}
+
+/// The management gate's verdicts: the append
+/// gate's two, plus the management duplicate
+/// refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MgmtGate {
+    Ineligible,
+    AlreadyPresent,
+    Duplicate(Home),
+}
+
+/// The management append attempt: the low-level
+/// append composed with management validation,
+/// in one gate closure over the fresh bytes.
+/// The low-level gate runs unchanged (its
+/// verdicts pass through); the duplicate
+/// validation runs only over the block it
+/// produced, against the effective list — the
+/// file's fresh providers plus the state
+/// fallbacks read at the same decision point.
+/// A validation refusal discards the block:
+/// nothing is written.
+fn management_append(
+    ai_path: &Path,
+    state_path: &Path,
+    provider: &Provider,
+) -> MgmtAppend {
+    let inner = client::append_gate(provider);
+    let state_path = state_path.to_path_buf();
+    let name = provider.name.clone();
+    let gate = move |current: Option<&str>| -> Result<String, MgmtGate> {
+        let text = current;
+        match inner(current) {
+            Ok(block) => {
+                let file = AiProviders::from_toml_str(text.unwrap_or_default());
+                let fallbacks = state::load_from_path(&state_path).ai.providers;
+                if let Some(home) = name_conflict(&file.list, &fallbacks, &name, None) {
+                    return Err(MgmtGate::Duplicate(home));
+                }
+                Ok(block)
+            }
+            Err(client::AppendGate::Ineligible) => Err(MgmtGate::Ineligible),
+            Err(client::AppendGate::AlreadyPresent) => Err(MgmtGate::AlreadyPresent),
+        }
+    };
+    let opts = TransactOpts::new(STRICT_DEADLINE);
+    let result = persist::append_locked(ai_path, &opts, gate);
+    match result {
+        Ok(persist::AppendOutcome::Appended) => MgmtAppend::Appended {
+            durability_uncertain: false,
+        },
+        Ok(persist::AppendOutcome::Refused(MgmtGate::Ineligible)) => MgmtAppend::Ineligible,
+        Ok(persist::AppendOutcome::Refused(MgmtGate::AlreadyPresent)) => {
+            MgmtAppend::AlreadyCommitted
+        }
+        Ok(persist::AppendOutcome::Refused(MgmtGate::Duplicate(home))) => {
+            MgmtAppend::Duplicate(home)
+        }
+        // The replace committed — the entry IS in
+        // the file; only the durability
+        // confirmation failed (amendment 5).
+        Err(PersistError::PostCommitDurability(_)) => MgmtAppend::Appended {
+            durability_uncertain: true,
+        },
+        // Non-UTF-8 contents are a property of
+        // the file's contents, like unparseable
+        // TOML: the gate's family, not an I/O
+        // failure (the low-level append's own
+        // mapping).
+        Err(PersistError::MalformedContent) => MgmtAppend::Ineligible,
+        Err(PersistError::LockUnavailable(e)) => {
+            MgmtAppend::Failed(AppendFailure::LockUnavailable(e))
+        }
+        Err(PersistError::LockContended) => {
+            MgmtAppend::Failed(AppendFailure::LockContended)
+        }
+        Err(PersistError::ReadFailed(e)) => {
+            MgmtAppend::Failed(AppendFailure::ReadFailed(e))
+        }
+        Err(PersistError::PreCommit(e)) => MgmtAppend::Failed(AppendFailure::PreCommit(e)),
+        Err(PersistError::Aborted(never)) => match never {},
+    }
+}
+
+/// The management append attempt's outcomes,
+/// before activation is considered.
+enum MgmtAppend {
+    Appended { durability_uncertain: bool },
+    AlreadyCommitted,
+    Ineligible,
+    Duplicate(Home),
+    Failed(AppendFailure),
+}
+
+/// A refusal raised inside a state transaction
+/// by a management computation.
+#[derive(Debug)]
+enum StateRefusal {
+    Duplicate(Home),
+    NotFound,
+    Validation(ValidationFailure),
+}
+
+/// Add a provider definition, and activate it
+/// (the pick names it) once its definition has
+/// landed.
+///
+/// The definition goes to `ai.toml` when the
+/// append gate admits it and to the `state.toml`
+/// fallback list when the gate finds the file
+/// ineligible — the established fallback
+/// decision — with management validation
+/// (duplicate names against the effective list,
+/// case-insensitive) evaluated inside whichever
+/// transaction writes, against fresh state. A
+/// persistence failure is reported as a failure
+/// and never converted into a fallback write.
+///
+/// Activation rides the definition's own
+/// transaction when the definition lands in
+/// `state.toml`, and runs as a separate
+/// preference-class transaction when it lands
+/// in `ai.toml`; either way its half is
+/// reported distinctly, and a re-attempt after
+/// an uncertain commit resolves the definition
+/// as already-committed and attempts the
+/// activation again.
+pub fn add_provider(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOutcome {
+    let provider = normalized(provider);
+    if let Some(failure) = validate_new(&provider) {
+        return AddOutcome {
+            definition: AddDefinition::Rejected(failure),
+            selection: SelectionHalf::NotAttempted,
+            state_backup: None,
+        };
+    }
+    match management_append(ai_path, state_path, &provider) {
+        MgmtAppend::Appended {
+            durability_uncertain,
+        } => {
+            let (selection, state_backup) = activate(state_path, &provider.name);
+            AddOutcome {
+                definition: AddDefinition::Appended {
+                    durability_uncertain,
+                },
+                selection,
+                state_backup,
+            }
+        }
+        MgmtAppend::AlreadyCommitted => {
+            let (selection, state_backup) = activate(state_path, &provider.name);
+            AddOutcome {
+                definition: AddDefinition::AlreadyCommitted,
+                selection,
+                state_backup,
+            }
+        }
+        MgmtAppend::Duplicate(existing_home) => AddOutcome {
+            definition: AddDefinition::Rejected(ValidationFailure::DuplicateName {
+                name: provider.name.clone(),
+                existing_home,
+            }),
+            selection: SelectionHalf::NotAttempted,
+            state_backup: None,
+        },
+        MgmtAppend::Failed(failure) => AddOutcome {
+            definition: AddDefinition::Failed(ManageFailure::Append(failure)),
+            selection: SelectionHalf::NotAttempted,
+            state_backup: None,
+        },
+        MgmtAppend::Ineligible => add_to_state(ai_path, state_path, &provider),
+    }
+}
+
+/// The state-home half of an add: the
+/// definition and its activation in one strict
+/// state transaction, validation computed from
+/// the fresh state inside the lock.
+fn add_to_state(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOutcome {
+    let candidate = added_from_provider(provider);
+    let name = provider.name.clone();
+    let opts = TransactOpts::new(STRICT_DEADLINE);
+    let result = state::transact_state_with(state_path, &opts, |fresh| {
+        if fresh.ai.providers.iter().any(|p| *p == candidate) {
+            // The exact definition is already
+            // stored: the already-committed
+            // resolution. The activation is
+            // (re-)applied — it is idempotent,
+            // and a previous attempt's pick may
+            // not have landed.
+            let ops = if fresh.ai.provider.as_deref() == Some(name.as_str()) {
+                Vec::new()
+            } else {
+                vec![StateOp::SetAiProvider(Some(name.clone()))]
+            };
+            return Ok((ops, true));
+        }
+        let file = AiProviders::load_from(ai_path);
+        if let Some(home) = name_conflict(&file.list, &fresh.ai.providers, &name, None) {
+            return Err(StateRefusal::Duplicate(home));
+        }
+        let mut list = fresh.ai.providers.clone();
+        list.push(candidate.clone());
+        Ok((
+            vec![
+                StateOp::SetAiProviders(list),
+                StateOp::SetAiProvider(Some(name.clone())),
+            ],
+            false,
+        ))
+    });
+    match result {
+        Ok((commit, already)) => AddOutcome {
+            definition: if already {
+                AddDefinition::AlreadyCommitted
+            } else {
+                AddDefinition::StoredInState {
+                    durability_uncertain: commit.durability_uncertain,
+                }
+            },
+            selection: SelectionHalf::Landed {
+                durability_uncertain: commit.durability_uncertain,
+            },
+            state_backup: commit.backup,
+        },
+        Err(StateTxError::Aborted(StateRefusal::Duplicate(existing_home))) => AddOutcome {
+            definition: AddDefinition::Rejected(ValidationFailure::DuplicateName {
+                name: provider.name.clone(),
+                existing_home,
+            }),
+            selection: SelectionHalf::NotAttempted,
+            state_backup: None,
+        },
+        Err(StateTxError::Aborted(_)) => unreachable!("the add computation refuses only duplicates"),
+        Err(StateTxError::Failed(e)) => AddOutcome {
+            definition: AddDefinition::Failed(ManageFailure::State(e)),
+            selection: SelectionHalf::NotAttempted,
+            state_backup: None,
+        },
+    }
+}
+
+// ---- edit_provider ----
+
+/// One edit to a provider definition: each
+/// field `None` leaves the definition's field
+/// unchanged. The edit applies to the whole
+/// definition — the resulting entry is computed
+/// and validated as a unit (A6d's discipline:
+/// the authentication shape is interpreted from
+/// the *resulting* fields, never patched
+/// field-by-field around a check).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderEdit {
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
+    /// The `auth` value as it would be written
+    /// in a definition file (`"env"`, `"stored"`,
+    /// `"none"`, or blank/absent for the legacy
+    /// derivation). Interpreted by
+    /// `interpret_auth` inside the transaction,
+    /// exactly as a file entry's value is — an
+    /// unrecognized value is a validation
+    /// refusal, never a silent derivation.
+    pub auth: Option<String>,
+    /// The credential reference (an identifier,
+    /// never a key value).
+    pub credential: Option<String>,
+    /// Rename the provider to this name, with
+    /// the selection migration (pick and model
+    /// overrides follow the new name) the brief
+    /// mandates (OD-3).
+    pub new_name: Option<String>,
+}
+
+/// The definition half of an [`edit_provider`]
+/// outcome.
+#[derive(Debug)]
+pub enum EditDefinition {
+    /// The edit landed in the named home.
+    Edited {
+        home: Home,
+        durability_uncertain: bool,
+    },
+    /// The definition already holds exactly the
+    /// edit's post-state (a re-attempt after a
+    /// committed-but-unconfirmed write, resolved
+    /// by parsed-state comparison): nothing was
+    /// written again.
+    AlreadyApplied { home: Home },
+    /// The definition lives in `ai.toml`, whose
+    /// edit path is the A6f-3 span writer: in
+    /// this stage the operation reports the home
+    /// and points the host at the file — it does
+    /// not edit it. Nothing was written.
+    ReportAndPoint { home: Home },
+    /// No definition with the addressed name
+    /// exists in the addressed home.
+    NotFound,
+    /// Validation refused the edit.
+    Rejected(ValidationFailure),
+    /// The write itself failed.
+    Failed(ManageFailure),
+}
+
+/// Facts an edit's outcome carries beside its
+/// halves — consequences a host must be able to
+/// show, which are not failures.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditFacts {
+    /// The edit changed the endpoint of a
+    /// `stored` provider. The stored credential
+    /// stays bound to the OLD origin (A6e-E4):
+    /// resolution will refuse with an origin
+    /// mismatch until the credential is
+    /// re-stored against the new endpoint. The
+    /// edit persists; A6f does not re-bind.
+    pub origin_rebind_required: bool,
+    /// The edit changed the credential
+    /// reference, a store was supplied, and the
+    /// store answered: whether the new reference
+    /// resolves to a stored credential. `None`
+    /// when the reference did not change, no
+    /// store was supplied, or the store could
+    /// not answer (unavailable/denied — an
+    /// unknown, not a `false`).
+    pub credential_resolves: Option<bool>,
+    /// The edited definition is shadowed by a
+    /// same-named definition in the other home:
+    /// the edit is real in its home, but the
+    /// effective provider under that name is the
+    /// other home's, unchanged.
+    pub shadowed: bool,
+}
+
+/// The outcome of [`edit_provider`].
+#[derive(Debug)]
+pub struct EditOutcome {
+    pub definition: EditDefinition,
+    /// The migration half: for a rename, what
+    /// happened to the pick and the model
+    /// overrides (they ride the definition's own
+    /// transaction in the state home, so a
+    /// landed rename reports them landed with
+    /// it). `NotApplicable` for a non-rename
+    /// edit.
+    pub selection: SelectionHalf,
+    pub facts: EditFacts,
+    /// A malformed state file was found during
+    /// the operation and backed up to this path
+    /// before the write proceeded from empty.
+    pub state_backup: Option<PathBuf>,
+}
+
+/// Resolve which home an operation addresses:
+/// the caller's explicit home when given, else
+/// the home of the effective definition under
+/// `name` (the file wins an exact-name clash),
+/// else — for a rename edit — the home of the
+/// rename's target name (a re-attempt addressed
+/// at the old name finds the landed rename
+/// there). `None` when the name is defined
+/// nowhere.
+fn target_home(
+    file: &AiProviders,
+    fallbacks: &[AddedProvider],
+    name: &str,
+    new_name: Option<&str>,
+    explicit: Option<Home>,
+) -> Option<Home> {
+    if let Some(home) = explicit {
+        return Some(home);
+    }
+    let home_of = |n: &str| {
+        if file.list.iter().any(|p| p.name == n) {
+            Some(Home::AiToml)
+        } else if fallbacks.iter().any(|p| p.name == n) {
+            Some(Home::State)
+        } else {
+            None
+        }
+    };
+    home_of(name).or_else(|| new_name.and_then(home_of))
+}
+
+/// Apply an edit to a definition and validate
+/// the result (inside the caller's transaction):
+/// the authentication shape is interpreted from
+/// the resulting fields by the one
+/// implementation, so a method change to
+/// `stored` without a credential reference and
+/// an invalid method value refuse exactly as
+/// they do at parse time.
+fn apply_edit(
+    current: &AddedProvider,
+    edit: &ProviderEdit,
+) -> Result<AddedProvider, ValidationFailure> {
+    let mut next = current.clone();
+    if let Some(value) = &edit.base_url {
+        next.base_url = value.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(value) = &edit.model {
+        next.model = value.trim().to_string();
+    }
+    if let Some(value) = &edit.api_key_env {
+        next.api_key_env = value.trim().to_string();
+    }
+    if let Some(value) = &edit.credential {
+        next.credential = value.trim().to_string();
+    }
+    if let Some(raw) = &edit.auth {
+        let (method, credential) = client::interpret_auth(
+            Some(raw),
+            &next.api_key_env,
+            Some(next.credential.as_str()),
+        )
+        .map_err(ValidationFailure::InvalidAuth)?;
+        next.auth = method;
+        next.credential = credential;
+    } else if next.auth == AuthMethod::Stored && next.credential.is_empty() {
+        // The method is unchanged, but a field
+        // edit emptied the reference `stored`
+        // stands on.
+        return Err(ValidationFailure::StoredWithoutCredential);
+    }
+    if next.base_url.is_empty() {
+        return Err(ValidationFailure::EmptyBaseUrl);
+    }
+    if let Some(new_name) = &edit.new_name {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(ValidationFailure::EmptyName);
+        }
+        next.name = trimmed.to_string();
+    }
+    Ok(next)
+}
+
+/// Whether `existing` already holds every field
+/// an edit asks for (the landed-rename
+/// comparison): each field the edit sets matches
+/// the entry's, under the same interpretation
+/// the edit itself applies.
+fn edit_already_reflected(existing: &AddedProvider, edit: &ProviderEdit) -> bool {
+    if let Some(value) = &edit.base_url {
+        if existing.base_url != value.trim().trim_end_matches('/') {
+            return false;
+        }
+    }
+    if let Some(value) = &edit.model {
+        if existing.model != value.trim() {
+            return false;
+        }
+    }
+    if let Some(value) = &edit.api_key_env {
+        if existing.api_key_env != value.trim() {
+            return false;
+        }
+    }
+    if let Some(value) = &edit.credential {
+        if existing.credential != value.trim() {
+            return false;
+        }
+    }
+    if let Some(raw) = &edit.auth {
+        match client::interpret_auth(
+            Some(raw),
+            &existing.api_key_env,
+            Some(existing.credential.as_str()),
+        ) {
+            Ok((method, _)) if method == existing.auth => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What a state-home edit's computation
+/// decided, carried out beside the commit.
+enum EditValue {
+    Edited,
+    AlreadyApplied,
+}
+
+/// Edit a provider definition in place: the
+/// named fields change, the rest of the
+/// definition — including fields this version
+/// does not know — is the file's own business
+/// (the state renderer's unknown-key
+/// preservation is untouched by this layer).
+///
+/// The state home is fully operational; a
+/// definition in `ai.toml` resolves as
+/// [`EditDefinition::ReportAndPoint`] in this
+/// stage (the span writer is A6f-3). Rename (the
+/// edit's `new_name`) migrates the state-side
+/// selection in the same transaction: the pick
+/// follows when it names the provider, and a
+/// model override keyed by the old name is
+/// re-keyed (replacing a stale override keyed
+/// by the new name, should one exist). The
+/// `ai.toml` config selector (`provider = "..."`)
+/// is not selection state this operation owns —
+/// a rename of a file-defined provider is
+/// report-and-point here in any case, and for a
+/// state-defined provider the selector names a
+/// file-side choice the host surfaces.
+///
+/// `store`, when supplied, is consulted *after*
+/// the edit lands for one fact only: whether a
+/// changed credential reference resolves
+/// ([`EditFacts::credential_resolves`]). It is
+/// never consulted inside the transaction (a
+/// store may prompt; a lock is not held across
+/// a prompt), and no key value is ever read
+/// into an outcome.
+pub fn edit_provider(
+    ai_path: &Path,
+    state_path: &Path,
+    name: &str,
+    home: Option<Home>,
+    edit: &ProviderEdit,
+    store: Option<&dyn CredentialStore>,
+) -> EditOutcome {
+    let file = AiProviders::load_from(ai_path);
+    let state_now = state::load_from_path(state_path);
+    let new_name = edit.new_name.as_deref().map(str::trim);
+    let Some(target) = target_home(
+        &file,
+        &state_now.ai.providers,
+        name,
+        new_name,
+        home,
+    ) else {
+        return EditOutcome {
+            definition: EditDefinition::NotFound,
+            selection: SelectionHalf::NotAttempted,
+            facts: EditFacts::default(),
+            state_backup: None,
+        };
+    };
+    // An explicitly addressed home that does not
+    // hold the definition (nor a landed rename's
+    // target) is a plain absence — report-and-
+    // point must never claim a home the
+    // definition does not live in.
+    let present_in_target = |n: &str| match target {
+        Home::AiToml => file.list.iter().any(|p| p.name == n),
+        Home::State => state_now.ai.providers.iter().any(|p| p.name == n),
+    };
+    if home.is_some()
+        && !present_in_target(name)
+        && !new_name.is_some_and(|n| present_in_target(n))
+    {
+        return EditOutcome {
+            definition: EditDefinition::NotFound,
+            selection: SelectionHalf::NotAttempted,
+            facts: EditFacts::default(),
+            state_backup: None,
+        };
+    }
+    if target == Home::AiToml {
+        return EditOutcome {
+            definition: EditDefinition::ReportAndPoint {
+                home: Home::AiToml,
+            },
+            selection: SelectionHalf::NotAttempted,
+            facts: EditFacts::default(),
+            state_backup: None,
+        };
+    }
+    edit_in_state(ai_path, state_path, name, edit, store)
+}
+
+/// The state-home edit: one strict transaction
+/// computing the new list (and any rename
+/// migration) from the fresh state.
+fn edit_in_state(
+    ai_path: &Path,
+    state_path: &Path,
+    name: &str,
+    edit: &ProviderEdit,
+    store: Option<&dyn CredentialStore>,
+) -> EditOutcome {
+    let opts = TransactOpts::new(STRICT_DEADLINE);
+    let result = state::transact_state_with(state_path, &opts, |fresh| {
+        let idx = fresh.ai.providers.iter().position(|p| p.name == name);
+        let Some(idx) = idx else {
+            // A landed rename, re-attempted: the
+            // old name is gone, but an entry under
+            // the new name already holding the
+            // edit's post-state resolves the
+            // operation as already-applied. An
+            // entry under the new name that does
+            // NOT hold the post-state is a
+            // different provider — the rename's
+            // target name is taken.
+            if let Some(raw_new) = &edit.new_name {
+                let new_name = raw_new.trim();
+                if !new_name.is_empty() {
+                    if let Some(existing) =
+                        fresh.ai.providers.iter().find(|p| p.name == new_name)
+                    {
+                        if edit_already_reflected(existing, edit) {
+                            let file = AiProviders::load_from(ai_path);
+                            let facts = EditFacts {
+                                origin_rebind_required: edit.base_url.is_some()
+                                    && existing.auth == AuthMethod::Stored,
+                                credential_resolves: None,
+                                shadowed: file
+                                    .list
+                                    .iter()
+                                    .any(|p| p.name == existing.name),
+                            };
+                            let credential_change = (existing.auth == AuthMethod::Stored
+                                && edit.credential.is_some())
+                            .then(|| existing.credential.clone());
+                            return Ok((
+                                Vec::new(),
+                                (EditValue::AlreadyApplied, facts, credential_change),
+                            ));
+                        }
+                        return Err(StateRefusal::Duplicate(Home::State));
+                    }
+                    let file = AiProviders::load_from(ai_path);
+                    if file.list.iter().any(|p| p.name == new_name) {
+                        return Err(StateRefusal::Duplicate(Home::AiToml));
+                    }
+                }
+            }
+            return Err(StateRefusal::NotFound);
+        };
+        let current = fresh.ai.providers[idx].clone();
+        let next = apply_edit(&current, edit).map_err(StateRefusal::Validation)?;
+        let file = AiProviders::load_from(ai_path);
+        if next.name != current.name {
+            if let Some(home) =
+                name_conflict(&file.list, &fresh.ai.providers, &next.name, Some(idx))
+            {
+                return Err(StateRefusal::Duplicate(home));
+            }
+        }
+        let shadowed = file.list.iter().any(|p| p.name == current.name);
+        let facts = EditFacts {
+            origin_rebind_required: current.auth == AuthMethod::Stored
+                && next.auth == AuthMethod::Stored
+                && next.base_url != current.base_url,
+            credential_resolves: None,
+            shadowed,
+        };
+        if next == current {
+            return Ok((Vec::new(), (EditValue::AlreadyApplied, facts, None)));
+        }
+        let mut list = fresh.ai.providers.clone();
+        list[idx] = next.clone();
+        let mut ops = vec![StateOp::SetAiProviders(list)];
+        if next.name != current.name {
+            if fresh.ai.provider.as_deref() == Some(current.name.as_str()) {
+                ops.push(StateOp::SetAiProvider(Some(next.name.clone())));
+            }
+            if let Some(model) = fresh.ai.model_for(&current.name) {
+                let model = model.to_string();
+                ops.push(StateOp::RemoveAiModel {
+                    provider: current.name.clone(),
+                });
+                ops.push(StateOp::SetAiModel {
+                    provider: next.name.clone(),
+                    model,
+                });
+            }
+        }
+        // The stored reference after the edit,
+        // when it differs from the one before
+        // (a changed string, or a method change
+        // that makes the string load-bearing):
+        // the fact worth reporting is whether
+        // THAT reference resolves.
+        let pre_ref = (current.auth == AuthMethod::Stored).then(|| current.credential.clone());
+        let post_ref = (next.auth == AuthMethod::Stored).then(|| next.credential.clone());
+        let credential_change = if post_ref != pre_ref { post_ref } else { None };
+        Ok((ops, (EditValue::Edited, facts, credential_change)))
+    });
+    let (commit, (value, mut facts, credential_change)) = match result {
+        Ok(pair) => pair,
+        Err(StateTxError::Aborted(StateRefusal::NotFound)) => {
+            return EditOutcome {
+                definition: EditDefinition::NotFound,
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            };
+        }
+        Err(StateTxError::Aborted(StateRefusal::Duplicate(existing_home))) => {
+            return EditOutcome {
+                definition: EditDefinition::Rejected(ValidationFailure::DuplicateName {
+                    name: edit
+                        .new_name
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string(),
+                    existing_home,
+                }),
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            };
+        }
+        Err(StateTxError::Aborted(StateRefusal::Validation(failure))) => {
+            return EditOutcome {
+                definition: EditDefinition::Rejected(failure),
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            };
+        }
+        Err(StateTxError::Failed(e)) => {
+            return EditOutcome {
+                definition: EditDefinition::Failed(ManageFailure::State(e)),
+                selection: SelectionHalf::NotAttempted,
+                facts: EditFacts::default(),
+                state_backup: None,
+            };
+        }
+    };
+    // The credential fact is gathered after the
+    // commit, outside the lock (see the
+    // operation's doc).
+    if let (Some(store), Some(reference)) = (store, &credential_change) {
+        facts.credential_resolves = match store.get_credential(reference) {
+            Ok(_) => Some(true),
+            Err(CredentialError::Absent) => Some(false),
+            Err(_) => None,
+        };
+    }
+    let renamed = edit.new_name.is_some();
+    EditOutcome {
+        definition: match value {
+            EditValue::Edited => EditDefinition::Edited {
+                home: Home::State,
+                durability_uncertain: commit.durability_uncertain,
+            },
+            EditValue::AlreadyApplied => EditDefinition::AlreadyApplied {
+                home: Home::State,
+            },
+        },
+        selection: if renamed {
+            SelectionHalf::Landed {
+                durability_uncertain: commit.durability_uncertain,
+            }
+        } else {
+            SelectionHalf::NotApplicable
+        },
+        facts,
+        state_backup: commit.backup,
+    }
+}
+
+// ---- remove_provider ----
+
+/// The definition half of a [`remove_provider`]
+/// outcome.
+#[derive(Debug)]
+pub enum RemoveDefinition {
+    /// The definition was removed from the
+    /// named home.
+    Removed {
+        home: Home,
+        durability_uncertain: bool,
+    },
+    /// The addressed definition is already
+    /// absent (a re-attempt after a
+    /// committed-but-unconfirmed removal, or a
+    /// removal of what was never there in the
+    /// addressed sense): the operation's goal
+    /// state — the definition is not in effect
+    /// from that home — already holds, so the
+    /// re-attempt resolves as complete rather
+    /// than erroring (the A6c-3 pattern).
+    AlreadyApplied,
+    /// The definition lives in `ai.toml`, whose
+    /// removal path is the A6f-3 span writer:
+    /// in this stage the operation reports the
+    /// home and points the host at the file.
+    /// Nothing was written, and no selection
+    /// cleanup ran — the provider still exists.
+    ReportAndPoint { home: Home },
+    /// The definition is not in the addressed
+    /// home, but a definition under the same
+    /// name exists in the other home (named
+    /// here): the caller's addressing was
+    /// wrong in a way that matters — the
+    /// provider they may believe removed is
+    /// still defined.
+    NotFound { present_in: Option<Home> },
+    /// The removal's write itself failed.
+    Failed(ManageFailure),
+}
+
+/// What becomes effective under a removed
+/// provider's name — the removal disclosure
+/// (safeguard: a removal never silently
+/// authorizes transmission to a different
+/// endpoint, even under the same provider
+/// name; the outcome names what stands in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveAftermath {
+    /// The removed definition was not the
+    /// effective one (it was shadowed); the
+    /// effective set is unchanged.
+    NoEffectiveChange,
+    /// The name is simply vacated: no other
+    /// definition stands under it, and other
+    /// providers remain.
+    NameVacated,
+    /// A different definition now stands
+    /// effective under the removed provider's
+    /// name — a shadowed definition promoted.
+    /// Its home and endpoint are named: this is
+    /// where sends to that provider name now
+    /// go.
+    Promoted {
+        name: String,
+        home: Home,
+        base_url: String,
+    },
+    /// The removal emptied the provider set:
+    /// the built-in default provider stands in
+    /// (the parser's empty-set behavior), as it
+    /// does for a fresh install.
+    DefaultRestored,
+}
+
+/// The fate of a removed provider's credential
+/// reference (D7): removal never deletes a
+/// credential — it reports whether the
+/// reference is still in use or has become an
+/// orphan the user may delete explicitly
+/// through the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialFate {
+    /// The removed provider referenced no
+    /// credential (not a `stored` provider, or
+    /// an empty reference).
+    NotApplicable,
+    /// Another definition — in either home,
+    /// effective or shadowed — still references
+    /// the same credential; the names are
+    /// listed. Deleting it would break them.
+    StillReferenced { by: Vec<String> },
+    /// No remaining definition references the
+    /// credential: it is orphaned. It remains
+    /// stored until explicitly deleted through
+    /// the credential store.
+    Orphaned,
+}
+
+/// The outcome of [`remove_provider`].
+#[derive(Debug)]
+pub struct RemoveOutcome {
+    pub definition: RemoveDefinition,
+    /// The cleanup half: in the state home the
+    /// pick clearing and override dropping ride
+    /// the removal's own transaction, so a
+    /// landed removal reports them landed with
+    /// it. `NotAttempted` whenever the removal
+    /// itself did not land (nothing was
+    /// cleaned, because the provider still
+    /// exists).
+    pub selection: SelectionHalf,
+    pub credential: CredentialFate,
+    /// What stands effective under the removed
+    /// name now; present exactly when a removal
+    /// landed.
+    pub aftermath: Option<EffectiveAftermath>,
+    /// The state pick named the removed
+    /// provider and was cleared in the same
+    /// transaction.
+    pub pick_cleared: bool,
+    /// A model override keyed by the removed
+    /// provider's name was dropped in the same
+    /// transaction.
+    pub overrides_dropped: bool,
+    /// A malformed state file was found during
+    /// the operation and backed up to this path
+    /// before the write proceeded from empty.
+    pub state_backup: Option<PathBuf>,
+}
+
+/// Compute the removal disclosure from the two
+/// homes' definition lists before and after
+/// (the file list is the same in both — an
+/// A6f-2 removal never writes `ai.toml`).
+fn removal_aftermath(
+    file_list: &[Provider],
+    pre_fallbacks: &[AddedProvider],
+    post_fallbacks: &[AddedProvider],
+    removed: &AddedProvider,
+) -> EffectiveAftermath {
+    let removed_provider = provider_from_added(removed);
+    let pre = effective_list(
+        &AiProviders {
+            list: file_list.to_vec(),
+            ..AiProviders::default()
+        },
+        pre_fallbacks,
+    );
+    let was_effective = pre
+        .iter()
+        .find(|p| p.name == removed.name)
+        .is_some_and(|p| *p == removed_provider);
+    if !was_effective {
+        return EffectiveAftermath::NoEffectiveChange;
+    }
+    let post = effective_list(
+        &AiProviders {
+            list: file_list.to_vec(),
+            ..AiProviders::default()
+        },
+        post_fallbacks,
+    );
+    if let Some(standing) = post.iter().find(|p| p.name == removed.name) {
+        let home = if file_list.iter().any(|p| p.name == removed.name) {
+            Home::AiToml
+        } else {
+            Home::State
+        };
+        return EffectiveAftermath::Promoted {
+            name: removed.name.clone(),
+            home,
+            base_url: standing.base_url.clone(),
+        };
+    }
+    // Nothing stands under the name. The set is
+    // empty — the built-in default stands in —
+    // exactly when no fallback remains and the
+    // file contributes only its own stand-in
+    // (an absent/empty file's parsed list is
+    // the default alone; a user-defined entry
+    // identical to the default in every field
+    // is indistinguishable from it, and behaves
+    // identically).
+    if post_fallbacks.is_empty()
+        && file_list.len() == 1
+        && file_list[0] == Provider::default_openrouter()
+    {
+        return EffectiveAftermath::DefaultRestored;
+    }
+    EffectiveAftermath::NameVacated
+}
+
+/// Scan both homes' remaining definitions (all
+/// of them, shadowed included — a shadowed
+/// definition is a real definition whose sends
+/// would break the same way) for references to
+/// the removed provider's credential.
+fn credential_fate(
+    file_list: &[Provider],
+    post_fallbacks: &[AddedProvider],
+    removed: &AddedProvider,
+) -> CredentialFate {
+    if removed.auth != AuthMethod::Stored || removed.credential.is_empty() {
+        return CredentialFate::NotApplicable;
+    }
+    let mut by: Vec<String> = Vec::new();
+    for p in file_list {
+        if p.auth == AuthMethod::Stored && p.credential == removed.credential {
+            by.push(p.name.clone());
+        }
+    }
+    for p in post_fallbacks {
+        if p.auth == AuthMethod::Stored && p.credential == removed.credential {
+            by.push(p.name.clone());
+        }
+    }
+    if by.is_empty() {
+        CredentialFate::Orphaned
+    } else {
+        CredentialFate::StillReferenced { by }
+    }
+}
+
+/// What a state-home removal's computation
+/// decided, carried out beside the commit.
+enum RemoveValue {
+    Removed {
+        aftermath: EffectiveAftermath,
+        credential: CredentialFate,
+        pick_cleared: bool,
+        overrides_dropped: bool,
+    },
+    Absent,
+}
+
+/// Remove a provider definition, with the
+/// selection cleanup the removal implies: when
+/// the state pick names the provider it is
+/// cleared, and a model override keyed by its
+/// name is dropped — in the state home both
+/// ride the removal's own transaction, so the
+/// definition and its cleanup land or fail
+/// together, never half-applied.
+///
+/// The removal never deletes the provider's
+/// credential (D7): the outcome reports whether
+/// the reference is still used by another
+/// definition or has become orphaned, and
+/// names what becomes effective under the
+/// removed name ([`EffectiveAftermath`]) — a
+/// promoted shadowed definition or the restored
+/// built-in default is disclosed, never silent.
+///
+/// The state home is fully operational; a
+/// definition in `ai.toml` resolves as
+/// [`RemoveDefinition::ReportAndPoint`] in
+/// this stage (the span writer is A6f-3), and
+/// no cleanup runs for it — the provider still
+/// exists.
+pub fn remove_provider(
+    ai_path: &Path,
+    state_path: &Path,
+    name: &str,
+    home: Option<Home>,
+) -> RemoveOutcome {
+    let file = AiProviders::load_from(ai_path);
+    let state_now = state::load_from_path(state_path);
+    let in_file = file.list.iter().any(|p| p.name == name);
+    let in_state = state_now.ai.providers.iter().any(|p| p.name == name);
+    let absent = |present_in: Option<Home>| RemoveOutcome {
+        definition: match (home, present_in) {
+            (Some(_), Some(other)) => RemoveDefinition::NotFound {
+                present_in: Some(other),
+            },
+            _ => RemoveDefinition::AlreadyApplied,
+        },
+        selection: SelectionHalf::NotAttempted,
+        credential: CredentialFate::NotApplicable,
+        aftermath: None,
+        pick_cleared: false,
+        overrides_dropped: false,
+        state_backup: None,
+    };
+    let target = match home {
+        Some(h) => h,
+        None if in_file => Home::AiToml,
+        None if in_state => Home::State,
+        None => return absent(None),
+    };
+    match target {
+        Home::AiToml => {
+            if !in_file {
+                return absent(if in_state {
+                    Some(Home::State)
+                } else {
+                    None
+                });
+            }
+            RemoveOutcome {
+                definition: RemoveDefinition::ReportAndPoint {
+                    home: Home::AiToml,
+                },
+                selection: SelectionHalf::NotAttempted,
+                credential: CredentialFate::NotApplicable,
+                aftermath: None,
+                pick_cleared: false,
+                overrides_dropped: false,
+                state_backup: None,
+            }
+        }
+        Home::State => {
+            if !in_state {
+                return absent(if in_file {
+                    Some(Home::AiToml)
+                } else {
+                    None
+                });
+            }
+            remove_from_state(ai_path, state_path, name)
+        }
+    }
+}
+
+/// The state-home removal: one strict
+/// transaction computing the new list, the
+/// cleanup, the credential fate, and the
+/// aftermath from the fresh state.
+fn remove_from_state(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutcome {
+    let opts = TransactOpts::new(STRICT_DEADLINE);
+    let compute = |fresh: &state::PersistedState| -> Result<
+        (Vec<StateOp>, RemoveValue),
+        std::convert::Infallible,
+    > {
+        let Some(idx) = fresh.ai.providers.iter().position(|p| p.name == name) else {
+            return Ok((Vec::new(), RemoveValue::Absent));
+        };
+        let removed = fresh.ai.providers[idx].clone();
+        let mut post = fresh.ai.providers.clone();
+        post.remove(idx);
+        let file = AiProviders::load_from(ai_path);
+        let aftermath = removal_aftermath(&file.list, &fresh.ai.providers, &post, &removed);
+        let fate = credential_fate(&file.list, &post, &removed);
+        let pick_cleared = fresh.ai.provider.as_deref() == Some(name);
+        let overrides_dropped = fresh.ai.models.iter().any(|(n, _)| n == name);
+        let mut ops = vec![StateOp::SetAiProviders(post)];
+        if pick_cleared {
+            ops.push(StateOp::SetAiProvider(None));
+        }
+        if overrides_dropped {
+            ops.push(StateOp::RemoveAiModel {
+                provider: name.to_string(),
+            });
+        }
+        Ok((
+            ops,
+            RemoveValue::Removed {
+                aftermath,
+                credential: fate,
+                pick_cleared,
+                overrides_dropped,
+            },
+        ))
+    };
+    let result = state::transact_state_with(state_path, &opts, compute);
+    match result {
+        Ok((commit, RemoveValue::Removed {
+            aftermath,
+            credential,
+            pick_cleared,
+            overrides_dropped,
+        })) => RemoveOutcome {
+            definition: RemoveDefinition::Removed {
+                home: Home::State,
+                durability_uncertain: commit.durability_uncertain,
+            },
+            selection: SelectionHalf::Landed {
+                durability_uncertain: commit.durability_uncertain,
+            },
+            credential,
+            aftermath: Some(aftermath),
+            pick_cleared,
+            overrides_dropped,
+            state_backup: commit.backup,
+        },
+        Ok((commit, RemoveValue::Absent)) => RemoveOutcome {
+            // Raced away between the addressing
+            // read and the transaction: the goal
+            // state holds.
+            definition: RemoveDefinition::AlreadyApplied,
+            selection: SelectionHalf::NotAttempted,
+            credential: CredentialFate::NotApplicable,
+            aftermath: None,
+            pick_cleared: false,
+            overrides_dropped: false,
+            state_backup: commit.backup,
+        },
+        Err(StateTxError::Aborted(never)) => match never {},
+        Err(StateTxError::Failed(e)) => RemoveOutcome {
+            definition: RemoveDefinition::Failed(ManageFailure::State(e)),
+            selection: SelectionHalf::NotAttempted,
+            credential: CredentialFate::NotApplicable,
+            aftermath: None,
+            pick_cleared: false,
+            overrides_dropped: false,
+            state_backup: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_engine::client::{CredentialEnvelope, StoreError};
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gev-manage-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn provider(name: &str, base_url: &str) -> Provider {
+        Provider {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            model: "m1".to_string(),
+            api_key_env: "KEY_ENV".to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
+        }
+    }
+
+    fn stored_provider(name: &str, base_url: &str, credential: &str) -> Provider {
+        Provider {
+            auth: AuthMethod::Stored,
+            credential: credential.to_string(),
+            api_key_env: String::new(),
+            ..provider(name, base_url)
+        }
+    }
+
+    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A state file holding one fallback entry
+    /// in the renderer's own shape.
+    fn fallback_block(name: &str, base_url: &str) -> String {
+        format!(
+            "\n[[ai_providers]]\nname = \"{name}\"\nbase_url = \"{base_url}\"\napi_key_env = \"KEY_ENV\"\nmodel = \"m1\"\n"
+        )
+    }
+
+    fn stored_fallback_block(name: &str, base_url: &str, credential: &str) -> String {
+        format!(
+            "\n[[ai_providers]]\nname = \"{name}\"\nbase_url = \"{base_url}\"\napi_key_env = \"\"\nauth = \"stored\"\ncredential = \"{credential}\"\nmodel = \"m1\"\n"
+        )
+    }
+
+    const ELIGIBLE_AI: &str = "# my providers\n[[providers]]\nname = \"Existing\"\nbase_url = \"https://existing.test/v1\"\napi_key_env = \"EXISTING_KEY\"\nmodel = \"m0\"\n";
+
+    // ---- add ----
+
+    #[test]
+    fn a6f2_add_appends_to_an_eligible_ai_toml_and_activates() {
+        let dir = test_dir("add-append");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        let outcome = add_provider(&ai, &state_path, &provider("NewOne", "https://new.test/v1"));
+        assert!(
+            matches!(
+                outcome.definition,
+                AddDefinition::Appended {
+                    durability_uncertain: false
+                }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(
+            outcome.selection,
+            SelectionHalf::Landed {
+                durability_uncertain: false
+            }
+        );
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(text.starts_with(ELIGIBLE_AI), "original bytes preserved");
+        assert!(text.contains("name = \"NewOne\""));
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.provider.as_deref(), Some("NewOne"));
+        assert!(state.ai.providers.is_empty(), "nothing fell back to state");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_falls_back_to_state_when_the_gate_is_ineligible() {
+        let dir = test_dir("add-state");
+        let ai_text = "[hand]\nx = 1\n";
+        let ai = write(&dir, "ai.toml", ai_text);
+        let state_path = dir.join("state.toml");
+        let outcome = add_provider(&ai, &state_path, &provider("Fallback", "https://fb.test/v1"));
+        assert!(
+            matches!(
+                outcome.definition,
+                AddDefinition::StoredInState {
+                    durability_uncertain: false
+                }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(
+            outcome.selection,
+            SelectionHalf::Landed {
+                durability_uncertain: false
+            },
+            "activation rides the state transaction"
+        );
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text, "ai.toml untouched");
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers.len(), 1);
+        assert_eq!(state.ai.providers[0].name, "Fallback");
+        assert_eq!(state.ai.provider.as_deref(), Some("Fallback"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_rejects_a_duplicate_in_the_file_case_insensitively() {
+        let dir = test_dir("add-dup-file");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        let outcome = add_provider(&ai, &state_path, &provider("existing", "https://other.test/v1"));
+        assert!(
+            matches!(
+                outcome.definition,
+                AddDefinition::Rejected(ValidationFailure::DuplicateName {
+                    existing_home: Home::AiToml,
+                    ..
+                })
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(outcome.selection, SelectionHalf::NotAttempted);
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ELIGIBLE_AI);
+        assert!(!state_path.exists(), "a refused add writes nothing anywhere");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_rejects_a_duplicate_that_lives_only_in_state() {
+        // The cross-home decision point: the
+        // append transaction's validation reads
+        // the state fallbacks, so a name the file
+        // does not contain is still refused
+        // before the block is written.
+        let dir = test_dir("add-dup-state");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", &fallback_block("Dupe", "https://dupe.test/v1"));
+        let outcome = add_provider(&ai, &state_path, &provider("DUPE", "https://other.test/v1"));
+        assert!(
+            matches!(
+                outcome.definition,
+                AddDefinition::Rejected(ValidationFailure::DuplicateName {
+                    existing_home: Home::State,
+                    ..
+                })
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ELIGIBLE_AI);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_to_state_rejects_a_duplicate_that_lives_only_in_the_file() {
+        // The other direction: the gate refuses
+        // (a foreign table), the add falls to the
+        // state home, and the state transaction's
+        // validation reads the file and refuses.
+        let dir = test_dir("add-dup-cross");
+        let ai_text = "[hand]\nx = 1\n\n[[providers]]\nname = \"FileDupe\"\nbase_url = \"https://fd.test/v1\"\napi_key_env = \"K\"\nmodel = \"m\"\n";
+        let ai = write(&dir, "ai.toml", ai_text);
+        let state_path = dir.join("state.toml");
+        let outcome = add_provider(&ai, &state_path, &provider("filedupe", "https://other.test/v1"));
+        assert!(
+            matches!(
+                outcome.definition,
+                AddDefinition::Rejected(ValidationFailure::DuplicateName {
+                    existing_home: Home::AiToml,
+                    ..
+                })
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(!state_path.exists(), "the refused state add wrote nothing");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_case_differing_names_coexist_in_the_merge_but_not_under_management() {
+        // The OD-1 (I-3) asymmetry, pinned: the
+        // merge is case-sensitive (both entries
+        // are effective), management validation
+        // is case-insensitive (a third spelling
+        // is refused).
+        let dir = test_dir("add-i3");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"Stub\"\nbase_url = \"https://a.test/v1\"\napi_key_env = \"K\"\nmodel = \"m\"\n",
+        );
+        let state_path = write(&dir, "state.toml", &fallback_block("STUB", "https://b.test/v1"));
+        let file = AiProviders::load_from(&ai);
+        let state = state::load_from_path(&state_path);
+        let effective = effective_list(&file, &state.ai.providers);
+        assert_eq!(effective.len(), 2, "the merge keeps both spellings");
+        let outcome = add_provider(&ai, &state_path, &provider("stub", "https://c.test/v1"));
+        assert!(
+            matches!(
+                outcome.definition,
+                AddDefinition::Rejected(ValidationFailure::DuplicateName { .. })
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_rejects_invalid_definitions_without_writing() {
+        let dir = test_dir("add-invalid");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        let mut empty_name = provider("", "https://x.test/v1");
+        empty_name.name = "  ".to_string();
+        assert!(matches!(
+            add_provider(&ai, &state_path, &empty_name).definition,
+            AddDefinition::Rejected(ValidationFailure::EmptyName)
+        ));
+        let empty_url = provider("Named", "  ");
+        assert!(matches!(
+            add_provider(&ai, &state_path, &empty_url).definition,
+            AddDefinition::Rejected(ValidationFailure::EmptyBaseUrl)
+        ));
+        let stored = stored_provider("Stored", "https://x.test/v1", "  ");
+        assert!(matches!(
+            add_provider(&ai, &state_path, &stored).definition,
+            AddDefinition::Rejected(ValidationFailure::StoredWithoutCredential)
+        ));
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ELIGIBLE_AI);
+        assert!(!state_path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_normalizes_like_the_parsers() {
+        let dir = test_dir("add-normalize");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        let outcome = add_provider(
+            &ai,
+            &state_path,
+            &provider("  Padded  ", "https://pad.test/v1/"),
+        );
+        assert!(matches!(outcome.definition, AddDefinition::Appended { .. }));
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(text.contains("name = \"Padded\""), "{text}");
+        assert!(text.contains("base_url = \"https://pad.test/v1\""), "{text}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_retry_resolves_already_committed_in_both_homes() {
+        // File home: the gate's exact-presence
+        // check resolves the retry.
+        let dir = test_dir("add-retry-file");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        let p = provider("Once", "https://once.test/v1");
+        assert!(matches!(
+            add_provider(&ai, &state_path, &p).definition,
+            AddDefinition::Appended { .. }
+        ));
+        let second = add_provider(&ai, &state_path, &p);
+        assert!(
+            matches!(second.definition, AddDefinition::AlreadyCommitted),
+            "{:?}",
+            second.definition
+        );
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert_eq!(text.matches("name = \"Once\"").count(), 1, "no duplicate entry");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // State home: the exact fallback resolves
+        // the retry the same way.
+        let dir = test_dir("add-retry-state");
+        let ai = write(&dir, "ai.toml", "[hand]\nx = 1\n");
+        let state_path = dir.join("state.toml");
+        assert!(matches!(
+            add_provider(&ai, &state_path, &p).definition,
+            AddDefinition::StoredInState { .. }
+        ));
+        let second = add_provider(&ai, &state_path, &p);
+        assert!(
+            matches!(second.definition, AddDefinition::AlreadyCommitted),
+            "{:?}",
+            second.definition
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers.len(), 1);
+        assert_eq!(state.ai.provider.as_deref(), Some("Once"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_append_failure_never_falls_back_to_state() {
+        // ai.toml's parent is a regular file: the
+        // append's lock cannot be created. The
+        // failure is reported as the failure it
+        // is (A6c-3) — the state home is NOT
+        // written as a silent substitute.
+        let dir = test_dir("add-append-fail");
+        let blocker = write(&dir, "blocker", "not a directory");
+        let ai = blocker.join("ai.toml");
+        let state_path = dir.join("state.toml");
+        let outcome = add_provider(&ai, &state_path, &provider("Nope", "https://x.test/v1"));
+        assert!(
+            matches!(outcome.definition, AddDefinition::Failed(ManageFailure::Append(_))),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(!state_path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_state_failure_is_a_failure_not_a_fallback() {
+        let dir = test_dir("add-state-fail");
+        let ai = write(&dir, "ai.toml", "[hand]\nx = 1\n");
+        let blocker = write(&dir, "blocker", "not a directory");
+        let state_path = blocker.join("state.toml");
+        let outcome = add_provider(&ai, &state_path, &provider("Nope", "https://x.test/v1"));
+        assert!(
+            matches!(outcome.definition, AddDefinition::Failed(ManageFailure::State(_))),
+            "{:?}",
+            outcome.definition
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_add_activation_pending_is_a_distinct_half_and_a_retry_completes_it() {
+        // Hold the state lock: the definition
+        // (ai.toml) lands, the activation
+        // (preference class) cannot — the outcome
+        // reports the two halves distinctly, and
+        // a re-attempt resolves the definition as
+        // already-committed and lands the pick.
+        let dir = test_dir("add-pending");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        let mut lock_name = state_path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let lock_file = std::fs::File::create(PathBuf::from(lock_name)).unwrap();
+        lock_file.lock().unwrap();
+        let p = provider("Pending", "https://pending.test/v1");
+        let outcome = add_provider(&ai, &state_path, &p);
+        assert!(
+            matches!(outcome.definition, AddDefinition::Appended { .. }),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(outcome.selection, SelectionHalf::Pending);
+        drop(lock_file);
+        let retry = add_provider(&ai, &state_path, &p);
+        assert!(matches!(retry.definition, AddDefinition::AlreadyCommitted));
+        assert_eq!(
+            retry.selection,
+            SelectionHalf::Landed {
+                durability_uncertain: false
+            }
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.provider.as_deref(), Some("Pending"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- edit ----
+
+    #[test]
+    fn a6f2_edit_state_provider_changes_only_the_named_fields() {
+        let dir = test_dir("edit-basic");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", &fallback_block("Target", "https://t.test/v1"));
+        let edit = ProviderEdit {
+            base_url: Some("https://t2.test/v1/".to_string()),
+            model: Some("m2".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Target", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Edited {
+                    home: Home::State,
+                    ..
+                }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(outcome.selection, SelectionHalf::NotApplicable);
+        let state = state::load_from_path(&state_path);
+        let entry = &state.ai.providers[0];
+        assert_eq!(entry.base_url, "https://t2.test/v1");
+        assert_eq!(entry.model, "m2");
+        assert_eq!(entry.api_key_env, "KEY_ENV", "unnamed fields unchanged");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_edit_auth_transitions_follow_interpret_auth() {
+        let dir = test_dir("edit-auth");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", &fallback_block("Target", "https://t.test/v1"));
+        // stored without a credential reference:
+        // refused, definition untouched.
+        let edit = ProviderEdit {
+            auth: Some("stored".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Target", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Rejected(ValidationFailure::InvalidAuth(_))
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        // An unrecognized method value: refused.
+        let edit = ProviderEdit {
+            auth: Some("bogus".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Target", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Rejected(ValidationFailure::InvalidAuth(_))
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers[0].auth, AuthMethod::Env, "no silent method change");
+        // stored WITH a reference: lands.
+        let edit = ProviderEdit {
+            auth: Some("stored".to_string()),
+            credential: Some("cred-1".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Target", None, &edit, None);
+        assert!(
+            matches!(outcome.definition, EditDefinition::Edited { .. }),
+            "{:?}",
+            outcome.definition
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers[0].auth, AuthMethod::Stored);
+        assert_eq!(state.ai.providers[0].credential, "cred-1");
+        // Emptying the reference under `stored`
+        // (no method change named): refused.
+        let edit = ProviderEdit {
+            credential: Some("  ".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Target", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Rejected(ValidationFailure::StoredWithoutCredential)
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers[0].credential, "cred-1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_edit_base_url_on_a_stored_provider_reports_the_rebind_fact() {
+        let dir = test_dir("edit-rebind");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(
+            &dir,
+            "state.toml",
+            &stored_fallback_block("Vault", "https://old.test/v1", "cred-1"),
+        );
+        let edit = ProviderEdit {
+            base_url: Some("https://new.test/v1".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Vault", None, &edit, None);
+        assert!(
+            matches!(outcome.definition, EditDefinition::Edited { .. }),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(
+            outcome.facts.origin_rebind_required,
+            "the outcome carries the origin-rebinding consequence as a fact"
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers[0].base_url, "https://new.test/v1");
+        assert_eq!(
+            state.ai.providers[0].credential, "cred-1",
+            "the reference itself is untouched — A6f does not re-bind"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    struct FakeStore {
+        present: Vec<String>,
+        error: Option<CredentialError>,
+    }
+
+    impl CredentialStore for FakeStore {
+        fn resolve_credential(&self, _reference: &str) -> Result<String, StoreError> {
+            Err(StoreError::Unavailable)
+        }
+
+        fn get_credential(&self, reference: &str) -> Result<CredentialEnvelope, CredentialError> {
+            if let Some(e) = self.error {
+                return Err(e);
+            }
+            if self.present.iter().any(|r| r == reference) {
+                Ok(CredentialEnvelope::new("https://t.test", "sk-fake").unwrap())
+            } else {
+                Err(CredentialError::Absent)
+            }
+        }
+    }
+
+    #[test]
+    fn a6f2_edit_credential_change_reports_resolvability_as_a_fact() {
+        let dir = test_dir("edit-cred-fact");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(
+            &dir,
+            "state.toml",
+            &stored_fallback_block("Vault", "https://t.test/v1", "cred-old"),
+        );
+        let edit = ProviderEdit {
+            credential: Some("cred-new".to_string()),
+            ..ProviderEdit::default()
+        };
+        let store = FakeStore {
+            present: vec!["cred-new".to_string()],
+            error: None,
+        };
+        let outcome = edit_provider(&ai, &state_path, "Vault", None, &edit, Some(&store));
+        assert_eq!(outcome.facts.credential_resolves, Some(true));
+        // Absent under the new reference: the
+        // edit still lands; the fact says false.
+        let edit = ProviderEdit {
+            credential: Some("cred-missing".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Vault", None, &edit, Some(&store));
+        assert!(
+            matches!(outcome.definition, EditDefinition::Edited { .. }),
+            "an unresolvable reference is a fact, not a refusal"
+        );
+        assert_eq!(outcome.facts.credential_resolves, Some(false));
+        // A store that cannot answer: unknown,
+        // not false.
+        let store = FakeStore {
+            present: vec![],
+            error: Some(CredentialError::Unavailable),
+        };
+        let edit = ProviderEdit {
+            credential: Some("cred-third".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Vault", None, &edit, Some(&store));
+        assert_eq!(outcome.facts.credential_resolves, None);
+        // No store supplied: no fact.
+        let edit = ProviderEdit {
+            credential: Some("cred-fourth".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Vault", None, &edit, None);
+        assert_eq!(outcome.facts.credential_resolves, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_edit_of_a_file_provider_is_report_and_point() {
+        let dir = test_dir("edit-rap");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", "preset = \"Matrix\"\n");
+        let before = std::fs::read_to_string(&state_path).unwrap();
+        let edit = ProviderEdit {
+            model: Some("m9".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Existing", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::ReportAndPoint {
+                    home: Home::AiToml
+                }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ELIGIBLE_AI);
+        // Addressed at ai.toml but defined only
+        // in state: a plain absence, never a
+        // report-and-point at the wrong home.
+        let state_path2 = write(
+            &dir,
+            "state2.toml",
+            &fallback_block("OnlyState", "https://s.test/v1"),
+        );
+        let outcome = edit_provider(
+            &ai,
+            &state_path2,
+            "OnlyState",
+            Some(Home::AiToml),
+            &edit,
+            None,
+        );
+        assert!(
+            matches!(outcome.definition, EditDefinition::NotFound),
+            "{:?}",
+            outcome.definition
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_edit_not_found_and_shadowed_fact() {
+        let dir = test_dir("edit-shadow");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"Stub\"\nbase_url = \"https://file.test/v1\"\napi_key_env = \"K\"\nmodel = \"mf\"\n",
+        );
+        let state_path = write(&dir, "state.toml", &fallback_block("Stub", "https://state.test/v1"));
+        let edit = ProviderEdit {
+            model: Some("m2".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Ghost", None, &edit, None);
+        assert!(matches!(outcome.definition, EditDefinition::NotFound));
+        // The shadowed fallback is editable in
+        // its home; the outcome says it is
+        // shadowed (the effective provider is
+        // the file's, unchanged).
+        let outcome = edit_provider(&ai, &state_path, "Stub", Some(Home::State), &edit, None);
+        assert!(
+            matches!(outcome.definition, EditDefinition::Edited { .. }),
+            "{:?}",
+            outcome.definition
+        );
+        assert!(outcome.facts.shadowed);
+        let file = AiProviders::load_from(&ai);
+        let state = state::load_from_path(&state_path);
+        let effective = effective_list(&file, &state.ai.providers);
+        assert_eq!(effective[0].model, "mf", "the file's definition still stands effective");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_rename_migrates_the_pick_and_the_override() {
+        let dir = test_dir("rename-migrate");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "ai_provider = \"Old\"\n\n[ai_models]\nOld = \"mx\"\n{}",
+            fallback_block("Old", "https://old.test/v1")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let edit = ProviderEdit {
+            new_name: Some("New".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Old", None, &edit, None);
+        assert!(
+            matches!(outcome.definition, EditDefinition::Edited { .. }),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(
+            outcome.selection,
+            SelectionHalf::Landed {
+                durability_uncertain: false
+            },
+            "the migration rides the rename's transaction"
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers[0].name, "New");
+        assert_eq!(state.ai.provider.as_deref(), Some("New"), "the pick followed");
+        assert_eq!(state.ai.model_for("New"), Some("mx"), "the override followed");
+        assert_eq!(state.ai.model_for("Old"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_rename_rejects_a_taken_target_in_either_home() {
+        let dir = test_dir("rename-dup");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "{}{}",
+            fallback_block("Alpha", "https://a.test/v1"),
+            fallback_block("Beta", "https://b.test/v1")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let before = std::fs::read_to_string(&state_path).unwrap();
+        // Same home, differing only by case.
+        let edit = ProviderEdit {
+            new_name: Some("beta".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Alpha", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Rejected(ValidationFailure::DuplicateName {
+                    existing_home: Home::State,
+                    ..
+                })
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        // The other home.
+        let edit = ProviderEdit {
+            new_name: Some("Existing".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Alpha", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::Rejected(ValidationFailure::DuplicateName {
+                    existing_home: Home::AiToml,
+                    ..
+                })
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before, "nothing written");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_rename_retry_resolves_already_applied() {
+        let dir = test_dir("rename-retry");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", &fallback_block("Old", "https://old.test/v1"));
+        let edit = ProviderEdit {
+            new_name: Some("New".to_string()),
+            model: Some("m2".to_string()),
+            ..ProviderEdit::default()
+        };
+        let first = edit_provider(&ai, &state_path, "Old", None, &edit, None);
+        assert!(matches!(first.definition, EditDefinition::Edited { .. }));
+        let retry = edit_provider(&ai, &state_path, "Old", None, &edit, None);
+        assert!(
+            matches!(
+                retry.definition,
+                EditDefinition::AlreadyApplied {
+                    home: Home::State
+                }
+            ),
+            "{:?}",
+            retry.definition
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers.len(), 1);
+        assert_eq!(state.ai.providers[0].name, "New");
+        assert_eq!(state.ai.providers[0].model, "m2");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_edit_with_no_changes_resolves_already_applied() {
+        let dir = test_dir("edit-noop");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", &fallback_block("Target", "https://t.test/v1"));
+        let before = std::fs::read_to_string(&state_path).unwrap();
+        let edit = ProviderEdit {
+            model: Some("m1".to_string()),
+            ..ProviderEdit::default()
+        };
+        let outcome = edit_provider(&ai, &state_path, "Target", None, &edit, None);
+        assert!(
+            matches!(
+                outcome.definition,
+                EditDefinition::AlreadyApplied { .. }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- remove ----
+
+    #[test]
+    fn a6f2_remove_clears_the_pick_and_drops_the_override_in_the_same_transaction() {
+        let dir = test_dir("remove-cleanup");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "ai_provider = \"Gone\"\n\n[ai_models]\nGone = \"mx\"\n{}{}",
+            fallback_block("Gone", "https://gone.test/v1"),
+            fallback_block("Stays", "https://stays.test/v1")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let outcome = remove_provider(&ai, &state_path, "Gone", None);
+        assert!(
+            matches!(
+                outcome.definition,
+                RemoveDefinition::Removed {
+                    home: Home::State,
+                    ..
+                }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(
+            outcome.selection,
+            SelectionHalf::Landed {
+                durability_uncertain: false
+            }
+        );
+        assert!(outcome.pick_cleared);
+        assert!(outcome.overrides_dropped);
+        assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
+        assert_eq!(outcome.credential, CredentialFate::NotApplicable);
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.provider, None);
+        assert_eq!(state.ai.model_for("Gone"), None);
+        assert_eq!(state.ai.providers.len(), 1);
+        assert_eq!(state.ai.providers[0].name, "Stays");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_remove_promotes_a_shadowed_twin_and_discloses_its_endpoint() {
+        // Two same-named fallbacks (a hand-edited
+        // state file can hold them; the first is
+        // effective, the second shadowed).
+        // Removing the effective one promotes
+        // the twin — the outcome names the
+        // promoted definition's endpoint, because
+        // that is where sends now go.
+        let dir = test_dir("remove-promote");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "{}{}",
+            fallback_block("Twin", "https://one.test/v1"),
+            fallback_block("Twin", "https://two.test/v1")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let outcome = remove_provider(&ai, &state_path, "Twin", Some(Home::State));
+        assert!(matches!(outcome.definition, RemoveDefinition::Removed { .. }));
+        assert_eq!(
+            outcome.aftermath,
+            Some(EffectiveAftermath::Promoted {
+                name: "Twin".to_string(),
+                home: Home::State,
+                base_url: "https://two.test/v1".to_string(),
+            }),
+            "promotion is disclosed, with the endpoint that now stands in"
+        );
+        let state = state::load_from_path(&state_path);
+        assert_eq!(state.ai.providers.len(), 1);
+        assert_eq!(state.ai.providers[0].base_url, "https://two.test/v1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_remove_of_the_last_definition_discloses_the_restored_default() {
+        let dir = test_dir("remove-default");
+        let ai = dir.join("ai.toml"); // absent: the parser's set is the built-in alone
+        let state_path = write(&dir, "state.toml", &fallback_block("Solo", "https://solo.test/v1"));
+        let outcome = remove_provider(&ai, &state_path, "Solo", None);
+        assert!(matches!(outcome.definition, RemoveDefinition::Removed { .. }));
+        assert_eq!(
+            outcome.aftermath,
+            Some(EffectiveAftermath::DefaultRestored),
+            "emptying the set restores the built-in default — disclosed, never silent"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_remove_of_a_shadowed_fallback_changes_nothing_effective() {
+        let dir = test_dir("remove-shadowed");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"Stub\"\nbase_url = \"https://file.test/v1\"\napi_key_env = \"K\"\nmodel = \"mf\"\n",
+        );
+        let state_path = write(&dir, "state.toml", &fallback_block("Stub", "https://state.test/v1"));
+        let outcome = remove_provider(&ai, &state_path, "Stub", Some(Home::State));
+        assert!(matches!(outcome.definition, RemoveDefinition::Removed { .. }));
+        assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NoEffectiveChange));
+        let file = AiProviders::load_from(&ai);
+        assert_eq!(file.list[0].base_url, "https://file.test/v1", "the file's definition stands");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_remove_reports_credential_fate_without_deleting_anything() {
+        let dir = test_dir("remove-cred");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"FileStore\"\nbase_url = \"https://file.test/v1\"\napi_key_env = \"\"\nauth = \"stored\"\ncredential = \"cred-shared\"\nmodel = \"m1\"\n",
+        );
+        let state_text = format!(
+            "{}{}",
+            stored_fallback_block("StateStore", "https://state.test/v1", "cred-shared"),
+            stored_fallback_block("Lone", "https://lone.test/v1", "cred-lone")
+        );
+        let state_path = write(&dir, "state.toml", &state_text);
+        let outcome = remove_provider(&ai, &state_path, "StateStore", None);
+        assert_eq!(
+            outcome.credential,
+            CredentialFate::StillReferenced {
+                by: vec!["FileStore".to_string()]
+            },
+            "the shared reference is still in use — by name"
+        );
+        let outcome = remove_provider(&ai, &state_path, "Lone", None);
+        assert_eq!(
+            outcome.credential,
+            CredentialFate::Orphaned,
+            "unreferenced after this removal — reported, and left stored (D7)"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_remove_of_a_file_provider_is_report_and_point_and_cleans_nothing() {
+        let dir = test_dir("remove-rap");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = write(&dir, "state.toml", "ai_provider = \"Existing\"\n");
+        let outcome = remove_provider(&ai, &state_path, "Existing", None);
+        assert!(
+            matches!(
+                outcome.definition,
+                RemoveDefinition::ReportAndPoint {
+                    home: Home::AiToml
+                }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        assert_eq!(outcome.selection, SelectionHalf::NotAttempted);
+        assert!(!outcome.pick_cleared, "the provider still exists: no cleanup ran");
+        let state = state::load_from_path(&state_path);
+        assert_eq!(
+            state.ai.provider.as_deref(),
+            Some("Existing"),
+            "the pick still names the still-existing provider"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_remove_absent_and_wrong_home_addressing() {
+        let dir = test_dir("remove-absent");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        // Nowhere: the goal state holds.
+        let outcome = remove_provider(&ai, &state_path, "Ghost", None);
+        assert!(
+            matches!(outcome.definition, RemoveDefinition::AlreadyApplied),
+            "{:?}",
+            outcome.definition
+        );
+        // Addressed at the state home, defined
+        // only in the file: NotFound, naming
+        // where it does live.
+        let outcome = remove_provider(&ai, &state_path, "Existing", Some(Home::State));
+        assert!(
+            matches!(
+                outcome.definition,
+                RemoveDefinition::NotFound {
+                    present_in: Some(Home::AiToml)
+                }
+            ),
+            "{:?}",
+            outcome.definition
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- Cross-process concurrency (safeguard 2) ----
+    //
+    // The suite's established pattern (see the
+    // client/persist child tests): the test
+    // binary re-invokes itself with `--exact`,
+    // the child branch performs one role and
+    // records its outcome tag in the shared
+    // directory, and the parent asserts on the
+    // pair of tags and the final files. The
+    // assertions are chosen to hold under EVERY
+    // interleaving — that is what makes them
+    // pins of the guarantee rather than of a
+    // schedule. Coordination is by rendezvous
+    // files, never by timing.
+
+    const CHILD_ENV: &str = "GEV_MANAGE_CHILD";
+    const CHILD_DIR_ENV: &str = "GEV_MANAGE_CHILD_DIR";
+    const RACE_ADD_FILE: &str = "manage::tests::a6f2_race_adds_in_ai_toml_exactly_one_lands";
+    const RACE_ADD_STATE: &str = "manage::tests::a6f2_race_adds_in_state_exactly_one_lands";
+    const RACE_RENAME: &str = "manage::tests::a6f2_race_renames_to_one_name_exactly_one_lands";
+    const RACE_CRED: &str = "manage::tests::a6f2_race_disjoint_credential_edits_both_land";
+
+    fn add_outcome_tag(outcome: &AddOutcome) -> &'static str {
+        match &outcome.definition {
+            AddDefinition::Appended { .. } => "appended",
+            AddDefinition::StoredInState { .. } => "stored",
+            AddDefinition::AlreadyCommitted => "already",
+            AddDefinition::Rejected(ValidationFailure::DuplicateName { .. }) => "duplicate",
+            AddDefinition::Rejected(_) => "rejected",
+            AddDefinition::Failed(_) => "failed",
+        }
+    }
+
+    fn edit_outcome_tag(outcome: &EditOutcome) -> &'static str {
+        match &outcome.definition {
+            EditDefinition::Edited { .. } => "edited",
+            EditDefinition::AlreadyApplied { .. } => "already",
+            EditDefinition::Rejected(ValidationFailure::DuplicateName { .. }) => "duplicate",
+            EditDefinition::Rejected(_) => "rejected",
+            EditDefinition::ReportAndPoint { .. } => "report-and-point",
+            EditDefinition::NotFound => "not-found",
+            EditDefinition::Failed(_) => "failed",
+        }
+    }
+
+    fn rendezvous(dir: &Path, role: &str) {
+        std::fs::write(dir.join(format!("ready-{role}")), b"").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !(dir.join("ready-a").exists() && dir.join("ready-b").exists()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rendezvous timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The child branch: when this process was
+    /// spawned as a race child for `test`,
+    /// perform the role, record its outcome tag,
+    /// and report `true` (the calling test then
+    /// returns, passing trivially).
+    fn child_main(test: &str) -> bool {
+        let Ok(spec) = std::env::var(CHILD_ENV) else {
+            return false;
+        };
+        let Some((want_test, role)) = spec.split_once(':') else {
+            return false;
+        };
+        if want_test != test {
+            return false;
+        }
+        let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).unwrap());
+        let ai = dir.join("ai.toml");
+        let state_path = dir.join("state.toml");
+        let tag = match test {
+            RACE_ADD_FILE | RACE_ADD_STATE => {
+                let url = if role == "a" {
+                    "https://a.test/v1"
+                } else {
+                    "https://b.test/v1"
+                };
+                add_outcome_tag(&add_provider(&ai, &state_path, &provider("Racer", url)))
+            }
+            RACE_RENAME => {
+                let from = if role == "a" { "Alpha" } else { "Beta" };
+                let edit = ProviderEdit {
+                    new_name: Some("Same".to_string()),
+                    ..ProviderEdit::default()
+                };
+                edit_outcome_tag(&edit_provider(&ai, &state_path, from, None, &edit, None))
+            }
+            RACE_CRED => {
+                rendezvous(&dir, role);
+                let (name, cred) = if role == "a" {
+                    ("P1", "c1-new")
+                } else {
+                    ("P2", "c2-new")
+                };
+                let edit = ProviderEdit {
+                    credential: Some(cred.to_string()),
+                    ..ProviderEdit::default()
+                };
+                edit_outcome_tag(&edit_provider(&ai, &state_path, name, None, &edit, None))
+            }
+            _ => "unknown-test",
+        };
+        std::fs::write(dir.join(format!("outcome-{role}.txt")), tag).unwrap();
+        true
+    }
+
+    fn spawn_child(test: &str, role: &str, dir: &Path) -> std::process::Child {
+        let stdout = std::fs::File::create(dir.join(format!("child-{role}.out"))).unwrap();
+        let stderr = std::fs::File::create(dir.join(format!("child-{role}.err"))).unwrap();
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD_ENV, format!("{test}:{role}"))
+            .env(CHILD_DIR_ENV, dir)
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::from(stderr))
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_child(mut child: std::process::Child, dir: &Path, role: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            match child.try_wait().unwrap() {
+                Some(status) => {
+                    assert!(
+                        status.success(),
+                        "race child {role} failed; stderr:\n{}",
+                        std::fs::read_to_string(dir.join(format!("child-{role}.err")))
+                            .unwrap_or_default()
+                    );
+                    return;
+                }
+                None => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "race child {role} timed out"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    fn outcome_of(dir: &Path, role: &str) -> String {
+        std::fs::read_to_string(dir.join(format!("outcome-{role}.txt"))).unwrap()
+    }
+
+    fn race_pair(test: &str, dir: &Path) -> (String, String) {
+        let a = spawn_child(test, "a", dir);
+        let b = spawn_child(test, "b", dir);
+        wait_child(a, dir, "a");
+        wait_child(b, dir, "b");
+        (outcome_of(dir, "a"), outcome_of(dir, "b"))
+    }
+
+    #[test]
+    fn a6f2_race_adds_in_ai_toml_exactly_one_lands() {
+        if child_main(RACE_ADD_FILE) {
+            return;
+        }
+        let dir = test_dir("race-add-file");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let (a, b) = race_pair(RACE_ADD_FILE, &dir);
+        let mut tags = [a.as_str(), b.as_str()];
+        tags.sort();
+        assert_eq!(
+            tags,
+            ["appended", "duplicate"],
+            "in-lock validation serializes the race: one lands, one is refused"
+        );
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert_eq!(text.matches("name = \"Racer\"").count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_race_adds_in_state_exactly_one_lands() {
+        if child_main(RACE_ADD_STATE) {
+            return;
+        }
+        let dir = test_dir("race-add-state");
+        write(&dir, "ai.toml", "[hand]\nx = 1\n");
+        let (a, b) = race_pair(RACE_ADD_STATE, &dir);
+        let mut tags = [a.as_str(), b.as_str()];
+        tags.sort();
+        assert_eq!(tags, ["duplicate", "stored"]);
+        let state = state::load_from_path(&dir.join("state.toml"));
+        assert_eq!(
+            state
+                .ai
+                .providers
+                .iter()
+                .filter(|p| p.name == "Racer")
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_race_renames_to_one_name_exactly_one_lands() {
+        if child_main(RACE_RENAME) {
+            return;
+        }
+        let dir = test_dir("race-rename");
+        write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "{}{}",
+            fallback_block("Alpha", "https://a.test/v1"),
+            fallback_block("Beta", "https://b.test/v1")
+        );
+        write(&dir, "state.toml", &state_text);
+        let (a, b) = race_pair(RACE_RENAME, &dir);
+        let mut tags = [a.as_str(), b.as_str()];
+        tags.sort();
+        assert_eq!(
+            tags,
+            ["duplicate", "edited"],
+            "the state transaction serializes the renames: the second validation sees the first's new name"
+        );
+        let state = state::load_from_path(&dir.join("state.toml"));
+        let names: Vec<&str> = state
+            .ai
+            .providers
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            names.iter().filter(|n| **n == "Same").count(),
+            1,
+            "exactly one provider took the target name: {names:?}"
+        );
+        assert_eq!(names.len(), 2, "the loser kept its own name");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6f2_race_disjoint_credential_edits_both_land() {
+        if child_main(RACE_CRED) {
+            return;
+        }
+        let dir = test_dir("race-cred");
+        write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_text = format!(
+            "{}{}",
+            stored_fallback_block("P1", "https://p1.test/v1", "c1"),
+            stored_fallback_block("P2", "https://p2.test/v1", "c2")
+        );
+        write(&dir, "state.toml", &state_text);
+        let (a, b) = race_pair(RACE_CRED, &dir);
+        assert_eq!((a.as_str(), b.as_str()), ("edited", "edited"));
+        let state = state::load_from_path(&dir.join("state.toml"));
+        let cred_of = |n: &str| {
+            state
+                .ai
+                .providers
+                .iter()
+                .find(|p| p.name == n)
+                .unwrap()
+                .credential
+                .clone()
+        };
+        assert_eq!(cred_of("P1"), "c1-new", "no lost update on P1");
+        assert_eq!(cred_of("P2"), "c2-new", "no lost update on P2");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

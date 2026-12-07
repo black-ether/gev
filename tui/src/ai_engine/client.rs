@@ -1010,8 +1010,13 @@ pub enum AppendOutcome {
 /// Why the append gate did not produce a block:
 /// the gate's two verdicts, carried back through
 /// the persistence mechanism's refusal channel.
+/// `pub(crate)` since A6f-2: the provider-
+/// management layer composes its own gate
+/// closure around this one (validation layered
+/// over the unchanged verdicts), so the type
+/// must be nameable outside this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppendGate {
+pub(crate) enum AppendGate {
     /// The file is not eligible for appending:
     /// absent, unparseable, or carrying a table
     /// header that would capture the new entry.
@@ -1271,7 +1276,17 @@ pub(crate) fn is_gevcard_header_line(start_trimmed: &str) -> bool {
 /// after a committed-but-unconfirmed append
 /// resolves as complete instead of duplicating
 /// the entry.
-fn append_gate(
+///
+/// A6f-2: the provider-management layer
+/// (`crate::manage`) calls this gate unchanged
+/// inside its own closure and layers its
+/// management validation (duplicate names
+/// against the effective provider list) over
+/// the block this gate produces — the gate
+/// itself gains no name check, and its
+/// no-name-check behavior stays pinned by the
+/// A6a matrix exactly as before.
+pub(crate) fn append_gate(
     provider: &Provider,
 ) -> impl FnOnce(Option<&str>) -> Result<String, AppendGate> + '_ {
     move |current| {
@@ -1500,11 +1515,32 @@ pub fn list_models_stored(
     list_models_impl(base_url, key, true)
 }
 
+/// A model-discovery failure with its HTTP
+/// status kept beside the user-worded message:
+/// [`list_models`] surfaces only the message
+/// (its established contract), while
+/// [`test_connection`] needs the status to tell
+/// an endpoint that does not implement `/models`
+/// (404/405 — a capability fact, not a failure)
+/// from one that answered with an error.
+struct ModelsFetchError {
+    status: Option<u16>,
+    message: String,
+}
+
 fn list_models_impl(
     base_url: &str,
     key: Option<&str>,
     stored_auth: bool,
 ) -> Result<Vec<ModelInfo>, String> {
+    list_models_status(base_url, key, stored_auth).map_err(|e| e.message)
+}
+
+fn list_models_status(
+    base_url: &str,
+    key: Option<&str>,
+    stored_auth: bool,
+) -> Result<Vec<ModelInfo>, ModelsFetchError> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -1520,15 +1556,203 @@ fn list_models_impl(
     if let Some(key) = key {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
-    let mut resp = req
-        .call()
-        .map_err(|e| friendly_transport_error(&e))?;
+    let mut resp = req.call().map_err(|e| ModelsFetchError {
+        status: None,
+        message: friendly_transport_error(&e),
+    })?;
     let status = resp.status().as_u16();
     let text = resp.body_mut().read_to_string().unwrap_or_default();
     if !(200..300).contains(&status) {
-        return Err(http_error_message(status, &text));
+        return Err(ModelsFetchError {
+            status: Some(status),
+            message: http_error_message(status, &text),
+        });
     }
-    parse_models(&text)
+    parse_models(&text).map_err(|message| ModelsFetchError {
+        status: Some(status),
+        message,
+    })
+}
+
+/// The models step of a connection test
+/// ([`test_connection`]): discovery is reported
+/// separately from chat because the two fail
+/// independently — an endpoint may not implement
+/// `/models` at all while answering chat fine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelsStep {
+    /// `GET /models` answered 2xx with a parseable
+    /// list; the count is how many models it
+    /// named.
+    Ok { count: usize },
+    /// The endpoint answered 404 or 405: it does
+    /// not implement model discovery. A capability
+    /// fact, not a failure — chat may still work.
+    Unsupported,
+    /// Discovery was attempted and failed (any
+    /// other HTTP status, a transport error, or
+    /// an unparseable list); the message is the
+    /// discovery fetch's own user-worded error.
+    Failed(String),
+}
+
+/// The chat step of a connection test
+/// ([`test_connection`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatStep {
+    /// The provider names no model, so no chat
+    /// request was attempted: there is nothing to
+    /// send a completion to. No charge can have
+    /// been incurred.
+    NotRunNoModel,
+    /// The minimal chat completion completed.
+    Ok,
+    /// The chat request was attempted and failed;
+    /// the message is the request path's own
+    /// user-worded error (which never contains
+    /// the key).
+    Failed(String),
+}
+
+/// The result of [`test_connection`]: the two
+/// steps reported separately (D5), never folded
+/// into one verdict — a host presents them as
+/// they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionReport {
+    pub models: ModelsStep,
+    pub chat: ChatStep,
+    /// Whether the chat step ran. **The chat step
+    /// sends a real (minimal) chat completion and
+    /// can incur provider charges**; this field
+    /// records after the fact what the operation's
+    /// contract states before it: a host must
+    /// disclose the possibly-billable step before
+    /// invoking [`test_connection`], and can use
+    /// this field to confirm whether it ran.
+    pub chat_attempted: bool,
+}
+
+impl ConnectionReport {
+    /// Whether the provider can actually be
+    /// chatted with — the chat step is the usable
+    /// signal (D5): a provider whose discovery
+    /// fails but whose chat answers is usable,
+    /// and one whose discovery works but whose
+    /// chat fails is not.
+    pub fn usable(&self) -> bool {
+        matches!(self.chat, ChatStep::Ok)
+    }
+
+    /// Whether the usable verdict carries the
+    /// discovery caveat: chat works, model
+    /// discovery did not answer — the host notes
+    /// that the model list could not be verified.
+    pub fn discovery_caveat(&self) -> bool {
+        self.usable() && !matches!(self.models, ModelsStep::Ok { .. })
+    }
+}
+
+/// Test a provider definition end to end (A6f-2,
+/// D5): two separately reported steps over the
+/// engine's existing transport primitives — the
+/// model-discovery fetch ([`list_models`]'s own
+/// implementation) and one minimal chat
+/// completion through the real request path
+/// ([`spawn_request`] over [`build_request_body`]'s
+/// body). It is an engine operation beside
+/// `list_models`, deliberately **not** a Session
+/// method: no conversation is created, nothing
+/// is written to the research log, and no state
+/// changes.
+///
+/// **Billing disclosure (part of this
+/// operation's contract):** the chat step sends
+/// a real one-message chat completion to the
+/// provider's configured model and **can incur
+/// provider charges** (a few tokens). A host
+/// must disclose that before invoking this
+/// operation; [`ConnectionReport::chat_attempted`]
+/// records whether the step ran. The step runs
+/// only when the provider names a model.
+///
+/// Key discipline (the E4 rules, preserved): the
+/// caller resolves the key through the A6d/A6e
+/// resolution path ([`resolve_provider_key_live`])
+/// — which is where stored credentials are
+/// origin-bound and non-HTTPS destinations
+/// refused — and hands the resolved value in,
+/// exactly as with [`list_models`]; this
+/// operation resolves nothing itself. The key
+/// travels only in the transports' `Authorization`
+/// header: a stored-auth provider's requests run
+/// under the stored-auth redirect discipline
+/// (redirects not followed, on both steps), and
+/// no step's outcome carries the key — the
+/// report's strings are the transports' own
+/// error wordings, which never contain it.
+pub fn test_connection(provider: &Provider, key: Option<&str>) -> ConnectionReport {
+    let stored_auth = provider.auth == AuthMethod::Stored;
+    let models = match list_models_status(&provider.base_url, key, stored_auth) {
+        Ok(models) => ModelsStep::Ok {
+            count: models.len(),
+        },
+        Err(e) => match e.status {
+            Some(404) | Some(405) => ModelsStep::Unsupported,
+            _ => ModelsStep::Failed(e.message),
+        },
+    };
+    let chat = if provider.model.trim().is_empty() {
+        ChatStep::NotRunNoModel
+    } else {
+        test_chat_step(provider, key)
+    };
+    ConnectionReport {
+        chat_attempted: !matches!(chat, ChatStep::NotRunNoModel),
+        models,
+        chat,
+    }
+}
+
+/// The chat step: one minimal completion ("ping")
+/// through the real request spawn, awaited on
+/// this thread with a bounded wait. Token and
+/// reasoning events are drained; the terminal
+/// event decides. On timeout the request is
+/// cancelled and reported failed — the worker's
+/// own sends tolerate the dropped receiver, so
+/// abandoning it is safe.
+fn test_chat_step(provider: &Provider, key: Option<&str>) -> ChatStep {
+    let cfg = config_for(provider, None, "", ContextPolicy::View);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    spawn_request(
+        cfg,
+        key.map(str::to_string),
+        vec![ChatMessage::user("ping".to_string())],
+        tx,
+        cancel.clone(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(75);
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            return ChatStep::Failed(
+                "the provider did not answer the test message within 75 seconds".to_string(),
+            );
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(AiEvent::Done { .. }) => return ChatStep::Ok,
+            Ok(AiEvent::Error(message)) => return ChatStep::Failed(message),
+            Ok(AiEvent::Token(_)) | Ok(AiEvent::Reasoning(_)) => continue,
+            Err(_) => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                return ChatStep::Failed(
+                    "the provider did not answer the test message within 75 seconds".to_string(),
+                );
+            }
+        }
+    }
 }
 
 /// Why a credential store could not produce a
@@ -5445,6 +5669,195 @@ name = "NoEndpoint"
         assert!(
             !second[0].head.to_ascii_lowercase().contains("authorization"),
             "the followed request carries no credential"
+        );
+    }
+
+    // ---- test_connection (A6f-2, D5) ----
+    //
+    // The two steps are scripted independently
+    // against the recording stub: the models
+    // response is consumed first, the chat
+    // response second (the operation's own
+    // order).
+
+    fn json_response(status: u16, reason: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    fn models_ok_response(ids: &[&str]) -> String {
+        let data: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id }))
+            .collect();
+        json_response(200, "OK", &serde_json::json!({ "data": data }).to_string())
+    }
+
+    fn probe_provider(base_url: &str, model: &str) -> Provider {
+        Provider {
+            name: "Probe".to_string(),
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            api_key_env: "PROBE_KEY".to_string(),
+            auth: AuthMethod::Env,
+            credential: String::new(),
+        }
+    }
+
+    #[test]
+    fn a6f2_test_connection_reports_both_steps_ok() {
+        scrub_proxy_env();
+        let (base, recorded) = recording_stub(vec![
+            models_ok_response(&["m1", "m2"]),
+            sse_response("pong"),
+        ]);
+        let provider = probe_provider(&format!("{base}/v1"), "m1");
+        let report = test_connection(&provider, Some("sk-probe"));
+        assert_eq!(report.models, ModelsStep::Ok { count: 2 });
+        assert_eq!(report.chat, ChatStep::Ok);
+        assert!(report.chat_attempted, "the chat step ran — and the outcome says so");
+        assert!(report.usable());
+        assert!(!report.discovery_caveat());
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].head.starts_with("GET /v1/models"));
+        assert!(recorded[1].head.starts_with("POST /v1/chat/completions"));
+        for req in recorded.iter() {
+            assert!(
+                req.head.to_ascii_lowercase().contains("authorization: bearer sk-probe"),
+                "both steps carried the resolved key"
+            );
+        }
+        assert!(
+            String::from_utf8_lossy(&recorded[1].body).contains("\"model\":\"m1\""),
+            "the chat step used the provider's configured model"
+        );
+    }
+
+    #[test]
+    fn a6f2_test_connection_models_unsupported_chat_ok_is_usable_with_caveat() {
+        scrub_proxy_env();
+        let (base, _recorded) = recording_stub(vec![
+            json_response(404, "Not Found", "{\"error\":{\"message\":\"no such route\"}}"),
+            sse_response("pong"),
+        ]);
+        let provider = probe_provider(&format!("{base}/v1"), "m1");
+        let report = test_connection(&provider, Some("sk-probe"));
+        assert_eq!(report.models, ModelsStep::Unsupported);
+        assert_eq!(report.chat, ChatStep::Ok);
+        assert!(report.usable(), "chat success is the usable signal (D5)");
+        assert!(report.discovery_caveat(), "…with the discovery caveat noted");
+    }
+
+    #[test]
+    fn a6f2_test_connection_models_ok_chat_failed_is_not_usable() {
+        scrub_proxy_env();
+        let (base, _recorded) = recording_stub(vec![
+            models_ok_response(&["m1"]),
+            json_response(401, "Unauthorized", "{\"error\":{\"message\":\"bad key\"}}"),
+        ]);
+        let provider = probe_provider(&format!("{base}/v1"), "m1");
+        let report = test_connection(&provider, Some("sk-probe"));
+        assert_eq!(report.models, ModelsStep::Ok { count: 1 });
+        assert!(
+            matches!(report.chat, ChatStep::Failed(_)),
+            "the chat failure is its own step's verdict: {:?}",
+            report.chat
+        );
+        assert!(!report.usable());
+        assert!(report.chat_attempted);
+    }
+
+    #[test]
+    fn a6f2_test_connection_both_steps_failed() {
+        scrub_proxy_env();
+        let (base, _recorded) = recording_stub(vec![
+            json_response(500, "Internal Server Error", "{\"error\":{\"message\":\"boom\"}}"),
+            json_response(500, "Internal Server Error", "{\"error\":{\"message\":\"boom\"}}"),
+        ]);
+        let provider = probe_provider(&format!("{base}/v1"), "m1");
+        let report = test_connection(&provider, Some("sk-probe"));
+        assert!(matches!(report.models, ModelsStep::Failed(_)));
+        assert!(matches!(report.chat, ChatStep::Failed(_)));
+        assert!(!report.usable());
+        assert!(!report.discovery_caveat());
+    }
+
+    #[test]
+    fn a6f2_test_connection_without_a_model_never_attempts_chat() {
+        scrub_proxy_env();
+        let (base, recorded) = recording_stub(vec![models_ok_response(&["m1"])]);
+        let provider = probe_provider(&format!("{base}/v1"), "");
+        let report = test_connection(&provider, None);
+        assert_eq!(report.models, ModelsStep::Ok { count: 1 });
+        assert_eq!(report.chat, ChatStep::NotRunNoModel);
+        assert!(!report.chat_attempted, "no model: no chat, no possible charge");
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            1,
+            "only the discovery request was made"
+        );
+    }
+
+    #[test]
+    fn a6f2_test_connection_stored_auth_follows_no_redirect_on_either_step() {
+        scrub_proxy_env();
+        // The second origin would happily answer —
+        // which is exactly what must never happen.
+        let (second_base, second) = recording_stub(vec![
+            models_ok_response(&["m1"]),
+            models_ok_response(&["m1"]),
+        ]);
+        let (base, _first) = recording_stub(vec![
+            redirect_response(&format!("{second_base}/models")),
+            redirect_response(&format!("{second_base}/chat/completions")),
+        ]);
+        let mut provider = probe_provider(&format!("{base}/v1"), "m1");
+        provider.auth = AuthMethod::Stored;
+        provider.credential = "s-probe".to_string();
+        let report = test_connection(&provider, Some("sk-stored-probe"));
+        assert!(
+            matches!(report.models, ModelsStep::Failed(_)),
+            "the models redirect surfaces as a failure, not a follow: {:?}",
+            report.models
+        );
+        assert!(
+            matches!(report.chat, ChatStep::Failed(_)),
+            "the chat redirect surfaces as a failure, not a follow: {:?}",
+            report.chat
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            second.lock().unwrap().len(),
+            0,
+            "the second origin receives nothing on either step"
+        );
+    }
+
+    #[test]
+    fn a6f2_test_connection_never_carries_the_key_in_its_report() {
+        scrub_proxy_env();
+        let (base, recorded) = recording_stub(vec![
+            json_response(401, "Unauthorized", "{\"error\":{\"message\":\"bad key\"}}"),
+            json_response(401, "Unauthorized", "{\"error\":{\"message\":\"bad key\"}}"),
+        ]);
+        let provider = probe_provider(&format!("{base}/v1"), "m1");
+        let report = test_connection(&provider, Some("sk-test-connection-secret"));
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.head.to_ascii_lowercase().contains("sk-test-connection-secret")),
+            "the key really was dispatched (the no-leak assertion is not vacuous)"
+        );
+        let rendered = format!("{report:?}");
+        assert!(
+            !rendered.contains("sk-test-connection-secret"),
+            "no step outcome carries the key: {rendered}"
         );
     }
 

@@ -91,6 +91,19 @@
 //! host in E1 — `stored` still resolves against
 //! no store; policy resolution is E3 and live
 //! resolver wiring is E4.
+//! A6f-2 adds the connection test to `client`
+//! (`test_connection`, beside `list_models`: the
+//! D5 two-step probe over the existing transport
+//! primitives, receiving its key already
+//! resolved) and widens the append gate's
+//! visibility within the crate so the provider-
+//! management layer can compose it. That layer
+//! itself — add / edit / remove / rename over
+//! both definition homes — lives at crate level
+//! (`crate::manage`), not in here: it must
+//! write the state file as well as this
+//! engine's config, and this boundary does not
+//! reach back into the crate.
 
 pub mod ailog;
 pub mod client;
