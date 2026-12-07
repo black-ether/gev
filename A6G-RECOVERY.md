@@ -119,6 +119,39 @@ Jojo's Windows acceptance run. Delivered as
 - The stage stops after delivery for Jojo's review and
   cross-platform verification. A6h does not begin.
 
+## Parent verification (Ether, first-hand, 2026-12-07)
+
+- Commit stack confirmed: `238c779` (step 0, independent),
+  `1b94453` (1), `4ef991e` (2), `7e3c03d` (3), `db39d63` (4),
+  `c6e6623` (5) on the A6g recovery-docs commit; tree clean.
+- Suites re-run first-hand at the final revision: root 259/259;
+  tui lib 735/735, bin 7/7, integration 29/29; zero failures.
+- PTY smokes re-run first-hand: 21/21 PASS (AI smoke 66/66;
+  comments 8/8 with the corrected fixture).
+- Spot checks: the panel contains no call to the low-level
+  `append_provider` (grep-verified); the old panel-side
+  validation/duplicate/persist path is deleted, as reported.
+  `A6G-MANUAL-VERIFICATION.md` read and confirmed against the
+  panel's actual labels and notices.
+- Checkpoints: the six step commits are cherry-picked to
+  `wip/a6g-checkpoint` and pushed; `windows-w5-verify` is
+  fast-forwarded to the same tip for Jojo's review and
+  cross-platform verification. Expected Windows counts: lib 732,
+  total 768.
+- Notes for the acceptance review (from the implementer's report,
+  verified as far as this VM allows): (1) two pins flipped, both
+  prescribed — the A6f-1 unknown-nested-drop evidence pin became a
+  preservation pin (carried req 4), and an A6c-2 transaction-count
+  expectation went 2 → 1 because a state-home add and its activation
+  now land in one management transaction instead of the panel's old
+  two-step write (the bounded-writes intent holds); (2) the add
+  outcome `AlreadyCommitted` carries no home in the management type,
+  so its panel notice is home-neutral where the old flow named
+  ai.toml; (3) one test whose harness separates HOME from the state
+  path caused the empty `gev-management.lock` sidecar to be created
+  in this VM's real `~/.config/gev/` during test runs — the lock's
+  designed first-use behavior; no real config content was touched.
+
 ## Exact next action
 
 Coordinator implements A6g in functional steps on the refactor line,
