@@ -99,11 +99,10 @@
 //! visibility within the crate so the provider-
 //! management layer can compose it. That layer
 //! itself — add / edit / remove / rename over
-//! both definition homes — lives at crate level
-//! (`crate::manage`), not in here: it must
-//! write the state file as well as this
-//! engine's config, and this boundary does not
-//! reach back into the crate.
+//! both definition homes — lived at the host
+//! crate's level while the state file's AI slice
+//! was the host's, and joins this crate at A7d
+//! (below).
 //! A6f-3 adds the span writer (`spanwrite`):
 //! the production form of the A6f-1 probe —
 //! span-scoped edits and removals of individual
@@ -115,8 +114,24 @@
 //! against the real parser before touching it
 //! and refuses (as `Unmanaged`) what it cannot
 //! prove; it writes nothing itself.
+//! A7d completes the extraction: the provider-
+//! management layer (`manage`) and the AI slice
+//! of the state file (`aistate`) join the crate,
+//! together with the shared state-file machinery
+//! (`statefile`) both state owners write
+//! through — the host's viewer owner consumes
+//! the same machinery from here, so one
+//! `state.toml` keeps one transaction
+//! implementation, one lock and one corruption-
+//! recovery rule across the crate boundary. This
+//! crate is strictly an internal library: it
+//! carries no binary and no user-facing command
+//! surface.
 
 pub mod ailog;
+pub mod aistate;
+pub mod manage;
+pub mod statefile;
 pub mod client;
 pub mod context;
 pub mod gevcard;

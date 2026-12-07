@@ -8,16 +8,20 @@
 //! resolution shared: one implementation of the
 //! rules, hosts differ only in presentation.
 //!
-//! It lives at crate level, outside `ai_engine`,
-//! for one structural reason: a definition lives
-//! in one of two homes — `ai.toml` (the engine's
-//! config file) or the `state.toml` fallback list
-//! (the state layer's file) — and an operation
-//! must be able to write either, while
-//! `ai_engine` may not reach back into the crate
-//! (the boundary rule: no `crate::` references
-//! inside `ai_engine/`). The composition point
-//! is here.
+//! It lived at the host crate's level, outside
+//! the engine, for one structural reason: a
+//! definition lives in one of two homes —
+//! `ai.toml` (the engine's config file) or the
+//! `state.toml` fallback list (the state layer's
+//! file) — and an operation must be able to write
+//! either, while the engine boundary could not
+//! reach back into the host crate. The state
+//! decision (A7 plan §3) dissolved that reason:
+//! the AI slice of the state file is this
+//! crate's own [`crate::aistate`], so at A7d this
+//! layer joined gev-ai beside the engine it
+//! composes. The composition point is still
+//! here.
 //!
 //! The rules this layer owns (the A6f brief and
 //! the ratified A6f-1 decisions):
@@ -135,11 +139,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::ai_engine::client::{
+use crate::client::{
     self, AiProviders, AppendFailure, AuthMethod, CredentialError, CredentialStore, Provider,
 };
-use crate::ai_engine::persist::{self, PersistError, TransactOpts, VerifiedOutcome};
-use crate::ai_engine::spanwrite::{self, SelectorVerdict, SpanVerdict};
+use crate::persist::{self, PersistError, TransactOpts, VerifiedOutcome};
+use crate::spanwrite::{self, SelectorVerdict, SpanVerdict};
 use crate::aistate::{self, AddedProvider, AiStateOp, BlockedSelection, StateError, StateTxError};
 
 /// The strict deadline for definition writes:
@@ -1132,15 +1136,15 @@ pub enum CredentialDeleteOutcome {
 /// it.
 pub fn setup_credential(
     ai_path: &Path,
-    consent: crate::ai_engine::gevcard::PlaintextConsent,
+    consent: crate::gevcard::PlaintextConsent,
     credential: &str,
     envelope: &client::CredentialEnvelope,
-) -> Result<crate::ai_engine::gevcard::SetupOutcome, ManageFailure> {
-    use crate::ai_engine::gevcard::{
+) -> Result<crate::gevcard::SetupOutcome, ManageFailure> {
+    use crate::gevcard::{
         FileCredentialStore, KeyringCandidate, SetupStores,
     };
     let _lock = acquire_management_lock(ai_path)?;
-    let keyring = crate::ai_engine::gevcard::KeyringCredentialStore::new();
+    let keyring = crate::gevcard::KeyringCredentialStore::new();
     let persistence = keyring.persistence();
     let dir = ai_path.parent().unwrap_or_else(|| Path::new(""));
     let file = FileCredentialStore::new(dir.join("gevcard.toml"));
@@ -1151,7 +1155,7 @@ pub fn setup_credential(
         }),
         file: Some(&file),
     };
-    Ok(crate::ai_engine::gevcard::setup_store_credential(
+    Ok(crate::gevcard::setup_store_credential(
         ai_path, &stores, consent, credential, envelope,
     ))
 }
@@ -1215,7 +1219,7 @@ pub fn delete_stored_credential(
     if !by.is_empty() {
         return Ok(CredentialDeleteOutcome::StillReferenced { by });
     }
-    let store = match crate::ai_engine::gevcard::installed_store(ai_path) {
+    let store = match crate::gevcard::installed_store(ai_path) {
         Ok(Some(store)) => store,
         Ok(None) => return Ok(CredentialDeleteOutcome::NoStoreInstalled),
         Err(e) => return Ok(CredentialDeleteOutcome::StoreFailed(e.to_string())),
@@ -3718,7 +3722,25 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai_engine::client::{CredentialEnvelope, StoreError};
+    use crate::client::{CredentialEnvelope, StoreError};
+
+    /// The state read these tests were written
+    /// against, in its A7d form: the tests read
+    /// the AI owner's slice (through `aistate`)
+    /// and assert over its `.ai` fields exactly
+    /// as they did over the host's whole-file
+    /// load — every assertion here reads the
+    /// slice alone, and the slice is what the
+    /// management layer writes.
+    struct LoadedState {
+        ai: aistate::AiSlice,
+    }
+
+    fn load_state(path: &Path) -> LoadedState {
+        LoadedState {
+            ai: aistate::load_from_path(path),
+        }
+    }
 
     #[test]
     fn a6g_completion_generated_credential_id_slugs_and_suffixes() {
@@ -3836,7 +3858,7 @@ mod tests {
         let text = std::fs::read_to_string(&ai).unwrap();
         assert!(text.starts_with(ELIGIBLE_AI), "original bytes preserved");
         assert!(text.contains("name = \"NewOne\""));
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.provider.as_deref(), Some("NewOne"));
         assert!(state.ai.providers.is_empty(), "nothing fell back to state");
         std::fs::remove_dir_all(&dir).ok();
@@ -3867,7 +3889,7 @@ mod tests {
             "activation rides the state transaction"
         );
         assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text, "ai.toml untouched");
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.providers[0].name, "Fallback");
         assert_eq!(state.ai.provider.as_deref(), Some("Fallback"));
@@ -3964,7 +3986,7 @@ mod tests {
         );
         let state_path = write(&dir, "state.toml", &fallback_block("STUB", "https://b.test/v1"));
         let file = AiProviders::load_from(&ai);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         let effective = effective_list(&file, &state.ai.providers);
         assert_eq!(effective.len(), 2, "the merge keeps both spellings");
         let outcome = add_provider(&ai, &state_path, &provider("stub", "https://c.test/v1"));
@@ -4059,7 +4081,7 @@ mod tests {
             "{:?}",
             second.definition
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.provider.as_deref(), Some("Once"));
         std::fs::remove_dir_all(&dir).ok();
@@ -4141,7 +4163,7 @@ mod tests {
                 durability_uncertain: false
             }
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.provider.as_deref(), Some("Pending"));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4171,7 +4193,7 @@ mod tests {
             outcome.definition
         );
         assert_eq!(outcome.selection, SelectionHalf::NotApplicable);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         let entry = &state.ai.providers[0];
         assert_eq!(entry.base_url, "https://t2.test/v1");
         assert_eq!(entry.model, "m2");
@@ -4213,7 +4235,7 @@ mod tests {
             "{:?}",
             outcome.definition
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers[0].auth, AuthMethod::Env, "no silent method change");
         // stored WITH a reference: lands.
         let edit = ProviderEdit {
@@ -4227,7 +4249,7 @@ mod tests {
             "{:?}",
             outcome.definition
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers[0].auth, AuthMethod::Stored);
         assert_eq!(state.ai.providers[0].credential, "cred-1");
         // Emptying the reference under `stored`
@@ -4245,7 +4267,7 @@ mod tests {
             "{:?}",
             outcome.definition
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers[0].credential, "cred-1");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4273,7 +4295,7 @@ mod tests {
             outcome.facts.origin_rebind_required,
             "the outcome carries the origin-rebinding consequence as a fact"
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers[0].base_url, "https://new.test/v1");
         assert_eq!(
             state.ai.providers[0].credential, "cred-1",
@@ -4469,7 +4491,7 @@ mod tests {
         let parsed = AiProviders::from_toml_str(&text);
         assert_eq!(parsed.preferred.as_deref(), Some("TwoEU"));
         assert_eq!(parsed.list.len(), 2);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.provider.as_deref(), Some("TwoEU"));
         assert_eq!(state.ai.model_for("TwoEU"), Some("custom-m"));
         assert_eq!(state.ai.model_for("Two"), None);
@@ -4558,7 +4580,7 @@ mod tests {
         // The file's provider definitions are
         // untouched by the selector write.
         assert_eq!(AiProviders::from_toml_str(&text).list.len(), 2);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers[0].name, "BetaEU");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4599,7 +4621,7 @@ mod tests {
             outcome.selection
         );
         assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers[0].name, "BetaEU");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4703,7 +4725,7 @@ mod tests {
         );
         assert!(outcome.facts.shadowed);
         let file = AiProviders::load_from(&ai);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         let effective = effective_list(&file, &state.ai.providers);
         assert_eq!(effective[0].model, "mf", "the file's definition still stands effective");
         std::fs::remove_dir_all(&dir).ok();
@@ -4735,7 +4757,7 @@ mod tests {
             },
             "the migration rides the rename's transaction"
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers[0].name, "New");
         assert_eq!(state.ai.provider.as_deref(), Some("New"), "the pick followed");
         assert_eq!(state.ai.model_for("New"), Some("mx"), "the override followed");
@@ -4815,7 +4837,7 @@ mod tests {
             "{:?}",
             retry.definition
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.providers[0].name, "New");
         assert_eq!(state.ai.providers[0].model, "m2");
@@ -4879,7 +4901,7 @@ mod tests {
         assert!(outcome.overrides_dropped);
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert_eq!(outcome.credential, CredentialFate::NotApplicable);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.provider, None);
         assert_eq!(state.ai.model_for("Gone"), None);
         assert_eq!(state.ai.providers.len(), 1);
@@ -4915,7 +4937,7 @@ mod tests {
             }),
             "promotion is disclosed, with the endpoint that now stands in"
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.providers.len(), 1);
         assert_eq!(state.ai.providers[0].base_url, "https://two.test/v1");
         std::fs::remove_dir_all(&dir).ok();
@@ -5029,7 +5051,7 @@ mod tests {
         // so the default does not silently inherit
         // the removed selection's sends.
         assert!(outcome.selection_blocked);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.provider, None, "the pick was cleared");
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Existing");
@@ -5049,8 +5071,8 @@ mod tests {
         ai: &Path,
         state_path: &Path,
         pick: Option<&str>,
-    ) -> crate::ai_engine::client::AiConfig {
-        let state = crate::state::load_from_path(state_path);
+    ) -> crate::client::AiConfig {
+        let state = load_state(state_path);
         let parsed = AiProviders::load_from(ai);
         let fallbacks: Vec<Provider> =
             state.ai.providers.iter().map(provider_from_added).collect();
@@ -5107,7 +5129,7 @@ mod tests {
         );
         assert!(outcome.pick_cleared);
         assert!(outcome.selection_blocked, "the block is recorded, not just disclosed");
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.provider, None);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Twin");
@@ -5121,9 +5143,9 @@ mod tests {
         assert_eq!(cfg.provider_name, "Twin");
         assert_eq!(cfg.base_url, "", "no endpoint on a blocked config");
         assert!(cfg.selection_block.is_some());
-        let mut session = crate::ai_engine::session::Session::new();
+        let mut session = crate::session::Session::new();
         session.set_config(cfg);
-        let target = crate::ai_engine::ailog::TargetInfo {
+        let target = crate::ailog::TargetInfo {
             kind: "document",
             ranges: Vec::new(),
             breadcrumb: String::new(),
@@ -5131,8 +5153,8 @@ mod tests {
         let sent = session.send("anything", Vec::new(), &target);
         assert_eq!(
             sent,
-            crate::ai_engine::session::SendOutcome::Refused(
-                crate::ai_engine::session::Refusal::SelectedProviderRejected
+            crate::session::SendOutcome::Refused(
+                crate::session::Refusal::SelectedProviderRejected
             )
         );
         // The block is name-scoped: the surviving
@@ -5172,7 +5194,7 @@ mod tests {
             })
         );
         assert!(outcome.selection_blocked);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         // A send for the name refuses...
         let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
@@ -5190,7 +5212,7 @@ mod tests {
             outcome.definition,
             EditDefinition::Edited { home: Home::State, .. }
         ));
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert!(state.ai.blocked.is_empty(), "the edit lifted the block");
         let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
         assert_eq!(cfg.provider_name, "Twin");
@@ -5224,7 +5246,7 @@ mod tests {
         assert!(outcome.selection_blocked);
         let parsed = AiProviders::load_from(&ai);
         assert_eq!(parsed.preferred, None, "the selector no longer names the name");
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Twin");
         // And the name is blocked on the send
@@ -5247,7 +5269,7 @@ mod tests {
         ));
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert!(!outcome.selection_blocked);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert!(state.ai.blocked.is_empty());
         assert_eq!(state.ai.provider.as_deref(), Some("A"), "the pick is untouched");
         std::fs::remove_dir_all(&dir).ok();
@@ -5279,7 +5301,7 @@ mod tests {
         ));
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert!(outcome.selection_blocked, "the vacated selected name blocks");
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Gone");
         assert!(
@@ -5325,7 +5347,7 @@ mod tests {
         assert_eq!(outcome.aftermath, Some(EffectiveAftermath::NameVacated));
         assert!(outcome.selector_cleared);
         assert!(outcome.selection_blocked, "the vacated selected name blocks");
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Gone");
         // The fallthrough refuses; an explicit
@@ -5370,7 +5392,7 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert!(state.ai.blocked.is_empty(), "the block lifted");
         assert_eq!(state.ai.provider.as_deref(), Some("Twin"));
         let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
@@ -5409,7 +5431,7 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.blocked.len(), 1, "Gone's block stands");
         assert_eq!(state.ai.blocked[0].name, "Gone");
         assert_eq!(state.ai.provider.as_deref(), Some("Stays"));
@@ -5442,7 +5464,7 @@ mod tests {
     /// the descriptor's merits.
     fn a6g_store_dir(tag: &str) -> PathBuf {
         let dir = test_dir(tag);
-        crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        crate::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
             .unwrap();
         dir
     }
@@ -5456,7 +5478,7 @@ mod tests {
         // the flow refuses and stores nothing;
         // with approval the credential lands and
         // the resolver's store reads it back.
-        use crate::ai_engine::gevcard::{PlaintextConsent, SetupOutcome, SetupRefusal};
+        use crate::gevcard::{PlaintextConsent, SetupOutcome, SetupRefusal};
         let dir = a6g_store_dir("setup-credential");
         let ai = write(
             &dir,
@@ -5473,7 +5495,7 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        let store = crate::ai_engine::gevcard::installed_store(&ai)
+        let store = crate::gevcard::installed_store(&ai)
             .unwrap()
             .expect("the file policy installs a store");
         assert!(matches!(
@@ -5497,7 +5519,7 @@ mod tests {
         // lock through the A6f-3 join point: with
         // the lock held, each reports the typed
         // contention failure instead of proceeding.
-        use crate::ai_engine::gevcard::PlaintextConsent;
+        use crate::gevcard::PlaintextConsent;
         let dir = test_dir("credential-lock");
         let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
         let state_path = write(&dir, "state.toml", "");
@@ -5526,8 +5548,8 @@ mod tests {
         // requester's own does not); with the way
         // clear, the store's own outcome classes
         // are reported as they come.
-        use crate::ai_engine::client::StoreDeleteOutcome;
-        use crate::ai_engine::gevcard::{PlaintextConsent, SetupOutcome};
+        use crate::client::StoreDeleteOutcome;
+        use crate::gevcard::{PlaintextConsent, SetupOutcome};
         let dir = a6g_store_dir("delete-credential");
         let ai = write(
             &dir,
@@ -5619,7 +5641,7 @@ mod tests {
         // fallback shadowed by a same-named file
         // provider, and a second same-named file
         // entry shadowed by the first.
-        use crate::ai_engine::gevcard::{PlaintextConsent, SetupOutcome};
+        use crate::gevcard::{PlaintextConsent, SetupOutcome};
         let envelope = a6g_envelope();
 
         // Shape 1: the state's P2 (stored,
@@ -5648,7 +5670,7 @@ mod tests {
             matches!(&outcome, CredentialDeleteOutcome::StillReferenced { by } if by == &vec!["P2".to_string()]),
             "the shadowed state fallback protects the credential: {outcome:?}"
         );
-        let store = crate::ai_engine::gevcard::installed_store(&ai)
+        let store = crate::gevcard::installed_store(&ai)
             .unwrap()
             .expect("the store is installed");
         assert!(
@@ -5678,7 +5700,7 @@ mod tests {
             matches!(&outcome, CredentialDeleteOutcome::StillReferenced { by } if by == &vec!["P2".to_string()]),
             "the shadowed file twin protects the credential: {outcome:?}"
         );
-        let store = crate::ai_engine::gevcard::installed_store(&ai)
+        let store = crate::gevcard::installed_store(&ai)
             .unwrap()
             .expect("the store is installed");
         assert!(
@@ -5714,7 +5736,7 @@ mod tests {
         );
         assert_eq!(outcome.selection, SelectionHalf::Pending);
         assert!(!outcome.pick_cleared);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(
             state.ai.provider.as_deref(),
             Some("Twin"),
@@ -5738,7 +5760,7 @@ mod tests {
             outcome.selection_blocked,
             "the block the first attempt owed is now recorded"
         );
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(state.ai.provider, None);
         assert_eq!(state.ai.blocked.len(), 1);
         assert_eq!(state.ai.blocked[0].name, "Twin");
@@ -5842,7 +5864,7 @@ mod tests {
         }
         assert_eq!(outcome.selection, SelectionHalf::NotAttempted);
         assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_text);
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert_eq!(
             state.ai.provider.as_deref(),
             Some("Quoted"),
@@ -5864,13 +5886,13 @@ mod tests {
         let state_path = write(&dir, "state.toml", "ai_provider = \"Only\"\n");
         let outcome = remove_provider(&ai, &state_path, "Only", None);
         assert!(outcome.selection_blocked);
-        assert_eq!(crate::state::load_from_path(&state_path).ai.blocked.len(), 1);
+        assert_eq!(load_state(&state_path).ai.blocked.len(), 1);
         let outcome = add_provider(&ai, &state_path, &provider("NewOne", "https://new.test/v1"));
         assert!(matches!(
             outcome.definition,
             AddDefinition::Appended { .. }
         ));
-        let state = crate::state::load_from_path(&state_path);
+        let state = load_state(&state_path);
         assert!(
             state.ai.blocked.is_empty(),
             "the activation lifted every recorded block"
@@ -6197,7 +6219,7 @@ mod tests {
         let mut tags = [a.as_str(), b.as_str()];
         tags.sort();
         assert_eq!(tags, ["duplicate", "stored"]);
-        let state = crate::state::load_from_path(&dir.join("state.toml"));
+        let state = load_state(&dir.join("state.toml"));
         assert_eq!(
             state
                 .ai
@@ -6231,7 +6253,7 @@ mod tests {
             ["duplicate", "edited"],
             "the state transaction serializes the renames: the second validation sees the first's new name"
         );
-        let state = crate::state::load_from_path(&dir.join("state.toml"));
+        let state = load_state(&dir.join("state.toml"));
         let names: Vec<&str> = state
             .ai
             .providers
@@ -6262,7 +6284,7 @@ mod tests {
         write(&dir, "state.toml", &state_text);
         let (a, b) = race_pair(RACE_CRED, &dir);
         assert_eq!((a.as_str(), b.as_str()), ("edited", "edited"));
-        let state = crate::state::load_from_path(&dir.join("state.toml"));
+        let state = load_state(&dir.join("state.toml"));
         let cred_of = |n: &str| {
             state
                 .ai
@@ -6307,7 +6329,7 @@ mod tests {
             "exactly one creation lands across homes: add={a}, rename={b}"
         );
         let file = AiProviders::load_from(&ai);
-        let state = crate::state::load_from_path(&dir.join("state.toml"));
+        let state = load_state(&dir.join("state.toml"));
         let in_file = file.list.iter().filter(|p| p.name == "Racer").count();
         let in_state = state
             .ai

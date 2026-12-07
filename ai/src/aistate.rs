@@ -10,25 +10,35 @@
 //! AI keys (`ai_provider`, `ai_models`,
 //! `ai_providers`, `ai_blocked`). The viewer keys
 //! (`preset`, `compact`, `comments`) belong to
-//! [`crate::state`]. Both owners write through
-//! the one shared transaction machinery in
-//! [`crate::statefile`] — the same lock, the same
-//! corruption recovery, the same unknown-field
-//! preservation — and each owner's op type names
-//! only its own keys, so a write through one
-//! owner cannot touch the other owner's fields.
+//! the host crate's state module. Both owners
+//! write through the one shared transaction
+//! machinery in [`crate::statefile`] — the same
+//! lock, the same corruption recovery, the same
+//! unknown-field preservation — and each owner's
+//! op type names only its own keys, so a write
+//! through one owner cannot touch the other
+//! owner's fields. At A7d this owner moved into
+//! gev-ai with the machinery; its parse and
+//! render are its own now (the per-owner
+//! separation plan §3.4 assigned to this move):
+//! the viewer keys are preserved unknowns to
+//! this owner, carried through its rewrites
+//! verbatim, in their canonical positions.
 //! Only NAMES live here — provider names, model
 //! ids, and the NAMES of key environment
 //! variables; a key itself is never state.
 
 use std::path::{Path, PathBuf};
 
-use crate::ai_engine::client::{interpret_auth, AuthMethod};
-use crate::ai_engine::persist::TransactOpts;
-use crate::state::PersistedState;
-use crate::statefile::{self, OpApply};
+use crate::client::{interpret_auth, AuthMethod};
+use crate::persist::TransactOpts;
+use crate::statefile::{self, OpApply, ParsedFile, StateContents};
 
 pub use crate::statefile::{StateCommit, StateError, StateTxError};
+
+/// The AI owner's committed transaction: the
+/// shared commit shape over this owner's slice.
+pub type AiCommit = StateCommit<AiSlice>;
 
 /// A provider the user added from the AI panel that
 /// could not be appended to `ai.toml` (or has not been
@@ -151,7 +161,7 @@ impl AiSlice {
 /// slice — absence is the ordinary case, never
 /// an error.
 pub fn load() -> AiSlice {
-    match crate::state::path() {
+    match path() {
         Some(path) => load_from_path(&path),
         None => AiSlice::default(),
     }
@@ -182,7 +192,10 @@ pub fn parse_ai(text: &str) -> AiSlice {
 /// per-field tolerant read of the four AI keys
 /// (a field that is missing or wrong-typed is
 /// ignored while its valid siblings still apply).
-pub(crate) fn parse_ai_value(doc: &toml::Value) -> AiSlice {
+/// Public because the host's whole-file state
+/// load composes this owner's read over the
+/// document it parsed (A7d).
+pub fn parse_ai_value(doc: &toml::Value) -> AiSlice {
     AiSlice {
         provider: doc
             .get("ai_provider")
@@ -373,9 +386,149 @@ impl AiStateOp {
     }
 }
 
-impl OpApply for AiStateOp {
-    fn apply(&self, state: &mut PersistedState) {
-        self.apply(&mut state.ai);
+impl OpApply<AiSlice> for AiStateOp {
+    fn apply(&self, state: &mut AiSlice) {
+        self.apply(state);
+    }
+}
+
+/// Serialize one table-class unknown key of an
+/// `[[ai_providers]]` entry as a fragment rooted at
+/// a synthetic `ai_providers` table, so the
+/// serializer emits the `[ai_providers.<key>]` (or
+/// `[[ai_providers.<key>]]`) headers that attach the
+/// value to the most recent entry. Like
+/// [`statefile::render_fragment`], a pathological
+/// value degrades to dropping this key rather than
+/// failing the whole write.
+fn render_entry_table_fragment(key: &str, value: &toml::Value) -> String {
+    let mut entry_map = toml::map::Map::new();
+    entry_map.insert(key.to_string(), value.clone());
+    let mut root = toml::map::Map::new();
+    root.insert(
+        "ai_providers".to_string(),
+        toml::Value::Table(entry_map),
+    );
+    toml::to_string(&toml::Value::Table(root)).unwrap_or_default()
+}
+
+impl StateContents for AiSlice {
+    const KNOWN_KEYS: &'static [&'static str] =
+        &["ai_provider", "ai_models", "ai_providers", "ai_blocked"];
+
+    fn parse_doc(doc: &toml::Value) -> Self {
+        parse_ai_value(doc)
+    }
+
+    /// Render the file from the AI owner's view:
+    /// the preserved viewer scalars first, in
+    /// their canonical order, then this slice's
+    /// own sections — the historical writer's
+    /// byte layout, produced from this owner's
+    /// side of the split (A7d). Fields the slice
+    /// does not state are omitted — a transaction
+    /// never invents values for fields its ops
+    /// did not touch.
+    fn render(&self, file: &ParsedFile<Self>) -> String {
+        let ai = self;
+        let mut text = String::new();
+        // The viewer owner's scalars, preserved:
+        // carried verbatim, in canonical position
+        // at the head of the file.
+        for key in ["preset", "compact", "comments"] {
+            if let Some(value) = file.unknown_scalar(key) {
+                text.push_str(&statefile::render_entry(key, value));
+            }
+        }
+        if let Some(provider) = &ai.provider {
+            text.push_str(&format!(
+                "ai_provider = {}\n",
+                statefile::basic_string(provider)
+            ));
+        }
+        text.push_str(&statefile::render_fragment(
+            &file.unknown_scalars_except(&["preset", "compact", "comments"]),
+        ));
+        if !ai.models.is_empty() {
+            let mut models = ai.models.clone();
+            models.sort();
+            text.push_str("\n[ai_models]\n");
+            for (name, model) in models {
+                text.push_str(&format!(
+                    "{} = {}\n",
+                    statefile::basic_string(&name),
+                    statefile::basic_string(&model)
+                ));
+            }
+        }
+        for provider in &ai.providers {
+            // The auth lines follow the append block's
+            // rule (A6d): present only where the legacy
+            // derivation from `api_key_env` would lose
+            // them, so an ordinary env or keyless entry
+            // keeps the exact bytes it has always had,
+            // and a stored entry carries both lines.
+            let mut auth_lines = String::new();
+            if provider.auth != AuthMethod::derive(&provider.api_key_env) {
+                auth_lines.push_str(&format!(
+                    "auth = {}\n",
+                    statefile::basic_string(provider.auth.as_str())
+                ));
+            }
+            if !provider.credential.is_empty() {
+                auth_lines.push_str(&format!(
+                    "credential = {}\n",
+                    statefile::basic_string(&provider.credential)
+                ));
+            }
+            text.push_str(&format!(
+                "\n[[ai_providers]]\nname = {}\nbase_url = {}\napi_key_env = {}\n{}model = {}\n",
+                statefile::basic_string(&provider.name),
+                statefile::basic_string(&provider.base_url),
+                statefile::basic_string(&provider.api_key_env),
+                auth_lines,
+                statefile::basic_string(&provider.model),
+            ));
+            // The entry's preserved unknown keys (A6g
+            // step 0), re-rendered semantically: values
+            // that can stand on a `key = value` line go
+            // inside the entry's block; table-class
+            // values (tables, arrays of tables) go after
+            // it as `[ai_providers.<key>]` fragments —
+            // a dotted header there attaches to the
+            // array's most recent element, which is
+            // this entry, provided it is emitted before
+            // the next `[[ai_providers]]` header (the
+            // loop's order guarantees that). Formatting
+            // is the serializer's, not the source's:
+            // semantic preservation, not byte-exactness.
+            // Two passes, not source order: every inline
+            // value must precede the first table header,
+            // or it would land inside that subtable.
+            for (key, value) in &provider.unknown {
+                if !statefile::is_table_class(value) {
+                    let entry = (key.clone(), value.clone());
+                    text.push_str(&statefile::render_fragment(std::slice::from_ref(&entry)));
+                }
+            }
+            for (key, value) in &provider.unknown {
+                if statefile::is_table_class(value) {
+                    text.push_str(&render_entry_table_fragment(key, value));
+                }
+            }
+        }
+        for blocked in &ai.blocked {
+            text.push_str(&format!(
+                "\n[[ai_blocked]]\nname = {}\nreason = {}\n",
+                statefile::basic_string(&blocked.name),
+                statefile::basic_string(&blocked.reason),
+            ));
+        }
+        for entry in &file.unknown_tables {
+            text.push('\n');
+            text.push_str(&statefile::render_fragment(std::slice::from_ref(entry)));
+        }
+        text
     }
 }
 
@@ -392,7 +545,7 @@ pub fn transact_state(
     path: &Path,
     opts: &TransactOpts,
     ops: &[AiStateOp],
-) -> Result<StateCommit, StateError> {
+) -> Result<AiCommit, StateError> {
     statefile::transact_ops(path, opts, ops)
 }
 
@@ -416,17 +569,16 @@ pub fn transact_state_with<T, E>(
     path: &Path,
     opts: &TransactOpts,
     compute: impl FnOnce(&AiSlice) -> Result<(Vec<AiStateOp>, T), E>,
-) -> Result<(StateCommit, T), StateTxError<E>> {
-    statefile::transact(path, opts, |fresh: &PersistedState| {
-        compute(&fresh.ai)
-    })
+) -> Result<(AiCommit, T), StateTxError<E>> {
+    statefile::transact(path, opts, compute)
 }
 
-/// The state file's path, re-exported for the
-/// AI owner's callers (the resolution itself is
-/// the viewer owner's — one file, one path).
+/// The state file's path (the engine's shared
+/// resolution in [`crate::paths`] — one file,
+/// one path, the same home chain the host's
+/// viewer owner resolves through).
 pub fn path() -> Option<PathBuf> {
-    crate::state::path()
+    crate::paths::state_path_with(&|name| std::env::var_os(name))
 }
 
 #[cfg(test)]
@@ -461,16 +613,24 @@ mod tests {
         )
         .unwrap();
         // The viewer triple survives semantically…
-        let back = crate::state::load_from_path(&path);
-        assert_eq!(back.preset, Some("Matrix".to_string()));
-        assert_eq!(back.compact, Some(true));
-        assert_eq!(back.comments, Some(false));
-        // …the AI writes landed…
-        assert_eq!(back.ai.provider.as_deref(), Some("Local"));
-        assert_eq!(back.ai.model_for("Local"), Some("llama3.2"));
-        // …the unknowns survive semantically…
+        // (read back as the preserved values they
+        // are to this owner — the viewer owner's
+        // own typed read-back lives in the host
+        // crate, whose cross-owner pins cover the
+        // pair; A7d.)
         let text = std::fs::read_to_string(&path).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
+        {
+            let table = value.as_table().unwrap();
+            assert_eq!(table["preset"], toml::Value::String("Matrix".into()));
+            assert_eq!(table["compact"], toml::Value::Boolean(true));
+            assert_eq!(table["comments"], toml::Value::Boolean(false));
+        }
+        // …the AI writes landed…
+        let back = load_from_path(&path);
+        assert_eq!(back.provider.as_deref(), Some("Local"));
+        assert_eq!(back.model_for("Local"), Some("llama3.2"));
+        // …the unknowns survive semantically…
         let table = value.as_table().unwrap();
         assert_eq!(table["future_note"], toml::Value::String("keep me".into()));
         assert_eq!(table["future_table"]["level"], toml::Value::Integer(3));
