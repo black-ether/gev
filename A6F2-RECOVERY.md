@@ -6,9 +6,17 @@ restart, read this file first, then inspect `git status` and the latest
 commit, and reconcile the actual filesystem state against this record before
 resuming.
 
-Last updated: 2026-12-07 (Asia/Shanghai), at the strategy change ordered by
-Jojo: feature implementation is PAUSED; the work proceeds by incremental
-audit under a restart-resilient workflow (see "Workflow rules" below).
+Last updated: 2026-12-07 (Asia/Shanghai). **A6f-2 is ACCEPTED and
+CLOSED** (Jojo, 2026-12-07): Windows verification passed, and Hana's
+verification on GitHub's native macos-15 runner also passed. The
+disclosed platform-testing limitation (no Windows-target check on the
+Linux VM) and the comments-smoke fixture failure were accepted as
+recorded; the reconstructed fixture was subsequently corrected
+(3-line module doc; doc comment on line 5) and the comments smoke now
+passes 8/8 on both the current and the pre-draft baseline binaries —
+a copy of the corrected fixture is kept at
+`~/workspace/a6f2-investigation/sample.rs.fixture` against future
+/tmp wipes. A6f-3 proceeds under `A6F3-RECOVERY.md`.
 
 ## Branches and revisions
 
