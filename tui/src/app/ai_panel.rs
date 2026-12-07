@@ -173,6 +173,24 @@ pub struct AiPanel {
     /// (the historical preference behaviour); only
     /// the disk record is outstanding.
     pub(super) pending_select: Option<PendingSelect>,
+    /// The in-flight connection test's receiver
+    /// (A6g step 4): the test runs on a thread
+    /// (it performs real HTTP) and reports back
+    /// the provider name it tested with its
+    /// two-step report.
+    test_rx: Option<Receiver<(String, ai::ConnectionReport)>>,
+    /// The provider a removal is armed for (A6g
+    /// step 4): the first Delete press arms,
+    /// a second Delete on the same provider
+    /// removes. Any other dropdown key disarms.
+    remove_arm: Option<String>,
+    /// The provider a connection test is armed
+    /// for (A6g step 4): the first Ctrl+T press
+    /// discloses the possibly-billable chat step
+    /// and arms; a second Ctrl+T on the same
+    /// provider runs the test. Any other dropdown
+    /// key disarms.
+    test_arm: Option<String>,
     /// The key-setup notice has been shown for the
     /// current panel open (it is a notice inside the
     /// panel now, once per open — the panel itself
@@ -219,7 +237,18 @@ pub(super) enum DropItem {
     CurrentModel,
 }
 
-/// The add-provider form's state: four text fields
+/// What the provider form is doing (A6g step 4):
+/// adding a new provider, or editing the named
+/// existing one (the name it was opened with —
+/// the definition the confirm addresses, whatever
+/// the Name field is changed to).
+#[derive(Debug)]
+pub(super) enum FormMode {
+    Add,
+    Edit { original: String },
+}
+
+/// The provider form's state: four text fields
 /// (Name, Base URL, API key env var, Model), the
 /// focused field, its cursor (a char index), and a
 /// validation error to show. The form collects the key
@@ -230,6 +259,7 @@ pub(super) struct ProviderForm {
     field: usize,
     cursor: usize,
     pub(super) error: Option<String>,
+    mode: FormMode,
 }
 
 /// The stored-credential form's state (A6g
@@ -346,17 +376,22 @@ impl Model {
         true
     }
 
-    /// The `a` key: open the ask panel — or, when the
-    /// config expects a key the environment does not
-    /// have, show the setup notice naming the config
-    /// file and the variable instead of a broken panel.
-    pub(super) fn open_ai_panel(&mut self) {
-        let _ = ai::ensure_template();
-        // A fresh load on every open: an ai.toml edit
-        // takes effect on the next open. Providers the
-        // panel itself added that live in state join
-        // the file's list through the engine's merge
-        // (the file wins name clashes).
+    /// (Re)load the provider set from both homes,
+    /// thread the state's removal blocks into it,
+    /// resolve the effective config through the
+    /// engine's one resolution, and apply it to
+    /// the session. Used at panel open (a fresh
+    /// load: an ai.toml edit takes effect) and
+    /// after every management-layer operation the
+    /// panel drives (A6g), so the working list,
+    /// the active index, and the armed block
+    /// always reflect what the operation left on
+    /// disk. Returns the resolved config, the
+    /// load's auth-rejection wordings, and the
+    /// explicitly requested provider name (the
+    /// remembered pick, else the config selector)
+    /// for the caller's notices.
+    fn ai_reresolve(&mut self) -> (ai::AiConfig, Vec<String>, Option<String>) {
         let parsed = ai::load_providers();
         let fallbacks: Vec<ai::Provider> = self
             .state_ai
@@ -392,12 +427,12 @@ impl Model {
         self.ai.providers = merged.list.clone();
         self.ai.system_extra = merged.system_prompt_extra.clone();
         self.ai.context_policy = merged.context_policy;
+        self.ai.log_dir_cfg = merged.log_dir.clone();
         // The name the user explicitly selected, when
         // either selection source names one: the
         // remembered choice wins over the config's
         // `provider` selector, matching resolution's
-        // own order. The selection-fate notice below
-        // is measured against this name.
+        // own order.
         let requested = self
             .state_ai
             .provider
@@ -424,7 +459,26 @@ impl Model {
             .position(|p| p.name == selected.provider_name)
             .unwrap_or(0);
         self.ai_apply_provider();
-        self.ai.log_dir_cfg = merged.log_dir.clone();
+        let auth_errors = merged
+            .auth_errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        (selected, auth_errors, requested)
+    }
+
+    /// The `a` key: open the ask panel — or, when the
+    /// config expects a key the environment does not
+    /// have, show the setup notice naming the config
+    /// file and the variable instead of a broken panel.
+    pub(super) fn open_ai_panel(&mut self) {
+        let _ = ai::ensure_template();
+        // A fresh load on every open: an ai.toml edit
+        // takes effect on the next open. Providers the
+        // panel itself added that live in state join
+        // the file's list through the engine's merge
+        // (the file wins name clashes).
+        let (selected, auth_errors, requested) = self.ai_reresolve();
         // The selection snapshot, taken once at the
         // open: it is both a fresh conversation's
         // target and the yardstick a selection-
@@ -487,7 +541,7 @@ impl Model {
         // surfaced, one notice each: a rejected
         // provider must never just be silently absent
         // from the switcher.
-        for error in &merged.auth_errors {
+        for error in &auth_errors {
             self.ai_notice(format!("ai.toml: {error}"));
         }
         // The selection's fate, stated once at open
@@ -2000,14 +2054,48 @@ impl Model {
     /// owns them all.
     fn handle_dropdown_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The operation keys (A6g steps 3–4) run
+        // first: they manage their own arm state.
+        // Every other key disarms both armed
+        // operations before it is handled.
         match key.code {
-            KeyCode::Esc => self.ai.dropdown = None,
-            KeyCode::Char('p' | 'P') if ctrl => self.ai.dropdown = None,
+            KeyCode::Char('e' | 'E') if ctrl => {
+                self.ai.remove_arm = None;
+                self.ai.test_arm = None;
+                if let Some(idx) = self.dropdown_target_provider() {
+                    self.ai_open_edit_form(idx);
+                }
+                return false;
+            }
+            KeyCode::Delete => {
+                self.ai.test_arm = None;
+                if let Some(idx) = self.dropdown_target_provider() {
+                    self.ai_remove_provider(idx);
+                }
+                return false;
+            }
+            KeyCode::Char('t' | 'T') if ctrl => {
+                self.ai.remove_arm = None;
+                if let Some(idx) = self.dropdown_target_provider() {
+                    self.ai_test_connection(idx);
+                }
+                return false;
+            }
             KeyCode::Char('k' | 'K') if ctrl => {
+                self.ai.remove_arm = None;
+                self.ai.test_arm = None;
                 if let Some(idx) = self.dropdown_target_provider() {
                     self.ai_open_credential_form(idx);
                 }
+                return false;
             }
+            _ => {}
+        }
+        self.ai.remove_arm = None;
+        self.ai.test_arm = None;
+        match key.code {
+            KeyCode::Esc => self.ai.dropdown = None,
+            KeyCode::Char('p' | 'P') if ctrl => self.ai.dropdown = None,
             KeyCode::Up => {
                 if let Some(d) = &mut self.ai.dropdown {
                     d.selected = d.selected.saturating_sub(1);
@@ -2031,6 +2119,7 @@ impl Model {
                             field: 0,
                             cursor: 0,
                             error: None,
+                            mode: FormMode::Add,
                         });
                     }
                     Some(DropItem::Model(i)) => self.ai_pick_model(i),
@@ -2166,41 +2255,74 @@ impl Model {
         }
     }
 
-    /// Confirm the add-provider form: validate, persist
-    /// (append to `ai.toml` when provably safe, else
-    /// state), activate the new provider, and reopen
-    /// the dropdown on it.
+    /// Confirm the provider form (A6g step 4): the
+    /// add and edit flows both run through the
+    /// management layer — validation, the home
+    /// decision, persistence, and activation are
+    /// manage's; the form keeps the presentation
+    /// (its field wording, and the outcome-to-
+    /// notice mapping in the panel's voice). The
+    /// validation RULES are manage's (the brief's
+    /// split: rules in the core, wording in the
+    /// host): the empty-name/endpoint refusal is
+    /// worded here exactly as the form has always
+    /// worded it, over manage's verdict.
     fn ai_form_confirm(&mut self) {
         let Some(form) = self.ai.form.take() else {
             return;
         };
+        match &form.mode {
+            FormMode::Add => self.ai_form_confirm_add(form),
+            FormMode::Edit { original } => {
+                let original = original.clone();
+                self.ai_form_confirm_edit(form, &original);
+            }
+        }
+    }
+
+    /// Reopen the form with an error (the confirm
+    /// paths' shared failure shape).
+    fn ai_form_fail(&mut self, form: ProviderForm, msg: String) {
+        self.ai.form = Some(ProviderForm {
+            error: Some(msg),
+            ..form
+        });
+    }
+
+    /// The host wording for a management
+    /// validation refusal the form presents: the
+    /// empty-field rule and the duplicate rule
+    /// keep the form's historical sentences (the
+    /// brief's split — the rules are the core's,
+    /// the wording is the host's); every other
+    /// refusal carries manage's own wording.
+    fn validation_wording(failure: &crate::manage::ValidationFailure, name: &str) -> String {
+        use crate::manage::ValidationFailure;
+        match failure {
+            ValidationFailure::EmptyName | ValidationFailure::EmptyBaseUrl => {
+                "a provider needs a name and a base URL".to_string()
+            }
+            ValidationFailure::DuplicateName { .. } => {
+                format!("a provider named {name} already exists")
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// Confirm the form as an ADD (A6g step 4):
+    /// `manage::add_provider` validates, appends
+    /// to `ai.toml` when provably safe (else
+    /// stores in state), and activates the new
+    /// provider; the panel maps the outcome to
+    /// its historical notices, reloads, and
+    /// reopens the dropdown on the new provider
+    /// with its models loading — the flow the
+    /// form has always presented.
+    fn ai_form_confirm_add(&mut self, form: ProviderForm) {
         let name = form.fields[0].trim().to_string();
         let base_url = form.fields[1].trim().trim_end_matches('/').to_string();
         let api_key_env = form.fields[2].trim().to_string();
         let model = form.fields[3].trim().to_string();
-        let fail = |form: ProviderForm, msg: String, m: &mut Model| {
-            m.ai.form = Some(ProviderForm {
-                error: Some(msg),
-                ..form
-            });
-        };
-        if name.is_empty() || base_url.is_empty() {
-            fail(form, "a provider needs a name and a base URL".to_string(), self);
-            return;
-        }
-        if self
-            .ai
-            .providers
-            .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(&name))
-        {
-            fail(
-                form,
-                format!("a provider named {name} already exists"),
-                self,
-            );
-            return;
-        }
         // The form collects an env variable name (or
         // none): the method is the derivation from it,
         // exactly the shape the form has always made.
@@ -2213,15 +2335,52 @@ impl Model {
             auth,
             credential: String::new(),
         };
-        match ai::append_provider(&provider) {
-            ai::AppendAttempt::Appended {
+        let Some((ai_path, state_path)) = self.manage_paths() else {
+            self.ai_form_fail(
+                form,
+                "provider management is unavailable (no state location)".to_string(),
+            );
+            return;
+        };
+        use crate::manage::{AddDefinition, ManageFailure};
+        let outcome = crate::manage::add_provider(&ai_path, &state_path, &provider);
+        if let Some(backup) = &outcome.state_backup {
+            self.ai_notice(format!(
+                "the state file was malformed and was backed up to {}",
+                backup.display()
+            ));
+        }
+        match outcome.definition {
+            AddDefinition::Rejected(failure) => {
+                self.ai_form_fail(form, Self::validation_wording(&failure, &name));
+                return;
+            }
+            AddDefinition::Failed(ManageFailure::Append(failure)) => {
+                // A persistence failure is not the
+                // fallback decision: nothing is
+                // added anywhere; the form reopens
+                // with the failure as what it is.
+                self.ai_form_fail(
+                    form,
+                    format!("provider could not be saved to ai.toml: {failure}"),
+                );
+                return;
+            }
+            AddDefinition::Failed(failure) => {
+                self.ai_form_fail(
+                    form,
+                    format!("provider could not be saved: {failure}"),
+                );
+                return;
+            }
+            AddDefinition::Appended {
                 durability_uncertain,
             } => {
                 if durability_uncertain {
                     // The entry IS in ai.toml; only
                     // its durability confirmation
-                    // failed (amendment 5's committed
-                    // case, disclosed as such).
+                    // failed (the committed case,
+                    // disclosed as such).
                     self.ai_notice(format!(
                         "provider {name} added (saved to ai.toml — durability unconfirmed)"
                     ));
@@ -2229,48 +2388,75 @@ impl Model {
                     self.ai_notice(format!("provider {name} added (saved to ai.toml)"));
                 }
             }
-            ai::AppendAttempt::AlreadyCommitted => {
+            AddDefinition::StoredInState {
+                durability_uncertain,
+            } => {
+                if durability_uncertain {
+                    self.ai_notice(format!(
+                        "provider {name} added (stored in state.toml — durability unconfirmed)"
+                    ));
+                } else {
+                    self.ai_notice(format!(
+                        "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
+                    ));
+                }
+            }
+            AddDefinition::AlreadyCommitted => {
                 // A previous attempt's commit
                 // landed (its confirmation may have
                 // been the only casualty): the entry
-                // is in ai.toml, written once.
-                self.ai_notice(format!("provider {name} added (already saved in ai.toml)"));
-            }
-            ai::AppendAttempt::Ineligible => {
-                self.state_ai.providers.push(crate::state::AddedProvider {
-                    name: provider.name.clone(),
-                    base_url: provider.base_url.clone(),
-                    model: provider.model.clone(),
-                    api_key_env: provider.api_key_env.clone(),
-                    auth: provider.auth,
-                    credential: provider.credential.clone(),
-                    unknown: Vec::new(),
-                });
-                self.ai_notice(format!(
-                    "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"
-                ));
-            }
-            ai::AppendAttempt::Failed(failure) => {
-                // A persistence failure is not the
-                // fallback decision: the state route
-                // is a separate, strict operation,
-                // not a silent absorber of append
-                // failures. Nothing is added
-                // anywhere; the form reopens with
-                // the failure as what it is, and
-                // the user can retry or cancel.
-                fail(
-                    form,
-                    format!("provider could not be saved to ai.toml: {failure}"),
-                    self,
-                );
-                return;
+                // is in effect, written once. (The
+                // outcome does not say which home
+                // holds it, and the notice does not
+                // guess.)
+                self.ai_notice(format!("provider {name} added (already saved)"));
             }
         }
-        self.ai.providers.push(provider);
-        self.ai.active_provider = self.ai.providers.len() - 1;
-        self.state_ai.provider = Some(name);
-        self.persist_state();
+        // The activation half, reported as it came:
+        // a Pending activation is retried through
+        // the selection-retry path (its intent is
+        // exactly "make this the selection"); a
+        // Failed one is announced — the provider
+        // WAS added, and the session still shows
+        // it active (below), but the recorded pick
+        // is not its name.
+        match outcome.selection {
+            crate::manage::SelectionHalf::Pending => {
+                self.ai.pending_select = Some(PendingSelect {
+                    name: name.clone(),
+                    attempts: 0,
+                });
+                self.ai_notice(format!(
+                    "making {name} the active provider is still unconfirmed; it will be retried"
+                ));
+            }
+            crate::manage::SelectionHalf::Failed(reason) => {
+                self.ai_notice(format!(
+                    "provider {name} was added, but it could not be made the active provider: {reason}"
+                ));
+            }
+            _ => {}
+        }
+        // Land the session on the new provider, as
+        // the form always has: reload what the
+        // operation wrote, re-resolve, then take
+        // the new provider as the session's active
+        // one and open the dropdown on it with its
+        // models loading.
+        self.ai_reload_state();
+        self.ai_reresolve();
+        if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
+            self.ai.active_provider = idx;
+        }
+        self.state_ai.provider = Some(name.clone());
+        if self
+            .ai
+            .selection_block
+            .as_ref()
+            .is_some_and(|b| b.provider_name == name)
+        {
+            self.ai.selection_block = None;
+        }
         self.ai_apply_provider();
         self.ai.dropdown = Some(AiDropdown {
             filter: String::new(),
@@ -2286,6 +2472,183 @@ impl Model {
                 ));
             }
         }
+    }
+
+    /// Confirm the form as an EDIT (A6g step 4):
+    /// the changed fields only become a
+    /// `ProviderEdit` (an unchanged field is not
+    /// the edit's business — `apply_edit`'s
+    /// meaning-preserving rule for `auth` included:
+    /// the form never sends one), addressed at the
+    /// provider the form was opened with. A rename
+    /// rides the same edit; manage migrates the
+    /// selection with it.
+    fn ai_form_confirm_edit(&mut self, form: ProviderForm, original: &str) {
+        let Some(current) = self
+            .ai
+            .providers
+            .iter()
+            .find(|p| p.name == original)
+            .cloned()
+        else {
+            self.ai_form_fail(
+                form,
+                format!("provider {original} is no longer in the list"),
+            );
+            return;
+        };
+        let name = form.fields[0].trim().to_string();
+        let base_url = form.fields[1].trim().trim_end_matches('/').to_string();
+        let api_key_env = form.fields[2].trim().to_string();
+        let model = form.fields[3].trim().to_string();
+        let mut edit = crate::manage::ProviderEdit::default();
+        if name != current.name {
+            edit.new_name = Some(name.clone());
+        }
+        if base_url != current.base_url {
+            edit.base_url = Some(base_url);
+        }
+        if api_key_env != current.api_key_env {
+            edit.api_key_env = Some(api_key_env);
+        }
+        if model != current.model {
+            edit.model = Some(model);
+        }
+        if edit == crate::manage::ProviderEdit::default() {
+            self.ai_notice(format!("{original}: nothing changed"));
+            return;
+        }
+        let Some((ai_path, state_path)) = self.manage_paths() else {
+            self.ai_form_fail(
+                form,
+                "provider management is unavailable (no state location)".to_string(),
+            );
+            return;
+        };
+        let store = self.ai.session.credential_store();
+        let outcome = crate::manage::edit_provider(
+            &ai_path,
+            &state_path,
+            original,
+            None,
+            &edit,
+            store.map(|s| s.as_ref()),
+        );
+        if let Some(backup) = &outcome.state_backup {
+            self.ai_notice(format!(
+                "the state file was malformed and was backed up to {}",
+                backup.display()
+            ));
+        }
+        use crate::manage::{EditDefinition, Home};
+        match outcome.definition {
+            EditDefinition::Rejected(failure) => {
+                self.ai_form_fail(form, Self::validation_wording(&failure, &name));
+                return;
+            }
+            EditDefinition::Failed(failure) => {
+                self.ai_form_fail(form, format!("provider could not be saved: {failure}"));
+                return;
+            }
+            EditDefinition::NotFound => {
+                self.ai_form_fail(
+                    form,
+                    format!("provider {original} no longer exists in either config"),
+                );
+                return;
+            }
+            EditDefinition::Unmanaged { reason, .. } => {
+                self.ai_form_fail(
+                    form,
+                    format!(
+                        "this entry can't be edited here: {reason} — edit ai.toml by hand"
+                    ),
+                );
+                return;
+            }
+            EditDefinition::Edited {
+                home,
+                durability_uncertain,
+            } => {
+                let where_ = match home {
+                    Home::AiToml => "ai.toml",
+                    Home::State => "state.toml",
+                };
+                if durability_uncertain {
+                    self.ai_notice(format!(
+                        "provider {name} saved (in {where_} — durability unconfirmed)"
+                    ));
+                } else {
+                    self.ai_notice(format!("provider {name} saved (in {where_})"));
+                }
+            }
+            EditDefinition::AlreadyApplied { home } => {
+                let where_ = match home {
+                    Home::AiToml => "ai.toml",
+                    Home::State => "state.toml",
+                };
+                self.ai_notice(format!(
+                    "provider {name} already matches (saved in {where_})"
+                ));
+            }
+        }
+        // The facts a truthful report owes, in the
+        // panel's voice.
+        if outcome.facts.origin_rebind_required {
+            self.ai_notice(format!(
+                "{name}'s endpoint changed — its stored credential stays bound to the old endpoint and will be refused until the key is stored again (Ctrl+P, then Ctrl+K)"
+            ));
+        }
+        if outcome.facts.shadowed {
+            self.ai_notice(format!(
+                "note: another definition named {name} stands in the other config and still takes effect"
+            ));
+        }
+        if outcome.facts.credential_resolves == Some(false) {
+            self.ai_notice(format!(
+                "{name}'s credential reference does not resolve to a stored credential"
+            ));
+        }
+        match outcome.selection {
+            crate::manage::SelectionHalf::Pending => {
+                self.ai_notice(format!(
+                    "the selection migration for the rename is still unconfirmed — it completes on a later operation"
+                ));
+            }
+            crate::manage::SelectionHalf::Failed(reason) => {
+                self.ai_notice(format!(
+                    "the selection migration for the rename failed: {reason}"
+                ));
+            }
+            _ => {}
+        }
+        self.ai_reload_state();
+        self.ai_reresolve();
+    }
+
+    /// Open the provider form in edit mode for a
+    /// provider (A6g step 4), prefilled with its
+    /// current definition.
+    fn ai_open_edit_form(&mut self, idx: usize) {
+        let Some(provider) = self.ai.providers.get(idx).cloned() else {
+            return;
+        };
+        self.ai.dropdown = None;
+        let cursor = provider.name.chars().count();
+        self.ai.form = Some(ProviderForm {
+            fields: [
+                provider.name.clone(),
+                provider.base_url.clone(),
+                provider.api_key_env.clone(),
+                provider.model.clone(),
+            ],
+            field: 0,
+            cursor,
+            error: None,
+            mode: FormMode::Edit {
+                original: provider.name.clone(),
+            },
+        });
     }
 
     /// The provider an operation key in the
@@ -2653,6 +3016,234 @@ impl Model {
         }
     }
 
+    /// Remove a provider through the management
+    /// layer (A6g step 4). The first Delete press
+    /// arms (and says what will happen); the
+    /// second, on the same provider, runs
+    /// `manage::remove_provider` and reports the
+    /// outcome as it came — the definition's fate,
+    /// the selection half, a block the removal
+    /// set, and the credential's fate are separate
+    /// facts and are announced separately.
+    fn ai_remove_provider(&mut self, idx: usize) {
+        let Some(provider) = self.ai.providers.get(idx).cloned() else {
+            return;
+        };
+        if self.ai.remove_arm.as_deref() != Some(provider.name.as_str()) {
+            self.ai.remove_arm = Some(provider.name.clone());
+            self.ai_notice(format!(
+                "press Delete again to remove {} — its definition is deleted from its config; this cannot be undone from here",
+                provider.name
+            ));
+            return;
+        }
+        self.ai.remove_arm = None;
+        self.ai.dropdown = None;
+        let name = provider.name.clone();
+        let Some((ai_path, state_path)) = self.manage_paths() else {
+            self.ai_notice(
+                "provider management is unavailable (no state location)".to_string(),
+            );
+            return;
+        };
+        let outcome = crate::manage::remove_provider(&ai_path, &state_path, &name, None);
+        if let Some(backup) = &outcome.state_backup {
+            self.ai_notice(format!(
+                "the state file was malformed and was backed up to {}",
+                backup.display()
+            ));
+        }
+        use crate::manage::{CredentialFate, Home, RemoveDefinition};
+        match outcome.definition {
+            RemoveDefinition::Removed {
+                home,
+                durability_uncertain,
+            } => {
+                let where_ = match home {
+                    Home::AiToml => "ai.toml",
+                    Home::State => "state.toml",
+                };
+                if durability_uncertain {
+                    self.ai_notice(format!(
+                        "provider {name} removed (from {where_} — durability unconfirmed)"
+                    ));
+                } else {
+                    self.ai_notice(format!("provider {name} removed (from {where_})"));
+                }
+            }
+            RemoveDefinition::AlreadyApplied => {
+                self.ai_notice(format!("provider {name} is already removed"));
+            }
+            RemoveDefinition::Unmanaged { reason, .. } => {
+                self.ai_notice(format!(
+                    "{name} can't be removed here: {reason} — edit ai.toml by hand"
+                ));
+                return;
+            }
+            RemoveDefinition::NotFound { .. } => {
+                self.ai_notice(format!(
+                    "provider {name} is not in either config — nothing to remove"
+                ));
+                return;
+            }
+            RemoveDefinition::Failed(failure) => {
+                self.ai_notice(format!("provider {name} could not be removed: {failure}"));
+                return;
+            }
+        }
+        match outcome.selection {
+            crate::manage::SelectionHalf::Pending => {
+                self.ai_notice(format!(
+                    "{name}'s selection cleanup is still unconfirmed — removing it again completes it"
+                ));
+            }
+            crate::manage::SelectionHalf::Failed(reason) => {
+                self.ai_notice(format!(
+                    "{name}'s selection cleanup failed: {reason}"
+                ));
+            }
+            _ => {}
+        }
+        if outcome.selection_blocked {
+            self.ai_notice(format!(
+                "{name} was the selected provider — sends stay blocked until you explicitly select a provider (Ctrl+P)"
+            ));
+        }
+        match outcome.aftermath {
+            Some(crate::manage::EffectiveAftermath::Promoted {
+                name: promoted,
+                base_url,
+                ..
+            }) => {
+                self.ai_notice(format!(
+                    "the name {promoted} now stands for a different definition (endpoint {base_url})"
+                ));
+            }
+            Some(crate::manage::EffectiveAftermath::DefaultRestored) => {
+                self.ai_notice(
+                    "no providers remain — the built-in default provider stands in"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        match outcome.credential {
+            CredentialFate::StillReferenced { by } => {
+                self.ai_notice(format!(
+                    "{name}'s credential is still referenced by {} and was kept in the store",
+                    by.join(", ")
+                ));
+            }
+            CredentialFate::Orphaned => {
+                self.ai_notice(format!(
+                    "{name}'s stored credential is now orphaned — it stays in the credential store, referenced by no provider"
+                ));
+            }
+            CredentialFate::NotApplicable => {}
+        }
+        self.ai_reload_state();
+        self.ai_reresolve();
+        // If the removal left the session blocked
+        // (the removed name was the selection), say
+        // so in the block's own terms, as the open
+        // does.
+        if let Some(cfg) = self.ai.session.config().cloned() {
+            if let Some(block) = &cfg.selection_block {
+                self.ai_notice(format!(
+                    "the selected provider \"{}\" can't be used — sending is blocked until its definition is repaired or you select another provider (Ctrl+P)",
+                    block.provider_name
+                ));
+            }
+        }
+    }
+
+    /// Test a provider's connection through the
+    /// engine's `test_connection` (A6g step 4).
+    /// The first Ctrl+T press discloses the
+    /// possibly-billable chat step and arms; the
+    /// second, on the same provider, runs the
+    /// test on a thread (it performs real HTTP)
+    /// and the report lands through the poll path
+    /// — the two steps reported separately, as
+    /// the operation reports them.
+    fn ai_test_connection(&mut self, idx: usize) {
+        let Some(provider) = self.ai.providers.get(idx).cloned() else {
+            return;
+        };
+        if self.ai.test_arm.as_deref() != Some(provider.name.as_str()) {
+            self.ai.test_arm = Some(provider.name.clone());
+            self.ai_notice(format!(
+                "testing {} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it",
+                provider.name
+            ));
+            return;
+        }
+        self.ai.test_arm = None;
+        if self.ai.test_rx.is_some() {
+            self.ai_notice("a connection test is already running".to_string());
+            return;
+        }
+        let key = self.ai_provider_key_for(&provider);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let name = provider.name.clone();
+        let sent_name = name.clone();
+        std::thread::spawn(move || {
+            let report = ai::test_connection(&provider, key.as_deref());
+            let _ = tx.send((sent_name, report));
+        });
+        self.ai.test_rx = Some(rx);
+        self.ai_notice(format!("testing {name}'s connection…"));
+    }
+
+    /// Drain a finished connection test into
+    /// notices (called on every event-loop
+    /// iteration, alongside the model fetch).
+    fn poll_ai_test(&mut self) {
+        let Some(rx) = self.ai.test_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((name, report)) => {
+                match report.models {
+                    ai::ModelsStep::Ok { count } => {
+                        self.ai_notice(format!(
+                            "{name}: models endpoint OK ({count} models)"
+                        ));
+                    }
+                    ai::ModelsStep::Unsupported => {
+                        self.ai_notice(format!(
+                            "{name}: the endpoint does not offer model discovery — chat may still work"
+                        ));
+                    }
+                    ai::ModelsStep::Failed(e) => {
+                        self.ai_notice(format!("{name}: model discovery failed — {e}"));
+                    }
+                }
+                match report.chat {
+                    ai::ChatStep::Ok => {
+                        self.ai_notice(format!(
+                            "{name}: chat request OK — the provider answers"
+                        ));
+                    }
+                    ai::ChatStep::NotRunNoModel => {
+                        self.ai_notice(format!(
+                            "{name}: no model is chosen for it, so no chat request was sent"
+                        ));
+                    }
+                    ai::ChatStep::Failed(e) => {
+                        self.ai_notice(format!("{name}: chat request failed — {e}"));
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.ai.test_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ai_notice("the connection test ended unexpectedly".to_string());
+            }
+        }
+    }
+
     /// Drain the in-flight request's events (called on
     /// every event-loop iteration and poll timeout).
     /// The drain itself — event consumption, stream
@@ -2664,6 +3255,7 @@ impl Model {
     pub fn poll_ai_events(&mut self) {
         self.poll_ai_models();
         self.poll_pending_select();
+        self.poll_ai_test();
         // The host document for a possible NEED fetch,
         // built from the live fields by path — not via
         // `active_sections()`, whose whole-`self`
@@ -3160,6 +3752,8 @@ impl Model {
         let mut header = format!(" providers · models for {active_name}");
         if !filter.is_empty() {
             header.push_str(&format!(" · filter: {filter}"));
+        } else {
+            header.push_str(" · ^E edit · Del remove · ^T test · ^K key");
         }
         let mut rows: Vec<(Option<usize>, Line<'static>)> =
             vec![(None, Line::from(Span::styled(header, muted)))];
@@ -3277,8 +3871,12 @@ impl Model {
             "the env var NAME — never the key itself",
             "optional — or pick later with Ctrl+P",
         ];
+        let title = match &form.mode {
+            FormMode::Add => " add provider".to_string(),
+            FormMode::Edit { original } => format!(" edit provider — {original}"),
+        };
         let mut lines: Vec<Line<'static>> =
-            vec![Line::from(Span::styled(" add provider", accent))];
+            vec![Line::from(Span::styled(title, accent))];
         let mut cursor = (inner.x, inner.y);
         for (i, label) in LABELS.iter().enumerate() {
             let value = &form.fields[i];

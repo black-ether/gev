@@ -40,13 +40,14 @@ pub use crate::ai_engine::client::{
     parse_need, request_body_bytes, resolve_key, resolve_key_live,
     resolve_key_outcome, resolve_key_with_store, resolve_provider_key,
     resolve_provider_key_live, resolve_provider_key_with_store, spawn_models,
-    spawn_models_stored, spawn_request, spawn_request_traced,
+    spawn_models_stored, spawn_request, spawn_request_traced, test_connection,
     try_append_provider_to_config, AiConfig, AiEvent, AiProviders, AppendAttempt,
     AppendFailure, AppendOutcome, AuthMethod, AuthRejection, ChatMessage,
-    ContextPolicy, CredentialEnvelope, CredentialError, CredentialSecret,
-    CredentialStore, EndpointOrigin, KeyResolution, ModelInfo, Need, Provider,
-    SelectionBlock, StoreDeleteOutcome, StoreError, StoreWriteOutcome, Usage,
-    AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_KEY_ENV, DEFAULT_MODEL,
+    ChatStep, ConnectionReport, ContextPolicy, CredentialEnvelope, CredentialError,
+    CredentialSecret, CredentialStore, EndpointOrigin, KeyResolution, ModelInfo,
+    ModelsStep, Need, Provider, SelectionBlock, StoreDeleteOutcome, StoreError,
+    StoreWriteOutcome, Usage, AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_KEY_ENV,
+    DEFAULT_MODEL,
 };
 
 pub use crate::ai_engine::context::{

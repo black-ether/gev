@@ -549,10 +549,18 @@ fn a6c2_transactions_per_user_action() {
     open_ai(&mut m, "http://127.0.0.1:9");
     let n = count();
     form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "");
+    // A6g flip (was 2): the add now runs through
+    // the management layer, whose state-home add
+    // lands the strict definition and the pick in
+    // ONE transaction (the A6f-2 design), where
+    // the panel's own two-step write used two.
+    // The measured bound this pin exists for —
+    // one user action, a small known number of
+    // transactions, no write storm — still holds.
     assert_eq!(
         count() - n,
-        2,
-        "fallback add: the strict definitions, then the pick"
+        1,
+        "fallback add: the management layer's single state transaction"
     );
     let back = crate::state::load_from_path(&state_path);
     assert_eq!(back.ai.providers.len(), 1, "the definition landed");
@@ -4529,6 +4537,234 @@ fn a6g_credential_form_delete_refuses_while_another_provider_references_it() {
     );
 }
 
+/// The A6g step-4 fixture: a temp HOME whose
+/// ai.toml holds the given providers, with the
+/// state path attached (management paths live).
+/// The caller holds HOME_LOCK.
+fn a6g_ops_home(tag: &str, ai_toml: &str) -> (ConfigHome, Model) {
+    let home = ConfigHome::new(tag);
+    home.write_ai_toml(ai_toml);
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    (home, m)
+}
+
+#[test]
+fn a6g_edit_form_changes_a_model_through_the_management_layer() {
+    // A6g step 4: Ctrl+E on a provider row opens
+    // the form in edit mode; confirming a changed
+    // model lands the edit in ai.toml through
+    // manage (the span writer — the rest of the
+    // file is untouched), and the panel's working
+    // list reflects it.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_ops_home(
+        "a6g-edit",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('e'));
+    assert!(m.ai.form.is_some(), "the edit form opened");
+    // Field 3 (Model): Tab through, clear, retype.
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    for _ in 0..3 {
+        press(&mut m, KeyCode::Backspace);
+    }
+    for c in "a/2".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_none(), "the form closed on the landed edit");
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(text.contains("model = \"a/2\""), "the edit landed: {text}");
+    assert!(text.contains("name = \"Alpha\""), "the entry is intact: {text}");
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("provider Alpha saved (in ai.toml)")),
+        "the save is announced: {notices:?}"
+    );
+    assert_eq!(m.ai.providers[0].model, "a/2", "the working list reflects the edit");
+}
+
+#[test]
+fn a6g_edit_form_rename_migrates_the_pick() {
+    // A rename through the form rides manage's
+    // edit: the ai.toml selector-less pick in
+    // state follows the new name, and the session
+    // resolves the renamed provider.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_ops_home(
+        "a6g-rename",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
+    );
+    // Make Alpha the recorded pick first.
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Esc);
+    assert_eq!(m.state_ai.provider.as_deref(), Some("Alpha"));
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('e'));
+    assert!(m.ai.form.is_some());
+    for _ in 0..5 {
+        press(&mut m, KeyCode::Backspace);
+    }
+    for c in "Beta".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_none(), "the form closed on the rename");
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(text.contains("name = \"Beta\""), "the rename landed: {text}");
+    assert!(!text.contains("\"Alpha\""), "the old name is gone: {text}");
+    let state = crate::state::load_from_path(&home.config_dir().join("state.toml"));
+    assert_eq!(
+        state.ai.provider.as_deref(),
+        Some("Beta"),
+        "the pick migrated with the rename"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Beta");
+}
+
+#[test]
+fn a6g_remove_arms_then_removes_through_the_management_layer() {
+    // A6g step 4: Delete on a provider row arms
+    // (nothing is removed, and the arm says so);
+    // a second Delete runs manage's removal.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_ops_home(
+        "a6g-remove",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down); // Beta's row
+    press(&mut m, KeyCode::Delete);
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(text.contains("\"Beta\""), "the first Delete only arms: {text}");
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("press Delete again to remove Beta")),
+        "the arm is announced: {notices:?}"
+    );
+    press(&mut m, KeyCode::Delete);
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(!text.contains("\"Beta\""), "the removal landed: {text}");
+    assert!(text.contains("\"Alpha\""), "the other provider stands: {text}");
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("provider Beta removed (from ai.toml)")),
+        "the removal is announced: {notices:?}"
+    );
+    assert_eq!(m.ai.providers.len(), 1);
+    assert_eq!(m.ai.providers[0].name, "Alpha");
+}
+
+#[test]
+fn a6g_remove_of_the_selected_provider_blocks_the_session() {
+    // Removing the provider the pick names:
+    // manage sets the removal block (its
+    // aftermath here is NameVacated), and the
+    // panel's session lands on the blocked
+    // stand-in with the block announced — the
+    // remaining provider is NOT silently
+    // substituted.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_ops_home(
+        "a6g-remove-selected",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Enter); // pick Alpha (already active)
+    press(&mut m, KeyCode::Esc);
+    assert_eq!(m.state_ai.provider.as_deref(), Some("Alpha"));
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    // The dropdown reopens on the active row (Alpha).
+    press(&mut m, KeyCode::Delete);
+    press(&mut m, KeyCode::Delete);
+    let state = crate::state::load_from_path(&home.config_dir().join("state.toml"));
+    assert_eq!(state.ai.blocked.len(), 1, "the removal set the block");
+    assert_eq!(state.ai.blocked[0].name, "Alpha");
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert!(
+        cfg.selection_block.is_some(),
+        "the session is blocked, not substituted"
+    );
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("sending is blocked")),
+        "the block is announced: {notices:?}"
+    );
+}
+
+#[test]
+fn a6g_connection_test_discloses_then_reports_both_steps() {
+    // A6g step 4: the first Ctrl+T discloses the
+    // possibly-billable chat step and runs
+    // nothing; the second runs the test, and the
+    // poll path reports the two steps separately
+    // (here both fail — the endpoint is a dead
+    // loopback port, refused at once).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_ops_home(
+        "a6g-test-conn",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("can incur a provider charge")),
+        "the billing disclosure precedes any request: {notices:?}"
+    );
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    // The test runs on a thread; poll until its
+    // two step reports land (bounded).
+    for _ in 0..200 {
+        m.poll_ai_events();
+        if ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("chat request failed"))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("model discovery failed")),
+        "the models step is reported: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("chat request failed")),
+        "the chat step is reported: {notices:?}"
+    );
+}
+
 #[test]
 fn a6d_fix_rejected_config_selector_blocks_the_send() {
     // Scenario B, flipped. The ai.toml `provider =`
@@ -5084,6 +5320,31 @@ fn switching_is_disabled_while_a_request_streams() {
     m.ai.session.cancel();
 }
 
+/// A disk-backed panel for the form tests (A6g):
+/// a temp HOME whose ai.toml holds the "stub"
+/// provider, with the state path attached — the
+/// setup the form's management-layer confirm
+/// runs against in production. (Before A6g these
+/// tests opened the panel in memory only; the
+/// confirm now validates and persists against
+/// the two homes on disk, so the homes must
+/// exist.) The caller holds HOME_LOCK.
+fn form_test_panel(tag: &str) -> (ConfigHome, Model) {
+    let home = ConfigHome::new(tag);
+    home.write_ai_toml(
+        "[[providers]]\nname = \"stub\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"stub/model\"\n",
+    );
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    (home, m)
+}
+
 /// Drive the add-provider form: open the dropdown,
 /// choose "+ add provider…", type the four fields.
 fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str, model: &str) {
@@ -5166,6 +5427,14 @@ fn form_add_provider_appends_to_a_plain_ai_toml() {
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let home_env = EnvRestore::set("HOME", dir.as_os_str());
     let mut m = two_root_model();
+    // A6g: state is attached (as production always
+    // attaches it) so the form's confirm can run
+    // through the management layer.
+    m.attach_state(
+        Some(dir.join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
     open_ai(&mut m, "http://127.0.0.1:9");
     form_add_provider(&mut m, "Local", "http://localhost:11434/v1", "", "llama3.1");
     drop(home_env);
@@ -5231,8 +5500,8 @@ fn form_add_provider_surfaces_an_append_failure_without_falling_back() {
 
 #[test]
 fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
-    let mut m = two_root_model();
-    open_ai(&mut m, "http://127.0.0.1:9");
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = form_test_panel("form-dup");
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
@@ -5771,8 +6040,8 @@ fn form_rejects_an_empty_name_and_typing_clears_the_error() {
     // the shared name/URL message, the form stays
     // open with nothing added, and the error clears
     // as soon as the user types again.
-    let mut m = two_root_model();
-    open_ai(&mut m, "http://127.0.0.1:9");
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = form_test_panel("form-empty-name");
     form_add_provider(&mut m, "", "http://x.example/v1", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
@@ -5794,8 +6063,8 @@ fn form_rejects_an_empty_or_whitespace_only_base_url() {
     // Group 5: the base URL is required, and the
     // check runs on the TRIMMED value — a
     // whitespace-only URL is as empty as no URL.
-    let mut m = two_root_model();
-    open_ai(&mut m, "http://127.0.0.1:9");
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = form_test_panel("form-empty-url");
     form_add_provider(&mut m, "Local", "", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
@@ -5822,8 +6091,8 @@ fn form_rejects_a_duplicate_name_case_insensitively() {
     // "stub" even though the panel merge's clash
     // check (group 1) is case-sensitive. The error
     // names the name as typed (trimmed).
-    let mut m = two_root_model();
-    open_ai(&mut m, "http://127.0.0.1:9");
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = form_test_panel("form-dup-case");
     form_add_provider(&mut m, "STUB", "http://x.example/v1", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
@@ -5915,6 +6184,22 @@ fn a6f1_form_duplicate_check_covers_fallback_names_case_insensitively() {
         ..crate::state::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("a6f1-dupfb", None, &state);
+    // A6g: the form's confirm runs through the
+    // management layer, which validates against
+    // the homes on disk — seed the state file the
+    // a6a setup held in memory and attach it, as
+    // production does.
+    let a6g_state_path = home.config_dir().join("state.toml");
+    std::fs::write(
+        &a6g_state_path,
+        "[[ai_providers]]\nname = \"Solo\"\nbase_url = \"http://solo.example/v1\"\napi_key_env = \"\"\nmodel = \"solo/m\"\n",
+    )
+    .unwrap();
+    m.attach_state(
+        Some(a6g_state_path.clone()),
+        crate::state::load_from_path(&a6g_state_path),
+        false,
+    );
     assert_eq!(m.ai.providers.len(), 2, "template default + the fallback");
     form_add_provider(&mut m, "SOLO", "http://x.example/v1", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
@@ -5951,6 +6236,21 @@ fn a6f1_form_validation_precedes_the_home_decision() {
         ..crate::state::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("a6f1-valfirst", Some("[other]\nx = 1\n"), &state);
+    // A6g: as in the pin above — the fallback the
+    // a6a setup held in memory is seeded to disk
+    // and attached, so the management-layer
+    // confirm validates against it.
+    let a6g_state_path = home.config_dir().join("state.toml");
+    std::fs::write(
+        &a6g_state_path,
+        "[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://local.example/v1\"\napi_key_env = \"\"\nmodel = \"local/m\"\n",
+    )
+    .unwrap();
+    m.attach_state(
+        Some(a6g_state_path.clone()),
+        crate::state::load_from_path(&a6g_state_path),
+        false,
+    );
     assert_eq!(m.ai.providers.len(), 2, "built-in default + the fallback");
     form_add_provider(&mut m, "local", "http://x.example/v1", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
