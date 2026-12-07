@@ -4987,6 +4987,7 @@ fn a6a_added(name: &str, base_url: &str, model: &str, api_key_env: &str) -> crat
         api_key_env: api_key_env.to_string(),
         auth: ai::AuthMethod::derive(api_key_env),
         credential: String::new(),
+        unknown: Vec::new(),
     }
 }
 

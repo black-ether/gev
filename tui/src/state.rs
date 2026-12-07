@@ -102,7 +102,7 @@ pub struct PersistedState {
 /// reference, so a fallback definition is the same
 /// definition whichever file holds it. References
 /// and env names only: a key itself is never state.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AddedProvider {
     pub name: String,
     pub base_url: String,
@@ -110,7 +110,41 @@ pub struct AddedProvider {
     pub api_key_env: String,
     pub auth: AuthMethod,
     pub credential: String,
+    /// Keys inside this entry that the state layer
+    /// does not know (A6g step 0): hand-added or
+    /// future fields, carried as parsed values so a
+    /// state rewrite re-renders them semantically
+    /// instead of dropping them (the gap A6f-1
+    /// recorded). Preservation cargo only — never
+    /// interpreted, and deliberately NOT part of
+    /// the entry's identity: equality (below) and
+    /// every management decision compare the six
+    /// definition fields alone, exactly as before
+    /// this field existed.
+    pub unknown: Vec<(String, toml::Value)>,
 }
+
+impl PartialEq for AddedProvider {
+    /// Definition identity: the six known fields.
+    /// The preserved unknowns ride along on
+    /// whichever side a transaction carries; they
+    /// are not a difference a state op is emitted
+    /// for (no panel or management flow edits
+    /// them), so they stay out of the comparison —
+    /// the same stance `PersistedState`'s derived
+    /// equality takes toward unknown TOP-LEVEL
+    /// keys, which live outside the state entirely.
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.base_url == other.base_url
+            && self.model == other.model
+            && self.api_key_env == other.api_key_env
+            && self.auth == other.auth
+            && self.credential == other.credential
+    }
+}
+
+impl Eq for AddedProvider {}
 
 /// A provider name under a selection block
 /// (A6f-3, carried requirement 4): a removal
@@ -334,6 +368,18 @@ fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
             let api_key_env = field("api_key_env");
             let (auth, credential) =
                 interpret_auth(opt_field("auth"), &api_key_env, opt_field("credential")).ok()?;
+            // Keys beyond the six known ones are
+            // preservation cargo (A6g step 0): kept
+            // as parsed values so the renderer can
+            // re-emit them semantically (see
+            // `AddedProvider::unknown`).
+            const KNOWN_ENTRY_KEYS: [&str; 6] =
+                ["name", "base_url", "model", "api_key_env", "auth", "credential"];
+            let unknown: Vec<(String, toml::Value)> = table
+                .iter()
+                .filter(|(key, _)| !KNOWN_ENTRY_KEYS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
             Some(AddedProvider {
                 name,
                 base_url,
@@ -341,6 +387,7 @@ fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
                 api_key_env,
                 auth,
                 credential,
+                unknown,
             })
         })
         .collect()
@@ -583,6 +630,26 @@ fn parse_file(text: &str) -> Result<ParsedFile, ()> {
     Ok(file)
 }
 
+/// Serialize one table-class unknown key of an
+/// `[[ai_providers]]` entry as a fragment rooted at
+/// a synthetic `ai_providers` table, so the
+/// serializer emits the `[ai_providers.<key>]` (or
+/// `[[ai_providers.<key>]]`) headers that attach the
+/// value to the most recent entry. Like
+/// [`render_fragment`], a pathological value
+/// degrades to dropping this key rather than
+/// failing the whole write.
+fn render_entry_table_fragment(key: &str, value: &toml::Value) -> String {
+    let mut entry_map = toml::map::Map::new();
+    entry_map.insert(key.to_string(), value.clone());
+    let mut root = toml::map::Map::new();
+    root.insert(
+        "ai_providers".to_string(),
+        toml::Value::Table(entry_map),
+    );
+    toml::to_string(&toml::Value::Table(root)).unwrap_or_default()
+}
+
 fn is_table_class(value: &toml::Value) -> bool {
     match value {
         toml::Value::Table(_) => true,
@@ -675,6 +742,33 @@ fn render(state: &PersistedState, file: &ParsedFile) -> String {
             auth_lines,
             basic_string(&provider.model),
         ));
+        // The entry's preserved unknown keys (A6g
+        // step 0), re-rendered semantically: values
+        // that can stand on a `key = value` line go
+        // inside the entry's block; table-class
+        // values (tables, arrays of tables) go after
+        // it as `[ai_providers.<key>]` fragments —
+        // a dotted header there attaches to the
+        // array's most recent element, which is
+        // this entry, provided it is emitted before
+        // the next `[[ai_providers]]` header (the
+        // loop's order guarantees that). Formatting
+        // is the serializer's, not the source's:
+        // semantic preservation, not byte-exactness.
+        // Two passes, not source order: every inline
+        // value must precede the first table header,
+        // or it would land inside that subtable.
+        for (key, value) in &provider.unknown {
+            if !is_table_class(value) {
+                let entry = (key.clone(), value.clone());
+                text.push_str(&render_fragment(std::slice::from_ref(&entry)));
+            }
+        }
+        for (key, value) in &provider.unknown {
+            if is_table_class(value) {
+                text.push_str(&render_entry_table_fragment(key, value));
+            }
+        }
     }
     for blocked in &ai.blocked {
         text.push_str(&format!(
@@ -1181,6 +1275,7 @@ mod tests {
             api_key_env: String::new(),
             auth: AuthMethod::None,
             credential: String::new(),
+            unknown: Vec::new(),
         });
         write_state(&path, PresetId::Bare, true, false, &ai);
         // The §9.2 byte-equivalence fixture for a
@@ -1220,6 +1315,7 @@ mod tests {
             api_key_env: String::new(),
             auth: AuthMethod::Stored,
             credential: "vault-main".to_string(),
+            unknown: Vec::new(),
         });
         write_state(&path, PresetId::Default, false, false, &ai);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1279,6 +1375,7 @@ mod tests {
             api_key_env: String::new(),
             auth: AuthMethod::None,
             credential: String::new(),
+            unknown: Vec::new(),
         });
         write_state(&path, PresetId::Matrix, true, true, &ai);
         let mut expected_ai = ai.clone();
@@ -1343,6 +1440,7 @@ mod tests {
             api_key_env: "KEY\\ENV".to_string(),
             auth: AuthMethod::Env,
             credential: String::new(),
+            unknown: Vec::new(),
         });
         write_state(&path, PresetId::Default, false, false, &ai);
         let back = load_from_path(&path);
@@ -1519,20 +1617,22 @@ mod tests {
     }
 
     #[test]
-    fn a6f1_state_rewrite_drops_unknowns_nested_in_ai_providers() {
-        // A6f-1 evidence pin for the RECORDED GAP
-        // (plan, A6f-bound issues): the state
-        // renderer preserves unknown TOP-LEVEL keys
-        // (the pin above) but does NOT preserve
-        // unknown keys nested inside a known table —
-        // here, inside an [[ai_providers]] entry.
-        // This pins the current behaviour as
-        // evidence for the A6f-1 decision document,
-        // which records the gap with a
-        // recommendation; it is decision-contingent
-        // and flips if the state renderer is held
-        // to the ai.toml preservation standard.
-        // A6f-1 itself changes no behaviour.
+    fn a6f1_state_rewrite_preserves_unknowns_nested_in_ai_providers() {
+        // FLIPPED at A6g step 0 (was:
+        // `a6f1_state_rewrite_drops_unknowns_nested_in_ai_providers`).
+        // The A6f-1 evidence pin recorded the gap —
+        // the renderer preserved unknown TOP-LEVEL
+        // keys but dropped unknown keys nested
+        // inside an [[ai_providers]] entry — as
+        // decision-contingent. A6g carried
+        // requirement 4 closed the gap: nested
+        // unknowns are now parsed into the entry's
+        // preservation cargo and re-rendered
+        // semantically (parsed values, equivalent
+        // rendering; byte-exact formatting is NOT
+        // promised and no span writer was built).
+        // Same fixture as the evidence pin; the
+        // assertions now pin preservation.
         let (dir, path) = temp_state_dir("a6f1-nested");
         std::fs::write(
             &path,
@@ -1555,12 +1655,98 @@ mod tests {
         let entry = &table["ai_providers"][0];
         assert_eq!(entry["name"], toml::Value::String("Solo".into()));
         assert_eq!(entry["model"], toml::Value::String("solo/m".into()));
-        // ...and the nested unknown is GONE — the
-        // asymmetry this pin exists to record.
-        assert!(
-            entry.get("x_future_field").is_none(),
-            "the nested unknown unexpectedly survived — the recorded gap has changed; update the A6f-1 decision record"
+        // ...and the nested unknown survives with
+        // its value — the A6f-1 asymmetry is closed.
+        assert_eq!(
+            entry["x_future_field"],
+            toml::Value::String("hand-added".into())
         );
+        // The cargo is on the parsed entry itself,
+        // in the state layer's own shape.
+        let back = load_from_path(&path);
+        assert_eq!(
+            back.ai.providers[0].unknown,
+            vec![(
+                "x_future_field".to_string(),
+                toml::Value::String("hand-added".into())
+            )]
+        );
+        // Rendering is a fixed point: the same
+        // transaction again changes nothing.
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        assert_eq!(commit.outcome, TransactOutcome::Unchanged);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_state_rewrite_preserves_nested_tables_arrays_and_scalars() {
+        // A6g step 0 round-trip pins: every value
+        // shape an unknown key inside an
+        // [[ai_providers]] entry can carry —
+        // scalars, an array of scalars, a nested
+        // table, an array of tables — survives a
+        // rewrite semantically (compared as parsed
+        // values), and each entry's cargo stays
+        // attached to ITS entry (the table-fragment
+        // headers bind to the most recent array
+        // element, so emission order is part of the
+        // contract this pins).
+        let (dir, path) = temp_state_dir("a6g-nested-shapes");
+        std::fs::write(
+            &path,
+            "compact = false\n\n[[ai_providers]]\nname = \"One\"\nbase_url = \"https://one.example/v1\"\napi_key_env = \"\"\nmodel = \"one/m\"\nx_count = 3\nx_ratio = 1.5\nx_flag = true\nx_tags = [\"a\", \"b\"]\n[ai_providers.x_limits]\nper_day = 10\n[[ai_providers.x_routes]]\npath = \"/a\"\nweight = 1\n[[ai_providers.x_routes]]\npath = \"/b\"\nweight = 2\n\n[[ai_providers]]\nname = \"Two\"\nbase_url = \"https://two.example/v1\"\napi_key_env = \"\"\nmodel = \"two/m\"\nx_note = \"second entry's own\"\n",
+        )
+        .unwrap();
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        assert_eq!(commit.outcome, TransactOutcome::Written);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let entries = value["ai_providers"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let one = &entries[0];
+        assert_eq!(one["x_count"], toml::Value::Integer(3));
+        assert_eq!(one["x_ratio"], toml::Value::Float(1.5));
+        assert_eq!(one["x_flag"], toml::Value::Boolean(true));
+        assert_eq!(
+            one["x_tags"],
+            toml::Value::Array(vec![
+                toml::Value::String("a".into()),
+                toml::Value::String("b".into())
+            ])
+        );
+        assert_eq!(one["x_limits"]["per_day"], toml::Value::Integer(10));
+        let routes = one["x_routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0]["path"], toml::Value::String("/a".into()));
+        assert_eq!(routes[1]["weight"], toml::Value::Integer(2));
+        // Nothing of One's leaked into Two, and
+        // Two's own unknown rode along.
+        let two = &entries[1];
+        assert!(two.get("x_limits").is_none());
+        assert!(two.get("x_count").is_none());
+        assert_eq!(
+            two["x_note"],
+            toml::Value::String("second entry's own".into())
+        );
+        // Fixed point, as with the flipped pin.
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        assert_eq!(commit.outcome, TransactOutcome::Unchanged);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -2029,6 +2029,7 @@ impl Model {
                     api_key_env: provider.api_key_env.clone(),
                     auth: provider.auth,
                     credential: provider.credential.clone(),
+                    unknown: Vec::new(),
                 });
                 self.ai_notice(format!(
                     "provider {name} added (stored in state.toml — ai.toml could not be appended to safely)"

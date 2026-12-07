@@ -386,6 +386,13 @@ fn added_from_provider(p: &Provider) -> AddedProvider {
         api_key_env: p.api_key_env.clone(),
         auth: p.auth,
         credential: p.credential.clone(),
+        // No preserved unknowns: this conversion
+        // only ever mints a NEW state entry (an
+        // add, or a validation shape). An edit of
+        // an existing entry goes through
+        // `apply_edit`, which clones the entry —
+        // cargo included.
+        unknown: Vec::new(),
     }
 }
 
