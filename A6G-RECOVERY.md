@@ -375,3 +375,36 @@ variables and no Ctrl+K. The orphan-report patch
 (`~/workspace/rrg-a6g-orphan-report-fix.patch`) remains prepared,
 verified and UNAPPLIED — Jojo's call, independent of this stage.
 **A6h NOT begun.**
+
+## Completion follow-up (2026-12-07, Jojo's manual-verification feedback)
+
+Jojo, partway through manual verification of `d167173`, asked why
+Ctrl+P/Ctrl+K shortcuts still existed and whether the Auth field is
+where the key goes. Presentation fixes only; no behaviour change
+beyond removing the redundant shortcut:
+
+- **Ctrl+K removed entirely.** The dropdown handler and the
+  `· ^K key` header segment are gone. The Env-missing-variable
+  conversion notice now points at the edit form (select the provider,
+  ^E edit, cycle Auth to stored, save — the masked key prompt
+  follows); it remains an explicit-choice offer, never silent.
+  `ai_open_credential_form` and its inner helper are retained (the
+  automatic prompt and the edit form's Replace row run through
+  them); no ordinary workflow uses a key shortcut.
+- **Edit-form key rows relabelled.** The two identical `Stored key`
+  rows Jojo saw are now `Replace key` — "Enter — type a new key
+  (masked entry opens)" — and `Delete key` — "Enter — delete the
+  stored key" (armed: "Enter again — really delete the stored key").
+- **Auth hint clarified** for Stored: "how the key is kept, not the
+  key itself; after saving, a masked prompt asks for the key" — Auth
+  selects the method, it is never where the key is typed.
+- Tests updated, none weakened: the two credential-form delete pins
+  now rely on the automatically opened prompt (no shortcut presses);
+  the Env conversion pin takes the edit-form route the notice
+  describes and asserts the new wording (^E to edit, cycle Auth to
+  stored). `A6G-MANUAL-VERIFICATION.md` updated to match (dropdown
+  header, the two key-row names, the pass-criteria wording).
+- Verified first-hand (Linux): root 259/259; tui lib 747/747, bin
+  7/7, integration 29/29 — counts unchanged, so expected Windows
+  counts are unchanged (lib 744 / total 780). No real credential
+  appears in anything produced. **A6h NOT begun.**
