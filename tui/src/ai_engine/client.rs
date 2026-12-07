@@ -6992,6 +6992,60 @@ model = "real/m"
         );
     }
 
+    #[test]
+    fn a6f1_probe_quoted_key_entry_is_unmanaged_but_its_neighbour_is_not() {
+        // The hybrid boundary is PER-ENTRY: an
+        // entry whose `name` uses a quoted key
+        // parses fine (the parser reads it), but
+        // the scan cannot locate that field line,
+        // so this entry's span is unprovable —
+        // while the plainly-written entry after it
+        // stays fully manageable.
+        let text = "[[providers]]\n\"name\" = \"Quoted\"\nbase_url = \"https://quoted.example/v1\"\nmodel = \"quoted/m\"\n\n[[providers]]\nname = \"Plain\"\nbase_url = \"https://plain.example/v1\"\nmodel = \"plain/m\"\n";
+        let list = probe_list(text);
+        assert_eq!(list.len(), 2);
+        let mut target = list[0].clone();
+        target.model = "quoted/m2".to_string();
+        match probe_edit(text, "Quoted", &target) {
+            ProbeVerdict::Unmanaged(reason) => {
+                assert!(reason.contains("name"), "reason should name the field: {reason}");
+            }
+            other => panic!("expected Unmanaged for the quoted-key entry, got {other:?}"),
+        }
+        assert!(matches!(
+            probe_remove(text, &list[0]),
+            ProbeVerdict::Unmanaged(_)
+        ));
+        let mut target = list[1].clone();
+        target.model = "plain/m2".to_string();
+        let out = probe_applied(probe_edit(text, "Plain", &target));
+        assert_eq!(out, text.replace("model = \"plain/m\"", "model = \"plain/m2\""));
+        assert!(out.contains("\"name\" = \"Quoted\""));
+    }
+
+    #[test]
+    fn a6f1_probe_comment_attachment_is_mechanical_stated_and_bounded() {
+        // The attachment rule is mechanical — the
+        // comment block directly above a header
+        // belongs to the entry — and this cell
+        // pins its known edge honestly: a comment
+        // a user meant as a TRAILING note for the
+        // table above (no blank line before the
+        // next header) is indistinguishable from
+        // the entry's own doc block, and is
+        // removed with the entry. The alternative
+        // (never removing attached comments) would
+        // leave doc comments pointing at a deleted
+        // provider; the assessment records the
+        // trade rather than hiding it.
+        let text = "[hand_table]\nowner = \"me\"\n# trailing note about the table above\n[[providers]]\nname = \"Victim\"\nbase_url = \"https://victim.example/v1\"\nmodel = \"victim/m\"\n\n[[providers]]\nname = \"Keeper\"\nbase_url = \"https://keeper.example/v1\"\nmodel = \"keeper/m\"\n";
+        let list = probe_list(text);
+        let out = probe_applied(probe_remove(text, &list[0]));
+        let expected = "[hand_table]\nowner = \"me\"\n\n[[providers]]\nname = \"Keeper\"\nbase_url = \"https://keeper.example/v1\"\nmodel = \"keeper/m\"\n";
+        assert_eq!(out, expected);
+        assert_eq!(probe_list(&out), vec![list[1].clone()]);
+    }
+
     fn probe_gate_attempt(text: &str, tag: &str) -> AppendAttempt {
         let dir = a6a_append_dir(tag);
         let path = dir.join("ai.toml");
