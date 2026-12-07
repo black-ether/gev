@@ -168,6 +168,18 @@ code; the draft is not accepted merely because it compiles.
   provisional revision for Jojo's Windows testing and Hana's
   cross-platform verification, and report precisely what is unverified.
 
+## Audit progress
+
+- Test-harness safeguard (Jojo, 2026-12-07): DONE. The race-child gate
+  in `manage.rs` now fails explicitly when the `GEV_MANAGE_CHILD` marker
+  is present but malformed (no separator, missing/unknown role) or names
+  a different test — it never falls through to parent behavior. The gate
+  is a pure function (`child_spec_for`) with five pins (absent marker,
+  matching marker, role-less spec, unknown role, foreign test name).
+  Child waits were already bounded (120s per child in `wait_child`, 30s
+  rendezvous) and are unchanged. Verified: manage module 38/38 (33 + 5
+  new), zero leftover test directories.
+
 ## Exact next action
 
 Begin audit area 1 (management contract and validation) per the audit
