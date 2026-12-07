@@ -4399,6 +4399,94 @@ name = "NoEndpoint"
         assert_eq!(p.merged_with_fallbacks(&[]).auth_errors.len(), 1);
     }
 
+    // ------------------------------------------------
+    // A6f-1 characterization: provider identity at
+    // OPERATION level — the engine facts the future
+    // management layer (A6f-2/3) enforces against.
+    // The panel-level versions of these facts are
+    // pinned in app/tests.rs (A6a group 1, group 5);
+    // these pins state them where a host-free
+    // management core will consume them: the merge
+    // is case-SENSITIVE, name matching for picks is
+    // exact, and an exact-name fallback is shadowed
+    // by the file entry. The identity asymmetry
+    // (validation case-insensitive, merge not) is
+    // OD-1 in the A6f-1 decision document; under
+    // I-3 both pins stand as written here.
+    // ------------------------------------------------
+
+    fn a6f1_fallback(name: &str, base_url: &str, model: &str) -> Provider {
+        Provider {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
+        }
+    }
+
+    #[test]
+    fn a6f1_engine_merge_is_case_sensitive_and_pick_matching_is_exact() {
+        // A fallback differing from a file provider
+        // only by case is NOT a clash at engine
+        // level: both join the effective list, in
+        // order. (The panel form's duplicate check
+        // would refuse to CREATE this pair; the
+        // merge's rule is what existing files mean,
+        // and it is exact.)
+        let p = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"Mixed\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n",
+        );
+        let merged = p.merged_with_fallbacks(&[a6f1_fallback(
+            "mixed",
+            "http://state.example/v1",
+            "state/m",
+        )]);
+        assert_eq!(merged.list.len(), 2);
+        assert_eq!(merged.list[0].name, "Mixed");
+        assert_eq!(merged.list[1].name, "mixed");
+        // Name matching for the pick is exact too:
+        // the fallback's own spelling selects it,
+        // and a third case variant selects NEITHER
+        // — resolution falls through to the first
+        // entry (no selector in this file).
+        let cfg = merged.resolve(Some("mixed"), None);
+        assert_eq!(cfg.provider_name, "mixed");
+        assert_eq!(cfg.base_url, "http://state.example/v1");
+        let cfg = merged.resolve(Some("MIXED"), None);
+        assert_eq!(
+            cfg.provider_name, "Mixed",
+            "a case-variant pick matches nothing and falls through"
+        );
+    }
+
+    #[test]
+    fn a6f1_engine_exact_name_fallback_is_shadowed_by_the_file_entry() {
+        // The shadow rule at engine level: an
+        // exact-name fallback never joins the list,
+        // and a pick of that name resolves to the
+        // FILE entry's fields — the fallback is
+        // invisible to resolution even though it
+        // remains a definition in its own home
+        // (its survival there is pinned in
+        // app/tests.rs).
+        let p = AiProviders::from_toml_str(
+            "[[providers]]\nname = \"Local\"\nbase_url = \"https://file.example/v1\"\napi_key_env = \"FILE_KEY\"\nmodel = \"file/m\"\n",
+        );
+        let merged = p.merged_with_fallbacks(&[a6f1_fallback(
+            "Local",
+            "https://state.example/v1",
+            "state/m",
+        )]);
+        assert_eq!(merged.list.len(), 1);
+        assert_eq!(merged.list[0].base_url, "https://file.example/v1");
+        let cfg = merged.resolve(Some("Local"), None);
+        assert_eq!(cfg.base_url, "https://file.example/v1");
+        assert_eq!(cfg.api_key_env, "FILE_KEY");
+        assert_eq!(cfg.model, "file/m");
+    }
+
     #[test]
     fn a6d_append_writes_auth_lines_only_where_derivation_would_lose_them() {
         // An ordinary env provider's block is byte-

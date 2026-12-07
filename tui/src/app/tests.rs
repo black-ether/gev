@@ -5543,6 +5543,174 @@ fn form_trims_every_field_and_strips_trailing_url_slashes() {
 }
 
 // ------------------------------------------------
+// A6f-1 characterization: the provider-management
+// rules at OPERATION level — the level the future
+// management layer (A6f-2/3) will own. The A6a pins
+// above characterize the form and the merge
+// separately; these pins state the combined facts
+// the management operations must absorb: validation
+// runs against the EFFECTIVE (merged) list, it runs
+// before the append/fallback home decision, and a
+// fallback shadowed by a file provider stays alive
+// in its own home. All pins are against unmodified
+// behavior; the identity asymmetry they exercise
+// (merge case-sensitive, validation
+// case-insensitive) is OD-1 in the A6f-1 decision
+// document — under I-3 both rules stand as pinned
+// here.
+// ------------------------------------------------
+
+#[test]
+fn a6f1_form_duplicate_check_covers_fallback_names_case_insensitively() {
+    // Operation level: the form's duplicate check
+    // runs against the merged effective list, which
+    // includes state fallbacks — a name that exists
+    // ONLY as a fallback still blocks an add, in
+    // any case. (Group 5 pinned the check against a
+    // session provider; this pins its reach across
+    // the merge, which is the list a management
+    // `add` will validate against.)
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let state = crate::state::AiSlice {
+        providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "")],
+        ..crate::state::AiSlice::default()
+    };
+    let (home, mut m) = a6a_open_panel("a6f1-dupfb", None, &state);
+    assert_eq!(m.ai.providers.len(), 2, "template default + the fallback");
+    form_add_provider(&mut m, "SOLO", "http://x.example/v1", "", "");
+    let form = m.ai.form.as_ref().expect("the form stayed open");
+    assert_eq!(
+        form.error.as_deref(),
+        Some("a provider named SOLO already exists"),
+        "the fallback's name blocks the add, case-insensitively"
+    );
+    assert_eq!(m.ai.providers.len(), 2, "nothing was added");
+    assert_eq!(m.state_ai.providers.len(), 1, "no second fallback copy");
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(
+        !text.contains("SOLO"),
+        "nothing was appended to ai.toml either: {text}"
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.form.is_none());
+}
+
+#[test]
+fn a6f1_form_validation_precedes_the_home_decision() {
+    // Operation level: with a gate-ineligible
+    // ai.toml (a foreign table — every add would
+    // take the state-fallback home), a duplicate
+    // name is still refused by validation BEFORE
+    // any home is chosen: the fallback does not
+    // gain a second copy of the name, and ai.toml
+    // is untouched. Validation is not a property
+    // of either home; it runs against the
+    // effective list first.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let state = crate::state::AiSlice {
+        providers: vec![a6a_added("Local", "http://local.example/v1", "local/m", "")],
+        ..crate::state::AiSlice::default()
+    };
+    let (home, mut m) = a6a_open_panel("a6f1-valfirst", Some("[other]\nx = 1\n"), &state);
+    assert_eq!(m.ai.providers.len(), 2, "built-in default + the fallback");
+    form_add_provider(&mut m, "local", "http://x.example/v1", "", "");
+    let form = m.ai.form.as_ref().expect("the form stayed open");
+    assert_eq!(
+        form.error.as_deref(),
+        Some("a provider named local already exists")
+    );
+    assert_eq!(
+        m.state_ai.providers.len(),
+        1,
+        "validation fired before the fallback push could duplicate the name"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.ai_toml_path()).unwrap(),
+        "[other]\nx = 1\n",
+        "ai.toml untouched"
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.form.is_none());
+}
+
+#[test]
+fn a6f1_shadowed_fallback_survives_a_panel_state_write() {
+    // Operation level: a state fallback whose name
+    // exactly matches a file provider is shadowed
+    // — it never joins the effective list (group 1)
+    // — but it remains a live definition in its own
+    // home: a panel-driven state write (here, a
+    // model pick) leaves it in state.toml with its
+    // own fields intact. The management layer will
+    // edit/remove it in that home (§3 of the A6f
+    // brief), so its survival through unrelated
+    // writes is pinned now.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("a6f1-shadow");
+    home.write_ai_toml(
+        "[[providers]]\nname = \"Local\"\nbase_url = \"https://file.example/v1\"\napi_key_env = \"FILE_KEY\"\nmodel = \"file/m\"\n",
+    );
+    let state_path = home.dir.join("state.toml");
+    std::fs::write(
+        &state_path,
+        "[[ai_providers]]\nname = \"Local\"\nbase_url = \"https://state.example/v1\"\napi_key_env = \"STATE_KEY\"\nmodel = \"state/m\"\n",
+    )
+    .unwrap();
+    let stored = PersistedState {
+        ai: crate::state::AiSlice {
+            providers: vec![a6a_added(
+                "Local",
+                "https://state.example/v1",
+                "state/m",
+                "STATE_KEY",
+            )],
+            ..crate::state::AiSlice::default()
+        },
+        ..PersistedState::default()
+    };
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let mut m = two_root_model();
+    m.attach_state(Some(state_path.clone()), stored, false);
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    assert_eq!(
+        m.ai.providers,
+        vec![a6a_prov("Local", "https://file.example/v1", "file/m", "FILE_KEY")],
+        "the shadowed fallback is not in the effective list"
+    );
+    // A panel state write that has nothing to do
+    // with the fallback: pick a model for the
+    // active (file) provider.
+    m.ai.models_cache
+        .push(("Local".to_string(), Ok(stub_models())));
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Char('f'));
+    press(&mut m, KeyCode::Char('r'));
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(
+        m.state_ai.model_for("Local"),
+        Some("vendor/free-one:free"),
+        "the model pick landed"
+    );
+    let back = crate::state::load_from_path(&state_path);
+    assert_eq!(
+        back.ai.providers,
+        vec![a6a_added(
+            "Local",
+            "https://state.example/v1",
+            "state/m",
+            "STATE_KEY"
+        )],
+        "the shadowed fallback survived the write, fields intact"
+    );
+    assert_eq!(
+        back.ai.model_for("Local"),
+        Some("vendor/free-one:free"),
+        "and the pick landed beside it"
+    );
+}
+
+// ------------------------------------------------
 // Rendered-text selection (view mode + AI panel;
 // see `crate::textsel`).
 // ------------------------------------------------
