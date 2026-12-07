@@ -16,6 +16,14 @@ Conventions: "the chip" is the panel title (`ask · <provider> ·
 transcript. Config files live in `%USERPROFILE%\.config\gev\`
 (`ai.toml`, `state.toml`, `gevcard.toml`).
 
+**Mouse and arrows work too** (follow-up 3): every switcher row and
+every provider-form row is clickable — a click on a switcher row does
+exactly what `Enter` on it does, and a click on a form row focuses
+it (a click on the Preset/Auth rows cycles them, a click in a text
+row places the cursor). In the provider form, `↑`/`↓` move between
+fields exactly like `Tab`/`Shift+Tab`. The steps below name keys;
+the mouse equivalents are interchangeable with them.
+
 ## 0. Clean configuration
 
 - Quit gev. Rename your existing config directory aside:
@@ -67,11 +75,14 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
    test was required. Arrow to a model, press `Enter`.
    **Expect:** notice `model switched to <id> (OpenRouter)`; the chip
    shows the model. (The switcher's header reads
-   `providers · models for OpenRouter · ^E edit · Del remove · ^T test`.)
+   `providers · models for OpenRouter · Enter open · Del remove · ^T test`.)
+   While OpenRouter is the active provider, the switcher also shows
+   a `replace key — OpenRouter` row (used in §6) — a stored
+   provider's key management, right in the switcher.
    *If discovery fails or the endpoint has no model list:* the
    switcher shows the current-model row instead — reopen the edit
-   form (`Ctrl+E`) and type the model id into the Model field.
-   The flow does not dead-end.
+   form (`Enter` on OpenRouter's row) and type the model id into
+   the Model field. The flow does not dead-end.
 3. Close the dropdown (`Esc`), click a section, type a question,
    press `Enter`. **Expect:** the send preview, then the streamed
    answer with its usage line.
@@ -98,7 +109,8 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
 
 ## 3. The automatic prompt, on purpose (cancel and re-select)
 
-1. `Ctrl+P`, select provider 1's row, `Ctrl+E`. In the edit form,
+1. `Ctrl+P`, press `Enter` on provider 1's row to switch to it,
+   then `Enter` again to open its edit form. In the edit form,
    `Tab` past Model to the **Delete key — Enter — delete the stored
    key** row. Press `Enter` (the row arms: `press Enter again to
    delete…`), press `Enter` again.
@@ -137,19 +149,24 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
 
 ## 6. Editing, key replacement, removal
 
-1. **Replace a key:** `Ctrl+P`, select provider 2's row, `Ctrl+E`.
-   `Tab` past Model to the **Replace key — Enter — type a new key
-   (masked entry opens)** row, press `Enter`. **Expect:** the masked key entry opens.
-   Type the replacement key, `Enter`, `y` if asked. **Expect:**
-   `credential <name>-main for <name> stored in …`.
+1. **Replace a key:** `Ctrl+P` (provider 2 must be the active
+   provider — `Enter` on its row switches to it if it isn't), then
+   `Enter` on the **`replace key — <name>`** row. **Expect:** the
+   masked key entry opens. Type the replacement key, `Enter`, `y`
+   if asked. **Expect:** `credential <name>-main for <name> stored
+   in …`, and discovery refreshes for the provider. (The same
+   replace also lives in the edit form's Replace-key row.)
 2. **Edit a field:** reopen provider 2's edit form, change the Model
    to another id, `Enter` on the Model row. **Expect:** notice
    `provider <name> saved (in ai.toml)`. (Renaming also works from
    this form; the selection follows the rename.)
 3. **Remove:** `Ctrl+P`, select provider 2's row, press `Delete`.
-   **Expect:** `press Delete again to remove <name> — …`; press
-   `Delete` again. **Expect:** `provider <name> removed (from
-   ai.toml)`; the row is gone. If it was the selected provider, the
+   **Expect:** the switcher itself shows, under its header,
+   `press Del again to remove <name> — this cannot be undone`
+   (the transcript carries the longer notice too). Arrow keys do
+   NOT cancel the arm — you can navigate away and back. Press
+   `Delete` again on provider 2's row. **Expect:** `provider
+   <name> removed (from ai.toml)`; the row is gone. If it was the selected provider, the
    extra notice says sends stay blocked until you explicitly select
    a provider — nothing is silently substituted.
 4. Re-add provider 2 later any time by repeating §2 — removal is
@@ -157,11 +174,16 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
 
 ## 7. Optional: the billable connection test
 
-`Ctrl+P`, select a provider, press `Ctrl+T`. **Expect:** notice
+`Ctrl+T` works with the panel open, with or without the switcher:
+in the switcher it tests the selected provider row; without the
+switcher it tests the active provider. **Expect:** notice
 `testing <name> sends one minimal chat request, which can incur a
-provider charge — press Ctrl+T again to run it`. Nothing has been
+provider charge — press Ctrl+T again to run it` (in the switcher,
+the armed state also shows under its header). Nothing has been
 sent. Press `Ctrl+T` again to run it: the models step and the chat
-step report separately. This test is **never** part of setup.
+step report separately. On the `+ add provider…` row, `Ctrl+T`
+(and `Delete`) answer `select a provider row to …` — they never
+silently do nothing. This test is **never** part of setup.
 
 ## Failure classes you may meet (each reports as itself; only a
 ## genuinely missing credential ever opens the key entry)

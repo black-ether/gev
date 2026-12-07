@@ -558,3 +558,144 @@ actually reach the prompt, both in the panel:
   fixture against loopback stubs or dead loopback ports; no real
   credential appears in any log, fixture or document produced.
   **A6h NOT begun.**
+
+## Completion follow-up 3 (2026-12-07, Jojo's manual feedback on `39a707d`)
+
+Jojo's clean-slate run PASSED ("okay it worked, finally" — the
+Stored-default automatic prompt flow). Four further manual-feedback
+items landed in this follow-up; A6h NOT begun.
+
+### Mouse + arrow keys in the AI panel (the original dispatch)
+
+- Provider form: `Up`/`Down` step the focus exactly as
+  `Tab`/`BackTab` do (the same wrapping `ai_form_step` over the
+  visible rows; Tab's behaviour was already wrap-around).
+- Switcher dropdown: rows record render-time hits
+  (`ai.dropdown_hits`, the `thinking_hits` pattern, computed in
+  `ai_dropdown_lines_and_hits` so the windowing is shared). A plain
+  click on a row routes through the same dispatch as Enter on it.
+- Provider form: rows record hits at render time
+  (`ai.form_hits` in `render_ai_form`). A click focuses a text row
+  and places its cursor from the click column (value offset 15 —
+  the fixed ` {label:<12}: ` label — mapped back by display width,
+  clamped); a click on Preset/Auth cycles it forward; a click on
+  the Replace/Delete key rows triggers their Enter actions
+  (Delete's two-press arm intact: first click arms, second fires).
+- Credential form: unchanged and click-inert; dispatch precedence
+  is credential form → provider form → dropdown → thinking
+  headers, mirroring the keyboard handlers. Drags still become
+  text selections in `press_end` and never reach the click
+  dispatch; the chip click and thinking toggles are unchanged.
+
+### Ctrl+T "does nothing" (manual-feedback addition)
+
+`ai_test_connection` and the dropdown handler were intact; three
+silent paths read as broken. (a) Ctrl+T with the panel open but
+no dropdown/form/credential-form open now arms/runs against the
+ACTIVE provider through the same two-press disclosure path;
+scrolling does not disarm, any other key does (mirroring the
+dropdown). (b) Ctrl+T in the dropdown on the "+ add provider…"
+row posts `select a provider row to test its connection`.
+(c) The arm is visible in the dropdown itself (see the Del arm
+below).
+
+### Enter opens edit; Ctrl+E removed (manual-feedback addition)
+
+- The Ctrl+E handler is deleted. Enter on a dropdown provider
+  row is "open this provider": an INACTIVE row switches (the
+  existing `ai_switch_provider` path, dropdown stays open); the
+  ACTIVE row opens its edit form (`ai_open_edit_form`). The click
+  dispatch shares the rule via the single `ai_dropdown_enter`.
+- Two carve-outs, both selections rather than edits: while a
+  selection block is armed, Enter on ANY provider row stays the
+  explicit selection that lifts it (the A6d follow-up / A6f-3
+  carried rule — this kept
+  `a6d_fix_rejected_state_pick_blocks_the_send_and_a_switch_lifts_it`
+  and `a6g_switch_to_a_blocked_provider_lifts_its_block_and_a_send_resolves`
+  passing with their drives unchanged); and Enter on the active
+  Stored provider whose credential is ABSENT reopens the
+  automatic key entry (the provider-driven check runs first), so
+  the manual §3 delete-key → re-select flow prompts as written.
+- Wording: the dropdown header is now
+  `· Enter open · Del remove · ^T test`; `key_setup_hint`, the
+  `ai_maybe_prompt_credential` Env notice and the endpoint-changed
+  notice all say "open it with Enter" — no user-facing ^E remains.
+- Pins whose drives changed (assertions intact):
+  `a6g_edit_form_changes_a_model_through_the_management_layer`,
+  `a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt`,
+  `a6gc_edit_form_replaces_and_deletes_the_stored_key`,
+  `a6gc_edit_form_click_replace_and_delete_key_rows` (Ctrl+E →
+  Enter on the active row);
+  `a6g_edit_form_rename_migrates_the_pick` (its setup now records
+  the pick directly as fixture state — Enter no longer
+  re-selects the active provider — the migration assertions are
+  unchanged); `a6g_remove_of_the_selected_provider_blocks_the_session`
+  (its setup records the pick by switching away and back).
+  New pins: `a6gc_enter_switches_an_inactive_provider_and_opens_the_active_one_for_edit`
+  (incl. Ctrl+E inert), `a6gc_dropdown_click_on_the_active_provider_opens_its_edit_form`,
+  `a6gc_enter_on_the_active_stored_provider_with_no_key_reprompts_instead_of_editing`.
+
+### Replace-key row in the switcher (manual-feedback addition A)
+
+- New `DropItem::ReplaceKey`, present only while the ACTIVE
+  provider is Stored with a credential reference; placed after
+  the "+ add provider…" row, before the model rows. The model
+  filter does not apply to it, exactly as it does not apply to
+  the provider/add rows. Label: ` replace key — <provider>`.
+  For operation keys (Del/Ctrl+T) it targets the active
+  provider, like the model rows.
+- Enter/click opens the masked entry via
+  `ai_open_credential_form_inner(idx, setup_flow=false)`. After
+  a successful store, `ai_after_credential_stored` refreshes
+  discovery regardless of `setup_flow` (it always did — the flag
+  only controls reopening the switcher), so a replace behaves
+  like other key stores; the switcher simply does not reopen.
+- Pins: `a6gc_dropdown_replace_key_row_is_stored_only_and_the_new_key_resolves`
+  (Enter and click both open it; the stored secret afterwards is
+  the new key), `a6gc_dropdown_has_no_replace_key_row_for_a_keyless_active_provider`.
+
+### Del "does nothing" — the arm is visible and navigation-safe (addition B)
+
+- Root cause: the removal arm lived only in a transcript notice
+  behind the dropdown, and `handle_dropdown_key` disarmed on ANY
+  other key — Del → arrow → Del re-armed forever.
+- The dropdown now renders the arm itself under the header:
+  `press Del again to remove <name> — this cannot be undone`
+  (removal), or the Ctrl+T disclosure line when the test is
+  armed from the dropdown; the two arms stay mutually exclusive.
+- Up/Down no longer disarm either arm (in the dropdown; in the
+  panel path, scrolling likewise keeps a Ctrl+T arm). Typing a
+  filter char, Esc, Enter and other keys still disarm, as
+  before. No existing removal pin relied on arrows disarming
+  (checked: the removal pins drive Del, Del consecutively).
+- Del on the "+ add provider…" row posts
+  `select a provider row to remove it` instead of silence.
+- Pins: `a6gc_delete_arm_shows_in_the_dropdown_and_navigation_keeps_it`
+  (arm line rendered; Del → Down → Up → Del removes),
+  `a6gc_delete_on_the_add_row_notices_and_removes_nothing`.
+
+### Verification (Ether, first-hand, Linux, 2026-12-07)
+
+- Root: 259/259 (lib 195, bin 0, cli 46, extraction_comments 9,
+  extraction_stats 3, + 4 + 2 across the remaining targets).
+- Tui (cargo test --all-targets): lib 766/766 (751 at `39a707d`
+  + 15 new pins: 6 mouse/arrow, 2 Ctrl+T, 3 Enter, 2 replace
+  row, 2 Del arm), bin 7/7, integration 29/29 (ai_client 6,
+  ai_real_provider 2, ai_session 5, ai_stored 3, golden 2,
+  highlight 9, state_cli 2). Zero failures. Expected Windows
+  counts: lib 763 (766 − the same 3 Linux-only lib tests),
+  total 799.
+- AI PTY smoke: NOT run for this follow-up — the smoke script
+  hardcodes a release-binary path in another worktree
+  (`~/workspace/rrg-tui/...`) and no harness copy survived in
+  /tmp; the mouse paths are covered by unit pins driving the
+  real `handle_mouse`/`handle_key` dispatch. Disclosed, not
+  rounded up.
+- `A6G-MANUAL-VERIFICATION.md` updated: mouse/arrow equivalents
+  in the conventions, the header quote, §1's replace-row
+  mention and edit-form fallback, §3's Enter/Enter drive, §6's
+  replace-via-row and the in-dropdown Del arm, §7's Ctrl+T
+  without the switcher. Secret hygiene: every key string in the
+  new pins is an obvious fixture against loopback stubs or dead
+  loopback ports; no real credential appears anywhere.
+  **A6h NOT begun.**
