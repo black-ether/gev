@@ -1,33 +1,30 @@
 //! A7a — characterisation pins for the crate
-//! extraction (plan §8, checkpoint A7a). Nothing
-//! here moves or changes production behaviour; the
-//! file pins three baselines A7b–A7e rely on:
+//! extraction (plan §8, checkpoint A7a), with the
+//! assembly pins converted at A7e (see below).
+//! The file's baselines:
 //!
-//! 1. **The provider-resolution assembly copies
-//!    agree.** The load → merge → thread-blocks →
-//!    resolve assembly is written out in several
-//!    hosts today (the panel's `ai_reresolve`,
-//!    manage's test-only `send_path_cfg`, the panel
-//!    tests' engine twin, the A6h host proof). The
-//!    copies reachable through the public surface
-//!    are re-assembled here side by side — panel
-//!    shape, manage shape, host shape — and pinned
-//!    to produce the same resolved `AiConfig` for
-//!    the same inputs, including a blocked
-//!    selection. The panel's own copy lives behind
-//!    `Model` and is exercised by its in-crate
-//!    equivalence tests (the A6a group-2 pins); the
-//!    gap is recorded in A7A-RECOVERY.md, not
-//!    papered over here.
-//! 2. **The model-override input difference is
-//!    the only difference.** The host shape passes
-//!    the remembered per-provider override into
-//!    `resolve`; the panel/manage shapes pass
-//!    `None` at this step (the panel applies its
-//!    override through its own second resolve).
-//!    Pinned field-by-field so A7e's shared
-//!    operation starts from a characterised seam.
-//! 3. **The engine boundary holds textually.** The
+//! 1. **The shared provider-resolution assembly
+//!    behaves as established.** At A7a this file
+//!    pinned that the hand-written assembly copies
+//!    (panel shape, manage shape, host shape)
+//!    AGREE with each other. A7e retired the
+//!    copies for the one snapshot-in assembly
+//!    (`AiProviders::merged_with_state` /
+//!    `resolve_for_use`), and Jojo's A7e
+//!    requirement converted these pins from
+//!    equivalence characterisations into direct
+//!    regression tests: each test now states its
+//!    input and asserts the expected resolved
+//!    outcome itself — provider, endpoint, model,
+//!    block stand-in — never merely that two
+//!    implementations agree. The conversions:
+//!    `a7a_assembly_copies_agree_on_plain_and_fallback_selections`
+//!    → `a7e_snapshot_assembly_resolves_the_selector_and_a_fallback_pick`;
+//!    `a7a_assembly_copies_agree_on_a_blocked_selection`
+//!    → `a7e_snapshot_assembly_blocks_a_removed_selection`;
+//!    `a7a_assembly_model_override_is_the_only_input_difference`
+//!    → `a7e_resolve_for_use_applies_the_remembered_override`.
+//! 2. **The engine boundary holds textually.** The
 //!    initial form of the plan §6 source-level
 //!    check: the `ai_engine` tree and `manage.rs`
 //!    name no editor or rendering crate. (The
@@ -35,8 +32,8 @@
 //!    itself, per the corrected R3 form recorded
 //!    in A7A-RECOVERY.md.)
 
-use gev::ai::{AiConfig, AiProviders, AuthMethod, Provider, SelectionBlock};
-use gev_ai::aistate::{self, AddedProvider, AiSlice, BlockedSelection};
+use gev::ai::{AiProviders, AuthMethod};
+use gev_ai::aistate::{AddedProvider, AiSlice, BlockedSelection};
 use std::path::PathBuf;
 
 fn test_dir(tag: &str) -> PathBuf {
@@ -52,117 +49,13 @@ fn test_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn provider_from_added(added: &AddedProvider) -> Provider {
-    Provider {
-        name: added.name.clone(),
-        base_url: added.base_url.clone(),
-        model: added.model.clone(),
-        api_key_env: added.api_key_env.clone(),
-        auth: added.auth,
-        credential: added.credential.clone(),
-    }
-}
-
-/// The panel shape (`ai_reresolve`): fallbacks and
-/// blocks mapped from the in-memory state slice the
-/// caller holds; resolve with the pick and NO
-/// override at this step.
-fn assemble_panel_shape(ai: &std::path::Path, slice: &AiSlice) -> AiConfig {
-    let parsed = AiProviders::load_from(ai);
-    let fallbacks: Vec<Provider> = slice.providers.iter().map(provider_from_added).collect();
-    let mut merged = parsed.merged_with_fallbacks(&fallbacks);
-    merged.selection_blocks = slice
-        .blocked
-        .iter()
-        .map(|b| SelectionBlock {
-            provider_name: b.name.clone(),
-            reason: b.reason.clone(),
-        })
-        .collect();
-    merged.resolve(slice.provider.as_deref(), None)
-}
-
-/// The manage shape (`send_path_cfg`): the state
-/// slice is re-read from the state file inside the
-/// assembly; an explicit pick is the argument.
-fn assemble_manage_shape(
-    ai: &std::path::Path,
-    state_path: &std::path::Path,
-    pick: Option<&str>,
-) -> AiConfig {
-    let slice = aistate::load_from_path(state_path);
-    let parsed = AiProviders::load_from(ai);
-    let fallbacks: Vec<Provider> = slice.providers.iter().map(provider_from_added).collect();
-    let mut merged = parsed.merged_with_fallbacks(&fallbacks);
-    merged.selection_blocks = slice
-        .blocked
-        .iter()
-        .map(|b| SelectionBlock {
-            provider_name: b.name.clone(),
-            reason: b.reason.clone(),
-        })
-        .collect();
-    merged.resolve(pick, None)
-}
-
-/// The host shape (A6h proof): like the panel
-/// shape, but the remembered per-provider model
-/// override for the pick is passed into resolve.
-fn assemble_host_shape(ai: &std::path::Path, slice: &AiSlice) -> AiConfig {
-    let merged = {
-        let parsed = AiProviders::load_from(ai);
-        let fallbacks: Vec<Provider> = slice.providers.iter().map(provider_from_added).collect();
-        let mut merged = parsed.merged_with_fallbacks(&fallbacks);
-        merged.selection_blocks = slice
-            .blocked
-            .iter()
-            .map(|b| SelectionBlock {
-                provider_name: b.name.clone(),
-                reason: b.reason.clone(),
-            })
-            .collect();
-        merged
-    };
-    merged.resolve(
-        slice.provider.as_deref(),
-        slice
-            .provider
-            .as_deref()
-            .and_then(|p| slice.model_for(p)),
-    )
-}
-
 const AI_TOML: &str = "provider = \"Alpha\"\n\n[[providers]]\nname = \"Alpha\"\nbase_url = \"https://alpha.test/v1\"\napi_key_env = \"ALPHA_KEY\"\nmodel = \"alpha/m1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"https://beta.test/v1\"\napi_key_env = \"BETA_KEY\"\nmodel = \"beta/m1\"\n";
 
-fn fixture(tag: &str, slice: &AiSlice) -> (PathBuf, PathBuf, PathBuf) {
+fn fixture(tag: &str) -> (PathBuf, PathBuf) {
     let dir = test_dir(tag);
     let ai = dir.join("ai.toml");
     std::fs::write(&ai, AI_TOML).unwrap();
-    let state_path = dir.join("state.toml");
-    // Persist the slice through the state layer's
-    // own surface, so the manage shape reads exactly
-    // what a host's writes leave behind.
-    let mut ops = Vec::new();
-    if let Some(p) = &slice.provider {
-        ops.push(aistate::AiStateOp::SetAiProvider(Some(p.clone())));
-    }
-    for (provider, model) in &slice.models {
-        ops.push(aistate::AiStateOp::SetAiModel {
-            provider: provider.clone(),
-            model: model.clone(),
-        });
-    }
-    if !slice.providers.is_empty() {
-        ops.push(aistate::AiStateOp::SetAiProviders(slice.providers.clone()));
-    }
-    if !slice.blocked.is_empty() {
-        ops.push(aistate::AiStateOp::SetAiBlocked(slice.blocked.clone()));
-    }
-    if !ops.is_empty() {
-        aistate::transact_state(&state_path, &gev_ai::persist::TransactOpts::default(), &ops)
-            .unwrap();
-    }
-    (dir, ai, state_path)
+    (dir, ai)
 }
 
 fn gamma_fallback() -> AddedProvider {
@@ -178,49 +71,66 @@ fn gamma_fallback() -> AddedProvider {
 }
 
 #[test]
-fn a7a_assembly_copies_agree_on_plain_and_fallback_selections() {
-    // No pick: the config selector (Alpha) resolves
-    // identically through all three shapes.
+fn a7e_snapshot_assembly_resolves_the_selector_and_a_fallback_pick() {
+    // Converted from A7a's
+    // `a7a_assembly_copies_agree_on_plain_and_fallback_selections`:
+    // the same inputs, asserted directly against
+    // the established expected outcomes through the
+    // one shared assembly.
+    //
+    // No pick: the config selector (Alpha) is the
+    // resolution, with Alpha's own endpoint, model
+    // and key source, and no block.
     let slice = AiSlice::default();
-    let (dir, ai, state_path) = fixture("agree-selector", &slice);
-    let panel = assemble_panel_shape(&ai, &slice);
-    let manage = assemble_manage_shape(&ai, &state_path, slice.provider.as_deref());
-    let host = assemble_host_shape(&ai, &slice);
-    assert_eq!(panel, manage);
-    assert_eq!(panel, host);
-    assert_eq!(panel.provider_name, "Alpha");
-    assert!(panel.selection_block.is_none());
+    let (dir, ai) = fixture("selector");
+    let parsed = AiProviders::load_from(&ai);
+    let cfg = parsed.resolve_for_use(&slice);
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert_eq!(cfg.base_url, "https://alpha.test/v1");
+    assert_eq!(cfg.model, "alpha/m1");
+    assert_eq!(cfg.api_key_env, "ALPHA_KEY");
+    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 
     // Pick the state-fallback provider: the merged
-    // set — not the file alone — is what resolves,
-    // identically in every shape.
+    // set — not the file alone — is what resolves.
+    // The builder's list is the file's entries in
+    // order with the fallback appended, and the
+    // resolution carries the fallback's own
+    // endpoint, auth method and credential
+    // reference.
     let slice = AiSlice {
         provider: Some("Gamma".to_string()),
         providers: vec![gamma_fallback()],
         ..AiSlice::default()
     };
-    let (dir, ai, state_path) = fixture("agree-fallback", &slice);
-    let panel = assemble_panel_shape(&ai, &slice);
-    let manage = assemble_manage_shape(&ai, &state_path, slice.provider.as_deref());
-    let host = assemble_host_shape(&ai, &slice);
-    assert_eq!(panel, manage);
-    assert_eq!(panel, host);
-    assert_eq!(panel.provider_name, "Gamma");
-    assert_eq!(panel.base_url, "https://gamma.test/v1");
-    assert_eq!(panel.auth, AuthMethod::Stored);
-    assert_eq!(panel.credential, "gamma-main");
+    let (dir, ai) = fixture("fallback");
+    let parsed = AiProviders::load_from(&ai);
+    let merged = parsed.merged_with_state(&slice);
+    let names: Vec<&str> = merged.list.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
+    let cfg = parsed.resolve_for_use(&slice);
+    assert_eq!(cfg.provider_name, "Gamma");
+    assert_eq!(cfg.base_url, "https://gamma.test/v1");
+    assert_eq!(cfg.model, "gamma/m1");
+    assert_eq!(cfg.auth, AuthMethod::Stored);
+    assert_eq!(cfg.credential, "gamma-main");
+    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn a7a_assembly_copies_agree_on_a_blocked_selection() {
-    // The security-sensitive input: the pick names
-    // a provider a removal blocked (a promoted twin
-    // stands under the name in the fallback list).
-    // Every assembly shape must produce the blocked
-    // stand-in — same name, same reason, no endpoint
-    // — never the twin's definition.
+fn a7e_snapshot_assembly_blocks_a_removed_selection() {
+    // Converted from A7a's
+    // `a7a_assembly_copies_agree_on_a_blocked_selection`:
+    // the security-sensitive input, asserted
+    // directly. The pick names a provider a removal
+    // blocked. A fallback twin stands under the
+    // name in the slice, but the file's own Beta
+    // wins the merge — and NEITHER definition is
+    // what resolution returns: the blocked stand-in
+    // is, with the block's name and reason and no
+    // endpoint, model or key source.
     let slice = AiSlice {
         provider: Some("Beta".to_string()),
         providers: vec![AddedProvider {
@@ -238,51 +148,68 @@ fn a7a_assembly_copies_agree_on_a_blocked_selection() {
         }],
         ..AiSlice::default()
     };
-    let (dir, ai, state_path) = fixture("agree-blocked", &slice);
-    let panel = assemble_panel_shape(&ai, &slice);
-    let manage = assemble_manage_shape(&ai, &state_path, slice.provider.as_deref());
-    let host = assemble_host_shape(&ai, &slice);
-    assert_eq!(panel, manage);
-    assert_eq!(panel, host);
-    assert_eq!(panel.provider_name, "Beta");
-    let block = panel
+    let (dir, ai) = fixture("blocked");
+    let parsed = AiProviders::load_from(&ai);
+    let merged = parsed.merged_with_state(&slice);
+    // The set itself is honest about what stands
+    // under the name: the file's Beta (the merge's
+    // file-wins rule), NOT the twin — the block,
+    // not absence or substitution, is what makes
+    // the name un-sendable.
+    let standing = merged
+        .provider_named("Beta")
+        .expect("Beta stands in the merged set");
+    assert_eq!(standing.base_url, "https://beta.test/v1");
+    assert_eq!(merged.selection_blocks.len(), 1);
+    assert_eq!(merged.selection_blocks[0].provider_name, "Beta");
+    let cfg = parsed.resolve_for_use(&slice);
+    assert_eq!(cfg.provider_name, "Beta");
+    let block = cfg
         .selection_block
         .clone()
         .expect("the block is carried");
     assert_eq!(block.provider_name, "Beta");
     assert_eq!(block.reason, "removed; a twin stands in");
     assert!(
-        panel.base_url.is_empty(),
-        "the blocked stand-in carries no endpoint: {panel:?}"
+        cfg.base_url.is_empty() && cfg.model.is_empty() && cfg.api_key_env.is_empty(),
+        "the blocked stand-in carries nothing sendable: {cfg:?}"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn a7a_assembly_model_override_is_the_only_input_difference() {
-    // With a remembered override for the pick, the
-    // panel and manage shapes (override: None at
-    // this step) agree with each other, and the host
-    // shape (override passed in) agrees with them in
-    // every field EXCEPT the model, which is exactly
-    // the override. A7e's shared operation takes the
-    // complete snapshot; this pin characterises the
-    // seam it replaces.
+fn a7e_resolve_for_use_applies_the_remembered_override() {
+    // Converted from A7a's
+    // `a7a_assembly_model_override_is_the_only_input_difference`:
+    // the override seam, asserted as two expected
+    // outcomes rather than a difference between
+    // shapes. resolve-for-use applies the
+    // snapshot's remembered override for the pick;
+    // the builder + `resolve(pick, None)` — the
+    // panel's deliberate shape, which applies its
+    // override at its own second step — yields the
+    // definition's model. Everything else about
+    // the two configs is the established Alpha
+    // resolution.
     let mut slice = AiSlice {
         provider: Some("Alpha".to_string()),
         ..AiSlice::default()
     };
     slice.set_model("Alpha", "alpha/override");
-    let (dir, ai, state_path) = fixture("agree-override", &slice);
-    let panel = assemble_panel_shape(&ai, &slice);
-    let manage = assemble_manage_shape(&ai, &state_path, slice.provider.as_deref());
-    let host = assemble_host_shape(&ai, &slice);
-    assert_eq!(panel, manage);
-    assert_eq!(panel.model, "alpha/m1", "the definition's model");
-    assert_eq!(host.model, "alpha/override", "the remembered override");
-    let mut host_rest = host.clone();
-    host_rest.model = panel.model.clone();
-    assert_eq!(host_rest, panel, "identical apart from the model field");
+    let (dir, ai) = fixture("override");
+    let parsed = AiProviders::load_from(&ai);
+    let for_use = parsed.resolve_for_use(&slice);
+    assert_eq!(for_use.provider_name, "Alpha");
+    assert_eq!(for_use.model, "alpha/override", "the remembered override");
+    assert_eq!(for_use.base_url, "https://alpha.test/v1");
+    let panel_shape = parsed
+        .merged_with_state(&slice)
+        .resolve(slice.provider.as_deref(), None);
+    assert_eq!(panel_shape.provider_name, "Alpha");
+    assert_eq!(panel_shape.model, "alpha/m1", "the definition's model");
+    let mut for_use_rest = for_use.clone();
+    for_use_rest.model = panel_shape.model.clone();
+    assert_eq!(for_use_rest, panel_shape, "identical apart from the model field");
     std::fs::remove_dir_all(&dir).ok();
 }
 

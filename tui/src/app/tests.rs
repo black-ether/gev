@@ -7885,42 +7885,28 @@ fn a6a_merge_duplicate_state_fallbacks_keep_the_first() {
 }
 
 /// A6a group 2: the engine-side counterpart. Build
-/// the merged provider set by the documented merge
-/// rule (file list + state fallbacks appended, file
-/// wins clashes — the rule group 1 pins the panel
-/// against, literally) from the parsed file set and
-/// the state slice, then resolve the engine's way:
-/// the pick first (to learn which provider the
-/// override belongs to), then with that provider's
-/// remembered override applied.
+/// the merged provider set from the parsed file
+/// set and the state slice through the engine's
+/// one assembly (A7e: `merged_with_state` — file
+/// list + state fallbacks appended, file wins
+/// clashes, the slice's removal blocks threaded;
+/// before A7e this twin hand-wrote that assembly,
+/// and its hand copy notably threaded NO blocks —
+/// it cloned the parsed set's always-empty field).
+/// Then resolve the engine's way: the pick first
+/// (to learn which provider the override belongs
+/// to), then with that provider's remembered
+/// override applied. The twin's remaining
+/// independence is exactly this two-phase override
+/// application, which is the panel behaviour under
+/// test; the assembly it shares with the panel is
+/// the point of the consolidation, not a gap in
+/// the equivalence.
 fn a6a_engine_config(
     parsed: &ai::AiProviders,
     state: &gev_ai::aistate::AiSlice,
 ) -> ai::AiConfig {
-    let mut list = parsed.list.clone();
-    for added in &state.providers {
-        if list.iter().any(|p| p.name == added.name) {
-            continue;
-        }
-        list.push(ai::Provider {
-            name: added.name.clone(),
-            base_url: added.base_url.clone(),
-            model: added.model.clone(),
-            api_key_env: added.api_key_env.clone(),
-            auth: added.auth,
-            credential: added.credential.clone(),
-        });
-    }
-    let merged = ai::AiProviders {
-        list,
-        preferred: parsed.preferred.clone(),
-        system_prompt_extra: parsed.system_prompt_extra.clone(),
-        log_dir: parsed.log_dir.clone(),
-        context_policy: parsed.context_policy,
-        auth_errors: parsed.auth_errors.clone(),
-        auth_rejections: parsed.auth_rejections.clone(),
-        selection_blocks: parsed.selection_blocks.clone(),
-    };
+    let merged = parsed.merged_with_state(state);
     let pick = merged.resolve(state.provider.as_deref(), None);
     merged.resolve(
         state.provider.as_deref(),

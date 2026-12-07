@@ -718,37 +718,21 @@ impl Model {
     /// for the caller's notices.
     fn ai_reresolve(&mut self) -> (ai::AiConfig, Vec<String>, Option<String>) {
         let parsed = ai::load_providers();
-        let fallbacks: Vec<ai::Provider> = self
-            .state_ai
-            .providers
-            .iter()
-            .map(|added| ai::Provider {
-                name: added.name.clone(),
-                base_url: added.base_url.clone(),
-                model: added.model.clone(),
-                api_key_env: added.api_key_env.clone(),
-                auth: added.auth,
-                credential: added.credential.clone(),
-            })
-            .collect();
-        let mut merged = parsed.merged_with_fallbacks(&fallbacks);
-        // A6f-3 (carried requirement 4): the removal
-        // blocks the management layer recorded in
-        // state join the set here, so the resolution
-        // below enforces them through the same
-        // blocked stand-in as an auth rejection. This
-        // threading line is the panel's whole part in
-        // the mechanism; the records' lifecycle
-        // (set/cleared) is the management layer's.
-        merged.selection_blocks = self
-            .state_ai
-            .blocked
-            .iter()
-            .map(|b| ai::SelectionBlock {
-                provider_name: b.name.clone(),
-                reason: b.reason.clone(),
-            })
-            .collect();
+        // A6f-3 (carried requirement 4) via A7e:
+        // the effective set is built from the
+        // complete state snapshot through the
+        // engine's one assembly — the snapshot's
+        // fallback definitions merged in and its
+        // removal blocks threaded as part of the
+        // input, so the resolution below enforces
+        // them through the same blocked stand-in as
+        // an auth rejection and no step of that
+        // threading is the panel's to remember (or
+        // forget). The blocks' lifecycle
+        // (set/cleared) remains the management
+        // layer's; the panel's own block-LIFT rule
+        // stays in `ai_apply_provider`.
+        let merged = parsed.merged_with_state(&self.state_ai);
         self.ai.providers = merged.list.clone();
         self.ai.system_extra = merged.system_prompt_extra.clone();
         self.ai.context_policy = merged.context_policy;
