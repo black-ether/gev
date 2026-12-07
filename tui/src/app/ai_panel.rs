@@ -5,7 +5,7 @@
 //! form, and the panel's rendering. The conversation
 //! lifecycle — send, the event drain, the NEED fetch
 //! loop — lives in the panel's `Session` (see
-//! `crate::ai_engine::session`); the panel drives it
+//! `gev_ai::session`); the panel drives it
 //! (`poll_ai_events`) and applies its outcomes to the
 //! transcript, deciding nothing itself. The wire
 //! protocol and client live in `crate::ai`; the
@@ -34,7 +34,7 @@ use super::{render, Model};
 /// `crate::ai` for the protocol and client). The
 /// transcript is the panel's display record; the API
 /// history in the panel's `Session` (see
-/// `crate::ai_engine::session`) is the wire record —
+/// `gev_ai::session`) is the wire record —
 /// the two are kept in step by the send/finalize
 /// paths, not by construction.
 #[derive(Debug, Clone)]
@@ -68,7 +68,7 @@ pub struct AiPanel {
     /// The panel is rendered and owns the keys.
     pub(super) open: bool,
     /// The conversation's engine-owned lifecycle
-    /// state (A5b; see `crate::ai_engine::session`):
+    /// state (A5b; see `gev_ai::session`):
     /// the resolved config snapshot (a fresh load
     /// each open, so an `ai.toml` edit takes effect
     /// on the next open), the API history, the
@@ -1009,7 +1009,7 @@ impl Model {
         let Some(path) = ai::ai_path() else {
             return;
         };
-        match crate::ai_engine::gevcard::installed_store(&path) {
+        match gev_ai::gevcard::installed_store(&path) {
             Ok(Some(store)) => self.ai.session.attach_store(store),
             Ok(None) => {}
             Err(e) => self.ai_notice(format!("ai.toml: {e}")),
@@ -1042,7 +1042,7 @@ impl Model {
         let Some(path) = ai::ai_path() else {
             return false;
         };
-        matches!(crate::ai_engine::gevcard::installed_store(&path), Ok(None))
+        matches!(gev_ai::gevcard::installed_store(&path), Ok(None))
     }
 
     /// The two paths every management-layer
@@ -1078,7 +1078,7 @@ impl Model {
         let Some(path) = self.state_path.clone() else {
             return;
         };
-        let fresh = crate::aistate::load_from_path(&path);
+        let fresh = gev_ai::aistate::load_from_path(&path);
         self.state_ai = fresh.clone();
         self.state_ai_known = Some(fresh);
     }
@@ -1099,8 +1099,8 @@ impl Model {
             self.ai.pending_select = Some(pending);
             return;
         };
-        match crate::manage::select_provider(&ai_path, &state_path, &pending.name) {
-            crate::manage::SelectOutcome::Landed {
+        match gev_ai::manage::select_provider(&ai_path, &state_path, &pending.name) {
+            gev_ai::manage::SelectOutcome::Landed {
                 lifted_block,
                 durability_uncertain,
             } => {
@@ -1118,7 +1118,7 @@ impl Model {
                     ));
                 }
             }
-            crate::manage::SelectOutcome::Pending { .. } => {
+            gev_ai::manage::SelectOutcome::Pending { .. } => {
                 pending.attempts += 1;
                 if pending.attempts >= 30 {
                     self.ai_notice(format!(
@@ -1129,7 +1129,7 @@ impl Model {
                     self.ai.pending_select = Some(pending);
                 }
             }
-            crate::manage::SelectOutcome::Failed(failure) => {
+            gev_ai::manage::SelectOutcome::Failed(failure) => {
                 self.ai_notice(format!(
                     "the selection of {} could not be saved: {failure}",
                     pending.name
@@ -2531,8 +2531,8 @@ impl Model {
         let name = self.ai.providers[idx].name.clone();
         match self.manage_paths() {
             Some((ai_path, state_path)) => {
-                match crate::manage::select_provider(&ai_path, &state_path, &name) {
-                    crate::manage::SelectOutcome::Landed {
+                match gev_ai::manage::select_provider(&ai_path, &state_path, &name) {
+                    gev_ai::manage::SelectOutcome::Landed {
                         lifted_block,
                         durability_uncertain,
                     } => {
@@ -2548,7 +2548,7 @@ impl Model {
                             ));
                         }
                     }
-                    crate::manage::SelectOutcome::Pending { .. } => {
+                    gev_ai::manage::SelectOutcome::Pending { .. } => {
                         self.ai.pending_select = Some(PendingSelect {
                             name: name.clone(),
                             attempts: 0,
@@ -2557,7 +2557,7 @@ impl Model {
                             "selecting {name} — saving the choice is still unconfirmed; it will be retried"
                         ));
                     }
-                    crate::manage::SelectOutcome::Failed(failure) => {
+                    gev_ai::manage::SelectOutcome::Failed(failure) => {
                         self.ai_notice(format!(
                             "the selection of {name} could not be saved: {failure}"
                         ));
@@ -3454,8 +3454,8 @@ impl Model {
     /// brief's split — the rules are the core's,
     /// the wording is the host's); every other
     /// refusal carries manage's own wording.
-    fn validation_wording(failure: &crate::manage::ValidationFailure, name: &str) -> String {
-        use crate::manage::ValidationFailure;
+    fn validation_wording(failure: &gev_ai::manage::ValidationFailure, name: &str) -> String {
+        use gev_ai::manage::ValidationFailure;
         match failure {
             ValidationFailure::EmptyName | ValidationFailure::EmptyBaseUrl => {
                 "a provider needs a name and a base URL".to_string()
@@ -3510,7 +3510,7 @@ impl Model {
         let (api_key_env, credential) = match auth {
             ai::AuthMethod::Stored => (
                 String::new(),
-                crate::manage::generate_credential_id(&ai_path, &state_path, &name),
+                gev_ai::manage::generate_credential_id(&ai_path, &state_path, &name),
             ),
             ai::AuthMethod::Env => (form.api_key_env.trim().to_string(), String::new()),
             ai::AuthMethod::None => (String::new(), String::new()),
@@ -3549,8 +3549,8 @@ impl Model {
                 return;
             }
         }
-        use crate::manage::{AddDefinition, ManageFailure};
-        let outcome = crate::manage::add_provider(&ai_path, &state_path, &provider);
+        use gev_ai::manage::{AddDefinition, ManageFailure};
+        let outcome = gev_ai::manage::add_provider(&ai_path, &state_path, &provider);
         if let Some(backup) = &outcome.state_backup {
             self.ai_notice(format!(
                 "the state file was malformed and was backed up to {}",
@@ -3628,7 +3628,7 @@ impl Model {
         // it active (below), but the recorded pick
         // is not its name.
         match outcome.selection {
-            crate::manage::SelectionHalf::Pending => {
+            gev_ai::manage::SelectionHalf::Pending => {
                 self.ai.pending_select = Some(PendingSelect {
                     name: name.clone(),
                     attempts: 0,
@@ -3637,7 +3637,7 @@ impl Model {
                     "making {name} the active provider is still unconfirmed; it will be retried"
                 ));
             }
-            crate::manage::SelectionHalf::Failed(reason) => {
+            gev_ai::manage::SelectionHalf::Failed(reason) => {
                 self.ai_notice(format!(
                     "provider {name} was added, but it could not be made the active provider: {reason}"
                 ));
@@ -3726,7 +3726,7 @@ impl Model {
         let name = form.name.trim().to_string();
         let base_url = form.base_url.trim().trim_end_matches('/').to_string();
         let api_key_env = form.api_key_env.trim().to_string();
-        let mut edit = crate::manage::ProviderEdit::default();
+        let mut edit = gev_ai::manage::ProviderEdit::default();
         // A preset provider's name and endpoint are
         // the preset's (follow-up 4): the minimal
         // edit never sends them (nor a model — the
@@ -3765,7 +3765,7 @@ impl Model {
                             );
                             return;
                         };
-                        edit.credential = Some(crate::manage::generate_credential_id(
+                        edit.credential = Some(gev_ai::manage::generate_credential_id(
                             &ai_path,
                             &state_path,
                             &name,
@@ -3785,7 +3785,7 @@ impl Model {
         } else if form.auth == ai::AuthMethod::Env && api_key_env != current.api_key_env {
             edit.api_key_env = Some(api_key_env);
         }
-        if edit == crate::manage::ProviderEdit::default() {
+        if edit == gev_ai::manage::ProviderEdit::default() {
             self.ai_notice(format!("{original}: nothing changed"));
             return;
         }
@@ -3797,7 +3797,7 @@ impl Model {
             return;
         };
         let store = self.ai.session.credential_store();
-        let outcome = crate::manage::edit_provider(
+        let outcome = gev_ai::manage::edit_provider(
             &ai_path,
             &state_path,
             original,
@@ -3811,7 +3811,7 @@ impl Model {
                 backup.display()
             ));
         }
-        use crate::manage::{EditDefinition, Home};
+        use gev_ai::manage::{EditDefinition, Home};
         match outcome.definition {
             EditDefinition::Rejected(failure) => {
                 self.ai_form_fail(form, Self::validation_wording(&failure, &name));
@@ -3881,12 +3881,12 @@ impl Model {
             ));
         }
         match outcome.selection {
-            crate::manage::SelectionHalf::Pending => {
+            gev_ai::manage::SelectionHalf::Pending => {
                 self.ai_notice(format!(
                     "the selection migration for the rename is still unconfirmed — it completes on a later operation"
                 ));
             }
-            crate::manage::SelectionHalf::Failed(reason) => {
+            gev_ai::manage::SelectionHalf::Failed(reason) => {
                 self.ai_notice(format!(
                     "the selection migration for the rename failed: {reason}"
                 ));
@@ -4358,27 +4358,27 @@ impl Model {
             );
         };
         let consent = if approved {
-            crate::ai_engine::gevcard::PlaintextConsent::Approved
+            gev_ai::gevcard::PlaintextConsent::Approved
         } else {
-            crate::ai_engine::gevcard::PlaintextConsent::Withheld
+            gev_ai::gevcard::PlaintextConsent::Withheld
         };
-        use crate::ai_engine::gevcard::{SetupOutcome, SetupRefusal};
-        match crate::manage::setup_credential(&ai_path, consent, credential, &envelope) {
+        use gev_ai::gevcard::{SetupOutcome, SetupRefusal};
+        match gev_ai::manage::setup_credential(&ai_path, consent, credential, &envelope) {
             Ok(SetupOutcome::Complete { report, .. }) => {
                 let backend = match report.backend {
-                    crate::ai_engine::gevcard::StorageBackend::Keyring => "the keyring",
-                    crate::ai_engine::gevcard::StorageBackend::File => {
+                    gev_ai::gevcard::StorageBackend::Keyring => "the keyring",
+                    gev_ai::gevcard::StorageBackend::File => {
                         "the plaintext file backend (gevcard.toml)"
                     }
                 };
                 let how = match report.credential {
-                    crate::ai_engine::gevcard::CredentialHalf::AlreadyStored => {
+                    gev_ai::gevcard::CredentialHalf::AlreadyStored => {
                         "was already stored"
                     }
-                    crate::ai_engine::gevcard::CredentialHalf::Stored(
+                    gev_ai::gevcard::CredentialHalf::Stored(
                         ai::StoreWriteOutcome::CommittedUnconfirmed,
                     ) => "stored — durability unconfirmed",
-                    crate::ai_engine::gevcard::CredentialHalf::Stored(
+                    gev_ai::gevcard::CredentialHalf::Stored(
                         ai::StoreWriteOutcome::Committed,
                     ) => "stored",
                 };
@@ -4392,8 +4392,8 @@ impl Model {
                 pointer_failure,
             }) => {
                 let backend = match report.backend {
-                    crate::ai_engine::gevcard::StorageBackend::Keyring => "the keyring",
-                    crate::ai_engine::gevcard::StorageBackend::File => {
+                    gev_ai::gevcard::StorageBackend::Keyring => "the keyring",
+                    gev_ai::gevcard::StorageBackend::File => {
                         "the plaintext file backend (gevcard.toml)"
                     }
                 };
@@ -4536,8 +4536,8 @@ impl Model {
                     .to_string(),
             );
         };
-        use crate::manage::CredentialDeleteOutcome;
-        match crate::manage::delete_stored_credential(
+        use gev_ai::manage::CredentialDeleteOutcome;
+        match gev_ai::manage::delete_stored_credential(
             &ai_path,
             &state_path,
             credential,
@@ -4621,14 +4621,14 @@ impl Model {
             );
             return;
         };
-        let outcome = crate::manage::remove_provider(&ai_path, &state_path, &name, None);
+        let outcome = gev_ai::manage::remove_provider(&ai_path, &state_path, &name, None);
         if let Some(backup) = &outcome.state_backup {
             self.ai_notice(format!(
                 "the state file was malformed and was backed up to {}",
                 backup.display()
             ));
         }
-        use crate::manage::{CredentialFate, Home, RemoveDefinition};
+        use gev_ai::manage::{CredentialFate, Home, RemoveDefinition};
         match outcome.definition {
             RemoveDefinition::Removed {
                 home,
@@ -4667,12 +4667,12 @@ impl Model {
             }
         }
         match outcome.selection {
-            crate::manage::SelectionHalf::Pending => {
+            gev_ai::manage::SelectionHalf::Pending => {
                 self.ai_notice(format!(
                     "{name}'s selection cleanup is still unconfirmed — removing it again completes it"
                 ));
             }
-            crate::manage::SelectionHalf::Failed(reason) => {
+            gev_ai::manage::SelectionHalf::Failed(reason) => {
                 self.ai_notice(format!(
                     "{name}'s selection cleanup failed: {reason}"
                 ));
@@ -4685,7 +4685,7 @@ impl Model {
             ));
         }
         match outcome.aftermath {
-            Some(crate::manage::EffectiveAftermath::Promoted {
+            Some(gev_ai::manage::EffectiveAftermath::Promoted {
                 name: promoted,
                 base_url,
                 ..
@@ -4694,7 +4694,7 @@ impl Model {
                     "the name {promoted} now stands for a different definition (endpoint {base_url})"
                 ));
             }
-            Some(crate::manage::EffectiveAftermath::DefaultRestored) => {
+            Some(gev_ai::manage::EffectiveAftermath::DefaultRestored) => {
                 self.ai_notice(
                     "no providers remain — the built-in default provider stands in"
                         .to_string(),

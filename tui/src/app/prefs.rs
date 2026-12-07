@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::ai_engine::persist::TransactOpts;
-use crate::aistate::AiStateOp;
-use crate::state::{PersistedState, StateCommit, StateError, StateOp};
+use gev_ai::aistate::{AiSlice, AiStateOp};
+use gev_ai::persist::TransactOpts;
+use gev_ai::statefile::StateCommit;
+use crate::state::{PersistedState, StateError, StateOp, ViewerState};
 use crate::theme::PresetId;
 
 use super::{file_signature, Model, ViewKind};
@@ -194,16 +195,24 @@ impl Model {
         (strict, pref, ai_pref)
     }
 
-    /// Fold a committed state transaction back
-    /// into the known state: the file now holds
-    /// exactly `commit.state` (the fresh contents
-    /// with the ops applied), so the known pair
-    /// adopts it wholesale. Returns the disclosure
-    /// the commit carries, if any — a recovery
-    /// (a backup was taken) or an uncertain
-    /// durability — for the caller to put on the
-    /// status line.
-    fn note_state_commit(&mut self, commit: &StateCommit) -> Option<String> {
+    /// Fold a committed viewer-owner transaction
+    /// back into the known state: the file now
+    /// holds exactly `commit.state` (the fresh
+    /// viewer contents with the ops applied), so
+    /// the known triple adopts it wholesale.
+    /// Returns the disclosure the commit carries,
+    /// if any — a recovery (a backup was taken)
+    /// or an uncertain durability — for the
+    /// caller to put on the status line.
+    ///
+    /// Since A7d each owner's commit carries only
+    /// its own contents, so each commit folds
+    /// only its own owner's known state (the AI
+    /// owner's commits fold through
+    /// `note_ai_commit`). In a single process the
+    /// two folds together adopt exactly what the
+    /// pre-split whole-file commit adopted.
+    fn note_state_commit(&mut self, commit: &StateCommit<ViewerState>) -> Option<String> {
         self.state_known = match (
             commit.state.preset.as_deref().and_then(PresetId::from_name),
             commit.state.compact,
@@ -212,7 +221,23 @@ impl Model {
             (Some(preset), Some(compact), Some(comments)) => Some((preset, compact, comments)),
             _ => None,
         };
-        self.state_ai_known = Some(commit.state.ai.clone());
+        Self::commit_disclosure(commit)
+    }
+
+    /// Fold a committed AI-owner transaction back
+    /// into the known state: the known AI slice
+    /// adopts the committed slice wholesale.
+    /// The disclosure rule is the viewer owner's
+    /// (`commit_disclosure`).
+    fn note_ai_commit(&mut self, commit: &StateCommit<AiSlice>) -> Option<String> {
+        self.state_ai_known = Some(commit.state.clone());
+        Self::commit_disclosure(commit)
+    }
+
+    /// The disclosure a commit carries, whichever
+    /// owner made it: a recovery (a backup was
+    /// taken) or an uncertain durability.
+    fn commit_disclosure<S>(commit: &StateCommit<S>) -> Option<String> {
         if let Some(backup) = &commit.backup {
             let name = backup
                 .file_name()
@@ -235,7 +260,7 @@ impl Model {
     /// file. Since A7b the preference class runs
     /// as one transaction per owner — the viewer's
     /// ops through `crate::state`, the AI owner's
-    /// through `crate::aistate` — both through the
+    /// through `gev_ai::aistate` — both through the
     /// shared machinery, each applying only its
     /// owner's keys to the fresh file. Returns
     /// true when a disclosure was put on the
@@ -270,9 +295,9 @@ impl Model {
         let mut disclosed = false;
         if include_strict && !strict_ops.is_empty() {
             let opts = TransactOpts::new(strict_deadline);
-            match crate::aistate::transact_state(&path, &opts, &strict_ops) {
+            match gev_ai::aistate::transact_state(&path, &opts, &strict_ops) {
                 Ok(commit) => {
-                    if let Some(message) = self.note_state_commit(&commit) {
+                    if let Some(message) = self.note_ai_commit(&commit) {
                         self.status = Some(message);
                         disclosed = true;
                     }
@@ -286,14 +311,14 @@ impl Model {
         if !pref_ops.is_empty() {
             let opts = TransactOpts::new(pref_deadline);
             let result = crate::state::transact_state(&path, &opts, &pref_ops);
-            if self.note_pref_result(result) {
+            if self.note_pref_result(result, Self::note_state_commit) {
                 disclosed = true;
             }
         }
         if !ai_pref_ops.is_empty() {
             let opts = TransactOpts::new(pref_deadline);
-            let result = crate::aistate::transact_state(&path, &opts, &ai_pref_ops);
-            if self.note_pref_result(result) {
+            let result = gev_ai::aistate::transact_state(&path, &opts, &ai_pref_ops);
+            if self.note_pref_result(result, Self::note_ai_commit) {
                 disclosed = true;
             }
         }
@@ -314,13 +339,17 @@ impl Model {
     /// the retries until the next explicit change.
     /// Returns true when a disclosure was put on
     /// the status line.
-    fn note_pref_result(&mut self, result: Result<StateCommit, StateError>) -> bool {
+    fn note_pref_result<S>(
+        &mut self,
+        result: Result<StateCommit<S>, StateError>,
+        fold: fn(&mut Self, &StateCommit<S>) -> Option<String>,
+    ) -> bool {
         let mut disclosed = false;
         match result {
             Ok(commit) => {
                 self.state_pending_attempts = 0;
                 self.state_pending_stuck = false;
-                if let Some(message) = self.note_state_commit(&commit) {
+                if let Some(message) = fold(self, &commit) {
                     self.status = Some(message);
                     disclosed = true;
                 }

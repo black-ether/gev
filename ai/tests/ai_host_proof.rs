@@ -5,14 +5,15 @@
 //! the editor.
 //!
 //! The proof property is in the imports: this file
-//! names only `gev::manage`, `gev::ai_engine`,
-//! `gev::ai` (the engine facade) and `gev::state`
-//! (the persisted selection slice every host shares
-//! with the editor). It never names `gev::app`, a
-//! panel or Model type, ratatui, or crossterm — the
-//! test target compiles and runs against the engine
-//! surface alone, with no editor or panel component
-//! initialized. Everything the host does — provider
+//! names only `gev_ai` modules (`manage`, `client`,
+//! `session`, `aistate`, `gevcard`, …). It never
+//! names the host crate `gev` at all — since A7d
+//! the proof lives in gev-ai's own test tree, so
+//! the test target compiles and runs against the
+//! crate's public surface alone, with no editor or
+//! panel component initialized; the boundary is
+//! enforced by the manifest, not by discipline.
+//! Everything the host does — provider
 //! CRUD, selection, credential setup and retrieval,
 //! model discovery, authenticated requests, restart
 //! persistence, security enforcement — goes through
@@ -55,17 +56,19 @@
 //!    selected provider blocking resolution instead
 //!    of substituting another provider.
 
-use gev::ai::{
-    AiProviders, AuthMethod, ChatMessage, CredentialEnvelope, HostDocument, KeyResolution,
-    Outcome, Provider, Refusal, SelectionBlock, SendOutcome, Session,
+use gev_ai::client::{
+    AiProviders, AuthMethod, ChatMessage, CredentialEnvelope, KeyResolution, Provider,
+    SelectionBlock,
 };
-use gev::ai_engine::gevcard::{installed_store, PlaintextConsent, SetupOutcome, SetupRefusal};
-use gev::ai_engine::persist::TransactOpts;
-use gev::manage::{
+use gev_ai::gevcard::{installed_store, PlaintextConsent, SetupOutcome, SetupRefusal};
+use gev_ai::persist::TransactOpts;
+use gev_ai::manage::{
     AddDefinition, CredentialDeleteOutcome, EditDefinition, ProviderEdit, RemoveDefinition,
     SelectOutcome, SelectionHalf,
 };
-use gev::aistate::{self, AddedProvider, AiSlice, AiStateOp};
+use gev_ai::aistate::{self, AddedProvider, AiSlice, AiStateOp};
+use gev_ai::retrieval::HostDocument;
+use gev_ai::session::{Outcome, Refusal, SendOutcome, Session};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -353,7 +356,7 @@ impl TempDir {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        gev::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
             .unwrap();
         TempDir(dir)
     }
@@ -440,7 +443,7 @@ fn effective_set_with_slice(ai: &std::path::Path, slice: &AiSlice) -> AiProvider
 /// selection alone: the state pick and the
 /// per-provider model override the state slice
 /// remembers.
-fn host_cfg(ai: &std::path::Path, state_path: &std::path::Path) -> gev::ai::AiConfig {
+fn host_cfg(ai: &std::path::Path, state_path: &std::path::Path) -> gev_ai::client::AiConfig {
     let slice = aistate::load_from_path(state_path);
     let merged = effective_set_with_slice(ai, &slice);
     merged.resolve(
@@ -457,15 +460,15 @@ fn provider_named(set: &AiProviders, name: &str) -> Provider {
         .clone()
 }
 
-fn pending(session: &Session, cfg: &gev::ai::AiConfig, question: &str) -> Vec<ChatMessage> {
-    let mut messages = vec![ChatMessage::system(gev::ai::system_content(cfg))];
+fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(gev_ai::context::system_content(cfg))];
     messages.extend(session.history().iter().cloned());
     messages.push(ChatMessage::user(question.to_string()));
     messages
 }
 
-fn document_target() -> gev::ailog::TargetInfo {
-    gev::ailog::TargetInfo {
+fn document_target() -> gev_ai::ailog::TargetInfo {
+    gev_ai::ailog::TargetInfo {
         kind: "document",
         ranges: Vec::new(),
         breadcrumb: String::new(),
@@ -479,7 +482,7 @@ impl HostDocument for EmptyDoc {
         &[]
     }
 
-    fn section_entries(&self) -> Vec<gev::ai::SectionEntry> {
+    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
         Vec::new()
     }
 
@@ -502,7 +505,7 @@ impl CleanHost {
             match o {
                 Outcome::AnswerDelta(s) => self.pending.push_str(s),
                 Outcome::AnswerCompleted { disposition, .. } => {
-                    if *disposition == gev::ai::AnswerDisposition::Final {
+                    if *disposition == gev_ai::session::AnswerDisposition::Final {
                         self.stdout.push_str(&self.pending);
                     }
                     self.pending.clear();
@@ -561,8 +564,8 @@ fn outcome_summary(outcomes: &[Outcome]) -> String {
 /// outcomes, so an empty render can never again
 /// reach a call-site assert without its reason.
 fn converse(
-    cfg: &gev::ai::AiConfig,
-    store: Option<Arc<dyn gev::ai::CredentialStore>>,
+    cfg: &gev_ai::client::AiConfig,
+    store: Option<Arc<dyn gev_ai::client::CredentialStore>>,
 ) -> String {
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -583,7 +586,7 @@ fn converse(
         outcomes.iter().any(|o| matches!(
             o,
             Outcome::AnswerCompleted {
-                disposition: gev::ai::AnswerDisposition::Final,
+                disposition: gev_ai::session::AnswerDisposition::Final,
                 ..
             }
         )),
@@ -615,7 +618,7 @@ fn second_host_drives_the_full_management_lifecycle() {
     let (ai, state_path) = (home.ai(), home.state());
 
     // -- Row 1: CRUD --------------------------------
-    let alpha_id = gev::manage::generate_credential_id(&ai, &state_path, "Host Alpha");
+    let alpha_id = gev_ai::manage::generate_credential_id(&ai, &state_path, "Host Alpha");
     assert_eq!(alpha_id, "host-alpha-main", "the generated id is internal and slug-based");
     let alpha = Provider {
         name: "Host Alpha".to_string(),
@@ -625,7 +628,7 @@ fn second_host_drives_the_full_management_lifecycle() {
         auth: AuthMethod::Stored,
         credential: alpha_id.clone(),
     };
-    let outcome = gev::manage::add_provider(&ai, &state_path, &alpha);
+    let outcome = gev_ai::manage::add_provider(&ai, &state_path, &alpha);
     assert!(
         matches!(
             outcome.definition,
@@ -648,7 +651,7 @@ fn second_host_drives_the_full_management_lifecycle() {
         auth: AuthMethod::Env,
         credential: String::new(),
     };
-    let outcome = gev::manage::add_provider(&ai, &state_path, &beta);
+    let outcome = gev_ai::manage::add_provider(&ai, &state_path, &beta);
     assert!(
         matches!(
             outcome.definition,
@@ -663,7 +666,7 @@ fn second_host_drives_the_full_management_lifecycle() {
     provider_named(&set, "Host Beta");
 
     // Edit one: Alpha's model.
-    let outcome = gev::manage::edit_provider(
+    let outcome = gev_ai::manage::edit_provider(
         &ai,
         &state_path,
         "Host Alpha",
@@ -687,9 +690,9 @@ fn second_host_drives_the_full_management_lifecycle() {
 
     // Edit the other: Beta converts Env → Stored,
     // with a generated credential id.
-    let beta_id = gev::manage::generate_credential_id(&ai, &state_path, "Host Beta");
+    let beta_id = gev_ai::manage::generate_credential_id(&ai, &state_path, "Host Beta");
     assert_eq!(beta_id, "host-beta-main");
-    let outcome = gev::manage::edit_provider(
+    let outcome = gev_ai::manage::edit_provider(
         &ai,
         &state_path,
         "Host Beta",
@@ -715,7 +718,7 @@ fn second_host_drives_the_full_management_lifecycle() {
     assert_eq!(beta_now.credential, beta_id);
 
     // -- Row 2: selection + model pick ---------------
-    let outcome = gev::manage::select_provider(&ai, &state_path, "Host Alpha");
+    let outcome = gev_ai::manage::select_provider(&ai, &state_path, "Host Alpha");
     assert!(
         matches!(outcome, SelectOutcome::Landed { .. }),
         "the selection lands: {outcome:?}"
@@ -746,7 +749,7 @@ fn second_host_drives_the_full_management_lifecycle() {
 
     // -- Row 3: credentials ---------------------------
     let envelope = CredentialEnvelope::new(stub.base_url.clone(), ALPHA_SECRET).unwrap();
-    let outcome = gev::manage::setup_credential(
+    let outcome = gev_ai::manage::setup_credential(
         &ai,
         PlaintextConsent::Withheld,
         &alpha_id,
@@ -762,11 +765,11 @@ fn second_host_drives_the_full_management_lifecycle() {
         .expect("the file backend is in force");
     let alpha_now = provider_named(&effective_set(&ai, &state_path), "Host Alpha");
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&alpha_now, Some(store.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&alpha_now, Some(store.as_ref())),
         KeyResolution::CredentialAbsent,
         "withheld consent stored nothing (security case d)"
     );
-    let outcome = gev::manage::setup_credential(
+    let outcome = gev_ai::manage::setup_credential(
         &ai,
         PlaintextConsent::Approved,
         &alpha_id,
@@ -778,19 +781,19 @@ fn second_host_drives_the_full_management_lifecycle() {
         "approved setup completes: {outcome:?}"
     );
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&alpha_now, Some(store.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&alpha_now, Some(store.as_ref())),
         KeyResolution::Key(ALPHA_SECRET.to_string()),
         "the stored key resolves for Alpha — and is not the decoy its env field names"
     );
     let beta_now = provider_named(&effective_set(&ai, &state_path), "Host Beta");
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&beta_now, Some(store.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&beta_now, Some(store.as_ref())),
         KeyResolution::CredentialAbsent,
         "no key resolves for Beta: retrieval is per-provider"
     );
 
     // -- Row 4: model discovery -----------------------
-    let models = gev::ai::list_models_stored(&stub.base_url, Some(ALPHA_SECRET))
+    let models = gev_ai::client::list_models_stored(&stub.base_url, Some(ALPHA_SECRET))
         .expect("discovery answers");
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, vec!["stub/alpha-9", "stub/alpha-2"]);
@@ -837,7 +840,7 @@ fn second_host_drives_the_full_management_lifecycle() {
         .expect("the file backend is in force after restart");
     let alpha2 = provider_named(&effective_set(&ai, &state_path), "Host Alpha");
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&alpha2, Some(store2.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&alpha2, Some(store2.as_ref())),
         KeyResolution::Key(ALPHA_SECRET.to_string()),
         "the key still resolves from files alone"
     );
@@ -853,7 +856,7 @@ fn second_host_drives_the_full_management_lifecycle() {
     );
 
     // -- Row 1 (close): removal -------------------------
-    let outcome = gev::manage::remove_provider(&ai, &state_path, "Host Beta", None);
+    let outcome = gev_ai::manage::remove_provider(&ai, &state_path, "Host Beta", None);
     assert!(
         matches!(
             outcome.definition,
@@ -877,7 +880,7 @@ fn stored_credential_refuses_a_repointed_endpoint() {
     home.write_file_policy();
     let (ai, state_path) = (home.ai(), home.state());
 
-    let gamma_id = gev::manage::generate_credential_id(&ai, &state_path, "Gamma");
+    let gamma_id = gev_ai::manage::generate_credential_id(&ai, &state_path, "Gamma");
     let gamma = Provider {
         name: "Gamma".to_string(),
         base_url: repointed.base_url.clone(),
@@ -886,7 +889,7 @@ fn stored_credential_refuses_a_repointed_endpoint() {
         auth: AuthMethod::Stored,
         credential: gamma_id.clone(),
     };
-    let outcome = gev::manage::add_provider(&ai, &state_path, &gamma);
+    let outcome = gev_ai::manage::add_provider(&ai, &state_path, &gamma);
     assert!(matches!(
         outcome.definition,
         AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
@@ -894,14 +897,14 @@ fn stored_credential_refuses_a_repointed_endpoint() {
     // The key is stored bound to the FIRST stub's
     // origin; the provider points at the second.
     let envelope = CredentialEnvelope::new(bound.base_url.clone(), ALPHA_SECRET).unwrap();
-    let outcome = gev::manage::setup_credential(&ai, PlaintextConsent::Approved, &gamma_id, &envelope)
+    let outcome = gev_ai::manage::setup_credential(&ai, PlaintextConsent::Approved, &gamma_id, &envelope)
         .expect("the setup wrapper runs");
     assert!(matches!(outcome, SetupOutcome::Complete { .. }));
 
     let store = installed_store(&ai).expect("policy loads").expect("store in force");
     let gamma_now = provider_named(&effective_set(&ai, &state_path), "Gamma");
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&gamma_now, Some(store.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&gamma_now, Some(store.as_ref())),
         KeyResolution::OriginMismatch,
         "the repointed endpoint may not draw the key"
     );
@@ -943,7 +946,7 @@ fn stored_auth_never_falls_back_to_the_env_variable() {
     home.write_file_policy();
     let (ai, state_path) = (home.ai(), home.state());
 
-    let delta_id = gev::manage::generate_credential_id(&ai, &state_path, "Delta");
+    let delta_id = gev_ai::manage::generate_credential_id(&ai, &state_path, "Delta");
     let delta = Provider {
         name: "Delta".to_string(),
         base_url: stub.base_url.clone(),
@@ -952,7 +955,7 @@ fn stored_auth_never_falls_back_to_the_env_variable() {
         auth: AuthMethod::Stored,
         credential: delta_id,
     };
-    let outcome = gev::manage::add_provider(&ai, &state_path, &delta);
+    let outcome = gev_ai::manage::add_provider(&ai, &state_path, &delta);
     assert!(matches!(
         outcome.definition,
         AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
@@ -962,14 +965,14 @@ fn stored_auth_never_falls_back_to_the_env_variable() {
     // No store installed: unavailable — never the
     // decoy the env field names, though it is set.
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&delta_now, None),
+        gev_ai::client::resolve_provider_key_live(&delta_now, None),
         KeyResolution::StoreUnavailable
     );
     // A store installed, the credential absent:
     // absent — still never the decoy.
     let store = installed_store(&ai).expect("policy loads").expect("store in force");
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&delta_now, Some(store.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&delta_now, Some(store.as_ref())),
         KeyResolution::CredentialAbsent
     );
     // And a send refuses as absent, transmitting
@@ -1005,7 +1008,7 @@ fn still_referenced_credential_deletion_is_refused_by_name() {
             auth: AuthMethod::Stored,
             credential: "shared-main".to_string(),
         };
-        let outcome = gev::manage::add_provider(&ai, &state_path, &p);
+        let outcome = gev_ai::manage::add_provider(&ai, &state_path, &p);
         assert!(
             matches!(
                 outcome.definition,
@@ -1016,7 +1019,7 @@ fn still_referenced_credential_deletion_is_refused_by_name() {
         );
     }
     let envelope = CredentialEnvelope::new("https://api.example", SHARED_SECRET).unwrap();
-    let outcome = gev::manage::setup_credential(
+    let outcome = gev_ai::manage::setup_credential(
         &ai,
         PlaintextConsent::Approved,
         "shared-main",
@@ -1027,7 +1030,7 @@ fn still_referenced_credential_deletion_is_refused_by_name() {
 
     // P Two still references the credential: the
     // deletion is refused, naming it.
-    let outcome = gev::manage::delete_stored_credential(&ai, &state_path, "shared-main", "P One")
+    let outcome = gev_ai::manage::delete_stored_credential(&ai, &state_path, "shared-main", "P One")
         .expect("the deletion wrapper runs");
     assert!(
         matches!(&outcome, CredentialDeleteOutcome::StillReferenced { by } if by == &vec!["P Two".to_string()]),
@@ -1037,25 +1040,25 @@ fn still_referenced_credential_deletion_is_refused_by_name() {
     let store = installed_store(&ai).expect("policy loads").expect("store in force");
     let p1 = provider_named(&effective_set(&ai, &state_path), "P One");
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&p1, Some(store.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&p1, Some(store.as_ref())),
         KeyResolution::Key(SHARED_SECRET.to_string())
     );
 
     // With the other reference removed, the same
     // deletion lands — and the key is gone.
-    let outcome = gev::manage::remove_provider(&ai, &state_path, "P Two", None);
+    let outcome = gev_ai::manage::remove_provider(&ai, &state_path, "P Two", None);
     assert!(matches!(
         outcome.definition,
         RemoveDefinition::Removed { .. } | RemoveDefinition::AlreadyApplied
     ));
-    let outcome = gev::manage::delete_stored_credential(&ai, &state_path, "shared-main", "P One")
+    let outcome = gev_ai::manage::delete_stored_credential(&ai, &state_path, "shared-main", "P One")
         .expect("the deletion wrapper runs");
     assert!(
         matches!(outcome, CredentialDeleteOutcome::Deleted(_)),
         "the unreferenced deletion lands: {outcome:?}"
     );
     assert_eq!(
-        gev::ai::resolve_provider_key_live(&p1, Some(store.as_ref())),
+        gev_ai::client::resolve_provider_key_live(&p1, Some(store.as_ref())),
         KeyResolution::CredentialAbsent
     );
 }
@@ -1078,15 +1081,15 @@ fn removed_selected_provider_blocks_instead_of_substituting() {
             auth: AuthMethod::None,
             credential: String::new(),
         };
-        let outcome = gev::manage::add_provider(&ai, &state_path, &p);
+        let outcome = gev_ai::manage::add_provider(&ai, &state_path, &p);
         assert!(matches!(
             outcome.definition,
             AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
         ));
     }
-    let outcome = gev::manage::select_provider(&ai, &state_path, "Gone");
+    let outcome = gev_ai::manage::select_provider(&ai, &state_path, "Gone");
     assert!(matches!(outcome, SelectOutcome::Landed { .. }));
-    let outcome = gev::manage::remove_provider(&ai, &state_path, "Gone", None);
+    let outcome = gev_ai::manage::remove_provider(&ai, &state_path, "Gone", None);
     assert!(
         matches!(
             outcome.definition,
@@ -1129,7 +1132,7 @@ fn removed_selected_provider_blocks_instead_of_substituting() {
     // lifts only when THAT name is explicitly
     // selected or re-added), but resolution's walk
     // reaches Keeper first and never consults it.
-    let outcome = gev::manage::select_provider(&ai, &state_path, "Keeper");
+    let outcome = gev_ai::manage::select_provider(&ai, &state_path, "Keeper");
     assert!(
         matches!(outcome, SelectOutcome::Landed { lifted_block: false, .. }),
         "the selection lands, lifting nothing it does not name: {outcome:?}"

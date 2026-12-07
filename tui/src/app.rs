@@ -105,8 +105,8 @@ pub struct Model {
     /// write-through discipline as the triple above (a
     /// write happens when either moves). Names only —
     /// never a key.
-    state_ai: crate::aistate::AiSlice,
-    state_ai_known: Option<crate::aistate::AiSlice>,
+    state_ai: gev_ai::aistate::AiSlice,
+    state_ai_known: Option<gev_ai::aistate::AiSlice>,
     /// The pending-write bookkeeping for the state
     /// transactions (A6c-2): how many poll-driven
     /// retries the outstanding preference diff has
@@ -384,7 +384,7 @@ impl Model {
             theme_sig,
             state_path: None,
             state_known: None,
-            state_ai: crate::aistate::AiSlice::default(),
+            state_ai: gev_ai::aistate::AiSlice::default(),
             state_ai_known: None,
             state_pending_attempts: 0,
             state_pending_stuck: false,

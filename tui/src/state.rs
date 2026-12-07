@@ -24,13 +24,21 @@
 //!
 //! Since A7b the file has two logical owners:
 //! this module owns the viewer keys (`preset`,
-//! `compact`, `comments`) and `crate::aistate`
+//! `compact`, `comments`) and `gev_ai::aistate`
 //! owns the four AI keys; both write through the
 //! one shared transaction machinery in
-//! `crate::statefile`, and each owner's op type
-//! names only its own keys. The combined
-//! [`PersistedState`] remains the whole-file read
-//! shape both owners' callers load at startup.
+//! `gev_ai::statefile`, and each owner's op type
+//! names only its own keys. Since A7d the AI
+//! owner and the machinery live in the gev-ai
+//! crate; this module's transaction type is the
+//! viewer owner's own contents ([`ViewerState`]),
+//! its parse and render its own (the per-owner
+//! separation of plan §3.4), and the AI keys are
+//! preserved unknowns to it — carried through
+//! its rewrites verbatim, in their canonical
+//! positions. The combined [`PersistedState`]
+//! remains the whole-file read shape both
+//! owners' callers load at startup.
 //!
 //! Persistence is write-through, not write-on-exit:
 //! every change to the effective `(preset, compact,
@@ -38,7 +46,7 @@
 //! leaves the file current.
 //!
 //! Since A6c-2 the writes go through the safe
-//! persistence mechanism (`crate::ai_engine::persist`):
+//! persistence mechanism (`gev_ai::persist`):
 //! a write is a locked transaction that re-reads the
 //! file inside the lock and applies only the caller's
 //! field-level changes ([`StateOp`]) to the fresh
@@ -76,10 +84,95 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ai_engine::persist::TransactOpts;
-use crate::aistate::AiSlice;
+use gev_ai::aistate::AiSlice;
+use gev_ai::persist::TransactOpts;
+use gev_ai::statefile::{self, OpApply, ParsedFile, StateContents};
 
-pub use crate::statefile::{StateCommit, StateError, StateTxError};
+pub use gev_ai::statefile::{StateCommit, StateError, StateTxError};
+
+/// The viewer owner's committed transaction:
+/// the shared commit shape over this owner's
+/// contents.
+pub type ViewerCommit = StateCommit<ViewerState>;
+
+/// The viewer owner's contents: the three viewer
+/// keys alone, the type this owner's transactions
+/// apply its ops to and render from (A7d — the
+/// per-owner separation; the AI keys are not
+/// nameable here, and reach this type's renders
+/// only as preserved unknowns).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ViewerState {
+    /// The last run's active preset, as the plain
+    /// name string the file stores (see
+    /// [`PersistedState::preset`]).
+    pub preset: Option<String>,
+    /// The last run's compact mode.
+    pub compact: Option<bool>,
+    /// The last run's view: comments or structure.
+    pub comments: Option<bool>,
+}
+
+impl StateContents for ViewerState {
+    const KNOWN_KEYS: &'static [&'static str] = &["preset", "compact", "comments"];
+
+    fn parse_doc(doc: &toml::Value) -> Self {
+        ViewerState {
+            preset: doc
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            compact: doc.get("compact").and_then(|v| v.as_bool()),
+            comments: doc.get("comments").and_then(|v| v.as_bool()),
+        }
+    }
+
+    /// Render the file from the viewer owner's
+    /// view: the viewer triple first, then the
+    /// preserved `ai_provider` scalar in its
+    /// canonical position, the remaining
+    /// preserved scalars, and the preserved AI
+    /// table sections in their canonical order
+    /// before any other preserved tables — the
+    /// historical writer's byte layout, produced
+    /// from this owner's side of the split (A7d).
+    /// The preserved sections are re-rendered in
+    /// the serializer's formatting, not their
+    /// original one (the unknown-preservation
+    /// limitation, now applying across owners).
+    fn render(&self, file: &ParsedFile<Self>) -> String {
+        let mut text = String::new();
+        if let Some(preset) = &self.preset {
+            text.push_str(&format!(
+                "preset = {}\n",
+                statefile::basic_string(preset)
+            ));
+        }
+        if let Some(compact) = self.compact {
+            text.push_str(&format!("compact = {compact}\n"));
+        }
+        if let Some(comments) = self.comments {
+            text.push_str(&format!("comments = {comments}\n"));
+        }
+        if let Some(value) = file.unknown_scalar("ai_provider") {
+            text.push_str(&statefile::render_entry("ai_provider", value));
+        }
+        text.push_str(&statefile::render_fragment(
+            &file.unknown_scalars_except(&["ai_provider"]),
+        ));
+        for key in ["ai_models", "ai_providers", "ai_blocked"] {
+            if let Some(value) = file.unknown_table(key) {
+                text.push('\n');
+                text.push_str(&statefile::render_entry(key, value));
+            }
+        }
+        for entry in &file.unknown_tables_except(&["ai_models", "ai_providers", "ai_blocked"]) {
+            text.push('\n');
+            text.push_str(&statefile::render_fragment(std::slice::from_ref(entry)));
+        }
+        text
+    }
+}
 
 /// The remembered choices, each field optional: a field
 /// the file does not (validly) state falls back to the
@@ -129,7 +222,7 @@ pub fn load() -> PersistedState {
 /// theme file's path uses — the state layer does
 /// not depend on the theme module for it (A7b).
 fn state_path() -> Option<PathBuf> {
-    crate::ai_engine::paths::state_path_with(&|name| std::env::var_os(name))
+    gev_ai::paths::state_path_with(&|name| std::env::var_os(name))
 }
 
 /// Load the persisted state from an explicit path (the
@@ -156,19 +249,18 @@ fn parse(text: &str) -> PersistedState {
 /// The typed state of a parsed state document: the
 /// per-field tolerant read — a field that is missing
 /// or wrong-typed is ignored while its valid sibling
-/// still applies. The viewer fields are read here;
-/// the AI slice is the AI owner's read
-/// (`crate::aistate::parse_ai_value`) over the same
+/// still applies. The viewer fields are this owner's
+/// read ([`ViewerState::parse_doc`]); the AI slice
+/// is the AI owner's read
+/// (`gev_ai::aistate::parse_ai_value`) over the same
 /// document.
-pub(crate) fn parse_doc(doc: &toml::Value) -> PersistedState {
+fn parse_doc(doc: &toml::Value) -> PersistedState {
+    let viewer = ViewerState::parse_doc(doc);
     PersistedState {
-        preset: doc
-            .get("preset")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        compact: doc.get("compact").and_then(|v| v.as_bool()),
-        comments: doc.get("comments").and_then(|v| v.as_bool()),
-        ai: crate::aistate::parse_ai_value(doc),
+        preset: viewer.preset,
+        compact: viewer.compact,
+        comments: viewer.comments,
+        ai: gev_ai::aistate::parse_ai_value(doc),
     }
 }
 
@@ -180,7 +272,7 @@ pub(crate) fn parse_doc(doc: &toml::Value) -> PersistedState {
 /// concurrent changes to *other* fields survive).
 /// These are the only ops the viewer owner can
 /// emit — the AI keys are not nameable here (A7b);
-/// they belong to `crate::aistate::AiStateOp`.
+/// they belong to `gev_ai::aistate::AiStateOp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateOp {
     SetPreset(String),
@@ -189,7 +281,7 @@ pub enum StateOp {
 }
 
 impl StateOp {
-    fn apply(&self, state: &mut PersistedState) {
+    fn apply(&self, state: &mut ViewerState) {
         match self {
             StateOp::SetPreset(preset) => state.preset = Some(preset.clone()),
             StateOp::SetCompact(value) => state.compact = Some(*value),
@@ -198,8 +290,8 @@ impl StateOp {
     }
 }
 
-impl crate::statefile::OpApply for StateOp {
-    fn apply(&self, state: &mut PersistedState) {
+impl OpApply<ViewerState> for StateOp {
+    fn apply(&self, state: &mut ViewerState) {
         self.apply(state);
     }
 }
@@ -207,7 +299,7 @@ impl crate::statefile::OpApply for StateOp {
 /// Run one viewer-owner state transaction: apply
 /// `ops`, in order, to the state file at `path`
 /// through the shared transaction machinery
-/// ([`crate::statefile`]) — the same lock,
+/// (`gev_ai::statefile`) — the same lock,
 /// fresh-read, corruption recovery and
 /// unknown-field preservation the AI owner writes
 /// through; the ops name viewer keys only, so the
@@ -217,8 +309,8 @@ pub fn transact_state(
     path: &Path,
     opts: &TransactOpts,
     ops: &[StateOp],
-) -> Result<StateCommit, StateError> {
-    crate::statefile::transact_ops(path, opts, ops)
+) -> Result<ViewerCommit, StateError> {
+    statefile::transact_ops(path, opts, ops)
 }
 
 // Test-only count of state transactions on this
@@ -229,7 +321,7 @@ pub fn transact_state(
 // through, so it counts every owner's transactions.
 #[cfg(test)]
 pub fn transact_count() -> u64 {
-    crate::statefile::transact_count()
+    gev_ai::statefile::transact_count()
 }
 
 /// The state file's path for a run that persists (the
@@ -243,9 +335,9 @@ pub fn path() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    use crate::ai_engine::client::AuthMethod;
-    use crate::ai_engine::persist::TransactOutcome;
-    use crate::aistate::{AddedProvider, AiSlice, BlockedSelection};
+    use gev_ai::client::AuthMethod;
+    use gev_ai::persist::TransactOutcome;
+    use gev_ai::aistate::{AddedProvider, AiSlice, BlockedSelection};
 
     #[test]
     fn parse_reads_both_fields() {
@@ -436,7 +528,7 @@ mod tests {
     /// tests). Since A7b the ops go through the
     /// two owners in turn: the viewer triple
     /// through this module's transaction, the AI
-    /// slice through `crate::aistate`'s — the
+    /// slice through `gev_ai::aistate`'s — the
     /// shared machinery renders the same canonical
     /// bytes either way.
     fn write_state(path: &Path, preset: &str, compact: bool, comments: bool, ai: &AiSlice) {
@@ -451,19 +543,19 @@ mod tests {
         )
         .unwrap();
         let mut ai_ops = vec![
-            crate::aistate::AiStateOp::SetAiProvider(ai.provider.clone()),
-            crate::aistate::AiStateOp::SetAiProviders(ai.providers.clone()),
+            gev_ai::aistate::AiStateOp::SetAiProvider(ai.provider.clone()),
+            gev_ai::aistate::AiStateOp::SetAiProviders(ai.providers.clone()),
         ];
         for (provider, model) in &ai.models {
-            ai_ops.push(crate::aistate::AiStateOp::SetAiModel {
+            ai_ops.push(gev_ai::aistate::AiStateOp::SetAiModel {
                 provider: provider.clone(),
                 model: model.clone(),
             });
         }
         if !ai.blocked.is_empty() {
-            ai_ops.push(crate::aistate::AiStateOp::SetAiBlocked(ai.blocked.clone()));
+            ai_ops.push(gev_ai::aistate::AiStateOp::SetAiBlocked(ai.blocked.clone()));
         }
-        crate::aistate::transact_state(path, &TransactOpts::default(), &ai_ops).unwrap();
+        gev_ai::aistate::transact_state(path, &TransactOpts::default(), &ai_ops).unwrap();
     }
 
     #[test]
@@ -623,13 +715,13 @@ mod tests {
         // the triple byte-for-byte in the re-read
         // state.
         let ops = [
-            crate::aistate::AiStateOp::SetAiProvider(Some("OpenRouter".to_string())),
-            crate::aistate::AiStateOp::SetAiModel {
+            gev_ai::aistate::AiStateOp::SetAiProvider(Some("OpenRouter".to_string())),
+            gev_ai::aistate::AiStateOp::SetAiModel {
                 provider: "Local".to_string(),
                 model: "llama3.2".to_string(),
             },
         ];
-        crate::aistate::transact_state(&path, &TransactOpts::default(), &ops).unwrap();
+        gev_ai::aistate::transact_state(&path, &TransactOpts::default(), &ops).unwrap();
         let back = load_from_path(&path);
         assert_eq!(back.preset, Some("Matrix".to_string()));
         assert_eq!(back.compact, Some(true));
@@ -1102,7 +1194,7 @@ mod tests {
         // A7b re-run: the one mixed op list is now
         // two transactions, one per owner — the
         // viewer triple through this module, the AI
-        // slice through `crate::aistate`. The shared
+        // slice through `gev_ai::aistate`. The shared
         // machinery renders the same canonical
         // bytes, so the byte assertion below stands
         // exactly as pinned at A7a (no re-base).
@@ -1116,20 +1208,20 @@ mod tests {
             ],
         )
         .unwrap();
-        crate::aistate::transact_state(
+        gev_ai::aistate::transact_state(
             &path,
             &TransactOpts::default(),
             &[
-                crate::aistate::AiStateOp::SetAiProvider(Some("Vault".to_string())),
-                crate::aistate::AiStateOp::SetAiModel {
+                gev_ai::aistate::AiStateOp::SetAiProvider(Some("Vault".to_string())),
+                gev_ai::aistate::AiStateOp::SetAiModel {
                     provider: "Vault".to_string(),
                     model: "vault/m2".to_string(),
                 },
-                crate::aistate::AiStateOp::SetAiModel {
+                gev_ai::aistate::AiStateOp::SetAiModel {
                     provider: "Local".to_string(),
                     model: "llama3.2".to_string(),
                 },
-                crate::aistate::AiStateOp::SetAiProviders(vec![
+                gev_ai::aistate::AiStateOp::SetAiProviders(vec![
                     AddedProvider {
                         name: "Vault".to_string(),
                         base_url: "https://vault.example/v1".to_string(),
@@ -1149,7 +1241,7 @@ mod tests {
                         unknown: Vec::new(),
                     },
                 ]),
-                crate::aistate::AiStateOp::SetAiBlocked(vec![BlockedSelection {
+                gev_ai::aistate::AiStateOp::SetAiBlocked(vec![BlockedSelection {
                     name: "Twin".to_string(),
                     reason: "removed".to_string(),
                 }]),
@@ -1199,10 +1291,15 @@ mod tests {
                 // writes only through this module's
                 // transaction (viewer ops), the AI
                 // child only through
-                // `crate::aistate`'s (AI ops) — not
+                // `gev_ai::aistate`'s (AI ops) — not
                 // merely the original single-module
                 // transaction path.
-                let result = if role == "viewer" {
+                // The two owners' commits carry
+                // different contents types (A7d), so
+                // each branch folds its result to the
+                // shared error shape before the
+                // common match below.
+                let result: Result<(), StateError> = if role == "viewer" {
                     transact_state(
                         &path,
                         &opts,
@@ -1211,20 +1308,22 @@ mod tests {
                             StateOp::SetComments(true),
                         ],
                     )
+                    .map(|_| ())
                 } else {
-                    crate::aistate::transact_state(
+                    gev_ai::aistate::transact_state(
                         &path,
                         &opts,
                         &[
-                            crate::aistate::AiStateOp::SetAiProvider(Some(format!(
+                            gev_ai::aistate::AiStateOp::SetAiProvider(Some(format!(
                                 "prov{i}"
                             ))),
-                            crate::aistate::AiStateOp::SetAiModel {
+                            gev_ai::aistate::AiStateOp::SetAiModel {
                                 provider: "P".to_string(),
                                 model: format!("m{i}"),
                             },
                         ],
                     )
+                    .map(|_| ())
                 };
                 match result {
                     Ok(_) => {}

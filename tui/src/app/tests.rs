@@ -339,7 +339,7 @@ fn stored_custom_without_a_theme_file_falls_back_to_default() {
             preset: Some("Custom".to_string()),
             compact: Some(true),
             comments: None,
-            ai: crate::aistate::AiSlice::default(),
+            ai: gev_ai::aistate::AiSlice::default(),
         },
         false,
     );
@@ -4145,9 +4145,9 @@ fn a6d_fix_rejected_state_pick_blocks_the_send_and_a_switch_lifts_it() {
         "[[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n\
          [[providers]]\nname = \"Local\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"l/1\"\n"
     );
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-pick", Some(&text), &state);
     // The rejected entry never loads; Local is the
@@ -4443,7 +4443,7 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
 fn a6g_credential_home(tag: &str, providers_toml: &str) -> (ConfigHome, Model) {
     let home = ConfigHome::new(tag);
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -4500,7 +4500,7 @@ fn a6g_credential_form_consent_flow_stores_the_key_masked() {
         "the stand-down is stated: {:?}",
         form.error
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .expect("the file policy installs a store");
     assert!(
@@ -4541,9 +4541,9 @@ fn a6g_credential_form_delete_reports_the_store_outcome() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-to-delete").unwrap();
-    let setup = crate::manage::setup_credential(
+    let setup = gev_ai::manage::setup_credential(
         &home.ai_toml_path(),
-        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        gev_ai::gevcard::PlaintextConsent::Approved,
         "vault-main",
         &envelope,
     )
@@ -4551,7 +4551,7 @@ fn a6g_credential_form_delete_reports_the_store_outcome() {
     assert!(
         matches!(
             setup,
-            crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+            gev_ai::gevcard::SetupOutcome::Complete { .. }
         ),
         "the fixture setup completes, not merely returns: {setup:?}"
     );
@@ -4570,7 +4570,7 @@ fn a6g_credential_form_delete_reports_the_store_outcome() {
             .any(|n| n.contains("the stored credential vault-main was deleted")),
         "the deletion is announced: {notices:?}"
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -4593,9 +4593,9 @@ fn a6g_credential_form_delete_refuses_while_another_provider_references_it() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-shared").unwrap();
-    let setup = crate::manage::setup_credential(
+    let setup = gev_ai::manage::setup_credential(
         &home.ai_toml_path(),
-        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        gev_ai::gevcard::PlaintextConsent::Approved,
         "shared",
         &envelope,
     )
@@ -4603,7 +4603,7 @@ fn a6g_credential_form_delete_refuses_while_another_provider_references_it() {
     assert!(
         matches!(
             setup,
-            crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+            gev_ai::gevcard::SetupOutcome::Complete { .. }
         ),
         "the fixture setup completes, not merely returns: {setup:?}"
     );
@@ -4619,7 +4619,7 @@ fn a6g_credential_form_delete_refuses_while_another_provider_references_it() {
         "the refusal names the other provider: {:?}",
         form.error
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert!(
@@ -5023,7 +5023,7 @@ fn a6gc_add_form_stored_default_stores_the_key_typed_on_the_same_page() {
     press(&mut m, KeyCode::Char('y'));
     assert!(m.ai.form.is_none(), "the form closed on the store");
     assert!(m.ai.credential_form.is_none());
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     let envelope = store.get_credential("vault-main").expect("the key resolves");
@@ -5249,7 +5249,7 @@ fn a6gc_origin_mismatch_reports_the_binding_and_never_prompts() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("a6gc-origin");
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -5258,16 +5258,16 @@ fn a6gc_origin_mismatch_reports_the_binding_and_never_prompts() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9999", "sk-bound-elsewhere").unwrap();
-    let setup = crate::manage::setup_credential(
+    let setup = gev_ai::manage::setup_credential(
         &home.ai_toml_path(),
-        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        gev_ai::gevcard::PlaintextConsent::Approved,
         "vault-main",
         &envelope,
     )
     .unwrap();
     assert!(matches!(
         setup,
-        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+        gev_ai::gevcard::SetupOutcome::Complete { .. }
     ));
     let mut m = two_root_model();
     m.attach_state(
@@ -5348,7 +5348,7 @@ fn a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt(
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Char('y'));
     assert!(m.ai.credential_form.is_none());
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     let envelope = store.get_credential("envoy-main").expect("the key resolves");
@@ -5386,7 +5386,7 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("a6gc-edit-keys");
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -5394,16 +5394,16 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
         "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n\n[gevcard]\nstorage = \"file\"\n",
     );
     let envelope = ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-original-1").unwrap();
-    let setup = crate::manage::setup_credential(
+    let setup = gev_ai::manage::setup_credential(
         &home.ai_toml_path(),
-        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        gev_ai::gevcard::PlaintextConsent::Approved,
         "vault-main",
         &envelope,
     )
     .unwrap();
     assert!(matches!(
         setup,
-        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+        gev_ai::gevcard::SetupOutcome::Complete { .. }
     ));
     let mut m = two_root_model();
     m.attach_state(
@@ -5434,7 +5434,7 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Char('y'));
     assert!(m.ai.credential_form.is_none());
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -5691,7 +5691,7 @@ fn a6gc_edit_form_click_replace_and_delete_key_rows() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("a6gc-edit-click");
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -5700,16 +5700,16 @@ fn a6gc_edit_form_click_replace_and_delete_key_rows() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-click-fixture-1").unwrap();
-    let setup = crate::manage::setup_credential(
+    let setup = gev_ai::manage::setup_credential(
         &home.ai_toml_path(),
-        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        gev_ai::gevcard::PlaintextConsent::Approved,
         "vault-main",
         &envelope,
     )
     .unwrap();
     assert!(matches!(
         setup,
-        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+        gev_ai::gevcard::SetupOutcome::Complete { .. }
     ));
     let mut m = two_root_model();
     m.attach_state(
@@ -5751,7 +5751,7 @@ fn a6gc_edit_form_click_replace_and_delete_key_rows() {
     );
     panel_click(&mut m, inner_x + 2, row);
     assert!(m.ai.form.is_none(), "the second click deleted and closed");
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -5877,7 +5877,7 @@ fn a6gc_dropdown_replace_key_row_is_stored_only_and_the_new_key_resolves() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("a6gc-replace-row");
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -5886,16 +5886,16 @@ fn a6gc_dropdown_replace_key_row_is_stored_only_and_the_new_key_resolves() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-before-replace-1").unwrap();
-    let setup = crate::manage::setup_credential(
+    let setup = gev_ai::manage::setup_credential(
         &home.ai_toml_path(),
-        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        gev_ai::gevcard::PlaintextConsent::Approved,
         "vault-main",
         &envelope,
     )
     .unwrap();
     assert!(matches!(
         setup,
-        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+        gev_ai::gevcard::SetupOutcome::Complete { .. }
     ));
     let mut m = two_root_model();
     m.attach_state(
@@ -5929,7 +5929,7 @@ fn a6gc_dropdown_replace_key_row_is_stored_only_and_the_new_key_resolves() {
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Char('y')); // plaintext consent prompt
     assert!(m.ai.credential_form.is_none(), "the replace stored and closed");
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -6146,7 +6146,7 @@ fn a6gc_clean_config_default_is_stored_and_prompts_automatically() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("a6gc-clean-config");
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -6255,7 +6255,7 @@ fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
     let url = ai_stub(vec![response]);
     let home = ConfigHome::new("a6gc-auto-first-store");
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -6324,7 +6324,7 @@ fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
         m.ai.session.credential_store().is_some(),
         "the just-chosen store is installed in this session"
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .expect("a store is now installed");
     assert_eq!(
@@ -6504,7 +6504,7 @@ fn a6gc_preset_pick_opens_a_setup_page_and_creates_nothing_before_confirm() {
     );
     press(&mut m, KeyCode::Char('y'));
     assert!(m.ai.form.is_none(), "the page closed on the store");
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     let envelope = store
@@ -6557,7 +6557,7 @@ fn a6gc_setup_page_consent_declined_stores_no_key_and_keeps_the_provider() {
         m.ai.providers.iter().any(|p| p.name == "OpenRouter"),
         "the provider was created and is NOT rolled back"
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert!(
@@ -6596,7 +6596,7 @@ fn a6gc_empty_key_confirm_creates_an_unauthenticated_provider_in_both_setup_flow
         m.ai.providers.iter().any(|p| p.name == "OpenRouter"),
         "the preset provider was created unauthenticated"
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -6630,7 +6630,7 @@ fn a6gc_empty_key_confirm_creates_an_unauthenticated_provider_in_both_setup_flow
         m.ai.providers.iter().any(|p| p.name == "Vault"),
         "the custom provider was created unauthenticated"
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+    let store = gev_ai::gevcard::installed_store(&home.ai_toml_path())
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -6692,7 +6692,7 @@ fn a6gc_preset_provider_edit_shows_only_key_rows_and_auth() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let home = ConfigHome::new("a6gc-preset-edit");
     std::fs::create_dir_all(home.config_dir()).unwrap();
-    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(
         &home.config_dir(),
     )
     .unwrap();
@@ -6701,16 +6701,16 @@ fn a6gc_preset_provider_edit_shows_only_key_rows_and_auth() {
     );
     let envelope =
         ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-preset-0001").unwrap();
-    let setup = crate::manage::setup_credential(
+    let setup = gev_ai::manage::setup_credential(
         &home.ai_toml_path(),
-        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        gev_ai::gevcard::PlaintextConsent::Approved,
         "openrouter-main",
         &envelope,
     )
     .unwrap();
     assert!(matches!(
         setup,
-        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+        gev_ai::gevcard::SetupOutcome::Complete { .. }
     ));
     let mut m = two_root_model();
     m.attach_state(
@@ -6869,7 +6869,7 @@ fn a6d_fix_rejected_config_selector_blocks_the_send() {
     let (_home, mut m) = a6a_open_panel(
         "fix-selector",
         Some(&text),
-        &crate::aistate::AiSlice::default(),
+        &gev_ai::aistate::AiSlice::default(),
     );
     assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
     let cfg = m.ai.session.config().expect("a config is applied");
@@ -6936,9 +6936,9 @@ fn a6d_fix_rejected_only_provider_blocks_instead_of_the_built_in_default() {
         std::ffi::OsStr::new("char-test-key"),
     );
     let text = "[[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\napi_key_env = \"GEV_CHAR_BROKEN_KEY\"\nmodel = \"b/1\"\n";
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-only", Some(text), &state);
     assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
@@ -7008,9 +7008,9 @@ fn a6d_fix_rejected_pick_persists_blocked_and_revives_when_the_definition_is_fix
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let broken = "[[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n\
         [[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n";
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("fix-revive", Some(broken), &state);
     assert_eq!(
@@ -7085,9 +7085,9 @@ fn a6d_fix_repairing_the_definition_lifts_the_block_and_sends_to_the_repaired_pr
         "[[providers]]\nname = \"Broken\"\nbase_url = \"{url}\"\nauth = \"bogus\"\napi_key_env = \"\"\nmodel = \"b/1\"\n\
          [[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n"
     );
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Broken".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("fix-repair", Some(&broken), &state);
     assert!(
@@ -7145,9 +7145,9 @@ fn a6d_fix_deleted_pick_falls_through_with_a_substitution_notice() {
     let text = format!(
         "[[providers]]\nname = \"Local\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"l/1\"\n"
     );
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Gone".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-deleted", Some(&text), &state);
     let cfg = m.ai.session.config().expect("a config is applied");
@@ -7678,7 +7678,7 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
 fn a6a_open_panel(
     tag: &str,
     ai_toml: Option<&str>,
-    state: &crate::aistate::AiSlice,
+    state: &gev_ai::aistate::AiSlice,
 ) -> (ConfigHome, Model) {
     let home = ConfigHome::new(tag);
     if let Some(text) = ai_toml {
@@ -7708,8 +7708,8 @@ fn a6a_prov(name: &str, base_url: &str, model: &str, api_key_env: &str) -> ai::P
 }
 
 /// A state-fallback provider literal.
-fn a6a_added(name: &str, base_url: &str, model: &str, api_key_env: &str) -> crate::aistate::AddedProvider {
-    crate::aistate::AddedProvider {
+fn a6a_added(name: &str, base_url: &str, model: &str, api_key_env: &str) -> gev_ai::aistate::AddedProvider {
+    gev_ai::aistate::AddedProvider {
         name: name.to_string(),
         base_url: base_url.to_string(),
         model: model.to_string(),
@@ -7731,7 +7731,7 @@ fn a6a_merge_file_only_with_selector() {
     // `provider` selector picks the active entry.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = format!("system_prompt_extra = \"be terse\"\n{A6A_TWO_PROVIDERS}");
-    let (_home, m) = a6a_open_panel("a6a-g1-file", Some(&text), &crate::aistate::AiSlice::default());
+    let (_home, m) = a6a_open_panel("a6a-g1-file", Some(&text), &gev_ai::aistate::AiSlice::default());
     assert_eq!(
         m.ai.providers,
         vec![
@@ -7756,10 +7756,10 @@ fn a6a_merge_name_clash_file_wins() {
     // the file's entry.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"Local\"\nbase_url = \"https://file.example/v1\"\napi_key_env = \"FILE_KEY\"\nmodel = \"file/m\"\n";
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Local".to_string()),
         providers: vec![a6a_added("Local", "https://state.example/v1", "state/m", "STATE_KEY")],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-clash", Some(text), &state);
     assert_eq!(
@@ -7777,9 +7777,9 @@ fn a6a_merge_fallback_only_provider_appends_with_its_fields() {
     // fields carried across verbatim.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "SOLO_KEY")],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-fallback", Some(text), &state);
     assert_eq!(
@@ -7799,7 +7799,7 @@ fn a6a_merge_empty_inputs_yield_the_built_in_default() {
     // slice merge to exactly the built-in default
     // provider, active.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (_home, m) = a6a_open_panel("a6a-g1-empty", None, &crate::aistate::AiSlice::default());
+    let (_home, m) = a6a_open_panel("a6a-g1-empty", None, &gev_ai::aistate::AiSlice::default());
     assert_eq!(m.ai.providers, vec![ai::Provider::default_openrouter()]);
     assert_eq!(m.ai.active_provider, 0);
 }
@@ -7811,10 +7811,10 @@ fn a6a_merge_state_pick_selects_a_fallback_provider() {
     // provider's position in the merged list.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Solo".to_string()),
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "")],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-pickfb", Some(text), &state);
     assert_eq!(m.ai.providers.len(), 2);
@@ -7827,9 +7827,9 @@ fn a6a_merge_stale_state_pick_falls_back_to_the_selector() {
     // the merged list is ignored; the config's
     // selector decides instead.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         provider: Some("Gone".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-stale", Some(A6A_TWO_PROVIDERS), &state);
     assert_eq!(m.ai.providers.len(), 2);
@@ -7846,9 +7846,9 @@ fn a6a_merge_clash_check_is_case_sensitive() {
     // facts are pinned, here and in group 5.)
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"Mixed\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         providers: vec![a6a_added("mixed", "http://state.example/v1", "state/m", "")],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-case", Some(text), &state);
     assert_eq!(
@@ -7867,12 +7867,12 @@ fn a6a_merge_duplicate_state_fallbacks_keep_the_first() {
     // the growing list, so only the first joins.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         providers: vec![
             a6a_added("Dup", "http://first.example/v1", "first/m", ""),
             a6a_added("Dup", "http://second.example/v1", "second/m", ""),
         ],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, m) = a6a_open_panel("a6a-g1-dupfb", Some(text), &state);
     assert_eq!(
@@ -7895,7 +7895,7 @@ fn a6a_merge_duplicate_state_fallbacks_keep_the_first() {
 /// remembered override applied.
 fn a6a_engine_config(
     parsed: &ai::AiProviders,
-    state: &crate::aistate::AiSlice,
+    state: &gev_ai::aistate::AiSlice,
 ) -> ai::AiConfig {
     let mut list = parsed.list.clone();
     for added in &state.providers {
@@ -7936,7 +7936,7 @@ fn a6a_engine_config(
 fn a6a_assert_equivalent(
     tag: &str,
     ai_toml: Option<&str>,
-    state: &crate::aistate::AiSlice,
+    state: &gev_ai::aistate::AiSlice,
 ) -> (ai::AiConfig, ai::AiConfig) {
     let (_home, m) = a6a_open_panel(tag, ai_toml, state);
     let parsed = ai::load_providers();
@@ -7957,7 +7957,7 @@ fn a6a_equiv_selector_active_with_a_model_override() {
     // remembered override for Beta beats its file
     // model — identically on both paths.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let mut state = crate::aistate::AiSlice::default();
+    let mut state = gev_ai::aistate::AiSlice::default();
     state.set_model("Beta", "picked/beta");
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-sel", Some(A6A_TWO_PROVIDERS), &state);
     assert_eq!(panel.provider_name, "Beta");
@@ -7972,10 +7972,10 @@ fn a6a_equiv_state_pick_of_a_fallback_provider_with_override() {
     // its remembered override.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = "[[providers]]\nname = \"File\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file/m\"\n";
-    let mut state = crate::aistate::AiSlice {
+    let mut state = gev_ai::aistate::AiSlice {
         provider: Some("Solo".to_string()),
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "")],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     state.set_model("Solo", "picked/solo");
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-fb", Some(text), &state);
@@ -7992,9 +7992,9 @@ fn a6a_equiv_stale_pick_and_blank_override_fall_back() {
     // hold) is ignored by both — the provider's own
     // model stands.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let mut state = crate::aistate::AiSlice {
+    let mut state = gev_ai::aistate::AiSlice {
         provider: Some("Gone".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     state.set_model("Beta", "   ");
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-blank", Some(A6A_TWO_PROVIDERS), &state);
@@ -8008,7 +8008,7 @@ fn a6a_equiv_override_for_another_provider_is_inert() {
     // that is not the active one affects neither
     // path — overrides are per-provider by name.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let mut state = crate::aistate::AiSlice::default();
+    let mut state = gev_ai::aistate::AiSlice::default();
     state.set_model("Beta", "picked/beta");
     let text = "provider = \"Alpha\"\n[[providers]]\nname = \"Alpha\"\nbase_url = \"https://alpha.example/v1\"\nmodel = \"alpha/m1\"\n[[providers]]\nname = \"Beta\"\nbase_url = \"https://beta.example/v1\"\nmodel = \"beta/m2\"\n";
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-inert", Some(text), &state);
@@ -8063,9 +8063,9 @@ fn a6a_equiv_padded_model_override_unified_trimmed() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let text = "[[providers]]\nname = \"Pad\"\nbase_url = \"https://pad.example/v1\"\nmodel = \"pad/default\"\n";
-    let mut state = crate::aistate::AiSlice {
+    let mut state = gev_ai::aistate::AiSlice {
         provider: Some("Pad".to_string()),
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     state.set_model("Pad", "  picked/padded  ");
     let (_home, m) = a6a_open_panel("a6a-g2-pad", Some(text), &state);
@@ -8124,9 +8124,9 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
         preset: Some("Matrix".to_string()),
         compact: Some(true),
         comments: Some(false),
-        ai: crate::aistate::AiSlice {
+        ai: gev_ai::aistate::AiSlice {
             provider: Some("stub".to_string()),
-            ..crate::aistate::AiSlice::default()
+            ..gev_ai::aistate::AiSlice::default()
         },
     };
     let mut m = two_root_model();
@@ -8305,9 +8305,9 @@ fn a6f1_form_duplicate_check_covers_fallback_names_case_insensitively() {
     // the merge, which is the list a management
     // `add` will validate against.)
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         providers: vec![a6a_added("Solo", "http://solo.example/v1", "solo/m", "")],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("a6f1-dupfb", None, &state);
     // A6g: the form's confirm runs through the
@@ -8367,9 +8367,9 @@ fn a6f1_form_validation_precedes_the_home_decision() {
     // of either home; it runs against the
     // effective list first.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let state = crate::aistate::AiSlice {
+    let state = gev_ai::aistate::AiSlice {
         providers: vec![a6a_added("Local", "http://local.example/v1", "local/m", "")],
-        ..crate::aistate::AiSlice::default()
+        ..gev_ai::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("a6f1-valfirst", Some("[other]\nx = 1\n"), &state);
     // A6g: as in the pin above — the fallback the
@@ -8438,14 +8438,14 @@ fn a6f1_shadowed_fallback_survives_a_panel_state_write() {
     )
     .unwrap();
     let stored = PersistedState {
-        ai: crate::aistate::AiSlice {
+        ai: gev_ai::aistate::AiSlice {
             providers: vec![a6a_added(
                 "Local",
                 "https://state.example/v1",
                 "state/m",
                 "STATE_KEY",
             )],
-            ..crate::aistate::AiSlice::default()
+            ..gev_ai::aistate::AiSlice::default()
         },
         ..PersistedState::default()
     };

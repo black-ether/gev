@@ -11,10 +11,10 @@
 //! state, the send/dispatch path and (A5c) the
 //! event drain with the NEED loop — live behind
 //! the engine boundary
-//! (`crate::ai_engine::client`,
-//! `crate::ai_engine::context`,
-//! `crate::ai_engine::retrieval`,
-//! `crate::ai_engine::session`) and are
+//! (`gev_ai::client`,
+//! `gev_ai::context`,
+//! `gev_ai::retrieval`,
+//! `gev_ai::session`) and are
 //! re-exported below, so every historical
 //! `crate::ai::…` path keeps resolving.
 //!
@@ -33,8 +33,8 @@ use std::path::PathBuf;
 
 use rrg::model::Section;
 
-use crate::ai_engine::client::{ensure_template_at, load_config_from};
-pub use crate::ai_engine::client::{
+use gev_ai::client::{ensure_template_at, load_config_from};
+pub use gev_ai::client::{
     append_provider_to_config, blocked_config, build_request_body, config_for,
     endpoint_origin, interpret_auth, list_models, list_models_stored, parse_models,
     parse_need, request_body_bytes, resolve_key, resolve_key_live,
@@ -50,16 +50,16 @@ pub use crate::ai_engine::client::{
     DEFAULT_KEY_ENV, DEFAULT_MODEL,
 };
 
-pub use crate::ai_engine::context::{
+pub use gev_ai::context::{
     context_message, est_messages_tokens, est_tokens, fmt_tokens,
     folded_context_message, merge_ranges, preview_target, protocol_core,
     subtract_visible, system_content, view_context_message, Fetched, Target,
     TargetBlock, PROTOCOL_CONTEXT_FOLDED, PROTOCOL_CONTEXT_VIEW, PROTOCOL_CORE,
 };
 
-pub use crate::ai_engine::retrieval::{fetch, HostDocument, SectionEntry};
+pub use gev_ai::retrieval::{fetch, HostDocument, SectionEntry};
 
-pub use crate::ai_engine::session::{
+pub use gev_ai::session::{
     AnswerDisposition, CancelReport, Outcome, Refusal, SendOutcome, Session,
     MAX_FETCH_ROUNDS, SOFT_CAP_TOKENS,
 };

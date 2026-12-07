@@ -36,7 +36,7 @@
 //!    in A7A-RECOVERY.md.)
 
 use gev::ai::{AiConfig, AiProviders, AuthMethod, Provider, SelectionBlock};
-use gev::aistate::{self, AddedProvider, AiSlice, BlockedSelection};
+use gev_ai::aistate::{self, AddedProvider, AiSlice, BlockedSelection};
 use std::path::PathBuf;
 
 fn test_dir(tag: &str) -> PathBuf {
@@ -159,7 +159,7 @@ fn fixture(tag: &str, slice: &AiSlice) -> (PathBuf, PathBuf, PathBuf) {
         ops.push(aistate::AiStateOp::SetAiBlocked(slice.blocked.clone()));
     }
     if !ops.is_empty() {
-        aistate::transact_state(&state_path, &gev::ai_engine::persist::TransactOpts::default(), &ops)
+        aistate::transact_state(&state_path, &gev_ai::persist::TransactOpts::default(), &ops)
             .unwrap();
     }
     (dir, ai, state_path)
@@ -297,8 +297,10 @@ fn a7a_engine_sources_name_no_editor_or_rendering_crate() {
     // package (../../ai/src); the walk follows it —
     // the manifest is the primary enforcement now,
     // this test keeps the textual form green over
-    // the moved sources plus manage.rs (which joins
-    // the crate in A7d).
+    // the moved sources. A7d: the management layer
+    // and the AI state owner joined the same tree,
+    // so the walk covers them too — nothing of the
+    // moving set remains in gev's sources.
     // Scope: the engine tree and the management
     // layer — the two components A7 moves. The
     // state module was deliberately NOT in scope
@@ -307,8 +309,7 @@ fn a7a_engine_sources_name_no_editor_or_rendering_crate() {
     // the state layer's own boundary is pinned
     // separately by
     // `a7b_state_layer_names_no_theme_item` below.
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = vec![root.join("manage.rs")];
+    let mut files = Vec::new();
     let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ai/src");
     let mut stack = vec![engine];
     while let Some(dir) = stack.pop() {
@@ -356,10 +357,20 @@ fn a7b_state_layer_names_no_theme_item() {
     // engine's paths module, so the dependency the
     // A6h audit flagged as A7's one decision item
     // is gone from the sources, not merely unused.
+    // A7d: the layer now spans two crates — the
+    // viewer owner (`state.rs`) stays in gev; the
+    // AI owner (`aistate.rs`) and the shared file
+    // machinery (`statefile.rs`) live in gev-ai.
+    // The check follows the layer, not the crate.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let ai_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ai/src");
     const FORBIDDEN: [&str; 3] = ["PresetId", "crate::theme", "theme::"];
-    for name in ["state.rs", "aistate.rs", "statefile.rs"] {
-        let file = root.join(name);
+    for (dir, name) in [
+        (&root, "state.rs"),
+        (&ai_root, "aistate.rs"),
+        (&ai_root, "statefile.rs"),
+    ] {
+        let file = dir.join(name);
         let text = std::fs::read_to_string(&file).unwrap();
         for token in FORBIDDEN {
             assert!(

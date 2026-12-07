@@ -639,7 +639,7 @@ impl ThemeSet {
 
 /// The user's home directory under a given environment
 /// lookup. The chain itself lives engine-side
-/// (`crate::ai_engine::paths`, A6c-3 / D-A6c-3); this
+/// (`gev_ai::paths`, A6c-3 / D-A6c-3); this
 /// wrapper — like the other `*_with` wrappers below —
 /// delegates, so every existing call site and the A2
 /// characterization pins resolve exactly as before.
@@ -648,16 +648,16 @@ impl ThemeSet {
 /// directly by the pins, so it is test-facing.
 #[cfg(test)]
 fn home_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    crate::ai_engine::paths::home_dir_with(get)
+    gev_ai::paths::home_dir_with(get)
 }
 
 /// The theme file's path under a given environment lookup:
 /// `<home>/.config/gev/theme.toml`, or `None` when no home
 /// directory resolves (then there is nowhere to look, and
 /// the defaults apply). Delegates to
-/// `crate::ai_engine::paths`.
+/// `gev_ai::paths`.
 fn theme_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    crate::ai_engine::paths::theme_path_with(get)
+    gev_ai::paths::theme_path_with(get)
 }
 
 /// The theme file's path: `<home>/.config/gev/theme.toml`
@@ -674,9 +674,9 @@ pub fn theme_path() -> Option<PathBuf> {
 /// The persisted viewer-state file's path under a given
 /// environment lookup: `<home>/.config/gev/state.toml` —
 /// beside the theme file, under the same home resolution.
-/// Delegates to `crate::ai_engine::paths`.
+/// Delegates to `gev_ai::paths`.
 fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    crate::ai_engine::paths::state_path_with(get)
+    gev_ai::paths::state_path_with(get)
 }
 
 /// The persisted viewer-state file's path (see
@@ -693,12 +693,12 @@ pub fn state_path() -> Option<PathBuf> {
 /// environment lookup — the shared resolution the AI
 /// config (`crate::ai`) uses for `ai.toml`, so every
 /// config file follows the same home chain. Delegates
-/// to `crate::ai_engine::paths`.
+/// to `gev_ai::paths`.
 fn config_file_path_with(
     get: &dyn Fn(&str) -> Option<OsString>,
     name: &str,
 ) -> Option<PathBuf> {
-    crate::ai_engine::paths::config_file_path_with(get, name)
+    gev_ai::paths::config_file_path_with(get, name)
 }
 
 /// `config_file_path_with` under the real environment.
@@ -764,7 +764,7 @@ fn create_template_file(path: &Path) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = crate::ai_engine::persist::create_new_file(path, TEMPLATE.as_bytes());
+    let _ = gev_ai::persist::create_new_file(path, TEMPLATE.as_bytes());
 }
 
 /// The template written when no theme file exists: the
@@ -1736,20 +1736,20 @@ mod tests {
             let env = fake_env(pairs);
             assert_eq!(
                 home_dir_with(&env),
-                crate::ai_engine::paths::home_dir_with(&env)
+                gev_ai::paths::home_dir_with(&env)
             );
             assert_eq!(
                 theme_path_with(&env),
-                crate::ai_engine::paths::theme_path_with(&env)
+                gev_ai::paths::theme_path_with(&env)
             );
             assert_eq!(
                 state_path_with(&env),
-                crate::ai_engine::paths::state_path_with(&env)
+                gev_ai::paths::state_path_with(&env)
             );
             for name in ["ai.toml", "gevcard.toml"] {
                 assert_eq!(
                     config_file_path_with(&env, name),
-                    crate::ai_engine::paths::config_file_path_with(&env, name)
+                    gev_ai::paths::config_file_path_with(&env, name)
                 );
             }
         }
