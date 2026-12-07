@@ -433,6 +433,56 @@ pub fn path() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a7b_ai_owner_writes_preserve_the_viewer_triple_and_unknowns() {
+        // The A7b split's cross-preservation bar,
+        // AI → viewer direction (the mirror of the
+        // state suite's viewer → AI pins): a
+        // transaction through THIS owner — AI ops
+        // only — lands its own keys and carries the
+        // viewer triple and every unknown field
+        // through untouched.
+        let (dir, path) = temp_state_dir("a7b-ai-owner");
+        std::fs::write(
+            &path,
+            "preset = \"Matrix\"\ncompact = true\ncomments = false\nfuture_note = \"keep me\"\n\n[future_table]\nlevel = 3\n",
+        )
+        .unwrap();
+        transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[
+                AiStateOp::SetAiProvider(Some("Local".to_string())),
+                AiStateOp::SetAiModel {
+                    provider: "Local".to_string(),
+                    model: "llama3.2".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        // The viewer triple survives semantically…
+        let back = crate::state::load_from_path(&path);
+        assert_eq!(back.preset, Some("Matrix".to_string()));
+        assert_eq!(back.compact, Some(true));
+        assert_eq!(back.comments, Some(false));
+        // …the AI writes landed…
+        assert_eq!(back.ai.provider.as_deref(), Some("Local"));
+        assert_eq!(back.ai.model_for("Local"), Some("llama3.2"));
+        // …the unknowns survive semantically…
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table["future_note"], toml::Value::String("keep me".into()));
+        assert_eq!(table["future_table"]["level"], toml::Value::Integer(3));
+        // …and the viewer lines keep their canonical
+        // bytes at the head of the file.
+        assert!(
+            text.starts_with("preset = \"Matrix\"\ncompact = true\ncomments = false\n"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn temp_state_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("gev-aistate-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -285,6 +285,30 @@ mod tests {
     }
 
     #[test]
+    fn a7b_preset_string_round_trips_verbatim_through_a_transaction() {
+        // The A7b string seam, end to end: a stored
+        // preset name no current build knows is
+        // carried by this layer as the plain string
+        // it is — a viewer transaction over the file
+        // re-renders it verbatim (the writer escapes
+        // the carried string; it does not resolve
+        // it), and the load reads it back as-is for
+        // the app boundary to convert or ignore.
+        let (dir, path) = temp_state_dir("a7b-preset-string");
+        std::fs::write(&path, "preset = \"Nope\"\ncompact = false\n").unwrap();
+        transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("preset = \"Nope\"\n"), "{text}");
+        assert_eq!(load_from_path(&path).preset, Some("Nope".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn parse_carries_an_unknown_preset_name_but_keeps_compact() {
         // Re-based at A7b (was
         // `parse_ignores_an_unknown_preset_name_…`):

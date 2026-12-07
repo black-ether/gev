@@ -295,10 +295,12 @@ fn a7a_engine_sources_name_no_editor_or_rendering_crate() {
     // closure assertion joins it (R3 form, A7d).
     // Scope: the engine tree and the management
     // layer — the two components A7 moves. The
-    // state module is deliberately NOT in scope
-    // yet: it still names `crate::theme` (the
-    // PresetId seam A7b removes), which is exactly
-    // the known exception this checkpoint records.
+    // state module was deliberately NOT in scope
+    // at A7a: it still named the theme module
+    // (the preset seam). A7b removed that seam;
+    // the state layer's own boundary is pinned
+    // separately by
+    // `a7b_state_layer_names_no_theme_item` below.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![root.join("manage.rs")];
     let engine = root.join("ai_engine");
@@ -326,6 +328,33 @@ fn a7a_engine_sources_name_no_editor_or_rendering_crate() {
     ];
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
+        for token in FORBIDDEN {
+            assert!(
+                !text.contains(token),
+                "{} names the forbidden token {token:?}",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn a7b_state_layer_names_no_theme_item() {
+    // A7b's boundary, in the same textual form as
+    // the A7a check above: the state layer — the
+    // viewer owner (`state.rs`), the AI owner
+    // (`aistate.rs`) and the shared file machinery
+    // (`statefile.rs`) — names no theme item. The
+    // preset crosses the layer as a plain string
+    // and the file path resolves through the
+    // engine's paths module, so the dependency the
+    // A6h audit flagged as A7's one decision item
+    // is gone from the sources, not merely unused.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    const FORBIDDEN: [&str; 3] = ["PresetId", "crate::theme", "theme::"];
+    for name in ["state.rs", "aistate.rs", "statefile.rs"] {
+        let file = root.join(name);
+        let text = std::fs::read_to_string(&file).unwrap();
         for token in FORBIDDEN {
             assert!(
                 !text.contains(token),
