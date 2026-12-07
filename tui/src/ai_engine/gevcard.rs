@@ -219,6 +219,16 @@ mod keyring;
 
 mod policy;
 
+/// Fixture plumbing for integration tests (the
+/// controlled directory descriptor), compiled
+/// only in test builds — `cfg(test)`, or the
+/// non-default `test-support` feature the
+/// dev-dependency self-reference enables.
+/// Never part of a default build.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
+
 pub use keyring::{
     exceeds_windows_blob_limit, KeyringCredentialStore, KeyringPersistence,
     WINDOWS_CREDENTIAL_BLOB_LIMIT,

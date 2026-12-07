@@ -16,6 +16,16 @@ path = "src/main.rs"
 name = "gev"
 path = "src/lib.rs"
 
+[features]
+# Test support (A6e-E4 follow-up): compiles
+# gevcard's doc-hidden test-support module so
+# integration tests can stage fixture
+# directories under controlled descriptors.
+# Non-default — a release build never enables
+# it; the dev-dependency self-reference below
+# turns it on for test builds only.
+test-support = []
+
 [dependencies]
 # Pinned exactly (=x.y.z), following the repo's DECISION.md convention.
 rrg = { version = "0.1.0", path = ".." }
@@ -131,3 +141,12 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 # switch as the runtime line above: `regex-onig` here must
 # match it.
 syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "yaml-load", "dump-create", "regex-onig"] }
+
+[dev-dependencies]
+# Self-reference (the standard pattern, not a
+# new crate): test builds compile the lib with
+# the `test-support` feature on, so the
+# integration tests can reach gevcard's
+# doc-hidden fixture surface. Dev-only — it
+# enters no default or release build.
+gev = { path = ".", features = ["test-support"] }

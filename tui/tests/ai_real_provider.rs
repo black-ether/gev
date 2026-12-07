@@ -33,7 +33,9 @@
 //!    GEV_E4_REAL_KEY=<your provider key>
 //!    ```
 //!
-//!    (PowerShell: `$env:GEV_E4_REAL_SMOKE=1` etc.)
+//!    (On Windows, use the exact PowerShell
+//!    procedure below instead — the key is read
+//!    in without ever being typed as a literal.)
 //! 3. Run (from a directory you own — the
 //!    procedure stages its temporary config and
 //!    credential store under the working
@@ -65,6 +67,63 @@
 //!    completes — chat completion is the
 //!    hard-asserted leg. Any other failure is a
 //!    test failure with the refusal/error named.
+//!
+//! # The procedure on Windows (PowerShell, exact)
+//!
+//! In your checkout of the repo, pull the
+//! verification branch first:
+//!
+//! ```powershell
+//! git pull
+//! ```
+//!
+//! (run on the `windows-w5-verify` branch).
+//! Then set the endpoint and model as literals,
+//! and the opt-in flag:
+//!
+//! ```powershell
+//! $env:GEV_E4_REAL_SMOKE = "1"
+//! $env:GEV_E4_REAL_BASE_URL = "https://openrouter.ai/api/v1"
+//! $env:GEV_E4_REAL_MODEL = "<a model id the key can call>"
+//! ```
+//!
+//! The key is NOT typed as a command literal
+//! (it would land in the shell history and the
+//! transcript). Read it in as a secure string
+//! and convert it to the environment variable
+//! the test reads:
+//!
+//! ```powershell
+//! $secure = Read-Host "Provider key" -AsSecureString
+//! $env:GEV_E4_REAL_KEY = [System.Net.NetworkCredential]::new("", $secure).Password
+//! ```
+//!
+//! Run the gated test from a directory you own
+//! (the procedure stages under the working
+//! directory — see step 3 above):
+//!
+//! ```powershell
+//! cd tui
+//! cargo test --test ai_real_provider -- --nocapture
+//! ```
+//!
+//! Success prints the five `e4 real-provider:`
+//! lines listed in step 4 and
+//! `test real_provider_procedure_opt_in ... ok`.
+//! Afterwards, clear the environment and the
+//! secure-string variable:
+//!
+//! ```powershell
+//! Remove-Item Env:GEV_E4_REAL_SMOKE, Env:GEV_E4_REAL_BASE_URL, Env:GEV_E4_REAL_MODEL, Env:GEV_E4_REAL_KEY
+//! Remove-Variable secure
+//! ```
+//!
+//! No manual credential cleanup is needed: the
+//! procedure itself deletes its disposable
+//! credential from the store it created and
+//! asserts its absence, and the staging
+//! directory (config, store file, logs) is
+//! removed by the test when it finishes.
 //!
 //! The rehearsal test below runs the identical
 //! procedure steps against a local stub with a
@@ -120,11 +179,14 @@ impl TempDir {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        // The staging directory goes under the
+        // controlled fixture descriptor (the
+        // test-support surface) on every
+        // platform, so the file store staged in
+        // it is judged on a descriptor the test
+        // chose.
+        gev::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+            .unwrap();
         TempDir(dir)
     }
 
@@ -136,7 +198,12 @@ impl TempDir {
     /// directory rule rightly refuses (the E1
     /// follow-up finding). The gated procedure
     /// runs on the maintainer's machine, from a
-    /// directory he owns — so it stages there.
+    /// directory he owns — so it stages there,
+    /// and the fresh directory is put under the
+    /// controlled fixture descriptor like every
+    /// other staging directory, so the run does
+    /// not depend on the working directory's
+    /// inherited ACLs either.
     fn under_current_dir(tag: &str) -> TempDir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -146,6 +213,8 @@ impl TempDir {
             .unwrap()
             .join(format!("gev-e4-real-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        gev::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+            .unwrap();
         TempDir(dir)
     }
 }
@@ -437,17 +506,15 @@ fn start_stub(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     (format!("http://{addr}/v1"), heads)
 }
 
-// Windows fixture note: like ai_stored.rs's
-// full-path proof, the rehearsal stages a real
-// file store under %TEMP%, whose inherited ACLs
-// the store's directory rule can rightly refuse
-// on Windows (the E1 follow-up finding); the
-// controlled-descriptor fixture is crate-
-// internal. Gated off on Windows — the gated
-// procedure below is the Windows vehicle, and
-// it stages under the working directory for
-// exactly this reason.
-#[cfg(not(windows))]
+// Fixture note: like ai_stored.rs's full-path
+// proof, the rehearsal stages a real file store
+// in a fresh temp directory, whose inherited
+// ACLs the store's directory rule can rightly
+// refuse on Windows (the E1 follow-up finding)
+// — so the staging directory is put under the
+// controlled fixture descriptor, via the
+// test-support surface, on every platform (see
+// TempDir), and the rehearsal runs everywhere.
 #[test]
 fn real_provider_procedure_rehearsal_against_a_local_stub() {
     // The procedure's every step except the real

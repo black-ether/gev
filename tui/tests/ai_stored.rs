@@ -186,14 +186,16 @@ impl TempDir {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         // The file store judges its directory's
-        // posture (the suite's TestDir discipline):
-        // not group- or world-writable, whatever
-        // the ambient umask produced.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        // posture: put the staging directory under
+        // the controlled fixture descriptor (the
+        // test-support surface) on every platform,
+        // so the judgment is of a descriptor the
+        // test chose — on Unix the 0o755 fixture
+        // mode, on Windows the intended directory
+        // descriptor — not of whatever the host's
+        // temp folder bequeathed it.
+        gev::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+            .unwrap();
         TempDir(dir)
     }
 }
@@ -341,22 +343,16 @@ fn write_stored_ai_toml(dir: &TempDir, base_url: &str) -> PathBuf {
 
 // ---- Proof 1: the full stored path ------------------
 //
-// Windows fixture note: this proof stages a real
-// file store in a fresh %TEMP% directory. On
-// Windows, a directory created under the host
-// %TEMP% inherits that folder's ACLs, which can
-// carry outsider write ACEs the store's directory
-// rule rightly refuses (the E1 follow-up
-// finding) — the controlled-descriptor fixture
-// the lib's own tests use is a crate-internal
-// test helper and is not reachable from an
-// integration test. The proof is therefore
-// gated off on Windows; the identical engine
-// path is covered there by the lib's policy
-// tests (real store, controlled descriptor) and
-// by proofs 2–3 below (store doubles), which run
-// on every platform.
-#[cfg(not(windows))]
+// Fixture note: this proof stages a real file
+// store in a fresh temp directory. On Windows
+// such a directory inherits the host %TEMP%
+// folder's ACLs, which can carry outsider write
+// ACEs the store's directory rule rightly
+// refuses (the E1 follow-up finding) — so the
+// staging directory is put under the controlled
+// fixture descriptor, via the test-support
+// surface, on every platform (see TempDir), and
+// the proof runs everywhere.
 #[test]
 fn stored_provider_runs_the_full_path_in_a_second_host() {
     let tmp = TempDir::new("full");

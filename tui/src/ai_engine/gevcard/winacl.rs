@@ -774,7 +774,12 @@ pub fn diagnose_file(path: &Path) -> io::Result<AclDiagnosis> {
 /// the host TEMP directory's inherited ACLs.
 /// Production code never calls this — gev does
 /// not take over its shared config directory.
-#[cfg(test)]
+/// Compiled only for tests: `cfg(test)` for the
+/// lib's own, and the non-default `test-support`
+/// feature for integration tests, which reach
+/// it through gevcard's doc-hidden test-support
+/// module. A default build contains neither.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn apply_fixture_directory_descriptor(path: &Path) -> io::Result<()> {
     let principals = Principals::new()?;
     let intended = intended_descriptor(&principals)?;

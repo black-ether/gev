@@ -1328,7 +1328,7 @@ mod tests {
             // adopted here now that E4's tests put
             // a real file store in these dirs.
             #[cfg(windows)]
-            super::winacl::apply_fixture_directory_descriptor(&dir).unwrap();
+            super::super::winacl::apply_fixture_directory_descriptor(&dir).unwrap();
             TestDir(dir)
         }
 
