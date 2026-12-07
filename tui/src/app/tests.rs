@@ -3937,18 +3937,29 @@ fn ai_open_without_a_key_opens_with_the_setup_notice() {
 #[test]
 fn a6d_stored_provider_opens_with_the_store_notice_and_send_refuses() {
     // A6d: a `stored` provider's key comes from the
-    // gevcard credential store, which does not exist
-    // in this build. The panel opens (the switcher
-    // stays reachable), the setup notice names the
-    // credential and the store — never an env var —
-    // and sending refuses as store-unavailable: the
-    // question never goes out keyless.
+    // gevcard credential store. The panel opens (the
+    // switcher stays reachable), the setup notice
+    // names the credential and the store — never an
+    // env var — and sending refuses as
+    // store-unavailable: the question never goes
+    // out keyless.
+    //
+    // Fixture note (A6g completion follow-up 2):
+    // the store here is GENUINELY unavailable —
+    // the [gevcard] policy names a bogus storage
+    // value, a policy error. The original fixture
+    // had no [gevcard] table at all; that state is
+    // `auto` with no backend chosen yet, which the
+    // completion flow treats as not-yet-set-up
+    // (nothing has ever been stored) and answers
+    // with the automatic key prompt, so it no
+    // longer characterizes an unavailable store.
     let dir = std::env::temp_dir().join(format!("gev-ai-stored-{}", std::process::id()));
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(
         cfg_dir.join("ai.toml"),
-        "[[providers]]\nname = \"Vault\"\nbase_url = \"https://vault.example/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"https://vault.example/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n\n[gevcard]\nstorage = \"bogus\"\n",
     )
     .unwrap();
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
@@ -3969,27 +3980,41 @@ fn a6d_stored_provider_opens_with_the_store_notice_and_send_refuses() {
     // by the provider-driven check's own report —
     // the store class named as itself, and (the
     // point of the class split) NO key prompt
-    // opened for it.
-    assert_eq!(notices.len(), 2, "setup notice + store-class report: {notices:?}");
+    // opened for it. The bogus policy is surfaced
+    // first, at store installation.
+    assert_eq!(
+        notices.len(),
+        3,
+        "policy error + setup notice + store-class report: {notices:?}"
+    );
     assert!(
-        notices[1].contains("the credential store isn't available"),
+        notices[0].contains("ai.toml"),
+        "the policy error is surfaced at open: {}",
+        notices[0]
+    );
+    assert!(
+        notices[2].contains("the credential store isn't available"),
         "the store class is reported distinctly: {}",
+        notices[2]
+    );
+    assert!(
+        notices[1].contains("vault-main"),
+        "the notice names the credential reference: {}",
         notices[1]
     );
     assert!(
-        notices[0].contains("vault-main"),
-        "the notice names the credential reference: {}",
-        notices[0]
-    );
-    assert!(
-        notices[0].contains("gevcard credential store"),
+        notices[1].contains("gevcard credential store"),
         "the notice names the store: {}",
-        notices[0]
+        notices[1]
     );
     assert!(
-        !notices[0].contains("in your shell"),
+        !notices[1].contains("in your shell"),
         "a stored provider is never told to set an env var: {}",
-        notices[0]
+        notices[1]
+    );
+    assert!(
+        m.ai.credential_form.is_none(),
+        "a genuinely unavailable store never prompts for a key"
     );
     // Enter refuses with the store wording: nothing
     // streams, no history is recorded.
@@ -4006,13 +4031,13 @@ fn a6d_stored_provider_opens_with_the_store_notice_and_send_refuses() {
             .collect();
     assert_eq!(
         notices.len(),
-        3,
-        "the refusal follows the two open notices: {notices:?}"
+        4,
+        "the refusal follows the three open notices: {notices:?}"
     );
     assert!(
-        notices[2].contains("stored credential (vault-main)"),
+        notices[3].contains("stored credential (vault-main)"),
         "the refusal names the stored credential: {}",
-        notices[2]
+        notices[3]
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5356,6 +5381,225 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
         store.get_credential("vault-main"),
         Err(ai::CredentialError::Absent)
     ));
+}
+
+#[test]
+fn a6gc_clean_config_default_is_stored_and_prompts_automatically() {
+    // A6g completion follow-up 2, pin (a): the
+    // first-run experience Jojo reported broken.
+    // A clean configuration — no ai.toml at all —
+    // creates the shipped template, whose default
+    // OpenRouter is a STORED provider. The panel
+    // opens on it with its credential absent, and
+    // absence here wears the not-yet-set-up shape
+    // (the template's [gevcard] is `auto` with no
+    // backend chosen yet): the masked key entry
+    // opens BY ITSELF, and no notice lectures
+    // about setting a variable in the shell first.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("a6gc-clean-config");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+        &home.config_dir(),
+    )
+    .unwrap();
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    assert!(
+        home.ai_toml_path().exists(),
+        "the shipped template was created"
+    );
+    let template_text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(
+        template_text.contains("auth = \"stored\""),
+        "the created template's default entry is stored: {template_text}"
+    );
+    assert_eq!(m.ai.providers.len(), 1);
+    let provider = &m.ai.providers[m.ai.active_provider];
+    assert_eq!(provider.name, "OpenRouter");
+    assert_eq!(
+        provider.auth,
+        ai::AuthMethod::Stored,
+        "the shipped default is a stored provider, not the legacy env one"
+    );
+    assert_eq!(provider.credential, ai::DEFAULT_CREDENTIAL);
+    assert_eq!(provider.credential, "openrouter-main");
+    let form = m
+        .ai
+        .credential_form
+        .as_ref()
+        .expect("the masked key entry opened automatically on the clean config");
+    assert_eq!(form.credential, "openrouter-main");
+    assert!(form.setup_flow, "the provider-driven open is a setup-flow open");
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().all(|n| !n.contains("in your shell")),
+        "no shell instruction precedes the prompt: {notices:?}"
+    );
+    assert!(
+        notices.iter().all(|n| !n.contains("AI isn't set up")),
+        "no setup lecture precedes the prompt: {notices:?}"
+    );
+    // Cancel: the provider stays configured but
+    // unauthenticated, and the prompt's own notice
+    // says exactly that.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.credential_form.is_none());
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("no key stored — it stays configured but unauthenticated")),
+        "the cancel is stated truthfully: {:?}",
+        ai_notices(&m)
+    );
+}
+
+#[test]
+fn a6gc_env_missing_key_notice_offers_both_options() {
+    // A6g completion follow-up 2, pin (b): the
+    // missing-key guidance an Env provider
+    // produces (the setup notice at open, built
+    // from key_setup_hint) names BOTH fixes in the
+    // one notice — set the variable in the shell,
+    // or switch the provider to a stored key
+    // through its edit form. The provider is NOT
+    // migrated and no key prompt opens.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    std::env::remove_var("A6GC_UNSET_VAR_9F3");
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-env-hint",
+        "[[providers]]\nname = \"Envoy\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"A6GC_UNSET_VAR_9F3\"\nmodel = \"e/1\"\n",
+    );
+    assert!(m.ai.credential_form.is_none(), "an Env provider never gets a key prompt");
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().any(|n| n.contains(
+            "set A6GC_UNSET_VAR_9F3 in your shell, or switch this provider to a stored key (^E edit, cycle Auth to stored, save; the masked key prompt follows)"
+        )),
+        "the one notice offers both options, conversion first-class: {notices:?}"
+    );
+}
+
+#[test]
+fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
+    // A6g completion follow-up 2: the clean-config
+    // flow end to end, against a stub endpoint.
+    // The config has NO [gevcard] table — `auto`
+    // with no backend chosen yet. Adding a Stored
+    // provider prompts (absence, not
+    // store-unavailable); the first store chooses
+    // the backend and persists the pointer; and
+    // discovery then resolves in the SAME session
+    // (the panel installs the just-chosen store —
+    // it does not wait for a reopen).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let body = "{\"data\":[{\"id\":\"disc/1\"},{\"id\":\"disc/2\"}]}";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let url = ai_stub(vec![response]);
+    let home = ConfigHome::new("a6gc-auto-first-store");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+        &home.config_dir(),
+    )
+    .unwrap();
+    home.write_ai_toml(
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.credential_form.is_none(), "the keyless provider prompts for nothing");
+    assert!(
+        m.ai.session.credential_store().is_none(),
+        "no backend chosen yet: no store is installed"
+    );
+    // Add Vault (Custom preset, the stub endpoint,
+    // Auth left at the Stored default).
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_some(), "the add form opened");
+    press(&mut m, KeyCode::Right);
+    press(&mut m, KeyCode::Tab);
+    for c in "Vault".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Tab);
+    for c in url.chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Enter);
+    let form = m
+        .ai
+        .credential_form
+        .as_ref()
+        .expect("the key entry opened for the new provider — absence, not store-unavailable");
+    assert_eq!(form.credential, "vault-main");
+    for c in "sk-auto-0001".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter);
+    // Under `auto` the first store chooses the
+    // backend: the keyring needs no consent; the
+    // plaintext file fallback arms the consent
+    // prompt first. Either way the store lands.
+    if m.ai
+        .credential_form
+        .as_ref()
+        .is_some_and(|f| f.consent_prompt)
+    {
+        press(&mut m, KeyCode::Char('y'));
+    }
+    assert!(m.ai.credential_form.is_none(), "the key stored and the form closed");
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(
+        text.contains("backend = "),
+        "the chosen backend was persisted as the pointer: {text}"
+    );
+    assert!(
+        m.ai.session.credential_store().is_some(),
+        "the just-chosen store is installed in this session"
+    );
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .expect("a store is now installed");
+    assert_eq!(
+        store.get_credential("vault-main").unwrap().secret().as_str(),
+        "sk-auto-0001"
+    );
+    // Discovery ran in-session against the stub.
+    for _ in 0..200 {
+        m.poll_ai_events();
+        if m.ai.models_cache.iter().any(|(n, r)| n == "Vault" && r.is_ok()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (_, result) = m
+        .ai
+        .models_cache
+        .iter()
+        .find(|(n, _)| n == "Vault")
+        .expect("discovery ran for Vault in the same session");
+    let models = result.as_ref().expect("discovery succeeded against the stub");
+    assert_eq!(models.len(), 2);
+    assert!(m.ai.session.history_is_empty(), "no chat request was sent");
 }
 
 #[test]
@@ -6824,6 +7068,16 @@ fn a6f1_form_duplicate_check_covers_fallback_names_case_insensitively() {
         false,
     );
     assert_eq!(m.ai.providers.len(), 2, "template default + the fallback");
+    // A6g completion follow-up 2: the built-in
+    // default is a Stored provider now, so the
+    // panel opened with its key prompt up (no key
+    // has ever been stored on this home). Esc
+    // cancels it — the provider stays configured
+    // but unauthenticated — and the form flow
+    // proceeds as before.
+    if m.ai.credential_form.is_some() {
+        press(&mut m, KeyCode::Esc);
+    }
     form_add_provider(&mut m, "SOLO", "http://x.example/v1", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(
@@ -6875,6 +7129,12 @@ fn a6f1_form_validation_precedes_the_home_decision() {
         false,
     );
     assert_eq!(m.ai.providers.len(), 2, "built-in default + the fallback");
+    // A6g completion follow-up 2: as in the pin
+    // above — the Stored default's key prompt is
+    // up; Esc cancels it before the form flow.
+    if m.ai.credential_form.is_some() {
+        press(&mut m, KeyCode::Esc);
+    }
     form_add_provider(&mut m, "local", "http://x.example/v1", "", "");
     let form = m.ai.form.as_ref().expect("the form stayed open");
     assert_eq!(

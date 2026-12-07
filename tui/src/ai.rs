@@ -46,8 +46,8 @@ pub use crate::ai_engine::client::{
     ChatStep, ConnectionReport, ContextPolicy, CredentialEnvelope, CredentialError,
     CredentialSecret, CredentialStore, EndpointOrigin, KeyResolution, ModelInfo,
     ModelsStep, Need, Provider, SelectionBlock, StoreDeleteOutcome, StoreError,
-    StoreWriteOutcome, Usage, AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_KEY_ENV,
-    DEFAULT_MODEL,
+    StoreWriteOutcome, Usage, AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_CREDENTIAL,
+    DEFAULT_KEY_ENV, DEFAULT_MODEL,
 };
 
 pub use crate::ai_engine::context::{

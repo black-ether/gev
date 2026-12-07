@@ -429,20 +429,27 @@ fn fmt_ctx(n: u64) -> String {
 }
 
 /// How a config's missing key gets fixed, worded for
-/// its auth method (A6d): the `env` method names the
-/// variable to set — the historical wording, kept
-/// byte-identical — while a `stored` provider is never
-/// told to set an env var: it names the credential
+/// its auth method (A6d): a `stored` provider is never
+/// told to set an env var — it names the credential
 /// reference and points at the store and its policy
 /// (the store is live since A6e-E4; the precise
-/// refusal class is worded at send time).
+/// refusal class is worded at send time). An `env`
+/// provider gets BOTH of its options in the one
+/// notice (A6g completion follow-up 2): set the
+/// variable in the shell, or switch the provider to
+/// a stored key through its edit form — conversion
+/// is an explicit choice, never silent, and existing
+/// env providers are not migrated.
 fn key_setup_hint(cfg: &ai::AiConfig) -> String {
     match cfg.auth {
         ai::AuthMethod::Stored => format!(
             "its stored credential ({}) can't be read — check the gevcard credential store and the [gevcard] storage policy in ai.toml",
             cfg.credential
         ),
-        _ => format!("set {} in your shell", cfg.api_key_env),
+        _ => format!(
+            "set {} in your shell, or switch this provider to a stored key (^E edit, cycle Auth to stored, save; the masked key prompt follows)",
+            cfg.api_key_env
+        ),
     }
 }
 
@@ -697,7 +704,35 @@ impl Model {
         // reachable precisely when the configured
         // provider is unusable.
         if let Some(cfg) = self.ai.session.config().cloned() {
-            if cfg.wants_key() && self.ai_key_for(&cfg).is_none() {
+            // A Stored provider whose credential is
+            // simply ABSENT is the one case this notice
+            // must not pre-empt (A6g completion
+            // follow-up 2): the provider-driven check
+            // below opens the masked key entry for it,
+            // and a "key not set" lecture in front of
+            // that prompt contradicts the flow — on a
+            // clean configuration this is the shipped
+            // default provider's first-run experience.
+            // Absence wears two shapes here: a store
+            // is installed and the credential is not
+            // in it (CredentialAbsent), or no backend
+            // has been chosen yet (see
+            // ai_no_backend_chosen), where nothing
+            // has ever been stored. The truthful
+            // notice for the cancel case is the
+            // prompt's own. Every other class (store
+            // unavailable, env missing, …) keeps this
+            // notice, and the check below adds its
+            // own class report.
+            let resolution = ai::resolve_key_live(
+                &cfg,
+                self.ai.session.credential_store().map(|s| s.as_ref()),
+            );
+            let absent_stored = cfg.auth == ai::AuthMethod::Stored
+                && (resolution == ai::KeyResolution::CredentialAbsent
+                    || (resolution == ai::KeyResolution::StoreUnavailable
+                        && self.ai_no_backend_chosen()));
+            if cfg.wants_key() && self.ai_key_for(&cfg).is_none() && !absent_stored {
                 self.ai_notice(ai_setup_notice(&cfg));
                 self.ai.setup_notice_shown = true;
             }
@@ -788,6 +823,35 @@ impl Model {
             Ok(None) => {}
             Err(e) => self.ai_notice(format!("ai.toml: {e}")),
         }
+    }
+
+    /// Whether no credential backend has been
+    /// chosen yet: the session has no store
+    /// installed AND the persisted policy installs
+    /// none. Under `storage = "auto"` with no
+    /// persisted pointer this is the state before
+    /// any credential has ever been stored — the
+    /// setup flow chooses the backend at the first
+    /// store and persists the choice (E3). In that
+    /// state a Stored provider's credential is not
+    /// "unavailable": nothing exists that could
+    /// hold it, so it is simply ABSENT, and the
+    /// provider-driven prompt is the right response
+    /// (A6g completion follow-up 2 — without this
+    /// distinction, a clean configuration's first
+    /// run reports the store unavailable and never
+    /// prompts). A policy that cannot be read also
+    /// installs nothing, but `installed_store` errs
+    /// there: that IS the store-unavailable world,
+    /// and this returns false for it.
+    fn ai_no_backend_chosen(&self) -> bool {
+        if self.ai.session.credential_store().is_some() {
+            return false;
+        }
+        let Some(path) = ai::ai_path() else {
+            return false;
+        };
+        matches!(crate::ai_engine::gevcard::installed_store(&path), Ok(None))
     }
 
     /// The two paths every management-layer
@@ -3154,7 +3218,10 @@ impl Model {
     /// a dropdown switch, an add/edit landing, or
     /// the panel opening on it. A Stored provider
     /// whose credential is genuinely ABSENT opens
-    /// the masked key entry automatically. Every
+    /// the masked key entry automatically — absence
+    /// includes the not-yet-set-up state (no backend
+    /// chosen yet under `auto`: nothing has ever
+    /// been stored). Every
     /// other failure class is reported as itself
     /// and NEVER prompts for a key: the store being
     /// unavailable/denied/cancelled/damaged, an
@@ -3180,7 +3247,23 @@ impl Model {
                     return false;
                 }
                 use ai::KeyResolution;
-                match ai::resolve_provider_key_live(&provider, store) {
+                let resolution = ai::resolve_provider_key_live(&provider, store);
+                // No backend chosen yet (auto, no
+                // pointer — a clean configuration)
+                // resolves as StoreUnavailable, but
+                // nothing has ever been stored there:
+                // that is absence, and it prompts
+                // (A6g completion follow-up 2). A
+                // policy that cannot be read keeps
+                // the store-unavailable report below.
+                let resolution = if resolution == KeyResolution::StoreUnavailable
+                    && self.ai_no_backend_chosen()
+                {
+                    KeyResolution::CredentialAbsent
+                } else {
+                    resolution
+                };
+                match resolution {
                     KeyResolution::Key(_) | KeyResolution::NoKey => false,
                     KeyResolution::CredentialAbsent => {
                         self.ai_open_credential_form_inner(idx, true);
@@ -3234,7 +3317,7 @@ impl Model {
             ai::AuthMethod::Env => {
                 if ai::resolve_provider_key_live(&provider, store) == ai::KeyResolution::Missing {
                     self.ai_notice(format!(
-                        "{}: {} is not set — to switch this provider to a stored key instead, select it, press ^E to edit, cycle Auth to stored, and save (an explicit conversion; the masked key prompt follows saving, and nothing changes until you confirm the edit)",
+                        "{}: {} is not set — set it in your shell, or switch this provider to a stored key instead: select it, press ^E to edit, cycle Auth to stored, and save (an explicit conversion; the masked key prompt follows saving, and nothing changes until you confirm the edit)",
                         provider.name, provider.api_key_env
                     ));
                 }
@@ -3258,6 +3341,16 @@ impl Model {
     /// Model field remain the manual path — the
     /// flow never dead-ends on discovery.
     fn ai_after_credential_stored(&mut self, provider_name: &str, setup_flow: bool) {
+        // The store may have chosen the backend
+        // just now (the first store under `auto`
+        // persists the pointer): install that store
+        // in this session, so the discovery below —
+        // and later sends — resolve through it
+        // instead of reporting it unavailable until
+        // the panel is reopened (A6g completion
+        // follow-up 2). A store already installed
+        // makes this a no-op.
+        self.ai_store_ensure();
         self.ai
             .models_cache
             .retain(|(n, _)| n != provider_name);

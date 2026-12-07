@@ -40,9 +40,19 @@ pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// `:free` slug, verified against the live model list at
 /// build time (see `docs/tui/AI.md`).
 pub const DEFAULT_MODEL: &str = "google/gemma-4-31b-it:free";
-/// The environment variable the default config reads the
-/// API key from.
+/// The environment variable the default provider's
+/// entry names for the `env` method. The shipped
+/// default authenticates with a stored credential
+/// (see [`Provider::default_openrouter`]); this
+/// variable is NOT consulted unless the entry is
+/// switched to `auth = "env"`.
 pub const DEFAULT_KEY_ENV: &str = "OPENROUTER_API_KEY";
+/// The credential identifier the default provider's
+/// stored key lives under (A6g completion
+/// follow-up 2): the same identifier the template's
+/// authentication comments have always used as the
+/// stored example.
+pub const DEFAULT_CREDENTIAL: &str = "openrouter-main";
 
 /// Which initial context a conversation starts with
 /// (the `context_policy` key in `ai.toml`).
@@ -161,7 +171,10 @@ impl AuthMethod {
 }
 
 impl Default for AuthMethod {
-    /// The built-in default provider's method.
+    /// The derivation era's answer for a bare method
+    /// value. NOT the built-in default provider's
+    /// method: that is `Stored` (see
+    /// [`Provider::default_openrouter`]).
     fn default() -> Self {
         AuthMethod::Env
     }
@@ -244,15 +257,25 @@ pub struct Provider {
 
 impl Provider {
     /// The built-in default: OpenRouter with its free
-    /// starter model.
+    /// starter model. It authenticates with a STORED
+    /// credential (A6g completion follow-up 2): on a
+    /// clean configuration the panel opens on this
+    /// provider with its credential absent, and the
+    /// provider-driven prompt asks for the key —
+    /// nobody is told to set an environment variable
+    /// to use the default provider. `api_key_env`
+    /// keeps naming `OPENROUTER_API_KEY` for the
+    /// `env` alternative (the template documents it);
+    /// under `stored` the field is never consulted —
+    /// resolution dispatches on `auth` alone.
     pub fn default_openrouter() -> Provider {
         Provider {
             name: "OpenRouter".to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             api_key_env: DEFAULT_KEY_ENV.to_string(),
-            auth: AuthMethod::Env,
-            credential: String::new(),
+            auth: AuthMethod::Stored,
+            credential: DEFAULT_CREDENTIAL.to_string(),
         }
     }
 
@@ -345,8 +368,8 @@ impl Default for AiConfig {
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             api_key_env: DEFAULT_KEY_ENV.to_string(),
-            auth: AuthMethod::Env,
-            credential: String::new(),
+            auth: AuthMethod::Stored,
+            credential: DEFAULT_CREDENTIAL.to_string(),
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
             selection_block: None,
@@ -992,9 +1015,10 @@ pub const AI_TEMPLATE: &str = r##"# gev AI — provider configuration for the `a
 # nothing else: no whole file beyond what the view
 # shows, no other files, no config, and never your API
 # key inside a prompt. Keys never sit in this file: a
-# provider's key comes from the environment variable it
-# names, or — with auth = "stored" — from gev's
-# credential store (see Providers below).
+# provider's key comes from gev's credential store
+# (with auth = "stored", the default provider's
+# method), or from the environment variable it names
+# (with auth = "env") — see Authentication below.
 #
 # Providers: each [[providers]] entry names an endpoint,
 # how it authenticates, and a default model. In the ask
@@ -1009,26 +1033,30 @@ pub const AI_TEMPLATE: &str = r##"# gev AI — provider configuration for the `a
 #
 # Authentication: each provider uses exactly one method,
 # chosen by its optional `auth` field:
-#   "env" (the default when api_key_env names a
-#     variable): the key is read at send time from the
-#     environment variable api_key_env names. Set it in
-#     your shell; the key itself never goes in this file.
-#   "none" (the default when api_key_env is empty): no
-#     key is sent — right for keyless local providers.
 #   "stored": the key is held by gev's credential store
 #     (gevcard) under the identifier the entry's
 #     `credential` field names:
 #       auth = "stored"
 #       credential = "openrouter-main"
-#     The store itself has landed (see Credential
-#     storage below), but in this build a "stored"
-#     provider still cannot send: the resolver wiring
-#     arrives in a later stage, and until then asking
-#     with one refuses with a notice rather than
-#     sending without its key.
+#     This is the default provider's method, and the
+#     ordinary way to set a provider up: you never type
+#     the identifier or edit it — when a stored provider
+#     is selected and its credential is missing, the
+#     panel asks for the key itself, masked, and stores
+#     it bound to the provider's endpoint (see
+#     Credential storage below).
+#   "env": the key is read at send time from the
+#     environment variable api_key_env names. Set it in
+#     your shell; the key itself never goes in this
+#     file. An alternative for people who already
+#     manage keys in their shell — not the default
+#     provider's method.
+#   "none": no key is sent — right for keyless local
+#     providers.
 # With no `auth` field, the method is derived from
-# api_key_env exactly as above, so files written before
-# `auth` existed keep their meaning. An unrecognized
+# api_key_env ("env" when it names a variable, "none"
+# when it is empty), so files written before `auth`
+# existed keep their meaning. An unrecognized
 # `auth` value is an error: the entry is ignored and the
 # panel says so — gev never guesses a method.
 #
@@ -1071,11 +1099,22 @@ name = "OpenRouter"
 # OpenAI-compatible endpoint works (OpenAI, DeepSeek, a
 # local Ollama at http://localhost:11434/v1, ...).
 base_url = "https://openrouter.ai/api/v1"
-# The environment variable holding your API key, e.g.
+# How this provider authenticates: a stored key (see
+# Authentication above). The panel asks for the key —
+# masked — the first time this provider is selected
+# with no credential stored, and keeps it in the
+# credential store under the identifier below. You
+# never need to type or manage that identifier.
+auth = "stored"
+credential = "openrouter-main"
+# The environment variable an "env" provider would
+# read its key from. Under auth = "stored" this field
+# is NOT consulted — it is kept so switching this
+# entry to auth = "env" has the variable ready (you
+# would then set it in your shell, not here:
 #   export OPENROUTER_API_KEY="sk-or-..."
-# Set it in your shell, not here. (With auth = "stored"
-# this field is not consulted; with no auth field, an
-# empty value ("") means "send no key".)
+# With no auth field at all, an empty value ("")
+# would mean "send no key".)
 api_key_env = "OPENROUTER_API_KEY"
 # The model to ask. OpenRouter slugs look like
 # "vendor/model"; ":free" variants are free-tier (with
@@ -3200,6 +3239,42 @@ mod tests {
     }
 
     #[test]
+    fn template_default_provider_is_stored_with_its_credential() {
+        // A6g completion follow-up 2, pin (c): the
+        // shipped template's OpenRouter entry — and
+        // the built-in default it parses to — is a
+        // Stored provider referencing
+        // `openrouter-main`, so a clean
+        // configuration's first run lands on the
+        // automatic masked key prompt, not on an
+        // instruction to set OPENROUTER_API_KEY.
+        let p = AiProviders::from_toml_str(AI_TEMPLATE);
+        assert_eq!(p.list.len(), 1);
+        let d = &p.list[0];
+        assert_eq!(d, &Provider::default_openrouter());
+        assert_eq!(d.auth, AuthMethod::Stored);
+        assert_eq!(d.credential, DEFAULT_CREDENTIAL);
+        assert_eq!(d.credential, "openrouter-main");
+        let cfg = AiConfig::from_toml_str(AI_TEMPLATE);
+        assert_eq!(cfg.auth, AuthMethod::Stored);
+        assert_eq!(cfg.credential, DEFAULT_CREDENTIAL);
+        // The entry still NAMES the env variable
+        // (the documented env alternative), but the
+        // stored method never consults it: with the
+        // variable set and no store installed,
+        // resolution is the store class, not the
+        // variable's value.
+        let _var = VarRestore::capture(DEFAULT_KEY_ENV);
+        std::env::set_var(DEFAULT_KEY_ENV, "sk-must-not-be-read");
+        assert_eq!(
+            resolve_key_outcome(&cfg),
+            KeyResolution::StoreUnavailable
+        );
+        assert_eq!(resolve_key(&cfg), None);
+        std::env::remove_var(DEFAULT_KEY_ENV);
+    }
+
+    #[test]
     fn context_policy_parses_with_view_as_default() {
         assert_eq!(ContextPolicy::parse("full"), ContextPolicy::Full);
         assert_eq!(ContextPolicy::parse(" Full "), ContextPolicy::Full);
@@ -4413,9 +4488,14 @@ credential = "cred-c"
         };
         assert_eq!(resolve_provider_key(&keyless), None);
         // `resolve_key` reads the config's named
-        // variable the same way.
+        // variable the same way. (The method is
+        // stated explicitly: this pin is about env
+        // resolution, and AiConfig::default's method
+        // is the default provider's — Stored since
+        // the A6g completion follow-up 2.)
         let cfg = AiConfig {
             api_key_env: VAR.to_string(),
+            auth: AuthMethod::Env,
             ..AiConfig::default()
         };
         assert_eq!(resolve_key(&cfg), None, "unset for the config too");
