@@ -293,6 +293,12 @@ fn a7a_engine_sources_name_no_editor_or_rendering_crate() {
     // kept green as a test until the crate manifest
     // makes it compiler-enforced (A7c) and the CI
     // closure assertion joins it (R3 form, A7d).
+    // A7c: the engine tree now lives in the gev-ai
+    // package (../../ai/src); the walk follows it —
+    // the manifest is the primary enforcement now,
+    // this test keeps the textual form green over
+    // the moved sources plus manage.rs (which joins
+    // the crate in A7d).
     // Scope: the engine tree and the management
     // layer — the two components A7 moves. The
     // state module was deliberately NOT in scope
@@ -303,7 +309,7 @@ fn a7a_engine_sources_name_no_editor_or_rendering_crate() {
     // `a7b_state_layer_names_no_theme_item` below.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![root.join("manage.rs")];
-    let engine = root.join("ai_engine");
+    let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ai/src");
     let mut stack = vec![engine];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {

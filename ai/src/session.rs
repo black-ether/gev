@@ -992,8 +992,13 @@ impl Session {
     /// Install an in-flight request's channel pair
     /// without dispatching (test seam: the suite
     /// simulates a streaming or vanished worker with a
-    /// bare channel).
-    #[cfg(test)]
+    /// bare channel). Since A7c the seam also compiles
+    /// under gev-ai's `test-support` feature — the
+    /// gevcard pattern — because gev's panel suite,
+    /// now across the crate boundary, stages its
+    /// disconnect pins through it; a release build
+    /// (neither cfg) never sees it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn install_request(&mut self, rx: Receiver<AiEvent>, cancel: Arc<AtomicBool>) {
         self.rx = Some(rx);
         self.cancel = Some(cancel);
@@ -1002,8 +1007,9 @@ impl Session {
     /// Seed the history with one message without a
     /// send (test seam: the drain-level disconnect
     /// pin stages the conversation a bare channel
-    /// then acts on).
-    #[cfg(test)]
+    /// then acts on). Compiled under the same
+    /// `test-support` gate as `install_request` (A7c).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn seed_history(&mut self, message: ChatMessage) {
         self.history.push(message);
     }

@@ -1062,6 +1062,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "gev",
+ "gev-ai",
  "keyring",
  "keyring-core",
  "ratatui",
@@ -1095,6 +1096,19 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-zig",
  "unicode-width",
+ "ureq",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "gev-ai"
+version = "0.1.0"
+dependencies = [
+ "keyring",
+ "keyring-core",
+ "serde",
+ "serde_json",
+ "toml",
  "ureq",
  "windows-sys 0.61.2",
 ]

@@ -1197,8 +1197,12 @@ pub enum AppendOutcome {
 /// closure around this one (validation layered
 /// over the unchanged verdicts), so the type
 /// must be nameable outside this module.
+/// Widened to `pub` in A7c: the management
+/// layer now sits across the gev-ai crate
+/// boundary, so crate visibility no longer
+/// reaches it; the type itself is unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppendGate {
+pub enum AppendGate {
     /// The file is not eligible for appending:
     /// absent, unparseable, or carrying a table
     /// header that would capture the new entry.
@@ -1469,8 +1473,10 @@ pub(crate) fn is_gevcard_header_line(start_trimmed: &str) -> bool {
 /// the block this gate produces — the gate
 /// itself gains no name check, and its
 /// no-name-check behavior stays pinned by the
-/// A6a matrix exactly as before.
-pub(crate) fn append_gate(
+/// A6a matrix exactly as before. Widened to
+/// `pub` in A7c for the same crate-boundary
+/// reason as `AppendGate` above.
+pub fn append_gate(
     provider: &Provider,
 ) -> impl FnOnce(Option<&str>) -> Result<String, AppendGate> + '_ {
     move |current| {
