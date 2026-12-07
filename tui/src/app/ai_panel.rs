@@ -2432,7 +2432,17 @@ impl Model {
                 // listed provider the user moves to.
                 // It is a selection, not an edit.
                 if i == self.ai.active_provider && self.ai.selection_block.is_none() {
-                    self.ai_open_edit_form(i);
+                    // A Stored active provider whose
+                    // credential is absent gets its
+                    // automatic key prompt first (the
+                    // provider-driven rule — this is
+                    // the §3 re-select flow); every
+                    // other case (key present, Env
+                    // offer reported, None) falls
+                    // through to the edit form.
+                    if !self.ai_maybe_prompt_credential(i) {
+                        self.ai_open_edit_form(i);
+                    }
                 } else {
                     self.ai_switch_provider(i);
                 }

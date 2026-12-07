@@ -5761,6 +5761,32 @@ fn a6gc_dropdown_click_on_the_active_provider_opens_its_edit_form() {
 }
 
 #[test]
+fn a6gc_enter_on_the_active_stored_provider_with_no_key_reprompts_instead_of_editing() {
+    // The provider-driven rule beats the edit
+    // rule: Enter on the ACTIVE Stored provider
+    // whose credential is absent reopens the
+    // automatic key entry (the manual §3 flow —
+    // delete the key, re-select, get prompted),
+    // not the edit form.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-enter-reprompt",
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+    );
+    assert!(m.ai.credential_form.is_some(), "the open prompted automatically");
+    press(&mut m, KeyCode::Esc); // cancel: configured, unauthenticated
+    assert!(m.ai.credential_form.is_none());
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Enter); // Vault's row — the active provider
+    assert!(
+        m.ai.credential_form.is_some(),
+        "Enter re-opened the key entry, not the edit form"
+    );
+    assert!(m.ai.form.is_none(), "the edit form did not open");
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
 fn a6gc_dropdown_replace_key_row_is_stored_only_and_the_new_key_resolves() {
     // Follow-up 3 (Jojo: "there should be a
     // replace key option"): the switcher carries
