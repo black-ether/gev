@@ -35,6 +35,23 @@
 //!   no-name-check behavior; the management add
 //!   composes it with this validation in one
 //!   gate closure.
+//! - **The cross-home window, stated plainly.**
+//!   Each transaction validates against its own
+//!   home's fresh bytes plus a fresh read of the
+//!   other home at the decision point; no
+//!   operation holds both files' locks at once
+//!   (there is deliberately no cross-file lock
+//!   ordering to get wrong). Two *simultaneous*
+//!   adds of the same name aimed at *different*
+//!   homes can therefore both pass validation —
+//!   each read the other home before the other's
+//!   commit landed. The result is a cross-home
+//!   duplicate: the merge shadows one
+//!   deterministically (the file wins), no send
+//!   is misrouted, and any later management
+//!   operation sees the name as taken. Races
+//!   within one home are pinned to exactly-one-
+//!   lands by the child-process race tests.
 //! - **Strict posture for definitions.** Every
 //!   definition write uses the strict (2-second)
 //!   deadline; a persistence failure is a typed
