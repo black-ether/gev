@@ -34,8 +34,7 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
 ## 1. Provider 1 — a preset (OpenRouter), stored key, discovery, model
 
 1. Press `Ctrl+P`. **Expect:** the switcher dropdown; its header reads
-   `providers · models for OpenRouter · ^E edit · Del remove · ^T test
-   · ^K key`, followed by the provider rows and a `+ add provider…`
+   `providers · models for OpenRouter · ^E edit · Del remove · ^T test`, followed by the provider rows and a `+ add provider…`
    row.
 2. Arrow down to `+ add provider…`, press `Enter`. **Expect:** the
    `add provider` form. Rows: **Preset** (OpenRouter, prefilled),
@@ -99,7 +98,7 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
 ## 3. The automatic prompt, on purpose (cancel and re-select)
 
 1. `Ctrl+P`, select provider 1's row, `Ctrl+E`. In the edit form,
-   `Tab` past Model to the **Stored key — Enter — delete the stored
+   `Tab` past Model to the **Delete key — Enter — delete the stored
    key** row. Press `Enter` (the row arms: `press Enter again to
    delete…`), press `Enter` again.
    **Expect:** notice `the stored credential openrouter-main was
@@ -138,8 +137,8 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
 ## 6. Editing, key replacement, removal
 
 1. **Replace a key:** `Ctrl+P`, select provider 2's row, `Ctrl+E`.
-   `Tab` past Model to the **Stored key — Enter — replace the stored
-   key** row, press `Enter`. **Expect:** the masked key entry opens.
+   `Tab` past Model to the **Replace key — Enter — type a new key
+   (masked entry opens)** row, press `Enter`. **Expect:** the masked key entry opens.
    Type the replacement key, `Enter`, `y` if asked. **Expect:**
    `credential <name>-main for <name> stored in …`.
 2. **Edit a field:** reopen provider 2's edit form, change the Model
@@ -182,8 +181,8 @@ step report separately. This test is **never** part of setup.
 
 - Every **Expect** above matches what the panel shows; in
   particular: both providers were created, keyed, model-picked and
-  used **without editing TOML, setting any environment variable, or
-  pressing Ctrl+K**; the key entry appeared **automatically** exactly
+  used **without editing TOML or setting any environment variable**;
+  there is no key-entry shortcut — the key entry appeared **automatically** exactly
   when a selected provider's credential was missing (§1.3, §2.3,
   §3.2) and at no other time; cancelling it left the provider
   configured but unauthenticated (§3.2); each key went only to its

@@ -401,7 +401,7 @@ pub(super) struct CredentialForm {
     /// (A6g completion: a provider was selected or
     /// saved with its credential absent), as
     /// opposed to an explicit key-management open
-    /// (Ctrl+K / the edit form's key rows). A
+    /// (the edit form's key rows). A
     /// successful store in setup flow reopens the
     /// switcher on the discovered models; a cancel
     /// announces the provider is left
@@ -2230,14 +2230,6 @@ impl Model {
                 }
                 return false;
             }
-            KeyCode::Char('k' | 'K') if ctrl => {
-                self.ai.remove_arm = None;
-                self.ai.test_arm = None;
-                if let Some(idx) = self.dropdown_target_provider() {
-                    self.ai_open_credential_form(idx);
-                }
-                return false;
-            }
             _ => {}
         }
         self.ai.remove_arm = None;
@@ -3083,16 +3075,23 @@ impl Model {
         }
     }
 
-    /// Ctrl+K (A6g step 3, reshaped by the A6g
-    /// completion): on a `stored` provider it opens
-    /// the credential form, as before — an optional
-    /// shortcut, never a required step. On an Env
-    /// or None provider it is the CONVERSION path:
-    /// the provider's edit form opens with Auth
+    /// The explicit credential-form open (A6g
+    /// step 3, reshaped by the A6g completion and
+    /// its follow-up): on a `stored` provider it
+    /// opens the credential form. On an Env or None
+    /// provider it is the CONVERSION path: the
+    /// provider's edit form opens with Auth
     /// preselected to Stored (an explicit user
     /// choice, never a silent migration); confirming
     /// the edit lands the method change through the
     /// management layer and chains to the key entry.
+    /// No key is bound to this any more (the Ctrl+K
+    /// shortcut was removed as redundant — the
+    /// provider-driven prompt and the edit form's
+    /// key rows cover every ordinary workflow); it
+    /// is retained as the programmatic explicit
+    /// open/conversion entry.
+    #[allow(dead_code)]
     fn ai_open_credential_form(&mut self, idx: usize) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
@@ -3127,8 +3126,9 @@ impl Model {
     }
 
     /// Open the masked credential form for a stored
-    /// provider (shared by Ctrl+K, the edit form's
-    /// key rows, and the provider-driven prompt).
+    /// provider (shared by the explicit open above,
+    /// the edit form's key rows, and the
+    /// provider-driven prompt).
     /// `setup_flow` marks the provider-driven opens:
     /// a successful store then runs model discovery
     /// and reopens the switcher on the models.
@@ -3162,9 +3162,9 @@ impl Model {
     /// is withheld — nothing is transmitted), and
     /// an insecure destination. An Env provider
     /// whose variable is missing is OFFERED
-    /// conversion to Stored (the Ctrl+K path in
-    /// the switcher — an explicit choice, never
-    /// silent). A None provider never prompts.
+    /// conversion to Stored (via its edit form —
+    /// an explicit choice, never silent). A None
+    /// provider never prompts.
     /// Returns true when the credential form opened.
     fn ai_maybe_prompt_credential(&mut self, idx: usize) -> bool {
         if self.ai.form.is_some() || self.ai.credential_form.is_some() {
@@ -3234,8 +3234,8 @@ impl Model {
             ai::AuthMethod::Env => {
                 if ai::resolve_provider_key_live(&provider, store) == ai::KeyResolution::Missing {
                     self.ai_notice(format!(
-                        "{}: {} is not set — to switch this provider to a stored key instead, press Ctrl+P, select {}, and press Ctrl+K (an explicit conversion; nothing changes until you confirm the edit)",
-                        provider.name, provider.api_key_env, provider.name
+                        "{}: {} is not set — to switch this provider to a stored key instead, select it, press ^E to edit, cycle Auth to stored, and save (an explicit conversion; the masked key prompt follows saving, and nothing changes until you confirm the edit)",
+                        provider.name, provider.api_key_env
                     ));
                 }
                 false
@@ -4352,7 +4352,7 @@ impl Model {
         if !filter.is_empty() {
             header.push_str(&format!(" · filter: {filter}"));
         } else {
-            header.push_str(" · ^E edit · Del remove · ^T test · ^K key");
+            header.push_str(" · ^E edit · Del remove · ^T test");
         }
         let mut rows: Vec<(Option<usize>, Line<'static>)> =
             vec![(None, Line::from(Span::styled(header, muted)))];
@@ -4501,7 +4501,7 @@ impl Model {
                     },
                     Some(match form.auth {
                         ai::AuthMethod::Stored => {
-                            "←/→ change — the key is asked for after saving and kept in the credential store"
+                            "←/→ change — how the key is kept, not the key itself; after saving, a masked prompt asks for the key"
                         }
                         ai::AuthMethod::Env => {
                             "←/→ change — the key stays in your shell, named by the next field"
@@ -4520,12 +4520,12 @@ impl Model {
                     Some("optional — or pick from the discovered list after setup"),
                 ),
                 FormField::ReplaceKey => (
-                    "Stored key",
-                    "Enter — replace the stored key".to_string(),
+                    "Replace key",
+                    "Enter — type a new key (masked entry opens)".to_string(),
                     None,
                 ),
                 FormField::DeleteKey => (
-                    "Stored key",
+                    "Delete key",
                     if form.key_delete_armed {
                         "Enter again — really delete the stored key".to_string()
                     } else {

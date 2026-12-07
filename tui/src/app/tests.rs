@@ -4524,8 +4524,11 @@ fn a6g_credential_form_delete_reports_the_store_outcome() {
         ),
         "the fixture setup completes, not merely returns: {setup:?}"
     );
-    press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('k'));
+    // No key shortcut exists any more: the
+    // credential form is the one the provider-driven
+    // prompt opened automatically at panel open
+    // (the credential was absent then; the fixture
+    // has since stored it directly).
     assert!(m.ai.credential_form.is_some());
     press_ctrl(&mut m, KeyCode::Char('d'));
     assert!(m.ai.credential_form.is_none(), "the form closed on the deletion");
@@ -4573,8 +4576,8 @@ fn a6g_credential_form_delete_refuses_while_another_provider_references_it() {
         ),
         "the fixture setup completes, not merely returns: {setup:?}"
     );
-    press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('k'));
+    // As above: the credential form is the
+    // automatically opened provider-driven prompt.
     assert!(m.ai.credential_form.is_some());
     press_ctrl(&mut m, KeyCode::Char('d'));
     let form = m.ai.credential_form.as_ref().expect("the form stays open on the refusal");
@@ -4841,8 +4844,9 @@ fn a6g_connection_test_discloses_then_reports_both_steps() {
 // credential ids, the automatic key prompt on
 // selection, discovery after storage, and the
 // edit form's key rows). No test in this section
-// uses Ctrl+K except the conversion test, which
-// pins it as an explicit user choice.
+// uses a key shortcut for credentials — there is
+// none; the conversion test takes the edit-form
+// route the Env notice describes.
 // ------------------------------------------------
 
 #[test]
@@ -5176,10 +5180,10 @@ fn a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt(
     // Env keeps its behaviour; a missing variable
     // draws an OFFER to convert (explicit choice),
     // never a key prompt and never a silent
-    // migration. Taking the offer (Ctrl+K in the
-    // switcher) opens the edit form with Stored
-    // preselected; confirming lands the conversion
-    // through manage and chains to the key entry.
+    // migration. Taking the offer (the edit form,
+    // per the notice's wording) and cycling Auth to
+    // Stored lands the conversion through manage
+    // and chains to the key entry.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     std::env::remove_var("A6GC_UNSET_VAR_9F3");
     let (home, mut m) = a6g_credential_home(
@@ -5191,20 +5195,26 @@ fn a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt(
     assert!(
         notices
             .iter()
-            .any(|n| n.contains("A6GC_UNSET_VAR_9F3 is not set") && n.contains("switch this provider to a stored key")),
-        "the conversion offer is made: {notices:?}"
+            .any(|n| n.contains("A6GC_UNSET_VAR_9F3 is not set") && n.contains("switch this provider to a stored key") && n.contains("^E to edit") && n.contains("cycle Auth to stored")),
+        "the conversion offer is made, pointing at the edit form: {notices:?}"
     );
     let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
     assert!(
         !text.contains("auth = \"stored\""),
         "nothing migrated silently: {text}"
     );
-    // Take the offer.
+    // Take the offer, exactly as the notice
+    // describes: ^P to the switcher, ^E to edit,
+    // cycle Auth to stored, save.
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('k'));
+    press_ctrl(&mut m, KeyCode::Char('e'));
     assert!(m.ai.form.is_some(), "the edit form opened for the conversion");
-    // Focus sits on the Auth row (Stored
-    // preselected): Tab to Model, Enter confirms.
+    // Focus starts on Name: Tab past Base URL to
+    // the Auth row, cycle Env → Stored (Left), Tab
+    // to Model, Enter confirms.
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Left);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_none(), "the conversion edit landed");
