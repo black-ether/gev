@@ -207,6 +207,39 @@ the causes; the corrections are commits `7b5f54e` and `bd20729`:
   re-verification, after which he performs the manual editor
   verification before accepting A6g.
 
+## Follow-up 2: Windows re-verification of `b729787` — 731 passed, 3 failed
+
+The three remaining failures were the panel credential-form
+tests on `a6g_credential_home`; the two delete tests surfaced
+`Refused(Policy(Unreadable(PermissionDenied)))`. Root cause
+(Jojo's ordering hypothesis, confirmed against `winacl.rs`):
+the fixture wrote ai.toml BEFORE applying the controlled
+descriptor. The intended descriptor's ACEs are built with
+`AddAccessAllowedAce` — no inheritance flags — and replacing
+the directory's DACL with the protected descriptor recomputes
+the inherited ACEs of files already inside it; the
+pre-existing ai.toml, whose DACL was purely inherited, was
+left with an empty DACL, so every later read (policy load,
+pointer persistence) failed PermissionDenied. The directory
+itself passed assessment (the earlier Integrity failure is
+gone), and the management fixtures — which apply the
+descriptor to the EMPTY directory, so their files are created
+afterwards and receive the creator token's default DACL —
+pass. Files created later still (state.toml, the management
+lock) are in that same post-descriptor class. The correction
+is fixture-only: `a6g_credential_home` now creates the config
+dir, applies the descriptor, then writes ai.toml — the
+management fixtures' sequence. No production code changed; no
+enforcement weakened; the credential-form assertions are
+untouched. Verified first-hand on Linux: the three tests pass
+independently (one by one) and in the full parallel suite
+(root 259; tui lib 737, bin 7, integration 29; zero failures).
+Expected Windows counts are unchanged: lib 734, total 770.
+Note: the prepared credential-fate report patch
+(`~/workspace/rrg-a6g-orphan-report-fix.patch`) remains HELD
+unapplied — Jojo has not directed its application; the staged
+revision does not include it.
+
 ## Exact next action
 
 Coordinator implements A6g in functional steps on the refactor line,
