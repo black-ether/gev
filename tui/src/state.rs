@@ -1300,6 +1300,52 @@ mod tests {
     }
 
     #[test]
+    fn a6f1_state_rewrite_drops_unknowns_nested_in_ai_providers() {
+        // A6f-1 evidence pin for the RECORDED GAP
+        // (plan, A6f-bound issues): the state
+        // renderer preserves unknown TOP-LEVEL keys
+        // (the pin above) but does NOT preserve
+        // unknown keys nested inside a known table —
+        // here, inside an [[ai_providers]] entry.
+        // This pins the current behaviour as
+        // evidence for the A6f-1 decision document,
+        // which records the gap with a
+        // recommendation; it is decision-contingent
+        // and flips if the state renderer is held
+        // to the ai.toml preservation standard.
+        // A6f-1 itself changes no behaviour.
+        let (dir, path) = temp_state_dir("a6f1-nested");
+        std::fs::write(
+            &path,
+            "preset = \"Matrix\"\ncompact = false\ncomments = false\nfuture_flag = true\n\n[[ai_providers]]\nname = \"Solo\"\nbase_url = \"https://solo.example/v1\"\napi_key_env = \"\"\nmodel = \"solo/m\"\nx_future_field = \"hand-added\"\n",
+        )
+        .unwrap();
+        let commit = transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        assert_eq!(commit.outcome, TransactOutcome::Written);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let table = value.as_table().unwrap();
+        // The top-level unknown survives...
+        assert_eq!(table["future_flag"], toml::Value::Boolean(true));
+        // ...the entry's known fields survive...
+        let entry = &table["ai_providers"][0];
+        assert_eq!(entry["name"], toml::Value::String("Solo".into()));
+        assert_eq!(entry["model"], toml::Value::String("solo/m".into()));
+        // ...and the nested unknown is GONE — the
+        // asymmetry this pin exists to record.
+        assert!(
+            entry.get("x_future_field").is_none(),
+            "the nested unknown unexpectedly survived — the recorded gap has changed; update the A6f-1 decision record"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn transact_with_no_effective_change_writes_nothing() {
         // Safeguard: a transaction whose result
         // equals the current bytes performs no
