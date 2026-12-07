@@ -314,12 +314,12 @@ pub(super) struct ProviderForm {
     preset: usize,
     name: String,
     base_url: String,
-    auth: ai::AuthMethod,
+    pub(super) auth: ai::AuthMethod,
     api_key_env: String,
     model: String,
     /// Index into `visible_fields()`.
     field: usize,
-    cursor: usize,
+    pub(super) cursor: usize,
     pub(super) error: Option<String>,
     mode: FormMode,
     /// The Delete-key row's two-press arm.
@@ -348,7 +348,7 @@ impl ProviderForm {
     }
 
     /// The focused row.
-    fn current_field(&self) -> FormField {
+    pub(super) fn current_field(&self) -> FormField {
         let fields = self.visible_fields();
         fields.get(self.field).copied().unwrap_or(FormField::Name)
     }
@@ -2301,6 +2301,16 @@ impl Model {
                 self.ai.remove_arm = None;
                 if let Some(idx) = self.dropdown_target_provider() {
                     self.ai_test_connection(idx);
+                } else {
+                    // No provider under the selected
+                    // row (the "+ add provider…" row):
+                    // say so instead of silently
+                    // doing nothing (follow-up 3,
+                    // manual feedback: "Ctrl+T does
+                    // nothing").
+                    self.ai_notice(
+                        "select a provider row to test its connection".to_string(),
+                    );
                 }
                 return false;
             }
@@ -4292,6 +4302,20 @@ impl Model {
         if self.ai.form.is_some() {
             return self.handle_form_key(key);
         }
+        // Ctrl+T with the panel open but no switcher
+        // (follow-up 3, manual feedback: the key did
+        // nothing outside the dropdown): it tests
+        // the ACTIVE provider through the same
+        // two-press arm + disclosure as the dropdown
+        // path. Any other key disarms a pending arm,
+        // exactly as the dropdown's keys do — an arm
+        // never survives unrelated typing.
+        if ctrl && matches!(key.code, KeyCode::Char('t' | 'T')) {
+            let idx = self.ai.active_provider;
+            self.ai_test_connection(idx);
+            return false;
+        }
+        self.ai.test_arm = None;
         match key.code {
             KeyCode::Char('p' | 'P') if ctrl => self.ai_toggle_dropdown(),
             KeyCode::Esc => {

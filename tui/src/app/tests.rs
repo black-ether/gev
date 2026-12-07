@@ -1,6 +1,6 @@
 use super::*;
 use super::render::{draw, row_line, truncate_middle, with_clip_marker};
-use super::ai_panel::{AiEntry, DropItem};
+use super::ai_panel::{AiEntry, DropItem, FormField};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use crate::ai;
@@ -5381,6 +5381,410 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
         store.get_credential("vault-main"),
         Err(ai::CredentialError::Absent)
     ));
+}
+
+// ------------------------------------------------
+// A6g completion follow-up 3: mouse + arrow keys
+// in the AI panel (Jojo's manual feedback — the
+// panel was keyboard-only, and the provider form
+// had no Up/Down focus movement).
+// ------------------------------------------------
+
+/// A plain click (press + release, no drag) at a
+/// panel position.
+fn panel_click(m: &mut Model, column: u16, row: u16) {
+    mouse_down(m, column, row);
+    mouse_up(m, column, row);
+}
+
+/// The terminal row a dropdown item rendered at
+/// (the hits the last draw recorded).
+fn dropdown_row_of(m: &Model, item: DropItem) -> u16 {
+    m.ai.dropdown_hits
+        .iter()
+        .find(|(_, i)| *i == item)
+        .map(|(row, _)| *row)
+        .expect("the dropdown item was drawn")
+}
+
+/// The terminal row a provider-form field rendered
+/// at (the hits the last draw recorded).
+fn form_row_of(m: &Model, field: FormField) -> u16 {
+    m.ai.form_hits
+        .iter()
+        .find(|(_, f)| *f == field)
+        .map(|(row, _)| *row)
+        .expect("the form field was drawn")
+}
+
+#[test]
+fn a6gc_form_up_down_arrows_step_focus_like_tab() {
+    // Up/Down in the provider form move the focus
+    // exactly as Tab/BackTab do — the same wrapping
+    // step over the visible rows, landing the cursor
+    // at the row text's end.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-form-arrows",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    let focus = |m: &Model| {
+        m.ai.form
+            .as_ref()
+            .expect("the form is open")
+            .current_field()
+    };
+    assert_eq!(focus(&m), FormField::Preset, "the add form opens on Preset");
+    press(&mut m, KeyCode::Down);
+    assert_eq!(focus(&m), FormField::Name, "Down steps forward");
+    press(&mut m, KeyCode::Down);
+    assert_eq!(focus(&m), FormField::BaseUrl);
+    press(&mut m, KeyCode::Up);
+    assert_eq!(focus(&m), FormField::Name, "Up steps back");
+    // Parity with Tab/BackTab from the same row.
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(focus(&m), FormField::BaseUrl, "Tab == Down");
+    press(&mut m, KeyCode::BackTab);
+    assert_eq!(focus(&m), FormField::Name, "BackTab == Up");
+    // The wrap is Tab's too: Down from the last
+    // visible row (Model, under Stored) lands back
+    // on Preset, and Up from Preset wraps to Model.
+    press(&mut m, KeyCode::Up);
+    assert_eq!(focus(&m), FormField::Preset);
+    press(&mut m, KeyCode::Up);
+    assert_eq!(focus(&m), FormField::Model, "Up wraps over the top");
+    press(&mut m, KeyCode::Down);
+    assert_eq!(focus(&m), FormField::Preset, "Down wraps over the bottom");
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_dropdown_click_switches_provider_and_prompts_for_its_key() {
+    // A plain click on a provider row is Enter on
+    // that row: the switch runs the provider-driven
+    // credential check, so the stored provider's
+    // masked key entry opens automatically.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-click-switch",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n\n[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+    );
+    assert!(m.ai.credential_form.is_none(), "First is keyless: no prompt");
+    set_viewport(&mut m, 80, 24, 0);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    let _ = draw_text(&mut m, 80, 24);
+    let row = dropdown_row_of(&m, DropItem::Provider(1));
+    let col = m.ai.rect.expect("the panel was drawn").x + 2;
+    panel_click(&mut m, col, row);
+    assert_eq!(
+        m.ai.providers[m.ai.active_provider].name, "Vault",
+        "the click switched the active provider"
+    );
+    let form = m
+        .ai
+        .credential_form
+        .as_ref()
+        .expect("selecting Vault by click opened its key entry");
+    assert_eq!(form.credential, "vault-main");
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_dropdown_click_picks_a_model_and_the_add_row_opens_the_form() {
+    // A click on a model row picks it (the choice
+    // persists as the per-provider override, as an
+    // Enter pick does); a click on "+ add provider…"
+    // opens the add form.
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    m.ai.models_cache
+        .push(("stub".to_string(), Ok(stub_models())));
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    let _ = draw_text(&mut m, 80, 24);
+    let row = dropdown_row_of(&m, DropItem::Model(1));
+    let col = m.ai.rect.expect("the panel was drawn").x + 2;
+    panel_click(&mut m, col, row);
+    assert!(m.ai.dropdown.is_none(), "the pick closed the switcher");
+    assert_eq!(
+        m.state_ai.model_for("stub"),
+        Some("vendor/free-one:free"),
+        "the clicked model was picked"
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    let _ = draw_text(&mut m, 80, 24);
+    let row = dropdown_row_of(&m, DropItem::AddProvider);
+    panel_click(&mut m, col, row);
+    assert!(m.ai.dropdown.is_none());
+    assert!(m.ai.form.is_some(), "the add form opened from the click");
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_form_click_focuses_fields_cycles_choices_and_places_the_cursor() {
+    // Clicking a form row focuses it: a text row
+    // takes its text cursor from the click column,
+    // the Auth row cycles the method, the Preset
+    // row cycles the preset (and its name/endpoint
+    // fill follows).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-form-click",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    set_viewport(&mut m, 80, 24, 0);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_some(), "the add form opened");
+    let _ = draw_text(&mut m, 80, 24);
+    let inner_x = m.ai.rect.expect("the panel was drawn").x;
+    // Name row, clicked two columns into the value
+    // ("OpenRouter" — the value starts 15 columns
+    // into the row): focus lands there and so does
+    // the text cursor.
+    let row = form_row_of(&m, FormField::Name);
+    panel_click(&mut m, inner_x + 15 + 2, row);
+    let form = m.ai.form.as_ref().expect("the form is open");
+    assert_eq!(form.current_field(), FormField::Name, "the click focused Name");
+    assert_eq!(form.cursor, 2, "the cursor followed the click column");
+    // Auth row: a click cycles Stored → Env.
+    let row = form_row_of(&m, FormField::Auth);
+    panel_click(&mut m, inner_x + 2, row);
+    let form = m.ai.form.as_ref().expect("the form is open");
+    assert_eq!(form.current_field(), FormField::Auth);
+    assert_eq!(form.auth, ai::AuthMethod::Env, "the click cycled Auth");
+    // Preset row: a click cycles OpenRouter →
+    // Custom, clearing the preset's name fill; a
+    // second click cycles back and refills it.
+    let _ = draw_text(&mut m, 80, 24);
+    let row = form_row_of(&m, FormField::Preset);
+    panel_click(&mut m, inner_x + 2, row);
+    let lines = draw_text(&mut m, 80, 24);
+    let name_line = lines
+        .iter()
+        .find(|l| l.contains("Name"))
+        .expect("the Name row rendered");
+    assert!(
+        !name_line.contains("OpenRouter"),
+        "Custom cleared the preset fill: {name_line:?}"
+    );
+    let row = form_row_of(&m, FormField::Preset);
+    panel_click(&mut m, inner_x + 2, row);
+    let lines = draw_text(&mut m, 80, 24);
+    let name_line = lines
+        .iter()
+        .find(|l| l.contains("Name"))
+        .expect("the Name row rendered");
+    assert!(
+        name_line.contains("OpenRouter"),
+        "cycling back refilled the preset: {name_line:?}"
+    );
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_edit_form_click_replace_and_delete_key_rows() {
+    // The edit form's key rows are clickable: the
+    // Replace row opens the masked entry; the
+    // Delete row arms on a first click and deletes
+    // on a second — the same actions Enter drives.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("a6gc-edit-click");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+        &home.config_dir(),
+    )
+    .unwrap();
+    home.write_ai_toml(
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n\n[gevcard]\nstorage = \"file\"\n",
+    );
+    let envelope =
+        ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-click-fixture-1").unwrap();
+    let setup = crate::manage::setup_credential(
+        &home.ai_toml_path(),
+        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        "vault-main",
+        &envelope,
+    )
+    .unwrap();
+    assert!(matches!(
+        setup,
+        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+    ));
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.credential_form.is_none(), "the key is present: no prompt");
+    set_viewport(&mut m, 80, 24, 0);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('e'));
+    assert!(m.ai.form.is_some(), "the edit form opened");
+    let _ = draw_text(&mut m, 80, 24);
+    let inner_x = m.ai.rect.expect("the panel was drawn").x;
+    let row = form_row_of(&m, FormField::ReplaceKey);
+    panel_click(&mut m, inner_x + 2, row);
+    assert!(m.ai.form.is_none(), "the edit form closed into the key entry");
+    assert!(
+        m.ai.credential_form.is_some(),
+        "clicking Replace key opened the masked entry"
+    );
+    press(&mut m, KeyCode::Esc);
+    // Delete: reopen the edit form, click the row
+    // twice (arm, then confirm).
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('e'));
+    assert!(m.ai.form.is_some());
+    let _ = draw_text(&mut m, 80, 24);
+    let row = form_row_of(&m, FormField::DeleteKey);
+    panel_click(&mut m, inner_x + 2, row);
+    let form = m.ai.form.as_ref().expect("the arm keeps the form open");
+    assert!(
+        form.error
+            .as_deref()
+            .is_some_and(|e| e.contains("press Enter again to delete")),
+        "the first click armed the deletion: {:?}",
+        form.error
+    );
+    panel_click(&mut m, inner_x + 2, row);
+    assert!(m.ai.form.is_none(), "the second click deleted and closed");
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store.get_credential("vault-main"),
+        Err(ai::CredentialError::Absent)
+    ));
+}
+
+#[test]
+fn a6gc_panel_drag_over_dropdown_rows_selects_text_and_switches_nothing() {
+    // A drag is a text selection, never a click:
+    // dragging across a provider row leaves the
+    // selection in place and the active provider —
+    // and its credential prompt — untouched.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-click-drag",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n\n[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n",
+    );
+    set_viewport(&mut m, 80, 24, 0);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    let _ = draw_text(&mut m, 80, 24);
+    let row = dropdown_row_of(&m, DropItem::Provider(1));
+    let col = m.ai.rect.expect("the panel was drawn").x;
+    mouse_down(&mut m, col + 1, row);
+    mouse_drag(&mut m, col + 14, row);
+    mouse_up(&mut m, col + 14, row);
+    let sel = m.selection.expect("the drag left a text selection");
+    assert_eq!(sel.region, crate::textsel::SelRegion::Panel);
+    assert_eq!(
+        m.ai.providers[m.ai.active_provider].name, "First",
+        "the drag did not switch providers"
+    );
+    assert!(m.ai.credential_form.is_none(), "and no key prompt opened");
+    assert!(m.ai.dropdown.is_some(), "the switcher stayed open");
+}
+
+#[test]
+fn a6gc_ctrl_t_without_the_dropdown_tests_the_active_provider() {
+    // Follow-up 3, manual feedback ("the Ctrl+T
+    // test does nothing now"): with the panel open
+    // but the switcher closed, Ctrl+T used to be
+    // ignored entirely. It now arms on the ACTIVE
+    // provider with the same charge disclosure, and
+    // a second press runs the same test (here
+    // against the local 500 stub — no real network).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let failure_body = "{\"error\":{\"message\":\"stub failure\"}}";
+    let failure = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        failure_body.len(),
+        failure_body
+    );
+    let url = ai_stub(vec![failure.clone(), failure]);
+    let (_home, mut m) = a6g_ops_home(
+        "a6gc-ctrl-t-panel",
+        &format!(
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"a/1\"\n"
+        ),
+    );
+    assert!(m.ai.dropdown.is_none(), "no switcher is open");
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("testing Alpha sends one minimal chat request")),
+        "the first press arms with the disclosure: {notices:?}"
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("testing Alpha's connection")),
+        "and runs nothing yet: {notices:?}"
+    );
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("testing Alpha's connection")),
+        "the second press runs the test"
+    );
+    for _ in 0..200 {
+        m.poll_ai_events();
+        if ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("chat request failed"))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().any(|n| n.contains("model discovery failed")),
+        "the models step is reported: {notices:?}"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("chat request failed")),
+        "the chat step is reported: {notices:?}"
+    );
+}
+
+#[test]
+fn a6gc_dropdown_ctrl_t_on_the_add_row_notices_and_sends_nothing() {
+    // The other silent path: Ctrl+T in the switcher
+    // while the "+ add provider…" row is selected
+    // has no provider to test. It now says so
+    // instead of doing nothing, and no test starts.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_ops_home(
+        "a6gc-ctrl-t-add-row",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down); // the "+ add provider…" row
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("select a provider row to test its connection")),
+        "the no-target press is answered: {notices:?}"
+    );
+    assert!(
+        !notices
+            .iter()
+            .any(|n| n.contains("testing Alpha") || n.contains("can incur a provider charge")),
+        "nothing was armed or run: {notices:?}"
+    );
+    assert!(m.ai.dropdown.is_some(), "the switcher stayed open");
 }
 
 #[test]
