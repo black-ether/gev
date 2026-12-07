@@ -291,6 +291,38 @@ management lock:
   doc-comment mentions only, one pre-existing). No new
   dependencies; no manifests touched; no repo-wide fmt.
 
+## Parent verification (Ether, first-hand, 2026-12-07)
+
+- Commit stack confirmed on the refactor line: `87ccca7` (a),
+  `ebc108c` (b), `1dc61ab` (c), `9dab828` (d), `7eff02b` (e) on
+  `a2fa8d8`; tree clean.
+- Suites re-run first-hand at the final code revision: root 259/259;
+  tui lib 716/716, bin 7/7, integration 29/29; zero failures.
+- PTY smokes re-run first-hand: 21/21 PASS (comments smoke 8/8 with
+  the corrected fixture; the fallback flake did not fire).
+- Spot checks: the advisory lock is acquired by all three public
+  operations (add/edit/remove) and the join point
+  `manage::acquire_management_lock` is public; resolution consults
+  `selection_blocks` in the walk in `client.rs`; the flagged panel
+  threading is exactly the one assignment block in
+  `open_ai_panel` (plus one mechanical field line in a test helper).
+- Checkpoints: the five step commits are cherry-picked to
+  `wip/a6f3-checkpoint` and pushed; `windows-w5-verify` is
+  fast-forwarded to the same tip for Jojo's review and
+  cross-platform verification. Expected Windows counts: lib 713,
+  total 749.
+- Items for Jojo's acceptance review, as flagged by the implementer:
+  (1) the one-block threading in `app/ai_panel.rs` that feeds
+  recorded blocks into resolution (no panel behavior or wording
+  changed; A6g still owns panel integration); (2) the requirement-4
+  fallthrough guard covers removal blocks only and fires for the
+  default stand-in only when the merged list is exactly the built-in
+  default — with state fallbacks present the aftermath is
+  NameVacated and no block is set (follows the requirement's letter
+  and the A6f-2 aftermath definitions); (3) the panel switcher does
+  not clear block records in this stage (records are inert unless a
+  selection names the blocked name); clearing is assigned to A6g.
+
 ## Exact next action
 
 A6f-3 implementation is COMPLETE on `refactor/app-modularization`
