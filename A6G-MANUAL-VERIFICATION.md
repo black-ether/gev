@@ -33,34 +33,24 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
   prompt in steps 1–2 would never appear, corrupting the acceptance.
 - Open a NEW PowerShell window. Set no environment variables.
 - Start gev on a source file. Press `a`.
-- **Expect:** the ask panel opens on the built-in OpenRouter provider
-  (gev's default). It wants a key it doesn't have, so a setup notice
-  says so — and, because OpenRouter's method here is the legacy env
-  one, a second notice **offers conversion** to a stored key. You will
-  not need it: step 1 adds your own providers. (Nothing about the
-  built-in default is part of acceptance; it is simply what a clean
-  config starts with.)
+- **Expect:** gev creates a fresh `ai.toml` from its template and
+  the ask panel opens on the default provider, **OpenRouter** —
+  which is a *stored* provider in the template, with no credential
+  stored yet. So the **masked key entry opens by itself**: the
+  `stored credential — OpenRouter` form, an empty Key field. No
+  notice tells you to set an environment variable, and you press
+  nothing to get here. That prompt is provider 1's setup — §1
+  continues it. (If you press `Esc` instead, the provider stays
+  configured but unauthenticated, and selecting OpenRouter in the
+  switcher reopens the same prompt.)
 
-## 1. Provider 1 — a preset (OpenRouter), stored key, discovery, model
+## 1. Provider 1 — the default OpenRouter, stored key, discovery, model
 
-1. Press `Ctrl+P`. **Expect:** the switcher dropdown; its header reads
-   `providers · models for OpenRouter · ^E edit · Del remove · ^T test`, followed by the provider rows and a `+ add provider…`
-   row.
-2. Arrow down to `+ add provider…`, press `Enter`. **Expect:** the
-   `add provider` form. Rows: **Preset** (OpenRouter, prefilled),
-   **Name** (`OpenRouter`), **Base URL**
-   (`https://openrouter.ai/api/v1`), **Auth** (`stored`), **Model**
-   (empty). There is no API-key-env row and no credential-id row —
-   stored is the default and the id is generated internally.
-3. Leave everything as it is (you may type a Model now, or leave it
-   empty and pick from the discovered list in step 5). `Tab` to the
-   Model row, press `Enter`.
-   **Expect:** notice `provider OpenRouter added (saved to ai.toml)`
-   — and the **masked key entry opens by itself**: the
-   `stored credential — OpenRouter` form, an empty Key field. Nobody
-   asked you to press anything to get here.
-4. Type your OpenRouter API key. **Expect:** one `•` per character —
-   the key never appears on screen. Press `Enter`.
+1. The key entry is already open from §0 (or reopen it: `Ctrl+P`,
+   select OpenRouter's row, `Enter` — the prompt reappears because
+   its credential is missing). Type your OpenRouter API key.
+   **Expect:** one `•` per character — the key never appears on
+   screen. Press `Enter`.
    - If your credential store is the plaintext file backend, the form
      now asks, in the accent colour: `storing this key would use the
      plaintext file backend (gevcard.toml, owner-only permissions) —
@@ -69,19 +59,20 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
      again re-arms the same prompt.)
    - **Expect:** notice `credential openrouter-main for OpenRouter
      stored in …` (the keyring, or the plaintext file backend). The
-     identifier `openrouter-main` was generated for you; you never
-     typed it and never need it.
-5. **Expect:** the switcher reopens on OpenRouter with its **model
+     identifier `openrouter-main` is the template default's own; you
+     never typed it and never need it.
+2. **Expect:** the switcher reopens on OpenRouter with its **model
    list loading, then populated** — discovery ran automatically once
    the key was stored. No chat request was sent and no connection
    test was required. Arrow to a model, press `Enter`.
    **Expect:** notice `model switched to <id> (OpenRouter)`; the chip
-   shows the model.
+   shows the model. (The switcher's header reads
+   `providers · models for OpenRouter · ^E edit · Del remove · ^T test`.)
    *If discovery fails or the endpoint has no model list:* the
    switcher shows the current-model row instead — reopen the edit
    form (`Ctrl+E`) and type the model id into the Model field.
    The flow does not dead-end.
-6. Close the dropdown (`Esc`), click a section, type a question,
+3. Close the dropdown (`Esc`), click a section, type a question,
    press `Enter`. **Expect:** the send preview, then the streamed
    answer with its usage line.
 
@@ -190,10 +181,10 @@ step report separately. This test is **never** part of setup.
 ## Pass criteria
 
 - Every **Expect** above matches what the panel shows; in
-  particular: both providers were created, keyed, model-picked and
+  particular: both providers were set up, keyed, model-picked and
   used **without editing TOML or setting any environment variable**;
   there is no key-entry shortcut — the key entry appeared **automatically** exactly
-  when a selected provider's credential was missing (§1.3, §2.3,
+  when a selected provider's credential was missing (§0–§1, §2.3,
   §3.2) and at no other time; cancelling it left the provider
   configured but unauthenticated (§3.2); each key went only to its
   own endpoint (§2.5); and everything still worked after quitting

@@ -419,3 +419,142 @@ beyond removing the redundant shortcut:
   7/7, integration 29/29 — counts unchanged, so expected Windows
   counts are unchanged (lib 744 / total 780). No real credential
   appears in anything produced. **A6h NOT begun.**
+
+## Completion follow-up 2 (2026-12-07, Jojo's clean-config report)
+
+Jojo, testing from a clean configuration, reported the panel still
+saying `OpenRouter · key not set — set OPENROUTER_API_KEY in your
+shell, or Ctrl+P to switch provider`, with the switcher row showing
+`provider: OpenRouter (active) · key not set`.
+
+### Root cause
+
+"Stored is the default" had only been applied to form-created
+providers. The shipped first-run experience was still Env:
+`Provider::default_openrouter()` was `AuthMethod::Env` with
+`api_key_env = "OPENROUTER_API_KEY"`, and the `AI_TEMPLATE`
+OpenRouter entry likewise carried `api_key_env` with no
+auth/credential lines. On a clean config the panel therefore opened
+on an Env provider, and `ai_setup_notice`/`key_setup_hint` told the
+user to set the variable in their shell; the conversion offer
+existed only as a second, separate notice.
+
+Two latent gaps surfaced while making the clean-config flow
+actually reach the prompt, both in the panel:
+
+- Under `[gevcard] storage = "auto"` with no persisted backend
+  pointer, `installed_store` returns `Ok(None)` — no store is
+  installed, so a Stored provider resolved `StoreUnavailable`,
+  never `CredentialAbsent`: on a truly clean config the automatic
+  prompt was unreachable and the store was reported unavailable
+  instead. But that state is exactly "no backend chosen yet" (E3:
+  the setup flow chooses the backend at the first store and
+  persists the pointer), in which nothing has ever been stored —
+  absence, not unavailability. The panel now distinguishes the two
+  (`ai_no_backend_chosen`: session store absent AND
+  `installed_store` returns `Ok(None)`); a policy that cannot be
+  read errs there and keeps the store-unavailable report.
+- After a first store chose a backend mid-session, the session
+  never installed it, so discovery (and sends) would have reported
+  the store unavailable until the panel was reopened.
+  `ai_after_credential_stored` now re-runs `ai_store_ensure` first.
+
+### What landed
+
+- `Provider::default_openrouter()` and `AiConfig::default()` are
+  Stored with credential `openrouter-main` (new constant
+  `DEFAULT_CREDENTIAL` — the identifier the template's comments
+  always used as the stored example). `api_key_env` keeps naming
+  `OPENROUTER_API_KEY`: the template/default equality pins require
+  the field, and under `stored` it is never consulted — resolution
+  dispatches on `auth` alone (pinned by
+  `a6d_resolution_dispatches_on_the_method_alone` and the new
+  template pin). It remains only as the documented env alternative.
+- The template's OpenRouter entry now writes `auth = "stored"` and
+  `credential = "openrouter-main"` lines, and its comments were
+  rewritten: they no longer instruct setting `OPENROUTER_API_KEY`
+  in the shell to use the default provider; `env` is documented as
+  the alternative, and the stale pre-E4 claim that a stored
+  provider "still cannot send" is gone.
+- `key_setup_hint`'s Env wording now offers both options in the one
+  notice: `set <VAR> in your shell, or switch this provider to a
+  stored key (^E edit, cycle Auth to stored, save; the masked key
+  prompt follows)`. The provider-driven Env notice carries the same
+  two options. Existing user-configured Env providers are NOT
+  migrated — wording and the shipped default only; their
+  resolution behaviour is unchanged.
+- Panel open: when the active Stored provider's credential is
+  absent (either shape), the setup notice is suppressed and the
+  automatic prompt opens instead — the user sees the prompt, not a
+  "key not set" lecture. The cancel case keeps its truthful notice
+  (the prompt's own). Other classes keep the setup notice, with
+  the check's own report after it, as before.
+
+### Pins changed (each traceable to this intended change)
+
+- `client::resolve_key_reads_the_named_variable_at_call_time` —
+  its config construction borrowed `AiConfig::default()`'s method;
+  it now states `auth: AuthMethod::Env` explicitly. Its subject
+  (env resolution reads the named variable at call time) is
+  unchanged.
+- `app::a6d_stored_provider_opens_with_the_store_notice_and_send_refuses`
+  — the fixture's unavailable store is now a bogus `[gevcard]`
+  storage policy (a policy error) instead of no `[gevcard]` table:
+  the no-table state is the not-yet-set-up state that now prompts,
+  so it no longer characterizes an unavailable store. Open notices
+  go from 2 to 3 (the policy error is surfaced first, at store
+  installation); every original assertion (setup notice names the
+  credential and the store, never an env var; send refuses with
+  the store wording) stands, at shifted indices.
+- `app::a6f1_form_duplicate_check_covers_fallback_names_case_insensitively`
+  and `app::a6f1_form_validation_precedes_the_home_decision` —
+  both open the panel on homes where the Stored default's key
+  prompt now opens automatically; both Esc-cancel it (the
+  designed cancel path) before driving the form. All original
+  assertions intact.
+- NOT changed: `template_parses_to_the_defaults` (it holds because
+  `AiConfig::default()` moved with the template), and every pin
+  about user-configured Env providers' resolution behaviour.
+
+### New pins
+
+- `client::template_default_provider_is_stored_with_its_credential`
+  — pin (c): the shipped template parses to a Stored OpenRouter
+  referencing `openrouter-main`, equal to
+  `Provider::default_openrouter()`; with `OPENROUTER_API_KEY` set
+  and no store installed, resolution is `StoreUnavailable`, never
+  the variable's value.
+- `app::a6gc_clean_config_default_is_stored_and_prompts_automatically`
+  — pin (a): no `ai.toml` at all → the template is created, the
+  panel lands on the Stored default, the masked prompt is open
+  (setup-flow), no notice mentions a shell, and Esc leaves the
+  provider configured but unauthenticated with the prompt's own
+  notice saying so.
+- `app::a6gc_env_missing_key_notice_offers_both_options` — pin
+  (b): an Env provider's open notices include the one notice
+  offering both the shell option and the stored-key conversion.
+- `app::a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session`
+  — the no-backend-chosen flow end to end against a loopback
+  stub: add a Stored provider (prompt opens), store the key (the
+  backend is chosen and its pointer persisted), discovery
+  succeeds in the same session, no chat request is sent.
+
+### Verification (Ether, first-hand, Linux, 2026-12-07)
+
+- Root: 259/259 (lib 195, bin 0, cli 46, extraction_comments 9,
+  extraction_stats 3, + 4 + 2 across the remaining targets).
+- Tui (cargo test --all-targets): lib 751/751 (747 at `05fea10`
+  + 4 new pins above), bin 7/7, integration 29/29 (ai_client 6,
+  ai_real_provider 2, ai_session 5, ai_stored 3, golden 2,
+  highlight 9, state_cli 2). Zero failures. Expected Windows
+  counts: lib 748 (751 − the same 3 Linux-only lib tests), total
+  784.
+- `A6G-MANUAL-VERIFICATION.md` §0/§1 rewritten to the new first
+  run: the clean config starts with the default OpenRouter
+  already present as Stored and prompting automatically —
+  provider 1 is the default via its prompt, provider 2 is the
+  Custom add; pass-criteria references updated to match.
+- Secret hygiene: every key string in the new pins is an obvious
+  fixture against loopback stubs or dead loopback ports; no real
+  credential appears in any log, fixture or document produced.
+  **A6h NOT begun.**
