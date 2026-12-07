@@ -2643,7 +2643,7 @@ mod tests {
         let Ok(spec) = std::env::var(CHILD_ENV) else {
             return false;
         };
-        let Some((want_test, role)) = spec.split_once(':') else {
+        let Some((want_test, role)) = spec.rsplit_once(':') else {
             return false;
         };
         if want_test != test {
