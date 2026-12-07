@@ -7,6 +7,13 @@
 # Windows runners include the MSVC C++ build tools, which the
 # tree-sitter grammars need at compile time. The suite is the same
 # command validated locally on Windows: `cargo test --all`.
+#
+# The repo holds standalone packages, not a workspace (A7 plan R3):
+# the root package (rrg), tui/ (gev) and ai/ (gev-ai) are built and
+# tested independently below, and gev-ai's resolved dependency
+# closure is checked against the forbidden set — the AI crate must
+# never depend on rrg, gev, ratatui, crossterm, syntect or any
+# tree-sitter crate, directly or transitively.
 name: test
 
 on:
@@ -22,4 +29,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all
+      - name: rrg (root package)
+        run: cargo test --all
+      - name: gev (tui package)
+        working-directory: tui
+        run: cargo test --all
+      - name: gev-ai (ai package)
+        working-directory: ai
+        run: cargo test --all
+      - name: gev-ai dependency boundary (resolved closure)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p gev-ai --prefix none --edges normal --manifest-path ai/Cargo.toml)"
+          if grep -E '^(rrg|gev|ratatui|crossterm|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
+            echo "forbidden crate in gev-ai's resolved dependency closure" >&2
+            exit 1
+          fi
