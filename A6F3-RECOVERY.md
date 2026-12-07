@@ -277,10 +277,25 @@ management lock:
   unmanaged removal cleans nothing, add-activation lift.
   Targeted batches: `manage::` + `state::` + `client::` 161/161.
 
+- Step (e) DONE — full verification at tip `9dab828` + this
+  record commit. Root suite 259/259. Tui: lib **716** (682
+  baseline + 34: step (a) +1 mixed-home race; step (b) +16
+  spanwrite; step (c) +6 manage; step (d) +11 — manage 9, client
+  1, state 1), bin 7, integration 29 (6+2+5+3+2+9+2). Windows
+  expectation: lib 679 + 34 = **713**, total 715 + 34 = 749.
+  Goldens byte-unchanged (`git status` clean after the runs).
+  All 21 PTY smokes pass at full counts against the corrected
+  comments fixture (AI 66, comments 8, comments-view 24, create
+  25, find 28, fallback 20/20 — the known fallback flake did not
+  fire). `ai_engine/` carries no `crate::` code references (two
+  doc-comment mentions only, one pre-existing). No new
+  dependencies; no manifests touched; no repo-wide fmt.
+
 ## Exact next action
 
-Step (e): full verification — root suite, tui suites per target
-(lib/bin/integration), goldens byte-unchanged, all 21 PTY smokes
-against the corrected comments fixture — then the stage report.
-No further implementation is expected; any failure found is
-fixed as its own commit with the step recorded here.
+A6f-3 implementation is COMPLETE on `refactor/app-modularization`
+(steps a–e: `87ccca7`, `ebc108c`, `1dc61ab`, `9dab828`, plus this
+record commit). Nothing is pushed. The parent verifies
+first-hand, cherry-picks onto `windows-w5-verify`, and pushes
+the checkpoint; Jojo's Windows verification (expected lib 713 /
+total 749) gates acceptance. A6g is out of scope and not begun.
