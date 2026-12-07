@@ -239,6 +239,11 @@ pub(super) enum DropItem {
     Provider(usize),
     /// The "+ add provider…" row.
     AddProvider,
+    /// The "replace key" row (follow-up 3): shown
+    /// only while the ACTIVE provider is a Stored
+    /// one — Enter/click opens its masked
+    /// credential entry in replace mode.
+    ReplaceKey,
     /// A model (index into the active provider's
     /// fetched list).
     Model(usize),
@@ -457,7 +462,7 @@ fn key_setup_hint(cfg: &ai::AiConfig) -> String {
             cfg.credential
         ),
         _ => format!(
-            "set {} in your shell, or switch this provider to a stored key (^E edit, cycle Auth to stored, save; the masked key prompt follows)",
+            "set {} in your shell, or switch this provider to a stored key (open it with Enter, cycle Auth to stored, save; the masked key prompt follows)",
             cfg.api_key_env
         ),
     }
@@ -2083,6 +2088,19 @@ impl Model {
             .map(DropItem::Provider)
             .collect();
         items.push(DropItem::AddProvider);
+        // The replace-key row (follow-up 3): the
+        // active provider's key management,
+        // discoverable from the switcher itself —
+        // only a Stored active provider has a key
+        // to replace. It sits with the provider
+        // rows (before the models), and the model
+        // filter never applies to it, exactly as
+        // it never applies to the provider rows.
+        if let Some(active) = self.ai.providers.get(self.ai.active_provider) {
+            if active.auth == ai::AuthMethod::Stored && !active.credential.is_empty() {
+                items.push(DropItem::ReplaceKey);
+            }
+        }
         if let Some(models) = self.ai_models_ok() {
             let filter = self
                 .ai
@@ -2282,18 +2300,16 @@ impl Model {
         // Every other key disarms both armed
         // operations before it is handled.
         match key.code {
-            KeyCode::Char('e' | 'E') if ctrl => {
-                self.ai.remove_arm = None;
-                self.ai.test_arm = None;
-                if let Some(idx) = self.dropdown_target_provider() {
-                    self.ai_open_edit_form(idx);
-                }
-                return false;
-            }
             KeyCode::Delete => {
                 self.ai.test_arm = None;
                 if let Some(idx) = self.dropdown_target_provider() {
                     self.ai_remove_provider(idx);
+                } else {
+                    // No provider under the selected
+                    // row (the "+ add provider…" row):
+                    // say so instead of silently
+                    // doing nothing (follow-up 3).
+                    self.ai_notice("select a provider row to remove it".to_string());
                 }
                 return false;
             }
@@ -2316,8 +2332,17 @@ impl Model {
             }
             _ => {}
         }
-        self.ai.remove_arm = None;
-        self.ai.test_arm = None;
+        // Navigation does NOT disarm (follow-up 3):
+        // arrowing to re-check the row an operation
+        // is armed on must not cancel the
+        // confirmation — with the old disarm-on-any-
+        // key, Del → arrow → Del re-armed forever
+        // and read as completely broken. Every
+        // other key still disarms both arms.
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.ai.remove_arm = None;
+            self.ai.test_arm = None;
+        }
         match key.code {
             KeyCode::Esc => self.ai.dropdown = None,
             KeyCode::Char('p' | 'P') if ctrl => self.ai.dropdown = None,
@@ -2336,10 +2361,7 @@ impl Model {
                 let items = self.dropdown_items();
                 let selected = self.ai.dropdown.as_ref().map(|d| d.selected);
                 match selected.and_then(|s| items.get(s).copied()) {
-                    Some(DropItem::Provider(i)) => self.ai_switch_provider(i),
-                    Some(DropItem::AddProvider) => self.ai_open_add_form(),
-                    Some(DropItem::Model(i)) => self.ai_pick_model(i),
-                    Some(DropItem::CurrentModel) => self.ai.dropdown = None,
+                    Some(item) => self.ai_dropdown_enter(item),
                     None => {}
                 }
             }
@@ -2383,14 +2405,56 @@ impl Model {
         });
     }
 
+    /// Enter on a switcher-dropdown row — "open
+    /// this row" (follow-up 3, manual feedback:
+    /// edit belongs on Enter, not Ctrl+E). A
+    /// provider row that is NOT active switches to
+    /// it (the dropdown stays open, as a switch
+    /// always has); a provider row that IS already
+    /// active opens its edit form — so the setup
+    /// flow is Enter (switch) → Enter again (edit).
+    /// Model rows pick, the current-model row
+    /// closes, the add row opens the add form, all
+    /// as before. The mouse click dispatch shares
+    /// this exact rule.
+    fn ai_dropdown_enter(&mut self, item: DropItem) {
+        match item {
+            DropItem::Provider(i) => {
+                // The one exception to "active
+                // opens edit": while a selection
+                // block is armed, the panel is
+                // showing a blocked stand-in, and an
+                // explicit Enter on ANY provider row
+                // is the selection that lifts the
+                // block (the A6d follow-up / A6f-3
+                // carried rule) — whether the row is
+                // the blocked provider itself or the
+                // listed provider the user moves to.
+                // It is a selection, not an edit.
+                if i == self.ai.active_provider && self.ai.selection_block.is_none() {
+                    self.ai_open_edit_form(i);
+                } else {
+                    self.ai_switch_provider(i);
+                }
+            }
+            DropItem::AddProvider => self.ai_open_add_form(),
+            DropItem::ReplaceKey => {
+                let idx = self.ai.active_provider;
+                self.ai_open_credential_form_inner(idx, false);
+            }
+            DropItem::Model(i) => self.ai_pick_model(i),
+            DropItem::CurrentModel => self.ai.dropdown = None,
+        }
+    }
+
     /// A plain click on a switcher-dropdown row
     /// (follow-up 3): the mouse twin of Enter on
-    /// that row. A provider row switches through
-    /// the same path a key Enter takes (so the
+    /// that row — it routes through the same
+    /// `ai_dropdown_enter` dispatch, so a click on
+    /// an inactive provider switches (and the
     /// provider-driven credential prompt still
-    /// fires), a model row picks the model, the
-    /// current-model row closes, and the add row
-    /// opens the add form. Armed operations are
+    /// fires) and a click on the active provider
+    /// opens its edit form. Armed operations are
     /// disarmed first, exactly as a non-operation
     /// keypress in the dropdown disarms them.
     pub(super) fn ai_dropdown_click(&mut self, item: DropItem) {
@@ -2404,12 +2468,7 @@ impl Model {
                 d.selected = pos;
             }
         }
-        match item {
-            DropItem::Provider(i) => self.ai_switch_provider(i),
-            DropItem::AddProvider => self.ai_open_add_form(),
-            DropItem::Model(i) => self.ai_pick_model(i),
-            DropItem::CurrentModel => self.ai.dropdown = None,
-        }
+        self.ai_dropdown_enter(item);
     }
 
     /// A plain click on a provider-form row
@@ -3152,7 +3211,7 @@ impl Model {
         // panel's voice.
         if outcome.facts.origin_rebind_required {
             self.ai_notice(format!(
-                "{name}'s endpoint changed — its stored credential stays bound to the old endpoint and will be refused until the key is stored again (Ctrl+P, Ctrl+E, then the edit form's Replace-key row)"
+                "{name}'s endpoint changed — its stored credential stays bound to the old endpoint and will be refused until the key is stored again (Ctrl+P, Enter to open it, then the edit form's Replace-key row)"
             ));
         }
         if outcome.facts.shadowed {
@@ -3242,9 +3301,9 @@ impl Model {
         let selected = self.ai.dropdown.as_ref().map(|d| d.selected)?;
         match items.get(selected).copied() {
             Some(DropItem::Provider(i)) => Some(i),
-            Some(DropItem::Model(_)) | Some(DropItem::CurrentModel) => {
-                Some(self.ai.active_provider)
-            }
+            Some(DropItem::Model(_))
+            | Some(DropItem::CurrentModel)
+            | Some(DropItem::ReplaceKey) => Some(self.ai.active_provider),
             _ => None,
         }
     }
@@ -3427,7 +3486,7 @@ impl Model {
             ai::AuthMethod::Env => {
                 if ai::resolve_provider_key_live(&provider, store) == ai::KeyResolution::Missing {
                     self.ai_notice(format!(
-                        "{}: {} is not set — set it in your shell, or switch this provider to a stored key instead: select it, press ^E to edit, cycle Auth to stored, and save (an explicit conversion; the masked key prompt follows saving, and nothing changes until you confirm the edit)",
+                        "{}: {} is not set — set it in your shell, or switch this provider to a stored key instead: select it, open it with Enter, cycle Auth to stored, and save (an explicit conversion; the masked key prompt follows saving, and nothing changes until you confirm the edit)",
                         provider.name, provider.api_key_env
                     ));
                 }
@@ -4307,15 +4366,22 @@ impl Model {
         // nothing outside the dropdown): it tests
         // the ACTIVE provider through the same
         // two-press arm + disclosure as the dropdown
-        // path. Any other key disarms a pending arm,
-        // exactly as the dropdown's keys do — an arm
-        // never survives unrelated typing.
+        // path. Any other key disarms a pending arm
+        // — except scrolling, which the user may do
+        // precisely to read the disclosure — exactly
+        // as the dropdown's navigation keys do not
+        // disarm there.
         if ctrl && matches!(key.code, KeyCode::Char('t' | 'T')) {
             let idx = self.ai.active_provider;
             self.ai_test_connection(idx);
             return false;
         }
-        self.ai.test_arm = None;
+        if !matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+        ) {
+            self.ai.test_arm = None;
+        }
         match key.code {
             KeyCode::Char('p' | 'P') if ctrl => self.ai_toggle_dropdown(),
             KeyCode::Esc => {
@@ -4581,10 +4647,39 @@ impl Model {
         if !filter.is_empty() {
             header.push_str(&format!(" · filter: {filter}"));
         } else {
-            header.push_str(" · ^E edit · Del remove · ^T test");
+            header.push_str(" · Enter open · Del remove · ^T test");
         }
         let mut rows: Vec<(Option<usize>, Line<'static>)> =
             vec![(None, Line::from(Span::styled(header, muted)))];
+        // An armed operation shows ITSELF here
+        // (follow-up 3, manual feedback: the arm
+        // notice alone lands in the transcript
+        // behind the dropdown, so a two-press
+        // operation read as doing nothing). The
+        // removal arm and the connection-test arm
+        // are mutually exclusive.
+        let arm_style = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        if let Some(name) = &self.ai.remove_arm {
+            rows.push((
+                None,
+                Line::from(Span::styled(
+                    format!(" press Del again to remove {name} — this cannot be undone"),
+                    arm_style,
+                )),
+            ));
+        } else if let Some(name) = &self.ai.test_arm {
+            rows.push((
+                None,
+                Line::from(Span::styled(
+                    format!(
+                        " press Ctrl+T again to test {name} — it sends one minimal chat request, which can incur a provider charge"
+                    ),
+                    arm_style,
+                )),
+            ));
+        }
         let mut status_shown = false;
         for (item_idx, item) in items.iter().enumerate() {
             if matches!(item, DropItem::Model(_) | DropItem::CurrentModel) && !status_shown {
@@ -4614,6 +4709,7 @@ impl Model {
                     t
                 }
                 DropItem::AddProvider => " + add provider…".to_string(),
+                DropItem::ReplaceKey => format!(" replace key — {active_name}"),
                 DropItem::Model(i) => {
                     let mut t = String::new();
                     if let Some(m) = self.ai_models_ok().and_then(|list| list.get(*i)) {

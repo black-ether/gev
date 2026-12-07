@@ -4310,7 +4310,10 @@ fn a6g_switch_to_a_blocked_provider_lifts_its_block_and_a_send_resolves() {
     m.ai.models_cache
         .push(("Alpha".to_string(), Ok(Vec::new())));
     // The dropdown opens with the selection on
-    // the active row — Twin's. Enter selects it.
+    // the active row — Twin's. Enter selects it:
+    // under the follow-up-3 Enter rule a blocked
+    // provider's row still SELECTS (the lift),
+    // rather than opening its edit form.
     press_ctrl(&mut m, KeyCode::Char('p'));
     assert!(m.ai.dropdown.is_some());
     press(&mut m, KeyCode::Enter);
@@ -4642,7 +4645,8 @@ fn a6g_ops_home(tag: &str, ai_toml: &str) -> (ConfigHome, Model) {
 
 #[test]
 fn a6g_edit_form_changes_a_model_through_the_management_layer() {
-    // A6g step 4: Ctrl+E on a provider row opens
+    // A6g step 4, as reshaped by follow-up 3:
+    // Enter on the active provider's row opens
     // the form in edit mode; confirming a changed
     // model lands the edit in ai.toml through
     // manage (the span writer — the rest of the
@@ -4654,7 +4658,7 @@ fn a6g_edit_form_changes_a_model_through_the_management_layer() {
         "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
     );
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('e'));
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the edit form opened");
     // Field 3 (Model): Tab through, clear, retype.
     press(&mut m, KeyCode::Tab);
@@ -4692,13 +4696,17 @@ fn a6g_edit_form_rename_migrates_the_pick() {
         "a6g-rename",
         "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
     );
-    // Make Alpha the recorded pick first.
-    press_ctrl(&mut m, KeyCode::Char('p'));
-    press(&mut m, KeyCode::Enter);
-    press(&mut m, KeyCode::Esc);
+    // Make Alpha the recorded pick first. (Enter
+    // on the active row opens its edit form now —
+    // it no longer re-selects — so the pick is
+    // recorded directly, as fixture state; the
+    // rename migration under test is what reads
+    // it.)
+    m.state_ai.provider = Some("Alpha".to_string());
+    m.persist_state();
     assert_eq!(m.state_ai.provider.as_deref(), Some("Alpha"));
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('e'));
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());
     for _ in 0..5 {
         press(&mut m, KeyCode::Backspace);
@@ -4776,7 +4784,14 @@ fn a6g_remove_of_the_selected_provider_blocks_the_session() {
         "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n",
     );
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press(&mut m, KeyCode::Enter); // pick Alpha (already active)
+    // Record the pick of Alpha the way the Enter
+    // rule now allows: switch away to Beta and
+    // back (Enter on the active row opens its
+    // edit form instead of re-selecting it).
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter); // switch to Beta
+    press(&mut m, KeyCode::Up);
+    press(&mut m, KeyCode::Enter); // switch back to Alpha — the pick
     press(&mut m, KeyCode::Esc);
     assert_eq!(m.state_ai.provider.as_deref(), Some("Alpha"));
     press_ctrl(&mut m, KeyCode::Char('p'));
@@ -5220,7 +5235,7 @@ fn a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt(
     assert!(
         notices
             .iter()
-            .any(|n| n.contains("A6GC_UNSET_VAR_9F3 is not set") && n.contains("switch this provider to a stored key") && n.contains("^E to edit") && n.contains("cycle Auth to stored")),
+            .any(|n| n.contains("A6GC_UNSET_VAR_9F3 is not set") && n.contains("switch this provider to a stored key") && n.contains("open it with Enter") && n.contains("cycle Auth to stored")),
         "the conversion offer is made, pointing at the edit form: {notices:?}"
     );
     let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
@@ -5229,10 +5244,11 @@ fn a6gc_env_provider_with_a_missing_variable_is_offered_conversion_not_a_prompt(
         "nothing migrated silently: {text}"
     );
     // Take the offer, exactly as the notice
-    // describes: ^P to the switcher, ^E to edit,
-    // cycle Auth to stored, save.
+    // describes: ^P to the switcher, Enter to
+    // open the (active) provider, cycle Auth to
+    // stored, save.
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('e'));
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the edit form opened for the conversion");
     // Focus starts on Name: Tab past Base URL to
     // the Auth row, cycle Env → Stored (Left), Tab
@@ -5327,10 +5343,11 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
         m.ai.credential_form.is_none(),
         "the key is present: no prompt at open"
     );
-    // Replace: Ctrl+E, Tab from Name past Base URL,
-    // Auth and Model to the Replace-key row.
+    // Replace: Enter on the active row, Tab from
+    // Name past Base URL, Auth and Model to the
+    // Replace-key row.
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('e'));
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the edit form opened");
     for _ in 0..4 {
         press(&mut m, KeyCode::Tab);
@@ -5355,7 +5372,7 @@ fn a6gc_edit_form_replaces_and_deletes_the_stored_key() {
     // Delete: reopen the edit form, Tab to the
     // Delete-key row (one past Replace), arm, fire.
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('e'));
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());
     for _ in 0..5 {
         press(&mut m, KeyCode::Tab);
@@ -5625,7 +5642,7 @@ fn a6gc_edit_form_click_replace_and_delete_key_rows() {
     assert!(m.ai.credential_form.is_none(), "the key is present: no prompt");
     set_viewport(&mut m, 80, 24, 0);
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('e'));
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the edit form opened");
     let _ = draw_text(&mut m, 80, 24);
     let inner_x = m.ai.rect.expect("the panel was drawn").x;
@@ -5640,7 +5657,7 @@ fn a6gc_edit_form_click_replace_and_delete_key_rows() {
     // Delete: reopen the edit form, click the row
     // twice (arm, then confirm).
     press_ctrl(&mut m, KeyCode::Char('p'));
-    press_ctrl(&mut m, KeyCode::Char('e'));
+    press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());
     let _ = draw_text(&mut m, 80, 24);
     let row = form_row_of(&m, FormField::DeleteKey);
@@ -5690,6 +5707,227 @@ fn a6gc_panel_drag_over_dropdown_rows_selects_text_and_switches_nothing() {
         "the drag did not switch providers"
     );
     assert!(m.ai.credential_form.is_none(), "and no key prompt opened");
+    assert!(m.ai.dropdown.is_some(), "the switcher stayed open");
+}
+
+#[test]
+fn a6gc_enter_switches_an_inactive_provider_and_opens_the_active_one_for_edit() {
+    // Follow-up 3, manual feedback: edit belongs
+    // on Enter, not Ctrl+E. Enter on an INACTIVE
+    // provider row switches to it (no form); Enter
+    // on the now-ACTIVE row opens its edit form —
+    // Enter, Enter. Ctrl+E does nothing at all.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_ops_home(
+        "a6gc-enter-open",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('e'));
+    assert!(m.ai.form.is_none(), "Ctrl+E no longer opens anything");
+    assert!(m.ai.dropdown.is_some(), "and the switcher stayed open");
+    press(&mut m, KeyCode::Down); // Beta's row
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(
+        m.ai.providers[m.ai.active_provider].name, "Beta",
+        "Enter on the inactive row switched to it"
+    );
+    assert!(m.ai.form.is_none(), "a switch opens no form");
+    assert!(m.ai.dropdown.is_some(), "the switcher stayed open");
+    press(&mut m, KeyCode::Enter); // Beta again — now the active row
+    assert!(m.ai.form.is_some(), "Enter on the active row opened its edit form");
+    assert!(m.ai.dropdown.is_none());
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.form.is_none());
+}
+
+#[test]
+fn a6gc_dropdown_click_on_the_active_provider_opens_its_edit_form() {
+    // Mouse parity for the Enter rule: clicking
+    // the ACTIVE provider's row opens its edit
+    // form (the click dispatch shares
+    // ai_dropdown_enter).
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    let _ = draw_text(&mut m, 80, 24);
+    let row = dropdown_row_of(&m, DropItem::Provider(0));
+    let col = m.ai.rect.expect("the panel was drawn").x + 2;
+    panel_click(&mut m, col, row);
+    assert!(m.ai.form.is_some(), "the click opened the active provider's edit form");
+    assert!(m.ai.dropdown.is_none());
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_dropdown_replace_key_row_is_stored_only_and_the_new_key_resolves() {
+    // Follow-up 3 (Jojo: "there should be a
+    // replace key option"): the switcher carries
+    // a replace-key row for a Stored ACTIVE
+    // provider. Enter on it — and a click on it —
+    // opens the masked entry for that provider,
+    // and after storing, the NEW key is the one
+    // in the store.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("a6gc-replace-row");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(
+        &home.config_dir(),
+    )
+    .unwrap();
+    home.write_ai_toml(
+        "[[providers]]\nname = \"Vault\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"v/1\"\n\n[gevcard]\nstorage = \"file\"\n",
+    );
+    let envelope =
+        ai::CredentialEnvelope::new("http://127.0.0.1:9", "sk-before-replace-1").unwrap();
+    let setup = crate::manage::setup_credential(
+        &home.ai_toml_path(),
+        crate::ai_engine::gevcard::PlaintextConsent::Approved,
+        "vault-main",
+        &envelope,
+    )
+    .unwrap();
+    assert!(matches!(
+        setup,
+        crate::ai_engine::gevcard::SetupOutcome::Complete { .. }
+    ));
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    assert!(m.ai.credential_form.is_none(), "the key is present: no prompt");
+    set_viewport(&mut m, 80, 24, 0);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    assert!(
+        m.dropdown_items().contains(&DropItem::ReplaceKey),
+        "the Stored active provider offers the row: {:?}",
+        m.dropdown_items()
+    );
+    // Enter on the row (Provider, Add, Replace).
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.dropdown.is_none());
+    let form = m
+        .ai
+        .credential_form
+        .as_ref()
+        .expect("Enter on the row opened the masked entry");
+    assert_eq!(form.credential, "vault-main", "for the active provider");
+    for c in "sk-after-replace-2".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('y')); // plaintext consent prompt
+    assert!(m.ai.credential_form.is_none(), "the replace stored and closed");
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.get_credential("vault-main").unwrap().secret().as_str(),
+        "sk-after-replace-2",
+        "the new key is the one that resolves"
+    );
+    // Clicking the row does the same.
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    let _ = draw_text(&mut m, 80, 24);
+    let row = dropdown_row_of(&m, DropItem::ReplaceKey);
+    let col = m.ai.rect.expect("the panel was drawn").x + 2;
+    panel_click(&mut m, col, row);
+    assert!(
+        m.ai.credential_form.is_some(),
+        "clicking the row opened the masked entry"
+    );
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_dropdown_has_no_replace_key_row_for_a_keyless_active_provider() {
+    // The row is Stored-only: a None-auth active
+    // provider (and by the same check an Env one)
+    // offers nothing to replace.
+    let mut m = two_root_model();
+    open_ai(&mut m, "http://127.0.0.1:9");
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    assert!(
+        !m.dropdown_items().contains(&DropItem::ReplaceKey),
+        "no replace row for a keyless provider: {:?}",
+        m.dropdown_items()
+    );
+}
+
+#[test]
+fn a6gc_delete_arm_shows_in_the_dropdown_and_navigation_keeps_it() {
+    // Follow-up 3 (Jojo: "the Del key does
+    // nothing"): the arm used to live only in a
+    // transcript notice behind the dropdown, and
+    // any arrow key disarmed it. Now the dropdown
+    // itself shows the armed line, and navigating
+    // does not disarm — Del, wander, Del removes.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_ops_home(
+        "a6gc-del-arm",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down); // Beta's row
+    press(&mut m, KeyCode::Delete);
+    m.ai.last_visible = 10; // as a draw would have set it
+    let text: String = m
+        .ai_dropdown_lines(m.theme.ui())
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("press Del again to remove Beta — this cannot be undone"),
+        "the dropdown itself shows the arm: {text}"
+    );
+    // Wander and come back: the arm survives.
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Up);
+    let text: String = m
+        .ai_dropdown_lines(m.theme.ui())
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("press Del again to remove Beta"),
+        "navigation did not disarm: {text}"
+    );
+    press(&mut m, KeyCode::Delete);
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(!text.contains("\"Beta\""), "the second Del removed Beta: {text}");
+    assert!(text.contains("\"Alpha\""), "the other provider stands: {text}");
+}
+
+#[test]
+fn a6gc_delete_on_the_add_row_notices_and_removes_nothing() {
+    // Del with no provider under the selected row
+    // answers instead of silently doing nothing.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_ops_home(
+        "a6gc-del-add-row",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down); // the "+ add provider…" row
+    press(&mut m, KeyCode::Delete);
+    let notices = ai_notices(&m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("select a provider row to remove it")),
+        "the no-target Del is answered: {notices:?}"
+    );
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(text.contains("\"Alpha\""), "nothing was removed: {text}");
+    assert_eq!(m.ai.providers.len(), 1);
     assert!(m.ai.dropdown.is_some(), "the switcher stayed open");
 }
 
@@ -5884,7 +6122,7 @@ fn a6gc_env_missing_key_notice_offers_both_options() {
     let notices = ai_notices(&m);
     assert!(
         notices.iter().any(|n| n.contains(
-            "set A6GC_UNSET_VAR_9F3 in your shell, or switch this provider to a stored key (^E edit, cycle Auth to stored, save; the masked key prompt follows)"
+            "set A6GC_UNSET_VAR_9F3 in your shell, or switch this provider to a stored key (open it with Enter, cycle Auth to stored, save; the masked key prompt follows)"
         )),
         "the one notice offers both options, conversion first-class: {notices:?}"
     );
