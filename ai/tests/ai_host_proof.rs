@@ -58,7 +58,6 @@
 
 use gev_ai::client::{
     AiProviders, AuthMethod, ChatMessage, CredentialEnvelope, KeyResolution, Provider,
-    SelectionBlock,
 };
 use gev_ai::gevcard::{installed_store, PlaintextConsent, SetupOutcome, SetupRefusal};
 use gev_ai::persist::TransactOpts;
@@ -66,7 +65,7 @@ use gev_ai::manage::{
     AddDefinition, CredentialDeleteOutcome, EditDefinition, ProviderEdit, RemoveDefinition,
     SelectOutcome, SelectionHalf,
 };
-use gev_ai::aistate::{self, AddedProvider, AiSlice, AiStateOp};
+use gev_ai::aistate::{self, AiSlice, AiStateOp};
 use gev_ai::retrieval::HostDocument;
 use gev_ai::session::{Outcome, Refusal, SendOutcome, Session};
 use std::io::{Read, Write};
@@ -404,52 +403,35 @@ impl Drop for EnvGuard {
 
 // ---- The second host ---------------------------------
 
-fn provider_from_added(added: &AddedProvider) -> Provider {
-    Provider {
-        name: added.name.clone(),
-        base_url: added.base_url.clone(),
-        model: added.model.clone(),
-        api_key_env: added.api_key_env.clone(),
-        auth: added.auth,
-        credential: added.credential.clone(),
-    }
-}
-
 /// The effective provider set, assembled exactly
-/// as a host assembles it: the file's set merged
-/// with the state fallbacks under the one merge
-/// implementation, with the removal blocks the
-/// state slice records threaded into resolution.
+/// as a host assembles it since A7e: the file's
+/// set built over the complete state snapshot
+/// through the engine's one assembly — fallbacks
+/// merged and the removal blocks the state slice
+/// records threaded in as part of the input, so
+/// neither can be omitted by a host that resolves
+/// for send. (Before A7e this host hand-wrote the
+/// fallback mapping, the merge and the block
+/// threading; the proof now exercises the same
+/// public path it exists to vouch for.)
 fn effective_set(ai: &std::path::Path, state_path: &std::path::Path) -> AiProviders {
     let slice = aistate::load_from_path(state_path);
     effective_set_with_slice(ai, &slice)
 }
 
 fn effective_set_with_slice(ai: &std::path::Path, slice: &AiSlice) -> AiProviders {
-    let fallbacks: Vec<Provider> = slice.providers.iter().map(provider_from_added).collect();
-    let mut merged = AiProviders::load_from(ai).merged_with_fallbacks(&fallbacks);
-    merged.selection_blocks = slice
-        .blocked
-        .iter()
-        .map(|b| SelectionBlock {
-            provider_name: b.name.clone(),
-            reason: b.reason.clone(),
-        })
-        .collect();
-    merged
+    AiProviders::load_from(ai).merged_with_state(slice)
 }
 
 /// Resolve the effective config from the persisted
 /// selection alone: the state pick and the
 /// per-provider model override the state slice
-/// remembers.
+/// remembers — the engine's resolve-for-use
+/// (A7e), whose semantics are exactly this host
+/// shape canonised.
 fn host_cfg(ai: &std::path::Path, state_path: &std::path::Path) -> gev_ai::client::AiConfig {
     let slice = aistate::load_from_path(state_path);
-    let merged = effective_set_with_slice(ai, &slice);
-    merged.resolve(
-        slice.provider.as_deref(),
-        slice.provider.as_deref().and_then(|p| slice.model_for(p)),
-    )
+    AiProviders::load_from(ai).resolve_for_use(&slice)
 }
 
 fn provider_named(set: &AiProviders, name: &str) -> Provider {

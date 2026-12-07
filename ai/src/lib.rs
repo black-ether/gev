@@ -127,6 +127,20 @@
 //! crate is strictly an internal library: it
 //! carries no binary and no user-facing command
 //! surface.
+//! A7e consolidates the provider-resolution
+//! assembly in `client`: the load → merge →
+//! thread-blocks → resolve recipe every host
+//! used to hand-write is one operation now —
+//! `AiProviders::merged_with_state` takes the
+//! complete `aistate::AiSlice` snapshot (fallback
+//! definitions and removal blocks alike, so the
+//! security-sensitive block threading cannot be
+//! omitted), with `AiProviders::resolve_for_use`
+//! as the thin form for hosts that need only the
+//! resolved config. The merge primitive it is
+//! built over is crate-private, and the two
+//! state→engine mappings are the `From`
+//! conversions in `aistate`.
 
 pub mod ailog;
 pub mod aistate;

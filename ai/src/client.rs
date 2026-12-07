@@ -471,11 +471,16 @@ pub struct AiProviders {
     /// the name stays un-sendable until an
     /// explicit selection. The parser never
     /// produces these (they are not file facts);
-    /// the host threads them in from the state
-    /// file's `[[ai_blocked]]` records after the
-    /// merge, and [`AiProviders::resolve`] enforces
-    /// them through the same blocked stand-in as
-    /// an auth rejection.
+    /// they enter a set through
+    /// [`AiProviders::merged_with_state`], which
+    /// threads them from the state snapshot as
+    /// part of the one assembly (A7e) — the field
+    /// stays public for the crate's own tests and
+    /// for set inspection, but assigning it by
+    /// hand is no longer any host's assembly path,
+    /// and [`AiProviders::resolve`] enforces what
+    /// it holds through the same blocked stand-in
+    /// as an auth rejection.
     pub selection_blocks: Vec<SelectionBlock>,
 }
 
@@ -751,7 +756,18 @@ impl AiProviders {
     /// (A6b). The set's shared layers (the selector,
     /// the system prompt, the log dir, the context
     /// policy) carry across untouched.
-    pub fn merged_with_fallbacks(&self, fallbacks: &[Provider]) -> AiProviders {
+    ///
+    /// Crate-private since A7e: this is the merge
+    /// primitive the snapshot builder
+    /// ([`AiProviders::merged_with_state`]) is
+    /// implemented over, and the management layer's
+    /// list-only effective-list assembly. It threads
+    /// NO selection blocks — a set built with it
+    /// alone is not the send-path assembly, and
+    /// hosts outside this crate cannot reach it:
+    /// the only way in is the snapshot builder,
+    /// where block threading is not optional.
+    pub(crate) fn merged_with_fallbacks(&self, fallbacks: &[Provider]) -> AiProviders {
         let mut merged = self.clone();
         for added in fallbacks {
             if merged.list.iter().any(|p| p.name == added.name) {
@@ -762,7 +778,79 @@ impl AiProviders {
         merged
     }
 
-    /// Resolve the effective config. The explicit
+    /// Assemble the effective provider set from the
+    /// complete AI-state snapshot (A7e): the file's
+    /// set merged with the snapshot's fallback
+    /// definitions, with the snapshot's removal
+    /// blocks threaded in as this set's
+    /// `selection_blocks`. This is the ONE assembly
+    /// every host resolves a send through — before
+    /// it, each host hand-wrote the fallback mapping,
+    /// the merge and the block threading, and the
+    /// block step was the one a host could silently
+    /// omit (the promoted-twin protection depended
+    /// on every caller remembering it). Taking the
+    /// whole snapshot makes the blocks
+    /// un-omittable: they are part of the input
+    /// type, not a step in a recipe.
+    ///
+    /// The snapshot is the caller's to keep fresh:
+    /// the builder reads the slice it is handed and
+    /// nothing else (see the A7e freshness finding
+    /// in A7E-RECOVERY.md — a host that holds a
+    /// slice across another process's management
+    /// writes holds those writes' blocks neither).
+    pub fn merged_with_state(&self, slice: &crate::aistate::AiSlice) -> AiProviders {
+        let fallbacks: Vec<Provider> = slice.providers.iter().map(Provider::from).collect();
+        let mut merged = self.merged_with_fallbacks(&fallbacks);
+        merged.selection_blocks = slice
+            .blocked
+            .iter()
+            .map(SelectionBlock::from)
+            .collect();
+        merged
+    }
+
+    /// Resolve the effective config for use (A7e):
+    /// the thin form over [`AiProviders::merged_with_state`]
+    /// for hosts that need only the config. The
+    /// selection is the snapshot's remembered pick
+    /// (the config's own `provider` selector stands
+    /// behind it, per `resolve`'s walk), and the
+    /// model override is the snapshot's remembered
+    /// override for that pick — the established
+    /// host-shape semantics (A6h), canonised.
+    ///
+    /// A host that applies its own per-provider
+    /// override at a second step instead (the
+    /// editor's panel: `resolve(pick, None)` at
+    /// re-resolve, then `config_for` with the
+    /// displayed provider's override) uses the
+    /// builder and `resolve` directly — that
+    /// difference is deliberate and named, not a
+    /// divergence this operation papers over.
+    pub fn resolve_for_use(&self, slice: &crate::aistate::AiSlice) -> AiConfig {
+        self.merged_with_state(slice).resolve(
+            slice.provider.as_deref(),
+            slice.provider.as_deref().and_then(|p| slice.model_for(p)),
+        )
+    }
+
+    /// Resolve the effective config over THIS set.
+    /// A host resolving against persisted state
+    /// belongs on [`AiProviders::resolve_for_use`]
+    /// (or the [`AiProviders::merged_with_state`]
+    /// builder when it also needs the set): those
+    /// are the paths where the state's fallback
+    /// definitions and removal blocks are part of
+    /// the input. Resolving a set assembled without
+    /// them — a bare parse — resolves the file's
+    /// facts alone, which is the documented
+    /// config-only behaviour
+    /// (`AiConfig::from_toml_str`), never a
+    /// substitute for the state-aware path.
+    ///
+    /// The explicit
     /// selections are walked in resolution order —
     /// `active` (the state pick) first, then the
     /// config's `provider` selector — and the first

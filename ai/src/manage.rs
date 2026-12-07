@@ -368,16 +368,13 @@ pub enum SelectionHalf {
 
 // ---- Shared helpers ----
 
-/// The same definition in the engine's shape.
+/// The same definition in the engine's shape:
+/// the A7e conversion on the state type itself
+/// (`From<&AddedProvider> for Provider`, in
+/// `aistate`), kept under this name for the
+/// management layer's many call sites.
 fn provider_from_added(p: &AddedProvider) -> Provider {
-    Provider {
-        name: p.name.clone(),
-        base_url: p.base_url.clone(),
-        model: p.model.clone(),
-        api_key_env: p.api_key_env.clone(),
-        auth: p.auth,
-        credential: p.credential.clone(),
-    }
+    Provider::from(p)
 }
 
 /// The same definition in the state file's
@@ -5065,8 +5062,15 @@ mod tests {
 
     /// Assemble the send path exactly as a host
     /// does (the panel's open): load the file,
-    /// merge the state fallbacks, thread the
-    /// recorded blocks in, resolve.
+    /// build the effective set from the complete
+    /// state snapshot through the one assembly
+    /// (A7e — fallbacks merged, recorded blocks
+    /// threaded, neither omittable), resolve. The
+    /// pick is the argument, as in the panel's
+    /// re-resolve, so the snapshot contributes its
+    /// definitions and blocks while the selection
+    /// under test stays explicit; the override is
+    /// `None` at this step, the panel's shape.
     fn send_path_cfg(
         ai: &Path,
         state_path: &Path,
@@ -5074,19 +5078,7 @@ mod tests {
     ) -> crate::client::AiConfig {
         let state = load_state(state_path);
         let parsed = AiProviders::load_from(ai);
-        let fallbacks: Vec<Provider> =
-            state.ai.providers.iter().map(provider_from_added).collect();
-        let mut merged = parsed.merged_with_fallbacks(&fallbacks);
-        merged.selection_blocks = state
-            .ai
-            .blocked
-            .iter()
-            .map(|b| client::SelectionBlock {
-                provider_name: b.name.clone(),
-                reason: b.reason.clone(),
-            })
-            .collect();
-        merged.resolve(pick, None)
+        parsed.merged_with_state(&state.ai).resolve(pick, None)
     }
 
     #[test]

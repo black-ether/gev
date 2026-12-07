@@ -30,7 +30,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::client::{interpret_auth, AuthMethod};
+use crate::client::{interpret_auth, AuthMethod, Provider, SelectionBlock};
 use crate::persist::TransactOpts;
 use crate::statefile::{self, OpApply, ParsedFile, StateContents};
 
@@ -91,6 +91,39 @@ impl PartialEq for AddedProvider {
 }
 
 impl Eq for AddedProvider {}
+
+/// The engine's provider definition for a
+/// state-held fallback: the one conversion every
+/// host used to hand-write (six fields, verbatim)
+/// before the A7e assembly consolidation. The
+/// preserved unknowns are NOT carried — they are
+/// preservation cargo for the state file, never
+/// part of a definition the engine resolves.
+impl From<&AddedProvider> for Provider {
+    fn from(added: &AddedProvider) -> Provider {
+        Provider {
+            name: added.name.clone(),
+            base_url: added.base_url.clone(),
+            model: added.model.clone(),
+            api_key_env: added.api_key_env.clone(),
+            auth: added.auth,
+            credential: added.credential.clone(),
+        }
+    }
+}
+
+/// The engine's selection block for a state-held
+/// block record: the second hand-written mapping
+/// the A7e consolidation retires. Name and reason,
+/// verbatim.
+impl From<&BlockedSelection> for SelectionBlock {
+    fn from(blocked: &BlockedSelection) -> SelectionBlock {
+        SelectionBlock {
+            provider_name: blocked.name.clone(),
+            reason: blocked.reason.clone(),
+        }
+    }
+}
 
 /// A provider name under a selection block
 /// (A6f-3, carried requirement 4): a removal
