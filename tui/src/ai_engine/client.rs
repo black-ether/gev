@@ -471,6 +471,62 @@ impl Default for AiProviders {
     }
 }
 
+/// Interpret one `[[providers]]` entry exactly as
+/// the parser does: `None` when the entry is
+/// unusable (no usable name or endpoint — silently
+/// skipped everywhere), `Some(Err)` when its
+/// explicit authentication shape is invalid (A6d:
+/// rejected, never derived around), `Some(Ok)`
+/// with the interpreted provider otherwise. The
+/// one interpretation both the effective parse
+/// ([`AiProviders::from_toml_str`], which dedups
+/// over it) and the un-deduped definitions view
+/// ([`AiProviders::all_definitions_from_toml_str`])
+/// share, so the two can never disagree about what
+/// an entry says.
+fn interpret_provider_entry(entry: &ProviderFile) -> Option<Result<Provider, AuthRejection>> {
+    let (name, base_url) = (
+        entry.name.as_deref().map(str::trim).filter(|s| !s.is_empty())?,
+        entry
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?,
+    );
+    let api_key_env = entry
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let (auth, credential) = match interpret_auth(
+        entry.auth.as_deref(),
+        &api_key_env,
+        entry.credential.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            return Some(Err(AuthRejection {
+                name: name.to_string(),
+                reason,
+            }));
+        }
+    };
+    Some(Ok(Provider {
+        name: name.to_string(),
+        base_url: base_url.trim_end_matches('/').to_string(),
+        model: entry
+            .model
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
+        api_key_env,
+        auth,
+        credential,
+    }))
+}
+
 impl AiProviders {
     /// Parse config text. The v1 flat fields, when any
     /// is present, synthesise the FIRST provider (named
@@ -569,65 +625,76 @@ impl AiProviders {
             }
         }
         for entry in file.providers.unwrap_or_default() {
-            let (Some(name), Some(base_url)) = (
-                entry.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                entry
-                    .base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ) else {
+            let Some(interpreted) = interpret_provider_entry(&entry) else {
                 continue;
             };
-            if out.list.iter().any(|p| p.name == name) {
-                continue;
-            }
-            let api_key_env = entry
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_string();
-            // An explicitly invalid authentication
-            // shape rejects the entry (A6d): it never
-            // enters the list under a derived method,
-            // and the rejection is recorded for the
-            // host to surface.
-            let (auth, credential) = match interpret_auth(
-                entry.auth.as_deref(),
-                &api_key_env,
-                entry.credential.as_deref(),
-            ) {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    out.auth_errors.push(format!(
-                        "provider \"{name}\": {reason} — the entry was ignored"
-                    ));
-                    out.auth_rejections.push(AuthRejection {
-                        name: name.to_string(),
-                        reason,
-                    });
-                    continue;
+            match interpreted {
+                Ok(provider) => {
+                    // First wins: a later entry
+                    // naming a listed provider is a
+                    // shadowed definition — it never
+                    // enters the effective list (it
+                    // stays visible through
+                    // `all_definitions_from_toml_str`).
+                    if out.list.iter().any(|p| p.name == provider.name) {
+                        continue;
+                    }
+                    out.list.push(provider);
                 }
-            };
-            out.list.push(Provider {
-                name: name.to_string(),
-                base_url: base_url.trim_end_matches('/').to_string(),
-                model: entry
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string(),
-                api_key_env,
-                auth,
-                credential,
-            });
+                Err(rejection) => {
+                    // An explicitly invalid
+                    // authentication shape rejects
+                    // the entry (A6d): it never
+                    // enters the list under a derived
+                    // method, and the rejection is
+                    // recorded for the host to
+                    // surface. A shadowed entry's
+                    // rejection is not recorded —
+                    // the standing definition owns
+                    // the name (the pre-extraction
+                    // order: dedup before recording).
+                    if out.list.iter().any(|p| p.name == rejection.name) {
+                        continue;
+                    }
+                    out.auth_errors.push(format!(
+                        "provider \"{}\": {} — the entry was ignored",
+                        rejection.name, rejection.reason
+                    ));
+                    out.auth_rejections.push(rejection);
+                }
+            }
         }
         if out.list.is_empty() {
             out.list.push(Provider::default_openrouter());
         }
         out
+    }
+
+    /// Every usable `[[providers]]` definition in
+    /// the text, in file order, WITHOUT the
+    /// first-wins dedup [`AiProviders::from_toml_str`]
+    /// applies: shadowed definitions (a later entry
+    /// naming an already-listed provider) are
+    /// included, interpreted by the same code, so a
+    /// scan that must not miss a definition — the
+    /// management layer's credential-reference scan
+    /// before a deletion (A6g follow-up) — sees
+    /// what a promotion would surface. Unusable
+    /// entries and auth-rejected entries are
+    /// excluded (a rejected entry can use nothing).
+    /// The v1 flat provider is NOT part of this
+    /// view: it is synthesised only by
+    /// `from_toml_str`, whose list is where a scan
+    /// finds it.
+    pub fn all_definitions_from_toml_str(text: &str) -> Vec<Provider> {
+        let Ok(file) = toml::from_str::<AiFile>(text) else {
+            return Vec::new();
+        };
+        file.providers
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|entry| interpret_provider_entry(entry).and_then(|r| r.ok()))
+            .collect()
     }
 
     /// Load the provider set from the `ai.toml` at
@@ -3258,6 +3325,49 @@ name = "NoEndpoint"
         assert_eq!(p.list[1].model, "", "an absent model stays unchosen");
         assert_eq!(p.list[1].api_key_env, "", "an absent key env is keyless");
         assert_eq!(p.preferred.as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn all_definitions_includes_shadowed_entries_and_shares_the_interpretation() {
+        // The un-deduped view (A6g follow-up): the
+        // shadowed twin is present with its own
+        // fields, interpreted by the same code as
+        // the effective parse — while the effective
+        // list keeps first-wins, and unusable or
+        // auth-rejected entries are excluded from
+        // both.
+        let text = r#"
+[[providers]]
+name = "First"
+base_url = "https://one.example/v1"
+auth = "stored"
+credential = "cred-a"
+
+[[providers]]
+name = "First"
+base_url = "https://dupe.example/v1"
+auth = "stored"
+credential = "cred-b"
+
+[[providers]]
+name = "Rejected"
+base_url = "https://bad.example/v1"
+auth = "stored"
+
+[[providers]]
+name = "NoEndpoint"
+auth = "stored"
+credential = "cred-c"
+"#;
+        let effective = AiProviders::from_toml_str(text);
+        assert_eq!(effective.list.len(), 1, "{:?}", effective.list);
+        assert_eq!(effective.list[0].credential, "cred-a");
+        let all = AiProviders::all_definitions_from_toml_str(text);
+        assert_eq!(all.len(), 2, "the twin survives in the view: {all:?}");
+        assert_eq!(all[0].credential, "cred-a");
+        assert_eq!(all[1].name, "First");
+        assert_eq!(all[1].base_url, "https://dupe.example/v1");
+        assert_eq!(all[1].credential, "cred-b");
     }
 
     #[test]

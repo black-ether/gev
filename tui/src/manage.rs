@@ -1080,19 +1080,29 @@ pub fn setup_credential(
 /// policy-selected store, under the management
 /// lock (A6g step 3, carried requirement 3). The
 /// reference check runs INSIDE the lock, over
-/// both homes' current definitions: a credential
-/// another provider (besides
-/// `requesting_provider`) still references is
-/// never deleted under it — the concurrent-
-/// deletion protocol the A6 plan records
-/// (a removal reports a credential orphaned or
-/// still-referenced; it is this explicit
-/// operation, and only it, that deletes). The
-/// requester's own reference does not block the
-/// deletion: removing the credential one's own
-/// provider uses is the operation's purpose, and
-/// its consequence (that provider then has no
-/// key) is the caller's to surface.
+/// both homes' current definitions — including
+/// SHADOWED definitions (a later `[[providers]]`
+/// entry the parser's first-wins dedup keeps out
+/// of the effective list, and state fallbacks a
+/// file provider shadows): deleting a credential
+/// any of them references would leave it dangling
+/// the moment it is promoted, so a shadowed
+/// reference protects the credential exactly
+/// like a live one (A6g follow-up: the scan reads
+/// the file's un-deduped definitions view as well
+/// as the effective list). A credential another
+/// provider (besides `requesting_provider`)
+/// still references is never deleted under it —
+/// the concurrent-deletion protocol the A6 plan
+/// records (a removal reports a credential
+/// orphaned or still-referenced; it is this
+/// explicit operation, and only it, that
+/// deletes). The requester's own reference does
+/// not block the deletion: removing the
+/// credential one's own provider uses is the
+/// operation's purpose, and its consequence
+/// (that provider then has no key) is the
+/// caller's to surface.
 pub fn delete_stored_credential(
     ai_path: &Path,
     state_path: &Path,
@@ -1101,12 +1111,15 @@ pub fn delete_stored_credential(
 ) -> Result<CredentialDeleteOutcome, ManageFailure> {
     let _lock = acquire_management_lock(ai_path)?;
     let file = AiProviders::load_from(ai_path);
+    let file_text = std::fs::read_to_string(ai_path).unwrap_or_default();
+    let all_definitions = AiProviders::all_definitions_from_toml_str(&file_text);
     let state = state::load_from_path(state_path);
     let mut by: Vec<String> = Vec::new();
-    for p in &file.list {
+    for p in file.list.iter().chain(all_definitions.iter()) {
         if p.auth == AuthMethod::Stored
             && p.credential == credential
             && p.name != requesting_provider
+            && !by.contains(&p.name)
         {
             by.push(p.name.clone());
         }
@@ -5296,18 +5309,21 @@ mod tests {
     }
 
     /// The file credential store refuses a
-    /// group/other-writable directory (its
-    /// posture rule); model a compliant fixture
-    /// directory explicitly, as the gevcard
-    /// fixtures do (an inherited umask of 0002
-    /// would otherwise leave the dir 0775).
+    /// directory whose descriptor it cannot
+    /// approve (its posture rule); put the
+    /// fixture directory under the controlled
+    /// descriptor on every platform, through the
+    /// E4 test-support mechanism (0755 on Unix;
+    /// the controlled ACL on Windows, where a
+    /// directory created under %TEMP% inherits
+    /// ACEs the rule rightly refuses — the E1
+    /// finding). Production enforcement is
+    /// untouched: the fixture earns approval on
+    /// the descriptor's merits.
     fn a6g_store_dir(tag: &str) -> PathBuf {
         let dir = test_dir(tag);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::ai_engine::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+            .unwrap();
         dir
     }
 
@@ -5391,7 +5407,7 @@ mod tests {
         // clear, the store's own outcome classes
         // are reported as they come.
         use crate::ai_engine::client::StoreDeleteOutcome;
-        use crate::ai_engine::gevcard::PlaintextConsent;
+        use crate::ai_engine::gevcard::{PlaintextConsent, SetupOutcome};
         let dir = a6g_store_dir("delete-credential");
         let ai = write(
             &dir,
@@ -5400,7 +5416,12 @@ mod tests {
         );
         let state_path = write(&dir, "state.toml", "");
         let envelope = a6g_envelope();
-        setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope).unwrap();
+        let setup = setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope)
+            .unwrap();
+        assert!(
+            matches!(setup, SetupOutcome::Complete { .. }),
+            "the fixture setup completes, not merely returns: {setup:?}"
+        );
         // P2 still references it: refused, named.
         let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
         assert!(
@@ -5427,7 +5448,12 @@ mod tests {
             "[[providers]]\nname = \"P1\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[gevcard]\nstorage = \"file\"\n",
         );
         let state_path = write(&dir, "state.toml", "");
-        setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope).unwrap();
+        let setup = setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope)
+            .unwrap();
+        assert!(
+            matches!(setup, SetupOutcome::Complete { .. }),
+            "the fixture setup completes, not merely returns: {setup:?}"
+        );
         let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
         assert!(
             matches!(
@@ -5456,6 +5482,88 @@ mod tests {
         assert!(
             matches!(outcome, CredentialDeleteOutcome::NoStoreInstalled),
             "{outcome:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a6g_delete_stored_credential_shadowed_definitions_still_protect() {
+        // Jojo's A6g acceptance condition: the
+        // reference scan runs over both homes'
+        // RAW definition lists, so a credential
+        // referenced only by a SHADOWED definition
+        // is protected exactly like a live one —
+        // deleting it would leave the shadowed
+        // definition dangling the moment it is
+        // promoted. Two shadow shapes: a state
+        // fallback shadowed by a same-named file
+        // provider, and a second same-named file
+        // entry shadowed by the first.
+        use crate::ai_engine::gevcard::{PlaintextConsent, SetupOutcome};
+        let envelope = a6g_envelope();
+
+        // Shape 1: the state's P2 (stored,
+        // cred-x) is shadowed by the file's P2
+        // (env auth, no credential). The
+        // requester is the file's P1.
+        let dir = a6g_store_dir("delete-credential-shadow-state");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"P1\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[[providers]]\nname = \"P2\"\nbase_url = \"https://api.example/v1\"\napi_key_env = \"SOME_KEY\"\nmodel = \"m\"\n\n[gevcard]\nstorage = \"file\"\n",
+        );
+        let state_path = write(
+            &dir,
+            "state.toml",
+            "[[ai_providers]]\nname = \"P2\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n",
+        );
+        let setup = setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope)
+            .unwrap();
+        assert!(
+            matches!(setup, SetupOutcome::Complete { .. }),
+            "the fixture setup completes: {setup:?}"
+        );
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
+        assert!(
+            matches!(&outcome, CredentialDeleteOutcome::StillReferenced { by } if by == &vec!["P2".to_string()]),
+            "the shadowed state fallback protects the credential: {outcome:?}"
+        );
+        let store = crate::ai_engine::gevcard::installed_store(&ai)
+            .unwrap()
+            .expect("the store is installed");
+        assert!(
+            store.get_credential("cred-x").is_ok(),
+            "the credential survives the refused deletion"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Shape 2: the file's second P2 entry
+        // (stored, cred-x) is shadowed by its
+        // first P2 entry (env auth).
+        let dir = a6g_store_dir("delete-credential-shadow-file");
+        let ai = write(
+            &dir,
+            "ai.toml",
+            "[[providers]]\nname = \"P1\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[[providers]]\nname = \"P2\"\nbase_url = \"https://api.example/v1\"\napi_key_env = \"SOME_KEY\"\nmodel = \"m\"\n\n[[providers]]\nname = \"P2\"\nbase_url = \"https://api.example/v1\"\nauth = \"stored\"\ncredential = \"cred-x\"\nmodel = \"m\"\n\n[gevcard]\nstorage = \"file\"\n",
+        );
+        let state_path = write(&dir, "state.toml", "");
+        let setup = setup_credential(&ai, PlaintextConsent::Approved, "cred-x", &envelope)
+            .unwrap();
+        assert!(
+            matches!(setup, SetupOutcome::Complete { .. }),
+            "the fixture setup completes: {setup:?}"
+        );
+        let outcome = delete_stored_credential(&ai, &state_path, "cred-x", "P1").unwrap();
+        assert!(
+            matches!(&outcome, CredentialDeleteOutcome::StillReferenced { by } if by == &vec!["P2".to_string()]),
+            "the shadowed file twin protects the credential: {outcome:?}"
+        );
+        let store = crate::ai_engine::gevcard::installed_store(&ai)
+            .unwrap()
+            .expect("the store is installed");
+        assert!(
+            store.get_credential("cred-x").is_ok(),
+            "the credential survives the refused deletion"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
