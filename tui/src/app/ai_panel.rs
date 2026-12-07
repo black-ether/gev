@@ -2331,18 +2331,12 @@ impl Model {
             KeyCode::Enter => match current {
                 Some(FormField::ReplaceKey) => self.ai_form_replace_key(),
                 Some(FormField::DeleteKey) => self.ai_form_delete_key(),
-                Some(FormField::Model) => {
-                    let last = self
-                        .ai
-                        .form
-                        .as_ref()
-                        .is_some_and(|f| f.field + 1 == f.visible_fields().len());
-                    if last {
-                        self.ai_form_confirm();
-                    } else {
-                        self.ai_form_step(1);
-                    }
-                }
+                // Enter on Model confirms, as it
+                // always has — in a Stored edit the
+                // key rows sit AFTER Model and are
+                // reached with Tab, never by
+                // Enter-ing through them.
+                Some(FormField::Model) => self.ai_form_confirm(),
                 _ => self.ai_form_step(1),
             },
             KeyCode::Backspace => self.ai_form_delete(-1),
