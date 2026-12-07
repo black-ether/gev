@@ -21,6 +21,16 @@ transcript. Config files live in `%USERPROFILE%\.config\gev\`
 - Quit gev. Rename your existing config directory aside:
   `%USERPROFILE%\.config\gev` → `gev-old` (this also sets aside the old
   OpenRouter entry that carried `credential = "moyu-main"`).
+- **Also clear the OS credential store** — renaming the folder is NOT
+  a clean slate on its own. If the storage backend in force was the
+  keyring, the stored keys live in Windows Credential Manager (service
+  `gevcard`, username = the credential id), not in the folder. Open
+  Control Panel → Credential Manager → Windows Credentials and delete
+  every `gevcard` entry there. (The file backend needs nothing extra:
+  `gevcard.toml` renames aside with the folder.) This matters because
+  a re-added provider's generated id (e.g. `openrouter-main`) could
+  otherwise silently resolve the OLD key — and the automatic key
+  prompt in steps 1–2 would never appear, corrupting the acceptance.
 - Open a NEW PowerShell window. Set no environment variables.
 - Start gev on a source file. Press `a`.
 - **Expect:** the ask panel opens on the built-in OpenRouter provider

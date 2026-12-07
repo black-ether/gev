@@ -404,6 +404,17 @@ beyond removing the redundant shortcut:
   describes and asserts the new wording (^E to edit, cycle Auth to
   stored). `A6G-MANUAL-VERIFICATION.md` updated to match (dropdown
   header, the two key-row names, the pass-criteria wording).
+- Jojo also asked whether gev has a reset option to clean everything
+  up — it does not, and the manual's clean-config step was
+  incomplete: renaming the config dir aside does not touch keys held
+  by the keyring backend (Windows Credential Manager, service
+  `gevcard`, username = the credential id), so a re-added provider
+  whose generated id collides (e.g. `openrouter-main`) could silently
+  resolve the OLD key and the automatic prompt would never appear.
+  The manual's §0 now includes deleting the `gevcard` entries from
+  Windows Credential Manager (the file backend needs nothing extra —
+  `gevcard.toml` renames aside with the folder). Docs only; no code
+  change, and no reset feature was added or promised.
 - Verified first-hand (Linux): root 259/259; tui lib 747/747, bin
   7/7, integration 29/29 — counts unchanged, so expected Windows
   counts are unchanged (lib 744 / total 780). No real credential
