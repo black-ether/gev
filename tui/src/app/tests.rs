@@ -4920,15 +4920,17 @@ fn a6g_connection_test_discloses_then_reports_both_steps() {
 // ------------------------------------------------
 
 #[test]
-fn a6gc_add_form_stored_default_generates_the_id_and_prompts_for_the_key() {
-    // The ordinary setup: add a provider accepting
-    // the form's defaults (Auth = Stored). The
-    // definition lands with an internally generated
-    // credential id the user never typed or saw as
-    // a field, and the masked key entry opens
-    // immediately — no Ctrl+K, no TOML edit.
-    // Cancelling it leaves the provider configured
-    // but unauthenticated.
+fn a6gc_add_form_stored_default_stores_the_key_typed_on_the_same_page() {
+    // The ordinary setup (follow-up 5): add a
+    // provider accepting the form's defaults
+    // (Auth = Stored) and type the key INTO the
+    // form's own masked API-key row. ONE confirm
+    // creates the provider (internally generated
+    // credential id) and stores the key — the
+    // separate credential form never opens. The
+    // plaintext consent prompt arms inside this
+    // same form (this fixture's policy is the
+    // file backend).
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (home, mut m) = a6g_credential_home(
         "a6gc-add-stored",
@@ -4943,6 +4945,21 @@ fn a6gc_add_form_stored_default_generates_the_id_and_prompts_for_the_key() {
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
+    // Follow-up 5's field order, exactly:
+    // Name → Base URL → API key → Auth.
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = draw_text(&mut m, 80, 24);
+    let fields: Vec<FormField> = m.ai.form_hits.iter().map(|(_, f)| *f).collect();
+    assert_eq!(
+        fields,
+        vec![
+            FormField::Name,
+            FormField::BaseUrl,
+            FormField::ApiKey,
+            FormField::Auth
+        ],
+        "the custom add form's rows, in order"
+    );
     for c in "Vault".chars() {
         press(&mut m, KeyCode::Char(c));
     }
@@ -4950,21 +4967,39 @@ fn a6gc_add_form_stored_default_generates_the_id_and_prompts_for_the_key() {
     for c in "http://127.0.0.1:9/v1".chars() {
         press(&mut m, KeyCode::Char(c));
     }
+    press(&mut m, KeyCode::Tab);
+    // The API-key row: type the key. It renders
+    // masked — the raw key never reaches the
+    // screen buffer.
+    for c in "sk-same-page-1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    let lines = draw_text(&mut m, 80, 24);
+    assert!(
+        !lines.iter().any(|l| l.contains("sk-same-page-1")),
+        "the raw key is never rendered: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("••••")),
+        "the key row shows bullets: {lines:?}"
+    );
     // Auth row: leave the Stored default — Enter
-    // on it (the last row) confirms.
+    // on it (the last row) is the ONE confirm.
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
-    assert!(m.ai.form.is_none(), "the provider form closed on the add");
+    assert!(
+        m.ai.credential_form.is_none(),
+        "the separate credential form never opened"
+    );
+    // The provider was created, and the store is
+    // waiting on plaintext consent — armed inside
+    // the provider form itself.
     let form = m
         .ai
-        .credential_form
+        .form
         .as_ref()
-        .expect("the key entry opened automatically for the new stored provider");
-    assert_eq!(form.credential, "vault-main", "the generated internal id");
-    // (This fixture's ai.toml ends in [gevcard],
-    // so the append gate lands the definition in
-    // the state fallback home — the effective
-    // definition is what the flow produced.)
+        .expect("the provider form stays open for its in-form consent prompt");
+    assert!(form.consent_prompt, "the consent prompt armed in the same page");
     let added = m
         .ai
         .providers
@@ -4972,34 +5007,41 @@ fn a6gc_add_form_stored_default_generates_the_id_and_prompts_for_the_key() {
         .find(|p| p.name == "Vault")
         .expect("the new provider is in the working list");
     assert_eq!(added.auth, ai::AuthMethod::Stored, "the form's Stored default");
-    assert_eq!(added.credential, "vault-main");
+    assert_eq!(added.credential, "vault-main", "the generated internal id");
     let state_text =
         std::fs::read_to_string(home.config_dir().join("state.toml")).unwrap();
     assert!(
         state_text.contains("vault-main"),
         "the generated id persisted as a reference, never a key: {state_text}"
     );
-    // Cancel: configured but unauthenticated.
-    press(&mut m, KeyCode::Esc);
+    assert!(
+        !state_text.contains("sk-same-page-1"),
+        "the key itself is never written to a config file"
+    );
+    // Approve: the key stores, the form closes,
+    // and the flow lands in the model dropdown.
+    press(&mut m, KeyCode::Char('y'));
+    assert!(m.ai.form.is_none(), "the form closed on the store");
     assert!(m.ai.credential_form.is_none());
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    let envelope = store.get_credential("vault-main").expect("the key resolves");
+    assert_eq!(envelope.secret().as_str(), "sk-same-page-1");
+    assert_eq!(envelope.origin(), "http://127.0.0.1:9");
     let notices = ai_notices(&m);
     assert!(
         notices
             .iter()
-            .any(|n| n.contains("no key stored — it stays configured but unauthenticated")),
-        "the cancel is stated truthfully: {notices:?}"
+            .any(|n| n.contains("credential vault-main for Vault stored")),
+        "the store is announced: {notices:?}"
     );
-    assert!(
-        m.ai.providers.iter().any(|p| p.name == "Vault"),
-        "the provider stayed configured"
+    assert_eq!(
+        m.ai.dropdown.as_ref().map(|d| d.mode),
+        Some(crate::app::ai_panel::DropMode::Models),
+        "setup lands in the model dropdown after the store"
     );
-    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        store.get_credential("vault-main"),
-        Err(ai::CredentialError::Absent)
-    ));
+    press(&mut m, KeyCode::Esc);
 }
 
 #[test]
@@ -5028,14 +5070,19 @@ fn a6gc_add_form_generated_id_steps_past_an_existing_reference() {
     for c in "http://127.0.0.1:9/v1".chars() {
         press(&mut m, KeyCode::Char(c));
     }
+    // Follow-up 5's order: step over the (empty)
+    // API-key row to Auth, and confirm there. An
+    // empty key row creates the provider
+    // unauthenticated — no credential form, no
+    // error; the id is what this pin is about.
+    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
-    let form = m
-        .ai
-        .credential_form
-        .as_ref()
-        .expect("the key entry opened for the new provider");
-    assert_eq!(form.credential, "vault-main-2");
+    assert!(m.ai.form.is_none(), "the add confirmed");
+    assert!(
+        m.ai.credential_form.is_none(),
+        "no separate key entry opens in a setup flow (follow-up 5)"
+    );
     let added = m
         .ai
         .providers
@@ -5494,14 +5541,18 @@ fn a6gc_form_up_down_arrows_step_focus_like_tab() {
     press(&mut m, KeyCode::Down);
     assert_eq!(focus(&m), FormField::BaseUrl, "Down steps forward");
     press(&mut m, KeyCode::Down);
+    // Follow-up 5's order: the API-key row sits
+    // between Base URL and Auth.
+    assert_eq!(focus(&m), FormField::ApiKey);
+    press(&mut m, KeyCode::Down);
     assert_eq!(focus(&m), FormField::Auth);
     press(&mut m, KeyCode::Up);
-    assert_eq!(focus(&m), FormField::BaseUrl, "Up steps back");
+    assert_eq!(focus(&m), FormField::ApiKey, "Up steps back");
     // Parity with Tab/BackTab from the same row.
     press(&mut m, KeyCode::Tab);
     assert_eq!(focus(&m), FormField::Auth, "Tab == Down");
     press(&mut m, KeyCode::BackTab);
-    assert_eq!(focus(&m), FormField::BaseUrl, "BackTab == Up");
+    assert_eq!(focus(&m), FormField::ApiKey, "BackTab == Up");
     // The wrap is Tab's too: Down from the last
     // visible row (Auth, under Stored) lands back
     // on Name, and Up from Name wraps to Auth.
@@ -6239,30 +6290,31 @@ fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
     for c in url.chars() {
         press(&mut m, KeyCode::Char(c));
     }
+    // Follow-up 5: the key is typed into the
+    // form's own API-key row (the row after Base
+    // URL), and ONE confirm on Auth creates the
+    // provider and stores it — absence, not
+    // store-unavailable, is what a clean config
+    // under `auto` resolves.
     press(&mut m, KeyCode::Tab);
-    press(&mut m, KeyCode::Enter);
-    let form = m
-        .ai
-        .credential_form
-        .as_ref()
-        .expect("the key entry opened for the new provider — absence, not store-unavailable");
-    assert_eq!(form.credential, "vault-main");
     for c in "sk-auto-0001".chars() {
         press(&mut m, KeyCode::Char(c));
     }
+    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
+    assert!(
+        m.ai.credential_form.is_none(),
+        "the separate credential form never opens in a setup flow"
+    );
     // Under `auto` the first store chooses the
     // backend: the keyring needs no consent; the
     // plaintext file fallback arms the consent
-    // prompt first. Either way the store lands.
-    if m.ai
-        .credential_form
-        .as_ref()
-        .is_some_and(|f| f.consent_prompt)
-    {
+    // prompt first (inside the provider form).
+    // Either way the store lands.
+    if m.ai.form.as_ref().is_some_and(|f| f.consent_prompt) {
         press(&mut m, KeyCode::Char('y'));
     }
-    assert!(m.ai.credential_form.is_none(), "the key stored and the form closed");
+    assert!(m.ai.form.is_none(), "the key stored and the form closed");
     let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
     assert!(
         text.contains("backend = "),
@@ -6361,12 +6413,17 @@ fn a6gc_preset_menu_hides_a_setup_preset_by_name_and_by_url() {
 }
 
 #[test]
-fn a6gc_preset_pick_creates_the_provider_with_no_form_and_prompts_for_the_key() {
-    // The preset pick IS the setup: the provider
-    // is created through manage at once (preset
-    // name + endpoint, Stored, generated id), no
-    // form ever opens, and the flow lands in the
-    // masked key entry.
+fn a6gc_preset_pick_opens_a_setup_page_and_creates_nothing_before_confirm() {
+    // Follow-up 5 reshapes follow-up 4's preset
+    // pick: the pick opens a minimal SETUP PAGE
+    // (preset name as title; rows exactly
+    // [API key, Auth]) and creates NOTHING until
+    // the page confirms. Esc leaves no provider
+    // behind. The confirm creates the provider
+    // through manage (preset name + endpoint,
+    // Stored, generated id) and stores the key
+    // typed on the page — the separate credential
+    // form never opens.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (home, mut m) = a6g_credential_home(
         "a6gc-preset-pick",
@@ -6376,28 +6433,62 @@ fn a6gc_preset_pick_creates_the_provider_with_no_form_and_prompts_for_the_key() 
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Enter); // the OpenRouter preset row
-    assert!(m.ai.form.is_none(), "no form ever opened for a preset pick");
+    assert!(m.ai.form.is_some(), "the preset setup page opened");
+    assert!(
+        !m.ai.providers.iter().any(|p| p.name == "OpenRouter"),
+        "nothing is created before the page confirms"
+    );
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = draw_text(&mut m, 80, 24);
+    let fields: Vec<FormField> = m.ai.form_hits.iter().map(|(_, f)| *f).collect();
+    assert_eq!(
+        fields,
+        vec![FormField::ApiKey, FormField::Auth],
+        "the setup page is the key row and Auth only"
+    );
+    // Esc cancels the whole setup: no provider.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.form.is_none());
+    assert!(
+        !m.ai.providers.iter().any(|p| p.name == "OpenRouter"),
+        "Esc left no provider behind"
+    );
+    // Pick it again and complete the page this
+    // time: type the key (the key row is focused
+    // first), step to Auth, confirm.
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_some(), "the setup page reopened");
+    for c in "sk-preset-page-1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter); // key row → Auth
+    press(&mut m, KeyCode::Enter); // Auth confirms
+    assert!(
+        m.ai.credential_form.is_none(),
+        "the separate credential form never opened"
+    );
+    // The file-backend policy arms the consent
+    // prompt inside the setup page; the provider
+    // is already created at that point (the
+    // create-then-store order).
     let form = m
         .ai
-        .credential_form
+        .form
         .as_ref()
-        .expect("the preset pick landed in the masked key entry");
-    assert_eq!(form.credential, "openrouter-main", "the generated internal id");
+        .expect("the setup page stays open for its consent prompt");
+    assert!(form.consent_prompt, "consent armed in the setup page");
     let added = m
         .ai
         .providers
         .iter()
         .find(|p| p.name == "OpenRouter")
-        .expect("the preset provider was created");
+        .expect("the preset provider was created at confirm");
     assert_eq!(added.base_url, "https://openrouter.ai/api/v1");
     assert_eq!(added.auth, ai::AuthMethod::Stored);
-    assert_eq!(added.credential, "openrouter-main");
-    // The fixture's ai.toml ends in a [gevcard]
-    // table, so the append gate declines and
-    // manage persists the definition in
-    // state.toml instead — the notice says so,
-    // exactly as the form adds against this
-    // fixture shape do.
+    assert_eq!(added.credential, "openrouter-main", "the generated internal id");
     let notices = ai_notices(&m);
     assert!(
         notices
@@ -6411,13 +6502,181 @@ fn a6gc_preset_pick_creates_the_provider_with_no_form_and_prompts_for_the_key() 
         state_text.contains("credential = \"openrouter-main\""),
         "the definition persisted through manage: {state_text}"
     );
-    // Cancel leaves it configured but
-    // unauthenticated, as the add flow does.
-    press(&mut m, KeyCode::Esc);
+    press(&mut m, KeyCode::Char('y'));
+    assert!(m.ai.form.is_none(), "the page closed on the store");
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    let envelope = store
+        .get_credential("openrouter-main")
+        .expect("the key stored from the setup page resolves");
+    assert_eq!(envelope.secret().as_str(), "sk-preset-page-1");
+    assert_eq!(envelope.origin(), "https://openrouter.ai:443");
+}
+
+#[test]
+fn a6gc_setup_page_consent_declined_stores_no_key_and_keeps_the_provider() {
+    // The create-then-store order's consent
+    // consequence, pinned (follow-up 5): the
+    // provider IS created at confirm; a non-'y'
+    // answer at the in-page consent prompt
+    // stores NO key and does not roll the
+    // provider back — it stays configured but
+    // unauthenticated, stated in the form.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_credential_home(
+        "a6gc-setup-consent-no",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Enter); // the OpenRouter preset row
+    for c in "sk-declined-1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Enter);
+    let form = m.ai.form.as_ref().expect("the setup page is open");
+    assert!(form.consent_prompt, "consent armed");
+    press(&mut m, KeyCode::Char('x'));
+    let form = m
+        .ai
+        .form
+        .as_ref()
+        .expect("the page stays open after the stand-down");
+    assert!(!form.consent_prompt);
+    assert!(
+        form.error
+            .as_deref()
+            .is_some_and(|e| e.contains("not approved — the key was not stored")),
+        "the stand-down is stated: {:?}",
+        form.error
+    );
     assert!(
         m.ai.providers.iter().any(|p| p.name == "OpenRouter"),
-        "the provider stayed configured"
+        "the provider was created and is NOT rolled back"
     );
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            store.get_credential("openrouter-main"),
+            Err(ai::CredentialError::Absent)
+        ),
+        "no key was stored without consent"
+    );
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_empty_key_confirm_creates_an_unauthenticated_provider_in_both_setup_flows() {
+    // An empty key row is not an error in either
+    // setup flow (follow-up 5): the provider is
+    // created unauthenticated, no credential form
+    // opens, and the store stays empty — the
+    // provider-driven re-prompt on selection is
+    // the fallback that remains.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    // Preset setup page, key left empty.
+    let (home, mut m) = a6g_credential_home(
+        "a6gc-empty-key-preset",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Enter); // key row → Auth
+    press(&mut m, KeyCode::Enter); // confirm with an empty key
+    assert!(m.ai.form.is_none(), "the preset setup confirmed");
+    assert!(m.ai.credential_form.is_none(), "no key entry opened");
+    assert!(
+        m.ai.providers.iter().any(|p| p.name == "OpenRouter"),
+        "the preset provider was created unauthenticated"
+    );
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store.get_credential("openrouter-main"),
+        Err(ai::CredentialError::Absent)
+    ));
+    press(&mut m, KeyCode::Esc);
+    // Custom form, key left empty.
+    let (home, mut m) = a6g_credential_home(
+        "a6gc-empty-key-custom",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    for c in "Vault".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Tab);
+    for c in "http://127.0.0.1:9/v1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_none(), "the custom add confirmed");
+    assert!(m.ai.credential_form.is_none(), "no key entry opened");
+    assert!(
+        m.ai.providers.iter().any(|p| p.name == "Vault"),
+        "the custom provider was created unauthenticated"
+    );
+    let store = crate::ai_engine::gevcard::installed_store(&home.ai_toml_path())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store.get_credential("vault-main"),
+        Err(ai::CredentialError::Absent)
+    ));
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn a6gc_add_form_env_order_places_the_env_row_after_auth() {
+    // Follow-up 5's field order under Env: the
+    // key row is gone, and the env-name row —
+    // Auth's dependent field — sits AFTER Auth:
+    // exactly [Name, BaseUrl, Auth, Env].
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_credential_home(
+        "a6gc-add-env-order",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_some(), "the add form opened");
+    // Walk to Auth (Name → Base URL → API key →
+    // Auth) and cycle Stored → Env.
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Tab);
+    press(&mut m, KeyCode::Right);
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = draw_text(&mut m, 80, 24);
+    let fields: Vec<FormField> = m.ai.form_hits.iter().map(|(_, f)| *f).collect();
+    assert_eq!(
+        fields,
+        vec![
+            FormField::Name,
+            FormField::BaseUrl,
+            FormField::Auth,
+            FormField::Env
+        ],
+        "under Env the rows are Name, Base URL, Auth, then the env row"
+    );
+    press(&mut m, KeyCode::Esc);
 }
 
 #[test]
@@ -7209,6 +7468,10 @@ fn form_add_provider(m: &mut Model, name: &str, base_url: &str, env: &str) {
     press(m, KeyCode::Tab);
     type_text(m, base_url);
     press(m, KeyCode::Tab);
+    // Follow-up 5's order: the API-key row sits
+    // between Base URL and Auth under the Stored
+    // default — step over it (left empty here).
+    press(m, KeyCode::Tab);
     // Auth row: Stored is the default. Env is one
     // cycle, None is two. Enter on the last row
     // (Auth, or the Env row under Env) confirms.
@@ -7372,6 +7635,9 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
     for c in "http://x/v1".chars() {
         press(&mut m, KeyCode::Char(c));
     }
+    // Follow-up 5's order: step over the (empty)
+    // API-key row to Auth, and confirm there.
+    press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
     let form = m.ai.form.as_ref().expect("the form stayed open");
