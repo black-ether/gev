@@ -1,9 +1,9 @@
 # A7b — Windows ai_host_proof failure record
 
-Status: narrow correction prepared in the working tree (test file only,
-uncommitted). Awaiting staging under the checkpoint discipline and Jojo's
-Windows re-run, which is the verdict. A7c does not begin until Windows
-verification passes.
+Status: narrow correction staged (test file only) on
+`windows-w5-verify` / `wip/a7b-checkpoint` under the checkpoint
+discipline. Awaiting Jojo's Windows re-run, which is the verdict.
+A7c does not begin until Windows verification passes.
 
 ## The two observed failures (Jojo, Windows, at da0df50)
 
@@ -44,10 +44,50 @@ the **same** decoy environment variable name, so in parallel runs one test's
 guard could remove the other's precondition mid-flight. The no-fallback test
 now uses its own variable name (`GEV_A6H_DECOY_KEY_NOFALLBACK`).
 
-Honest limit: the Windows socket behaviour cannot be reproduced on this
+Honest limit: the Windows socket behaviour cannot be executed on this
 Linux VM. The diagnosis rests on the code-level difference from the fixtures
 that pass reliably on Windows, and on the mechanism explaining both failure
 signatures. Jojo's Windows re-run decides whether it is confirmed.
+
+## Emulation evidence (Linux, 2026-12-08)
+
+The mechanism was demonstrated by emulation: with the stub's accepted
+stream forced into non-blocking mode on Linux (a scratch edit, reverted
+and never committed), the **unmodified** stub logic failed **7 of 20**
+full-target runs under CPU load — always 4 passed / 1 failed, always the
+lifecycle test — reproducing **both** of Jojo's signatures:
+
+- `discovery answers: "request failed: io: Peer disconnected"` at the
+  line-686 site (the Linux wording of the dropped connection whose
+  Windows wording is 10053);
+- `left: ""`, `right: "Alpha answers from the second host."` at a
+  `converse` assert (in those runs the *first* chat lost the race
+  instead of the second — the same timing luck Jojo's runs showed).
+
+## Ruled out
+
+- **Production HTTP code.** Both ureq call sites (discovery in
+  `list_models_status`, chat in `run_stream`) build a **fresh
+  `ureq::Agent` per request** — no connection pool, no cross-request
+  reuse — so pooled-connection theories and any "the second host
+  generation reuses a dead connection" theory are excluded: the
+  post-restart conversation is a new `Session`, a new agent, a new
+  connection; only the stub is shared, and the failures also occurred
+  pre-restart (discovery). The same engine client passes reliably on
+  Windows against the blocking scripted stubs in three other targets.
+- **Response delivery / teardown shape.** `write_all` + `flush` +
+  immediate stream drop, with `Content-Length` and
+  `Connection: close`, is byte-for-byte the reliable fixtures' shape
+  and cannot be the differentiator.
+- **Shared environment / concurrency as the cause.** Audited: ports
+  are ephemeral (bind `:0`); temp homes are unique per test (pid +
+  nanoseconds); every test forces the file backend from its own
+  `ai.toml`, so no keyring or global credential state is shared; the
+  proxy scrub is a subtractive process-wide `Once` every test wants.
+  The shared decoy variable (above) was the one real interference
+  found; no assertion in either test is sensitive to it, so it is
+  hardened, not convicted. Parallel load *exposes* the stub race; it
+  does not cause it, and no serialisation was added.
 
 ## The correction (confined to `tui/tests/ai_host_proof.rs`)
 
@@ -68,17 +108,27 @@ unchanged (no serialisation added). The Authorization-header and
 Final-answer assertions are at full strength — the diagnostics assert
 fires earlier and says more, it does not weaken anything.
 
-## Linux verification of the prepared correction (this VM)
+## Linux verification of the correction (this VM)
 
-- `cargo test --test ai_host_proof`: **10 consecutive runs, 5/5 passed
-  each**, no flakes.
-- Full tui suite: lib **780/780**, bin **7/7**, integration **39/39**
-  (ai_host_proof 5/5 within it) — totals unchanged at 826, matching the
-  A7b staged counts. Expected Windows total remains 823.
+- `cargo test --test ai_host_proof`: **10 consecutive full-target
+  runs, 5/5 passed each**, run under the same CPU load that produced
+  7/20 failures in the emulation.
+- Full tui suite (`cargo test --all-targets`): lib **780/780**, bin
+  **7/7**, integration **39/39** (ai_host_proof 5/5 within it) —
+  totals unchanged at **826**, matching the A7b staged counts; root
+  suite **259/259**. No test added or removed, and the warning set is
+  unchanged (no warning originates from the edited file). Expected
+  Windows total remains **823** (lib 777, bin 7, integration 39).
 
-## Still outstanding
+## What Jojo's re-run must show
 
-- Stage the correction (this record + the test-file change) on
-  `windows-w5-verify` / `wip/a7b-checkpoint` under the checkpoint discipline.
-- Jojo's Windows run of the full `ai_host_proof` target at the staged
-  revision. Only that pass closes A7b verification and unblocks A7c.
+On Windows at the staged tip: run the full `ai_host_proof` target
+**as a target** (not only the isolated test), ideally a few
+consecutive runs, plus the full tui suite. Pass = 5/5 in the target
+every run and tui total 823. Only that pass closes A7b verification
+and unblocks A7c. If the flake recurs, the failure now names itself:
+either the lifecycle test fails on `the stub dropped no connection …`
+(stub side, counted) or `converse` panics with the session's own
+`error — …` notice (client side, verbatim) — either message is the
+starting point for the next investigation, and neither can
+masquerade as an unexplained empty answer.

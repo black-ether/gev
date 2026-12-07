@@ -199,3 +199,15 @@ selection, blocks, model picks and fallbacks; every
 authentication behaviour from A6g. No configuration migration,
 no UI change, no workflow change (see decision 1), no new
 dependency. A7c not begun.
+
+## Addendum (2026-12-08): Windows verification — host-proof flake
+
+Jojo's Windows run at `da0df50` left A7b verification incomplete:
+the full `ai_host_proof` target failed intermittently (4 passed,
+1 failed) while the isolated lifecycle test passed. The root
+cause was convicted in the proof's own HTTP stub fixture — not
+production code — and a narrow test-only correction is staged.
+The full failure history, evidence and correction are recorded in
+**A7B-WINDOWS-FAILURE-RECORD.md**. A7b verification closes only
+on Jojo's Windows re-run of the full target at the corrected tip;
+A7c remains unbegun until then.
