@@ -77,7 +77,11 @@ impl Model {
         // fully-stated file pins it; a partial file means
         // the next change writes the whole effective
         // triple.
-        self.state_known = match (stored.preset, stored.compact, stored.comments) {
+        self.state_known = match (
+            stored.preset.as_deref().and_then(PresetId::from_name),
+            stored.compact,
+            stored.comments,
+        ) {
             (Some(preset), Some(compact), Some(comments)) => Some((preset, compact, comments)),
             _ => None,
         };
@@ -86,7 +90,7 @@ impl Model {
         // what the next write must actually change.
         self.state_ai = stored.ai.clone();
         self.state_ai_known = Some(stored.ai);
-        if let Some(preset) = stored.preset {
+        if let Some(preset) = stored.preset.as_deref().and_then(PresetId::from_name) {
             let before = self.theme_set.active();
             if self.theme_set.try_set_active(preset) && self.theme_set.active() != before {
                 self.sync_theme_from_set();
@@ -158,7 +162,7 @@ impl Model {
                 None => (None, None, None),
             };
             if kp != Some(triple.0) {
-                pref.push(StateOp::SetPreset(triple.0));
+                pref.push(StateOp::SetPreset(triple.0.name().to_string()));
             }
             if kc != Some(triple.1) {
                 pref.push(StateOp::SetCompact(triple.1));
@@ -197,7 +201,7 @@ impl Model {
     /// status line.
     fn note_state_commit(&mut self, commit: &StateCommit) -> Option<String> {
         self.state_known = match (
-            commit.state.preset,
+            commit.state.preset.as_deref().and_then(PresetId::from_name),
             commit.state.compact,
             commit.state.comments,
         ) {

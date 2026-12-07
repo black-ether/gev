@@ -51,10 +51,13 @@
 //! Nothing here ever panics.
 //!
 //! Reading is per-field tolerant: a field that is
-//! missing, wrong-typed, or (for `preset`) names no
-//! known preset is ignored while its valid sibling
-//! still applies; only a file that does not parse as
-//! TOML at all yields the wholly empty state. The
+//! missing or wrong-typed is ignored while its valid
+//! sibling still applies; only a file that does not
+//! parse as TOML at all yields the wholly empty
+//! state. (The `preset` name is carried as the
+//! string it is; whether it names a known preset is
+//! the app boundary's question, not this layer's.)
+//! The
 //! startup precedence that consumes this state — stored
 //! values first, the ordinary rules as fallback, an
 //! explicit `--compact` flag above both — lives in
@@ -68,15 +71,20 @@ use serde::Deserialize;
 
 use crate::ai_engine::client::{interpret_auth, AuthMethod};
 use crate::ai_engine::persist::{self, PersistError, TransactOpts, TransactOutcome};
-use crate::theme::{self, PresetId};
 
 /// The remembered choices, each field optional: a field
 /// the file does not (validly) state falls back to the
 /// ordinary startup rules, independently of its sibling.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedState {
-    /// The last run's active preset.
-    pub preset: Option<PresetId>,
+    /// The last run's active preset, as the plain
+    /// name string the file stores (`"Matrix"`, …).
+    /// The state layer carries the string verbatim —
+    /// including a name no current build knows — and
+    /// conversion to the theme's preset type happens
+    /// at the app boundary (A7b: the state layer no
+    /// longer depends on the theme module).
+    pub preset: Option<String>,
     /// The last run's compact mode.
     pub compact: Option<bool>,
     /// The last run's view: comments (`true`) or the
@@ -229,10 +237,19 @@ struct RawState {
 /// empty state — absence is the ordinary case, never
 /// an error.
 pub fn load() -> PersistedState {
-    match theme::state_path() {
+    match state_path() {
         Some(path) => load_from_path(&path),
         None => PersistedState::default(),
     }
+}
+
+/// The state file's path under the process
+/// environment: the engine's shared resolution
+/// (`ai_engine::paths`), the same home chain the
+/// theme file's path uses — the state layer does
+/// not depend on the theme module for it (A7b).
+fn state_path() -> Option<PathBuf> {
+    crate::ai_engine::paths::state_path_with(&|name| std::env::var_os(name))
 }
 
 /// Load the persisted state from an explicit path (the
@@ -252,11 +269,7 @@ fn parse(text: &str) -> PersistedState {
         return PersistedState::default();
     };
     PersistedState {
-        preset: raw
-            .preset
-            .as_ref()
-            .and_then(|v| v.as_str())
-            .and_then(PresetId::from_name),
+        preset: raw.preset.as_ref().and_then(|v| v.as_str()).map(str::to_string),
         compact: raw.compact.as_ref().and_then(|v| v.as_bool()),
         comments: raw.comments.as_ref().and_then(|v| v.as_bool()),
         ai: AiSlice {
@@ -401,7 +414,7 @@ fn parse_ai_providers(value: Option<&toml::Value>) -> Vec<AddedProvider> {
 /// changes to *other* fields survive).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateOp {
-    SetPreset(PresetId),
+    SetPreset(String),
     SetCompact(bool),
     SetComments(bool),
     /// Set (or, with `None`, clear) the remembered
@@ -432,7 +445,7 @@ pub enum StateOp {
 impl StateOp {
     fn apply(&self, state: &mut PersistedState) {
         match self {
-            StateOp::SetPreset(preset) => state.preset = Some(*preset),
+            StateOp::SetPreset(preset) => state.preset = Some(preset.clone()),
             StateOp::SetCompact(value) => state.compact = Some(*value),
             StateOp::SetComments(value) => state.comments = Some(*value),
             StateOp::SetAiProvider(provider) => state.ai.provider = provider.clone(),
@@ -688,8 +701,8 @@ fn render_fragment(entries: &[(String, toml::Value)]) -> String {
 /// values for fields its ops did not touch.
 fn render(state: &PersistedState, file: &ParsedFile) -> String {
     let mut text = String::new();
-    if let Some(preset) = state.preset {
-        text.push_str(&format!("preset = \"{}\"\n", preset.name()));
+    if let Some(preset) = &state.preset {
+        text.push_str(&format!("preset = {}\n", basic_string(preset)));
     }
     if let Some(compact) = state.compact {
         text.push_str(&format!("compact = {compact}\n"));
@@ -1017,7 +1030,7 @@ fn basic_string(value: &str) -> String {
 /// same resolution `load` reads from), so `main` can
 /// hand the model the path its writes belong to.
 pub fn path() -> Option<PathBuf> {
-    theme::state_path()
+    state_path()
 }
 
 #[cfg(test)]
@@ -1074,11 +1087,11 @@ mod tests {
     #[test]
     fn parse_reads_both_fields() {
         let state = parse("preset = \"Matrix\"\ncompact = true\n");
-        assert_eq!(state.preset, Some(PresetId::Matrix));
+        assert_eq!(state.preset, Some("Matrix".to_string()));
         assert_eq!(state.compact, Some(true));
         assert_eq!(state.comments, None);
         let state = parse("preset = \"Custom\"\ncompact = false\n");
-        assert_eq!(state.preset, Some(PresetId::Custom));
+        assert_eq!(state.preset, Some("Custom".to_string()));
         assert_eq!(state.compact, Some(false));
     }
 
@@ -1091,7 +1104,7 @@ mod tests {
         // A wrong-typed comments field is ignored while
         // its valid siblings still apply.
         let state = parse("preset = \"Matrix\"\ncomments = \"yes\"\n");
-        assert_eq!(state.preset, Some(PresetId::Matrix));
+        assert_eq!(state.preset, Some("Matrix".to_string()));
         assert_eq!(state.comments, None);
     }
 
@@ -1101,7 +1114,7 @@ mod tests {
         assert_eq!(state.preset, None);
         assert_eq!(state.compact, Some(true));
         let state = parse("preset = \"Bare\"\n");
-        assert_eq!(state.preset, Some(PresetId::Bare));
+        assert_eq!(state.preset, Some("Bare".to_string()));
         assert_eq!(state.compact, None);
         // Unrelated keys are simply not state.
         let state = parse("something_else = 3\n");
@@ -1109,9 +1122,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_an_unknown_preset_name_but_keeps_compact() {
+    fn parse_carries_an_unknown_preset_name_but_keeps_compact() {
+        // Re-based at A7b (was
+        // `parse_ignores_an_unknown_preset_name_…`):
+        // the state layer now carries the preset as
+        // the plain string it stores, so an unknown
+        // name survives this layer verbatim; the
+        // ignoring happens one layer up, where the
+        // app boundary converts the string to the
+        // theme's preset type and an unknown name
+        // converts to nothing. The file's semantics
+        // are unchanged — an unknown name is never
+        // applied — only the layer that drops it
+        // moved.
         let state = parse("preset = \"Nope\"\ncompact = true\n");
-        assert_eq!(state.preset, None);
+        assert_eq!(state.preset, Some("Nope".to_string()));
         assert_eq!(state.compact, Some(true));
     }
 
@@ -1121,7 +1146,7 @@ mod tests {
         assert_eq!(state.preset, None);
         assert_eq!(state.compact, Some(true));
         let state = parse("preset = \"Matrix\"\ncompact = \"yes\"\n");
-        assert_eq!(state.preset, Some(PresetId::Matrix));
+        assert_eq!(state.preset, Some("Matrix".to_string()));
         assert_eq!(state.compact, None);
     }
 
@@ -1156,7 +1181,7 @@ mod tests {
         // the config directory itself.
         let path = dir.join(".config").join("gev").join("state.toml");
         let ops = [
-            StateOp::SetPreset(PresetId::Matrix),
+            StateOp::SetPreset("Matrix".to_string()),
             StateOp::SetCompact(true),
             StateOp::SetComments(true),
         ];
@@ -1168,7 +1193,7 @@ mod tests {
         assert_eq!(
             load_from_path(&path),
             PersistedState {
-                preset: Some(PresetId::Matrix),
+                preset: Some("Matrix".to_string()),
                 compact: Some(true),
                 comments: Some(true),
                 ai: AiSlice::default(),
@@ -1176,7 +1201,7 @@ mod tests {
         );
         // A second write replaces the values.
         let ops = [
-            StateOp::SetPreset(PresetId::Default),
+            StateOp::SetPreset("Default".to_string()),
             StateOp::SetCompact(false),
             StateOp::SetComments(false),
         ];
@@ -1184,7 +1209,7 @@ mod tests {
         assert_eq!(
             load_from_path(&path),
             PersistedState {
-                preset: Some(PresetId::Default),
+                preset: Some("Default".to_string()),
                 compact: Some(false),
                 comments: Some(false),
                 ai: AiSlice::default(),
@@ -1198,7 +1223,7 @@ mod tests {
         let state = parse(
             "preset = \"Matrix\"\nai_provider = \"Local\"\n\n[ai_models]\n\"OpenRouter\" = \"vendor/x\"\n\"Local\" = 3\n\n[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\n",
         );
-        assert_eq!(state.preset, Some(PresetId::Matrix));
+        assert_eq!(state.preset, Some("Matrix".to_string()));
         assert_eq!(state.ai.provider.as_deref(), Some("Local"));
         assert_eq!(
             state.ai.models,
@@ -1222,9 +1247,9 @@ mod tests {
     /// caller composes (the A6c-2 replacement for
     /// the removed wholesale writer in these
     /// tests).
-    fn write_state(path: &Path, preset: PresetId, compact: bool, comments: bool, ai: &AiSlice) {
+    fn write_state(path: &Path, preset: &str, compact: bool, comments: bool, ai: &AiSlice) {
         let mut ops = vec![
-            StateOp::SetPreset(preset),
+            StateOp::SetPreset(preset.to_string()),
             StateOp::SetCompact(compact),
             StateOp::SetComments(comments),
             StateOp::SetAiProvider(ai.provider.clone()),
@@ -1248,7 +1273,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gev-state-ai0-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("state.toml");
-        write_state(&path, PresetId::Default, false, false, &AiSlice::default());
+        write_state(&path, "Default", false, false, &AiSlice::default());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "preset = \"Default\"\ncompact = false\ncomments = false\n"
@@ -1277,7 +1302,7 @@ mod tests {
             credential: String::new(),
             unknown: Vec::new(),
         });
-        write_state(&path, PresetId::Bare, true, false, &ai);
+        write_state(&path, "Bare", true, false, &ai);
         // The §9.2 byte-equivalence fixture for a
         // full state: the transaction's bytes are
         // the old wholesale writer's bytes for
@@ -1287,7 +1312,7 @@ mod tests {
             "preset = \"Bare\"\ncompact = true\ncomments = false\nai_provider = \"Local\"\n\n[ai_models]\n\"Local\" = \"llama3.2\"\n\"OpenRouter\" = \"vendor/x\"\n\n[[ai_providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"\"\n"
         );
         let back = load_from_path(&path);
-        assert_eq!(back.preset, Some(PresetId::Bare));
+        assert_eq!(back.preset, Some("Bare".to_string()));
         ai.models.sort();
         assert_eq!(
             back.ai, ai,
@@ -1317,7 +1342,7 @@ mod tests {
             credential: "vault-main".to_string(),
             unknown: Vec::new(),
         });
-        write_state(&path, PresetId::Default, false, false, &ai);
+        write_state(&path, "Default", false, false, &ai);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             text.contains("auth = \"stored\"\ncredential = \"vault-main\"\n"),
@@ -1377,13 +1402,13 @@ mod tests {
             credential: String::new(),
             unknown: Vec::new(),
         });
-        write_state(&path, PresetId::Matrix, true, true, &ai);
+        write_state(&path, "Matrix", true, true, &ai);
         let mut expected_ai = ai.clone();
         expected_ai.models.sort();
         assert_eq!(
             load_from_path(&path),
             PersistedState {
-                preset: Some(PresetId::Matrix),
+                preset: Some("Matrix".to_string()),
                 compact: Some(true),
                 comments: Some(true),
                 ai: expected_ai,
@@ -1404,7 +1429,7 @@ mod tests {
         ];
         transact_state(&path, &TransactOpts::default(), &ops).unwrap();
         let back = load_from_path(&path);
-        assert_eq!(back.preset, Some(PresetId::Matrix));
+        assert_eq!(back.preset, Some("Matrix".to_string()));
         assert_eq!(back.compact, Some(true));
         assert_eq!(back.comments, Some(true));
         let mut expected_ai2 = ai.clone();
@@ -1442,7 +1467,7 @@ mod tests {
             credential: String::new(),
             unknown: Vec::new(),
         });
-        write_state(&path, PresetId::Default, false, false, &ai);
+        write_state(&path, "Default", false, false, &ai);
         let back = load_from_path(&path);
         let mut expected = ai.clone();
         expected.models.sort();
@@ -1756,14 +1781,14 @@ mod tests {
         // equals the current bytes performs no
         // replacement (the mechanism's Unchanged).
         let (dir, path) = temp_state_dir("nochange");
-        write_state(&path, PresetId::Matrix, true, false, &AiSlice::default());
+        write_state(&path, "Matrix", true, false, &AiSlice::default());
         let before = std::fs::read_to_string(&path).unwrap();
         let commit = transact_state(
             &path,
             &TransactOpts::default(),
             &[
                 StateOp::SetCompact(true),
-                StateOp::SetPreset(PresetId::Matrix),
+                StateOp::SetPreset("Matrix".to_string()),
             ],
         )
         .unwrap();
@@ -1790,7 +1815,7 @@ mod tests {
             // Seeded compact=true so the first
             // alternating write (false) is a real
             // change, and every sample replaces.
-            write_state(path, PresetId::Default, true, false, &AiSlice::default());
+            write_state(path, "Default", true, false, &AiSlice::default());
             const SAMPLES: u32 = 51;
             let mut durations = Vec::new();
             for i in 1..=SAMPLES {
@@ -1880,7 +1905,7 @@ mod tests {
             std::process::exit(0);
         }
         let (dir, path) = temp_state_dir("twoproc");
-        write_state(&path, PresetId::Default, false, false, &AiSlice::default());
+        write_state(&path, "Default", false, false, &AiSlice::default());
         let spawn = |role: &str| {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1946,7 +1971,7 @@ mod tests {
         // wherever its pins are not re-based by name.
         let (dir, path) = temp_state_dir("a7a-full");
         let ops = [
-            StateOp::SetPreset(PresetId::Matrix),
+            StateOp::SetPreset("Matrix".to_string()),
             StateOp::SetCompact(true),
             StateOp::SetComments(false),
             StateOp::SetAiProvider(Some("Vault".to_string())),

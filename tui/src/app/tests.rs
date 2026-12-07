@@ -336,7 +336,7 @@ fn stored_custom_without_a_theme_file_falls_back_to_default() {
     m.attach_state(
         Some(path.clone()),
         PersistedState {
-            preset: Some(PresetId::Custom),
+            preset: Some("Custom".to_string()),
             compact: Some(true),
             comments: None,
             ai: crate::state::AiSlice::default(),
@@ -8121,7 +8121,7 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
     )
     .unwrap();
     let stored = PersistedState {
-        preset: Some(crate::theme::PresetId::Matrix),
+        preset: Some("Matrix".to_string()),
         compact: Some(true),
         comments: Some(false),
         ai: crate::state::AiSlice {
@@ -8145,7 +8145,7 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
         Some("vendor/free-one:free")
     );
     let back = crate::state::load_from_path(&path);
-    assert_eq!(back.preset, Some(crate::theme::PresetId::Matrix), "the preset survived");
+    assert_eq!(back.preset, Some("Matrix".to_string()), "the preset survived");
     assert_eq!(back.compact, Some(true), "compact survived");
     assert_eq!(back.comments, Some(false), "comments survived");
     assert_eq!(back.ai.provider.as_deref(), Some("stub"));
