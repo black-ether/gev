@@ -2267,6 +2267,153 @@ impl Model {
         }
     }
 
+    /// A8d (W2): the send-time freshness gate. The
+    /// panel's session config is a snapshot installed
+    /// at open / last re-resolution; another process
+    /// can since have removed the provider it names,
+    /// blocked it, re-pointed its endpoint, changed
+    /// its authentication or model — and the snapshot
+    /// would still send. This gate runs at the top
+    /// of EVERY `ai_send` — which is the panel's true
+    /// dispatch boundary: both the first Enter and
+    /// the cap-confirming second Enter pass through
+    /// it, so the check sits after the last user
+    /// confirmation and immediately before
+    /// `Session::send` dispatches.
+    ///
+    /// The gate re-resolves from FRESH state — the
+    /// checked slice read (A7f.2's reliability
+    /// definition), a fresh `ai.toml` load, the one
+    /// snapshot assembly (`merged_with_state`), and
+    /// the panel's own two-step resolution shape —
+    /// and compares the result against the installed
+    /// config on the six security fields
+    /// (`ai::freshness_change`). Any difference
+    /// refuses the turn BEFORE dispatch: nothing is
+    /// transmitted, the fresh values are never
+    /// silently adopted for this turn, and the
+    /// refusal names what changed. The panel then
+    /// lands the fresh truth through the ordinary
+    /// reconcile + re-resolve (the A7f.2 machinery),
+    /// so the NEXT send goes under the current
+    /// configuration. A state file that cannot be
+    /// read reliably fails the gate closed (S3's
+    /// rule, extended from open to send): the
+    /// blocked stand-in is installed and the send
+    /// refuses. A freshness refusal is not an absent
+    /// credential: it never opens the key prompt.
+    ///
+    /// Two residual windows are accepted and named
+    /// (A8D-RECOVERY): a change landing between this
+    /// check and the request reaching the wire, and
+    /// a change landing mid-turn (NEED rounds reuse
+    /// the turn-start-verified config; the next turn
+    /// catches it).
+    ///
+    /// Returns true when the send may proceed.
+    fn ai_freshness_gate(&mut self) -> bool {
+        let Some(installed) = self.ai.session.config().cloned() else {
+            return false;
+        };
+        // An installed blocked stand-in sends
+        // nothing by construction — the engine's own
+        // refusal stands, and there is no endpoint
+        // for staleness to endanger. (This also
+        // covers the state-unreliable posture, whose
+        // only installed config is the stand-in.)
+        if installed.selection_block.is_some() {
+            return true;
+        }
+        // No state attached: there is no fresh slice
+        // to read (the reconcile's own boundary), and
+        // the held config is this process's only
+        // truth.
+        let Some(path) = self.state_path.clone() else {
+            return true;
+        };
+        let fresh_slice = match Self::read_ai_slice_checked(&path) {
+            Ok(fresh) => fresh,
+            Err(detail) => {
+                let reason =
+                    format!("the state file could not be re-read reliably ({detail})");
+                self.ai.state_unreliable = Some(reason.clone());
+                self.ai_notice(format!(
+                    "{reason} — this send was refused and nothing was sent: \
+                     sending is blocked until the state file can be read, \
+                     rather than sending under state that may be stale"
+                ));
+                // The stand-in is the only config
+                // until a successful reconcile.
+                self.ai_apply_provider();
+                return false;
+            }
+        };
+        // The panel's resolution shape over the
+        // fresh inputs: build through the one
+        // assembly, resolve the pick, then apply the
+        // selected provider's remembered override —
+        // exactly what `ai_reresolve` +
+        // `ai_apply_provider` would install.
+        let parsed = ai::load_providers();
+        let merged = parsed.merged_with_state(&fresh_slice);
+        let selected = merged.resolve(fresh_slice.provider.as_deref(), None);
+        let fresh_cfg = if let Some(block) = &selected.selection_block {
+            ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
+        } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
+            ai::config_for(
+                provider,
+                fresh_slice.model_for(&provider.name),
+                &merged.system_prompt_extra,
+                merged.context_policy,
+            )
+        } else {
+            selected.clone()
+        };
+        let Some(change) = ai::freshness_change(&installed, &fresh_cfg) else {
+            return true;
+        };
+        let what = match change {
+            ai::FreshnessChange::ProviderBlocked => format!(
+                "the selected provider \"{}\" was removed or is now blocked",
+                installed.provider_name
+            ),
+            ai::FreshnessChange::ProviderChanged => format!(
+                "the selected provider changed from \"{}\" to \"{}\"",
+                installed.provider_name, fresh_cfg.provider_name
+            ),
+            ai::FreshnessChange::EndpointChanged => format!(
+                "the endpoint for \"{}\" changed from {} to {}",
+                installed.provider_name, installed.base_url, fresh_cfg.base_url
+            ),
+            ai::FreshnessChange::AuthChanged => format!(
+                "the authentication method for \"{}\" changed",
+                installed.provider_name
+            ),
+            ai::FreshnessChange::CredentialChanged => format!(
+                "the credential reference for \"{}\" changed",
+                installed.provider_name
+            ),
+            ai::FreshnessChange::ModelChanged => format!(
+                "the model for \"{}\" changed from {} to {}",
+                installed.provider_name, installed.model, fresh_cfg.model
+            ),
+        };
+        self.ai_notice(format!(
+            "sending refused — nothing was sent: {what} outside this panel \
+             since its configuration was resolved. The panel now shows the \
+             current configuration; press Enter to send under it."
+        ));
+        // Land the fresh truth for the next send:
+        // reconcile the held slice (A7f.2) and
+        // re-resolve over it. This turn stays
+        // refused — the fresh values are adopted for
+        // the next turn only, never silently for
+        // this one.
+        self.ai_reconcile_state_at_open();
+        self.ai_reresolve();
+        false
+    }
+
     /// Send the input's question (Enter in the panel).
     /// The panel-side wrapper around
     /// `Session::send`: it resolves the question,
@@ -2280,6 +2427,15 @@ impl Model {
     /// second sends.
     fn ai_send(&mut self) {
         if self.ai.streaming() || self.ai.session.config().is_none() {
+            return;
+        }
+        // A8d (W2): no send under a configuration
+        // another process has since changed — the
+        // freshness gate re-resolves from fresh
+        // state and refuses the turn on any
+        // security-field difference, before the
+        // question is even assembled.
+        if !self.ai_freshness_gate() {
             return;
         }
         // A reset (reload) may have cleared the target

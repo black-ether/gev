@@ -1026,6 +1026,101 @@ pub fn blocked_config(
     }
 }
 
+/// One security-relevant way a freshly resolved
+/// config can differ from the config a session was
+/// installed with (A8d, the W2 freshness gate). The
+/// classes are the refusal vocabulary both hosts
+/// render: a gate that finds one of these refuses
+/// the turn before dispatch — it never silently
+/// substitutes the fresh values, and never sends
+/// under the stale ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshnessChange {
+    /// A removal block now covers the selected
+    /// provider (it was removed by another process,
+    /// or its definition is now rejected): the fresh
+    /// resolution is the blocked stand-in.
+    ProviderBlocked,
+    /// The fresh resolution names a different
+    /// provider than the installed config (the
+    /// selection moved, or the installed provider
+    /// is gone and resolution fell through).
+    ProviderChanged,
+    /// The full endpoint — origin AND path — of the
+    /// selected provider changed.
+    EndpointChanged,
+    /// The selected provider's authentication
+    /// method changed.
+    AuthChanged,
+    /// The credential reference the selected
+    /// provider resolves its key through changed:
+    /// the stored credential identifier, or the
+    /// environment variable an `env` provider names.
+    CredentialChanged,
+    /// The effective model changed.
+    ModelChanged,
+}
+
+/// The W2 send-time freshness comparison (A8d):
+/// `installed` (the config a session was resolved
+/// with) against `fresh` (a resolution made from
+/// freshly loaded state at turn start, through
+/// [`AiProviders::merged_with_state`] /
+/// [`AiProviders::resolve_for_use`]). Returns the
+/// FIRST differing security-relevant field, or
+/// `None` when the two agree on all six:
+///
+/// 1. removal blocks covering the selection,
+/// 2. the selected provider's identity,
+/// 3. the full endpoint (the whole `base_url`
+///    string — origin and path, not origin alone),
+/// 4. the authentication method,
+/// 5. the credential reference (`credential`, and
+///    `api_key_env` — the reference an `env`
+///    provider's key is resolved through),
+/// 6. the model.
+///
+/// The comparison is deliberately field-scoped,
+/// NOT a whole-config equality: the shared layers
+/// (`system_prompt_extra`, `context_policy`) are
+/// not compared, and a change to any OTHER
+/// provider cannot register here at all, because
+/// both inputs are single-provider resolutions of
+/// the same selection. A host that finds a change
+/// refuses the turn; the fresh values are adopted,
+/// if at all, by the host's ordinary re-resolution
+/// for the NEXT turn — never adopted silently for
+/// the turn that detected them.
+pub fn freshness_change(installed: &AiConfig, fresh: &AiConfig) -> Option<FreshnessChange> {
+    if fresh.selection_block != installed.selection_block {
+        return Some(if fresh.selection_block.is_some() {
+            FreshnessChange::ProviderBlocked
+        } else {
+            // The block the installed config carries
+            // no longer stands in the fresh
+            // resolution: the selection's security
+            // posture changed under the session.
+            FreshnessChange::ProviderChanged
+        });
+    }
+    if fresh.provider_name != installed.provider_name {
+        return Some(FreshnessChange::ProviderChanged);
+    }
+    if fresh.base_url != installed.base_url {
+        return Some(FreshnessChange::EndpointChanged);
+    }
+    if fresh.auth != installed.auth {
+        return Some(FreshnessChange::AuthChanged);
+    }
+    if fresh.credential != installed.credential || fresh.api_key_env != installed.api_key_env {
+        return Some(FreshnessChange::CredentialChanged);
+    }
+    if fresh.model != installed.model {
+        return Some(FreshnessChange::ModelChanged);
+    }
+    None
+}
+
 impl AiConfig {
     /// Parse config text into the single effective
     /// config (no state overrides): the provider
@@ -4841,6 +4936,94 @@ credential = "cred-c"
         let cfg = p.resolve(Some("Gone"), None);
         assert_eq!(cfg.provider_name, "Broken");
         assert!(cfg.selection_block.is_some());
+    }
+
+    /// A8d (W2): the send-time freshness comparison
+    /// is field-scoped over the six security fields.
+    /// Each mutation of the installed config is
+    /// classified by name; the shared layers and an
+    /// identical config are not changes.
+    #[test]
+    fn a8d_freshness_change_classifies_each_security_field() {
+        let installed = AiConfig {
+            provider_name: "Alpha".to_string(),
+            base_url: "https://alpha.example/v1".to_string(),
+            model: "a/1".to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::Stored,
+            credential: "alpha-main".to_string(),
+            system_prompt_extra: String::new(),
+            context_policy: ContextPolicy::Full,
+            selection_block: None,
+        };
+        assert_eq!(freshness_change(&installed, &installed.clone()), None);
+
+        // The shared layers are not security fields:
+        // drift there is not a freshness change.
+        let mut fresh = installed.clone();
+        fresh.system_prompt_extra = "a longer layer".to_string();
+        fresh.context_policy = ContextPolicy::View;
+        assert_eq!(freshness_change(&installed, &fresh), None);
+
+        // (1) A removal block covering the selection.
+        let block = SelectionBlock {
+            provider_name: "Alpha".to_string(),
+            reason: "provider \"Alpha\" was removed".to_string(),
+        };
+        let fresh = blocked_config(&block, "", ContextPolicy::Full);
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::ProviderBlocked)
+        );
+
+        // (2) A different provider resolved.
+        let mut fresh = installed.clone();
+        fresh.provider_name = "Beta".to_string();
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::ProviderChanged)
+        );
+
+        // (3) The full endpoint — a PATH-only change
+        // on the same origin registers (the
+        // comparison is not origin-only).
+        let mut fresh = installed.clone();
+        fresh.base_url = "https://alpha.example/v2".to_string();
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::EndpointChanged)
+        );
+
+        // (4) The authentication method.
+        let mut fresh = installed.clone();
+        fresh.auth = AuthMethod::Env;
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::AuthChanged)
+        );
+
+        // (5) The credential reference — the stored
+        // identifier, and the env reference alike.
+        let mut fresh = installed.clone();
+        fresh.credential = "alpha-other".to_string();
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::CredentialChanged)
+        );
+        let mut fresh = installed.clone();
+        fresh.api_key_env = "ALPHA_KEY".to_string();
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::CredentialChanged)
+        );
+
+        // (6) The model.
+        let mut fresh = installed.clone();
+        fresh.model = "a/2".to_string();
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::ModelChanged)
+        );
     }
 
     #[test]

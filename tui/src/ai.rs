@@ -36,7 +36,8 @@ use rrg::model::Section;
 use gev_ai::client::{ensure_template_at, load_config_from};
 pub use gev_ai::client::{
     append_provider_to_config, blocked_config, build_request_body, config_for,
-    endpoint_origin, interpret_auth, list_models, list_models_stored, parse_models,
+    endpoint_origin, freshness_change, interpret_auth, list_models, list_models_stored,
+    parse_models,
     parse_need, request_body_bytes, resolve_key, resolve_key_live,
     resolve_key_outcome, resolve_key_with_store, resolve_provider_key,
     resolve_provider_key_live, resolve_provider_key_with_store, spawn_models,
@@ -44,7 +45,8 @@ pub use gev_ai::client::{
     try_append_provider_to_config, AiConfig, AiEvent, AiProviders, AppendAttempt,
     AppendFailure, AppendOutcome, AuthMethod, AuthRejection, ChatMessage,
     ChatStep, ConnectionReport, ContextPolicy, CredentialEnvelope, CredentialError,
-    CredentialSecret, CredentialStore, EndpointOrigin, KeyResolution, ModelInfo,
+    CredentialSecret, CredentialStore, EndpointOrigin, FreshnessChange, KeyResolution,
+    ModelInfo,
     ModelsStep, Need, Provider, SelectionBlock, StoreDeleteOutcome, StoreError,
     StoreWriteOutcome, Usage, AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_CREDENTIAL,
     DEFAULT_KEY_ENV, DEFAULT_MODEL,
