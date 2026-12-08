@@ -688,3 +688,146 @@ against this tree's release gev-editor:
    expected there — this is the observation that
    would, over time, support dropping the field
    entirely).
+
+# A8e follow-up 2 — the picker's model page: type-to-filter, no manual row (2026-12-08)
+
+Jojo, on the model selection page (Enter on a
+provider → discovery → the model list): "is
+there a way to filter out the model by just
+typing letters when enter the model selecting
+page? … and remove the type a model name
+option, there's no point for that, everything
+is listed." Both changes are picker-only
+(`cli/`); the editor and gev-ai are untouched,
+and the manual-entry fallback in the first-run
+setup flow and in `model add`'s `ensure_model`
+path is NOT touched — those are separate code
+(the picker's list is its own state machine;
+nothing is shared with `ensure_model`).
+
+## 1. Type-to-filter on the model page
+
+The `PickModel` mode now carries a `filter`
+string. The model page has no letter-key
+actions, so there is no `/` mode switch:
+printable characters type directly into the
+filter (j and k are letters here, exactly as
+in the provider page's filter mode; ↑/↓ are
+the navigation keys). Matching is the provider
+page's rule — case-insensitive substring over
+the model ids (`visible_model_indices`).
+
+- The selection is an index into the VISIBLE
+  list and follows the provider page's clamp
+  rule: after any filter change it clamps into
+  the visible range (`clamp_model_selection`),
+  so narrowing past the highlight lands it on
+  the last visible row, never past the list.
+- Backspace deletes the last filter character
+  (the list widens again).
+- Esc is two-stage: with a filter present it
+  clears the filter and stays on the page; with
+  the filter already empty it backs out to the
+  provider list, as before.
+- Enter picks the highlighted VISIBLE model;
+  with no visible match it picks nothing and
+  the page stays open.
+- The page renders only the visible models;
+  a non-empty filter shows as
+  `filter: <text> (n of m)` under the list, and
+  an empty match renders
+  `(no models match the filter)`. The footer
+  reads "type to filter · ↑/↓ move · Enter
+  select · Esc clear, then back".
+
+## 2. The manual-entry row is removed
+
+- The `✎ type a model name instead…` row is
+  gone from the model page, and with it the
+  `PickerEffect::ManualModel` variant and its
+  runner arm — the effect had no other user.
+  Down now clamps on the last model.
+- An EMPTY discovery result now reports
+  exactly like a failure: the message line
+  reads "gev: discovery returned no models for
+  <name> — nothing was changed." and the
+  picker returns to the provider list with no
+  effect emitted. (Before, the empty case
+  emitted `ManualModel` and dropped into the
+  typed-name prompt.)
+
+## Tests (4 new, 2 changed; all in gev-cli's unit suite)
+
+New:
+
+- `picker_model_page_typing_narrows_and_backspace_widens`
+  — case-insensitive narrowing to one id, the
+  rendered `filter: … (1 of 4)` line, Backspace
+  widening.
+- `picker_model_page_highlight_clamps_when_the_filter_narrows_past_it`
+  — highlight on the last of five, filter
+  narrows to two, highlight clamps to the last
+  visible row; Enter then picks that narrowed
+  highlight.
+- `picker_model_page_esc_clears_the_filter_before_backing_out`
+  — first Esc clears and stays, second Esc
+  returns to Browse.
+- `picker_model_page_enter_on_an_empty_filter_match_picks_nothing`
+  — no effect, page stays, the empty-match line
+  renders.
+
+Changed pins, named:
+
+- `picker_model_list_esc_backs_out_and_the_manual_row_is_reachable`
+  → renamed
+  `picker_model_list_has_no_manual_row_and_esc_backs_out`:
+  the rendered page names no manual option,
+  Down clamps on the last model, and Enter
+  there picks it.
+- `picker_discovery_failure_reports_and_changes_nothing`
+  — its empty-discovery tail now asserts the
+  failure-shaped report (no effects, Browse,
+  "nothing was changed") instead of the
+  `ManualModel` effect.
+- `picker_enter_discovers_and_a_pick_selects_provider_and_model`
+  — the `PickModel` mode equality gains the
+  `filter` field (empty at open); behaviour
+  unchanged.
+
+## Counts (Linux, decomposed)
+
+| package | GROQ-USAGE-FIX @ c2bce79 | A8e follow-up 2 |
+|---|---|---|
+| root (rrg) | 259 | 259 |
+| gev (editor) | 550 | 550 |
+| gev-ai | 303 | 303 |
+| gev-cli | 79 | **83** (unit 54 → 58; integration 25) |
+| **grand total** | **1191** | **1195** |
+
+Delta: +4, the new model-page pins. Expected
+Windows: **1192** (the standing −3 delta is in
+gev-ai's lib, untouched). Goldens untouched.
+Editor code did not change, so the PTY smoke
+was not re-run; the GROQ-USAGE-FIX 67/67
+stands.
+
+## Measurements (reported as measured)
+
+- gev release: **9,322,664 B** (GROQ-USAGE-FIX:
+  9,321,224 B; +1,440 B measured).
+
+## Jojo's manual verification (Windows)
+
+1. `gev model`, Enter on a provider with many
+   models (Groq or OpenRouter): the model page
+   opens — just start typing (e.g. `oss`) and
+   the list narrows as you type, with the
+   `filter:` line counting the matches.
+   Backspace widens it; ↑/↓ move within the
+   narrowed list; Enter picks the highlighted
+   model.
+2. Esc once: the filter clears and the full
+   list returns. Esc again: back to the
+   provider list.
+3. The `✎ type a model name instead…` row no
+   longer appears at the bottom of the list.
