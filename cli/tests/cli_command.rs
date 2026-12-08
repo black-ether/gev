@@ -679,6 +679,40 @@ fn parent_shell_beats_a_contradictory_environment() {
 }
 
 #[test]
+fn no_clipboard_sequence_reaches_captured_output() {
+    // The A8h follow-up-2 copy is terminal-only:
+    // captured output (this harness — stdout and
+    // stderr both piped) is NOT a terminal, so no
+    // OSC 52 sequence and no copy note may appear
+    // anywhere, and stdout stays exactly the
+    // command. The terminal case is Jojo's manual
+    // check (the harness has no PTY).
+    let stub = start_stub(COMMAND);
+    let home = stored_home("clipboard", &stub);
+    let output = home.run(&["-c", "show the last five commits", "--shell", "bash"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{COMMAND}\n"));
+    let err = stderr(&output);
+    assert!(!err.contains("\x1b]52;"), "no OSC 52 off a terminal: {err:?}");
+    assert!(
+        !err.contains("copied to clipboard"),
+        "no copy note off a terminal: {err}"
+    );
+    // The piped shape likewise: stdout piped into
+    // the harness, the run identical, no sequence.
+    let output = home.run_stdin(
+        &["-c", "show the last five commits", "--shell", "bash"],
+        b"  \n",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{COMMAND}\n"));
+    let err = stderr(&output);
+    assert!(!err.contains("\x1b]52;"), "no OSC 52 when piped: {err:?}");
+    assert!(!err.contains("copied to clipboard"), "no copy note when piped: {err}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
 fn command_logging_is_opt_in_only() {
     // The ask's contract, carried over: no --log,
     // no log files — even with a log directory

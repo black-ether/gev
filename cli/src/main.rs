@@ -120,7 +120,13 @@
 //! `COMSPEC` → cmd behind them; on Unix the
 //! `$SHELL` basename. No document context and no
 //! pipes for `-c` in v1 — a content-bearing pipe
-//! beside `-c` is a usage error.
+//! beside `-c` is a usage error. On a real
+//! terminal the cleaned command is also handed
+//! to the clipboard via OSC 52 — the sequence
+//! travels on stderr, so stdout stays the bare
+//! command even then; off a terminal (a pipe, a
+//! redirect, captured output) no sequence is
+//! emitted at all.
 //!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
@@ -803,6 +809,78 @@ fn clean_command_output(answer: &str) -> String {
     text.to_string()
 }
 
+// ---- Clipboard copy for `-c` (A8h follow-up 2) ---
+//
+// After a successful `-c`, the cleaned command is
+// ALSO handed to the terminal clipboard via OSC 52
+// — the mechanism the editor uses for its panel and
+// edit-selection copies (tui/src/clipboard.rs) — so
+// the user can paste it at their prompt instead of
+// re-typing or mouse-copying it. The framing is
+// matched byte for byte with the editor's:
+// `ESC ] 52 ; c ; <base64> BEL`. The encoder is a
+// small duplicate of the editor's, deliberately:
+// gev-cli does not depend on the editor crate (the
+// lightweight boundary), and gev-ai hosts no such
+// helper. OSC 52 is fire-and-forget — the terminal
+// gives no acknowledgement — so the copy is only
+// ever REPORTED as handed to the terminal, never as
+// a confirmed clipboard read-back; a terminal that
+// ignores OSC 52 (or gates it behind a setting)
+// simply keeps today's behaviour, with the command
+// still on stdout.
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode bytes as standard base64, including
+/// padding — the editor's encoder, mirrored.
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        encoded.push(BASE64_ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        encoded.push(BASE64_ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        encoded.push(if chunk.len() > 1 {
+            BASE64_ALPHABET[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            BASE64_ALPHABET[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+/// Build the OSC 52 clipboard sequence for `text`.
+fn osc52_sequence(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
+}
+
+/// Hand the generated command to the terminal
+/// clipboard, through the prompt seam: the sequence
+/// goes to the diagnostics channel (stderr), never
+/// to stdout, and only when the seam is the real
+/// terminal — a pipe, a file redirect or captured
+/// output sees no sequence, no note, and stdout
+/// stays exactly the command. The plain-words note
+/// follows the sequence and appears only when the
+/// sequence was actually emitted. `-c` only: no
+/// other flow calls this.
+fn copy_command_to_clipboard(prompt: &mut dyn Prompt, text: &str) {
+    if !prompt.is_terminal() {
+        return;
+    }
+    prompt.clipboard_sequence(&osc52_sequence(text));
+    prompt.note("gev: copied to clipboard");
+}
+
 /// The `-c` form, fully parsed: the instruction,
 /// the shell name as given (validated during the
 /// parse), and the ask flags it composes with.
@@ -976,8 +1054,10 @@ fn command(spec: &CommandSpec) -> i32 {
 /// gate at the dispatch boundary, then the turn
 /// — a bare turn (no document) whose reply is
 /// cleaned and printed. The generated text goes
-/// to stdout and nowhere else; nothing in this
-/// path executes it.
+/// to stdout (and, over a real terminal, to the
+/// clipboard via OSC 52 on stderr — the A8h
+/// follow-up-2 copy); nothing in this path
+/// executes it.
 fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
     let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
         eprintln!(
@@ -1012,6 +1092,12 @@ fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
             let _ = lock.write_all(text.as_bytes());
             let _ = lock.write_all(b"\n");
             let _ = lock.flush();
+            drop(lock);
+            // The clipboard copy rides AFTER the
+            // stdout write, on the diagnostics
+            // channel, and only over a real
+            // terminal (see copy_command_to_clipboard).
+            copy_command_to_clipboard(prompt, &text);
             0
         }
         Err(code) => code,
@@ -3652,6 +3738,14 @@ trait Prompt {
     /// A progress/explanation line (stderr in the
     /// real terminal; recorded under test).
     fn note(&mut self, text: &str);
+    /// Write an OSC 52 clipboard sequence verbatim
+    /// to the diagnostics channel — no newline is
+    /// added (the sequence is self-terminating).
+    /// Only the real terminal writes anything;
+    /// scripted seams record the sequence instead.
+    /// The default writes nothing, so a seam that
+    /// does not model a terminal stays silent.
+    fn clipboard_sequence(&mut self, _sequence: &str) {}
     /// A visible one-line answer; `None` when the
     /// user cancels (Esc/Ctrl-C) or input ends.
     fn line(&mut self, label: &str) -> Option<String>;
@@ -3700,6 +3794,11 @@ impl Prompt for TerminalPrompt {
 
     fn note(&mut self, text: &str) {
         eprintln!("{text}");
+    }
+
+    fn clipboard_sequence(&mut self, sequence: &str) {
+        let _ = std::io::stderr().write_all(sequence.as_bytes());
+        let _ = std::io::stderr().flush();
     }
 
     fn line(&mut self, label: &str) -> Option<String> {
@@ -5547,6 +5646,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn osc52_sequence_matches_the_editor_framing() {
+        // The editor's own vectors (its clipboard
+        // tests): the CLI's encoder must produce
+        // the identical bytes — one framing across
+        // the product.
+        assert_eq!(osc52_sequence("fn"), "\x1b]52;c;Zm4=\x07");
+        assert_eq!(osc52_sequence(""), "\x1b]52;c;\x07");
+        // Base64 padding, exercised both ways: a
+        // 20-byte command pads with one '=', a
+        // 22-byte command with '=='.
+        assert_eq!(
+            osc52_sequence("git log --oneline -5"),
+            "\x1b]52;c;Z2l0IGxvZyAtLW9uZWxpbmUgLTU=\x07"
+        );
+        assert_eq!(
+            osc52_sequence("Get-ChildItem -Recurse"),
+            "\x1b]52;c;R2V0LUNoaWxkSXRlbSAtUmVjdXJzZQ==\x07"
+        );
+        // Non-ASCII text rides as its UTF-8 bytes.
+        assert_eq!(
+            osc52_sequence("echo héllo"),
+            "\x1b]52;c;ZWNobyBow6lsbG8=\x07"
+        );
+    }
+
+    #[test]
+    fn command_clipboard_copy_is_emitted_iff_terminal() {
+        // The seam pin for the -c clipboard copy:
+        // over a terminal seam the sequence — of
+        // exactly the text handed in, which the
+        // caller has already cleaned — is recorded
+        // on the diagnostics capture, and the
+        // plain-words note accompanies it.
+        let mut prompt = ScriptedPrompt::new().with_terminal();
+        copy_command_to_clipboard(&mut prompt, "git log --oneline -5");
+        assert_eq!(
+            prompt.clipboards,
+            vec!["\x1b]52;c;Z2l0IGxvZyAtLW9uZWxpbmUgLTU=\x07".to_string()]
+        );
+        assert!(
+            prompt.notes_text().contains("copied to clipboard"),
+            "the note accompanies the sequence: {}",
+            prompt.notes_text()
+        );
+        // Off a terminal (a pipe, a redirect,
+        // captured output): no sequence, no note —
+        // the run is exactly today's.
+        let mut prompt = ScriptedPrompt::new();
+        copy_command_to_clipboard(&mut prompt, "git log --oneline -5");
+        assert!(prompt.clipboards.is_empty(), "no sequence off a terminal");
+        assert!(
+            !prompt.notes_text().contains("copied to clipboard"),
+            "no note off a terminal"
+        );
+    }
+
     // ---- A8f snapshot identity -------------------
 
     #[test]
@@ -6000,10 +6156,19 @@ auth = \"none\"
     #[derive(Default)]
     struct ScriptedPrompt {
         interactive: bool,
+        /// Models the real terminal for the seams
+        /// that gate on it (the model picker, the
+        /// `-c` clipboard copy): `is_terminal`
+        /// reports this flag.
+        terminal: bool,
         lines: VecDeque<Option<String>>,
         secrets: VecDeque<Option<String>>,
         confirms: VecDeque<bool>,
         notes: Vec<String>,
+        /// The OSC 52 sequences the seam was asked
+        /// to emit, verbatim — the stderr capture
+        /// the clipboard pins read.
+        clipboards: Vec<String>,
         /// Every prompt call, in order, as
         /// `line:<label>` / `secret:<label>` /
         /// `confirm:<label>` — the A8e follow-up's
@@ -6032,6 +6197,10 @@ auth = \"none\"
             self.confirms.push_back(yes);
             self
         }
+        fn with_terminal(mut self) -> ScriptedPrompt {
+            self.terminal = true;
+            self
+        }
         fn notes_text(&self) -> String {
             self.notes.join("\n")
         }
@@ -6041,8 +6210,14 @@ auth = \"none\"
         fn interactive(&self) -> bool {
             self.interactive
         }
+        fn is_terminal(&self) -> bool {
+            self.terminal
+        }
         fn note(&mut self, text: &str) {
             self.notes.push(text.to_string());
+        }
+        fn clipboard_sequence(&mut self, sequence: &str) {
+            self.clipboards.push(sequence.to_string());
         }
         fn line(&mut self, label: &str) -> Option<String> {
             self.calls.push(format!("line:{label}"));
@@ -6774,8 +6949,14 @@ auth = \"none\"
         fn interactive(&self) -> bool {
             true
         }
+        fn is_terminal(&self) -> bool {
+            self.inner.is_terminal()
+        }
         fn note(&mut self, text: &str) {
             self.inner.note(text);
+        }
+        fn clipboard_sequence(&mut self, sequence: &str) {
+            self.inner.clipboard_sequence(sequence);
         }
         fn line(&mut self, label: &str) -> Option<String> {
             self.inner.line(label)
