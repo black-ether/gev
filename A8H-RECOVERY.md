@@ -16,6 +16,13 @@ the record update. The follow-up awaits Jojo's Windows
 manual verification (the six-scenario matrix in its
 section).
 
+**Follow-up 2 staged on top** (Jojo's request,
+2026-12-08): the generated command is copied to the
+clipboard via OSC 52 — see the follow-up-2 section
+below. Commit `62d4fff` (implementation + tests), plus
+this record. Awaits Jojo's Windows manual verification
+(the follow-up-2 manual check in its section).
+
 ## What was built (gev-cli only; no other package touched)
 
 `gev -c "instruction"` generates ONE shell command for the
@@ -384,6 +391,103 @@ And in any scenario, `--shell <name>` still wins
 over the parent, and a `-c` from a non-shell parent
 (an IDE's run button, a script host) falls through
 to env detection exactly as before.
+
+## Follow-up 2 (2026-12-08): the command is copied to the clipboard (OSC 52)
+
+Jojo asked for the generated command at his cursor;
+shell integration was judged too messy to set up, and
+he chose instead: the `-c` result is automatically
+copied to the clipboard. The mechanism is **OSC 52** —
+the same mechanism the editor already uses for its
+panel and edit-selection copies — so this reuses an
+established in-product precedent, adds no
+dependencies, and needs no shell setup.
+
+**As built** (gev-cli only; commit `62d4fff`):
+
+- After a successful `-c`, gev emits the OSC 52
+  sequence carrying the **final cleaned command** —
+  the exact text printed to stdout, minus the
+  trailing newline — so the clipboard holds the
+  command, ready to paste at the prompt. The
+  framing matches the editor's byte for byte:
+  `ESC ] 52 ; c ; <base64> BEL`. The encoder is a
+  small duplicate of the editor's
+  (`tui/src/clipboard.rs`): gev-cli does not depend
+  on the editor crate (the lightweight boundary),
+  and gev-ai hosts no such helper — stated plainly
+  rather than hidden.
+- **Gating:** the copy happens only when the prompt
+  seam is the real terminal (`Prompt::is_terminal`,
+  the seam the model picker already gates on). The
+  sequence is emitted on the **stderr side** through
+  a new seam method (`Prompt::clipboard_sequence`;
+  the real terminal writes it verbatim, no newline
+  added), so stdout stays the pure command text even
+  on a terminal. Off a terminal — a pipe, a file
+  redirect, captured test output — no sequence is
+  emitted, no note is printed, and the run is
+  byte-identical to before this follow-up.
+- The completion note **`gev: copied to clipboard`**
+  (stderr, after the progress line) appears only
+  when the sequence was actually emitted.
+- **Scope: `-c` only.** Ask, document and model
+  flows copy nothing — an answer clobbering the
+  clipboard unasked is a different product decision,
+  not this one. The never-executes and fence-strip
+  behaviour is unchanged.
+- **Graceful degradation:** OSC 52 is
+  fire-and-forget — the terminal gives no
+  acknowledgement, so the note reports the hand-off,
+  never a confirmed read-back. A terminal that
+  ignores OSC 52 (some gate it behind a setting)
+  simply keeps the pre-follow-up behaviour: the
+  command is still on stdout, nothing breaks.
+
+**Tests** (3 new, all gev-cli; no existing pin
+changed — the ScriptedPrompt seam gained a terminal
+flag whose default preserves every prior scripted
+behaviour):
+
+- `osc52_sequence_matches_the_editor_framing` —
+  the editor's own vectors (`fn`, empty), both
+  base64 paddings (one `=`, two `==`), and a UTF-8
+  command riding as its bytes.
+- `command_clipboard_copy_is_emitted_iff_terminal` —
+  the seam pin: over a terminal seam the sequence
+  (of exactly the cleaned text) is recorded on the
+  diagnostics capture with the note; off a terminal,
+  neither.
+- `no_clipboard_sequence_reaches_captured_output`
+  (binary) — plain and piped captured runs: stdout
+  byte-identical to the bare command, no
+  `\x1b]52;` anywhere in stderr, no copy note. The
+  terminal-positive case cannot run in this harness
+  (no PTY); it is Jojo's manual check (item 9).
+
+**Counts and size (follow-up 2):** grand total
+**1257 Linux** (rrg 259, gev-ai 307, gev-editor 551,
+gev-cli **140**: unit 85, cli_ask 11, cli_command 11,
+cli_delegate 9, cli_model 4, cli_pipes 17,
+cli_setup 3) — +3 over the follow-up baseline
+(1254). Expected Windows total: **1252** (the
+standing −5 delta: −3 in gev-ai's lib, 2 Linux-only
+live parent tests; the 3 new tests are
+platform-independent). Goldens untouched. gev
+release: **9,418,512 B** — **+1,768 B measured**
+over the parent-detection follow-up (9,416,744 B).
+
+### Jojo's manual check (follow-up 2)
+
+9. **Clipboard copy:** in Windows Terminal (pwsh),
+   run any `gev -c "…"`: the progress line runs,
+   then `gev: copied to clipboard`; press **Ctrl+V**
+   at the prompt — the bare command pastes in,
+   unexecuted, ready to edit or run. Then the pipe
+   case: `gev -c "…" | Set-Clipboard` (or any pipe)
+   — stdout carries only the command, no copy note
+   appears, and nothing but the piped text reaches
+   the clipboard from gev's side.
 
 ## Jojo's manual subset (Windows)
 
