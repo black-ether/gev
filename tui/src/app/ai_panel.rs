@@ -1413,6 +1413,18 @@ impl Model {
         }
         let cfg = self.ai.session.config().cloned().unwrap_or_default();
         logger.add_secret(self.ai_key_for(&cfg).as_deref());
+        // The request asks as the builder will
+        // actually send them: the OpenRouter usage
+        // extension only goes to openrouter.ai
+        // (GROQ-USAGE-FIX), so the record names it
+        // only there.
+        let mut request_params = serde_json::json!({
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if ai::usage_include_applies(&cfg.base_url) {
+            request_params["usage"] = serde_json::json!({ "include": true });
+        }
         logger.session_start(serde_json::json!({
             "gev_version": env!("CARGO_PKG_VERSION"),
             "file": {
@@ -1428,11 +1440,7 @@ impl Model {
             "system_prompt_extra": cfg.system_prompt_extra,
             "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
             "context_policy": cfg.context_policy.as_str(),
-            "request_params": {
-                "stream": true,
-                "usage": { "include": true },
-                "stream_options": { "include_usage": true },
-            },
+            "request_params": request_params,
             "soft_cap_tokens": ai::SOFT_CAP_TOKENS,
             "max_fetch_rounds": ai::MAX_FETCH_ROUNDS,
             "log_dir": dir.display().to_string(),

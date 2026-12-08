@@ -558,3 +558,133 @@ From `target\release`, with your real configuration:
    fixed entry.
 8. Piped sanity: `gev model | more` still prints
    the plain status (the picker is terminal-only).
+
+---
+
+# GROQ-USAGE-FIX — the OpenRouter `usage` ask no longer goes to every provider (2026-12-08)
+
+A gev-ai client fix riding the A8e staging line for
+Jojo's next verification pass; it does not reopen
+A8e. Source: Hana's repro, relayed by Jojo.
+
+## The bug
+
+Adding Groq as a Custom provider
+(`https://api.groq.com/openai/v1`, Stored auth,
+model `openai/gpt-oss-20b`): key storage, model
+list and model pick all worked, but chat failed —
+HTTP 400, "property 'usage' is unsupported".
+`build_request_body()` in `ai/src/client.rs`
+unconditionally sent `"usage": {"include": true}`.
+That field is OpenRouter's usage-accounting
+extension, not a standard OpenAI property, and
+strict providers reject unknown top-level
+properties. The standard
+`"stream_options": {"include_usage": true}` ask
+is unrelated and stays for every provider.
+
+## Branch taken: the FALLBACK (host gate), and why
+
+Hana's preferred fix was dropping the field
+entirely, conditional on first verifying live
+against OpenRouter that cost/usage still returns
+without it (their docs now say usage is returned
+automatically). That live check **could not be
+performed from this VM**: the only OpenRouter
+route in the VM's gev config home names
+`api_key_env = "OPENROUTER_API_KEY"`, and that
+variable is not set in the VM's environment; no
+gevcard credential store exists on the VM either.
+Jojo's working credentials live on his Windows
+machine and were not used. With the check
+unperformed, the fallback governs:
+
+- New shared predicate
+  `usage_include_applies(base_url)` in
+  `ai/src/client.rs`: true iff the endpoint's
+  host — parsed by the existing shared
+  `endpoint_origin` (lowercased host, port/case
+  normalised), never string-matched — is exactly
+  `openrouter.ai`.
+- `build_request_body` adds the `usage` field
+  only when the predicate holds. Every other
+  provider's body is byte-for-byte what it was,
+  minus the field.
+- The predicate's doc comment records the
+  pending live check: if a future live OpenRouter
+  request confirms cost returns with the field
+  dropped, the gate and the field can both go.
+
+## The log descriptors follow the wire
+
+Both hosts' research-log `session_start` records
+hard-coded the same `request_params` summary with
+the `usage` ask named unconditionally. They now
+build that summary through the same predicate
+(editor: `tui/src/app/ai_panel.rs` via the
+`tui/src/ai.rs` re-export; CLI:
+`cli/src/main.rs`), so the record names the ask
+only when it will actually be sent. The recorded
+request body itself was already the builder's
+exact bytes and needed no change.
+
+## Tests (3 new, all in gev-ai's lib)
+
+- `request_body_omits_usage_for_non_openrouter_hosts`
+  — builder pin: Groq's URL, a lookalike host
+  (`openrouter.ai.example.com`), loopback, and an
+  unparseable URL all produce no top-level
+  `usage`; `stream_options.include_usage` still
+  true in each.
+- `request_body_includes_usage_for_openrouter_hosts`
+  — builder pin: the canonical URL, a
+  mixed-case host, and an explicit `:443` port
+  all carry `"usage": {"include": true}`.
+- `test_connection_chat_step_sends_no_usage_off_openrouter`
+  — wire pin through `test_connection` itself
+  (its chat step spawns the real request over the
+  same builder) against the blocking recording
+  stub: the body the stub receives parses as
+  JSON with no `usage` field. This is also the
+  `test_connection` coverage: there is one
+  builder, and this test exercises its path end
+  to end.
+
+## Counts (Linux, decomposed)
+
+| package | A8e follow-up @ 13b71d8 | GROQ-USAGE-FIX |
+|---|---|---|
+| root (rrg) | 259 | 259 |
+| gev (editor) | 550 | 550 |
+| gev-ai | 300 | **303** (lib 279 → 282; integration 21) |
+| gev-cli | 79 | 79 |
+| **grand total** | **1188** | **1191** |
+
+Delta: +3, the new gev-ai pins. Expected Windows:
+**1188** (the standing −3 delta is in gev-ai's
+lib; the three new pins are platform-independent).
+Goldens untouched. Editor code changed (the log
+descriptor only), so the PTY smoke was re-run
+against this tree's release gev-editor:
+**67/67** (log in `~/workspace/groq-usage-fix-smoke/`).
+
+## Measurements (reported as measured)
+
+- gev release: **9,321,224 B** (A8e follow-up:
+  9,316,544 B; +4,680 B measured).
+- gev-editor release: 53,656,568 B.
+
+## Jojo's manual verification (Windows)
+
+1. The original repro, now expected to pass:
+   Groq as a Custom provider
+   (`https://api.groq.com/openai/v1`, Stored,
+   `openai/gpt-oss-20b`), ask anything — chat
+   answers instead of the 400.
+2. OpenRouter still answers as before, and the
+   panel's usage line still shows cost when the
+   provider reports it (the gate keeps the ask
+   for openrouter.ai, so no behaviour change is
+   expected there — this is the observation that
+   would, over time, support dropping the field
+   entirely).
