@@ -33,8 +33,11 @@ impl Model {
     /// the next section's start anywhere in the tree. The
     /// gap before the first section stays unowned. Shared
     /// by edit entry and the save path, so a section's
-    /// buffer range is computed exactly one way.
-    fn edit_range(&self, section: &rrg::model::Section) -> (usize, usize) {
+    /// buffer range is computed exactly one way. (Also
+    /// the A8i landing's yardstick: a selection block is
+    /// editable exactly when it lies inside its edit
+    /// home's range — see `app::ai_panel`.)
+    pub(super) fn edit_range(&self, section: &rrg::model::Section) -> (usize, usize) {
         let mut start_lines = std::collections::HashSet::new();
         let mut stack: Vec<&rrg::model::Section> = self.outline.sections.iter().collect();
         while let Some(s) = stack.pop() {
@@ -54,8 +57,11 @@ impl Model {
     /// Build a fresh edit state over `section` (range from
     /// `edit_range`, lines and endings from the raw facts,
     /// cursor on buffer line `cursor_line`). `None` when
-    /// the view has no file backing.
-    fn make_edit_state(
+    /// the view has no file backing. (The A8i landing
+    /// builds its draft through this same constructor —
+    /// one buffer construction for hand edits and AI
+    /// drafts alike.)
+    pub(super) fn make_edit_state(
         &self,
         path: Path,
         section: &rrg::model::Section,

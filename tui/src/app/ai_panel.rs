@@ -26,9 +26,9 @@ use rrg::model::Section;
 
 use crate::ai;
 use crate::ailog;
-use crate::model::{Path, RowKind};
+use crate::model::{Node, Path, RowKind};
 
-use super::{render, Model};
+use super::{make_live, render, Model};
 
 /// One entry of the AI panel's transcript (see
 /// `crate::ai` for the protocol and client). The
@@ -57,6 +57,33 @@ pub(super) enum AiEntry {
     /// A fetch notice, an error, or another panel-level
     /// fact, rendered muted.
     Notice(String),
+}
+
+/// An A8i proposal: a completed turn's reply extracted
+/// to exactly one clean fenced block (see
+/// `extract_proposal`), held as panel state tied to
+/// that turn — the selection target it answers, the
+/// containing section it would land in, and the
+/// replacement lines. It exists only between the
+/// turn's completion and its consumption: Enter
+/// (apply-as-draft) lands it, a new send supersedes
+/// it, and closing the panel or resetting the
+/// conversation discards it. It is never written
+/// anywhere else — no file, no state key, no log
+/// beyond the research log's ordinary turn record.
+#[derive(Debug, Clone)]
+pub(super) struct AiProposal {
+    /// The selection target snapshot the turn was
+    /// sent against (the conversation's target,
+    /// cloned at completion).
+    target: ai::Target,
+    /// The containing section's index path — the
+    /// draft's edit home resolves from it.
+    container_path: Path,
+    /// The extracted replacement lines (the block's
+    /// content, split; endings are Policy B's to
+    /// assign at the splice, never the model's).
+    lines: Vec<String>,
 }
 
 /// The AI ask panel's state (Phase 1, explain only).
@@ -99,6 +126,12 @@ pub struct AiPanel {
     /// Fixed for the conversation's life.
     pub(super) target: Option<ai::Target>,
     pub(super) target_path: Option<Path>,
+    /// The pending A8i proposal from the last
+    /// completed turn, when its reply extracted to
+    /// one clean fenced block against a selection
+    /// target (see `AiProposal`). Enter on an empty
+    /// input applies it as a draft.
+    proposal: Option<AiProposal>,
     /// Transcript entry indices of the in-flight turn's
     /// thinking / answer, while streaming.
     thinking_entry: Option<usize>,
@@ -668,6 +701,192 @@ fn section_at<'a>(sections: &'a [Section], path: &[usize]) -> Option<&'a Section
         level = &s.children;
     }
     current
+}
+
+/// The A8i edit protocol note (modeless, per the
+/// plan's Amendment 2): appended to the first user
+/// message of a conversation whose target is a
+/// selection — the only send-side difference between
+/// an ask and a potential edit. The wording is
+/// conditional on purpose: an explanation ask against
+/// the same selection is untouched by it, and a
+/// rewrite ask is told the one shape whose reply can
+/// land as a draft (see `extract_proposal`). The
+/// system message is never touched — ask and edit
+/// sends share it byte for byte.
+const EDIT_PROTOCOL_NOTE: &str = "\n\n[gev note: the user may ask you to rewrite the selected lines. If they do, reply with the complete replacement for the whole selection as exactly one fenced code block and nothing else — no prose before or after it, no explanation, no second block, no diff, and no line numbers. Emit the replacement in full, not a fragment.]";
+
+/// The tag names that open a think block
+/// (reasoning models wrap their chain-of-thought
+/// in one of these before the actual reply).
+const THINK_TAG_NAMES: [&str; 2] = ["think", "thinking"];
+
+/// Whether a think opening tag starts at byte `i` —
+/// `<name` (ASCII case-insensitive, either name in
+/// THINK_TAG_NAMES) followed by `>`, `/`, whitespace
+/// or the end of the text — returning the name's
+/// length when it does. A `<` starting a longer
+/// lookalike name (`<thinkingoutloud>`) is not a tag.
+fn think_open_tag_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'<') || bytes.get(i + 1) == Some(&b'/') {
+        return None;
+    }
+    let rest = &bytes[i + 1..];
+    for name in THINK_TAG_NAMES {
+        let name = name.as_bytes();
+        if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+            match rest.get(name.len()) {
+                None => return Some(name.len()),
+                Some(&b) if b == b'>' || b == b'/' || b.is_ascii_whitespace() => {
+                    return Some(name.len());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Find the end of the first think closing tag at
+/// or after byte `from` — `</name`, optional
+/// whitespace, then `>` — returning the index
+/// just past that `>`. Either recognised name
+/// closes a block: reasoning ends at the first
+/// close tag, whatever spelling opened it.
+fn think_close_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let rest = &bytes[i + 2..];
+            for name in THINK_TAG_NAMES {
+                let name = name.as_bytes();
+                if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+                    let mut j = i + 2 + name.len();
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'>') {
+                        return Some(j + 1);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Remove every think block from the reply: a
+/// paired block goes whole, fences and all; a tag
+/// that never closes takes the rest of the reply
+/// with it — a reply that opens a think block and
+/// never leaves it is all reasoning and no answer.
+/// A self-closing tag (`<think/>`) has no block
+/// and only the tag goes. Hand-rolled scanning, no
+/// regex: the rule stays small, deterministic and
+/// auditable, in the codebase's style. Deliberately
+/// naive in one recorded way (the cleaner is
+/// defensive, not a parser): text whose literal
+/// content contains a think tag loses everything
+/// from that tag on, exactly as a fenced block
+/// inside reasoning is lost with the block.
+///
+/// This is the editor's own copy of the CLI's
+/// `-c` cleaner rule (A8h follow-up 4) — the same
+/// deliberate small duplication the clipboard
+/// encoder already has across the two hosts,
+/// recorded as such, not a shared-crate refactor.
+fn strip_think_blocks(answer: &str) -> String {
+    let bytes = answer.as_bytes();
+    let mut out = String::with_capacity(answer.len());
+    let mut segment = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if think_open_tag_at(bytes, i).is_some() {
+            // The opening tag runs to its `>`; no
+            // `>` at all means the tag itself is
+            // the tail of the reply.
+            let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') else {
+                out.push_str(&answer[segment..i]);
+                return out;
+            };
+            let tag_end = i + gt + 1;
+            out.push_str(&answer[segment..i]);
+            if bytes[tag_end - 2] == b'/' {
+                // Self-closing: nothing follows it
+                // that belongs to a block.
+                segment = tag_end;
+                i = tag_end;
+                continue;
+            }
+            match think_close_tag_end(bytes, tag_end) {
+                Some(end) => {
+                    segment = end;
+                    i = end;
+                }
+                None => return out,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&answer[segment..]);
+    out
+}
+
+/// Extract the A8i proposal from a completed turn's
+/// reply (the plan's §3.5 rule, strict): strip think
+/// blocks first, then the reply is a proposal
+/// exactly when what remains is ONE complete fenced
+/// block with nothing but whitespace outside it —
+/// and the block's content is not itself all
+/// whitespace (the empty rule: an empty block is a
+/// model failing, not a deletion request). Anything
+/// else — prose, prose around a block, two blocks,
+/// an unclosed fence — extracts to nothing: the
+/// reply stays an ordinary answer and no draft is
+/// ever offered. gev never guesses which part of a
+/// mixed reply is code.
+///
+/// This deliberately differs from the CLI `-c`
+/// cleaner, which strips one surrounding fence and
+/// otherwise accepts the raw reply: a `-c` reply
+/// lands on a clipboard for a human to read, while
+/// an A8i reply lands in a code buffer one Ctrl+S
+/// from disk. The returned lines are the block's
+/// content lines (`str::lines`: a trailing newline
+/// makes no phantom final line, and a `\r\n` loses
+/// its `\r` — the model does not get to smuggle
+/// endings past Policy B, which assigns them at the
+/// splice).
+fn extract_proposal(reply: &str) -> Option<Vec<String>> {
+    let stripped = strip_think_blocks(reply);
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut prose_outside = false;
+    for line in stripped.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_fence {
+                blocks.push(std::mem::take(&mut current));
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+        } else if in_fence {
+            current.push(line.to_string());
+        } else if !line.trim().is_empty() {
+            prose_outside = true;
+        }
+    }
+    if in_fence || prose_outside || blocks.len() != 1 {
+        return None;
+    }
+    let lines = blocks.pop().unwrap();
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+    Some(lines)
 }
 
 impl Model {
@@ -1459,6 +1678,7 @@ impl Model {
         self.ai.entries.clear();
         self.ai.target = None;
         self.ai.target_path = None;
+        self.ai.proposal = None;
         self.ai.thinking_entry = None;
         self.ai.answer_entry = None;
         self.ai.dropdown = None;
@@ -2137,7 +2357,7 @@ impl Model {
         messages.extend(self.ai.session.history().iter().cloned());
         if self.ai.session.history_is_empty() {
             if let Some(t) = &self.ai.target {
-                let first = match cfg.context_policy {
+                let mut first = match cfg.context_policy {
                     ai::ContextPolicy::Full => {
                         let outline = ai::outline_context(
                             self.active_sections(),
@@ -2154,6 +2374,17 @@ impl Model {
                     ai::ContextPolicy::Folded => self.ai_folded_first_message(t, question),
                     ai::ContextPolicy::View => self.ai_view_first_message(Some(t), question),
                 };
+                // A8i (modeless): a selection target
+                // also carries the edit protocol note,
+                // appended host-side to the first user
+                // message — under every policy, since
+                // it rides the assembled message, and
+                // inside the token estimate, since the
+                // preview assembles through here too.
+                // The system message is untouched.
+                if t.selection {
+                    first.push_str(EDIT_PROTOCOL_NOTE);
+                }
                 messages.push(ai::ChatMessage::user(first));
             } else if cfg.context_policy == ai::ContextPolicy::View {
                 // No target at all: under the view
@@ -2177,6 +2408,14 @@ impl Model {
         };
         if self.ai.streaming() {
             return format!("asking {} @ {}…", cfg.model, cfg.host());
+        }
+        // A8i: a pending proposal owns the line —
+        // the next Enter does not send, it lands
+        // the draft, and the line says so before
+        // the key is pressed.
+        if self.ai.proposal.is_some() {
+            return "draft ready — Enter to review it in the editor · Esc discards the proposal"
+                .to_string();
         }
         if cfg.wants_key() && self.ai_key_for(cfg).is_none() {
             return format!(
@@ -2338,6 +2577,91 @@ impl Model {
                 }
             }
         }
+    }
+
+    /// The edit home of a selection's containing
+    /// section: the section an A8i draft is built
+    /// over, as (edit path, display depth). A display
+    /// node compresses a wrapper chain into one row
+    /// keyed by its head, and edit entry resolves a
+    /// chain at its head (the chain head's buffer is
+    /// the one the display numbers) — so when the
+    /// container is a chain's rendered target, the
+    /// home is the chain's head section, whose range
+    /// covers the container's. A container no display
+    /// node renders as head or target (an intermediate
+    /// chain link) is its own home, at its tree depth.
+    fn ai_edit_home(&self, container: &Path) -> (Path, usize) {
+        let mut stack: Vec<&Node> = self.nodes.iter().collect();
+        while let Some(n) = stack.pop() {
+            if n.head == *container || n.target == *container {
+                return (n.head.clone(), n.depth);
+            }
+            stack.extend(n.children.iter());
+        }
+        (container.clone(), container.len())
+    }
+
+    /// The A8i send-time range-shape check (the
+    /// plan's §2.2): the landing machinery is one
+    /// edit buffer over one section's edit range, so
+    /// a selection send is an edit candidate exactly
+    /// when its snapshot is ONE contiguous block,
+    /// inside ONE section (its edit home's range —
+    /// the section plus its trailing blank gap).
+    /// Anything else refuses BY NAME before any
+    /// network use, so a refused shape never spends
+    /// a request: multi-block, cross-section / gap /
+    /// header-only (no container), and a block
+    /// running outside its section's editable lines.
+    /// Under the modeless design every selection
+    /// send carries the protocol note, so the check
+    /// gates the send itself, not a mode. Non-
+    /// selection targets are untouched: section and
+    /// gap asks proceed exactly as before.
+    ///
+    /// Comments view is deliberately NOT in this
+    /// set: selection-ask there is shipped behaviour
+    /// (the plan's §2.5 — and the PTY smoke pins a
+    /// comments-view selection ask going out), so
+    /// its sends proceed as asks; the edit refusal
+    /// for a comments-view selection lives at the
+    /// LANDING instead (`ai_apply_draft`), where a
+    /// draft attempt refuses with edit entry's own
+    /// wording. The §6 table's send-time row for
+    /// comments view was written against the armed-
+    /// mode design, where an edit send was a
+    /// distinct thing; modeless, the landing is the
+    /// first moment an edit is actually attempted.
+    fn ai_edit_shape_check(&self) -> Result<(), String> {
+        let Some(t) = &self.ai.target else {
+            return Ok(());
+        };
+        if !t.selection {
+            return Ok(());
+        }
+        if self.view == super::ViewKind::Comments {
+            return Ok(());
+        }
+        if t.blocks.len() != 1 {
+            return Err(format!(
+                "sending refused — nothing was sent: the selection covers {} separate blocks, and rewriting a selection takes one continuous range of lines inside a single section",
+                t.blocks.len()
+            ));
+        }
+        let Some(container) = &self.ai.target_path else {
+            return Err("sending refused — nothing was sent: the selection isn't inside a single section (it spans sections, or sits in the gap between them), and rewriting a selection takes lines inside one section".to_string());
+        };
+        let (home, _) = self.ai_edit_home(container);
+        let Some(section) = section_at(self.active_sections(), &home) else {
+            return Err("sending refused — nothing was sent: the selection's section no longer resolves, so it can't be rewritten — re-select and ask again".to_string());
+        };
+        let (start, end) = self.edit_range(section);
+        let block = &t.blocks[0];
+        if block.start_line < start || block.end_line > end {
+            return Err("sending refused — nothing was sent: the selection runs outside its section's editable lines (the section itself and its trailing blank lines), and rewriting a selection takes lines inside one section".to_string());
+        }
+        Ok(())
     }
 
     /// A8d (W2): the send-time freshness gate. The
@@ -2521,6 +2845,14 @@ impl Model {
             self.ai.target = Some(target);
             self.ai.target_path = path;
         }
+        // A8i: the range-shape check — a selection
+        // whose shape the v1 landing can't hold
+        // refuses here, by name, before the question
+        // is assembled or anything is transmitted.
+        if let Err(notice) = self.ai_edit_shape_check() {
+            self.ai_notice(notice);
+            return;
+        }
         let typed = self.ai.input.trim().to_string();
         let question = if typed.is_empty() {
             self.ai_default_question().to_string()
@@ -2536,6 +2868,12 @@ impl Model {
                 self.ai.input.clear();
                 self.ai.input_cursor = 0;
                 self.ai.follow = true;
+                // A new turn supersedes any pending
+                // proposal: it was the previous
+                // turn's offer, and this send's
+                // reply is the one that may replace
+                // it.
+                self.ai.proposal = None;
             }
             // The warning is armed in the session; the
             // preview line shows it. Nothing else
@@ -5361,6 +5699,19 @@ impl Model {
                             self.ai.entries.remove(i);
                         }
                     }
+                    // A committed final answer: the one
+                    // disposition an A8i proposal can be
+                    // extracted from.
+                    ai::AnswerDisposition::Final => {
+                        if let Some(i) = aidx {
+                            if let Some(AiEntry::Answer { usage: u, .. }) =
+                                self.ai.entries.get_mut(i)
+                            {
+                                *u = usage;
+                            }
+                        }
+                        self.ai_note_proposal(aidx);
+                    }
                     _ => {
                         if let Some(i) = aidx {
                             if let Some(AiEntry::Answer { usage: u, .. }) =
@@ -5405,6 +5756,171 @@ impl Model {
             }
             ai::Outcome::TurnEnded => {}
         }
+    }
+
+    /// A8i: a Final reply against a selection target
+    /// is offered as a draft when it extracts to
+    /// exactly one clean fenced block (see
+    /// `extract_proposal`). The proposal is held as
+    /// panel state tied to the turn — the target
+    /// snapshot, its containing section, the lines —
+    /// and the offer is announced once, here; the
+    /// preview line carries it from then on. A reply
+    /// that doesn't extract is just an answer
+    /// (Amendment 2): no offer, no failure notice,
+    /// nothing held.
+    fn ai_note_proposal(&mut self, entry: Option<usize>) {
+        let Some(target) = &self.ai.target else {
+            return;
+        };
+        if !target.selection {
+            return;
+        }
+        let Some(i) = entry else {
+            return;
+        };
+        let Some(AiEntry::Answer { text, .. }) = self.ai.entries.get(i) else {
+            return;
+        };
+        let text = text.clone();
+        let Some(lines) = extract_proposal(&text) else {
+            return;
+        };
+        let Some(container_path) = self.ai.target_path.clone() else {
+            return;
+        };
+        self.ai.proposal = Some(AiProposal {
+            target: target.clone(),
+            container_path,
+            lines,
+        });
+        self.ai_notice(
+            "draft ready — Enter to review it in the editor · Esc closes and discards the proposal"
+                .to_string(),
+        );
+        self.ai.follow = true;
+    }
+
+    /// A8i: land the pending proposal as a draft edit
+    /// session (Enter on an empty input while a
+    /// proposal is pending). The panel closes and the
+    /// editor opens the containing section's edit
+    /// buffer — built through the same `make_edit_state`
+    /// as a hand-opened session — with the proposal
+    /// spliced over the selected lines by
+    /// `EditState::replace_lines`. From there
+    /// everything is the ordinary editor: review and
+    /// edit freely, Ctrl+S keeps it (hash guard and
+    /// all), Esc discards it (nothing was ever
+    /// written), Ctrl+Z undoes it — the model proposed
+    /// text; only the user's own save keystroke ever
+    /// writes the file.
+    ///
+    /// The landing re-validates before it splices
+    /// (the plan's §5.3, layer 2): the snapshot's
+    /// block source is compared against the live
+    /// lines for the same range. The panel is modal,
+    /// so the lines cannot have moved interactively —
+    /// the check exists because it is one comparison
+    /// at the exact seam where a future change (a
+    /// non-modal panel, a background reload) would
+    /// otherwise silently corrupt, and it is pinned by
+    /// a seam-level test that mutates the lines. A
+    /// mismatch refuses and drafts nothing. A proposal
+    /// identical to the selected lines short-circuits
+    /// beside it: drafting it would open a dirty
+    /// session whose save rewrites the file for
+    /// nothing. Either way the proposal is consumed —
+    /// the answer stays in the transcript, and a
+    /// fresh ask is the way to a fresh proposal.
+    fn ai_apply_draft(&mut self) {
+        let Some(proposal) = self.ai.proposal.take() else {
+            return;
+        };
+        if self.view == super::ViewKind::Comments {
+            self.ai_notice(
+                "editing isn't available in comments view yet — the proposal was discarded"
+                    .to_string(),
+            );
+            return;
+        }
+        if proposal.target.blocks.len() != 1 {
+            self.ai_notice(
+                "the proposal's selection no longer has a single editable range — nothing drafted; re-select and ask again"
+                    .to_string(),
+            );
+            return;
+        }
+        let block = proposal.target.blocks[0].clone();
+        if self.source_lines(block.start_line, block.end_line) != block.source {
+            self.ai_notice(
+                "the selected lines changed since the answer arrived — nothing drafted; re-select and ask again"
+                    .to_string(),
+            );
+            return;
+        }
+        if proposal.lines.join("\n") == block.source {
+            self.ai_notice(
+                "the proposal matches the selected lines — nothing to draft".to_string(),
+            );
+            return;
+        }
+        let (home, depth) = self.ai_edit_home(&proposal.container_path);
+        let state = {
+            let Some(section) = section_at(self.active_sections(), &home) else {
+                self.ai_notice(
+                    "the selection's section no longer resolves — nothing drafted; re-select and ask again"
+                        .to_string(),
+                );
+                return;
+            };
+            let (range_start, range_end) = self.edit_range(section);
+            if block.start_line < range_start || block.end_line > range_end {
+                self.ai_notice(
+                    "the selection no longer sits inside its section's editable lines — nothing drafted; re-select and ask again"
+                        .to_string(),
+                );
+                return;
+            }
+            let cursor_line = block.start_line - section.start_line;
+            self.make_edit_state(home.clone(), section, depth, cursor_line)
+        };
+        let Some(mut state) = state else {
+            self.ai_notice(
+                "editing unavailable: this view has no file backing — nothing drafted"
+                    .to_string(),
+            );
+            return;
+        };
+        let start_idx = block.start_line - state.start_line;
+        let end_idx = block.end_line - state.start_line;
+        state.replace_lines(start_idx, end_idx, &proposal.lines);
+        // Install the session exactly as edit entry
+        // does — the live provider over the new
+        // buffer, a fresh edit-scope search — with
+        // the AI-draft status in place of the plain
+        // edit hint, so the buffer's provenance is
+        // never ambiguous.
+        self.expanded.insert(home);
+        self.live = make_live(
+            &self.outline.lang,
+            self.lines.clone(),
+            self.highlights.as_ref(),
+            state.start_line,
+            state.orig_range,
+        );
+        self.edit = Some(state);
+        self.search.edit_matches.clear();
+        self.search.edit_current = None;
+        self.search.edit_stale_since = None;
+        self.search.edit_version = 0;
+        self.clear_selection();
+        self.ai.open = false;
+        self.status = Some(
+            "AI draft — review · Ctrl+S keeps it · Esc discards".to_string(),
+        );
+        self.rebuild();
+        self.ensure_selected_visible();
     }
 
     /// Cancel the in-flight request (Esc while
@@ -5559,12 +6075,24 @@ impl Model {
                 if self.ai.streaming() {
                     self.ai_cancel();
                 } else {
+                    // Closing the panel discards a
+                    // pending proposal with it (the
+                    // answer stays in the transcript
+                    // for the next open; the offer
+                    // does not survive).
+                    self.ai.proposal = None;
                     self.ai.open = false;
                 }
             }
             KeyCode::Enter => {
                 if self.ai.streaming() {
                     // Enter is inert mid-stream.
+                } else if self.ai.input.trim().is_empty() && self.ai.proposal.is_some() {
+                    // A8i: a pending proposal owns
+                    // Enter on an empty input — it
+                    // lands the draft instead of
+                    // sending or toggling thinking.
+                    self.ai_apply_draft();
                 } else if self.ai.input.trim().is_empty()
                     && self
                         .ai

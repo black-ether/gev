@@ -700,6 +700,77 @@ impl EditState {
         Some(text)
     }
 
+    /// Replace buffer lines `start_idx..=end_idx`
+    /// (buffer coordinates) with `texts`, one `BufLine`
+    /// per text — the bulk splice an AI draft lands
+    /// through (A8i): the proposal takes the place of the
+    /// selected lines inside the section's buffer, and
+    /// from there the ordinary machinery (review, Ctrl+S,
+    /// Esc, undo) owns it. The whole replace is ONE undo
+    /// unit (`UndoKind::Other`): Ctrl+Z in the draft
+    /// restores the pre-draft buffer, and after a save
+    /// the absorbed history carries the unit across the
+    /// save boundary like any other edit.
+    ///
+    /// Endings (Policy B, as pinned by the A8i plan):
+    /// each inserted line takes the ending a line created
+    /// at that point would take (`new_ending_at`'s rule —
+    /// the file's dominant ending, else the ending of the
+    /// line above, else LF) — EXCEPT the last inserted
+    /// line, which inherits the last replaced line's
+    /// ending exactly: that ending is the boundary
+    /// between the range and what follows it (or, at the
+    /// file's end, the final-newline state itself), so it
+    /// is preserved, never re-derived. A `None` there
+    /// stays `None`: a file without a trailing newline
+    /// keeps not having one, byte-exactly.
+    ///
+    /// The cursor lands on the first replaced line, any
+    /// in-buffer selection clears, and dirty/version move
+    /// as for any single mutation. An empty `texts` or an
+    /// out-of-range span is a no-op (the host checks the
+    /// shape before calling; the engine stays total).
+    pub fn replace_lines(&mut self, start_idx: usize, end_idx: usize, texts: &[String]) {
+        if texts.is_empty() || start_idx > end_idx || end_idx >= self.lines.len() {
+            return;
+        }
+        self.record(UndoKind::Other);
+        self.anchor = None;
+        let last_ending = self.lines[end_idx].ending;
+        // The ending context above the range: the buffer
+        // line above it, else the file line above the
+        // buffer (`above_ending`), as in `new_ending_at`.
+        let mut above: Option<Ending> = if start_idx > 0 {
+            Some(self.lines[start_idx - 1].ending)
+        } else {
+            self.above_ending
+        };
+        let mut fresh: Vec<BufLine> = Vec::with_capacity(texts.len());
+        for (i, text) in texts.iter().enumerate() {
+            let ending = if i + 1 == texts.len() {
+                last_ending
+            } else if let Some(dominant) = self.dominant {
+                dominant
+            } else {
+                match above {
+                    Some(e) if e.is_real() => e,
+                    _ => Ending::Lf,
+                }
+            };
+            above = Some(ending);
+            fresh.push(BufLine {
+                text: text.clone(),
+                ending,
+            });
+        }
+        self.lines.splice(start_idx..=end_idx, fresh);
+        self.cursor_line = start_idx;
+        self.cursor_col = 0;
+        self.dirty = true;
+        self.version += 1;
+        self.seal_undo();
+    }
+
     /// Consume the active selection ahead of a text
     /// mutation (typing, Enter): the range is deleted and
     /// the anchor cleared, WITHOUT dirty/version
@@ -3115,6 +3186,136 @@ mod tests {
         assert_eq!(e.undo(), Some(false));
         assert_eq!(texts(&e), vec!["ab"]);
         assert_eq!(e.undo(), None);
+    }
+
+    #[test]
+    fn replace_lines_splices_and_inherits_the_ranges_final_ending() {
+        // CRLF-dominant buffer; the replaced range's
+        // last line carries Lf. Non-final inserted
+        // lines take the dominant ending; the final
+        // inserted line inherits the replaced range's
+        // own final ending (Lf) — the boundary to
+        // what follows is preserved, not re-derived.
+        let mut e = buf(
+            &[
+                ("fn a() {", Ending::CrLf),
+                ("    x();", Ending::CrLf),
+                ("}", Ending::Lf),
+                ("tail", Ending::CrLf),
+            ],
+            Some(Ending::CrLf),
+        );
+        let version = e.version;
+        e.replace_lines(
+            1,
+            2,
+            &["    y();".to_string(), "    z();".to_string(), "}".to_string()],
+        );
+        assert_eq!(
+            texts(&e),
+            vec!["fn a() {", "    y();", "    z();", "}", "tail"]
+        );
+        assert_eq!(
+            endings(&e),
+            vec![
+                Ending::CrLf,
+                Ending::CrLf,
+                Ending::CrLf,
+                Ending::Lf,
+                Ending::CrLf
+            ]
+        );
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 0));
+        assert!(e.dirty);
+        assert_eq!(e.version, version + 1, "one mutation, one bump");
+    }
+
+    #[test]
+    fn replace_lines_at_the_buffer_end_preserves_a_none_ending() {
+        // The range ends at the file's unterminated
+        // last line: the last inserted line inherits
+        // `None`, so the file keeps having no final
+        // newline — byte-exactly.
+        let mut e = buf(
+            &[("fn a() {", Ending::Lf), ("}", Ending::None)],
+            Some(Ending::Lf),
+        );
+        e.replace_lines(1, 1, &["    y();".to_string(), "}".to_string()]);
+        assert_eq!(texts(&e), vec!["fn a() {", "    y();", "}"]);
+        assert_eq!(
+            endings(&e),
+            vec![Ending::Lf, Ending::Lf, Ending::None]
+        );
+    }
+
+    #[test]
+    fn replace_lines_without_a_dominant_reads_the_line_above_then_the_inserted() {
+        // No dominant ending: the first inserted line
+        // takes the ending of the line above the
+        // range (Cr); the next takes the first
+        // inserted line's (Cr again) — each new line
+        // reads the line above its own position.
+        let mut e = buf(
+            &[
+                ("head", Ending::Cr),
+                ("old", Ending::Lf),
+                ("tail", Ending::Lf),
+            ],
+            None,
+        );
+        e.replace_lines(
+            1,
+            1,
+            &["one".to_string(), "two".to_string(), "three".to_string()],
+        );
+        assert_eq!(texts(&e), vec!["head", "one", "two", "three", "tail"]);
+        assert_eq!(
+            endings(&e),
+            vec![
+                Ending::Cr,
+                Ending::Cr,
+                Ending::Cr,
+                Ending::Lf,
+                Ending::Lf
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_lines_is_one_undo_unit() {
+        let mut e = buf(
+            &[
+                ("fn a() {", Ending::Lf),
+                ("    x();", Ending::Lf),
+                ("}", Ending::Lf),
+            ],
+            None,
+        );
+        e.replace_lines(1, 2, &["    y();".to_string()]);
+        assert_eq!(texts(&e), vec!["fn a() {", "    y();"]);
+        assert!(e.can_undo());
+        // One undo restores the pre-replace buffer
+        // whole — text and the clean flag alike.
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["fn a() {", "    x();", "}"]);
+        assert!(!e.dirty, "back at the on-disk content: clean");
+        assert_eq!(e.undo(), None, "the replace was a single unit");
+        // And redo replays it as one step too.
+        assert_eq!(e.redo(), Some(false));
+        assert_eq!(texts(&e), vec!["fn a() {", "    y();"]);
+    }
+
+    #[test]
+    fn replace_lines_noops_on_empty_texts_or_a_bad_span() {
+        let mut e = buf(&[("ab", Ending::Lf), ("cd", Ending::Lf)], None);
+        let version = e.version;
+        e.replace_lines(0, 1, &[]);
+        e.replace_lines(1, 0, &["x".to_string()]);
+        e.replace_lines(0, 5, &["x".to_string()]);
+        assert_eq!(texts(&e), vec!["ab", "cd"]);
+        assert!(!e.dirty);
+        assert_eq!(e.version, version);
+        assert!(!e.can_undo(), "a no-op records no undo unit");
     }
 
     #[test]
