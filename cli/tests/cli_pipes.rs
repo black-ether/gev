@@ -1,0 +1,1201 @@
+//! A8f — binary-level tests for pipes and document
+//! context in the lightweight `gev`: stdin as the
+//! question, stdin as document context, `--file`
+//! document context with structural retrieval via
+//! the rrg companion (the A8F contract), and the
+//! invocation-local `--provider`/`--model`
+//! overrides. The real binary (or a layout copy of
+//! it, where a companion must be planted beside
+//! it) runs against a temp config home and a local
+//! stub provider.
+//!
+//! The stub follows the standing blocking-socket
+//! discipline (A7B-WINDOWS-FAILURE-RECORD.md): a
+//! BLOCKING listener and blocking reads, and a
+//! connection that dies before a complete request
+//! is read is COUNTED, never silently swallowed.
+//! The fake rrg is a small rustc-compiled program
+//! in the A8c stand-in style: it records its argv
+//! and the content hash of the file it was handed,
+//! derives its sections from the bytes it actually
+//! read, and can mutate the live file, fail, or
+//! emit garbage, as the test directs.
+
+use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
+use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
+use gev_ai::manage::{AddDefinition, SelectionHalf};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+// ---- Stub server (blocking discipline) -----------
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Stub {
+    base_url: String,
+    addr: std::net::SocketAddr,
+    heads: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<String>>>,
+    dropped: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn json_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn sse_reply(text: &str) -> String {
+    let body = format!(
+        "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
+        json_escape(text)
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn serve_connection(
+    stream: &mut std::net::TcpStream,
+    chat_response: &str,
+    seen_heads: &Mutex<Vec<String>>,
+    seen_bodies: &Mutex<Vec<String>>,
+) -> bool {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let body_at = body_at.unwrap();
+    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < body_at + len {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return false,
+        }
+    }
+    lock_unpoisoned(seen_heads).push(head);
+    lock_unpoisoned(seen_bodies)
+        .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
+    stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+/// A stub that answers each request with the next
+/// scripted reply (the last one repeats): a NEED
+/// round is scripted by putting the NEED line
+/// first and the final answer second.
+fn start_scripted_stub(replies: &[&str]) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_heads = heads.clone();
+    let seen_bodies = bodies.clone();
+    let dropped_count = dropped.clone();
+    let stop_flag = stop.clone();
+    let responses: Vec<String> = replies.iter().map(|r| sse_reply(r)).collect();
+    let handle = std::thread::spawn(move || {
+        let mut served = 0usize;
+        while !stop_flag.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let response = &responses[served.min(responses.len() - 1)];
+            served += 1;
+            if !serve_connection(&mut stream, response, &seen_heads, &seen_bodies) {
+                dropped_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    Stub {
+        base_url: format!("http://{addr}/v1"),
+        addr,
+        heads,
+        bodies,
+        dropped,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+impl Stub {
+    fn heads(&self) -> Vec<String> {
+        lock_unpoisoned(&self.heads).clone()
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        lock_unpoisoned(&self.bodies).clone()
+    }
+
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// ---- Temp config home ----------------------------
+
+struct TempHome {
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl TempHome {
+    fn new(tag: &str) -> TempHome {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gev-a8f-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let cfg = home.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg).unwrap();
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg)
+            .unwrap();
+        TempHome { root, home }
+    }
+
+    fn ai(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("ai.toml")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("state.toml")
+    }
+
+    fn write_file_policy(&self) {
+        std::fs::write(self.ai(), "[gevcard]\nstorage = \"file\"\n").unwrap();
+    }
+
+    /// The persisted configuration bytes (ai.toml
+    /// + state.toml): the statelessness pins
+    /// compare them across an ask.
+    fn config_bytes(&self) -> Vec<u8> {
+        let mut out = std::fs::read(self.ai()).unwrap_or_default();
+        out.push(0);
+        out.extend(std::fs::read(self.state()).unwrap_or_default());
+        out
+    }
+
+    /// Set a top-level ai.toml key (the context
+    /// policy): inserted BEFORE the first table
+    /// header, where top-level keys live.
+    fn set_top_level(&self, line: &str) {
+        let text = std::fs::read_to_string(self.ai()).unwrap();
+        std::fs::write(self.ai(), format!("{line}\n{text}")).unwrap();
+    }
+
+    fn base_command(&self, exe: &Path) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
+    /// Run the real `gev` binary (stdin: null)
+    /// with this temp home.
+    fn run(&self, args: &[&str]) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = self.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+        cmd.args(args).current_dir(&workdir);
+        cmd.output().expect("the gev binary runs")
+    }
+
+    /// Run the real `gev` binary with piped stdin:
+    /// the bytes are written, the pipe is closed,
+    /// and the process runs to its end.
+    fn run_stdin(
+        &self,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        extra_env: &[(&str, &Path)],
+    ) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = self.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+        cmd.args(args).current_dir(&workdir);
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
+        spawn_with_stdin(&mut cmd, stdin_bytes)
+    }
+
+    /// Run a layout copy of `gev` (for companion
+    /// placement) with this temp home, an explicit
+    /// PATH, extra environment, and piped stdin.
+    fn run_layout(
+        &self,
+        layout: &Layout,
+        args: &[&str],
+        path_dir: &Path,
+        extra_env: &[(&str, &str)],
+        stdin_bytes: &[u8],
+    ) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = self.base_command(&layout.gev());
+        cmd.args(args)
+            .current_dir(&workdir)
+            .env("PATH", path_dir);
+        for var in ["FAKE_RRG_MODE", "FAKE_RRG_RECORD", "FAKE_RRG_MUTATE_LIVE", "FAKE_RRG_MUTATE_TO"] {
+            cmd.env_remove(var);
+        }
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
+        spawn_with_stdin(&mut cmd, stdin_bytes)
+    }
+
+    fn store_credential(&self, id: &str, base_url: &str) {
+        let envelope = CredentialEnvelope::new(base_url.to_string(), SECRET).unwrap();
+        let outcome = gev_ai::manage::setup_credential(
+            &self.ai(),
+            PlaintextConsent::Approved,
+            id,
+            &envelope,
+        )
+        .expect("the setup wrapper runs");
+        assert!(
+            matches!(outcome, SetupOutcome::Complete { .. }),
+            "the credential stores: {outcome:?}"
+        );
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn spawn_with_stdin(cmd: &mut Command, stdin_bytes: &[u8]) -> Output {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("the gev binary spawns");
+    child
+        .stdin
+        .take()
+        .expect("the child's stdin is piped")
+        .write_all(stdin_bytes)
+        .expect("the pipe accepts the fixture bytes");
+    child.wait_with_output().expect("the gev binary finishes")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const SECRET: &str = "<redacted>";
+const REPLY: &str = "Alpha answers from the CLI.";
+
+/// A home whose one Stored provider points at the
+/// stub, credential stored under the file backend.
+fn stored_home(tag: &str, stub: &Stub) -> TempHome {
+    let home = TempHome::new(tag);
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, "Cli Alpha");
+    let provider = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: stub.base_url.clone(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id.clone(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    assert!(matches!(outcome.selection, SelectionHalf::Landed { .. }));
+    home.store_credential(&id, &stub.base_url);
+    home
+}
+
+// ---- The layout (companion placement) ------------
+
+fn exe_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+struct Layout {
+    root: PathBuf,
+    bin: PathBuf,
+    path_dir: PathBuf,
+    empty_dir: PathBuf,
+}
+
+impl Layout {
+    fn new(tag: &str) -> Layout {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gev-a8f-layout-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin = root.join("bin");
+        let path_dir = root.join("on-path");
+        let empty_dir = root.join("empty");
+        for dir in [&bin, &path_dir, &empty_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::copy(env!("CARGO_BIN_EXE_gev"), bin.join(exe_name("gev")))
+            .expect("the gev binary copies into the layout");
+        Layout {
+            root,
+            bin,
+            path_dir,
+            empty_dir,
+        }
+    }
+
+    fn gev(&self) -> PathBuf {
+        self.bin.join(exe_name("gev"))
+    }
+
+    /// Plant the fake rrg beside the gev copy.
+    fn plant_rrg_sibling(&self) {
+        std::fs::copy(fake_rrg_master(), self.bin.join(exe_name("rrg"))).unwrap();
+    }
+}
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+// ---- The fake rrg companion ----------------------
+
+const FAKE_RRG_SOURCE: &str = r#"
+use std::io::Write;
+
+fn fnv1a(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let full = format!("{hash:016x}");
+    full[..6].to_string()
+}
+
+fn esc(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+struct Sec {
+    title: String,
+    start: usize,
+    end: usize,
+    children: Vec<Sec>,
+}
+
+fn render(sec: &Sec) -> String {
+    let mut kids = String::new();
+    for (i, child) in sec.children.iter().enumerate() {
+        if i > 0 {
+            kids.push(',');
+        }
+        kids.push_str(&render(child));
+    }
+    format!(
+        "{{\"description\":\"{}\",\"kind\":\"function\",\"start_line\":{},\"end_line\":{},\"children\":[{}]}}",
+        esc(&sec.title),
+        sec.start,
+        sec.end,
+        kids
+    )
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = std::env::var("FAKE_RRG_MODE").unwrap_or_else(|_| "outline".to_string());
+    if mode == "fail" {
+        eprintln!("fake rrg: boom");
+        std::process::exit(3);
+    }
+    // The mutation interposition: rewrite the LIVE
+    // file before reading anything, so a gev that
+    // (wrongly) handed rrg the live path would
+    // outline the mutated bytes.
+    if let (Ok(live), Ok(to)) = (
+        std::env::var("FAKE_RRG_MUTATE_LIVE"),
+        std::env::var("FAKE_RRG_MUTATE_TO"),
+    ) {
+        let _ = std::fs::write(&live, to);
+    }
+    let path = args.last().cloned().unwrap_or_default();
+    let bytes = std::fs::read(&path).unwrap_or_default();
+    if let Ok(record) = std::env::var("FAKE_RRG_RECORD") {
+        let mut text = format!("argc={}\n", args.len());
+        for a in &args {
+            text.push_str(a);
+            text.push('\n');
+        }
+        text.push_str(&format!("hash={}\n", fnv1a(&bytes)));
+        let _ = std::fs::write(&record, text);
+    }
+    if mode == "garbage" {
+        println!("this is not json");
+        return;
+    }
+    let content = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    let lines: Vec<&str> = content.lines().collect();
+    // Sections from `fn ` lines, nested by
+    // indentation; a section ends just before the
+    // next fn of its own or a shallower indent, or
+    // at the last line.
+    let mut fns: Vec<(usize, String, usize)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("fn ") {
+            fns.push((line.len() - trimmed.len(), trimmed.to_string(), i + 1));
+        }
+    }
+    fn build(
+        fns: &[(usize, String, usize)],
+        from: usize,
+        indent: usize,
+        total: usize,
+    ) -> (Vec<Sec>, usize) {
+        let mut out: Vec<Sec> = Vec::new();
+        let mut i = from;
+        while i < fns.len() {
+            let (ind, title, start) = &fns[i];
+            if *ind < indent {
+                break;
+            }
+            let mut end = total;
+            for (ind2, _, start2) in &fns[i + 1..] {
+                if *ind2 <= *ind {
+                    end = start2 - 1;
+                    break;
+                }
+            }
+            let (children, consumed) = build(fns, i + 1, ind + 1, total);
+            out.push(Sec {
+                title: title.clone(),
+                start: *start,
+                end,
+                children,
+            });
+            i = consumed;
+        }
+        (out, i)
+    }
+    let (sections, _) = build(&fns, 0, 0, lines.len());
+    let mut secs = String::new();
+    for (i, sec) in sections.iter().enumerate() {
+        if i > 0 {
+            secs.push(',');
+        }
+        secs.push_str(&render(sec));
+    }
+    let _ = writeln!(
+        std::io::stdout(),
+        "{{\"path\":\"{}\",\"hash\":\"{}\",\"lang\":\"rust\",\"total_lines\":{},\"sections\":[{}]}}",
+        esc(&path),
+        fnv1a(&bytes),
+        lines.len(),
+        secs
+    );
+}
+"#;
+
+fn fake_rrg_master() -> &'static Path {
+    static MASTER: OnceLock<PathBuf> = OnceLock::new();
+    MASTER.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "gev-a8f-fake-rrg-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("fake_rrg.rs");
+        std::fs::write(&source, FAKE_RRG_SOURCE).unwrap();
+        let out = dir.join(exe_name("fake-rrg"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--edition", "2021", "-O"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .expect("rustc runs to build the fake rrg");
+        assert!(status.success(), "the fake rrg compiles");
+        out
+    })
+}
+
+/// FNV-1a (rrg's `fnv1a_hex` shape), for asserting
+/// what the fake rrg reported about the bytes it
+/// was handed.
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let full = format!("{hash:016x}");
+    full[..6].to_string()
+}
+
+const ALPHA_DOC: &str = "fn alpha() {\n    alpha_body_marker();\n    fn beta() {\n        beta_body_marker();\n    }\n}\n";
+const OMEGA_DOC: &str = "fn omega() {\n    omega_body_marker();\n    fn psi() {\n        psi_body_marker();\n    }\n}\n";
+
+// ---- Stdin modes ---------------------------------
+
+#[test]
+fn piped_text_with_no_argument_is_the_question() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("pipeq", &stub);
+    let before = home.config_bytes();
+    let output = home.run_stdin(&[], b"What is piped alpha?", &[]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"), "stdout is exactly the answer");
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1, "one request reached the stub");
+    assert!(
+        bodies[0].contains("What is piped alpha?"),
+        "the piped text is the question on the wire: {}",
+        bodies[0]
+    );
+    assert_eq!(home.config_bytes(), before, "asking changed no persisted state");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn empty_and_whitespace_pipes_with_no_argument_are_usage_errors() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("pipeempty", &stub);
+    for pipe in [&b""[..], b"  \n \t ".as_slice()] {
+        let output = home.run_stdin(&[], pipe, &[]);
+        assert_eq!(output.status.code(), Some(2), "an empty pipe is a usage error");
+        assert_eq!(stdout(&output), "", "nothing reaches stdout");
+    }
+    assert!(stub.heads().is_empty(), "no request was made for either input");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn piped_text_with_an_argument_is_document_context() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("pipectx", &stub);
+    let before = home.config_bytes();
+    let output = home.run_stdin(
+        &["summarise this"],
+        b"line one about kappa\nline two about lambda\n",
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    // The engine's document framing (contract C9/C10):
+    // the default View policy — the document as a
+    // view of root lines, no target, the argument as
+    // the question.
+    assert!(
+        bodies[0].contains("File: piped input (text)"),
+        "the document is framed as a document: {}",
+        bodies[0]
+    );
+    assert!(bodies[0].contains("    1  line one about kappa"));
+    assert!(bodies[0].contains("    2  line two about lambda"));
+    assert!(bodies[0].contains("Question: summarise this"));
+    assert!(!bodies[0].contains("Target:"), "the View policy has no target");
+    assert_eq!(home.config_bytes(), before, "asking changed no persisted state");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn a_document_ask_writes_no_log_files_without_the_log_flag() {
+    // The stateless contract for document modes
+    // (Jojo's bar 4): even with a log directory
+    // configured, a document ask without --log
+    // creates no log artifacts.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("pipenolog", &stub);
+    let logs = home.root.join("logs");
+    let output = home.run_stdin(
+        &["summarise this"],
+        b"some piped document\n",
+        &[("GEV_AI_LOG_DIR", &logs)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(!logs.exists(), "no log directory was created");
+    assert_eq!(stub.dropped(), 0);
+}
+
+// ---- --file and the rrg contract -----------------
+
+#[test]
+fn file_context_serves_outline_and_need_from_the_snapshot() {
+    // The same-bytes pin (contract C4, Jojo's bar
+    // 2): the fake rrg rewrites the LIVE file with
+    // different content BEFORE reading whatever it
+    // was handed. If gev handed rrg the live path,
+    // the outline would describe the mutated bytes;
+    // gev hands it the snapshot temp file, so the
+    // outline — and the NEED fetch after it — serve
+    // the captured bytes.
+    let stub = start_scripted_stub(&["NEED: section fn alpha() {", "Alpha serves from the snapshot."]);
+    let home = stored_home("snap", &stub);
+    let layout = Layout::new("snap");
+    layout.plant_rrg_sibling();
+    let doc = layout.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
+    let record = layout.root.join("rrg-record.txt");
+    let before = home.config_bytes();
+    let output = home.run_layout(
+        &layout,
+        &["--file", doc.to_str().unwrap(), "what does alpha do"],
+        &layout.path_dir,
+        &[
+            ("FAKE_RRG_RECORD", record.to_str().unwrap()),
+            ("FAKE_RRG_MUTATE_LIVE", doc.to_str().unwrap()),
+            ("FAKE_RRG_MUTATE_TO", OMEGA_DOC),
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Alpha serves from the snapshot.\n");
+    // The fake really did mutate the live file.
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), OMEGA_DOC);
+    // rrg was invoked per the contract: argv
+    // [--json, -d, 32, <snapshot temp path>], and
+    // the bytes it read hash to the ORIGINAL
+    // document's hash.
+    let record_text = std::fs::read_to_string(&record).unwrap();
+    let lines: Vec<&str> = record_text.lines().collect();
+    assert_eq!(lines[0], "argc=4");
+    assert_eq!(lines[1..4], ["--json", "-d", "32"]);
+    let snapshot_path = lines[4];
+    assert_ne!(snapshot_path, doc.to_str().unwrap(), "rrg never sees the live path");
+    assert!(snapshot_path.ends_with(".rs"), "the snapshot keeps the extension: {snapshot_path}");
+    assert_eq!(lines[5], format!("hash={}", fnv1a_hex(ALPHA_DOC.as_bytes())));
+    assert!(
+        !Path::new(snapshot_path).exists(),
+        "the snapshot temp file is cleaned up after the invocation"
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "the NEED round made a second request");
+    // First request, default View policy: the
+    // top-level header of the ORIGINAL outline, no
+    // mutated title, and NO section body (bar 1:
+    // the whole file does not ride along).
+    assert!(bodies[0].contains("1-6  fn alpha() {"), "the snapshot outline: {}", bodies[0]);
+    assert!(!bodies[0].contains("omega"), "no mutated content in the outline");
+    assert!(
+        !bodies[0].contains("alpha_body_marker"),
+        "the View policy attaches no source: {}",
+        bodies[0]
+    );
+    // Second request: the NEED fetch, served from
+    // the snapshot — original body, framed as a
+    // fetch, no mutated text.
+    assert!(
+        bodies[1].contains("[gev fetched: section"),
+        "the fetch framing: {}",
+        bodies[1]
+    );
+    assert!(bodies[1].contains("alpha_body_marker"), "the snapshot body was served: {}", bodies[1]);
+    assert!(!bodies[1].contains("omega"), "the mutated file never leaked into the turn");
+    assert_eq!(home.config_bytes(), before, "asking changed no persisted state");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_full_policy_attaches_the_outline_and_the_source() {
+    // Bar 1's other side: under context_policy =
+    // "full" — and only there — the policy's own
+    // assembly sends the complete outline plus the
+    // target's (the document's) source.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("fullpol", &stub);
+    home.set_top_level("context_policy = \"full\"");
+    let layout = Layout::new("fullpol");
+    layout.plant_rrg_sibling();
+    let doc = layout.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
+    let output = home.run_layout(
+        &layout,
+        &["--file", doc.to_str().unwrap(), "what does beta do"],
+        &layout.path_dir,
+        &[],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("Outline:"), "the Full outline rides: {}", bodies[0]);
+    assert!(
+        bodies[0].contains("      3-6  fn beta() {"),
+        "nested sections are in the Full outline: {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[0].contains("beta_body_marker"),
+        "the target's source is attached under Full: {}",
+        bodies[0]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_folded_policy_references_the_document_without_source() {
+    // Under "folded": the view plus the document as
+    // a reference only — its source is NOT attached.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("foldpol", &stub);
+    home.set_top_level("context_policy = \"folded\"");
+    let layout = Layout::new("foldpol");
+    layout.plant_rrg_sibling();
+    let doc = layout.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
+    let output = home.run_layout(
+        &layout,
+        &["--file", doc.to_str().unwrap(), "what does alpha do"],
+        &layout.path_dir,
+        &[],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("reference only: no source is attached"),
+        "the folded reference wording: {}",
+        bodies[0]
+    );
+    assert!(bodies[0].contains("1-6  fn alpha() {"));
+    assert!(
+        !bodies[0].contains("alpha_body_marker"),
+        "no source is attached under Folded: {}",
+        bodies[0]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn rrg_absent_degrades_with_the_not_found_note() {
+    // Failure class 1 (contract C7): no companion
+    // anywhere — the ask still answers, the note
+    // names the class, stdout stays clean.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("rrgabsent", &stub);
+    let layout = Layout::new("rrgabsent");
+    let doc = layout.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
+    let output = home.run_layout(
+        &layout,
+        &["--file", doc.to_str().unwrap(), "what does alpha do"],
+        &layout.empty_dir,
+        &[],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"), "stdout is exactly the answer");
+    assert!(
+        stderr(&output).contains("rrg was not found beside gev or on PATH"),
+        "the not-found note: {}",
+        stderr(&output)
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("    1  fn alpha() {"),
+        "the plain document still rides as root lines: {}",
+        bodies[0]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn rrg_execution_failure_degrades_with_its_own_note() {
+    // Failure class 2: the companion exists but
+    // exits non-zero — a distinctly-worded
+    // degradation, never the not-found wording.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("rrgfail", &stub);
+    let layout = Layout::new("rrgfail");
+    layout.plant_rrg_sibling();
+    let doc = layout.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
+    let output = home.run_layout(
+        &layout,
+        &["--file", doc.to_str().unwrap(), "what does alpha do"],
+        &layout.path_dir,
+        &[("FAKE_RRG_MODE", "fail")],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let err = stderr(&output);
+    assert!(
+        err.contains("rrg could not produce an outline"),
+        "the execution-failure note: {err}"
+    );
+    assert!(!err.contains("was not found"), "the classes never share wording: {err}");
+    assert_eq!(stub.bodies().len(), 1, "the plain-document ask still went out");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn rrg_malformed_output_degrades_with_its_own_note() {
+    // Failure class 3: exit 0 with unparseable
+    // output — never treated as a good outline.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("rrggarbage", &stub);
+    let layout = Layout::new("rrggarbage");
+    layout.plant_rrg_sibling();
+    let doc = layout.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
+    let output = home.run_layout(
+        &layout,
+        &["--file", doc.to_str().unwrap(), "what does alpha do"],
+        &layout.path_dir,
+        &[("FAKE_RRG_MODE", "garbage")],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let err = stderr(&output);
+    assert!(
+        err.contains("rrg's outline") && err.contains("could not be understood"),
+        "the malformed-output note: {err}"
+    );
+    assert!(!err.contains("was not found"), "the classes never share wording: {err}");
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("    1  fn alpha() {"),
+        "the turn degraded to the plain document: {}",
+        bodies[0]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn a_non_source_file_never_invokes_rrg() {
+    // Contract C6: a .txt document is plain from
+    // the start — the planted companion is never
+    // invoked and no note is printed.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("txtdoc", &stub);
+    let layout = Layout::new("txtdoc");
+    layout.plant_rrg_sibling();
+    let doc = layout.root.join("notes.txt");
+    std::fs::write(&doc, "plain notes about kappa\n").unwrap();
+    let record = layout.root.join("rrg-record.txt");
+    let output = home.run_layout(
+        &layout,
+        &["--file", doc.to_str().unwrap(), "what is this about"],
+        &layout.path_dir,
+        &[("FAKE_RRG_RECORD", record.to_str().unwrap())],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(!record.exists(), "rrg was never invoked for a non-source file");
+    assert!(!stderr(&output).contains("rrg"), "no rrg note for a plain document");
+    let bodies = stub.bodies();
+    assert!(bodies[0].contains("plain notes about kappa"));
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn file_and_piped_stdin_together_are_refused() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("bothrefuse", &stub);
+    let doc = home.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
+    let doc = doc.to_str().unwrap();
+    for args in [
+        vec!["--file", doc, "what does alpha do"],
+        vec!["--file", doc],
+    ] {
+        let output = home.run_stdin(&args, b"piped content here", &[]);
+        assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("--file"),
+            "the refusal names the ambiguity: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "");
+    }
+    assert!(stub.heads().is_empty(), "no request was made for either shape");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn a_missing_file_is_a_named_failure() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("nofile", &stub);
+    let missing = home.root.join("nope.rs");
+    let output = home.run_stdin(
+        &["--file", missing.to_str().unwrap(), "what does it do"],
+        b"",
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("could not be read"),
+        "the failure is named: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "");
+    assert!(stub.heads().is_empty(), "nothing was sent");
+    assert_eq!(stub.dropped(), 0);
+}
+
+// ---- Invocation-local overrides ------------------
+
+fn two_provider_home(tag: &str, stub: &Stub) -> TempHome {
+    let home = TempHome::new(tag);
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    for (name, model) in [("Alpha", "stub/alpha-1"), ("Beta", "stub/beta-1")] {
+        let p = Provider {
+            name: name.to_string(),
+            base_url: stub.base_url.clone(),
+            model: model.to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
+        };
+        let outcome = gev_ai::manage::add_provider(&ai, &state, &p);
+        assert!(matches!(
+            outcome.definition,
+            AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+        ));
+    }
+    let outcome = gev_ai::manage::select_provider(&ai, &state, "Alpha");
+    assert!(matches!(outcome, gev_ai::manage::SelectOutcome::Landed { .. }));
+    home
+}
+
+#[test]
+fn provider_and_model_overrides_are_invocation_local() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = two_provider_home("override", &stub);
+    let before = home.config_bytes();
+    let output = home.run(&["--provider", "Beta", "--model", "stub/custom-9", "a one-off question"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("\"model\":\"stub/custom-9\""),
+        "the stub saw the overridden model: {}",
+        bodies[0]
+    );
+    assert_eq!(
+        home.config_bytes(),
+        before,
+        "the override wrote no state: ai.toml/state.toml bytes are unchanged"
+    );
+    // A follow-up plain ask uses the standing
+    // selection again — the override did not stick.
+    let output = home.run(&["a standing question"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("\"model\":\"stub/alpha-1\""),
+        "the standing provider/model answered the next ask: {}",
+        bodies[1]
+    );
+    assert_eq!(home.config_bytes(), before);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn an_override_naming_a_blocked_provider_refuses() {
+    // Bar 5: an override never lifts a removal
+    // block and never falls back to the standing
+    // provider — it refuses, with zero requests.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = TempHome::new("ovrblocked");
+    let (ai, state) = (home.ai(), home.state());
+    for name in ["Keeper", "Gone"] {
+        let p = Provider {
+            name: name.to_string(),
+            base_url: stub.base_url.clone(),
+            model: "stub/m".to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
+        };
+        let outcome = gev_ai::manage::add_provider(&ai, &state, &p);
+        assert!(matches!(
+            outcome.definition,
+            AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+        ));
+    }
+    let outcome = gev_ai::manage::select_provider(&ai, &state, "Gone");
+    assert!(matches!(outcome, gev_ai::manage::SelectOutcome::Landed { .. }));
+    let outcome = gev_ai::manage::remove_provider(&ai, &state, "Gone", None);
+    assert!(outcome.selection_blocked, "the removal records its block");
+
+    let output = home.run(&["--provider", "Gone", "a question"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("blocked"),
+        "stderr names the block: {}",
+        stderr(&output)
+    );
+    assert!(
+        stub.heads().is_empty(),
+        "nothing was sent — no fallback to Keeper either"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn an_override_naming_an_unknown_provider_refuses() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("ovrunknown", &stub);
+    let output = home.run(&["--provider", "Nope", "a question"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("no provider named 'Nope'"),
+        "stderr names the failure: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "");
+    assert!(stub.heads().is_empty(), "nothing was sent");
+    assert_eq!(stub.dropped(), 0);
+}
+
+// ---- Piped content is never a prompt answer ------
+
+#[test]
+fn piped_content_is_never_a_prompt_answer() {
+    // Bar 8 / contract C10: the provider's stored
+    // credential is ABSENT, so a terminal
+    // invocation would be prompted for the key.
+    // With stdin piped, the pipe's bytes — which
+    // look exactly like a key — must NOT be
+    // consumed as the answer: the invocation
+    // refuses in the credential-absent class,
+    // sends nothing, and stores nothing.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = TempHome::new("pipenoanswer");
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, "Cli Alpha");
+    let provider = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: stub.base_url.clone(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id,
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    // No setup_credential: the store holds nothing.
+    let before = home.config_bytes();
+    let output = home.run_stdin(&[], b"sk-piped-secret-12345", &[]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("stored credential is not in the credential store"),
+        "the refusal is the credential-absent class: {}",
+        stderr(&output)
+    );
+    assert!(stub.heads().is_empty(), "nothing was sent");
+    // The piped secret was stored nowhere: no file
+    // under the config home contains it, and the
+    // persisted configuration is byte-identical.
+    let cfg_dir = home.home.join(".config").join("gev");
+    for entry in std::fs::read_dir(&cfg_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            assert!(
+                !text.contains("sk-piped-secret-12345"),
+                "the pipe was not consumed as a credential: {}",
+                path.display()
+            );
+        }
+    }
+    assert_eq!(home.config_bytes(), before);
+    assert_eq!(stub.dropped(), 0);
+}
