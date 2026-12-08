@@ -277,6 +277,69 @@ impl TempHome {
         child.wait_with_output().expect("the gev binary finishes")
     }
 
+    /// A command for an arbitrary program under
+    /// the fixture's environment (the shell-chain
+    /// harness launches its outermost shell this
+    /// way; the environment flows down the chain
+    /// by inheritance).
+    fn env_command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
+    /// Run the real `gev` binary as the innermost
+    /// process of a chain of shells (outermost
+    /// first), so gev's immediate parent is the
+    /// innermost shell. Each level runs a script
+    /// file whose payload is the next level's
+    /// command line, followed by a no-op: the
+    /// trailing command defeats the shells'
+    /// exec-the-last-command optimisation (the
+    /// A8h investigation's harness lesson), so
+    /// the payload is forked, never exec'd into.
+    /// Linux-only: the harness is POSIX shells —
+    /// the Windows parent layer's matrix is
+    /// Jojo's manual verification.
+    #[cfg(target_os = "linux")]
+    fn run_under_shells(
+        &self,
+        shells: &[&str],
+        gev_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut line = format!("\"{}\"", env!("CARGO_BIN_EXE_gev"));
+        for arg in gev_args {
+            line.push_str(&format!(" \"{arg}\""));
+        }
+        let mut outer: Option<(&str, PathBuf)> = None;
+        for (i, shell) in shells.iter().enumerate().rev() {
+            let script = self.root.join(format!("chain-{i}.sh"));
+            std::fs::write(&script, format!("{line}\n:\n")).unwrap();
+            outer = Some((shell, script.clone()));
+            line = format!("\"{shell}\" \"{}\"", script.display());
+        }
+        let (program, script) = outer.expect("the chain has at least one shell");
+        let mut cmd = self.env_command(program);
+        cmd.arg(&script).current_dir(&workdir);
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
+        cmd.output().expect("the shell chain runs")
+    }
+
     fn store_credential(&self, id: &str, base_url: &str) {
         let envelope = CredentialEnvelope::new(base_url.to_string(), SECRET).unwrap();
         let outcome = gev_ai::manage::setup_credential(
@@ -529,6 +592,88 @@ fn command_overrides_apply_once_and_never_persist() {
         bodies[1].contains("stub/alpha-1"),
         "the standing model is back on the wire: {}",
         bodies[1]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parent_shell_names_the_invoking_shell() {
+    // The parent layer, live: gev spawned under
+    // real shells reads its immediate parent's
+    // exe name. No --shell anywhere — the basis
+    // on the progress line must be the parent's.
+    let stub = start_stub(COMMAND);
+    let home = stored_home("parent", &stub);
+    // bash alone: gev's parent is bash.
+    let output = home.run_under_shells(&["bash"], &["-c", "list files"], &[]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{COMMAND}\n"));
+    assert!(
+        stderr(&output).contains("generating command (bash, from parent shell)"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    // bash → sh: /bin/sh is dash on this platform,
+    // so the parent's exe name is dash and the
+    // dialect is sh — the recognition set's dash
+    // entry, exercised end to end.
+    let output = home.run_under_shells(&["bash", "sh"], &["-c", "list files"], &[]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("generating command (sh, from parent shell)"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    // bash → zsh, when the host offers zsh (this
+    // sandbox does; a host without it runs the
+    // two legs above — availability is probed,
+    // never assumed, and the probe is a test
+    // harness spawn, not detection).
+    if std::process::Command::new("zsh")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let output = home.run_under_shells(&["bash", "zsh"], &["-c", "list files"], &[]);
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("generating command (zsh, from parent shell)"),
+            "stderr: {}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parent_shell_beats_a_contradictory_environment() {
+    // The nesting lie at binary level: gev's
+    // immediate parent is bash, but its
+    // environment claims zsh ($SHELL — the
+    // evidence env detection would trust). The
+    // parent wins, on the progress line and on
+    // the wire.
+    let stub = start_stub(COMMAND);
+    let home = stored_home("parent-vs-env", &stub);
+    let output = home.run_under_shells(
+        &["bash"],
+        &["-c", "list files"],
+        &[("SHELL", "/usr/bin/zsh")],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("generating command (bash, from parent shell)"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("The user's shell is bash."),
+        "the wire prompt names the parent's dialect: {}",
+        bodies[0]
     );
     assert_eq!(stub.dropped(), 0);
 }
