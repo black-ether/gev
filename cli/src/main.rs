@@ -190,6 +190,9 @@ fn collect_piped_stdin(args: &[String]) -> Result<Option<String>, i32> {
 /// shape rules are unit-testable without a process.
 /// `run` itself never reads stdin: the piped text
 /// (when `main` collected any) arrives as data.
+/// Only the routing tests call this form; `main`
+/// calls `run_with_stdin` with what it collected.
+#[cfg(test)]
 fn run(args: &[String]) -> i32 {
     run_with_stdin(args, None)
 }
@@ -2315,24 +2318,30 @@ fn normalize_lines(text: &str) -> Vec<String> {
 
 /// One document snapshot: the turn's whole world.
 /// `lines` is the content every fetch serves;
-/// `sections` is the (possibly empty) structure
-/// over those lines; `outline` is the folded
-/// outline text for the first message (empty when
-/// there is no structure); `hash` is the
-/// snapshot's content identity.
+/// `tree` is the (possibly empty) rrg structure
+/// over those lines, from which the context
+/// products (outline, folded view) are rendered;
+/// `sections` is the flat entry list NEED section
+/// fetches resolve against. (The snapshot's
+/// content hash lives in `SnapshotParts` at build
+/// time, where the contract check consumes it.)
 struct SnapshotDoc {
-    /// Display name for the context message (the
-    /// `--file` path as given, or `piped input`).
+    /// Display name for the context message's
+    /// `File:` line (the `--file` path as given,
+    /// or `piped input`).
     name: String,
+    /// The view's header row and the folded
+    /// policy's file reference: the file's base
+    /// name, or `piped input`.
+    header: String,
     /// Language id for the context message and its
     /// fences (rrg's `lang` when structure was
     /// used; the file extension, or `text`, when
     /// not).
     lang: String,
-    outline: String,
+    tree: Vec<RrgSection>,
     lines: Vec<String>,
     sections: Vec<gev_ai::retrieval::SectionEntry>,
-    hash: String,
 }
 
 impl SnapshotDoc {
@@ -2342,24 +2351,23 @@ impl SnapshotDoc {
     fn from_piped(text: &str) -> SnapshotDoc {
         SnapshotDoc {
             name: "piped input".to_string(),
+            header: "piped input".to_string(),
             lang: "text".to_string(),
-            outline: String::new(),
+            tree: Vec::new(),
             lines: normalize_lines(text),
             sections: Vec::new(),
-            hash: fnv1a_hex(text.as_bytes()),
         }
     }
 
-    /// The first user message of a document turn:
-    /// the shared `context_message` builder, with
-    /// the target the whole document (plan §4.4 —
-    /// no cursor exists in CLI form, so no section
-    /// target is fabricated; the NEED loop is how
-    /// a section gets asked for).
-    fn context_message(&self, question: &str) -> String {
+    /// The whole document as a context target:
+    /// the CLI's only target (no cursor exists in
+    /// CLI form, so no section target is
+    /// fabricated; the NEED loop is how a section
+    /// gets asked for).
+    fn whole_target(&self) -> gev_ai::context::Target {
         let source = self.lines.join("\n");
         let end = self.lines.len().max(1);
-        let target = gev_ai::context::Target {
+        gev_ai::context::Target {
             title: self.name.clone(),
             breadcrumb: self.name.clone(),
             start_line: 1,
@@ -2373,14 +2381,105 @@ impl SnapshotDoc {
                 source,
             }],
             container: None,
-        };
-        gev_ai::context::context_message(
-            &self.name,
-            &self.lang,
-            &self.outline,
-            &target,
-            question,
-        )
+        }
+    }
+
+    /// The folded view of the snapshot, in the
+    /// editor's `ai_view_text` shape for a fresh
+    /// session (contract C9): the header row, then
+    /// in source order the root lines (lines no
+    /// top-level section covers, rendered
+    /// `    {n}  {text}`) interleaved with the
+    /// TOP-LEVEL section headers
+    /// (`    {start}-{end}  {title}`). Nothing is
+    /// expanded — the CLI has no expansion state,
+    /// mirroring an editor session whose expansion
+    /// set is empty — so no section body and no
+    /// nested header appears; NEED is how deeper
+    /// content is reached.
+    fn view_text(&self) -> String {
+        let mut covered = vec![false; self.lines.len() + 2];
+        for s in &self.tree {
+            for n in s.start_line..=s.end_line {
+                if let Some(slot) = covered.get_mut(n) {
+                    *slot = true;
+                }
+            }
+        }
+        let mut events: Vec<(usize, String)> = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let n = i + 1;
+            if !covered[n] {
+                events.push((n, format!("    {n}  {line}")));
+            }
+        }
+        for s in &self.tree {
+            events.push((
+                s.start_line,
+                format!(
+                    "    {}-{}  {}",
+                    s.start_line,
+                    s.end_line,
+                    rrg_section_title(s)
+                ),
+            ));
+        }
+        events.sort_by_key(|(n, _)| *n);
+        let mut out = self.header.clone();
+        out.push('\n');
+        for (_, text) in events {
+            out.push_str(&text);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The first user message of a document turn,
+    /// assembled by gev-ai's shared builders under
+    /// the configured context policy — the same
+    /// assembly the editor's document turns use
+    /// (contract C9): View sends the folded view
+    /// alone; Folded adds the document as a
+    /// reference only, in the editor's file-target
+    /// wording, with nothing attached; Full sends
+    /// the complete outline plus the target's
+    /// source, the CLI's target being the document
+    /// itself. The document reaches the model only
+    /// inside this framing (contract C10).
+    fn context_message(
+        &self,
+        policy: gev_ai::client::ContextPolicy,
+        question: &str,
+    ) -> String {
+        use gev_ai::client::ContextPolicy;
+        match policy {
+            ContextPolicy::View => gev_ai::context::view_context_message(
+                &self.name,
+                &self.lang,
+                &self.view_text(),
+                question,
+            ),
+            ContextPolicy::Folded => gev_ai::context::folded_context_message(
+                &self.name,
+                &self.lang,
+                &self.view_text(),
+                &format!(
+                    "{} (the whole file, {} lines) — reference only: \
+                     no source is attached",
+                    self.header,
+                    self.lines.len()
+                ),
+                &[],
+                question,
+            ),
+            ContextPolicy::Full => gev_ai::context::context_message(
+                &self.name,
+                &self.lang,
+                &render_outline_text(&self.tree),
+                &self.whole_target(),
+                question,
+            ),
+        }
     }
 }
 
@@ -2470,22 +2569,40 @@ fn parse_rrg_outline(stdout: &[u8]) -> Option<RrgOutline> {
     })
 }
 
+/// The outcome of the contract's one invocation,
+/// split into the failure classes of contract C7:
+/// the outline itself, an execution failure (rrg
+/// could not be spawned or exited non-zero), or
+/// malformed output (exit 0, but the payload does
+/// not parse as the contract shape).
+enum RrgOutcome {
+    Outline(RrgOutline),
+    ExecFailed,
+    Malformed,
+}
+
 /// The contract's one invocation (C2):
-/// `rrg --json -d 32 <path>`, argv array, stdin
-/// null, stdout captured. A spawn failure, a
-/// non-zero exit, or an unparseable payload is
-/// `None` — no structure — never a partial read.
-fn run_rrg_outline(rrg: &Path, file_path: &str) -> Option<RrgOutline> {
-    let output = Command::new(rrg)
+/// `rrg --json -d 32 <snapshot-path>`, argv array,
+/// stdin null, stdout captured. The path is the
+/// snapshot temp file (C4), never the user's live
+/// file.
+fn run_rrg_outline(rrg: &Path, snapshot_path: &Path) -> RrgOutcome {
+    let output = match Command::new(rrg)
         .args(["--json", "-d", "32"])
-        .arg(file_path)
+        .arg(snapshot_path)
         .stdin(Stdio::null())
         .output()
-        .ok()?;
+    {
+        Ok(output) => output,
+        Err(_) => return RrgOutcome::ExecFailed,
+    };
     if !output.status.success() {
-        return None;
+        return RrgOutcome::ExecFailed;
     }
-    parse_rrg_outline(&output.stdout)
+    match parse_rrg_outline(&output.stdout) {
+        Some(outline) => RrgOutcome::Outline(outline),
+        None => RrgOutcome::Malformed,
+    }
 }
 
 /// A section's display title: its description,
@@ -2604,50 +2721,94 @@ fn read_file_bytes(path_str: &str) -> Result<Vec<u8>, i32> {
     }
 }
 
+/// The base name a document's view header and
+/// folded reference use (the editor's file-name
+/// rule); the name itself when it has no file
+/// component.
+fn base_name(name: &str) -> String {
+    Path::new(name)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// A plain document over snapshot parts: the whole
 /// text, no structure, the extension (or `text`)
 /// as the language.
 fn plain_doc(name: &str, lang: &str, parts: &SnapshotParts) -> SnapshotDoc {
     SnapshotDoc {
         name: name.to_string(),
+        header: base_name(name),
         lang: lang.to_string(),
-        outline: String::new(),
+        tree: Vec::new(),
         lines: parts.lines.clone(),
         sections: Vec::new(),
-        hash: parts.hash.clone(),
     }
 }
 
-/// A structural document: rrg's hash-verified
+/// A structural document: rrg's snapshot-verified
 /// outline over the snapshot's lines.
-fn structural_doc(name: &str, parts: &SnapshotParts, outline: &RrgOutline) -> SnapshotDoc {
+fn structural_doc(name: &str, parts: &SnapshotParts, outline: RrgOutline) -> SnapshotDoc {
+    let sections = flatten_section_entries(&outline.sections);
     SnapshotDoc {
         name: name.to_string(),
+        header: base_name(name),
         lang: outline.lang.clone(),
-        outline: render_outline_text(&outline.sections),
+        tree: outline.sections,
         lines: parts.lines.clone(),
-        sections: flatten_section_entries(&outline.sections),
-        hash: parts.hash.clone(),
+        sections,
     }
+}
+
+/// The invocation-private snapshot file rrg is
+/// invoked on (contract C4): the captured bytes
+/// under a unique temp name carrying the source
+/// extension (so rrg's language detection sees
+/// the same name shape as the live file's),
+/// deleted on drop — every exit path cleans up.
+struct SnapshotTemp(PathBuf);
+
+impl Drop for SnapshotTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_snapshot_temp(bytes: &[u8], ext: Option<&str>) -> Option<SnapshotTemp> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut name = format!("gev-snapshot-{}-{nanos}", std::process::id());
+    if let Some(ext) = ext {
+        name.push('.');
+        name.push_str(ext);
+    }
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, bytes).ok()?;
+    Some(SnapshotTemp(path))
 }
 
 /// Build the `--file` document (contract C4–C7):
-/// read the snapshot, and for a source file
-/// (extension in the outline-supported set) try
-/// to certify rrg's structure against it by
-/// content hash — one retry on a fresh snapshot
-/// when the file changed between the two reads,
-/// then a named refusal. Every degradation is
-/// announced on stderr; the refusal is the only
-/// hard failure besides an unreadable/non-text
-/// file.
+/// capture the snapshot bytes with ONE read, and
+/// for a source file (extension in the
+/// outline-supported set) run rrg against the
+/// captured bytes via the snapshot temp file.
+/// rrg's reported hash/total_lines must match the
+/// snapshot's — proof it read what it was handed.
+/// The three rrg failure classes each degrade to
+/// the plain document with their own stderr note
+/// (C7); the only hard failures are an unreadable
+/// or non-text file, before any of this.
 fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
     let path = Path::new(path_str);
-    let parts = snapshot_parts(path_str, &read_file_bytes(path_str)?)?;
-    let ext = path
+    let bytes = read_file_bytes(path_str)?;
+    let parts = snapshot_parts(path_str, &bytes)?;
+    let ext_raw = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
+        .map(|e| e.to_string());
+    let ext = ext_raw.as_deref().map(|e| e.to_ascii_lowercase());
     let lang = ext.clone().unwrap_or_else(|| "text".to_string());
     let is_source = ext
         .as_deref()
@@ -2657,42 +2818,45 @@ fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
     }
     let Some(rrg) = locate_rrg() else {
         eprintln!(
-            "gev: rrg was not found (beside gev or on PATH), so structural \
-             retrieval is unavailable for {path_str} — asking with the \
-             plain document."
+            "gev: note: rrg was not found beside gev or on PATH, so \
+             structural retrieval is unavailable for {path_str}; asking \
+             with the document alone."
         );
         return Ok(plain_doc(path_str, &lang, &parts));
     };
-    let Some(outline) = run_rrg_outline(&rrg, path_str) else {
+    let Some(temp) = write_snapshot_temp(&bytes, ext_raw.as_deref()) else {
         eprintln!(
-            "gev: rrg's outline for {path_str} could not be used — asking \
-             with the plain document."
+            "gev: note: rrg could not produce an outline for {path_str} \
+             (it failed to run or exited with an error), so structural \
+             retrieval is unavailable; asking with the document alone."
         );
         return Ok(plain_doc(path_str, &lang, &parts));
     };
-    if outline.hash == parts.hash && outline.total_lines == parts.lines.len() {
-        return Ok(structural_doc(path_str, &parts, &outline));
+    match run_rrg_outline(&rrg, &temp.0) {
+        RrgOutcome::Outline(outline)
+            if outline.hash == parts.hash
+                && outline.total_lines == parts.lines.len() =>
+        {
+            Ok(structural_doc(path_str, &parts, outline))
+        }
+        RrgOutcome::Outline(_) | RrgOutcome::Malformed => {
+            eprintln!(
+                "gev: note: rrg's outline for {path_str} could not be \
+                 understood, so structural retrieval is unavailable; \
+                 asking with the document alone."
+            );
+            Ok(plain_doc(path_str, &lang, &parts))
+        }
+        RrgOutcome::ExecFailed => {
+            eprintln!(
+                "gev: note: rrg could not produce an outline for \
+                 {path_str} (it failed to run or exited with an error), \
+                 so structural retrieval is unavailable; asking with the \
+                 document alone."
+            );
+            Ok(plain_doc(path_str, &lang, &parts))
+        }
     }
-    // The file changed between gev's read and
-    // rrg's (or the two views otherwise disagree):
-    // one retry over a fresh snapshot (C4).
-    let parts = snapshot_parts(path_str, &read_file_bytes(path_str)?)?;
-    let Some(outline) = run_rrg_outline(&rrg, path_str) else {
-        eprintln!(
-            "gev: rrg's outline for {path_str} could not be used — asking \
-             with the plain document."
-        );
-        return Ok(plain_doc(path_str, &lang, &parts));
-    };
-    if outline.hash == parts.hash && outline.total_lines == parts.lines.len() {
-        return Ok(structural_doc(path_str, &parts, &outline));
-    }
-    eprintln!(
-        "gev: the file {path_str} kept changing while it was being read, \
-         so no single snapshot of it can be certified — nothing was sent. \
-         Run gev again."
-    );
-    Err(1)
 }
 
 fn env_get(name: &str) -> Option<std::ffi::OsString> {
@@ -3457,6 +3621,9 @@ struct Selection {
 }
 
 impl Selection {
+    /// The no-override selection (the test flows'
+    /// spelling of the standing selection).
+    #[cfg(test)]
     const NONE: Selection = Selection {
         provider: None,
         model: None,
@@ -3831,9 +3998,9 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
     let state_path: Option<PathBuf> =
         gev_ai::paths::config_file_path_with(&env_get, "state.toml");
     // The document is built before any provider
-    // work: a file that cannot be read (or kept
-    // changing) refuses the invocation before
-    // resolution, setup or network use.
+    // work: a file that cannot be read refuses
+    // the invocation before resolution, setup or
+    // network use.
     let turn = match build_turn(spec) {
         Ok(turn) => turn,
         Err(code) => return code,
@@ -3886,15 +4053,16 @@ fn build_turn(spec: &AskSpec) -> Result<Turn, i32> {
 }
 
 /// One turn's payload: the question (the log's
-/// and the send's own record), the first user
-/// message (the bare question, or the assembled
-/// context message for a document turn), the
-/// target descriptor the logger records, and the
+/// and the send's own record), the target
+/// descriptor the logger records, and the
 /// document NEED fetches serve from (`None` —
 /// the empty document — for a document-free ask).
+/// The first user message is computed at send
+/// time from the resolved configuration's
+/// context policy (contract C9): the bare
+/// question, or the document's policy assembly.
 struct Turn {
     question: String,
-    first_message: String,
     target: gev_ai::ailog::TargetInfo,
     doc: Option<SnapshotDoc>,
 }
@@ -3903,7 +4071,6 @@ impl Turn {
     fn bare(question: &str) -> Turn {
         Turn {
             question: question.to_string(),
-            first_message: question.to_string(),
             target: gev_ai::ailog::TargetInfo {
                 kind: "document",
                 ranges: Vec::new(),
@@ -3914,7 +4081,6 @@ impl Turn {
     }
 
     fn with_doc(question: &str, doc: SnapshotDoc) -> Turn {
-        let first_message = doc.context_message(question);
         let target = gev_ai::ailog::TargetInfo {
             kind: "document",
             ranges: if doc.lines.is_empty() {
@@ -3926,9 +4092,17 @@ impl Turn {
         };
         Turn {
             question: question.to_string(),
-            first_message,
             target,
             doc: Some(doc),
+        }
+    }
+
+    /// The first user message under the resolved
+    /// context policy.
+    fn first_message(&self, policy: gev_ai::client::ContextPolicy) -> String {
+        match &self.doc {
+            Some(doc) => doc.context_message(policy, &self.question),
+            None => self.question.clone(),
         }
     }
 }
@@ -4045,7 +4219,7 @@ fn run_turn(
         attach_cli_logger(&mut session, &cfg, store.as_ref(), log_dir_cfg);
     }
     let target = &turn.target;
-    let messages = vec![ChatMessage::user(turn.first_message.clone())];
+    let messages = vec![ChatMessage::user(turn.first_message(cfg.context_policy))];
     // The soft-cap gate: the first send over the
     // cap only arms the warning. A one-shot CLI has
     // no second Enter, so it notes the warning on
@@ -4362,8 +4536,9 @@ mod tests {
         // in shape, without the file being re-read.
         let doc = SnapshotDoc {
             name: "sample.rs".to_string(),
+            header: "sample.rs".to_string(),
             lang: "rust".to_string(),
-            outline: String::new(),
+            tree: Vec::new(),
             lines: normalize_lines(
                 "fn alpha() {\n    needle(); needle();\n}\n\nfn beta() {\n    needle();\n}\n",
             ),
@@ -4379,7 +4554,6 @@ mod tests {
                     end_line: 7,
                 },
             ],
-            hash: fnv1a_hex(b"sample"),
         };
         use gev_ai::client::Need;
         let fetched = gev_ai::retrieval::fetch(&doc, &Need::Section("fn beta() {".to_string()));
@@ -4392,13 +4566,70 @@ mod tests {
         assert_eq!(doc.find_match_lines("needle"), vec![1, 1, 5]);
         let fetched = gev_ai::retrieval::fetch(&doc, &Need::Find("needle".to_string()));
         assert!(fetched.line_count > 0, "the find fetch found the matches: {}", fetched.content);
-        // The context message: the shared builder's
-        // shape, whole document as the target.
-        let message = doc.context_message("what does beta do?");
+        // The context message under Full: the
+        // shared builder's shape, whole document
+        // as the target.
+        let message = doc.context_message(
+            gev_ai::client::ContextPolicy::Full,
+            "what does beta do?",
+        );
         assert!(message.contains("File: sample.rs (rust)"));
         assert!(message.contains("Target: sample.rs (lines 1-7)"));
         assert!(message.contains("fn beta() {"));
         assert!(message.ends_with("Question: what does beta do?"));
+        // Under View (the default): no target at
+        // all — the folded view (here every line is
+        // a root line) and the question.
+        let message = doc.context_message(
+            gev_ai::client::ContextPolicy::View,
+            "what does beta do?",
+        );
+        assert!(message.contains("View:\nsample.rs\n    1  fn alpha() {"));
+        assert!(!message.contains("Target:"));
+    }
+
+    #[test]
+    fn the_folded_view_shows_top_level_headers_and_root_lines_only() {
+        // Contract C9: the CLI's folded view is the
+        // fresh-session view — header, root lines,
+        // TOP-LEVEL headers; nested sections and
+        // section bodies stay behind NEED.
+        let outline = parse_rrg_outline(RRG_NESTED_JSON.as_bytes())
+            .expect("rrg's real output parses under the contract");
+        let doc = SnapshotDoc {
+            name: "nested.rs".to_string(),
+            header: "nested.rs".to_string(),
+            lang: "rust".to_string(),
+            sections: flatten_section_entries(&outline.sections),
+            tree: outline.sections,
+            lines: normalize_lines(
+                "struct App {\n    count: u32,\n}\n\nimpl App {\n    fn new() -> App {\n        App { count: 0 }\n    }\n\n    fn bump(&mut self) {\n        self.count += 1;\n    }\n}\n",
+            ),
+        };
+        assert_eq!(
+            doc.view_text(),
+            "nested.rs\n    1-3  struct App {\n    4  \n    5-13  impl App {\n"
+        );
+        // Folded: the view plus the document as a
+        // reference only — no source attached, so
+        // no section body text rides along.
+        let message = doc.context_message(
+            gev_ai::client::ContextPolicy::Folded,
+            "how does bump work?",
+        );
+        assert!(message.contains(
+            "Target: nested.rs (the whole file, 13 lines) — reference \
+             only: no source is attached"
+        ));
+        assert!(!message.contains("self.count += 1;"));
+        // Full: the complete outline (nested
+        // headers included) plus the target source.
+        let message = doc.context_message(
+            gev_ai::client::ContextPolicy::Full,
+            "how does bump work?",
+        );
+        assert!(message.contains("      10-12  fn bump(&mut self) {"));
+        assert!(message.contains("        self.count += 1;"));
     }
 
     // ---- A8f invocation-local selection ----------
