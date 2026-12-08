@@ -1,5 +1,8 @@
 # A8G — Final integration and acceptance (record)
 
+**ACCEPTED by Jojo 2026-12-08** — the original A8 integration
+baseline is CLOSED at final tip `cb0b6ff`.
+
 **Status: COMPLETE + STAGED** on `wip/a8g-checkpoint` and
 `windows-w5-verify` for Jojo's review. A8 is feature-complete
 pending Jojo's acceptance. No new features were built in this
