@@ -291,6 +291,48 @@ Windows **1124**. The path-like rejection's stderr
 hint still names the delimiter — that is an error
 remedy, not help text, and is unchanged.
 
+## Jojo's correction 2: the `--` delimiter mechanism is removed
+
+Applied after the correction above, as its own
+commit on this branch: Jojo's final decision is
+that the `--` delimiter mechanism is removed from
+gev-cli ENTIRELY — the routing special-case, the
+`question_after_delimiter` helper, its tests and
+its pins. There is no bypass or override for the
+path-like guard anymore: with `gev open <path>`
+for the editor and `gev "question"` for the AI
+there is no routing ambiguity for a bypass to
+resolve. Resulting behaviour, pinned by the new
+unit test `the_delimiter_is_not_special`: a `--`
+first token falls under the ordinary unknown-flag
+handling — `gev: unknown flag -- (see
+`gev --help`)`, exit 2 — alone or followed by
+anything, before any config load or network.
+
+The path-like typo guard is retained EXACTLY as
+it stood: a single path-like token (or the
+two-path-token shape) exits 2 with the `gev open
+<path>` hint before any config load or network —
+it is a typo guard against a mistyped path
+becoming a paid API request, not a routing
+ambiguity. Its rejection hint no longer mentions
+the delimiter (there is none to mention). The
+full guard matrix passes unchanged (zero stub
+requests on every rejection). The
+`there_is_no_ask_verb` pin stands.
+
+Tests removed, by name: the binary-level
+`the_delimiter_bypasses_the_path_shape_check`
+(cli/tests/cli_ask.rs) and the unit
+`the_delimiter_takes_the_question_verbatim`
+(replaced by `the_delimiter_is_not_special`,
+above — a rename-in-place for counting purposes:
+bin unit count unchanged at 18). Net change:
+gev-cli integration 7 → **6** in cli_ask (the
+cli package total 28 → **27**), grand total
+1127 → **1126**, expected Windows 1124 →
+**1123**. No other package was touched.
+
 ## Explicitly NOT in this checkpoint
 
 `open`/`new` delegation (A8c); W2 send-time freshness

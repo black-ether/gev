@@ -14,8 +14,9 @@
 //! during this checkpoint — the `ask` verb is
 //! REMOVED from the design): the one direct AI
 //! invocation form, `gev "question"` (shape-checked
-//! per R3.2, with the conventional `--` delimiter
-//! as the override), plus `--help`, `--version`.
+//! per R3.2 — the path-like guard has no override;
+//! Jojo removed the `--` delimiter mechanism
+//! entirely), plus `--help`, `--version`.
 //! Document-free questions only.
 //!
 //! A8b adds first-run authentication and setup:
@@ -93,9 +94,7 @@ fn run(args: &[String]) -> i32 {
         // (2) The exact first-token verbs. There is
         // no `ask` verb (Jojo's correction, A8a.1):
         // `gev "question"` is the only direct AI
-        // invocation form, and the `--` delimiter
-        // below is the override for a question that
-        // would trip the path-like check.
+        // invocation form.
         "open" | "new" => {
             eprintln!(
                 "gev: `gev {first}` is not available in this build — companion \
@@ -111,26 +110,14 @@ fn run(args: &[String]) -> i32 {
             );
             2
         }
-        // (3) `--` terminator: everything after it
-        // joins as the question text and bypasses
-        // the path-like check — the one override
-        // for a question that would otherwise be
-        // rejected as path-like.
-        "--" => {
-            let Some(question) = question_after_delimiter(&args[1..]) else {
-                eprintln!("gev: usage: gev -- \"question\"");
-                return 2;
-            };
-            ask(&question)
-        }
-        // (4) Any other `--` flag is a usage error
+        // (3) Any `--` flag is a usage error
         // in this checkpoint (the ask-route flags
         // are recognised from A8f).
         _ if first.starts_with("--") => {
             eprintln!("gev: unknown flag {first} (see `gev --help`)");
             2
         }
-        // (5) The implicit ask, shape-checked.
+        // (4) The implicit ask, shape-checked.
         _ => {
             if args.iter().any(|a| a.starts_with("--")) {
                 eprintln!(
@@ -142,25 +129,12 @@ fn run(args: &[String]) -> i32 {
             if let Some(input) = path_like_input(args) {
                 eprintln!(
                     "gev: {input} looks like a file path — open it with \
-                     `gev open <path>`, or, to ask about it, put it after \
-                     the delimiter: `gev -- \"…\"`"
+                     `gev open <path>`"
                 );
                 return 2;
             }
             ask(&args.join(" "))
         }
-    }
-}
-
-/// The question behind the `--` delimiter: every
-/// token after it, joined with single spaces —
-/// the text is the question verbatim and is never
-/// shape-checked. `None` when nothing follows it.
-fn question_after_delimiter(rest: &[String]) -> Option<String> {
-    if rest.is_empty() {
-        None
-    } else {
-        Some(rest.join(" "))
     }
 }
 
@@ -1201,19 +1175,16 @@ mod tests {
     }
 
     #[test]
-    fn the_delimiter_takes_the_question_verbatim() {
-        // After `--`, even a path-like token is the
-        // question text — the delimiter is the one
-        // override for the shape check.
-        assert_eq!(
-            question_after_delimiter(&tokens(&["notes.md"])),
-            Some("notes.md".to_string())
-        );
-        assert_eq!(
-            question_after_delimiter(&tokens(&["what", "does", "foo.rs", "do?"])),
-            Some("what does foo.rs do?".to_string())
-        );
-        assert_eq!(question_after_delimiter(&tokens(&[])), None);
+    fn the_delimiter_is_not_special() {
+        // Jojo's decision (A8b correction): the `--`
+        // delimiter mechanism is REMOVED — there is
+        // no bypass for the path-like guard. A `--`
+        // first token falls under the ordinary
+        // unknown-flag handling: a usage error,
+        // whether alone or followed by anything.
+        assert_eq!(run(&tokens(&["--"])), 2);
+        assert_eq!(run(&tokens(&["--", "main.rs"])), 2);
+        assert_eq!(run(&tokens(&["--", "what", "is", "this"])), 2);
     }
 
     #[test]
@@ -1245,10 +1216,11 @@ mod tests {
     fn help_is_terse_and_does_not_advertise_the_delimiter() {
         // Jojo's correction (A8b): --help is a terse
         // usage block — command lines with short
-        // labels, no explanatory paragraphs. The
-        // `--` delimiter stays implemented and
-        // tested (it is the path-check override),
-        // but its line is NOT in the help output.
+        // labels, no explanatory paragraphs, and no
+        // `gev -- "question"` line. (The `--`
+        // delimiter mechanism itself was removed
+        // entirely by Jojo's later A8b decision;
+        // the guard has no override.)
         assert!(HELP.contains("gev \"question\""));
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");

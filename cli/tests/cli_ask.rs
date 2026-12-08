@@ -309,20 +309,6 @@ fn ask_end_to_end_against_a_stored_credential() {
 }
 
 #[test]
-fn the_delimiter_bypasses_the_path_shape_check() {
-    let stub = start_stub(REPLY);
-    let home = stored_home("bypass", &stub);
-    // `main.rs` as an implicit ask would be
-    // rejected as path-like; after the `--`
-    // delimiter it is the question text, because
-    // the user said so explicitly.
-    let output = home.run(&["--", "main.rs"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    assert_eq!(stub.heads().len(), 1);
-}
-
-#[test]
 fn path_like_arguments_are_rejected_before_any_request() {
     let stub = start_stub(REPLY);
     let home = stored_home("reject", &stub);
