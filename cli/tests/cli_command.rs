@@ -1,0 +1,573 @@
+//! A8h — binary-level tests for `gev -c`: the
+//! real binary, driven against a temp config
+//! home and a local stub provider, in the same
+//! fixture shape as cli_ask.rs.
+//!
+//! The stub follows the standing blocking-socket
+//! discipline (A7B-WINDOWS-FAILURE-RECORD.md): a
+//! BLOCKING listener and blocking reads, and a
+//! connection that dies before a complete
+//! request is read is COUNTED, never silently
+//! swallowed. It records request bodies verbatim,
+//! so the command prompt is read off the wire.
+
+use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
+use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
+use gev_ai::manage::{AddDefinition, SelectionHalf};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ---- Stub server (blocking discipline) -----------
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Stub {
+    base_url: String,
+    addr: std::net::SocketAddr,
+    heads: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<String>>>,
+    dropped: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn json_escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+fn sse_reply(text: &str) -> String {
+    let body = format!(
+        "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
+        json_escape(text)
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn serve_connection(
+    stream: &mut std::net::TcpStream,
+    chat_response: &str,
+    seen_heads: &Mutex<Vec<String>>,
+    seen_bodies: &Mutex<Vec<String>>,
+) -> bool {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let body_at = body_at.unwrap();
+    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < body_at + len {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return false,
+        }
+    }
+    lock_unpoisoned(seen_heads).push(head);
+    lock_unpoisoned(seen_bodies)
+        .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
+    stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn start_stub(reply_text: &str) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_heads = heads.clone();
+    let seen_bodies = bodies.clone();
+    let dropped_count = dropped.clone();
+    let stop_flag = stop.clone();
+    let chat_response = sse_reply(reply_text);
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            if !serve_connection(&mut stream, &chat_response, &seen_heads, &seen_bodies) {
+                dropped_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    Stub {
+        base_url: format!("http://{addr}/v1"),
+        addr,
+        heads,
+        bodies,
+        dropped,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+impl Stub {
+    fn heads(&self) -> Vec<String> {
+        lock_unpoisoned(&self.heads).clone()
+    }
+
+    /// The request bodies, verbatim, in arrival
+    /// order — what actually reached the provider.
+    fn bodies(&self) -> Vec<String> {
+        lock_unpoisoned(&self.bodies).clone()
+    }
+
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// ---- Temp config home ----------------------------
+
+struct TempHome {
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl TempHome {
+    fn new(tag: &str) -> TempHome {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gev-a8h-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let cfg = home.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg).unwrap();
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg)
+            .unwrap();
+        TempHome { root, home }
+    }
+
+    fn ai(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("ai.toml")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("state.toml")
+    }
+
+    fn write_file_policy(&self) {
+        std::fs::write(self.ai(), "[gevcard]\nstorage = \"file\"\n").unwrap();
+    }
+
+    /// The persisted configuration bytes (ai.toml
+    /// + state.toml): the statelessness pins
+    /// compare them across a `-c` run.
+    fn config_bytes(&self) -> Vec<u8> {
+        let mut out = std::fs::read(self.ai()).unwrap_or_default();
+        out.push(0);
+        out.extend(std::fs::read(self.state()).unwrap_or_default());
+        out
+    }
+
+    fn base_command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gev"));
+        cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
+    /// Run the real `gev` binary with this temp
+    /// home, from a neutral working directory
+    /// inside the fixture.
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(args, &[])
+    }
+
+    /// `run`, with extra environment for the child
+    /// (the log tests point `GEV_AI_LOG_DIR` into
+    /// the fixture home this way).
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &Path)]) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = self.base_command();
+        cmd.args(args).current_dir(&workdir);
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
+        cmd.output().expect("the gev binary runs")
+    }
+
+    /// Run the real `gev` binary with piped stdin:
+    /// the bytes are written, the pipe is closed,
+    /// and the process runs to its end.
+    fn run_stdin(&self, args: &[&str], stdin_bytes: &[u8]) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = self.base_command();
+        cmd.args(args).current_dir(&workdir);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("the gev binary spawns");
+        child
+            .stdin
+            .take()
+            .expect("the child's stdin is piped")
+            .write_all(stdin_bytes)
+            .expect("the pipe accepts the fixture bytes");
+        child.wait_with_output().expect("the gev binary finishes")
+    }
+
+    fn store_credential(&self, id: &str, base_url: &str) {
+        let envelope = CredentialEnvelope::new(base_url.to_string(), SECRET).unwrap();
+        let outcome = gev_ai::manage::setup_credential(
+            &self.ai(),
+            PlaintextConsent::Approved,
+            id,
+            &envelope,
+        )
+        .expect("the setup wrapper runs");
+        assert!(
+            matches!(outcome, SetupOutcome::Complete { .. }),
+            "the credential stores: {outcome:?}"
+        );
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const SECRET: &str = "<redacted>";
+const COMMAND: &str = "git log --oneline -5";
+
+/// Add one Stored provider at the stub through
+/// the management layer (which also selects it)
+/// and store its credential.
+fn add_provider(home: &TempHome, stub: &Stub, name: &str, model: &str) {
+    let (ai, state) = (home.ai(), home.state());
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, name);
+    let provider = Provider {
+        name: name.to_string(),
+        base_url: stub.base_url.clone(),
+        model: model.to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id.clone(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    assert!(matches!(outcome.selection, SelectionHalf::Landed { .. }));
+    home.store_credential(&id, &stub.base_url);
+}
+
+/// A home whose one Stored provider ("Cli
+/// Alpha", model stub/alpha-1) points at the
+/// stub, credential stored.
+fn stored_home(tag: &str, stub: &Stub) -> TempHome {
+    let home = TempHome::new(tag);
+    home.write_file_policy();
+    add_provider(&home, stub, "Cli Alpha", "stub/alpha-1");
+    home
+}
+
+// ---- The tests -----------------------------------
+
+#[test]
+fn command_generation_prints_the_bare_command() {
+    let stub = start_stub(COMMAND);
+    let home = stored_home("bare", &stub);
+    let before = home.config_bytes();
+    let output = home.run(&["-c", "show the last five commits", "--shell", "bash"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    // Stdout is the command and nothing else; the
+    // progress line (naming the dialect) is on
+    // stderr.
+    assert_eq!(stdout(&output), format!("{COMMAND}\n"));
+    let err = stderr(&output);
+    assert!(err.contains("generating command (bash)"), "stderr: {err}");
+    // The wire: the command prompt names the
+    // dialect, the instruction is the user
+    // message, and the editor's prompt is absent.
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("The user's shell is bash."),
+        "the command prompt names the dialect: {}",
+        bodies[0]
+    );
+    assert!(bodies[0].contains("show the last five commits"), "body: {}", bodies[0]);
+    assert!(!bodies[0].contains("code-outline viewer"), "body: {}", bodies[0]);
+    // Stateless: the run wrote no configuration.
+    assert_eq!(home.config_bytes(), before, "a -c run persists nothing");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn command_generation_distinguishes_the_powershell_dialects() {
+    // Jojo's ruling at binary level: --shell pwsh
+    // and --shell powershell produce prompts
+    // naming DIFFERENT dialects.
+    let stub = start_stub(COMMAND);
+    let home = stored_home("dialects", &stub);
+    let output = home.run(&["-c", "list files", "--shell", "pwsh"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(stderr(&output).contains("generating command (PowerShell 7)"));
+    let output = home.run(&["-c", "list files", "--shell", "powershell"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("generating command (Windows PowerShell 5.1)"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains("The user's shell is PowerShell 7."), "body: {}", bodies[0]);
+    assert!(
+        !bodies[0].contains("Windows PowerShell 5.1"),
+        "the pwsh prompt does not name 5.1: {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains("The user's shell is Windows PowerShell 5.1."),
+        "body: {}",
+        bodies[1]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn a_fenced_reply_prints_without_the_fence() {
+    // The prompt forbids fences; when the model
+    // disobeys anyway, the host strips the one
+    // surrounding fence and stdout is still the
+    // bare command.
+    let stub = start_stub("```powershell\nGet-ChildItem -Recurse\n```");
+    let home = stored_home("fenced", &stub);
+    let output = home.run(&["-c", "list everything below here", "--shell", "pwsh"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Get-ChildItem -Recurse\n");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_generated_command_is_never_executed() {
+    // The safety pin: the model's reply IS a
+    // command with a filesystem side effect, aimed
+    // at the child's working directory. gev prints
+    // it — and the file it would create does not
+    // exist afterwards, because nothing ran it.
+    let stub = start_stub("touch gev-a8h-sentinel.txt");
+    let home = stored_home("noexec", &stub);
+    let output = home.run(&["-c", "create the sentinel file", "--shell", "bash"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "touch gev-a8h-sentinel.txt\n");
+    let sentinel = home.root.join("work").join("gev-a8h-sentinel.txt");
+    assert!(
+        !sentinel.exists(),
+        "the generated command was executed — the sentinel exists"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn command_form_usage_errors_send_nothing() {
+    let stub = start_stub(COMMAND);
+    let home = stored_home("usage", &stub);
+    // No instruction.
+    let output = home.run(&["-c"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    // An unknown shell: the error lists the
+    // supported names.
+    let output = home.run(&["-c", "anything", "--shell", "tcsh"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("powershell, pwsh, cmd, bash, sh, zsh, fish"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    // A second bare token is not a second
+    // instruction.
+    let output = home.run(&["-c", "one", "two"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    assert!(stub.heads().is_empty(), "usage errors send nothing");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn command_form_refuses_a_piped_document() {
+    // v1: piped stdin beside -c is a usage error,
+    // not a document. A whitespace-only pipe is no
+    // input at all and the generation proceeds.
+    let stub = start_stub(COMMAND);
+    let home = stored_home("piped", &stub);
+    let output = home.run_stdin(&["-c", "summarize"], b"git log output\n");
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("piped stdin does not apply"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(stub.heads().is_empty(), "the refused form sends nothing");
+    let output = home.run_stdin(&["-c", "show the last five commits", "--shell", "bash"], b"  \n");
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{COMMAND}\n"));
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn command_overrides_apply_once_and_never_persist() {
+    let stub = start_stub(COMMAND);
+    let home = TempHome::new("overrides");
+    home.write_file_policy();
+    // Beta is added first, Alpha second — the
+    // management layer selects the last added, so
+    // Alpha is the standing pick and Beta is only
+    // reachable by override.
+    add_provider(&home, &stub, "Cli Beta", "stub/beta-2");
+    add_provider(&home, &stub, "Cli Alpha", "stub/alpha-1");
+    let before = home.config_bytes();
+    let output = home.run(&[
+        "-c",
+        "list files",
+        "--provider",
+        "Cli Beta",
+        "--model",
+        "stub/beta-9",
+        "--shell",
+        "bash",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("stub/beta-9"),
+        "the override model is on the wire: {}",
+        bodies[0]
+    );
+    assert_eq!(home.config_bytes(), before, "the override persisted nothing");
+    // A following plain ask resolves the standing
+    // selection again — the override was for one
+    // invocation only.
+    let output = home.run(&["What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("stub/alpha-1"),
+        "the standing model is back on the wire: {}",
+        bodies[1]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn command_logging_is_opt_in_only() {
+    // The ask's contract, carried over: no --log,
+    // no log files — even with a log directory
+    // configured. With --log, the session log
+    // lands as the ask's does.
+    let stub = start_stub(COMMAND);
+    let home = stored_home("logging", &stub);
+    let logs = home.root.join("logs");
+    let output = home.run_with_env(
+        &["-c", "list files", "--shell", "bash"],
+        &[("GEV_AI_LOG_DIR", logs.as_path())],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(!logs.exists(), "a default -c run creates no log directory");
+    let output = home.run_with_env(
+        &["--log", "-c", "list files", "--shell", "bash"],
+        &[("GEV_AI_LOG_DIR", logs.as_path())],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let mut found = Vec::new();
+    let mut stack = vec![logs.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the log tree reads") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    assert!(
+        found.iter().any(|p| p.ends_with("events.jsonl")),
+        "the --log run wrote its session log: {found:?}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
