@@ -618,18 +618,6 @@ impl AiPanel {
     }
 }
 
-/// A context length as the switcher shows it:
-/// `262k ctx`, `1M ctx`, `128 ctx`.
-fn fmt_ctx(n: u64) -> String {
-    if n >= 1_000_000 && n % 1_000_000 == 0 {
-        format!("{}M ctx", n / 1_000_000)
-    } else if n >= 1_000 {
-        format!("{}k ctx", n / 1_000)
-    } else {
-        format!("{n} ctx")
-    }
-}
-
 /// How a config's missing key gets fixed, worded for
 /// its auth method (A6d): a `stored` provider is never
 /// told to set an env var — it names the credential
@@ -5832,8 +5820,14 @@ impl Model {
                     let mut t = String::new();
                     if let Some(m) = self.ai_models_ok().and_then(|list| list.get(*i)) {
                         t = format!(" {}", m.id);
-                        if let Some(ctx) = m.context_length {
-                            t.push_str(&format!(" · {}", fmt_ctx(ctx)));
+                        // The shared gev-ai annotation
+                        // (A8e follow-up 3): the same
+                        // string the CLI picker renders,
+                        // so the two hosts cannot drift.
+                        // A model with nothing reported
+                        // renders exactly as before.
+                        if let Some(ann) = m.capability_annotation() {
+                            t.push_str(&format!(" · {ann}"));
                         }
                         if m.free {
                             t.push_str(" · FREE");

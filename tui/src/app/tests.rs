@@ -5295,6 +5295,8 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
         Ok(vec![ai::ModelInfo {
             id: "twin/other".to_string(),
             context_length: None,
+            vision: None,
+            tools: None,
             free: false,
         }]),
     ));
@@ -5610,11 +5612,15 @@ fn a6g_model_change_lives_in_the_model_dropdown_not_the_edit_form() {
             ai::ModelInfo {
                 id: "a/1".to_string(),
                 context_length: None,
+                vision: None,
+                tools: None,
                 free: false,
             },
             ai::ModelInfo {
                 id: "a/2".to_string(),
                 context_length: None,
+                vision: None,
+                tools: None,
                 free: false,
             },
         ]),
@@ -8172,16 +8178,22 @@ fn stub_models() -> Vec<ai::ModelInfo> {
         ai::ModelInfo {
             id: "vendor/alpha".to_string(),
             context_length: Some(262_144),
+            vision: None,
+            tools: None,
             free: false,
         },
         ai::ModelInfo {
             id: "vendor/free-one:free".to_string(),
             context_length: Some(128_000),
+            vision: None,
+            tools: None,
             free: true,
         },
         ai::ModelInfo {
             id: "other/beta".to_string(),
             context_length: None,
+            vision: None,
+            tools: None,
             free: false,
         },
     ]
@@ -8266,6 +8278,55 @@ fn dropdown_after_a_failed_fetch_shows_the_error_and_the_current_model() {
     assert!(
         text.contains("stub/model (current)"),
         "the current model shows: {text}"
+    );
+}
+
+#[test]
+fn dropdown_model_rows_show_reported_capabilities_and_bare_rows_unchanged() {
+    // A8e follow-up 3: the editor renders the same
+    // gev-ai capability annotation as the CLI
+    // picker (`128k ctx · vision · tools`), built
+    // from what the provider reported. A model with
+    // nothing reported renders exactly as before —
+    // no placeholder, no "unknown".
+    let mut m = two_root_model();
+    open_ai(&mut m, "http://127.0.0.1:9");
+    m.ai.models_cache.push((
+        "stub".to_string(),
+        Ok(vec![
+            ai::ModelInfo {
+                id: "vendor/full".to_string(),
+                context_length: Some(128_000),
+                vision: Some(true),
+                tools: Some(true),
+                free: false,
+            },
+            ai::ModelInfo {
+                id: "vendor/plain".to_string(),
+                context_length: None,
+                vision: None,
+                tools: None,
+                free: false,
+            },
+        ]),
+    ));
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Tab);
+    m.ai.last_visible = 10; // as a draw would have set it
+    let lines: Vec<String> = m
+        .ai_dropdown_lines(m.theme.ui())
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == " vendor/full · 128k ctx · vision · tools"),
+        "the reported capabilities ride the row: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l == " vendor/plain"),
+        "a model with nothing reported renders exactly as before: {lines:?}"
     );
 }
 
