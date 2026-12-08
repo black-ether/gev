@@ -125,6 +125,7 @@ gev — ask a question, answered by your configured AI provider
 
 USAGE:
     gev \"question\"             ask
+    … | gev \"question\"         piped text is the document (no question: the question)
     gev --log \"question\"       ask, with research logging
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
@@ -4875,13 +4876,18 @@ auth = \"none\"
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
+        assert!(
+            HELP.contains("… | gev \"question\""),
+            "the stdin behaviour is listed since A8g: {HELP}"
+        );
         assert!(!HELP.contains("gev config"), "config is not advertised since A8e: {HELP}");
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
-            HELP.lines().count() <= 15,
+            HELP.lines().count() <= 16,
             "the help stays a conventional usage block (bound re-based \
-             12 -> 15 at A8f for the three ask-flag lines): {HELP}"
+             12 -> 15 at A8f for the three ask-flag lines, 15 -> 16 at \
+             A8g for the stdin line): {HELP}"
         );
     }
     // ---- A8b setup-flow tests ---------------------

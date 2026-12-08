@@ -917,3 +917,146 @@ fn session_send_refuses_a_rejected_selection_and_never_transmits() {
         "the explicitly chosen provider's model was used"
     );
 }
+
+// ---- A8g: research-log redaction, editor shape ------
+//
+// The editor's logging shape driven without a panel
+// (the A5e host pattern): the host creates the
+// logger, registers the resolved key for scrubbing,
+// assembles session_start, and the Session records
+// the turn. A8g's redaction verification: the key —
+// the real credential value, also embedded in the
+// question text as a user might paste it — must
+// appear NOWHERE in the produced log tree (events
+// or payloads), while the scrub visibly acted
+// ([redacted] markers present). The CLI's wiring of
+// the same logger is verified at binary level in
+// cli/tests/cli_ask.rs; the event-kind set asserted
+// there is the set asserted here — one Session, one
+// logger, both hosts.
+
+const A8G_CANARY_KEY: &str = "sk-a8g-canary-5b1e7d3a9c2f4806";
+const A8G_KEY_ENV: &str = "GEV_A8G_TEST_KEY";
+
+fn walk_log_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn a8g_logger_redacts_the_key_from_events_and_payloads() {
+    scrub_proxy_env();
+    let tmp = TempDir::new("a8g-redact");
+    let stub = start_stub(vec![reply(&["Redaction answer."], (17, 4))]);
+    std::env::set_var(A8G_KEY_ENV, A8G_CANARY_KEY);
+    let path = tmp.0.join("ai.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "base_url = \"{}\"\nmodel = \"stub/model\"\napi_key_env = \"{A8G_KEY_ENV}\"\n",
+            stub.base_url
+        ),
+    )
+    .unwrap();
+    let cfg = AiProviders::load_from(&path).resolve(None, None);
+    assert!(cfg.wants_key(), "the stub provider carries a key");
+    assert_eq!(
+        gev_ai::client::resolve_key(&cfg).as_deref(),
+        Some(A8G_CANARY_KEY),
+        "the canary is the resolved credential"
+    );
+
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create(&log_base).expect("the log session creates");
+    logger.add_secret(gev_ai::client::resolve_key(&cfg).as_deref());
+    logger.session_start(serde_json::json!({
+        "host": "a8g-editor-shape",
+        "provider": cfg.provider_name,
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "api_key_env": cfg.api_key_env,
+        "key_present": true,
+    }));
+    let session_dir = logger.session_dir().to_path_buf();
+
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger);
+    let doc = fixture_doc();
+    // The canary rides the question itself, as a
+    // pasted key would: the payload and the
+    // turn_start event both record the question, so
+    // both must come out scrubbed.
+    let question = format!("My key is {A8G_CANARY_KEY} — what does alpha do?");
+    let outcome = session.send(&question, pending(&session, &cfg, &question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    let outcomes = drive(&mut session, &doc);
+    let mut host = CleanHost::default();
+    host.apply(&outcomes);
+    assert_eq!(host.stdout, "Redaction answer.");
+    drop(session);
+
+    // The whole log tree, byte-searched: the canary
+    // appears nowhere; the scrub's marker does.
+    let files = walk_log_files(&log_base);
+    assert!(
+        files.iter().any(|p| p.ends_with("events.jsonl")),
+        "the session produced an events file: {files:?}"
+    );
+    assert!(
+        files.iter().any(|p| p.components().any(|c| c.as_os_str() == "payloads")),
+        "the session produced payload files: {files:?}"
+    );
+    let mut saw_redaction = false;
+    for file in &files {
+        let bytes = std::fs::read(file).unwrap();
+        assert!(
+            !bytes
+                .windows(A8G_CANARY_KEY.len())
+                .any(|w| w == A8G_CANARY_KEY.as_bytes()),
+            "the credential value appears in {}",
+            file.display()
+        );
+        if bytes.windows(10).any(|w| w == b"[redacted]") {
+            saw_redaction = true;
+        }
+    }
+    assert!(saw_redaction, "the scrub visibly acted somewhere in the log tree");
+
+    // The event-kind set: the shared Session shape
+    // (the CLI binary test asserts the same set over
+    // its own sessions).
+    let events = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
+    let kinds: Vec<String> = events
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v.get("ts").is_some(), "every event is timestamped: {line}");
+            assert!(v.get("session_id").is_some(), "every event names its session: {line}");
+            v["kind"].as_str().unwrap().to_string()
+        })
+        .collect();
+    for kind in ["session_start", "turn_start", "request_start", "request_end", "turn_end"] {
+        assert!(kinds.iter().any(|k| k == kind), "the log records {kind}: {kinds:?}");
+    }
+    assert_eq!(
+        lock_unpoisoned(&stub.bodies).len(),
+        1,
+        "exactly one request reached the provider"
+    );
+}

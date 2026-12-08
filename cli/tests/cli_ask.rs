@@ -293,7 +293,11 @@ fn stored_home(tag: &str, stub: &Stub) -> TempHome {
 
 impl TempHome {
     fn store_credential(&self, id: &str, base_url: &str) {
-        let envelope = CredentialEnvelope::new(base_url.to_string(), SECRET).unwrap();
+        self.store_credential_value(id, base_url, SECRET);
+    }
+
+    fn store_credential_value(&self, id: &str, base_url: &str, value: &str) {
+        let envelope = CredentialEnvelope::new(base_url.to_string(), value).unwrap();
         let outcome = gev_ai::manage::setup_credential(
             &self.ai(),
             PlaintextConsent::Approved,
@@ -601,4 +605,163 @@ fn help_and_version_at_binary_level() {
     let output = home.run(&["--help"]);
     assert_eq!(output.status.code(), Some(0));
     assert!(stdout(&output).contains("USAGE"));
+}
+
+// ---- A8g: logging parity + redaction verification ---
+//
+// The A8b follow-up shipped the CLI's --log path in
+// the editor's shape; A8g PROVES the two properties
+// that were asserted but not verified end-to-end:
+// (1) PARITY — the CLI's sessions carry the shared
+// Session event-kind set (the same set the
+// editor-shape test in ai/tests/ai_session.rs
+// asserts over its own sessions: one Session, one
+// logger, both hosts), each event timestamped and
+// session-stamped, with the CLI's session_start
+// naming its host; (2) REDACTION — a canary
+// credential, seeded as the provider's real stored
+// key and also embedded in a question and in a
+// --file document (as a user might paste it), must
+// appear NOWHERE in the produced log tree — events
+// or payloads — while the scrub visibly acted.
+
+const CANARY: &str = "sk-a8g-canary-7f3d9e2b1a4c5f6d";
+
+/// `stored_home` with a canary as the credential
+/// value, so the redaction grep has a string that
+/// is unambiguously the secret.
+fn canary_home(tag: &str, stub: &Stub) -> TempHome {
+    let home = TempHome::new(tag);
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, "Cli Alpha");
+    let provider = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: stub.base_url.clone(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id.clone(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    assert!(matches!(outcome.selection, SelectionHalf::Landed { .. }));
+    home.store_credential_value(&id, &stub.base_url, CANARY);
+    home
+}
+
+/// The session directories under a log base.
+fn session_dirs(logs: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(logs) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+#[test]
+fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
+    let stub = start_stub(REPLY);
+    let home = canary_home("a8gredact", &stub);
+    let logs = home.root.join("logs");
+    let log_env: [(&str, &std::path::Path); 1] = [("GEV_AI_LOG_DIR", &logs)];
+
+    // The model flow first: status and list run
+    // over the canary home — neither prints a key,
+    // and neither writes a research log.
+    let output = home.run(&["model"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(!stdout(&output).contains(CANARY), "model status prints no key");
+    let output = home.run(&["model", "list"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(!stdout(&output).contains(CANARY), "model list prints no key");
+    assert!(!logs.exists(), "the model flow writes no research log");
+
+    // Ask flow, --log: the canary rides the
+    // question itself, as a pasted key would.
+    let question = format!("My key is {CANARY} — what does alpha do?");
+    let output = home.run_with_env(&["--log", &question], &log_env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+
+    // Document flow, --log --file: the canary sits
+    // in the document the turn is about.
+    let doc = home.root.join("notes.txt");
+    std::fs::write(
+        &doc,
+        format!("Alpha field notes.\nThe access key is {CANARY}.\nAlpha builds the widget.\n"),
+    )
+    .unwrap();
+    let doc_arg = doc.display().to_string();
+    let output = home.run_with_env(&["--log", "--file", &doc_arg, "Summarise this file"], &log_env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(session_dirs(&logs).len(), 2, "two logged sessions so far");
+
+    // A default ask afterwards: no third session —
+    // the opt-in rule held across every flow.
+    let output = home.run_with_env(&["What does alpha do?"], &log_env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(session_dirs(&logs).len(), 2, "the unlogged ask added no session");
+
+    // REDACTION: byte-search the ENTIRE log tree —
+    // every events.jsonl and every payload file —
+    // for the canary credential value.
+    let files = walk_files(&logs);
+    assert!(
+        files.iter().filter(|p| p.ends_with("events.jsonl")).count() == 2,
+        "both sessions recorded events: {files:?}"
+    );
+    assert!(
+        files.iter().any(|p| p.components().any(|c| c.as_os_str() == "payloads")),
+        "the sessions recorded payloads: {files:?}"
+    );
+    let mut saw_redaction = false;
+    for relative in &files {
+        let bytes = std::fs::read(logs.join(relative)).unwrap();
+        assert!(
+            !bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
+            "the credential value appears in {}",
+            relative.display()
+        );
+        if bytes.windows(10).any(|w| w == b"[redacted]") {
+            saw_redaction = true;
+        }
+    }
+    assert!(
+        saw_redaction,
+        "the scrub visibly acted: the embedded canary was replaced, not just absent"
+    );
+
+    // PARITY: every session's events carry the
+    // shared Session kind set, each line a
+    // timestamped, session-stamped JSON object;
+    // session_start names the CLI host and records
+    // key PRESENCE, never the key.
+    for dir in session_dirs(&logs) {
+        let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let mut kinds: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v.get("ts").is_some(), "every event is timestamped: {line}");
+            assert!(v.get("session_id").is_some(), "every event names its session: {line}");
+            kinds.push(v["kind"].as_str().unwrap().to_string());
+            if v["kind"] == "session_start" {
+                assert_eq!(v["host"], "gev-cli", "the CLI names its host: {line}");
+                assert_eq!(v["key_present"], true, "presence is recorded: {line}");
+            }
+        }
+        for kind in ["session_start", "turn_start", "request_start", "request_end", "turn_end"] {
+            assert!(kinds.iter().any(|k| k == kind), "the session records {kind}: {kinds:?}");
+        }
+    }
+    assert_eq!(stub.dropped(), 0);
 }
