@@ -36,8 +36,13 @@ extension marks it as a source file (C6), and only in this
 argv form:
 
 ```
-rrg --json -d 32 <path>
+rrg --json -d 32 <snapshot-path>
 ```
+
+`<snapshot-path>` is NOT the user's file: it is the
+invocation-private temp file holding the captured snapshot
+bytes (C4) — rrg structurally reads the same bytes gev
+serves, never a re-read of the live path.
 
 - argv array through `std::process::Command` — never a
   shell (the A8c no-shell source pin covers the whole
@@ -58,13 +63,11 @@ rrg --json -d 32 <path>
 - Exit codes (rrg's published convention): 0 = outlined
   (a *skipped* file — e.g. binary — also exits 0 with an
   empty stdout and a NOTICE on stderr), 1 = the file
-  failed or was not found, 2 = usage error. gev passes a
-  path it has already read successfully itself, so 1/2 or
-  an empty/unparseable stdout all mean the same thing to
-  gev: **no structure from rrg** — the turn degrades to the
-  plain document (C7), with the degradation announced. The
-  one exception is a hash mismatch (C4), which is a
-  statement about the file, not about rrg.
+  failed or was not found, 2 = usage error. gev hands rrg
+  a snapshot file it wrote itself, so a non-zero exit is
+  an execution failure and an empty/unparseable stdout is
+  malformed output — two of the three distinct failure
+  classes in C7, each with its own announced degradation.
 
 ### C3. The output shape gev parses
 
@@ -95,13 +98,20 @@ any of them as no-structure, C7). gev reads exactly:
   `tier`, byte spans, members, comments) is rrg's own
   business and gev does not read it.
 
-From `sections` gev derives both context products:
+From `sections` gev derives the context products the
+engine's context policy consumes (C9):
 
-- the **folded outline text** for the first message,
-  rendered in the editor's `outline_context` format (one
-  line per section: four spaces, two more per depth,
-  `{start}-{end}  {title}`; no `>>>` marker — the CLI's
-  target is the whole document, no section is marked);
+- the **outline text** (the editor's `outline_context`
+  format: one line per section, four spaces plus two more
+  per depth, `{start}-{end} {title}`; no `>>>` marker —
+  the CLI's target is the whole document, no section is
+  marked), used by the Full policy;
+- the **folded view text** (the editor's `ai_view_text`
+  format for a fresh session: the file header, root lines
+  — lines no top-level section covers, rendered
+  `    {n}  {text}` — and TOP-LEVEL section headers only,
+  `{start}-{end}  {title}` with two spaces; nothing is
+  expanded), used by the View and Folded policies;
 - the **`SectionEntry` list** for NEED section fetches:
   breadcrumb paths (titles joined with ` > `, no file
   name — the retrieval protocol's spelling) with their
@@ -110,38 +120,46 @@ From `sections` gev derives both context products:
 ### C4. Snapshot identity and consistency
 
 The document a turn serves is a **snapshot**: the bytes
-gev read from the file at invocation start. Its identity
-is its **content hash** — FNV-1a over the raw bytes, the
-same function rrg reports (C3) — never mtime+length
-(Jojo's binding note: mtime+length alone is not snapshot
-identity).
+gev read from the file at invocation start — read exactly
+ONCE. Its identity is its **content hash** — FNV-1a over
+the raw bytes, the same function rrg reports (C3) —
+never mtime+length (Jojo's binding note: mtime+length
+alone is not snapshot identity).
 
-Consistency procedure for a `--file` structural turn:
+**Same bytes, not just same hash** (Jojo's acceptance
+bar, 2026-12-08): a hash comparison alone would still let
+rrg read the live path. Instead, both consumers are fed
+from the one capture:
 
 1. gev reads the file's bytes (the snapshot) and computes
    its hash.
-2. gev invokes rrg (C2) on the path; rrg reads the file
-   itself and reports the hash of what IT read.
-3. **Hashes equal** → rrg's structure describes the
-   snapshot bytes; the turn proceeds on the snapshot.
-4. **Hashes differ** → the file changed between the two
-   reads. gev re-reads the file (a new snapshot) and
-   re-invokes rrg, **once**. Equal now → proceed on the
-   new snapshot. Still different → **named refusal**,
-   exit 1, no request sent: the file is changing under
-   the invocation and no single snapshot can be
-   certified. (This is the plan's "one retry then a named
-   refusal on change", with the content hash as the
-   change test in place of mtime/length.)
+2. gev writes the snapshot bytes to an **invocation-
+   private temp file** (system temp dir, a unique
+   `gev-snapshot-<pid>-<nanos>` name, the source file's
+   extension preserved so rrg's language detection sees
+   the same name shape as the live file's).
+3. gev invokes rrg (C2) on the TEMP file. rrg therefore
+   structurally reads the captured bytes by construction;
+   the live path is never opened by anyone again.
+4. The temp file is deleted as soon as the rrg invocation
+   returns (a drop guard, so every exit path cleans up).
+5. Contract check: rrg's reported `hash` and
+   `total_lines` must equal the snapshot's — proof rrg
+   read the file it was handed. A mismatch means rrg's
+   output does not describe the snapshot: the malformed
+   class (C7), never a retry and never a refusal — there
+   is no "changing file" case left to refuse, because
+   nothing re-reads the live path.
 
-After the check, **the original path is never read
-again**. Every NEED fetch of the turn — lines, section,
-find — is served from the snapshot: line content from the
+Every NEED fetch of the turn — lines, section, find — is
+served from the in-memory snapshot: line content from the
 snapshot's normalized lines, section ranges from the
-hash-verified structure over those same lines, find by
+verified structure over those same lines, find by
 scanning the snapshot's lines. A file mutated on disk
-mid-turn therefore cannot leak into the turn; the second
-fetch serves the same bytes as the first.
+mid-turn therefore cannot leak into the turn through
+either consumer; the second fetch serves the same bytes
+as the first, and the outline in the first request was
+derived from those same bytes.
 
 ### C5. NEED serving — what does NOT go through rrg
 
@@ -162,11 +180,11 @@ extension, so there is nothing to invoke rrg against and
 no structure to certify: the document is the in-memory
 snapshot of the piped bytes, `section_entries` is empty,
 and lines/find serve from it directly. No temp file is
-written — the contract requires a path only where a
-source file exists on disk, and a stdin document is not
-one. (If a future contract revision wants structure for
-piped source, a temp-file rule will be defined then; it
-is not smuggled in here.)
+written for stdin — the temp-file rule (C4) exists to
+feed rrg the captured bytes of a `--file` document, and a
+stdin document never invokes rrg. (If a future contract
+revision wants structure for piped source, it will say
+so then; it is not smuggled in here.)
 
 ### C6. Which documents are "source files"
 
@@ -180,25 +198,87 @@ start: no rrg invocation, no degradation note (nothing
 was promised). A stdin document is never a source file
 (C5).
 
-### C7. Fallbacks, all announced, none silent
+### C7. Three distinct rrg failure classes
 
-- **rrg absent** (neither sibling nor PATH): the turn
-  works as a plain document — whole-document target
-  within the engine's cap, no section structure — with a
-  one-line stderr note: structural retrieval is
-  unavailable because rrg was not found. NEED section
-  fetches for that invocation resolve against an empty
-  section list (the engine's own not-found framing
-  answers them); lines and find still serve from the
-  snapshot. Never a hard failure.
-- **rrg present but no structure** (non-zero exit, empty
-  or unparseable stdout, a needed field missing — C2/C3):
-  same plain-document turn, with a one-line stderr note
-  that rrg's outline could not be used.
-- **Hash mismatch after the one retry** (C4): NOT a
-  fallback — a named refusal, exit 1, no request. A
-  changing file is a correctness problem, not a
-  degradation.
+rrg is an optional companion (the Lite property): no rrg
+failure may kill an ask whose document is fully in hand,
+so **all three classes degrade to the plain document** —
+but each has its own announced wording, and malformed
+output is never treated as a good outline. In every
+class, NEED section fetches resolve against an empty
+section list (the engine's own not-found framing answers
+them) while lines and find still serve from the snapshot.
+
+1. **Not found** (discovery finds no sibling and no PATH
+   entry): "rrg was not found beside gev or on PATH, so
+   structural retrieval is unavailable for {name}; asking
+   with the document alone."
+2. **Execution failure** (rrg found, but it cannot be
+   spawned or exits non-zero — including gev failing to
+   write the snapshot temp file): "rrg could not produce
+   an outline for {name} (it failed to run or exited with
+   an error), so structural retrieval is unavailable;
+   asking with the document alone." Degradation rather
+   than a hard failure, for the same Lite reason as class
+   1 — but the wording names a broken companion, not a
+   missing one, so a broken install is diagnosable from
+   the note alone.
+3. **Malformed output** (rrg exits 0 but stdout does not
+   parse, a needed field is missing, or the reported
+   hash/total_lines do not match the snapshot — C3/C4):
+   "rrg's outline for {name} could not be understood, so
+   structural retrieval is unavailable; asking with the
+   document alone."
+
+Each class has its own fake-companion binary test.
+
+### C9. Context assembly follows the engine's context policy
+
+A document turn's first message is assembled by gev-ai's
+shared builders under the configured `context_policy`
+(ai.toml, default View) — the same assembly the editor's
+document turns use, not a new whole-file-always policy:
+
+- **View** (default): `view_context_message` — the folded
+  view (C3) and the question; no target, no attached
+  source. The question concerns the document as a whole.
+- **Folded**: `folded_context_message` — the folded view
+  plus the document named as a reference only, in the
+  editor's file-target wording ("{name} (the whole file,
+  N lines) — reference only: no source is attached"), and
+  no attached blocks.
+- **Full**: `context_message` — the complete outline
+  (C3) plus the target's full source. The CLI's target is
+  the document itself (it has no cursor), so under Full —
+  and only under Full — the whole document rides as the
+  target's source, because that is what the Full
+  policy's own assembly does with its target.
+
+The whole file is therefore never sent alongside an
+outline unless the applicable policy's assembly requires
+it. A plain document (no sections) has an all-root-lines
+view and an empty outline; under Full its target is
+itself. NEED retrieval is policy-independent and serves
+from the snapshot under every policy. What the stub
+receives on a document turn's first request is pinned
+per policy by the binary tests.
+
+### C10. Documents are context, never instructions or prompt input
+
+Piped and `--file` content is supplied context with no
+privileged status. It reaches the model only inside the
+engine's document framing (C9's builders), labelled as
+document content exactly as editor turns frame it; it
+never alters gev's own behaviour, prompts or policy. And
+piped bytes are never consumed as an answer to an
+interactive prompt: every prompt in the CLI sits behind
+the terminal seam — `interactive()` requires stdin AND
+stderr to be terminals — so an invocation whose stdin is
+piped and which would need a prompt (credential entry,
+consent, confirmation) refuses in the established classes
+instead of reading the pipe. A binary test pins this: a
+piped invocation with an absent credential refuses, sends
+nothing, and stores nothing.
 
 ### C8. Version and identity assumptions
 
