@@ -23,6 +23,15 @@ below. Commit `62d4fff` (implementation + tests), plus
 this record. Awaits Jojo's Windows manual verification
 (the follow-up-2 manual check in its section).
 
+**Follow-up 3 staged on top** (Jojo's ruling,
+2026-12-08): on Windows the `-c` copy uses the Win32
+clipboard API instead of OSC 52, and the note claims
+`copied` only when the copy actually succeeded — see
+the follow-up-3 section below. Commit `99a161f`
+(implementation + tests), plus this record. Awaits
+Jojo's Windows manual verification (the follow-up-3
+manual checks in its section).
+
 ## What was built (gev-cli only; no other package touched)
 
 `gev -c "instruction"` generates ONE shell command for the
@@ -488,6 +497,162 @@ over the parent-detection follow-up (9,416,744 B).
    — stdout carries only the command, no copy note
    appears, and nothing but the piped text reaches
    the clipboard from gev's side.
+
+## Follow-up 3 (2026-12-08): on Windows the copy uses the clipboard API
+
+Jojo's live report on follow-up 2: the copy worked in
+Windows Terminal (pwsh) but **not in Git Bash** — gev
+printed `gev: copied to clipboard`, yet the clipboard
+was unchanged. The cause is the mechanism, not the
+terminal's paste shortcut: mintty gates remote
+clipboard writes behind its own setting (default
+off), and OSC 52 is fire-and-forget, so gev emitted
+the sequence and had no way to know the terminal
+declined it. Jojo's ruling: fix it properly — on
+Windows use the Win32 clipboard API; the note must
+only claim `copied` when the copy actually
+succeeded.
+
+**As built** (gev-cli only; commit `99a161f`):
+
+- The prompt seam changed shape: `Prompt::
+  clipboard_sequence` (emit bytes, no outcome) is
+  replaced by `Prompt::copy_to_clipboard(text) ->
+  bool` (perform the copy, report the outcome). The
+  default attempts nothing and reports failure, so a
+  seam that does not model a terminal can never
+  claim a copy; the real terminal dispatches to one
+  platform function (`platform_clipboard_copy`, cfg
+  variants — the parent-detection shape).
+- **Windows:** `OpenClipboard` → `EmptyClipboard` →
+  `SetClipboardData(CF_UNICODETEXT)` with the cleaned
+  command as UTF-16 + terminating NUL in one
+  moveable global block (`GlobalAlloc(GMEM_MOVEABLE)`
+  / `GlobalLock` / copy / `GlobalUnlock`), `Close
+  Clipboard` on every path. Ownership follows the API
+  contract: a successful `SetClipboardData` transfers
+  the block to the system (never freed by gev); a
+  failed one leaves it gev's to free. `OpenClipboard`
+  fails while another process holds the clipboard
+  open, so the open carries a **small bounded
+  retry — 5 attempts, 50 ms apart** — and gives up
+  honestly after it. Bindings via the **already-locked
+  windows-sys 0.61.2**: two features added
+  (`Win32_System_DataExchange`, `Win32_System_
+  Memory`) to the `cfg(windows)` entry the parent
+  follow-up created — **no new crate**, and
+  `Cargo.lock` is untouched. (Two surface corrections
+  the compile check caught: in 0.61.2 `GlobalFree`
+  lives in `Win32::Foundation`, not `System::Memory`;
+  and `CF_UNICODETEXT` is typed under Ole as a u16
+  while `SetClipboardData` takes the plain u32 — the
+  value, 13, is named locally rather than pulling the
+  Ole surface for one constant.)
+- **Honest notes:** `gev: copied to clipboard`
+  prints **only** when the seam reports success. On
+  failure (after the retry) the note is distinct —
+  `gev: could not copy to clipboard — the command is
+  printed above` — and the run still **exits 0**:
+  the command was generated and printed; the copy is
+  an adjunct. The success claim from the mintty run
+  is now impossible on Windows.
+- **Gating unchanged:** the copy is attempted only
+  over the real terminal (`Prompt::is_terminal`).
+  Piped/redirected/captured runs attempt nothing,
+  emit nothing, and are byte-identical to before.
+- **Non-Windows is unchanged from follow-up 2:**
+  the OSC 52 sequence on stderr remains the
+  mechanism (it is the native convention there),
+  byte-identical framing included. The seam's
+  success there means the sequence was *emitted* —
+  OSC 52 has no acknowledgement — so **the success
+  semantics differ by platform: confirmed on
+  Windows, emitted elsewhere.** Stated plainly, as
+  built. The Windows OSC 52 emission is gone (no
+  double mechanism): the encoder and its framing
+  pin now compile only where OSC 52 is the
+  mechanism (`#[cfg(not(windows))]`).
+
+**Tests** (gev-cli: 1 adapted, 1 new; the binary pin
+unchanged):
+
+- `command_clipboard_copy_is_attempted_iff_terminal`
+  — the follow-up-2 seam pin, **adapted and
+  renamed** (was `…_is_emitted_iff_terminal`): over
+  a terminal seam the copy is attempted with exactly
+  the cleaned text and a successful copy earns the
+  success note; off a terminal, no attempt and no
+  note of either kind.
+- `command_clipboard_copy_never_claims_a_failed_copy`
+  — **new**: the scripted seam reports failure; the
+  attempt was still made, the note is the distinct
+  failure wording, and the string `gev: copied to
+  clipboard` never appears.
+- `osc52_sequence_matches_the_editor_framing` —
+  unchanged assertions, now `#[cfg(not(windows))]`
+  (the framing exists only where the mechanism
+  does).
+- `no_clipboard_sequence_reaches_captured_output`
+  (binary) — **unchanged**: captured output is not a
+  terminal, so on every platform nothing is
+  attempted and neither note appears.
+
+Windows-side verification here: the two production
+`cfg(windows)` functions, extracted verbatim,
+compile-check clean for `x86_64-pc-windows-msvc`
+against windows-sys 0.61.2 with the manifest's
+feature set (a full-crate local check is blocked by
+`cc-rs` needing MSVC's `lib.exe`, absent on this VM
+— the same wall as the parent follow-up). CI run
+48090920218 (the `99a161f` push): **success on
+windows-latest and ubuntu-latest** — the windows job
+builds and tests the full crate including the API
+code. Windows *runtime* behaviour is Jojo's manual
+matrix below.
+
+**Counts and size (follow-up 3):** grand total
+**1258 Linux** (rrg 259, gev-ai 307, gev-editor 551,
+gev-cli **141**: unit 86, cli_ask 11, cli_command 11,
+cli_delegate 9, cli_model 4, cli_pipes 17,
+cli_setup 3) — +1 over follow-up 2 (the new failure
+pin; the adapted pin is a rename in place).
+Expected Windows total: **1252** — unchanged from
+follow-up 2, by composition: +1 for the
+platform-independent failure pin, −1 because the
+OSC 52 framing pin now compiles only off Windows
+(the Linux↔Windows delta becomes −6: −3 in gev-ai's
+lib, 2 Linux-only live parent tests, 1 framing
+pin). Goldens untouched. gev release (Linux):
+**9,418,296 B** — **−216 B measured** against
+follow-up 2 (9,418,512 B): the Linux binary carries
+none of the API code (the seam reshaping is all that
+lands there), so the delta is a rounding-level
+shrink; the Windows binary carries the API path
+instead, and its delta is Jojo's to measure in the
+matrix below.
+
+### Jojo's manual checks (follow-up 3)
+
+10. **Git Bash, untouched mintty settings** (the
+    follow-up-2 failure): in an independent Git Bash,
+    run any `gev -c "…"`: the progress line runs,
+    then `gev: copied to clipboard`; press
+    **Shift+Insert** at the prompt — the bare command
+    pastes in. No mintty option needs changing; the
+    API path never asks the terminal's permission.
+11. **Windows Terminal (pwsh)** — check 9 again: the
+    copy still works, now via the API rather than
+    the sequence; **Ctrl+V** pastes the bare command.
+12. **Clipboard-busy failure, if you can stage one:**
+    hold the clipboard open (a clipboard manager, or
+    a screenshot tool mid-capture) and run
+    `gev -c "…"`: expect the command on stdout, the
+    note `gev: could not copy to clipboard — the
+    command is printed above`, exit code 0 — and
+    never the success claim. (The retry absorbs
+    momentary contention, so a holder that releases
+    within ~200 ms will still copy successfully —
+    that is the retry working, not a miss.)
 
 ## Jojo's manual subset (Windows)
 
