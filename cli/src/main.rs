@@ -54,10 +54,21 @@
 //! propagated exactly. Lite is the absence of the
 //! companion: every AI route works without it, and
 //! only `open`/`new` fail, by name, when it is not
-//! found. The `config` surface is A8e, pipes and
-//! `--file` are A8f — those routes are usage errors
-//! here that name their checkpoint, never silent
-//! stubs.
+//! found.
+//!
+//! A8e adds the configuration surface as
+//! `gev model` — Jojo's simplification of the
+//! plan's full `gev config` design: everything
+//! under it is provider/model configuration, so
+//! one word names it. Five forms (status, list,
+//! use, add, rm, key — see the model section
+//! below), all presentation over the same gev-ai
+//! management operations the editor drives.
+//! `gev config` is REMOVED entirely (no alias):
+//! the route is a usage error pointing here.
+//! Pipes and `--file` are A8f — those routes are
+//! usage errors here that name their checkpoint,
+//! never silent stubs.
 //!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
@@ -85,6 +96,7 @@ USAGE:
     gev --log \"question\"    ask, with research logging
     gev open <path>         open in the editor
     gev new <path>          create and edit a new file
+    gev model               provider and model settings
     gev --help              this help
     gev --version           print the version
 
@@ -131,11 +143,22 @@ fn run(args: &[String]) -> i32 {
         // gev-editor's `new <path>` route.
         "open" => delegate(&args[1..]),
         "new" => delegate(args),
+        // (2b) `gev model` — the configuration
+        // surface (A8e, Jojo's minimal set). And
+        // `config` is GONE (A8e): the word was
+        // removed, not aliased — everything it
+        // would have held is provider/model
+        // configuration, and one name for it is
+        // the simpler product. The route stays a
+        // usage error that points at the
+        // replacement, so a stale script learns
+        // the new word instead of asking a
+        // one-word question by accident.
+        "model" => model(&args[1..]),
         "config" => {
             eprintln!(
-                "gev: `gev config` is not available in this build — the \
-                 configuration surface arrives in A8e. Until then, manage \
-                 providers in gev-editor."
+                "gev: `gev config` is not a command — provider and model \
+                 settings live under `gev model` (see `gev model --help`)"
             );
             2
         }
@@ -388,6 +411,795 @@ fn status_without_code(status: &std::process::ExitStatus) -> i32 {
 #[cfg(not(unix))]
 fn status_without_code(_status: &std::process::ExitStatus) -> i32 {
     1
+}
+
+// ---- The model surface (A8e) ---------------------
+//
+// `gev model` — provider and model settings, the
+// CLI's whole configuration surface. Jojo's
+// simplification of the A8 plan's §5.2 `gev
+// config`: everything under that word was
+// provider/model configuration, so one word names
+// it, and the surface is exactly five forms —
+// status (bare), list, use, add, rm, key. The
+// fuller design's edit/test/credential verbs were
+// dropped deliberately: rm + add covers edit, and
+// discovery at add time plus the first real
+// question covers test.
+//
+// Presentation only, by the programme's standing
+// rule: every read resolves through the ONE
+// assembly (AiProviders::load_from +
+// merged_with_state / resolve_for_use over the
+// checked slice), and every write goes through
+// the shared manage/state transactions the editor
+// drives — add_provider, select_provider,
+// remove_provider, setup_credential (via the A8b
+// flow's store_key_with_consent) and the
+// SetAiModel state op. Nothing here edits ai.toml
+// or state.toml directly, so the other host's
+// state fields and removal blocks are preserved
+// by construction. No secret value is ever
+// printed: status and list show credential
+// REFERENCES and resolution classes, never keys.
+
+const MODEL_HELP: &str = "\
+gev model — provider and model settings
+
+USAGE:
+    gev model                   show the current provider and model
+    gev model list              list providers and their models
+    gev model use <name> [model]
+                                switch to a provider (and set its model)
+    gev model add               add a provider, interactively
+    gev model rm <name>         remove a provider
+    gev model key <name>        set a provider's stored key
+";
+
+fn model(args: &[String]) -> i32 {
+    let mut prompt = TerminalPrompt::new();
+    let paths = gev_ai::paths::config_file_path_with(&env_get, "ai.toml").map(|ai| {
+        let state = gev_ai::paths::config_file_path_with(&env_get, "state.toml");
+        (ai, state)
+    });
+    model_command(
+        args,
+        &mut prompt,
+        paths.as_ref().map(|(ai, state)| (ai.as_path(), state.as_deref())),
+    )
+}
+
+/// The `gev model` route: shape first — help and
+/// usage errors are decided without consulting any
+/// path, so a malformed invocation is a usage error
+/// in every environment — then the verb over the
+/// resolved configuration paths. Split from `model`
+/// so the verbs are testable in-process over staged
+/// homes, through the same Prompt seam as the setup
+/// flow.
+fn model_command(
+    args: &[String],
+    prompt: &mut dyn Prompt,
+    paths: Option<(&Path, Option<&Path>)>,
+) -> i32 {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        print!("{MODEL_HELP}");
+        return 0;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Verb {
+        Status,
+        List,
+        Use,
+        Add,
+        Rm,
+        Key,
+    }
+    let verb = match args.first().map(String::as_str) {
+        None => Verb::Status,
+        Some("list") if args.len() == 1 => Verb::List,
+        Some("use") if (2..=3).contains(&args.len()) => Verb::Use,
+        Some("add") if args.len() == 1 => Verb::Add,
+        Some("rm") if args.len() == 2 => Verb::Rm,
+        Some("key") if args.len() == 2 => Verb::Key,
+        _ => {
+            eprint!("{MODEL_HELP}");
+            return 2;
+        }
+    };
+    // A name or model value is never a flag: a
+    // `--` token in the argument positions is a
+    // malformed invocation, not a provider name.
+    if args.iter().skip(1).any(|a| a.starts_with("--")) {
+        eprint!("{MODEL_HELP}");
+        return 2;
+    }
+    let Some((ai_path, state_path)) = paths else {
+        eprintln!(
+            "gev: no configuration directory could be resolved (no home \
+             directory), so no provider configuration can be loaded"
+        );
+        return 1;
+    };
+    match verb {
+        Verb::Status => model_status(prompt, ai_path, state_path),
+        Verb::List => model_list(prompt, ai_path, state_path),
+        Verb::Use => model_use(
+            prompt,
+            ai_path,
+            state_path,
+            &args[1],
+            args.get(2).map(String::as_str),
+        ),
+        Verb::Add => model_add(prompt, ai_path, state_path),
+        Verb::Rm => model_rm(prompt, ai_path, state_path, &args[1]),
+        Verb::Key => model_key(prompt, ai_path, state_path, &args[1]),
+    }
+}
+
+/// The checked fresh slice read for the model
+/// verbs — the A7f.2 S3 discipline this host
+/// already applies in `prepare`: an absent file is
+/// the empty slice (the truth); anything
+/// unreadable or unparseable fails closed with the
+/// refusal announced. A verb that reports or
+/// changes security-relevant state never works
+/// over a slice it could not actually read.
+fn checked_slice(
+    prompt: &mut dyn Prompt,
+    state_path: Option<&Path>,
+) -> Result<gev_ai::aistate::AiSlice, i32> {
+    match state_path {
+        Some(path) => match gev_ai::aistate::load_from_path_checked(path) {
+            Ok(slice) => Ok(slice),
+            Err(reason) => {
+                prompt.note(&format!(
+                    "gev: the AI state file at {} could not be read reliably \
+                     ({reason}); fix or remove the file, or open gev-editor.",
+                    path.display()
+                ));
+                Err(1)
+            }
+        },
+        None => Ok(gev_ai::aistate::AiSlice::default()),
+    }
+}
+
+fn no_config_note(prompt: &mut dyn Prompt, ai_path: &Path) {
+    prompt.note(&format!(
+        "gev: no provider is configured yet (no ai.toml at {}). Add one \
+         with `gev model add`, or ask a question in a terminal and gev \
+         will walk you through first-run setup.",
+        ai_path.display()
+    ));
+}
+
+/// `gev model` — the current provider, endpoint,
+/// model and authentication state, resolved
+/// through the one assembly. Read-only: the report
+/// is data and goes to stdout; a blocked selection
+/// reports as blocked and exits 1 (the
+/// configuration cannot send as it stands).
+fn model_status(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>) -> i32 {
+    if !ai_path.exists() {
+        no_config_note(prompt, ai_path);
+        return 1;
+    }
+    let slice = match checked_slice(prompt, state_path) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let providers = AiProviders::load_from(ai_path);
+    let cfg = providers.resolve_for_use(&slice);
+    if let Some(block) = &cfg.selection_block {
+        println!("provider: {} (blocked)", block.provider_name);
+        println!("reason:   {}", block.reason);
+        prompt.note(
+            "gev: repair the provider, or select another with `gev model use <name>`.",
+        );
+        return 1;
+    }
+    println!("provider: {}", cfg.provider_name);
+    println!("endpoint: {}", cfg.base_url);
+    println!(
+        "model:    {}",
+        if cfg.model.trim().is_empty() {
+            "(no model chosen)"
+        } else {
+            &cfg.model
+        }
+    );
+    // The authentication state, in the resolver's
+    // own classes. Only a stored provider consults
+    // the store; env and none resolve from the
+    // definition and the environment alone.
+    let store = if cfg.auth == gev_ai::client::AuthMethod::Stored {
+        match install_store(ai_path) {
+            Ok(store) => store,
+            Err(e) => {
+                println!("auth:     stored (credential {})", cfg.credential);
+                prompt.note(&format!(
+                    "gev: the credential store policy could not be loaded: {e}"
+                ));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let resolution = gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+    use gev_ai::client::KeyResolution;
+    let auth_state = match cfg.auth {
+        gev_ai::client::AuthMethod::Stored => format!(
+            "stored (credential {}) — {}",
+            cfg.credential,
+            key_resolution_text(resolution)
+        ),
+        gev_ai::client::AuthMethod::Env => match resolution {
+            KeyResolution::Key(_) => format!("env — {} is set", cfg.api_key_env),
+            KeyResolution::Missing => {
+                format!("env — {} is not set", cfg.api_key_env)
+            }
+            _ => "env — no key is sent".to_string(),
+        },
+        gev_ai::client::AuthMethod::None => "none — no key is sent".to_string(),
+    };
+    println!("auth:     {auth_state}");
+    0
+}
+
+/// `gev model list` — every provider in the
+/// effective set (file definitions plus the
+/// state's fallback definitions, through the one
+/// assembly) with its effective model and auth
+/// method; the current provider is marked `*`.
+/// Read-only, stdout. Entries the parser rejected
+/// are shown as `!` lines in the parser's own
+/// wording — a rejected provider never silently
+/// vanishes from the report.
+fn model_list(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>) -> i32 {
+    if !ai_path.exists() {
+        no_config_note(prompt, ai_path);
+        return 1;
+    }
+    let slice = match checked_slice(prompt, state_path) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let file = AiProviders::load_from(ai_path);
+    let merged = file.merged_with_state(&slice);
+    let cfg = file.resolve_for_use(&slice);
+    let current: Option<&str> = if cfg.selection_block.is_some() {
+        None
+    } else {
+        Some(cfg.provider_name.as_str())
+    };
+    println!("providers:");
+    for p in &merged.list {
+        let marker = if Some(p.name.as_str()) == current { "*" } else { " " };
+        let model = slice
+            .model_for(&p.name)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(p.model.as_str());
+        let model = if model.trim().is_empty() {
+            "(no model chosen)"
+        } else {
+            model
+        };
+        println!(
+            "  {marker} {} — {} — model {model} — auth {}",
+            p.name,
+            p.base_url,
+            p.auth.as_str()
+        );
+    }
+    if let Some(block) = &cfg.selection_block {
+        println!(
+            "  ! {} is the selected provider but is blocked: {}",
+            block.provider_name, block.reason
+        );
+    }
+    for err in &file.auth_errors {
+        println!("  ! {err}");
+    }
+    0
+}
+
+/// `gev model use <name> [model]` — make a
+/// provider current through the management
+/// layer's explicit selection (the A6 semantics:
+/// the pick moves, and a removal block recorded
+/// against THAT name lifts in the same
+/// transaction — name-scoped, exactly as
+/// `select_provider` defines it). The optional
+/// model rides the shared state transaction as a
+/// SetAiModel op — the same op the ask's model
+/// step persists its pick through (a model
+/// selection is not a provider selection, and the
+/// management layer keeps the two apart by
+/// design).
+fn model_use(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    name: &str,
+    model: Option<&str>,
+) -> i32 {
+    if !ai_path.exists() {
+        no_config_note(prompt, ai_path);
+        return 1;
+    }
+    let Some(state_path) = state_path else {
+        prompt.note(
+            "gev: no state file location could be resolved, so the selection \
+             cannot be saved.",
+        );
+        return 1;
+    };
+    let slice = match checked_slice(prompt, Some(state_path)) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let merged = AiProviders::load_from(ai_path).merged_with_state(&slice);
+    if !merged.list.iter().any(|p| p.name == name) {
+        prompt.note(&format!(
+            "gev: no provider named '{name}' — see `gev model list`."
+        ));
+        return 1;
+    }
+    use gev_ai::manage::SelectOutcome;
+    match gev_ai::manage::select_provider(ai_path, state_path, name) {
+        SelectOutcome::Landed { lifted_block, .. } => {
+            if lifted_block {
+                prompt.note(&format!(
+                    "gev: '{name}' is now the current provider — and the \
+                     removal block recorded against it is lifted by this \
+                     explicit selection."
+                ));
+            } else {
+                prompt.note(&format!("gev: '{name}' is now the current provider."));
+            }
+        }
+        SelectOutcome::Pending { .. } => {
+            prompt.note(
+                "gev: the selection could not be written just now — another \
+                 gev process is writing the state file. Nothing was \
+                 changed; run it again.",
+            );
+            return 1;
+        }
+        SelectOutcome::Failed(failure) => {
+            prompt.note(&format!("gev: the selection could not be saved: {failure}"));
+            return 1;
+        }
+    }
+    if let Some(model) = model {
+        let ops = [gev_ai::aistate::AiStateOp::SetAiModel {
+            provider: name.to_string(),
+            model: model.to_string(),
+        }];
+        if let Err(e) = gev_ai::aistate::transact_state(
+            state_path,
+            &gev_ai::persist::TransactOpts::default(),
+            &ops,
+        ) {
+            prompt.note(&format!(
+                "gev: '{name}' is selected, but the model choice could not \
+                 be saved: {e}"
+            ));
+            return 1;
+        }
+        prompt.note(&format!("gev: model {model} remembered for {name}."));
+    }
+    0
+}
+
+/// `gev model rm <name>` — remove a provider
+/// through the management layer's removal, with
+/// the A6 disclosure reported whole: what stands
+/// under the name now, whether a block was
+/// recorded, and the credential's fate (a removal
+/// NEVER deletes a credential — it reports it
+/// still-referenced or orphaned, and the orphan
+/// stays stored until an explicit deletion).
+fn model_rm(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    name: &str,
+) -> i32 {
+    if !ai_path.exists() {
+        no_config_note(prompt, ai_path);
+        return 1;
+    }
+    let Some(state_path) = state_path else {
+        prompt.note(
+            "gev: no state file location could be resolved, so the removal \
+             cannot be recorded.",
+        );
+        return 1;
+    };
+    // The definition as it stands, captured before
+    // the removal: the credential-fate report names
+    // the reference, which the removal outcome
+    // itself does not carry.
+    let slice = gev_ai::aistate::load_from_path(state_path);
+    let merged = AiProviders::load_from(ai_path).merged_with_state(&slice);
+    let Some(provider) = merged.list.iter().find(|p| p.name == name) else {
+        prompt.note(&format!(
+            "gev: no provider named '{name}' — nothing was removed. See \
+             `gev model list`."
+        ));
+        return 1;
+    };
+    let credential = provider.credential.clone();
+    let outcome = gev_ai::manage::remove_provider(ai_path, state_path, name, None);
+    use gev_ai::manage::{CredentialFate, EffectiveAftermath, RemoveDefinition};
+    match outcome.definition {
+        RemoveDefinition::Removed { home, .. } => {
+            prompt.note(&format!(
+                "gev: provider '{name}' removed (its definition lived in {home})."
+            ));
+        }
+        RemoveDefinition::AlreadyApplied => {
+            prompt.note(&format!(
+                "gev: provider '{name}' is already absent — nothing was removed."
+            ));
+            return 1;
+        }
+        RemoveDefinition::NotFound { present_in } => {
+            let where_ = present_in
+                .map(|h| format!(" — it is defined in {h}"))
+                .unwrap_or_default();
+            prompt.note(&format!("gev: provider '{name}' was not removed{where_}."));
+            return 1;
+        }
+        RemoveDefinition::Unmanaged { reason, .. } => {
+            prompt.note(&format!(
+                "gev: provider '{name}' could not be removed automatically: \
+                 {reason} It still exists — edit ai.toml by hand to remove it."
+            ));
+            return 1;
+        }
+        RemoveDefinition::Failed(failure) => {
+            prompt.note(&format!("gev: the removal failed: {failure}"));
+            return 1;
+        }
+    }
+    if let Some(backup) = &outcome.state_backup {
+        prompt.note(&format!(
+            "gev: the state file was malformed and was backed up to {} \
+             before the removal proceeded.",
+            backup.display()
+        ));
+    }
+    if outcome.pick_cleared {
+        prompt.note(
+            "gev: it was the current provider; the selection was cleared with it.",
+        );
+    }
+    if let Some(aftermath) = &outcome.aftermath {
+        match aftermath {
+            EffectiveAftermath::NoEffectiveChange => {}
+            EffectiveAftermath::NameVacated => {
+                prompt.note(&format!(
+                    "gev: no other definition stands under the name '{name}' now."
+                ));
+            }
+            EffectiveAftermath::Promoted { base_url, .. } => {
+                prompt.note(&format!(
+                    "gev: a different definition now stands under '{name}' \
+                     ({base_url}) — that is where sends to that name would go."
+                ));
+            }
+            EffectiveAftermath::DefaultRestored => {
+                prompt.note(
+                    "gev: the provider set is empty now — the built-in \
+                     default (OpenRouter) stands in, as on a fresh install.",
+                );
+            }
+        }
+    }
+    if outcome.selection_blocked {
+        prompt.note(&format!(
+            "gev: a block was recorded against '{name}': sends under that \
+             name refuse until a provider is explicitly selected (`gev \
+             model use <name>`)."
+        ));
+    }
+    match &outcome.credential {
+        CredentialFate::NotApplicable => {}
+        CredentialFate::StillReferenced { by } => {
+            prompt.note(&format!(
+                "gev: the credential {credential} is still referenced by {} \
+                 — it was NOT deleted.",
+                by.join(", ")
+            ));
+        }
+        CredentialFate::Orphaned => {
+            prompt.note(&format!(
+                "gev: the credential {credential} is no longer referenced \
+                 by any provider. It remains stored — a removal never \
+                 deletes a credential; delete it explicitly in gev-editor \
+                 if you want it gone."
+            ));
+        }
+    }
+    0
+}
+
+/// `gev model key <name>` — set or replace a
+/// stored provider's key: the masked prompt and
+/// the management layer's setup wrapper, under
+/// the established consent rules (the A8b flow's
+/// `store_key_with_consent`, shared verbatim).
+/// An env or keyless provider has no stored key
+/// to set and is refused in plain terms — gev
+/// never converts a provider's auth method on
+/// its own.
+fn model_key(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    name: &str,
+) -> i32 {
+    if !prompt.interactive() {
+        prompt.note(&format!(
+            "gev: setting a key needs a terminal — the key is typed with \
+             input hidden. Run `gev model key {name}` in a terminal. \
+             Nothing was stored."
+        ));
+        return 1;
+    }
+    if !ai_path.exists() {
+        no_config_note(prompt, ai_path);
+        return 1;
+    }
+    let slice = match checked_slice(prompt, state_path) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let merged = AiProviders::load_from(ai_path).merged_with_state(&slice);
+    let Some(provider) = merged.list.iter().find(|p| p.name == name) else {
+        prompt.note(&format!(
+            "gev: no provider named '{name}' — see `gev model list`."
+        ));
+        return 1;
+    };
+    let provider = provider.clone();
+    match provider.auth {
+        gev_ai::client::AuthMethod::Stored => {}
+        gev_ai::client::AuthMethod::Env => {
+            prompt.note(&format!(
+                "gev: '{name}' reads its key from the environment variable \
+                 {} — there is no stored key to set. Set that variable in \
+                 your shell instead.",
+                provider.api_key_env
+            ));
+            return 1;
+        }
+        gev_ai::client::AuthMethod::None => {
+            prompt.note(&format!(
+                "gev: '{name}' sends no key — there is no stored key to set."
+            ));
+            return 1;
+        }
+    }
+    let cfg = gev_ai::client::config_for(
+        &provider,
+        None,
+        "",
+        gev_ai::client::ContextPolicy::default(),
+    );
+    prompt.note(&format!(
+        "gev: enter the new API key for '{name}' ({}). It is stored under \
+         the credential {}, replacing any key already there.",
+        provider.base_url, provider.credential
+    ));
+    let Some(key) = prompt.secret("API key (input hidden): ") else {
+        prompt.note("gev: no key entered — nothing was stored.");
+        return 1;
+    };
+    if key.is_empty() {
+        prompt.note("gev: no key entered — nothing was stored.");
+        return 1;
+    }
+    match store_key_with_consent(prompt, ai_path, &cfg, &key) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+/// `gev model add` — add a provider interactively.
+/// The flow is the A8b first-run custom flow's
+/// components, invoked on demand: name → endpoint
+/// → auth → (for a stored provider) the
+/// provider-driven masked key prompt → discovery
+/// and the model pick — with the definition saved
+/// through the management layer's add (which also
+/// selects the new provider, the editor's add
+/// semantics). Needs a terminal; without one it
+/// refuses before anything is written.
+fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>) -> i32 {
+    if !prompt.interactive() {
+        prompt.note(
+            "gev: adding a provider needs a terminal — run `gev model \
+             add` in a terminal. Nothing was created.",
+        );
+        return 1;
+    }
+    let Some(state_path) = state_path else {
+        prompt.note(
+            "gev: no state file location could be resolved, so the \
+             provider cannot be saved.",
+        );
+        return 1;
+    };
+    let Some(name) = prompt
+        .line("Provider name: ")
+        .map(|s| s.trim().to_string())
+    else {
+        prompt.note("gev: setup cancelled — nothing was created.");
+        return 1;
+    };
+    if name.is_empty() {
+        prompt.note("gev: a provider name is required — nothing was created.");
+        return 1;
+    }
+    // A duplicate name is refused up front, in
+    // plain terms; the management layer's own
+    // duplicate refusal stands behind this as the
+    // backstop for a race.
+    let slice = gev_ai::aistate::load_from_path(state_path);
+    let merged = AiProviders::load_from(ai_path).merged_with_state(&slice);
+    if merged.list.iter().any(|p| p.name == name) {
+        prompt.note(&format!(
+            "gev: a provider named '{name}' already exists — remove it \
+             first (`gev model rm {name}`) or pick another name. Nothing \
+             was created."
+        ));
+        return 1;
+    }
+    let Some(base_url) = prompt
+        .line("Base URL (e.g. https://example.com/v1): ")
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+    else {
+        prompt.note("gev: setup cancelled — nothing was created.");
+        return 1;
+    };
+    if base_url.is_empty() {
+        prompt.note("gev: a base URL is required — nothing was created.");
+        return 1;
+    }
+    let Some(auth_choice) = prompt.line(
+        "Auth — press Enter for a stored key, or type 'env' (key from an \
+         environment variable) or 'none' (no key): ",
+    ) else {
+        prompt.note("gev: setup cancelled — nothing was created.");
+        return 1;
+    };
+    let (auth, api_key_env) = match auth_choice.trim().to_ascii_lowercase().as_str() {
+        "" | "stored" => (gev_ai::client::AuthMethod::Stored, String::new()),
+        "env" => {
+            let Some(var) = prompt
+                .line("Environment variable name: ")
+                .map(|s| s.trim().to_string())
+            else {
+                prompt.note("gev: setup cancelled — nothing was created.");
+                return 1;
+            };
+            if var.is_empty() {
+                prompt.note(
+                    "gev: an environment variable name is required for env \
+                     auth — nothing was created.",
+                );
+                return 1;
+            }
+            (gev_ai::client::AuthMethod::Env, var)
+        }
+        "none" => (gev_ai::client::AuthMethod::None, String::new()),
+        _ => {
+            prompt.note(
+                "gev: answer 'env', 'none', or press Enter for a stored key \
+                 — nothing was created.",
+            );
+            return 1;
+        }
+    };
+    // The template lands first when there is no
+    // configuration yet (the default provider and
+    // the [gevcard] policy home) — the first-run
+    // flow's shape, so an add on a clean home
+    // leaves the same starting configuration the
+    // ask's first run would.
+    if !ai_path.exists() {
+        gev_ai::client::ensure_template_at(ai_path);
+    }
+    let credential = if auth == gev_ai::client::AuthMethod::Stored {
+        gev_ai::manage::generate_credential_id(ai_path, state_path, &name)
+    } else {
+        String::new()
+    };
+    let provider = gev_ai::client::Provider {
+        name: name.clone(),
+        base_url,
+        model: String::new(),
+        api_key_env,
+        auth,
+        credential,
+    };
+    let outcome = gev_ai::manage::add_provider(ai_path, state_path, &provider);
+    use gev_ai::manage::{AddDefinition, SelectionHalf};
+    match &outcome.definition {
+        AddDefinition::Appended { .. }
+        | AddDefinition::StoredInState { .. }
+        | AddDefinition::AlreadyCommitted => {}
+        AddDefinition::Rejected(failure) => {
+            prompt.note(&format!(
+                "gev: the provider was not added: {failure:?} — nothing was created."
+            ));
+            return 1;
+        }
+        AddDefinition::Failed(failure) => {
+            prompt.note(&format!(
+                "gev: the provider could not be added: {failure} — nothing was created."
+            ));
+            return 1;
+        }
+    }
+    if !matches!(outcome.selection, SelectionHalf::Landed { .. }) {
+        prompt.note(
+            "gev: the provider was added but could not be selected; select \
+             it with `gev model use`, then ask again.",
+        );
+        return 1;
+    }
+    prompt.note(&format!("gev: provider {name} added and selected."));
+    // The key step for a stored provider: the same
+    // provider-driven prompt the ask route uses
+    // when the selected provider's credential is
+    // absent.
+    let mut store = None;
+    if auth == gev_ai::client::AuthMethod::Stored {
+        let cfg = gev_ai::client::config_for(
+            &provider,
+            None,
+            "",
+            gev_ai::client::ContextPolicy::default(),
+        );
+        if let Err(code) = prompt_for_key(prompt, ai_path, &cfg) {
+            return code;
+        }
+        // Re-install the store: the setup may have
+        // persisted the backend pointer the first
+        // install read before it existed (the ask
+        // route's own discipline in `prepare`).
+        store = match install_store(ai_path) {
+            Ok(store) => store,
+            Err(e) => {
+                prompt.note(&format!(
+                    "gev: the credential store policy could not be loaded: {e}"
+                ));
+                return 1;
+            }
+        };
+    }
+    // The model step: discovery first, manual
+    // entry as the fallback — the same step the
+    // ask runs for a model-less provider.
+    let mut cfg = gev_ai::client::config_for(
+        &provider,
+        None,
+        "",
+        gev_ai::client::ContextPolicy::default(),
+    );
+    if let Err(code) = ensure_model(prompt, Some(state_path), &mut cfg, store.as_ref()) {
+        return code;
+    }
+    prompt.note(&format!(
+        "gev: provider {name} is ready — ask with `gev \"question\"`."
+    ));
+    0
 }
 
 // ---- The ask host --------------------------------
@@ -1606,16 +2418,37 @@ mod tests {
     }
 
     #[test]
-    fn config_and_unknown_flags_route_as_usage_errors() {
+    fn config_is_gone_and_model_shapes_route_as_usage_errors() {
         // `open`/`new` left this pin at A8c: they
         // delegate to a real companion process now,
         // so their routing is covered at binary
         // level (tests/cli_delegate.rs), not by an
-        // in-process exit code. `config` (A8e) and
-        // unknown flags remain usage errors here.
+        // in-process exit code.
+        //
+        // `config` was REMOVED at A8e (Jojo's
+        // simplification — no alias): it stays a
+        // usage error, now because the word is not
+        // a command, with stderr pointing at
+        // `gev model`. The `model` shapes below are
+        // decided before any path is consulted, so
+        // they are safe to pin in-process with no
+        // home staged: help is 0; an unknown verb,
+        // the deliberately dropped `edit`/`test`
+        // verbs, and malformed arities are 2.
         assert_eq!(run(&tokens(&["config"])), 2);
+        assert_eq!(run(&tokens(&["config", "list"])), 2);
         assert_eq!(run(&tokens(&["--bogus"])), 2);
         assert_eq!(run(&tokens(&[])), 2);
+        assert_eq!(run(&tokens(&["model", "--help"])), 0);
+        assert_eq!(run(&tokens(&["model", "bogus"])), 2);
+        assert_eq!(run(&tokens(&["model", "edit", "X"])), 2);
+        assert_eq!(run(&tokens(&["model", "test"])), 2);
+        assert_eq!(run(&tokens(&["model", "use"])), 2);
+        assert_eq!(run(&tokens(&["model", "rm"])), 2);
+        assert_eq!(run(&tokens(&["model", "key"])), 2);
+        assert_eq!(run(&tokens(&["model", "list", "extra"])), 2);
+        assert_eq!(run(&tokens(&["model", "add", "extra"])), 2);
+        assert_eq!(run(&tokens(&["model", "use", "--help"])), 2);
     }
 
     // ---- A8c companion discovery ------------------
@@ -1714,6 +2547,8 @@ mod tests {
         assert!(HELP.contains("gev --log \"question\""), "the one flag is listed: {HELP}");
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
+        assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
+        assert!(!HELP.contains("config"), "config is not advertised since A8e: {HELP}");
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
