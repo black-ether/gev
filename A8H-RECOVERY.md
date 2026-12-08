@@ -32,6 +32,15 @@ the follow-up-3 section below. Commit `99a161f`
 Jojo's Windows manual verification (the follow-up-3
 manual checks in its section).
 
+**Follow-up 4 staged on top** (Jojo's adoption,
+2026-12-08): the `-c` reply cleaner strips think
+blocks, and a reply that cleans down to empty is a
+named generation failure — two details adopted from
+aichat's cleaner via Hana's A8h reference, evaluated
+against the shipped cleaner. See the follow-up-4
+section below. Commit `131db1d` (implementation +
+tests), plus this record. Stopped for Jojo's review.
+
 ## What was built (gev-cli only; no other package touched)
 
 `gev -c "instruction"` generates ONE shell command for the
@@ -653,6 +662,101 @@ matrix below.
     momentary contention, so a holder that releases
     within ~200 ms will still copy successfully —
     that is the retry working, not a miss.)
+
+## Follow-up 4 (2026-12-08): the cleaner strips think blocks; empty is an error
+
+Source: Hana's A8h reference (a code-level study of
+aichat and llm/llm-cmd, sent to Ether by email and
+mapped onto gev) — its account of aichat's reply
+cleaner carried two details the shipped `-c` cleaner
+lacked. Jojo evaluated the reference against the
+shipped approach and adopted exactly these two; the
+rest of the reference is either already implemented,
+already decided the other way by Jojo, or later-scope
+material. Both changes are gev-cli only, in the one
+cleaner seam (`clean_command_output` and the tail of
+`command_with_prompt`, now `emit_command`).
+
+- **Think-tag stripping.** Before anything else, the
+  cleaner removes think blocks — the reasoning some
+  models leak into the reply text itself. The tag
+  set is `think` and `thinking`, matched ASCII
+  case-insensitively, hand-rolled byte scanning (no
+  regex crate, per the codebase's style; the tag
+  syntax is pure ASCII, so byte scanning cannot
+  split a UTF-8 character). A paired block goes
+  whole, fences and all; either spelling's close tag
+  ends a block. An UNCLOSED tag takes the rest of
+  the reply with it — a reply that opens a think
+  block and never leaves it is all reasoning, no
+  command. A self-closing `<think/>` loses only the
+  tag. The recorded naivety stands (the cleaner is
+  defensive, as at A8h): a command whose literal
+  text contains a think tag loses everything from
+  that tag on.
+- **Empty is an error.** The pinned order of
+  operations is: strip think blocks → trim → strip
+  one surrounding fence (the existing step) → trim →
+  empty check. A reply that cleans down to nothing
+  — empty, whitespace only, fence only, or think
+  blocks only — is now a **named generation
+  failure**: stderr `gev: the model returned no
+  command`, exit 1, nothing on stdout, and no
+  clipboard attempt or copy note of either kind.
+  **Before/after:** at follow-up 3 (`e3c892d`) such
+  a reply printed a bare newline to stdout,
+  attempted the clipboard copy of the empty string
+  over a terminal (with its success or failure
+  note), and exited 0 — a run indistinguishable
+  from a real generation that happened to be
+  blank. Now it fails in plain words and touches
+  nothing.
+
+**Tests (+4, all platform-independent):** the
+cleaner pin `command_output_cleaning_strips_think_blocks`
+(paired block before the command; multiline and
+`<thinking>` and upper-case forms; a fence inside the
+block going with it; a fenced command after a block
+still losing its fence — the order pin; unclosed tag
+with and without a surviving command before it;
+think-only / empty / whitespace-only / fence-only
+replies cleaning to empty; lookalike tag names and a
+stray close tag left verbatim); the seam pin
+`command_with_no_command_fails_without_touching_the_clipboard`
+(think-only and whitespace-only replies over a
+terminal ScriptedPrompt: exit 1, the named note, zero
+recorded copies, no copy note of either kind — stdout
+empty by construction, since `emit_command` returns
+before the write); and two binary pins in
+cli_command (`a_thinking_reply_prints_only_the_command`,
+`a_think_only_reply_is_a_named_failure` — exit 1,
+stdout byte-empty, the named note, no copy claim).
+Existing pins untouched and green, including the
+fence pin the new order runs ahead of.
+
+CI run 48094506324 (the `131db1d` push): **success on
+windows-latest and ubuntu-latest** (only annotation:
+the known cosmetic Node-20 deprecation notice).
+
+**Counts and size (follow-up 4):** grand total
+**1262 Linux** (rrg 259, gev-ai 307, gev-editor 551,
+gev-cli **145**: unit 88, cli_ask 11, cli_command 13,
+cli_delegate 9, cli_model 4, cli_pipes 17,
+cli_setup 3) — +4 over follow-up 3, all in gev-cli.
+Expected Windows total: **1256** (+4 by composition —
+every new pin is platform-independent, so the
+Linux↔Windows delta stays −6). Goldens untouched.
+gev release (Linux): **9,420,728 B** — **+2,432 B**
+over follow-up 3 (9,418,296 B), the stripper and the
+failure branch.
+
+No new manual checks: the failure needs a model that
+answers a `-c` instruction with reasoning only,
+which cannot be staged on demand; the pins above are
+the proof. If it ever happens live, the expected
+shape is the progress line, then
+`gev: the model returned no command`, exit 1, and an
+unchanged clipboard.
 
 ## Jojo's manual subset (Windows)
 
