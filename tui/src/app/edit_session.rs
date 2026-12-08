@@ -144,8 +144,19 @@ impl Model {
         let Some(node) = find_node(&self.nodes, &path) else {
             return;
         };
-        let (target, depth) = (node.target.clone(), node.depth);
-        let section = model::section_at(&self.outline.sections, &target);
+        // Edit the section the row DISPLAYS: the chain
+        // head. A display node compresses a wrapper-link
+        // chain into one row numbered by the head's start
+        // line, with the head's body lines under it — so
+        // the buffer must be the head section's range, or
+        // Enter lands on the chain target's first line
+        // instead of the displayed one (and the head's own
+        // lines fall outside the buffer entirely). The
+        // chain target stays a display concept (header
+        // description, header comment); it is not the edit
+        // target. (`path` is already the head path.)
+        let depth = node.depth;
+        let section = model::section_at(&self.outline.sections, &path);
         let start_line = section.start_line;
 
         // Gates, in order: file backing, then writability.
@@ -175,7 +186,7 @@ impl Model {
 
         self.expanded.insert(path.clone());
         let cursor_line = entry_line.map(|n| n - start_line).unwrap_or(0);
-        let section = model::section_at(&self.outline.sections, &target);
+        let section = model::section_at(&self.outline.sections, &path);
         let Some(state) = self.make_edit_state(path, section, depth, cursor_line) else {
             return;
         };
@@ -590,10 +601,14 @@ impl Model {
 
         // Save-and-stay: re-enter the same section on a
         // fresh buffer over its new range, if it survives.
-        let target_depth = find_node(&self.nodes, &path).map(|n| (n.target.clone(), n.depth));
-        match target_depth {
-            Some((target, depth)) => {
-                let section = model::section_at(&self.outline.sections, &target);
+        // The section is the chain head at `path`, exactly
+        // as at entry (see `enter_edit`): the buffer is the
+        // displayed section's range, never the chain
+        // target's.
+        let depth = find_node(&self.nodes, &path).map(|n| n.depth);
+        match depth {
+            Some(depth) => {
+                let section = model::section_at(&self.outline.sections, &path);
                 match self.make_edit_state(path.clone(), section, depth, 0) {
                     Some(mut state) => {
                         // The undo history crosses the

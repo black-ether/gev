@@ -12461,3 +12461,186 @@ fn ai_disconnect_resets_entry_indices_for_the_next_send() {
         "the second turn's answer got its own entry"
     );
 }
+
+/// The README's lines 40..51 shape, renumbered from 1:
+/// a Markdown heading whose bullet paragraph the
+/// producer splits into a `text` section (line 7..=8)
+/// wrapping a single child (line 8) — a wrapper-link
+/// chain whose display row is numbered by the HEAD's
+/// start line (7), while the chain target starts at 8.
+const MD_CHAIN_SRC: &str = "## gev — Glance, Edit, View\n\
+    \n\
+    `gev` is the companion terminal viewer for the same outlines. It\n\
+    renders inline in your terminal — no full-screen takeover, and the\n\
+    final frame stays in your scrollback when you quit.\n\
+    \n\
+    - **Glance** — the folded outline, foldable by mouse or arrow keys,\n\
+    \x20 with syntax colour throughout.\n\
+    - **Edit** — press Enter on any section to edit just that section;\n\
+    \x20 Ctrl+S saves in place, byte-preserving outside the section.\n";
+
+fn expanded_md_chain_model(tag: &str) -> (Model, std::path::PathBuf) {
+    let (mut m, path) = temp_model_ext(tag, "md", MD_CHAIN_SRC);
+    let mut stack: Vec<&Node> = m.nodes.iter().collect();
+    let mut heads = Vec::new();
+    while let Some(n) = stack.pop() {
+        heads.push(n.head.clone());
+        stack.extend(n.children.iter());
+    }
+    for h in heads {
+        m.expanded.insert(h);
+    }
+    m.rebuild();
+    (m, path)
+}
+
+/// The number a row displays: the leading integer of
+/// its rendered text (the gutter line number).
+fn displayed_line(row: &crate::model::Row) -> usize {
+    let text = row.text.trim_start();
+    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().expect("row displays a line number")
+}
+
+#[test]
+fn enter_on_markdown_chain_head_row_lands_on_the_displayed_line() {
+    let (mut m, path) = expanded_md_chain_model("mdchain-a");
+    // The bullet paragraph's row: displayed as line 7,
+    // describing both chain fragments.
+    let row = m
+        .rows
+        .iter()
+        .position(|r| matches!(&r.kind, RowKind::Section { head, .. } if head.as_slice() == [0, 1]))
+        .expect("the bullet paragraph renders a section row");
+    assert_eq!(displayed_line(&m.rows[row]), 7);
+    assert!(m.rows[row].text.contains("- **Glance**"));
+    m.selected = row;
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("Enter opens the edit buffer");
+    // The buffer is the DISPLAYED section's range — the
+    // head's lines 7..=8, both of them — and the cursor
+    // sits on the displayed line, not the chain target's
+    // first line (8).
+    assert_eq!(edit.start_line, 7);
+    assert_eq!(edit.orig_range, (7, 8));
+    assert_eq!(edit.cursor_line, 0);
+    assert_eq!(edit.lines.len(), 2);
+    assert!(edit.lines[0].text.contains("- **Glance**"));
+    assert!(edit.lines[1].text.contains("with syntax colour"));
+    press(&mut m, KeyCode::Esc);
+    assert!(m.edit.is_none(), "clean buffer: Esc leaves edit mode");
+
+    // The chain target's own line as a body row of the
+    // head: Enter lands on IT (line 8), in the same
+    // head-range buffer.
+    select_body(&mut m, 8);
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("Enter opens the edit buffer");
+    assert_eq!(edit.start_line + edit.cursor_line, 8);
+    assert_eq!(edit.orig_range, (7, 8));
+    press(&mut m, KeyCode::Esc);
+
+    // Neighbours: the paragraph section above (displayed
+    // 3) and the heading's blank body line (6) land on
+    // their displayed lines too.
+    let row3 = m
+        .rows
+        .iter()
+        .position(|r| matches!(&r.kind, RowKind::Section { head, .. } if head.as_slice() == [0, 0]))
+        .expect("the paragraph renders a section row");
+    assert_eq!(displayed_line(&m.rows[row3]), 3);
+    m.selected = row3;
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("Enter opens the edit buffer");
+    assert_eq!(edit.start_line + edit.cursor_line, 3);
+    press(&mut m, KeyCode::Esc);
+    select_body(&mut m, 6);
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("Enter opens the edit buffer");
+    assert_eq!(edit.start_line + edit.cursor_line, 6);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn enter_lands_on_the_displayed_line_for_every_markdown_row() {
+    let (mut m, path) = expanded_md_chain_model("mdchain-b");
+    // Every enterable row of the expanded view: Enter's
+    // landing line (buffer start + cursor) equals the
+    // number the row displays.
+    let enterable: Vec<usize> = m
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            matches!(
+                r.kind,
+                RowKind::Section { .. } | RowKind::Body { .. } | RowKind::RootLine { .. }
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(enterable.len() >= 8, "the fixture renders a full table of rows");
+    for i in enterable {
+        let want = displayed_line(&m.rows[i]);
+        m.selected = i;
+        press(&mut m, KeyCode::Enter);
+        let edit = m
+            .edit
+            .as_ref()
+            .unwrap_or_else(|| panic!("Enter on row {i} opens the edit buffer"));
+        assert_eq!(
+            edit.start_line + edit.cursor_line,
+            want,
+            "row {i} displays {want} and must land on it"
+        );
+        press(&mut m, KeyCode::Esc);
+        assert!(m.edit.is_none());
+    }
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn enter_on_python_wrapper_chain_row_lands_on_the_displayed_line() {
+    // The same defect class in a code file: a tier-1
+    // synthetic `if` wrapper (head 1..=3) chained to the
+    // `def` inside it (target 2..=3). The row displays
+    // the head's line (1).
+    let src = "if x:\n    def f():\n        pass\n";
+    let (mut m, path) = temp_model_ext("pychain", "py", src);
+    let row = m
+        .rows
+        .iter()
+        .position(|r| matches!(r.kind, RowKind::Section { .. }))
+        .expect("the wrapper renders a section row");
+    assert_eq!(displayed_line(&m.rows[row]), 1);
+    m.selected = row;
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("Enter opens the edit buffer");
+    assert_eq!(edit.start_line, 1);
+    assert_eq!(edit.orig_range, (1, 3));
+    assert_eq!(edit.cursor_line, 0);
+    assert_eq!(edit.lines.len(), 3);
+    press(&mut m, KeyCode::Esc);
+
+    // Save-and-stay re-enters the same head range (the
+    // save path resolves the section the same way as
+    // entry): edit the `pass` line — a change that keeps
+    // the outline's shape — save, still on lines 1..=3.
+    m.selected = row;
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::End);
+    press(&mut m, KeyCode::Char('x'));
+    press_ctrl_s(&mut m);
+    assert_eq!(m.status.as_deref(), Some("saved"));
+    let edit = m.edit.as_ref().expect("save-and-stay keeps the buffer");
+    assert_eq!(edit.start_line, 1);
+    assert_eq!(edit.orig_range, (1, 3));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "if x:\n    def f():\n        passx\n"
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
