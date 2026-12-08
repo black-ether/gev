@@ -4946,6 +4946,233 @@ fn a7f2_reopen_with_no_disk_change_is_a_no_op() {
     assert!(cfg.selection_block.is_none());
 }
 
+// ---- A8d (W2): the send-time freshness gate -----
+//
+// The panel opens under Alpha (resolved and
+// installed through the real open path, state
+// attached); process B then changes the files;
+// the next Enter must refuse through the gate
+// with ZERO requests reaching the recording stub,
+// a notice naming what changed, and — where the
+// fresh truth installs — the session's config
+// reflecting it afterwards. The stub is the
+// blocking recording fixture: every request body
+// it receives is captured, so "zero requests" is
+// an assertion over its record, not an absence of
+// evidence.
+
+/// Alpha at the recording stub plus a Beta entry,
+/// as one ai.toml text.
+fn a8d_toml(url: &str) -> String {
+    format!(
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\napi_key_env = \"\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"b/1\"\napi_key_env = \"\"\n"
+    )
+}
+
+/// Open the panel on Alpha in a staged home and
+/// return everything a W2 case needs.
+fn a8d_open_panel(
+    tag: &str,
+    url: &str,
+) -> (ConfigHome, Model, std::path::PathBuf) {
+    let (home, mut m, state_path) =
+        a7f2_panel(tag, &a8d_toml(url), "ai_provider = \"Alpha\"\n");
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert_eq!(cfg.base_url, url);
+    assert!(cfg.selection_block.is_none());
+    (home, m, state_path)
+}
+
+/// Type the question and press Enter.
+fn a8d_send(m: &mut Model) {
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(m, KeyCode::Enter);
+}
+
+/// The refusal assertions every changed case
+/// shares: no dispatch, no recorded request, and
+/// a notice naming the change.
+fn a8d_assert_refused(
+    m: &Model,
+    bodies: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    wording: &str,
+) {
+    assert!(!m.ai.streaming(), "the refused send never dispatched");
+    assert!(
+        lock_unpoisoned(bodies).is_empty(),
+        "zero requests reached the stub"
+    );
+    let notices = ai_notices(m);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("sending refused") && n.contains(wording)),
+        "a notice names the change ({wording}): {notices:?}"
+    );
+}
+
+#[test]
+fn a8d_send_refuses_when_the_provider_was_removed_and_blocked() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
+    let (home, mut m, state_path) = a8d_open_panel("a8d-removed", &url);
+    // B removes Alpha (its definition leaves
+    // ai.toml) and records the removal block.
+    home.write_ai_toml(
+        "[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"b/1\"\napi_key_env = \"\"\n",
+    );
+    std::fs::write(
+        &state_path,
+        "ai_provider = \"Alpha\"\n\n[[ai_blocked]]\nname = \"Alpha\"\nreason = \"provider \\\"Alpha\\\" was removed\"\n",
+    )
+    .unwrap();
+    a8d_send(&mut m);
+    a8d_assert_refused(&m, &bodies, "was removed or is now blocked");
+    // The refusal leaves the panel in the
+    // post-removal truth: the installed config is
+    // now the blocked stand-in, not re-armed with
+    // the stale resolution.
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert!(cfg.selection_block.is_some(), "the stand-in is installed");
+    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
+}
+
+#[test]
+fn a8d_send_refuses_when_the_selection_moved_to_another_provider() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
+    let (_home, mut m, state_path) = a8d_open_panel("a8d-selection", &url);
+    // B selects Beta instead.
+    std::fs::write(&state_path, "ai_provider = \"Beta\"\n").unwrap();
+    a8d_send(&mut m);
+    a8d_assert_refused(&m, &bodies, "the selected provider changed");
+}
+
+#[test]
+fn a8d_send_refuses_when_the_endpoint_path_changed() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
+    let (home, mut m, _state_path) = a8d_open_panel("a8d-endpoint", &url);
+    // B re-points Alpha: same origin, new path —
+    // the full endpoint is compared, not the
+    // origin alone.
+    home.write_ai_toml(&a8d_toml(&format!("{url}/v2")));
+    a8d_send(&mut m);
+    a8d_assert_refused(&m, &bodies, "the endpoint for \"Alpha\" changed");
+}
+
+#[test]
+fn a8d_send_refuses_when_the_auth_method_changed() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
+    let (home, mut m, _state_path) = a8d_open_panel("a8d-auth", &url);
+    home.write_ai_toml(&format!(
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\nauth = \"env\"\napi_key_env = \"ALPHA_KEY\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"b/1\"\napi_key_env = \"\"\n"
+    ));
+    a8d_send(&mut m);
+    a8d_assert_refused(&m, &bodies, "the authentication method for \"Alpha\" changed");
+}
+
+#[test]
+fn a8d_send_refuses_when_the_credential_reference_changed() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
+    // Alpha's auth is pinned to "none", so its key
+    // reference (the env var name) can change
+    // without the method changing with it.
+    let (home, mut m, state_path) = a7f2_panel(
+        "a8d-credential",
+        &format!(
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\nauth = \"none\"\napi_key_env = \"\"\n"
+        ),
+        "ai_provider = \"Alpha\"\n",
+    );
+    let _ = &state_path;
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Alpha");
+    home.write_ai_toml(&format!(
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\nauth = \"none\"\napi_key_env = \"ALPHA_KEY\"\n"
+    ));
+    a8d_send(&mut m);
+    a8d_assert_refused(&m, &bodies, "the credential reference for \"Alpha\" changed");
+}
+
+#[test]
+fn a8d_send_refuses_when_the_model_changed() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
+    let (home, mut m, _state_path) = a8d_open_panel("a8d-model", &url);
+    home.write_ai_toml(&a8d_toml(&url).replace("model = \"a/1\"", "model = \"a/2\""));
+    a8d_send(&mut m);
+    a8d_assert_refused(&m, &bodies, "the model for \"Alpha\" changed");
+}
+
+#[test]
+fn a8d_send_proceeds_when_only_an_unrelated_provider_changed() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Alpha answers."])]);
+    let (home, mut m, _state_path) = a8d_open_panel("a8d-unrelated", &url);
+    // B changes only Beta's model: the comparison
+    // is field-scoped to the selected provider's
+    // resolution, so Alpha's turn is unaffected.
+    home.write_ai_toml(&a8d_toml(&url).replace("model = \"b/1\"", "model = \"b/2\""));
+    a8d_send(&mut m);
+    assert!(m.ai.streaming(), "the send dispatched normally");
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1, "exactly one request went out");
+    assert_eq!(ai_answers(&m), vec!["Alpha answers.".to_string()]);
+}
+
+#[test]
+fn a8d_send_proceeds_when_nothing_changed() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Alpha answers."])]);
+    let (_home, mut m, _state_path) = a8d_open_panel("a8d-unchanged", &url);
+    a8d_send(&mut m);
+    assert!(m.ai.streaming(), "the gate passed and the send dispatched");
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1);
+    assert_eq!(ai_answers(&m), vec!["Alpha answers.".to_string()]);
+    let notices = ai_notices(&m);
+    assert!(
+        !notices.iter().any(|n| n.contains("sending refused")),
+        "no freshness refusal on the unchanged path: {notices:?}"
+    );
+}
+
+#[test]
+fn a8d_send_fails_closed_when_the_state_file_becomes_unreadable() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
+    let (_home, mut m, state_path) = a8d_open_panel("a8d-unreadable", &url);
+    // B (or an accident) corrupts the state file
+    // while the panel is open.
+    std::fs::write(&state_path, "not [valid toml").unwrap();
+    a8d_send(&mut m);
+    assert!(!m.ai.streaming(), "the send never dispatched");
+    assert!(lock_unpoisoned(&bodies).is_empty(), "zero requests reached the stub");
+    assert!(
+        m.ai.state_unreliable.is_some(),
+        "the failure is recorded on the panel"
+    );
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().any(|n| n.contains("could not be re-read reliably")),
+        "the failure is announced, not silent: {notices:?}"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert!(
+        cfg.selection_block.is_some(),
+        "the only config is the blocked stand-in — no stale send is possible"
+    );
+    assert!(cfg.base_url.is_empty());
+}
+
 /// The A6g step-2 fixture: a temp HOME whose
 /// state file holds a fallback provider "Twin"
 /// (at `twin_url`), the pick naming it, and a
