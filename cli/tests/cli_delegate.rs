@@ -198,6 +198,51 @@ impl Layout {
         }
         cmd.output().expect("the gev copy runs")
     }
+
+    /// `run`, with piped stdin (the A8f shapes):
+    /// the bytes are written to the child's stdin,
+    /// which is then closed before the wait.
+    fn run_stdin(
+        &self,
+        args: &[&str],
+        path: &Path,
+        extra_env: &[(&str, &str)],
+        stdin_bytes: &[u8],
+    ) -> Output {
+        use std::process::Stdio;
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = Command::new(self.gev());
+        cmd.args(args)
+            .current_dir(&workdir)
+            .env("PATH", path)
+            .env_remove("FAKE_EDITOR_RECORD")
+            .env_remove("FAKE_EDITOR_EXIT");
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("the gev copy spawns");
+        child
+            .stdin
+            .as_mut()
+            .expect("the child's stdin is piped")
+            .write_all(stdin_bytes)
+            .expect("the stdin bytes are written");
+        child.wait_with_output().expect("the gev copy runs")
+    }
 }
 
 impl Drop for Layout {
@@ -629,4 +674,219 @@ fn lite_ask_works_with_no_companion_anywhere() {
     let output = layout.run(&["--version"], &layout.empty_dir, &[]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "gev 0.1.0\n");
+}
+
+// ---- A8g: the clean-home end-to-end sequence --------
+//
+// The whole product surface in one home, in order —
+// the scripted form of A8-MANUAL-VERIFICATION.md:
+// a clean home refuses; configuration staged
+// through the shared management layer (the layer
+// the editor writes through) answers; the model
+// verbs read and switch; the editor's own
+// resolution machinery reads the CLI's switch back
+// (interoperability, both directions, at the
+// integrated tip); open delegates to the sibling;
+// the pipe shapes and --file answer; a --log run
+// leaves a log tree with no credential in it; and
+// the viewer's own state keys — seeded before any
+// AI write — survive every step (cross-process
+// state preservation).
+
+const BETA_SECRET: &str = "sk-beta-1t2u3v4w5x6y7z8a9b0c";
+
+fn stage_provider(
+    ai: &Path,
+    state: &Path,
+    stub: &Stub,
+    name: &str,
+    model: &str,
+    secret: &str,
+) {
+    let id = gev_ai::manage::generate_credential_id(ai, state, name);
+    let provider = Provider {
+        name: name.to_string(),
+        base_url: stub.base_url.clone(),
+        model: model.to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id.clone(),
+    };
+    let outcome = gev_ai::manage::add_provider(ai, state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    let envelope = CredentialEnvelope::new(stub.base_url.clone(), secret).unwrap();
+    let outcome =
+        gev_ai::manage::setup_credential(ai, PlaintextConsent::Approved, &id, &envelope)
+            .expect("the setup wrapper runs");
+    assert!(matches!(outcome, SetupOutcome::Complete { .. }));
+}
+
+#[test]
+fn a8g_clean_home_end_to_end_sequence() {
+    let stub = start_stub(REPLY);
+    let layout = Layout::new("a8g-e2e");
+    layout.plant_sibling();
+    let home = layout.root.join("home");
+    let cfg_dir = home.join(".config").join("gev");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg_dir).unwrap();
+    let ai = cfg_dir.join("ai.toml");
+    let state = cfg_dir.join("state.toml");
+    let home_str = home.display().to_string();
+    let env_home: [(&str, &str); 2] = [("HOME", &home_str), ("USERPROFILE", &home_str)];
+    let path = &layout.path_dir;
+
+    // Step 0 — clean home: the ask is a named
+    // refusal and nothing reaches the provider.
+    let out = layout.run(&["What does alpha do?"], path, &env_home);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stub.heads().is_empty(), "no request from an unconfigured home");
+
+    // The viewer's own state keys land BEFORE any
+    // AI write (the editor owner's triple, in its
+    // canonical head-of-file shape).
+    std::fs::write(&state, "preset = \"Matrix\"\ncompact = true\ncomments = false\n").unwrap();
+    std::fs::write(&ai, "[gevcard]\nstorage = \"file\"\n").unwrap();
+
+    // Step 1 — two providers staged through the
+    // shared management layer; Alpha selected.
+    stage_provider(&ai, &state, &stub, "Cli Alpha", "stub/alpha-1", SECRET);
+    stage_provider(&ai, &state, &stub, "Cli Beta", "stub/beta-1", BETA_SECRET);
+    let outcome = gev_ai::manage::select_provider(&ai, &state, "Cli Alpha");
+    assert!(
+        matches!(outcome, gev_ai::manage::SelectOutcome::Landed { .. }),
+        "the selection lands on Alpha: {outcome:?}"
+    );
+
+    // Step 2 — the ask answers through Alpha: its
+    // bearer token is the one on the wire.
+    let out = layout.run(&["What does alpha do?"], path, &env_home);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), format!("{REPLY}\n"));
+    let heads = stub.heads();
+    assert_eq!(heads.len(), 1);
+    assert!(
+        heads[0].to_ascii_lowercase().contains(&format!("bearer {SECRET}")),
+        "Alpha's credential was sent"
+    );
+
+    // Step 3 — the model verbs read the staged
+    // configuration.
+    let out = layout.run(&["model", "list"], path, &env_home);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let list = stdout(&out);
+    assert!(list.contains("Cli Alpha") && list.contains("Cli Beta"), "both listed: {list}");
+    assert!(!list.contains(SECRET) && !list.contains(BETA_SECRET), "no key in the list: {list}");
+    let out = layout.run(&["model"], path, &env_home);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("Cli Alpha"), "status names the selection: {}", stdout(&out));
+
+    // Step 4 — the CLI switches to Beta, and the
+    // next ask rides Beta's credential.
+    let out = layout.run(&["model", "use", "Cli Beta"], path, &env_home);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let out = layout.run(&["Where does beta live?"], path, &env_home);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let heads = stub.heads();
+    assert_eq!(heads.len(), 2);
+    assert!(
+        heads[1].to_ascii_lowercase().contains(&format!("bearer {BETA_SECRET}")),
+        "Beta's credential was sent after the switch"
+    );
+
+    // Step 5 — the editor's resolution machinery
+    // (the panel's own assembly: load, merge with
+    // state, resolve for use) reads the CLI's
+    // switch back: interoperability, CLI → editor.
+    let slice = gev_ai::aistate::load_from_path(&state);
+    let resolved = gev_ai::client::AiProviders::load_from(&ai)
+        .merged_with_state(&slice)
+        .resolve_for_use(&slice);
+    assert_eq!(resolved.provider_name, "Cli Beta", "the editor resolves the CLI's selection");
+    assert_eq!(resolved.model, "stub/beta-1");
+
+    // Step 6 — open delegates to the sibling
+    // companion, argv verbatim.
+    let record = layout.record_path("a8g-open-record.txt");
+    let record_str = record.display().to_string();
+    let out = layout.run(
+        &["open", "some file.rs"],
+        path,
+        &[("HOME", &home_str), ("USERPROFILE", &home_str), ("FAKE_EDITOR_RECORD", &record_str)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let rec = read_record(&record);
+    assert_eq!(rec.args, ["some file.rs"], "the path arrived as one argument");
+
+    // Step 7 — the pipe as the question.
+    let out = layout.run_stdin(&[], path, &env_home, b"What does alpha do?");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), format!("{REPLY}\n"));
+
+    // Step 8 — the pipe as the document beside an
+    // explicit question.
+    let out = layout.run_stdin(
+        &["Summarise this"],
+        path,
+        &env_home,
+        b"Alpha builds the widget from field parts.",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), format!("{REPLY}\n"));
+
+    // Step 9 — --file document context.
+    let doc = layout.root.join("notes.txt");
+    std::fs::write(&doc, "Alpha builds the widget.\n").unwrap();
+    let doc_arg = doc.display().to_string();
+    let out = layout.run(&["--file", &doc_arg, "Summarise this file"], path, &env_home);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), format!("{REPLY}\n"));
+
+    // Step 10 — a --log run: a log tree lands, and
+    // neither credential appears anywhere in it.
+    let logs = layout.root.join("logs");
+    let logs_str = logs.display().to_string();
+    let out = layout.run(
+        &["--log", "What does alpha do?"],
+        path,
+        &[("HOME", &home_str), ("USERPROFILE", &home_str), ("GEV_AI_LOG_DIR", &logs_str)],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let mut stack = vec![logs.clone()];
+    let mut log_files = Vec::new();
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                log_files.push(p);
+            }
+        }
+    }
+    assert!(
+        log_files.iter().any(|p| p.ends_with("events.jsonl")),
+        "the logged session recorded events: {log_files:?}"
+    );
+    for file in &log_files {
+        let bytes = std::fs::read(file).unwrap();
+        for secret in [SECRET, BETA_SECRET] {
+            assert!(
+                !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "a credential value appears in {}",
+                file.display()
+            );
+        }
+    }
+
+    // Step 11 — the viewer's triple survived every
+    // write the sequence made.
+    let state_text = std::fs::read_to_string(&state).unwrap();
+    assert!(state_text.contains("preset = \"Matrix\""), "viewer preset preserved: {state_text}");
+    assert!(state_text.contains("compact = true"), "viewer compact preserved: {state_text}");
+    assert!(state_text.contains("comments = false"), "viewer comments preserved: {state_text}");
+    assert_eq!(stub.dropped(), 0);
 }
