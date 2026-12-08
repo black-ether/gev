@@ -1,0 +1,627 @@
+//! A8c — binary-level tests for companion
+//! delegation: the real `gev` binary handing
+//! `open`/`new` to a gev-editor executable.
+//!
+//! The dev tree never has the two binaries side
+//! by side — `gev` builds into `cli/target/` and
+//! gev-editor into `tui/target/` — so the sibling
+//! case is CONSTRUCTED, never assumed: each test
+//! copies the real `gev` binary into a scratch
+//! layout directory and plants (or deliberately
+//! does not plant) the companion where the layout
+//! says it should be found. Jojo's manual run
+//! does the same thing by hand (A8C-RECOVERY.md).
+//!
+//! The companion is a stand-in, not the editor: a
+//! twenty-line program compiled once per test run
+//! with the toolchain's own rustc. It records the
+//! argv it received (and its own path, so a test
+//! can tell WHICH candidate ran) to a file named
+//! by an environment variable, and exits with the
+//! code that variable asks for. That is the whole
+//! instrument: argv integrity and exit-code
+//! propagation are asserted against the record,
+//! byte-exact — a path containing spaces arriving
+//! as more than one record line would be a split,
+//! and the record counts lines.
+//!
+//! The provider stub (for the Lite test) follows
+//! the standing blocking-socket discipline
+//! (A7B-WINDOWS-FAILURE-RECORD.md), as in
+//! cli_ask.rs / cli_setup.rs.
+
+use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
+use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
+use gev_ai::manage::{AddDefinition, SelectionHalf};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+// ---- The fake companion --------------------------
+
+const FAKE_SOURCE: &str = r#"
+use std::io::Write as _;
+fn main() {
+    let mut out = String::new();
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    out.push_str(&format!("exe={exe}\n"));
+    out.push_str(&format!("argc={}\n", args.len()));
+    for arg in &args {
+        out.push_str(arg);
+        out.push('\n');
+    }
+    if let Ok(record) = std::env::var("FAKE_EDITOR_RECORD") {
+        let _ = std::fs::write(&record, &out);
+    }
+    let _ = std::io::stdout().flush();
+    let code: i32 = std::env::var("FAKE_EDITOR_EXIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    std::process::exit(code);
+}
+"#;
+
+fn exe_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The fake companion binary, compiled once for
+/// the whole test process and copied wherever a
+/// layout needs a gev-editor.
+fn fake_editor_master() -> &'static Path {
+    static MASTER: OnceLock<PathBuf> = OnceLock::new();
+    MASTER.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "gev-a8c-fake-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("fake_editor.rs");
+        std::fs::write(&source, FAKE_SOURCE).unwrap();
+        let out = dir.join(exe_name("fake-editor"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--edition", "2021", "-O"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .expect("rustc runs to build the fake companion");
+        assert!(status.success(), "the fake companion compiles");
+        out
+    })
+}
+
+// ---- The layout ----------------------------------
+
+struct Layout {
+    root: PathBuf,
+    bin: PathBuf,
+    path_dir: PathBuf,
+    empty_dir: PathBuf,
+}
+
+impl Layout {
+    /// A scratch layout holding a copy of the
+    /// real `gev` binary. Nothing else is planted:
+    /// each test decides where the companion is.
+    fn new(tag: &str) -> Layout {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gev-a8c-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin = root.join("bin");
+        let path_dir = root.join("on-path");
+        let empty_dir = root.join("empty");
+        for dir in [&bin, &path_dir, &empty_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::copy(env!("CARGO_BIN_EXE_gev"), bin.join(exe_name("gev")))
+            .expect("the gev binary copies into the layout");
+        Layout {
+            root,
+            bin,
+            path_dir,
+            empty_dir,
+        }
+    }
+
+    fn gev(&self) -> PathBuf {
+        self.bin.join(exe_name("gev"))
+    }
+
+    /// Plant the fake companion beside the gev
+    /// copy (the sibling candidate).
+    fn plant_sibling(&self) -> PathBuf {
+        let target = self.bin.join(exe_name("gev-editor"));
+        std::fs::copy(fake_editor_master(), &target).unwrap();
+        target
+    }
+
+    /// Plant the fake companion in the PATH
+    /// directory (the fallback candidate).
+    fn plant_on_path(&self) -> PathBuf {
+        let target = self.path_dir.join(exe_name("gev-editor"));
+        std::fs::copy(fake_editor_master(), &target).unwrap();
+        target
+    }
+
+    fn record_path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    /// Run the layout's gev copy with an explicit
+    /// PATH (the layout's PATH directory, or the
+    /// empty directory to scrub the fallback away)
+    /// and extra environment for the child.
+    fn run(&self, args: &[&str], path: &Path, extra_env: &[(&str, &str)]) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = Command::new(self.gev());
+        cmd.args(args)
+            .current_dir(&workdir)
+            .env("PATH", path)
+            .env_remove("FAKE_EDITOR_RECORD")
+            .env_remove("FAKE_EDITOR_EXIT");
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
+        cmd.output().expect("the gev copy runs")
+    }
+}
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A companion record: which executable ran, and
+/// the argv lines it received, in order.
+struct Record {
+    exe: String,
+    args: Vec<String>,
+}
+
+fn read_record(path: &Path) -> Record {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("the companion record exists at {}: {e}", path.display()));
+    let mut lines = text.lines();
+    let exe = lines
+        .next()
+        .and_then(|l| l.strip_prefix("exe="))
+        .expect("the record names its executable")
+        .to_string();
+    let argc: usize = lines
+        .next()
+        .and_then(|l| l.strip_prefix("argc="))
+        .and_then(|n| n.parse().ok())
+        .expect("the record counts its arguments");
+    let args: Vec<String> = lines.map(|l| l.to_string()).collect();
+    assert_eq!(args.len(), argc, "the record's lines match its count");
+    Record { exe, args }
+}
+
+fn canonical(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+// ---- Delegation: argv integrity ------------------
+
+#[test]
+fn open_forwards_argv_verbatim_including_spaces() {
+    let layout = Layout::new("open-argv");
+    layout.plant_sibling();
+    let record = layout.record_path("record.txt");
+    let record_str = record.display().to_string();
+    let output = layout.run(
+        &["open", "some dir/my file.rs", "--compact", "plain.rs"],
+        &layout.path_dir,
+        &[("FAKE_EDITOR_RECORD", &record_str)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rec = read_record(&record);
+    assert_eq!(
+        rec.args,
+        ["some dir/my file.rs", "--compact", "plain.rs"],
+        "every argument after `open` arrives unchanged — the spaced path is ONE argument"
+    );
+}
+
+#[test]
+fn new_forwards_as_new_plus_the_path() {
+    let layout = Layout::new("new-argv");
+    layout.plant_sibling();
+    let record = layout.record_path("record.txt");
+    let record_str = record.display().to_string();
+    let output = layout.run(
+        &["new", "brand new.rs"],
+        &layout.path_dir,
+        &[("FAKE_EDITOR_RECORD", &record_str)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rec = read_record(&record);
+    assert_eq!(
+        rec.args,
+        ["new", "brand new.rs"],
+        "gev-editor receives its own `new` route, path intact"
+    );
+}
+
+// ---- Delegation: exit codes ----------------------
+
+#[test]
+fn exit_codes_propagate_exactly() {
+    let layout = Layout::new("exit-codes");
+    layout.plant_sibling();
+    for code in [0, 2, 7] {
+        let record = layout.record_path(&format!("record-{code}.txt"));
+        let record_str = record.display().to_string();
+        let code_str = code.to_string();
+        let output = layout.run(
+            &["open", "x.rs"],
+            &layout.path_dir,
+            &[
+                ("FAKE_EDITOR_RECORD", &record_str),
+                ("FAKE_EDITOR_EXIT", &code_str),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "a companion exit of {code} is gev's own exit code"
+        );
+        assert!(record.exists(), "the companion ran for code {code}");
+    }
+}
+
+// ---- Discovery: precedence and absence -----------
+
+#[test]
+fn a_sibling_companion_beats_the_path_candidate() {
+    let layout = Layout::new("precedence");
+    let sibling = layout.plant_sibling();
+    layout.plant_on_path();
+    let record = layout.record_path("record.txt");
+    let record_str = record.display().to_string();
+    let output = layout.run(
+        &["open", "x.rs"],
+        &layout.path_dir,
+        &[("FAKE_EDITOR_RECORD", &record_str)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rec = read_record(&record);
+    assert_eq!(
+        canonical(Path::new(&rec.exe)),
+        canonical(&sibling),
+        "the companion beside gev ran, not the one on PATH"
+    );
+}
+
+#[test]
+fn path_is_used_when_there_is_no_sibling() {
+    let layout = Layout::new("path-fallback");
+    let on_path = layout.plant_on_path();
+    let record = layout.record_path("record.txt");
+    let record_str = record.display().to_string();
+    let output = layout.run(
+        &["open", "x.rs"],
+        &layout.path_dir,
+        &[("FAKE_EDITOR_RECORD", &record_str)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rec = read_record(&record);
+    assert_eq!(
+        canonical(Path::new(&rec.exe)),
+        canonical(&on_path),
+        "with no sibling planted, the PATH candidate ran"
+    );
+}
+
+#[test]
+fn an_absent_companion_is_a_named_error() {
+    let layout = Layout::new("absent");
+    for verb in ["open", "new"] {
+        let output = layout.run(&[verb, "x.rs"], &layout.empty_dir, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "`gev {verb}` with no companion is a failure, not a usage error"
+        );
+        let err = stderr(&output);
+        assert!(
+            err.contains("gev-editor was not found"),
+            "the error names what is missing: {err}"
+        );
+        assert!(
+            err.contains(&layout.bin.display().to_string()),
+            "the error names where it looked (the sibling directory): {err}"
+        );
+        assert_eq!(stdout(&output), "", "nothing reaches stdout");
+    }
+}
+
+// ---- The boundary: no shell, ever ----------------
+
+#[test]
+fn the_cli_source_never_invokes_a_shell() {
+    // The A7 source-boundary discipline, applied
+    // to delegation (plan R3.3): gev spawns the
+    // companion as an argv array through
+    // std::process::Command — no shell interpreter
+    // is invoked anywhere in this package's
+    // sources, so there is no quoting layer for a
+    // path to escape through.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    let mut stack = vec![src];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(!files.is_empty(), "the source walk found the package");
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap();
+        for pattern in [
+            "Command::new(\"sh\")",
+            "Command::new(\"cmd\")",
+            "cmd /C",
+            "sh -c",
+            ".arg(\"-c\")",
+        ] {
+            assert!(
+                !text.contains(pattern),
+                "{} invokes a shell ({pattern})",
+                file.display()
+            );
+        }
+    }
+}
+
+// ---- Lite: no companion, full AI function --------
+//
+// The provider stub and stored home below are the
+// cli_ask.rs fixture shape, restated for this
+// file: a BLOCKING listener and blocking reads,
+// dropped connections counted.
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Stub {
+    base_url: String,
+    addr: std::net::SocketAddr,
+    heads: Arc<Mutex<Vec<String>>>,
+    dropped: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn json_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn sse_reply(text: &str) -> String {
+    let body = format!(
+        "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
+        json_escape(text)
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn serve_connection(
+    stream: &mut std::net::TcpStream,
+    chat_response: &str,
+    seen_heads: &Mutex<Vec<String>>,
+) -> bool {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let body_at = body_at.unwrap();
+    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < body_at + len {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return false,
+        }
+    }
+    lock_unpoisoned(seen_heads).push(head);
+    stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn start_stub(reply_text: &str) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_heads = heads.clone();
+    let dropped_count = dropped.clone();
+    let stop_flag = stop.clone();
+    let chat_response = sse_reply(reply_text);
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            if !serve_connection(&mut stream, &chat_response, &seen_heads) {
+                dropped_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    Stub {
+        base_url: format!("http://{addr}/v1"),
+        addr,
+        heads,
+        dropped,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+impl Stub {
+    fn heads(&self) -> Vec<String> {
+        lock_unpoisoned(&self.heads).clone()
+    }
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+const SECRET: &str = "<redacted>";
+const REPLY: &str = "Alpha answers without any companion.";
+
+#[test]
+fn lite_ask_works_with_no_companion_anywhere() {
+    // Lite, pinned: the layout's gev has NO
+    // sibling gev-editor and PATH is an empty
+    // directory, and the ask route is fully
+    // functional anyway — the companion's absence
+    // costs only open/new, never the AI routes.
+    let stub = start_stub(REPLY);
+    let layout = Layout::new("lite");
+
+    // A stored home staged through the management
+    // layer, as in cli_ask.rs.
+    let home = layout.root.join("home");
+    let cfg = home.join(".config").join("gev");
+    std::fs::create_dir_all(&cfg).unwrap();
+    gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg).unwrap();
+    let ai = cfg.join("ai.toml");
+    let state = cfg.join("state.toml");
+    std::fs::write(&ai, "[gevcard]\nstorage = \"file\"\n").unwrap();
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, "Cli Alpha");
+    let provider = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: stub.base_url.clone(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id.clone(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    assert!(matches!(outcome.selection, SelectionHalf::Landed { .. }));
+    let envelope = CredentialEnvelope::new(stub.base_url.clone(), SECRET).unwrap();
+    let outcome =
+        gev_ai::manage::setup_credential(&ai, PlaintextConsent::Approved, &id, &envelope)
+            .expect("the setup wrapper runs");
+    assert!(matches!(outcome, SetupOutcome::Complete { .. }));
+
+    let home_str = home.display().to_string();
+    let output = layout.run(
+        &["What does alpha do?"],
+        &layout.empty_dir,
+        &[("HOME", &home_str), ("USERPROFILE", &home_str)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let heads = stub.heads();
+    assert_eq!(heads.len(), 1, "the ask reached the provider exactly once");
+    assert!(
+        heads[0]
+            .to_ascii_lowercase()
+            .contains(&format!("bearer {SECRET}")),
+        "the stored credential was sent"
+    );
+    assert_eq!(stub.dropped(), 0);
+
+    // And in the same companionless environment,
+    // the AI surface stays up while open fails:
+    // the two facts are the Lite property.
+    let output = layout.run(&["--version"], &layout.empty_dir, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "gev 0.1.0\n");
+}
