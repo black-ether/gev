@@ -55,32 +55,11 @@ const HELP: &str = "\
 gev — ask a question, answered by your configured AI provider
 
 USAGE:
-    gev \"question\"          ask (a path-like argument is rejected — see below)
-    gev -- \"question\"       ask, with the path check bypassed
+    gev \"question\"          ask
     gev --help              this help
     gev --version           print the version
 
-The question is answered by the provider configured in
-~/.config/gev/ai.toml — the same configuration, state and
-credential store gev-editor uses. The answer is printed to
-stdout; progress and errors go to stderr.
-
-If no provider is configured yet, or the configured
-provider's API key is missing, gev first runs a short
-setup dialogue in the terminal (provider, masked key
-entry, model pick) and then answers the question in the
-same invocation. Setup requires a terminal: with stdin
-not attached to one, gev refuses and sends nothing.
-
-A single argument that looks like a file path (it contains a
-path separator, ends in a known source-file extension, or
-names an existing file) is rejected with a usage error, so a
-mistyped path never becomes an API request: open it with
-`gev open <path>` (arrives in A8c; until then use gev-editor
-directly). To ask about a path-like string anyway, put it
-after the `--` delimiter: `gev -- \"what does foo.rs do?\"`.
-
-EXIT CODES: 0 success · 1 failure (refusal, network) · 2 usage error · 130 interrupted
+EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 ";
 
 fn main() -> ExitCode {
@@ -1260,6 +1239,23 @@ mod tests {
     fn help_and_version_are_zero() {
         assert_eq!(run(&tokens(&["--help"])), 0);
         assert_eq!(run(&tokens(&["--version"])), 0);
+    }
+
+    #[test]
+    fn help_is_terse_and_does_not_advertise_the_delimiter() {
+        // Jojo's correction (A8b): --help is a terse
+        // usage block — command lines with short
+        // labels, no explanatory paragraphs. The
+        // `--` delimiter stays implemented and
+        // tested (it is the path-check override),
+        // but its line is NOT in the help output.
+        assert!(HELP.contains("gev \"question\""));
+        assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
+        assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
+        assert!(
+            HELP.lines().count() <= 10,
+            "the help stays a conventional usage block: {HELP}"
+        );
     }
     // ---- A8b setup-flow tests ---------------------
     //

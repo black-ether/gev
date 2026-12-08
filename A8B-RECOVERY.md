@@ -215,10 +215,10 @@ gev-ai lib: `a8b_checked_load_distinguishes_absent_valid_and_unreliable`.
 - root (rrg): **259** — unchanged
 - tui (gev-editor): lib 516, bin 7, integration 18 = **541** — unchanged, no file touched
 - ai (gev-ai): lib **278** (+1 checked-loader pin), integration 21 = **299**
-- cli (gev-cli): bin unit **17** (9 + 8 flow), integration **10** (7 + 3) = **27**
-- **Grand total 1126** (1114 + 12 named additions)
+- cli (gev-cli): bin unit **18** (9 + 8 flow + 1 help pin, see the correction below), integration **10** (7 + 3) = **28**
+- **Grand total 1127** (1114 + 13 named additions)
 
-Expected Windows grand total **1123**: the established
+Expected Windows grand total **1124**: the established
 −3 platform delta lives in gev-ai's lib; every A8b
 addition is platform-neutral by construction
 (blocking sockets, temp homes, scripted prompts).
@@ -269,6 +269,27 @@ Then close that window (or `$env:HOME = $env:USERPROFILE`)
 and run the same question against the real home to
 confirm nothing about it changed. To discard the
 scratch home afterwards: `Remove-Item -Recurse "$env:TEMP\gev-a8b-scratch"`.
+
+## Jojo's correction: the `--help` page is terse
+
+Applied during this checkpoint, after staging: the
+`--help` output was too verbose. Two removals —
+(1) the `gev -- "question"` line is gone from the
+help entirely (a help-text removal only: the `--`
+delimiter behaviour itself stays implemented and
+tested, as the delimiter-bypass tests pin; it is
+simply not documented in `--help`), and (2) all
+explanatory paragraphs and per-form descriptions
+are removed: the help is now a conventional terse
+usage block — the command lines with short labels
+and the exit-codes line. A new pin,
+`help_is_terse_and_does_not_advertise_the_delimiter`,
+asserts the form (no `gev -- ` line, no
+descriptions, ≤ 10 lines). Counts: gev-cli bin unit
+17 → **18**, grand total 1126 → **1127**, expected
+Windows **1124**. The path-like rejection's stderr
+hint still names the delimiter — that is an error
+remedy, not help text, and is unchanged.
 
 ## Explicitly NOT in this checkpoint
 
