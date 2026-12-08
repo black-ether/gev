@@ -831,3 +831,219 @@ stands.
    provider list.
 3. The `✎ type a model name instead…` row no
    longer appears at the bottom of the list.
+
+# A8e follow-up 3 — reported model capabilities in BOTH hosts' model lists; the endpoint leaves the CLI's model displays (2026-12-08)
+
+Jojo asked whether a model's context window,
+vision and tool-use capacity are detectable
+from the model list, then approved: "show
+capabilities in the model picker when the
+provider reports them". Two amendments landed
+while the work ran:
+
+- **Amendment 1 (Jojo):** the display must
+  work in BOTH hosts — the editor's model
+  dropdown is in scope, not a later pass. The
+  PTY smoke was therefore re-run (below).
+- **Amendment 2 (Jojo):** the provider endpoint
+  URL comes out of the CLI's model-management
+  displays — "it's messy". Section 4 below.
+
+## 1. The capability record (gev-ai)
+
+`ModelInfo` gains two fields beside the
+existing `context_length`, all three OPTIONAL
+and read per-field tolerantly in
+`parse_models` — a misshapen field yields
+`None` for that field and never costs the
+model its row:
+
+- `context_length: Option<u64>` — the first
+  USABLE number wins: OpenRouter's
+  `context_length`, then Groq's
+  `context_window` (new: the Groq key is now
+  read into the same field).
+- `vision: Option<bool>` — OpenRouter's
+  `architecture.input_modalities`: `Some(true)`
+  when `image` is among the inputs,
+  `Some(false)` when modalities are reported
+  without it, `None` when absent or misshapen.
+- `tools: Option<bool>` — OpenRouter's
+  `supported_parameters`, the same shape with
+  `tools` as the needle.
+
+The bare OpenAI shape reports none of them
+(all `None`). Nothing is ever inferred from a
+model id and there are no hard-coded model
+tables. All existing discovery consumers keep
+working unchanged — the fields are additive
+(`ModelInfo` also gains `Eq`, which the CLI's
+picker mode already required of its contents).
+
+## 2. One shared format (gev-ai)
+
+`ModelInfo::capability_annotation()` builds
+the row suffix — `128k ctx · vision · tools` —
+or returns `None` when nothing displayable
+was reported. Only POSITIVE reports render: a
+`Some(false)` is a known absence, shown by
+omitting the word, exactly like an unreported
+one. The context format is the editor's
+established rule, moved into gev-ai as
+`format_context_length` (`262k ctx`, `1M ctx`,
+`128 ctx` — exact millions collapse to `M`,
+≥1000 collapses to whole `k` by integer
+division, smaller prints raw) so the two
+hosts share one implementation and cannot
+drift; the editor's private `fmt_ctx` is
+deleted.
+
+## 3. Both hosts render it
+
+- **CLI picker model page:** the page now
+  carries `ModelInfo` end to end (discovery no
+  longer strips to ids). A row with an
+  annotation renders `> <id> · 128k ctx ·
+  vision · tools`; a row with none renders
+  byte-identically to before — no placeholder,
+  no "unknown". The filter keeps matching ids
+  ONLY: annotation text is display-only, never
+  filter input (pinned — typing `vision` does
+  not match a vision-capable model whose id
+  lacks the word).
+- **Editor model dropdown (Ctrl+P → Tab):**
+  the `DropItem::Model` row appends the same
+  annotation after the id, before the existing
+  `· FREE` tag — so a row with context only
+  renders exactly as it did yesterday
+  (` <id> · 262k ctx`), and a bare row is
+  unchanged. Filter/selection behaviour there
+  is untouched.
+
+## 4. Amendment 2: the endpoint leaves the CLI's model displays
+
+- `gev model` status: the `endpoint:` line is
+  gone (provider, model, auth state remain).
+- `gev model list` rows: `  * Name — model M —
+  auth stored` (the `— <url>` segment is gone).
+- The picker's provider rows: `> * Name —
+  model M — auth stored`; `ProviderRow` no
+  longer carries `base_url` at all.
+- The picker's provider filter matches name
+  and model ONLY — the endpoint is not filter
+  input, so nothing matches on invisible text.
+
+Scope kept, per the amendment: error and
+consequence wording elsewhere is NOT touched
+in this pass — the A8d freshness refusal still
+names an endpoint change, and the `model rm`
+aftermath disclosure still names a promoted
+definition's endpoint (it is a consequence
+report about where sends would go, not one of
+the three named displays). Flagged for Jojo
+separately, not silently extended.
+
+## Tests (7 new, 2 re-based, plus mechanical conversions)
+
+New:
+
+- gev-ai `parse_models_reads_reported_capabilities_per_provider_shape`
+  — OpenRouter full record (all three fields,
+  plus the reported-without shapes as
+  `Some(false)`), Groq-shaped (context only),
+  bare OpenAI-shaped (all `None`), and the
+  both-keys precedence (`context_length` wins).
+- gev-ai `parse_models_tolerates_malformed_capability_fields`
+  — every field misshapen: both models keep
+  their rows, fields stay `None`; an unusable
+  `context_length` falls through to a usable
+  `context_window`.
+- gev-ai `capability_annotation_renders_only_what_was_reported`
+  — the full string, the context format's
+  three shapes, and known absences rendering
+  as no annotation.
+- gev-cli `picker_model_page_renders_reported_capabilities_and_bare_rows_unchanged`
+  — the annotated row exact, the bare row
+  byte-identical.
+- gev-cli `picker_model_filter_matches_ids_not_capability_text`
+  — the ids-only filter pin (section 3).
+- gev-cli `picker_provider_rows_do_not_show_the_endpoint`
+  — name/model/auth present, no endpoint text
+  anywhere on the provider page.
+- gev (editor) `dropdown_model_rows_show_reported_capabilities_and_bare_rows_unchanged`
+  — the dropdown row carries the same
+  annotation string; the bare row is exactly
+  ` vendor/plain`.
+
+Re-based, named:
+
+- gev-cli `picker_filter_matching_is_case_insensitive_over_name_endpoint_and_model`
+  → renamed `picker_filter_matching_is_case_insensitive_over_name_and_model`,
+  and extended: endpoint text (`EXAMPLE`, in
+  every staged row's old endpoint) now matches
+  nothing.
+- gev-cli (integration, `cli_model.rs`)
+  `model_status_and_list_describe_an_editor_staged_home`
+  — the status assertion "names the endpoint"
+  is inverted: status and list now assert the
+  endpoints do NOT appear.
+
+Mechanical conversions (no behaviour change):
+the CLI picker tests build models through a
+`bare_model` helper now that the page carries
+`ModelInfo`; the six `ModelInfo` literals in
+the editor's tests gain `vision: None,
+tools: None`.
+
+## Counts (Linux, decomposed)
+
+| package | A8e follow-up 2 @ d85e7f4 | A8e follow-up 3 |
+|---|---|---|
+| root (rrg) | 259 | 259 |
+| gev (editor) | 550 | **551** (lib 525 → 526) |
+| gev-ai | 303 | **306** (lib 282 → 285) |
+| gev-cli | 83 | **86** (unit 58 → 61; integration 25) |
+| **grand total** | **1195** | **1202** |
+
+Delta: +7, the new pins above. Expected
+Windows: **1199** (the standing −3 delta is in
+gev-ai's lib; the new gev-ai pins are
+platform-independent). Goldens untouched
+(editor golden suite 2/2 inside the 551). One
+honest note: a single run of gev-cli's
+`lite_ask_works_with_no_companion_anywhere`
+failed once mid-work in this sandbox and has
+not reproduced since (the A8c record notes
+the same transient spawn flake); no code was
+changed in response.
+
+## Measurements (reported as measured)
+
+- gev release: **9,330,680 B** (follow-up 2:
+  9,322,664 B; +8,016 B measured).
+- gev-editor release: **53,656,880 B**
+  (GROQ-USAGE-FIX build: 53,652,792 B;
+  +4,088 B measured).
+
+## PTY smoke
+
+Re-run against this tree's release gev-editor
+(editor code changed — amendment 1):
+**67/67 checks passed** (log in
+`~/workspace/a8e-fu3-smoke/`).
+
+## Jojo's manual verification (Windows)
+
+1. `gev model`, Enter on your OpenRouter
+   provider: the model page annotates rows —
+   `· 128k ctx · vision · tools` in whatever
+   combination each model reports. Enter on
+   DeepSeek: no annotations on any row, by
+   design (its list reports nothing).
+2. In the editor: open a file, Ctrl+P, Tab to
+   the model list — the same annotations on
+   the same models, in the same format.
+3. `gev model`, `gev model list`, and the
+   picker's provider page: no endpoint URL
+   anywhere; typing endpoint text into the
+   picker filter matches nothing.
