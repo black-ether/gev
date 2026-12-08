@@ -16,13 +16,22 @@
 //! invocation form, `gev "question"` (shape-checked
 //! per R3.2, with the conventional `--` delimiter
 //! as the override), plus `--help`, `--version`.
-//! Document-free questions only, over EXISTING
-//! configuration and stored credentials. First-run
-//! setup is A8b, companion delegation (`open`/`new`)
-//! is A8c, the `config` surface is A8e, pipes and
-//! `--file` are A8f — those routes are usage errors
-//! here that name their checkpoint, never prompts
-//! and never silent stubs.
+//! Document-free questions only.
+//!
+//! A8b adds first-run authentication and setup:
+//! from a clean configuration home (or a configured
+//! provider whose credential is missing), the ask
+//! runs the provider-driven setup dialogue FIRST —
+//! the editor's A6g semantics in terminal form, over
+//! the same gev-ai management and gevcard surfaces,
+//! with no duplicated logic — and then answers the
+//! original question in the same invocation. Setup
+//! needs a terminal: with stdin/stderr not a TTY it
+//! refuses by name and sends nothing. Companion
+//! delegation (`open`/`new`) is A8c, the `config`
+//! surface is A8e, pipes and `--file` are A8f —
+//! those routes are usage errors here that name
+//! their checkpoint, never silent stubs.
 //!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
@@ -31,7 +40,7 @@
 //! 0 success, 1 runtime failure (refusals, network),
 //! 2 usage error, 130 interrupted.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -55,6 +64,13 @@ The question is answered by the provider configured in
 ~/.config/gev/ai.toml — the same configuration, state and
 credential store gev-editor uses. The answer is printed to
 stdout; progress and errors go to stderr.
+
+If no provider is configured yet, or the configured
+provider's API key is missing, gev first runs a short
+setup dialogue in the terminal (provider, masked key
+entry, model pick) and then answers the question in the
+same invocation. Setup requires a terminal: with stdin
+not attached to one, gev refuses and sends nothing.
 
 A single argument that looks like a file path (it contains a
 path separator, ends in a known source-file extension, or
@@ -257,26 +273,18 @@ fn env_get(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
-/// The checked fresh read of the AI slice (the
-/// A7f.2 S3 discipline, mirrored over gev-ai's
-/// public surface): the file is absent (the empty
-/// slice is the truth), or it reads as UTF-8 and
-/// parses through the owner's tolerant per-field
-/// read. An I/O failure or invalid UTF-8 is
-/// unreliable: the slice's security-relevant
-/// contents (definitions, removal blocks) cannot
-/// be known, and the ask refuses rather than
-/// resolving over stale security state.
-fn load_slice_checked(path: &Path) -> Result<gev_ai::aistate::AiSlice, String> {
-    use std::io::ErrorKind;
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(gev_ai::aistate::parse_ai(&text)),
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            Ok(gev_ai::aistate::AiSlice::default())
-        }
-        Err(e) => Err(format!("{e}")),
-    }
-}
+/// The checked fresh read of the AI slice is
+/// gev-ai's own public loader (A8b):
+/// `aistate::load_from_path_checked` — the one
+/// definition of "read reliably" (absent = the
+/// empty slice is the truth; UTF-8 + parseable
+/// TOML = its tolerant slice; anything else is
+/// unreliable), shared with the editor's reconcile
+/// discipline (A7f.2 S3). The A8a.1 local mirror of
+/// that discipline is retired in its favour: it
+/// could not reach the document-level TOML-validity
+/// class through the public surface, and now it
+/// does not have to.
 
 fn refusal_text(refusal: Refusal) -> String {
     match refusal {
@@ -288,7 +296,8 @@ fn refusal_text(refusal: Refusal) -> String {
         }
         Refusal::CredentialAbsent => {
             "the selected provider's stored credential is not in the credential \
-             store — add it in gev-editor (first-run setup from gev arrives in A8b)"
+             store — run gev in a terminal to be prompted for it, or add it in \
+             gev-editor"
                 .to_string()
         }
         Refusal::StoreUnavailable => {
@@ -321,26 +330,575 @@ fn refusal_text(refusal: Refusal) -> String {
     }
 }
 
-fn ask(question: &str) -> i32 {
-    let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
-        eprintln!(
-            "gev: no configuration directory could be resolved (no home \
-             directory), so no provider configuration can be loaded"
-        );
-        return 1;
-    };
-    if !ai_path.exists() {
-        eprintln!(
-            "gev: no provider is configured yet (no ai.toml at {}). Configure \
-             a provider in gev-editor — first-run setup from gev arrives in A8b.",
-            ai_path.display()
-        );
-        return 1;
+// ---- Terminal prompting (A8b) --------------------
+//
+// The setup dialogue's presentation seam. The real
+// terminal implementation writes prompts to stderr
+// (stdout stays the answer channel) and reads from
+// stdin; the secret prompt is the ONLY place
+// crossterm is used — a raw-mode guard so the key
+// is never echoed (plan B3: std has no echo control
+// on either platform). Tests drive the same seam
+// with a scripted prompt, so the whole flow is
+// testable without a real TTY and no mocking
+// framework is involved.
+
+trait Prompt {
+    /// Whether prompts can run at all: an
+    /// interactive terminal is attached. When this
+    /// is false the flow must refuse, never read.
+    fn interactive(&self) -> bool;
+    /// A progress/explanation line (stderr in the
+    /// real terminal; recorded under test).
+    fn note(&mut self, text: &str);
+    /// A visible one-line answer; `None` when the
+    /// user cancels (Esc/Ctrl-C) or input ends.
+    fn line(&mut self, label: &str) -> Option<String>;
+    /// A masked one-line answer (the API key);
+    /// `None` on cancel/end. The value is never
+    /// echoed, logged or placed in argv.
+    fn secret(&mut self, label: &str) -> Option<String>;
+    /// An explicit yes/no: only an entered `y`
+    /// (any case) is yes — the consent discipline
+    /// (an accidental or empty answer is no).
+    fn confirm(&mut self, label: &str) -> bool;
+}
+
+struct TerminalPrompt {
+    interactive: bool,
+}
+
+impl TerminalPrompt {
+    fn new() -> TerminalPrompt {
+        use std::io::IsTerminal;
+        TerminalPrompt {
+            interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        }
     }
-    let state_path: Option<PathBuf> =
-        gev_ai::paths::config_file_path_with(&env_get, "state.toml");
-    let slice = match &state_path {
-        Some(path) => match load_slice_checked(path) {
+
+    fn read_line(&self, label: &str) -> Option<String> {
+        eprint!("{label}");
+        let _ = std::io::stderr().flush();
+        let mut buf = String::new();
+        match std::io::stdin().lock().read_line(&mut buf) {
+            Ok(0) => None,
+            Ok(_) => Some(buf.trim_end_matches(['\n', '\r']).to_string()),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Prompt for TerminalPrompt {
+    fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn note(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    fn line(&mut self, label: &str) -> Option<String> {
+        if !self.interactive {
+            return None;
+        }
+        self.read_line(label)
+    }
+
+    fn secret(&mut self, label: &str) -> Option<String> {
+        if !self.interactive {
+            return None;
+        }
+        eprint!("{label}");
+        let _ = std::io::stderr().flush();
+        if crossterm::terminal::enable_raw_mode().is_err() {
+            return None;
+        }
+        let result = read_secret_key();
+        let _ = crossterm::terminal::disable_raw_mode();
+        eprintln!();
+        result
+    }
+
+    fn confirm(&mut self, label: &str) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        match self.read_line(label) {
+            Some(text) => text.trim().eq_ignore_ascii_case("y"),
+            None => false,
+        }
+    }
+}
+
+/// Read one masked line under raw mode: printable
+/// characters accumulate, Backspace removes, Enter
+/// finishes, Esc / Ctrl-C cancels. Nothing is
+/// echoed — raw mode has no echo and this loop
+/// prints nothing but the caller's trailing
+/// newline.
+fn read_secret_key() -> Option<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    let mut value = String::new();
+    loop {
+        let Event::Key(key) = event::read().ok()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => return Some(value),
+            KeyCode::Esc => return None,
+            KeyCode::Backspace => {
+                value.pop();
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return None;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                value.push(c);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- The setup flow (A8b) -------------------------
+//
+// The editor's A6g setup semantics in terminal
+// form, over the SAME gev-ai operations the panel
+// drives (manage::setup_credential / add_provider /
+// select paths, gevcard's consent contract, the
+// shared state transaction for the model pick).
+// Nothing about authentication or provider
+// management is re-implemented here: this layer
+// asks the questions and reports the outcomes.
+
+type Store = std::sync::Arc<dyn gev_ai::client::CredentialStore>;
+
+fn store_ref(store: Option<&Store>) -> Option<&dyn gev_ai::client::CredentialStore> {
+    store.map(|s| &**s)
+}
+
+fn key_resolution_text(resolution: gev_ai::client::KeyResolution) -> String {
+    use gev_ai::client::KeyResolution;
+    match resolution {
+        KeyResolution::Key(_) => "a key resolved".to_string(),
+        KeyResolution::NoKey => "the provider needs no key".to_string(),
+        KeyResolution::Missing => {
+            "the provider's API key environment variable is not set".to_string()
+        }
+        KeyResolution::CredentialAbsent => refusal_text(Refusal::CredentialAbsent),
+        KeyResolution::StoreUnavailable => refusal_text(Refusal::StoreUnavailable),
+        KeyResolution::StoreDenied => refusal_text(Refusal::StoreDenied),
+        KeyResolution::StoreCancelled => refusal_text(Refusal::StoreCancelled),
+        KeyResolution::StoreIntegrity => refusal_text(Refusal::StoreIntegrity),
+        KeyResolution::OriginMismatch => refusal_text(Refusal::OriginMismatch),
+        KeyResolution::InsecureDestination => {
+            refusal_text(Refusal::InsecureDestination)
+        }
+    }
+}
+
+fn install_store(ai_path: &Path) -> Result<Option<Store>, String> {
+    gev_ai::gevcard::installed_store(ai_path).map_err(|e| e.to_string())
+}
+
+/// Store `key` for `cfg`'s provider through the
+/// management layer's setup wrapper — the CLI form
+/// of the editor's shared `ai_store_key` step:
+/// envelope construction under the endpoint-origin
+/// binding, consent threading (Withheld first; only
+/// the terminal consent question's own `y` retries
+/// Approved), and the outcome classes reported as
+/// themselves. `Ok(())` means a store landed
+/// (complete, or partial-with-the-pointer-warning
+/// announced); `Err(exit)` means the flow refuses
+/// with that exit code and nothing further happens.
+fn store_key_with_consent(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    cfg: &AiConfig,
+    key: &str,
+) -> Result<(), i32> {
+    use gev_ai::gevcard::{PlaintextConsent, SetupOutcome, SetupRefusal};
+    if key.chars().any(|c| c.is_control()) {
+        prompt.note(
+            "gev: the key contains characters a credential cannot hold — nothing was stored.",
+        );
+        return Err(1);
+    }
+    let Some(origin) = gev_ai::client::endpoint_origin(&cfg.base_url) else {
+        prompt.note(&format!(
+            "gev: {}'s endpoint has no usable origin — the key cannot be bound to it, so nothing was stored.",
+            cfg.provider_name
+        ));
+        return Err(1);
+    };
+    let envelope = match gev_ai::client::CredentialEnvelope::new(origin.canonical(), key.to_string())
+    {
+        Ok(envelope) => envelope,
+        Err(e) => {
+            prompt.note(&format!("gev: the key cannot be stored: {e}"));
+            return Err(1);
+        }
+    };
+    let mut consent = PlaintextConsent::Withheld;
+    loop {
+        match gev_ai::manage::setup_credential(ai_path, consent, &cfg.credential, &envelope) {
+            Ok(SetupOutcome::Complete { report, .. }) => {
+                let backend = match report.backend {
+                    gev_ai::gevcard::StorageBackend::Keyring => "the keyring",
+                    gev_ai::gevcard::StorageBackend::File => {
+                        "the plaintext file backend (gevcard.toml)"
+                    }
+                };
+                prompt.note(&format!(
+                    "gev: key stored (credential {}, in {}).",
+                    cfg.credential, backend
+                ));
+                return Ok(());
+            }
+            Ok(SetupOutcome::Partial {
+                report,
+                pointer_failure,
+            }) => {
+                let backend = match report.backend {
+                    gev_ai::gevcard::StorageBackend::Keyring => "the keyring",
+                    gev_ai::gevcard::StorageBackend::File => {
+                        "the plaintext file backend (gevcard.toml)"
+                    }
+                };
+                prompt.note(&format!(
+                    "gev: the key was stored in {backend}, but the storage pointer could not be saved: {pointer_failure} — the credential may not be found until the [gevcard] policy in ai.toml is repaired."
+                ));
+                return Ok(());
+            }
+            Ok(SetupOutcome::Refused(SetupRefusal::PlaintextNotApproved)) => {
+                // The one refusal that is a question,
+                // not an answer: ask it, in the
+                // terminal, with the plaintext fact
+                // stated before the answer.
+                prompt.note(
+                    "gev: the credential would be stored in a PLAINTEXT file \
+                     (gevcard.toml, beside ai.toml), protected only by your \
+                     account's file permissions — no OS keyring storage \
+                     applies for this configuration.",
+                );
+                if prompt.confirm("Store the key in the plaintext file? [y/N] ") {
+                    consent = PlaintextConsent::Approved;
+                    continue;
+                }
+                prompt.note(
+                    "gev: consent declined — nothing was stored. The provider \
+                     stays configured but unauthenticated; run gev in a \
+                     terminal and approve, or add the key in gev-editor.",
+                );
+                return Err(1);
+            }
+            Ok(SetupOutcome::Refused(refusal)) => {
+                prompt.note(&format!("gev: the credential was not stored: {refusal}"));
+                return Err(1);
+            }
+            Err(failure) => {
+                prompt.note(&format!(
+                    "gev: the credential could not be saved: {failure}"
+                ));
+                return Err(1);
+            }
+        }
+    }
+}
+
+/// The provider-driven key prompt (A6g's rule, CLI
+/// form): a Stored provider whose credential is
+/// ABSENT prompts; the stored key then resolves or
+/// the flow refuses with the resolution's own
+/// class. Callers have already established the
+/// terminal is interactive.
+fn prompt_for_key(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    cfg: &AiConfig,
+) -> Result<(), i32> {
+    prompt.note(&format!(
+        "gev: {} needs an API key before it can answer.",
+        cfg.provider_name
+    ));
+    let Some(key) = prompt.secret("API key (input hidden): ") else {
+        prompt.note(
+            "gev: no key entered — the provider stays configured but unauthenticated.",
+        );
+        return Err(1);
+    };
+    if key.is_empty() {
+        prompt.note(
+            "gev: no key entered — the provider stays configured but unauthenticated.",
+        );
+        return Err(1);
+    }
+    store_key_with_consent(prompt, ai_path, cfg, &key)
+}
+
+/// First-run provider creation (no `ai.toml` yet):
+/// the default OpenRouter template, or a Custom
+/// provider with a user-supplied endpoint, added
+/// and selected through the management layer.
+/// Returns `Some(exit)` when the flow must stop.
+fn first_run(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+) -> Option<i32> {
+    prompt.note("gev: no provider is configured yet — let's set one up.");
+    let Some(choice) = prompt.line(
+        "Provider — press Enter for OpenRouter (the default), or type 'custom' for your own endpoint: ",
+    ) else {
+        prompt.note("gev: setup cancelled — nothing was created.");
+        return Some(1);
+    };
+    let choice = choice.trim().to_string();
+    if choice.is_empty() {
+        gev_ai::client::ensure_template_at(ai_path);
+        prompt.note(&format!(
+            "gev: created the default AI configuration ({} — provider: OpenRouter, stored key).",
+            ai_path.display()
+        ));
+        return None;
+    }
+    if !choice.eq_ignore_ascii_case("custom") {
+        prompt.note(
+            "gev: answer 'custom' or press Enter for the default provider — nothing was created.",
+        );
+        return Some(1);
+    }
+    let Some(name) = prompt
+        .line("Provider name: ")
+        .map(|s| s.trim().to_string())
+    else {
+        prompt.note("gev: setup cancelled — nothing was created.");
+        return Some(1);
+    };
+    if name.is_empty() {
+        prompt.note("gev: a provider name is required — nothing was created.");
+        return Some(1);
+    }
+    let Some(base_url) = prompt
+        .line("Base URL (e.g. https://example.com/v1): ")
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+    else {
+        prompt.note("gev: setup cancelled — nothing was created.");
+        return Some(1);
+    };
+    if base_url.is_empty() {
+        prompt.note("gev: a base URL is required — nothing was created.");
+        return Some(1);
+    }
+    let Some(state_path) = state_path else {
+        prompt.note(
+            "gev: no state file location could be resolved, so the provider cannot be saved.",
+        );
+        return Some(1);
+    };
+    // The template lands first (the default
+    // provider and the [gevcard] policy home), then
+    // the custom provider joins it through the
+    // management layer and is selected by the add
+    // itself — the editor's add semantics exactly.
+    gev_ai::client::ensure_template_at(ai_path);
+    let credential = gev_ai::manage::generate_credential_id(ai_path, state_path, &name);
+    let provider = gev_ai::client::Provider {
+        name: name.clone(),
+        base_url,
+        model: String::new(),
+        api_key_env: String::new(),
+        auth: gev_ai::client::AuthMethod::Stored,
+        credential,
+    };
+    let outcome = gev_ai::manage::add_provider(ai_path, state_path, &provider);
+    use gev_ai::manage::{AddDefinition, SelectionHalf};
+    match &outcome.definition {
+        AddDefinition::Appended { .. }
+        | AddDefinition::StoredInState { .. }
+        | AddDefinition::AlreadyCommitted => {}
+        AddDefinition::Rejected(failure) => {
+            prompt.note(&format!(
+                "gev: the provider was not added: {failure:?} — nothing was created."
+            ));
+            return Some(1);
+        }
+        AddDefinition::Failed(failure) => {
+            prompt.note(&format!(
+                "gev: the provider could not be added: {failure} — nothing was created."
+            ));
+            return Some(1);
+        }
+    }
+    if !matches!(outcome.selection, SelectionHalf::Landed { .. }) {
+        prompt.note(
+            "gev: the provider was added but could not be selected; select it in gev-editor, then ask again.",
+        );
+        return Some(1);
+    }
+    prompt.note(&format!("gev: provider {name} added and selected."));
+    None
+}
+
+/// The model step: a resolved provider with no
+/// model yet gets one before the question proceeds
+/// — automatic discovery first (the A6g rule), an
+/// interactive pick from what discovery returns,
+/// and manual entry as the fallback when discovery
+/// fails or returns nothing. The pick persists
+/// through the shared AI state transaction, so the
+/// editor sees the same remembered model.
+fn ensure_model(
+    prompt: &mut dyn Prompt,
+    state_path: Option<&Path>,
+    cfg: &mut AiConfig,
+    store: Option<&Store>,
+) -> Result<(), i32> {
+    let key = gev_ai::client::resolve_key_live(cfg, store_ref(store)).into_key();
+    prompt.note(&format!(
+        "gev: provider {} has no model yet — fetching its model list…",
+        cfg.provider_name
+    ));
+    let discovered = if cfg.auth == gev_ai::client::AuthMethod::Stored {
+        gev_ai::client::list_models_stored(&cfg.base_url, key.as_deref())
+    } else {
+        gev_ai::client::list_models(&cfg.base_url, key.as_deref())
+    };
+    let model = match discovered {
+        Ok(models) if !models.is_empty() => {
+            if !prompt.interactive() {
+                prompt.note(&format!(
+                    "gev: {} — pick one in gev-editor, or run gev in a terminal to choose.",
+                    refusal_text(Refusal::NoModel)
+                ));
+                return Err(1);
+            }
+            for (i, m) in models.iter().enumerate() {
+                prompt.note(&format!("  {}  {}", i + 1, m.id));
+            }
+            let pick = prompt.line(&format!(
+                "pick a model [1-{}, or Enter to skip]: ",
+                models.len()
+            ));
+            match pick {
+                Some(text) if !text.trim().is_empty() => {
+                    match text.trim().parse::<usize>() {
+                        Ok(n) if (1..=models.len()).contains(&n) => {
+                            models[n - 1].id.clone()
+                        }
+                        _ => {
+                            prompt.note(
+                                "gev: that is not one of the listed models — no model was chosen.",
+                            );
+                            return Err(1);
+                        }
+                    }
+                }
+                _ => {
+                    prompt.note(&format!(
+                        "gev: {} — pick one in gev-editor, then ask again.",
+                        refusal_text(Refusal::NoModel)
+                    ));
+                    return Err(1);
+                }
+            }
+        }
+        Ok(_) => {
+            prompt.note("gev: model discovery returned no models — type a model name instead.");
+            match manual_model(prompt, cfg) {
+                Some(model) => model,
+                None => return Err(1),
+            }
+        }
+        Err(e) => {
+            prompt.note(&format!(
+                "gev: model discovery failed ({e}) — type a model name instead."
+            ));
+            match manual_model(prompt, cfg) {
+                Some(model) => model,
+                None => return Err(1),
+            }
+        }
+    };
+    let Some(state_path) = state_path else {
+        prompt.note(
+            "gev: no state file location could be resolved, so the model choice cannot be saved.",
+        );
+        return Err(1);
+    };
+    let ops = [gev_ai::aistate::AiStateOp::SetAiModel {
+        provider: cfg.provider_name.clone(),
+        model: model.clone(),
+    }];
+    if let Err(e) = gev_ai::aistate::transact_state(
+        state_path,
+        &gev_ai::persist::TransactOpts::default(),
+        &ops,
+    ) {
+        prompt.note(&format!("gev: the model choice could not be saved: {e}"));
+        return Err(1);
+    }
+    prompt.note(&format!(
+        "gev: model {model} remembered for {}.",
+        cfg.provider_name
+    ));
+    cfg.model = model;
+    Ok(())
+}
+
+fn manual_model(prompt: &mut dyn Prompt, cfg: &AiConfig) -> Option<String> {
+    if !prompt.interactive() {
+        prompt.note(&format!(
+            "gev: {} — pick one in gev-editor, or run gev in a terminal to enter one.",
+            refusal_text(Refusal::NoModel)
+        ));
+        return None;
+    }
+    let entered = prompt.line("type a model name: ")?;
+    let entered = entered.trim().to_string();
+    if entered.is_empty() {
+        prompt.note(&format!(
+            "gev: {} — no model name was entered.",
+            refusal_text(Refusal::NoModel)
+        ));
+        return None;
+    }
+    let _ = cfg;
+    Some(entered)
+}
+
+/// Everything before the turn: configuration,
+/// first-run setup when needed, the checked slice
+/// load, resolution, the provider-driven key gate
+/// and the model step. On success the resolved
+/// config and the installed store are ready for
+/// the session; on failure the exit code is
+/// returned and every refusal has been announced.
+fn prepare(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+) -> Result<(AiConfig, Option<Store>), i32> {
+    if !ai_path.exists() {
+        if !prompt.interactive() {
+            eprintln!(
+                "gev: no provider is configured yet (no ai.toml at {}). \
+                 First-run setup needs a terminal — run gev in a terminal \
+                 once, or configure a provider in gev-editor.",
+                ai_path.display()
+            );
+            return Err(1);
+        }
+        if let Some(code) = first_run(prompt, ai_path, state_path) {
+            return Err(code);
+        }
+    }
+    let slice = match state_path {
+        Some(path) => match gev_ai::aistate::load_from_path_checked(path) {
             Ok(slice) => slice,
             Err(reason) => {
                 eprintln!(
@@ -349,14 +907,14 @@ fn ask(question: &str) -> i32 {
                      Fix or remove the file, or open gev-editor.",
                     path.display()
                 );
-                return 1;
+                return Err(1);
             }
         },
         None => gev_ai::aistate::AiSlice::default(),
     };
 
-    let providers = AiProviders::load_from(&ai_path);
-    let cfg: AiConfig = providers.resolve_for_use(&slice);
+    let providers = AiProviders::load_from(ai_path);
+    let mut cfg: AiConfig = providers.resolve_for_use(&slice);
 
     if let Some(block) = &cfg.selection_block {
         eprintln!(
@@ -364,28 +922,156 @@ fn ask(question: &str) -> i32 {
              sent. Repair the provider or select another in gev-editor.",
             block.provider_name, block.reason
         );
-        return 1;
+        return Err(1);
     }
 
     // The installed credential store, when the
     // persisted gevcard policy selects one. A
     // policy that cannot be loaded is a named
     // failure, never a silent keyless send.
-    let store = match gev_ai::gevcard::installed_store(&ai_path) {
+    let mut store = match install_store(ai_path) {
         Ok(store) => store,
         Err(e) => {
             eprintln!("gev: the credential store policy could not be loaded: {e}");
-            return 1;
+            return Err(1);
         }
     };
 
+    // The provider-driven key gate: only a genuinely
+    // ABSENT stored credential prompts (the A6g
+    // rule). Every other resolution class reports
+    // as itself and never re-prompts.
+    let resolution =
+        gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+    use gev_ai::client::KeyResolution;
+    // Absence, in the editor's exact sense (A6g
+    // follow-up 2): the store holds no such
+    // credential (CredentialAbsent), OR no backend
+    // has been chosen yet — `installed_store` is
+    // Ok(None) under `storage = "auto"` with no
+    // persisted pointer, resolution reports
+    // StoreUnavailable, and nothing has ever been
+    // stored, so the truthful class is absence and
+    // the provider-driven prompt applies. A
+    // StoreUnavailable WITH a store installed (or
+    // an uninstallable policy) keeps its own class
+    // and never prompts.
+    let absent = resolution == KeyResolution::CredentialAbsent
+        || (resolution == KeyResolution::StoreUnavailable
+            && cfg.auth == gev_ai::client::AuthMethod::Stored
+            && store.is_none());
+    match resolution {
+        KeyResolution::Key(_) | KeyResolution::NoKey => {}
+        _ if absent => {
+            if !prompt.interactive() {
+                eprintln!(
+                    "gev: {}. Setup needs a terminal — run gev in a \
+                     terminal once to be prompted for the key, or add it \
+                     in gev-editor. Nothing was sent.",
+                    refusal_text(Refusal::CredentialAbsent)
+                );
+                return Err(1);
+            }
+            prompt_for_key(prompt, ai_path, &cfg)?;
+            // Re-resolve against a freshly installed
+            // store: the setup may have persisted the
+            // backend pointer the first install read
+            // before it existed.
+            store = match install_store(ai_path) {
+                Ok(store) => store,
+                Err(e) => {
+                    eprintln!(
+                        "gev: the credential store policy could not be loaded: {e}"
+                    );
+                    return Err(1);
+                }
+            };
+            let again =
+                gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+            match again {
+                KeyResolution::Key(_) | KeyResolution::NoKey => {}
+                other => {
+                    eprintln!("gev: {}", key_resolution_text(other));
+                    return Err(1);
+                }
+            }
+        }
+        KeyResolution::Missing => {
+            eprintln!(
+                "gev: {} Set {} in your shell, or switch {} to a stored key \
+                 in gev-editor (open the provider's edit form and cycle Auth \
+                 to stored) — gev never converts an env provider on its own.",
+                refusal_text(Refusal::NoKey),
+                cfg.api_key_env,
+                cfg.provider_name
+            );
+            return Err(1);
+        }
+        other => {
+            eprintln!("gev: {}", key_resolution_text(other));
+            return Err(1);
+        }
+    }
+
+    if cfg.model.trim().is_empty() {
+        ensure_model(prompt, state_path, &mut cfg, store.as_ref())?;
+    }
+
+    Ok((cfg, store))
+}
+
+fn ask(question: &str) -> i32 {
+    let mut prompt = TerminalPrompt::new();
+    ask_with_prompt(question, &mut prompt)
+}
+
+fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt) -> i32 {
+    let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
+        eprintln!(
+            "gev: no configuration directory could be resolved (no home \
+             directory), so no provider configuration can be loaded"
+        );
+        return 1;
+    };
+    let state_path: Option<PathBuf> =
+        gev_ai::paths::config_file_path_with(&env_get, "state.toml");
+    let (cfg, store) = match prepare(prompt, &ai_path, state_path.as_deref()) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    match run_turn(question, &cfg, store) {
+        Ok(answer) => {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = lock.write_all(answer.as_bytes());
+            if !answer.ends_with('\n') {
+                let _ = lock.write_all(b"\n");
+            }
+            let _ = lock.flush();
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+/// Drive one turn over an empty document and
+/// return the committed Final answer (the only
+/// text that may reach stdout). Refusals and
+/// turn failures announce themselves on stderr
+/// and come back as the exit code.
+fn run_turn(
+    question: &str,
+    cfg: &AiConfig,
+    store: Option<Store>,
+) -> Result<String, i32> {
     eprintln!(
         "gev: asking {} ({})…",
         cfg.provider_name, cfg.model
     );
-
     let mut session = Session::new();
-    session.set_config(cfg.clone());
+    session.set_config((*cfg).clone());
+    let cfg = cfg.clone();
     if let Some(store) = store {
         session.attach_store(store);
     }
@@ -417,11 +1103,11 @@ fn ask(question: &str) -> i32 {
         SendOutcome::Dispatched => {}
         SendOutcome::Refused(refusal) => {
             eprintln!("gev: {}", refusal_text(refusal));
-            return 1;
+            return Err(1);
         }
         SendOutcome::CapWarning { .. } => {
             eprintln!("gev: the request is over the soft cap and was not sent");
-            return 1;
+            return Err(1);
         }
     }
 
@@ -456,22 +1142,13 @@ fn ask(question: &str) -> i32 {
         }
         if Instant::now() >= deadline {
             eprintln!("gev: the provider did not answer in time");
-            return 1;
+            return Err(1);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 
     match committed {
-        Some(answer) => {
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            let _ = lock.write_all(answer.as_bytes());
-            if !answer.ends_with('\n') {
-                let _ = lock.write_all(b"\n");
-            }
-            let _ = lock.flush();
-            0
-        }
+        Some(answer) => Ok(answer),
         None => {
             for notice in &notices {
                 eprintln!("gev: {notice}");
@@ -479,7 +1156,7 @@ fn ask(question: &str) -> i32 {
             if notices.is_empty() {
                 eprintln!("gev: the turn ended without an answer");
             }
-            1
+            Err(1)
         }
     }
 }
@@ -584,4 +1261,512 @@ mod tests {
         assert_eq!(run(&tokens(&["--help"])), 0);
         assert_eq!(run(&tokens(&["--version"])), 0);
     }
+    // ---- A8b setup-flow tests ---------------------
+    //
+    // The flow driven end-to-end in-process: a
+    // scripted Prompt (the same seam the terminal
+    // implementation uses), a temp config home, and
+    // a local stub provider under the standing
+    // BLOCKING-socket discipline (blocking listener,
+    // blocking reads, dropped connections counted —
+    // A7B-WINDOWS-FAILURE-RECORD.md). No real TTY,
+    // no real network, no mocking framework.
+
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const FLOW_SECRET: &str = "<redacted>";
+    const FLOW_REPLY: &str = "Alpha answers from the setup flow.";
+
+    #[derive(Default)]
+    struct ScriptedPrompt {
+        interactive: bool,
+        lines: VecDeque<Option<String>>,
+        secrets: VecDeque<Option<String>>,
+        confirms: VecDeque<bool>,
+        notes: Vec<String>,
+    }
+
+    impl ScriptedPrompt {
+        fn new() -> ScriptedPrompt {
+            ScriptedPrompt {
+                interactive: true,
+                ..Default::default()
+            }
+        }
+        fn with_line(mut self, line: &str) -> ScriptedPrompt {
+            self.lines.push_back(Some(line.to_string()));
+            self
+        }
+        fn with_secret(mut self, secret: &str) -> ScriptedPrompt {
+            self.secrets.push_back(Some(secret.to_string()));
+            self
+        }
+        fn with_confirm(mut self, yes: bool) -> ScriptedPrompt {
+            self.confirms.push_back(yes);
+            self
+        }
+        fn notes_text(&self) -> String {
+            self.notes.join("\n")
+        }
+    }
+
+    impl Prompt for ScriptedPrompt {
+        fn interactive(&self) -> bool {
+            self.interactive
+        }
+        fn note(&mut self, text: &str) {
+            self.notes.push(text.to_string());
+        }
+        fn line(&mut self, _label: &str) -> Option<String> {
+            self.lines.pop_front().flatten()
+        }
+        fn secret(&mut self, _label: &str) -> Option<String> {
+            self.secrets.pop_front().flatten()
+        }
+        fn confirm(&mut self, _label: &str) -> bool {
+            self.confirms.pop_front().unwrap_or(false)
+        }
+    }
+
+    struct FlowHome {
+        root: PathBuf,
+    }
+
+    impl FlowHome {
+        fn new(tag: &str) -> FlowHome {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "gev-a8b-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            let cfg = root.join(".config").join("gev");
+            std::fs::create_dir_all(&cfg).unwrap();
+            gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg)
+                .unwrap();
+            FlowHome { root }
+        }
+        fn ai(&self) -> PathBuf {
+            self.root.join(".config").join("gev").join("ai.toml")
+        }
+        fn state(&self) -> PathBuf {
+            self.root.join(".config").join("gev").join("state.toml")
+        }
+        fn gevcard(&self) -> PathBuf {
+            self.root.join(".config").join("gev").join("gevcard.toml")
+        }
+    }
+
+    impl Drop for FlowHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    struct FlowStub {
+        base_url: String,
+        addr: std::net::SocketAddr,
+        heads: Arc<Mutex<Vec<String>>>,
+        dropped: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    fn flow_json_escape(text: &str) -> String {
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    fn flow_find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    fn flow_serve(
+        stream: &mut std::net::TcpStream,
+        models_ok: bool,
+        heads: &Mutex<Vec<String>>,
+    ) -> bool {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut body_at = None;
+        while body_at.is_none() {
+            match stream.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = flow_find(&buf, b"\r\n\r\n") {
+                        body_at = Some(pos + 4);
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        let body_at = body_at.unwrap();
+        let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < body_at + len {
+            match stream.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return false,
+            }
+        }
+        heads.lock().unwrap_or_else(|e| e.into_inner()).push(head.clone());
+        let response = if head.contains(" /models") || head.contains("/models ") {
+            if models_ok {
+                let body = "{\"data\":[{\"id\":\"stub/alpha-1\"},{\"id\":\"stub/beta-2\"}]}";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                let body = "{\"error\":\"no models here\"}";
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            }
+        } else {
+            let body = format!(
+                "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\n",
+                flow_json_escape(FLOW_REPLY)
+            ) + "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 42, \"completion_tokens\": 6}}\n\ndata: [DONE]\n\n";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    }
+
+    fn start_flow_stub(models_ok: bool) -> FlowStub {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, d, s) = (heads.clone(), dropped.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                if s.load(Ordering::SeqCst) {
+                    break;
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                if !flow_serve(&mut stream, models_ok, &h) {
+                    d.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        FlowStub {
+            base_url: format!("http://{addr}/v1"),
+            addr,
+            heads,
+            dropped,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    impl FlowStub {
+        fn heads(&self) -> Vec<String> {
+            self.heads.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+        fn chat_heads(&self) -> Vec<String> {
+            self.heads()
+                .into_iter()
+                .filter(|h| h.contains("/chat/completions"))
+                .collect()
+        }
+        fn dropped(&self) -> usize {
+            self.dropped.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for FlowStub {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Drive prepare + the turn exactly as the ask
+    /// route does, returning the exit code and the
+    /// committed answer (stdout's content, captured
+    /// instead of printed).
+    fn flow_ask(
+        prompt: &mut ScriptedPrompt,
+        home: &FlowHome,
+        question: &str,
+    ) -> (i32, Option<String>) {
+        match prepare(prompt, &home.ai(), Some(&home.state())) {
+            Ok((cfg, store)) => match run_turn(question, &cfg, store) {
+                Ok(answer) => (0, Some(answer)),
+                Err(code) => (code, None),
+            },
+            Err(code) => (code, None),
+        }
+    }
+
+    /// A home with one Stored provider at the stub,
+    /// staged through the management layer (the
+    /// editor's own operations), with the given
+    /// [gevcard] policy line and NO credential yet.
+    fn flow_provider_home(tag: &str, stub: &FlowStub, policy: &str) -> (FlowHome, String) {
+        let home = FlowHome::new(tag);
+        std::fs::write(home.ai(), format!("[gevcard]\nstorage = \"{policy}\"\n")).unwrap();
+        let (ai, state) = (home.ai(), home.state());
+        let id = gev_ai::manage::generate_credential_id(&ai, &state, "Flow Alpha");
+        let provider = gev_ai::client::Provider {
+            name: "Flow Alpha".to_string(),
+            base_url: stub.base_url.clone(),
+            model: "stub/alpha-1".to_string(),
+            api_key_env: String::new(),
+            auth: gev_ai::client::AuthMethod::Stored,
+            credential: id.clone(),
+        };
+        let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+        assert!(matches!(
+            outcome.definition,
+            gev_ai::manage::AddDefinition::Appended { .. }
+                | gev_ai::manage::AddDefinition::StoredInState { .. }
+        ));
+        (home, id)
+    }
+
+    #[test]
+    fn a8b_first_run_custom_provider_completes_and_answers() {
+        let stub = start_flow_stub(true);
+        let home = FlowHome::new("firstrun-custom");
+        // Enter is not the choice here: custom, then
+        // name, then the stub's base URL; the key;
+        // (consent only if the file backend is what
+        // auto resolves to — scripted yes either
+        // way); then the discovery pick.
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("custom")
+            .with_line("Stub Custom")
+            .with_line(&stub.base_url)
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true)
+            .with_line("2");
+        let (code, answer) = flow_ask(&mut prompt, &home, "What does the stub do?");
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        // The provider landed in ai.toml, selected,
+        // with a generated credential id…
+        let providers = AiProviders::load_from(&home.ai());
+        assert!(providers.list.iter().any(|p| p.name == "Stub Custom"));
+        // …the model pick persisted through the
+        // shared state transaction…
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.model_for("Stub Custom"), Some("stub/beta-2"));
+        // …discovery and the chat both carried the
+        // stored key…
+        let heads = stub.heads();
+        assert!(heads.iter().any(|h| h.contains("/models")), "discovery ran: {heads:?}");
+        let chat = stub.chat_heads();
+        assert_eq!(chat.len(), 1);
+        assert!(
+            chat[0].to_ascii_lowercase().contains(&format!("bearer {FLOW_SECRET}")),
+            "the chat carried the stored key"
+        );
+        assert_eq!(stub.dropped(), 0);
+        // …and the key itself never appears in the
+        // dialogue's notes.
+        assert!(!prompt.notes_text().contains(FLOW_SECRET));
+    }
+
+    #[test]
+    fn a8b_first_run_default_provider_prepares_without_network() {
+        // The default path creates the template and
+        // stores the key; prepare() must reach a
+        // ready config whose credential resolves
+        // through gev-ai's own surface (the editor's
+        // resolution) — the send itself would go to
+        // the real OpenRouter endpoint, so the test
+        // stops at prepare, by design.
+        let home = FlowHome::new("firstrun-default");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("")
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true);
+        let (cfg, store) = prepare(&mut prompt, &home.ai(), Some(&home.state()))
+            .expect("the default first run prepares");
+        assert_eq!(cfg.provider_name, "OpenRouter");
+        assert_eq!(cfg.credential, "openrouter-main");
+        assert!(home.ai().exists(), "the template was created");
+        let resolution =
+            gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+        assert!(
+            matches!(resolution, gev_ai::client::KeyResolution::Key(_)),
+            "the stored key resolves through the engine surface: {resolution:?}"
+        );
+    }
+
+    #[test]
+    fn a8b_consent_withheld_stores_nothing() {
+        let stub = start_flow_stub(true);
+        let (home, _id) = flow_provider_home("consent-no", &stub, "file");
+        let mut prompt = ScriptedPrompt::new()
+            .with_secret(FLOW_SECRET)
+            .with_confirm(false);
+        let (code, answer) = flow_ask(&mut prompt, &home, "hello?");
+        assert_eq!(code, 1);
+        assert_eq!(answer, None);
+        assert!(
+            prompt.notes_text().contains("consent declined"),
+            "the refusal is the consent class: {}",
+            prompt.notes_text()
+        );
+        assert!(!home.gevcard().exists(), "nothing was stored anywhere");
+        assert!(stub.heads().is_empty(), "no request was made");
+    }
+
+    #[test]
+    fn a8b_consent_approved_stores_and_answers() {
+        let stub = start_flow_stub(true);
+        let (home, id) = flow_provider_home("consent-yes", &stub, "file");
+        let mut prompt = ScriptedPrompt::new()
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true);
+        let (code, answer) = flow_ask(&mut prompt, &home, "hello?");
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        let stored = std::fs::read_to_string(home.gevcard()).unwrap();
+        assert!(stored.contains(&id), "the credential landed under its id");
+        let chat = stub.chat_heads();
+        assert_eq!(chat.len(), 1);
+        assert!(chat[0].to_ascii_lowercase().contains(&format!("bearer {FLOW_SECRET}")));
+    }
+
+    #[test]
+    fn a8b_discovery_failure_falls_back_to_manual_model_entry() {
+        let stub = start_flow_stub(false);
+        let home = FlowHome::new("manual-model");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("custom")
+            .with_line("Stub Manual")
+            .with_line(&stub.base_url)
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true)
+            .with_line("stub/manual-1");
+        let (code, answer) = flow_ask(&mut prompt, &home, "hello?");
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        assert!(
+            prompt.notes_text().contains("model discovery failed"),
+            "the failure was announced before the fallback: {}",
+            prompt.notes_text()
+        );
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.model_for("Stub Manual"), Some("stub/manual-1"));
+    }
+
+    #[test]
+    fn a8b_missing_credential_prompts_on_a_later_run() {
+        let stub = start_flow_stub(true);
+        let (home, _id) = flow_provider_home("later-run", &stub, "auto");
+        let mut prompt = ScriptedPrompt::new()
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true);
+        let (code, answer) = flow_ask(&mut prompt, &home, "hello again?");
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        assert!(
+            prompt.notes_text().contains("needs an API key"),
+            "the prompt was provider-driven: {}",
+            prompt.notes_text()
+        );
+        // And a second run needs no prompt at all:
+        // the credential now resolves on its own.
+        let mut quiet = ScriptedPrompt::new();
+        let (code, answer) = flow_ask(&mut quiet, &home, "and again?");
+        assert_eq!(code, 0, "notes: {}", quiet.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+    }
+
+    #[test]
+    fn a8b_non_interactive_setup_is_refused_without_requests() {
+        // Clean home, no terminal: first-run cannot
+        // run, nothing is created, nothing is sent.
+        let home = FlowHome::new("nontty-clean");
+        let mut prompt = ScriptedPrompt::default();
+        prompt.interactive = false;
+        let result = prepare(&mut prompt, &home.ai(), Some(&home.state()));
+        assert!(result.is_err(), "setup refuses without a terminal");
+        assert!(!home.ai().exists(), "no template was created");
+
+        // Configured provider, missing credential,
+        // no terminal: the prompt cannot run either.
+        let stub = start_flow_stub(true);
+        let (home, _id) = flow_provider_home("nontty-absent", &stub, "auto");
+        let mut prompt = ScriptedPrompt::default();
+        prompt.interactive = false;
+        let (code, answer) = flow_ask(&mut prompt, &home, "hello?");
+        assert_eq!(code, 1);
+        assert_eq!(answer, None);
+        assert!(stub.heads().is_empty(), "zero requests without a terminal");
+    }
+
+    #[test]
+    fn a8b_cli_setup_is_usable_by_the_editor_surface() {
+        // Interoperability, CLI → editor direction:
+        // a provider + credential set up through the
+        // CLI flow in a temp home is then resolved
+        // and ANSWERED through the editor-side
+        // surface (the A6h host shape: fresh checked
+        // load → resolve_for_use → Session) with no
+        // translation and no further setup.
+        let stub = start_flow_stub(true);
+        let home = FlowHome::new("interop-out");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("custom")
+            .with_line("Stub Interop")
+            .with_line(&stub.base_url)
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true)
+            .with_line("1");
+        let (code, _) = flow_ask(&mut prompt, &home, "first question");
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+
+        let slice = gev_ai::aistate::load_from_path_checked(&home.state()).unwrap();
+        let providers = AiProviders::load_from(&home.ai());
+        let cfg = providers.resolve_for_use(&slice);
+        assert_eq!(cfg.provider_name, "Stub Interop");
+        let store = gev_ai::gevcard::installed_store(&home.ai())
+            .unwrap()
+            .expect("a store is installed for the CLI-stored credential");
+        let (code, answer) = match run_turn("second question", &cfg, Some(store)) {
+            Ok(answer) => (0, Some(answer)),
+            Err(code) => (code, None),
+        };
+        assert_eq!(code, 0);
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        assert_eq!(stub.chat_heads().len(), 2, "both hosts sent through the one store");
+    }
+
 }

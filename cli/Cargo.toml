@@ -18,6 +18,17 @@ path = "src/main.rs"
 # syntect — the boundary is the manifest, checked
 # in CI over the resolved closure.
 gev-ai = { path = "../ai" }
+# Masked key entry ONLY (A8b, plan B3 — the
+# dependency decision deferred from A8a.1 and
+# exercised here): std has no terminal echo
+# control on either platform, so the secret
+# prompt's raw-mode guard is crossterm, at the
+# editor's existing pin (=0.29.0, the version the
+# tui package already builds against). No other
+# crossterm use: no event loop, no rendering —
+# the prompt arms raw mode, reads key events
+# until Enter/Esc, and restores the terminal.
+crossterm = "=0.29.0"
 
 [dev-dependencies]
 # Test builds only: the same gev-ai dependency with
