@@ -455,6 +455,14 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
                 crate::textsel::selection_text(frame.buffer_mut(), &sel, rect);
             crate::textsel::paint_selection(frame.buffer_mut(), &sel, rect);
         }
+    } else if let Some(sel) = model.section_text_selection(first, content_rect) {
+        // A title click's section selection: the same
+        // extraction and paint, over the section's
+        // visible span synthesised at draw time (see
+        // `section_text_selection`).
+        model.selection_text =
+            crate::textsel::selection_text(frame.buffer_mut(), &sel, content_rect);
+        crate::textsel::paint_selection(frame.buffer_mut(), &sel, content_rect);
     }
 }
 

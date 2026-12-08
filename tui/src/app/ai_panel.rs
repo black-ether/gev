@@ -796,10 +796,14 @@ impl Model {
         // the file's list through the engine's merge
         // (the file wins name clashes).
         let (selected, auth_errors, requested) = self.ai_reresolve();
-        // The selection snapshot, taken once at the
+        // The selection snapshot, taken at the
         // open: it is both a fresh conversation's
-        // target and the yardstick a selection-
-        // triggered reopen is measured against.
+        // initial target and the yardstick a
+        // selection-triggered reopen is measured
+        // against. (While the panel stays open with
+        // no turn sent, outline gestures keep the
+        // target following the selection — see
+        // `ai_follow_selection`.)
         let sel_snapshot = self.selection_target();
         if let Some((new_target, _)) = &sel_snapshot {
             // A selection-triggered open against an
@@ -828,9 +832,11 @@ impl Model {
         if self.ai.session.history_is_empty() {
             // An active outline selection is the ask
             // target when there is one (snapshotted
-            // here, at the open: later selection changes
-            // never reach into the conversation); else
-            // the cursor's section or gap block.
+            // here, at the open; until the first send
+            // the follow keeps it tracking the live
+            // selection, and once a conversation has
+            // started its target no longer moves);
+            // else the cursor's section or gap block.
             let (target, path) =
                 sel_snapshot.unwrap_or_else(|| self.ai_target());
             self.ai.target = Some(target);
@@ -1671,7 +1677,7 @@ impl Model {
         best
     }
 
-    /// The ask target for the active outline text
+    /// The ask target for the active outline
     /// selection, when there is one: the selection
     /// snapshotted as source ranges (see
     /// `selection_ranges`), with the containing
@@ -1679,12 +1685,31 @@ impl Model {
     /// as its outline marker and its `(in …)` name.
     /// `None` when no outline selection is active or it
     /// covers no source lines.
+    ///
+    /// Two selection sources feed this one path, and
+    /// every consumer (the panel open, the follow, the
+    /// send) reads targets from here alone: a
+    /// rendered-text selection contributes its covered
+    /// rows' ranges, and a title click's section
+    /// selection contributes its section's full range
+    /// — exactly the target dragging over the folded
+    /// header produces, built by the same code below.
     pub(super) fn selection_target(&self) -> Option<(ai::Target, Option<Path>)> {
-        let sel = self.selection?;
-        if sel.region != crate::textsel::SelRegion::Outline {
-            return None;
-        }
-        let ranges = self.selection_ranges(&sel);
+        let ranges = match &self.selection {
+            Some(sel) => {
+                if sel.region != crate::textsel::SelRegion::Outline {
+                    return None;
+                }
+                self.selection_ranges(sel)
+            }
+            None => match &self.selection_section {
+                Some(head) => {
+                    let s = section_at(self.active_sections(), head)?;
+                    vec![(s.start_line, s.end_line.max(s.start_line))]
+                }
+                None => return None,
+            },
+        };
         if ranges.is_empty() {
             return None;
         }
@@ -2256,6 +2281,61 @@ impl Model {
                     ranges: Vec::new(),
                     breadcrumb: String::new(),
                 },
+            }
+        }
+    }
+
+    /// Retarget the open panel onto the CURRENT
+    /// outline selection (panel-selection fix). The
+    /// open snapshots a target (see `open_ai_panel`),
+    /// and from then until the first turn is
+    /// dispatched this is what keeps the snapshot
+    /// honest: when the user changes the selection in
+    /// the outline, the panel's target — the one the
+    /// preview line renders and the next send
+    /// assembles — follows it; when a gesture clears
+    /// the selection, a selection target falls back
+    /// to the cursor's section or gap (a cursor
+    /// target is left alone). The target shown is
+    /// the target sent: the preview and
+    /// `ai_pending_messages` both read `ai.target`,
+    /// and sends take it as it stands when Enter is
+    /// pressed.
+    ///
+    /// The guards are the semantics: no follow while
+    /// a send is streaming (an in-flight turn keeps
+    /// the target it was dispatched with), and no
+    /// follow once the history is non-empty (a
+    /// dispatched turn puts its question in the
+    /// history at dispatch, so a started conversation
+    /// owns its target — a different selection
+    /// restarts it at the next open, as before).
+    ///
+    /// Called ONLY from the outline mouse gestures
+    /// (drag growth/finalisation and the release that
+    /// settles a click, in `mouse.rs`). Panel-side
+    /// gestures, wheel scrolls and typing never call
+    /// it: they leave the target untouched, exactly
+    /// as the open-time snapshot behaved before this
+    /// follow existed.
+    pub(super) fn ai_follow_selection(&mut self) {
+        if !self.ai.open || self.ai.streaming() {
+            return;
+        }
+        if !self.ai.session.history_is_empty() {
+            return;
+        }
+        match self.selection_target() {
+            Some((target, path)) => {
+                self.ai.target = Some(target);
+                self.ai.target_path = path;
+            }
+            None => {
+                if matches!(&self.ai.target, Some(t) if t.selection) {
+                    let (target, path) = self.ai_target();
+                    self.ai.target = Some(target);
+                    self.ai.target_path = path;
+                }
             }
         }
     }

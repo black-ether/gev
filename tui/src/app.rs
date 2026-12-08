@@ -179,6 +179,20 @@ pub struct Model {
     /// in the AI panel, copied with Ctrl+C. Never set
     /// in edit mode (the buffer has its own selection).
     pub selection: Option<crate::textsel::TextSelection>,
+    /// The section a title-text click selected (see
+    /// `mouse::PendingPress`): the head path of the
+    /// section whose header text was clicked. A
+    /// selection in its own right — painted over the
+    /// section's visible span in the text selection's
+    /// REVERSED language, and read by
+    /// `selection_target` as the section's full
+    /// range — but row-addressed rather than
+    /// cell-addressed, so it names the section
+    /// however tall its rendered span is. Never set
+    /// alongside a text selection (every gesture
+    /// that creates one clears the other first), and
+    /// cleared wherever `clear_selection` clears.
+    pub selection_section: Option<Path>,
     /// The selection's text, re-extracted from the
     /// frame buffer at every draw while a selection
     /// exists — the buffer is the ground truth of what
@@ -407,6 +421,7 @@ impl Model {
             search: SearchState::default(),
             ai: ai_panel::AiPanel::default(),
             selection: None,
+            selection_section: None,
             selection_text: String::new(),
             press: None,
             read_only: false,
@@ -1343,14 +1358,20 @@ impl Model {
         // open, an outline selection is the marker of
         // what was sent, so panel keys leave it entirely
         // alone (Esc closes the panel, Ctrl+C is the
-        // panel's own business then).
-        if self.edit.is_none() && self.selection.is_some() {
-            let sel = self.selection.unwrap();
-            let ask_trigger = key.code == KeyCode::Char('a')
-                && !self.ai.open
-                && sel.region == crate::textsel::SelRegion::Outline;
-            let sent_marker =
-                self.ai.open && sel.region == crate::textsel::SelRegion::Outline;
+        // panel's own business then). A title click's
+        // section selection counts as an outline
+        // selection for every one of these rules.
+        if self.edit.is_none()
+            && (self.selection.is_some() || self.selection_section.is_some())
+        {
+            let outline_sel = self.selection_section.is_some()
+                || matches!(
+                    self.selection,
+                    Some(s) if s.region == crate::textsel::SelRegion::Outline
+                );
+            let ask_trigger =
+                key.code == KeyCode::Char('a') && !self.ai.open && outline_sel;
+            let sent_marker = self.ai.open && outline_sel;
             if !ask_trigger && !sent_marker {
                 if key.code == KeyCode::Esc {
                     self.clear_selection();

@@ -58,6 +58,16 @@ pub(super) struct PendingPress {
     /// The outline row index a release-click would act
     /// on (outline presses only).
     outline_idx: Option<usize>,
+    /// The press landed on a section header's TITLE
+    /// TEXT — past the gutter (the line-number column,
+    /// the fold marker and the `|`; see `press_begin`)
+    /// — rather than on the gutter itself. The two
+    /// zones are the row's two click actions: the
+    /// gutter is the fold control (its marker is the
+    /// fold glyph), the title text is the section's
+    /// name, and a click there selects the section.
+    /// Always false for non-section rows.
+    on_title_text: bool,
     /// The press is the second half of a double-click:
     /// its release must not re-act (the first click
     /// already did) — the old press-time suppression,
@@ -233,14 +243,76 @@ impl Model {
         self.rebuild();
     }
 
-    /// Forget any rendered-text selection (and the
-    /// text extracted for it). Clicking elsewhere,
-    /// scrolling, a keypress, or a mode/view switch all
-    /// land here — the selection is a transient
-    /// reading aid, not a state the viewer keeps.
+    /// Forget any selection — a rendered-text
+    /// selection and a title click's section
+    /// selection alike (and the text extracted for
+    /// it). Clicking elsewhere, scrolling, a
+    /// keypress, or a mode/view switch all land
+    /// here — the selection is a transient reading
+    /// aid, not a state the viewer keeps.
     pub(super) fn clear_selection(&mut self) {
         self.selection = None;
+        self.selection_section = None;
         self.selection_text.clear();
+    }
+
+    /// The section selection as a rendered-text
+    /// selection over the section's VISIBLE span —
+    /// its header row through the last rendered row
+    /// that belongs to it (its own body rows and
+    /// every descendant row, in row order) — for the
+    /// draw: painted and text-extracted by exactly
+    /// the machinery a drag selection uses, so the
+    /// highlight and the Ctrl+C copy are the same
+    /// REVERSED language. `first` is the first
+    /// rendered row index and `rect` the outline's
+    /// content rect; the span is clamped to the
+    /// viewport (a section taller than the screen
+    /// paints its visible part — its TARGET is the
+    /// full range regardless; see
+    /// `selection_target`). `None` when no section
+    /// is selected or its header is not on screen.
+    pub(super) fn section_text_selection(
+        &self,
+        first: usize,
+        rect: Rect,
+    ) -> Option<crate::textsel::TextSelection> {
+        let head = self.selection_section.as_ref()?;
+        let header = self.rows.iter().position(|r| {
+            matches!(&r.kind, RowKind::Section { head: h, .. } if h == head)
+        })?;
+        if header < first || rect.width == 0 || rect.height == 0 {
+            return None;
+        }
+        let mut last = header;
+        for (i, row) in self.rows.iter().enumerate().skip(header + 1) {
+            let belongs = match &row.kind {
+                RowKind::Body { owner, .. } => {
+                    owner.len() >= head.len() && owner[..head.len()] == head[..]
+                }
+                RowKind::Section { head: h, .. } => {
+                    h.len() > head.len() && h[..head.len()] == head[..]
+                }
+                _ => false,
+            };
+            if !belongs {
+                break;
+            }
+            last = i;
+        }
+        let bottom = first + rect.height as usize;
+        if header >= bottom {
+            return None;
+        }
+        let last = last.min(bottom - 1);
+        Some(crate::textsel::TextSelection {
+            region: crate::textsel::SelRegion::Outline,
+            anchor: (rect.x, rect.y + (header - first) as u16),
+            end: (
+                rect.x + rect.width - 1,
+                rect.y + (last - first) as u16,
+            ),
+        })
     }
 
     /// The screen rect a selection region is clamped
@@ -310,6 +382,7 @@ impl Model {
                         column,
                         row,
                         outline_idx: None,
+                        on_title_text: false,
                         suppressed: false,
                         down_at: Instant::now(),
                     });
@@ -342,6 +415,20 @@ impl Model {
                 self.last_click = None;
             }
         }
+        // Which click zone of a section header the
+        // press landed in: the header text is
+        // `{number:>width} {marker} | {title…}`, so
+        // the gutter spans columns `0..=width + 3`
+        // (number, space, marker, space, `|`) and the
+        // title text begins after it. Only section
+        // rows have zones at all.
+        let on_title_text =
+            if matches!(self.rows[idx].kind, RowKind::Section { .. }) {
+                let width = model::gutter_width(self.lines.len(), 0);
+                (column - ox) as usize > width + 3
+            } else {
+                false
+            };
         // Row selection still lands on the press,
         // exactly as before; only the section toggle is
         // deferred to the release, so a drag can
@@ -352,6 +439,7 @@ impl Model {
             column,
             row,
             outline_idx: Some(idx),
+            on_title_text,
             suppressed,
             down_at: now,
         });
@@ -370,6 +458,12 @@ impl Model {
         let at = self.clamp_to_region(p.region, column, row);
         if let Some(sel) = &mut self.selection {
             sel.end = at;
+            if p.region == crate::textsel::SelRegion::Outline {
+                // The open panel's target follows the
+                // selection as it grows (see
+                // `ai_follow_selection`).
+                self.ai_follow_selection();
+            }
             return true;
         }
         if !crate::textsel::drag_crossed((p.column, p.row), at) {
@@ -380,6 +474,9 @@ impl Model {
             anchor: (p.column, p.row),
             end: at,
         });
+        if p.region == crate::textsel::SelRegion::Outline {
+            self.ai_follow_selection();
+        }
         true
     }
 
@@ -396,25 +493,54 @@ impl Model {
             if let Some(sel) = &mut self.selection {
                 sel.end = at;
             }
+            if p.region == crate::textsel::SelRegion::Outline {
+                self.ai_follow_selection();
+            }
             return true;
         }
         match p.region {
             crate::textsel::SelRegion::Outline => {
-                // While the AI panel is open it owns the
-                // clicks: an outline press there only
-                // ever served a possible drag.
-                if !self.ai.open && !p.suppressed {
-                    if let Some(idx) = p.outline_idx {
+                if let Some(idx) = p.outline_idx {
+                    if !self.ai.open && !p.suppressed {
                         self.last_click = Some((p.down_at, idx));
-                        if let Some(RowKind::Section { head, .. }) =
-                            self.rows.get(idx).map(|r| &r.kind)
-                        {
-                            let head = head.clone();
+                    }
+                    if let Some(RowKind::Section { head, .. }) =
+                        self.rows.get(idx).map(|r| &r.kind)
+                    {
+                        let head = head.clone();
+                        if p.on_title_text {
+                            // The title text is the
+                            // section's name: clicking
+                            // it SELECTS the section
+                            // (see `selection_section`)
+                            // — with the panel open or
+                            // closed, and never as a
+                            // fold toggle.
+                            self.selection_section = Some(head);
+                        } else if !self.ai.open && !p.suppressed {
+                            // The gutter — the fold
+                            // marker's zone — keeps the
+                            // click's original action,
+                            // the fold toggle. While
+                            // the AI panel is open it
+                            // owns the clicks: an
+                            // outline press there only
+                            // ever served a possible
+                            // drag (or, on the title
+                            // text, the selection
+                            // above).
                             self.toggle(&head);
                             self.ensure_selected_visible();
                         }
                     }
                 }
+                // The gesture has settled the outline
+                // selection — a drag finalised above, a
+                // title click's section selection, or a
+                // plain click that cleared it at the
+                // press: the open panel's target follows
+                // (see `ai_follow_selection`).
+                self.ai_follow_selection();
             }
             crate::textsel::SelRegion::Panel => {
                 self.panel_click_release(column, row)

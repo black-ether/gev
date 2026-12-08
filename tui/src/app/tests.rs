@@ -10180,6 +10180,295 @@ fn comments_view_selection_asks_about_the_comment_section() {
 }
 
 // ------------------------------------------------
+// Panel-selection fix: while the panel is open
+// (and no turn has been sent) its target follows
+// the outline selection, and a click on a section
+// title's text selects the section.
+// ------------------------------------------------
+
+/// Click (press + release, no drag) at a cell.
+fn click_at(m: &mut Model, column: u16, row: u16) {
+    mouse_down(m, column, row);
+    mouse_up(m, column, row);
+}
+
+/// `draw_text`'s draw, returning the frame buffer
+/// itself (for style assertions).
+fn draw_buffer(m: &mut Model, w: u16, h: u16) -> ratatui::buffer::Buffer {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+    terminal.draw(|f| draw(f, m)).expect("draw succeeds");
+    terminal.backend().buffer().clone()
+}
+
+#[test]
+fn panel_target_follows_a_new_selection_made_while_open() {
+    let url = ai_stub(vec![ai_sse(&["New selection answer."])]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let _home = TempAiHome::new(&url);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    // Rows: 0 header, 1 a header, 2 body 2, 3 body 3,
+    // 4 root 4, 5 b header. Ask about lines 2–3.
+    drag_rows(&mut m, 2, 3);
+    press(&mut m, KeyCode::Char('a'));
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(target.selection);
+    assert_eq!((target.start_line, target.end_line), (2, 3));
+    // With the panel OPEN, drag a different
+    // selection — fn b's folded header, lines 5–7.
+    // The target follows it: in the preview, and in
+    // what the next send carries.
+    drag_rows(&mut m, 5, 5);
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(target.selection);
+    assert_eq!((target.start_line, target.end_line), (5, 7));
+    let preview = m.ai_preview();
+    assert!(
+        preview.starts_with("selection · lines 5–7 · 3 lines · "),
+        "{preview}"
+    );
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let first = &m.ai.session.history()[0].content;
+    assert!(
+        first.contains("Target: selection, lines 5-7 (in fn b() {)"),
+        "{first}"
+    );
+    assert!(!first.contains("lines 2-3"), "{first}");
+    assert_eq!(ai_answers(&m), vec!["New selection answer."]);
+}
+
+#[test]
+fn panel_target_falls_back_when_an_outline_click_clears_the_selection() {
+    let url = ai_stub(vec![]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let _home = TempAiHome::new(&url);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    drag_rows(&mut m, 2, 3);
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.target.as_ref().expect("a target").selection);
+    // A plain click on the line-4 root row: the
+    // press clears the selection and no drag
+    // follows, so the target falls back to the
+    // cursor's target — the gap block at line 4.
+    click_at(&mut m, 4, 4);
+    assert!(m.selection.is_none());
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(!target.selection);
+    assert!(target.gap);
+    assert_eq!((target.start_line, target.end_line), (4, 4));
+    let preview = m.ai_preview();
+    assert!(!preview.starts_with("selection ·"), "{preview}");
+}
+
+#[test]
+fn panel_target_stays_with_the_conversation_after_the_first_send() {
+    let url = ai_stub(vec![ai_sse(&["First answer."])]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let _home = TempAiHome::new(&url);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    drag_rows(&mut m, 2, 3);
+    press(&mut m, KeyCode::Char('a'));
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(m.ai.session.history().len(), 2);
+    // A new selection now belongs to the NEXT
+    // conversation, not this one: the target stays
+    // with what was sent, and the preview is the
+    // follow-up line.
+    drag_rows(&mut m, 5, 5);
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(target.selection);
+    assert_eq!((target.start_line, target.end_line), (2, 3));
+    let preview = m.ai_preview();
+    assert!(preview.starts_with("follow-up · "), "{preview}");
+}
+
+#[test]
+fn panel_target_never_retargets_an_in_flight_send() {
+    let url = ai_stub_drip(vec![], &[sse_content("par"), sse_content("tial")]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let _home = TempAiHome::new(&url);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    drag_rows(&mut m, 2, 3);
+    press(&mut m, KeyCode::Char('a'));
+    press(&mut m, KeyCode::Enter);
+    ai_wait_until(&mut m, "the drip to start", |m| {
+        ai_answers(m).iter().any(|a| a.contains("par"))
+    });
+    assert!(m.ai.streaming(), "the send is in flight");
+    // Dragging a new selection mid-flight must not
+    // touch the dispatched turn's target.
+    drag_rows(&mut m, 5, 5);
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(target.selection);
+    assert_eq!((target.start_line, target.end_line), (2, 3));
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.streaming(), "Esc cancelled the request");
+}
+
+#[test]
+fn title_click_selects_the_section_and_the_gutter_still_toggles() {
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    // Rows: 0 file header, 1 `fn a` header (folded),
+    // 2 the line-4 root row, 3 `fn b` header. The
+    // header text is `1 ▶ | fn a() {`: the gutter
+    // (number, marker, `|`) spans columns 0–4 and
+    // the title text begins at column 6.
+    // A click on the title text selects the
+    // section: no toggle, no text selection — and
+    // the target is the section's full range, the
+    // same target a drag over the folded header
+    // gives (see
+    // selection_target_expands_a_folded_header…).
+    click_at(&mut m, 8, 1);
+    assert!(m.expanded.is_empty(), "a title click does not toggle");
+    assert!(m.selection.is_none(), "and creates no text selection");
+    assert_eq!(m.selection_section, Some(vec![0]));
+    let (target, path) = m.selection_target().expect("a selection target");
+    assert!(target.selection);
+    assert_eq!((target.start_line, target.end_line), (1, 3));
+    assert_eq!(
+        target.blocks,
+        vec![ai::TargetBlock {
+            start_line: 1,
+            end_line: 3,
+            source: "fn a() {\n    x();\n}".to_string(),
+        }]
+    );
+    assert_eq!(path, Some(vec![0]));
+    assert_eq!(target.container.as_deref(), Some("fn a() {"));
+    // The draw paints the section's span and the
+    // copy text is its rendered text.
+    let _ = draw_text(&mut m, 80, 24);
+    assert!(
+        m.selection_text.contains("fn a() {"),
+        "copy text: {:?}",
+        m.selection_text
+    );
+    // Esc clears the section selection like any
+    // other (and does not quit).
+    let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!quit, "Esc with a selection does not quit");
+    assert!(m.selection_section.is_none());
+    // A click on the gutter — the fold marker's
+    // zone — keeps the click's original action.
+    click_at(&mut m, 2, 3);
+    assert!(m.expanded.contains(&vec![1]), "the gutter click toggles");
+    assert!(
+        m.selection_section.is_none(),
+        "a gutter click selects nothing"
+    );
+}
+
+#[test]
+fn title_click_on_an_expanded_section_paints_its_whole_span() {
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    // Rows: 0 header, 1 a header, 2 body 2, 3 body
+    // 3, 4 root 4, 5 b header. Click a's title text:
+    // the target is still the section's full range,
+    // and the paint covers the header AND its body
+    // rows — the body rows are not the cursor row,
+    // so their REVERSED cells are the selection
+    // paint, not the cursor's.
+    click_at(&mut m, 8, 1);
+    assert_eq!(m.selection_section, Some(vec![0]));
+    let (target, _) = m.selection_target().expect("a selection target");
+    assert_eq!((target.start_line, target.end_line), (1, 3));
+    use ratatui::style::Modifier;
+    let buf = draw_buffer(&mut m, 80, 24);
+    for row in [2u16, 3] {
+        assert!(
+            buf[(0, row)].modifier.contains(Modifier::REVERSED),
+            "body row {row} is painted selected"
+        );
+    }
+    for row in [4u16, 5] {
+        assert!(
+            !buf[(0, row)].modifier.contains(Modifier::REVERSED),
+            "row {row} outside the section is not painted"
+        );
+    }
+}
+
+#[test]
+fn title_click_then_a_opens_the_panel_on_the_whole_section() {
+    let url = ai_stub(vec![]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let _home = TempAiHome::new(&url);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    // Rows: 0 header, 1 a header, 2 root 4, 3 b
+    // header. Click b's title text, then ask: the
+    // panel opens on the whole section, through
+    // the same `a` path a drag selection takes.
+    click_at(&mut m, 8, 3);
+    assert_eq!(m.selection_section, Some(vec![1]));
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.open);
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(target.selection);
+    assert_eq!((target.start_line, target.end_line), (5, 7));
+    let preview = m.ai_preview();
+    assert!(
+        preview.starts_with("selection · lines 5–7 · 3 lines · "),
+        "{preview}"
+    );
+}
+
+#[test]
+fn title_click_retargets_an_open_panel_and_the_send_follows() {
+    let url = ai_stub(vec![ai_sse(&["Section answer."])]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let _home = TempAiHome::new(&url);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    // Open the panel with no selection: the target
+    // is the cursor's section (fn a, lines 1–3).
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.open);
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(!target.selection);
+    assert_eq!((target.start_line, target.end_line), (1, 3));
+    // Click fn b's title text: the panel retargets
+    // to the whole section — preview and send.
+    click_at(&mut m, 8, 3);
+    let target = m.ai.target.as_ref().expect("a target");
+    assert!(target.selection);
+    assert_eq!((target.start_line, target.end_line), (5, 7));
+    let preview = m.ai_preview();
+    assert!(
+        preview.starts_with("selection · lines 5–7 · 3 lines · "),
+        "{preview}"
+    );
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let first = &m.ai.session.history()[0].content;
+    assert!(
+        first.contains("Target: selection, lines 5-7 (in fn b() {)"),
+        "{first}"
+    );
+    assert_eq!(ai_answers(&m), vec!["Section answer."]);
+}
+
+// ------------------------------------------------
 // Reopening the panel against an existing
 // conversation: a selection trigger restarts the
 // conversation unless the selection is the very
