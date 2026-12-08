@@ -10,7 +10,7 @@ frame stays in your scrollback when you quit.
   the whole file, expanding sections as it jumps between matches.
 - **Edit** — press Enter on any section to edit just that section;
   Ctrl+S saves in place, byte-preserving outside the section.
-  `gev new <path>` starts a new file the same way (it is created
+  `gev-editor new <path>` starts a new file the same way (it is created
   on disk at the first save).
 - **View** — press `m` to flip to the file's comment structure:
   section banners and doc comments as a foldable outline of their
@@ -27,9 +27,9 @@ cargo install gev
 ## Usage
 
 ```sh
-gev <file>        # view a file's outline
-gev new <path>    # start a new file
-gev --help        # the full key reference
+gev-editor <file>        # view a file's outline
+gev-editor new <path>    # start a new file
+gev-editor --help        # the full key reference
 ```
 
 Configuration lives in `~/.config/gev/` (`theme.toml` and

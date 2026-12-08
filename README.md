@@ -47,7 +47,7 @@ final frame stays in your scrollback when you quit.
   with syntax colour throughout.
 - **Edit** — press Enter on any section to edit just that section;
   Ctrl+S saves in place, byte-preserving outside the section.
-  `gev new <path>` starts a new file the same way (it is created on
+  `gev-editor new <path>` starts a new file the same way (it is created on
   disk at the first save).
 - **Comments** — press `m` to flip the same file to its comment
   structure: section banners and doc comments as a foldable
@@ -80,7 +80,7 @@ final frame stays in your scrollback when you quit.
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"   # required: non-login shells may not have cargo on PATH
 cargo build --release                  # the rrg CLI
-cd tui && cargo build --release        # the gev viewer
+cd tui && cargo build --release        # the gev-editor viewer
 ```
 
 Windows: Rust via rustup + Visual Studio Build Tools with the

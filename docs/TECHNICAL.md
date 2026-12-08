@@ -346,8 +346,8 @@ three runs, P6); a single 8,829-line C file takes ~100 ms.
 ## gev — the viewer
 
 `gev` (in `tui/`) is the companion terminal viewer for the same
-outlines: `gev <file>` renders the folded outline inline, `gev new
-<path>` starts a new file, and `gev --help` prints the full key
+outlines: `gev-editor <file>` renders the folded outline inline, `gev-editor new
+<path>` starts a new file, and `gev-editor --help` prints the full key
 reference. View-mode keys: arrows move and fold, Enter edits the
 section in place (Ctrl+S saves, byte-preserving outside the
 section), `c` toggles compact mode, `t` cycles theme presets,
