@@ -2548,7 +2548,7 @@ mod tests {
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
-        assert!(!HELP.contains("config"), "config is not advertised since A8e: {HELP}");
+        assert!(!HELP.contains("gev config"), "config is not advertised since A8e: {HELP}");
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
@@ -3380,6 +3380,530 @@ mod tests {
             stub.heads()
         );
         assert_eq!(stub.dropped(), 0);
+    }
+
+    // ---- A8e model verbs -------------------------
+    //
+    // The verbs driven in-process over staged
+    // homes, through the Prompt seam: add's full
+    // flow, key rotation, use (including the
+    // removal-block lift), rm's credential-fate
+    // report, and the read-only verbs' exit codes
+    // (their stdout content is pinned at binary
+    // level in tests/cli_model.rs — stdout is not
+    // captured in-process).
+
+    const ROTATED_SECRET: &str = "<redacted>";
+
+    /// Drive one `gev model` invocation in-process
+    /// over a staged home.
+    fn model_run(prompt: &mut ScriptedPrompt, home: &FlowHome, args: &[&str]) -> i32 {
+        let tokens: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        model_command(&tokens, prompt, Some((&home.ai(), Some(&home.state()))))
+    }
+
+    /// A fresh home whose [gevcard] policy is the
+    /// file backend (so consent is scriptable and
+    /// no OS keyring is involved).
+    fn stage_home(tag: &str) -> FlowHome {
+        let home = FlowHome::new(tag);
+        std::fs::write(home.ai(), "[gevcard]\nstorage = \"file\"\n").unwrap();
+        home
+    }
+
+    /// Stage one Stored provider through the
+    /// management layer (the editor's own
+    /// operations), optionally with a key already
+    /// stored under the given credential id.
+    fn stage_provider(
+        home: &FlowHome,
+        stub: &FlowStub,
+        name: &str,
+        credential: &str,
+        key: Option<&str>,
+    ) {
+        let provider = gev_ai::client::Provider {
+            name: name.to_string(),
+            base_url: stub.base_url.clone(),
+            model: "stub/alpha-1".to_string(),
+            api_key_env: String::new(),
+            auth: gev_ai::client::AuthMethod::Stored,
+            credential: credential.to_string(),
+        };
+        let outcome = gev_ai::manage::add_provider(&home.ai(), &home.state(), &provider);
+        assert!(
+            matches!(
+                outcome.definition,
+                gev_ai::manage::AddDefinition::Appended { .. }
+                    | gev_ai::manage::AddDefinition::StoredInState { .. }
+            ),
+            "staging {name} landed: {:?}",
+            outcome.definition
+        );
+        if let Some(key) = key {
+            let origin = gev_ai::client::endpoint_origin(&stub.base_url)
+                .unwrap()
+                .canonical();
+            let envelope =
+                gev_ai::client::CredentialEnvelope::new(origin, key.to_string()).unwrap();
+            let outcome = gev_ai::manage::setup_credential(
+                &home.ai(),
+                gev_ai::gevcard::PlaintextConsent::Approved,
+                credential,
+                &envelope,
+            )
+            .expect("the setup wrapper runs");
+            assert!(matches!(
+                outcome,
+                gev_ai::gevcard::SetupOutcome::Complete { .. }
+            ));
+        }
+    }
+
+    /// The key a stored provider's config resolves
+    /// to, through the engine's own live resolution
+    /// over a freshly installed store.
+    fn resolved_key(home: &FlowHome, name: &str) -> Option<String> {
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        let providers = AiProviders::load_from(&home.ai());
+        let merged = providers.merged_with_state(&slice);
+        let provider = merged
+            .list
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{name} is staged"));
+        let cfg = gev_ai::client::config_for(
+            provider,
+            None,
+            "",
+            gev_ai::client::ContextPolicy::default(),
+        );
+        let store = gev_ai::gevcard::installed_store(&home.ai())
+            .unwrap()
+            .expect("a store is installed");
+        gev_ai::client::resolve_key_live(&cfg, Some(&*store)).into_key()
+    }
+
+    #[test]
+    fn a8e_model_add_stored_provider_completes_and_answers() {
+        // The full add flow (name → endpoint →
+        // stored auth → masked key → consent →
+        // discovery pick), then the added provider
+        // is usable by an ask and visible to the
+        // editor-side resolution — the minimal
+        // set's interoperability, CLI → ask/editor
+        // direction.
+        let stub = start_flow_stub(true);
+        let home = FlowHome::new("model-add");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("Stub Added")
+            .with_line(&stub.base_url)
+            .with_line("")
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true)
+            .with_line("1");
+        let code = model_run(&mut prompt, &home, &["add"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        // The definition landed, selected, with a
+        // generated credential id…
+        let providers = AiProviders::load_from(&home.ai());
+        let added = providers
+            .list
+            .iter()
+            .find(|p| p.name == "Stub Added")
+            .expect("the provider was added");
+        assert_eq!(added.auth, gev_ai::client::AuthMethod::Stored);
+        assert!(!added.credential.is_empty());
+        // …the discovery pick persisted as the
+        // model override through the shared state
+        // transaction…
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.provider.as_deref(), Some("Stub Added"));
+        assert_eq!(slice.model_for("Stub Added"), Some("stub/alpha-1"));
+        // …the key resolves through the engine's
+        // own surface (the editor's resolution)…
+        assert_eq!(
+            resolved_key(&home, "Stub Added").as_deref(),
+            Some(FLOW_SECRET)
+        );
+        // …and an ask over the same home answers,
+        // carrying the stored key.
+        let mut ask_prompt = ScriptedPrompt::new();
+        let (code, answer) = flow_ask(&mut ask_prompt, &home, "What does the stub do?");
+        assert_eq!(code, 0, "notes: {}", ask_prompt.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        let chat = stub.chat_heads();
+        assert_eq!(chat.len(), 1);
+        assert!(
+            chat[0]
+                .to_ascii_lowercase()
+                .contains(&format!("bearer {FLOW_SECRET}")),
+            "the ask carried the key stored by model add"
+        );
+        assert_eq!(stub.dropped(), 0);
+        // The key never appears in the dialogue.
+        assert!(!prompt.notes_text().contains(FLOW_SECRET));
+    }
+
+    #[test]
+    fn a8e_model_add_refuses_without_a_terminal_and_creates_nothing() {
+        let home = FlowHome::new("model-add-nontty");
+        let mut prompt = ScriptedPrompt::new();
+        prompt.interactive = false;
+        let code = model_run(&mut prompt, &home, &["add"]);
+        assert_eq!(code, 1);
+        assert!(
+            prompt.notes_text().contains("needs a terminal"),
+            "the refusal names the terminal requirement: {}",
+            prompt.notes_text()
+        );
+        assert!(
+            !home.ai().exists(),
+            "no configuration was created by a non-interactive add"
+        );
+    }
+
+    #[test]
+    fn a8e_model_key_replaces_the_stored_key() {
+        let stub = start_flow_stub(true);
+        let home = stage_home("model-key");
+        stage_provider(&home, &stub, "Flow Alpha", "flow-alpha-main", Some(FLOW_SECRET));
+        assert_eq!(
+            resolved_key(&home, "Flow Alpha").as_deref(),
+            Some(FLOW_SECRET)
+        );
+        let mut prompt = ScriptedPrompt::new().with_secret(ROTATED_SECRET);
+        let code = model_run(&mut prompt, &home, &["key", "Flow Alpha"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert_eq!(
+            resolved_key(&home, "Flow Alpha").as_deref(),
+            Some(ROTATED_SECRET),
+            "the stored key was replaced under the same credential"
+        );
+        // And the next ask carries the rotated key.
+        let mut ask_prompt = ScriptedPrompt::new();
+        let (code, answer) = flow_ask(&mut ask_prompt, &home, "What does alpha do?");
+        assert_eq!(code, 0);
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        let chat = stub.chat_heads();
+        assert_eq!(chat.len(), 1);
+        assert!(
+            chat[0]
+                .to_ascii_lowercase()
+                .contains(&format!("bearer {ROTATED_SECRET}")),
+            "the ask carried the rotated key"
+        );
+        assert!(!prompt.notes_text().contains(ROTATED_SECRET));
+        assert_eq!(stub.dropped(), 0);
+    }
+
+    #[test]
+    fn a8e_model_key_refuses_env_providers_and_non_terminals() {
+        let stub = start_flow_stub(true);
+        let home = stage_home("model-key-refusals");
+        // An env provider: no stored key exists to
+        // set, and gev never converts the auth
+        // method on its own.
+        let env_provider = gev_ai::client::Provider {
+            name: "Env Alpha".to_string(),
+            base_url: stub.base_url.clone(),
+            model: "stub/alpha-1".to_string(),
+            api_key_env: "FLOW_ENV_KEY".to_string(),
+            auth: gev_ai::client::AuthMethod::Env,
+            credential: String::new(),
+        };
+        let outcome = gev_ai::manage::add_provider(&home.ai(), &home.state(), &env_provider);
+        assert!(matches!(
+            outcome.definition,
+            gev_ai::manage::AddDefinition::Appended { .. }
+        ));
+        let mut prompt = ScriptedPrompt::new().with_secret(ROTATED_SECRET);
+        let code = model_run(&mut prompt, &home, &["key", "Env Alpha"]);
+        assert_eq!(code, 1);
+        assert!(
+            prompt.notes_text().contains("FLOW_ENV_KEY"),
+            "the refusal names the variable: {}",
+            prompt.notes_text()
+        );
+        // A stored provider without a terminal: the
+        // refusal lands before any prompt, and the
+        // store is untouched.
+        stage_provider(&home, &stub, "Flow Alpha", "flow-alpha-main", Some(FLOW_SECRET));
+        let mut prompt = ScriptedPrompt::new();
+        prompt.interactive = false;
+        let code = model_run(&mut prompt, &home, &["key", "Flow Alpha"]);
+        assert_eq!(code, 1);
+        assert!(prompt.notes_text().contains("needs a terminal"));
+        assert_eq!(
+            resolved_key(&home, "Flow Alpha").as_deref(),
+            Some(FLOW_SECRET),
+            "the stored key is unchanged"
+        );
+        // An unknown provider is refused by name.
+        let mut prompt = ScriptedPrompt::new().with_secret(ROTATED_SECRET);
+        let code = model_run(&mut prompt, &home, &["key", "No Such"]);
+        assert_eq!(code, 1);
+        assert!(prompt.notes_text().contains("no provider named 'No Such'"));
+    }
+
+    #[test]
+    fn a8e_model_use_switches_provider_and_sets_model() {
+        let stub = start_flow_stub(true);
+        let home = stage_home("model-use");
+        stage_provider(&home, &stub, "Flow Alpha", "flow-alpha-main", None);
+        stage_provider(&home, &stub, "Flow Beta", "flow-beta-main", None);
+        // The adds selected each in turn; the pick
+        // stands at Beta. `use` moves it, and the
+        // model form remembers the model in the
+        // same invocation.
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["use", "Flow Alpha"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.provider.as_deref(), Some("Flow Alpha"));
+
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["use", "Flow Beta", "stub/beta-2"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.provider.as_deref(), Some("Flow Beta"));
+        assert_eq!(slice.model_for("Flow Beta"), Some("stub/beta-2"));
+        // Resolution sees the remembered model.
+        let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice);
+        assert_eq!(cfg.provider_name, "Flow Beta");
+        assert_eq!(cfg.model, "stub/beta-2");
+
+        // An unknown provider is refused by name
+        // and the pick does not move.
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["use", "No Such"]);
+        assert_eq!(code, 1);
+        assert!(prompt.notes_text().contains("no provider named 'No Such'"));
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.provider.as_deref(), Some("Flow Beta"));
+    }
+
+    /// Stage the A6f-3 promotion scenario: a file
+    /// definition selected as current, shadowed by
+    /// a state fallback of the same name; removing
+    /// the file definition promotes the twin and
+    /// records the block. Returns the twin's
+    /// endpoint for the post-lift assertion.
+    fn stage_blocked_twin(home: &FlowHome, file_url: &str, twin_url: &str) {
+        let file_provider = gev_ai::client::Provider {
+            name: "Twin".to_string(),
+            base_url: file_url.to_string(),
+            model: "stub/alpha-1".to_string(),
+            api_key_env: String::new(),
+            auth: gev_ai::client::AuthMethod::Stored,
+            credential: "twin-file-main".to_string(),
+        };
+        let outcome = gev_ai::manage::add_provider(&home.ai(), &home.state(), &file_provider);
+        assert!(matches!(
+            outcome.definition,
+            gev_ai::manage::AddDefinition::Appended { .. }
+        ));
+        let twin = gev_ai::aistate::AddedProvider {
+            name: "Twin".to_string(),
+            base_url: twin_url.to_string(),
+            model: "stub/alpha-1".to_string(),
+            api_key_env: String::new(),
+            auth: gev_ai::client::AuthMethod::Stored,
+            credential: "twin-state-main".to_string(),
+            unknown: Vec::new(),
+        };
+        let ops = [gev_ai::aistate::AiStateOp::SetAiProviders(vec![twin])];
+        gev_ai::aistate::transact_state(
+            &home.state(),
+            &gev_ai::persist::TransactOpts::default(),
+            &ops,
+        )
+        .expect("the fallback twin is staged");
+        let outcome = gev_ai::manage::remove_provider(
+            &home.ai(),
+            &home.state(),
+            "Twin",
+            Some(gev_ai::manage::Home::AiToml),
+        );
+        assert!(
+            matches!(
+                outcome.definition,
+                gev_ai::manage::RemoveDefinition::Removed { .. }
+            ),
+            "the file definition was removed: {:?}",
+            outcome.definition
+        );
+        assert!(
+            outcome.selection_blocked,
+            "the promotion recorded the block (the scenario under test)"
+        );
+    }
+
+    #[test]
+    fn a8e_model_use_lifts_a_removal_block() {
+        let stub = start_flow_stub(true);
+        let twin_stub = start_flow_stub(true);
+        let home = stage_home("model-use-lift");
+        stage_blocked_twin(&home, &stub.base_url, &twin_stub.base_url);
+        // The block stands on the name: a
+        // resolution FOR "Twin" is the blocked
+        // stand-in — the promoted twin must not be
+        // sent to under the old selection (the
+        // A6f-3 shape; the removal cleared the
+        // pick, so the fallthrough itself resolves
+        // elsewhere and is not the assertion here).
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert!(
+            slice.blocked.iter().any(|b| b.name == "Twin"),
+            "the staged removal recorded the block"
+        );
+        let merged = AiProviders::load_from(&home.ai()).merged_with_state(&slice);
+        let cfg = merged.resolve(Some("Twin"), None);
+        assert!(
+            cfg.selection_block.is_some(),
+            "a resolution for the blocked name is the blocked stand-in"
+        );
+        // The explicit selection lifts the block —
+        // the A6 lift, through the CLI verb.
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["use", "Twin"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert!(
+            prompt.notes_text().contains("block"),
+            "the lift is announced: {}",
+            prompt.notes_text()
+        );
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert!(slice.blocked.is_empty(), "the block record is gone");
+        let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice);
+        assert!(cfg.selection_block.is_none());
+        assert_eq!(cfg.provider_name, "Twin");
+        assert_eq!(
+            cfg.base_url, twin_stub.base_url,
+            "the lifted selection resolves to the promoted twin, knowingly"
+        );
+    }
+
+    #[test]
+    fn a8e_model_rm_reports_an_orphaned_credential_without_deleting_it() {
+        let stub = start_flow_stub(true);
+        let home = stage_home("model-rm-orphan");
+        stage_provider(&home, &stub, "Flow Alpha", "flow-alpha-main", Some(FLOW_SECRET));
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["rm", "Flow Alpha"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        let notes = prompt.notes_text();
+        assert!(notes.contains("removed"), "the removal is reported: {notes}");
+        assert!(
+            notes.contains("flow-alpha-main")
+                && notes.contains("no longer referenced")
+                && notes.contains("remains stored"),
+            "the fate report names the orphaned credential and its survival: {notes}"
+        );
+        // The definition is gone…
+        let providers = AiProviders::load_from(&home.ai());
+        assert!(!providers.list.iter().any(|p| p.name == "Flow Alpha"));
+        // …and the credential is still in the store:
+        // a removal never deletes one.
+        let store = gev_ai::gevcard::installed_store(&home.ai())
+            .unwrap()
+            .expect("a store is installed");
+        use gev_ai::client::CredentialStore;
+        assert!(
+            store.get_credential("flow-alpha-main").is_ok(),
+            "the orphaned credential remains stored"
+        );
+    }
+
+    #[test]
+    fn a8e_model_rm_reports_a_still_referenced_credential() {
+        let stub = start_flow_stub(true);
+        let home = stage_home("model-rm-shared");
+        // Two providers sharing one credential id:
+        // removing one must report the credential
+        // still referenced by the other — and NOT
+        // deleted.
+        stage_provider(&home, &stub, "Flow Alpha", "shared-main", Some(FLOW_SECRET));
+        stage_provider(&home, &stub, "Flow Beta", "shared-main", None);
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["rm", "Flow Alpha"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        let notes = prompt.notes_text();
+        assert!(
+            notes.contains("shared-main")
+                && notes.contains("still referenced by Flow Beta")
+                && notes.contains("NOT deleted"),
+            "the fate report names the surviving reference: {notes}"
+        );
+        // Beta still resolves the shared key.
+        assert_eq!(
+            resolved_key(&home, "Flow Beta").as_deref(),
+            Some(FLOW_SECRET)
+        );
+        // Removing an absent provider is a named
+        // refusal, not a silent success.
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["rm", "Flow Alpha"]);
+        assert_eq!(code, 1);
+        assert!(prompt.notes_text().contains("no provider named 'Flow Alpha'"));
+    }
+
+    #[test]
+    fn a8e_model_status_and_list_exit_codes() {
+        // No configuration at all: both read-only
+        // verbs refuse with the no-config note.
+        let home = FlowHome::new("model-status-empty");
+        let mut prompt = ScriptedPrompt::new();
+        assert_eq!(model_run(&mut prompt, &home, &[]), 1);
+        assert!(prompt.notes_text().contains("no provider is configured yet"));
+        let mut prompt = ScriptedPrompt::new();
+        assert_eq!(model_run(&mut prompt, &home, &["list"]), 1);
+        // A staged home: both report successfully
+        // (content is pinned at binary level).
+        let stub = start_flow_stub(true);
+        let home = stage_home("model-status-ok");
+        stage_provider(&home, &stub, "Flow Alpha", "flow-alpha-main", Some(FLOW_SECRET));
+        let mut prompt = ScriptedPrompt::new();
+        assert_eq!(model_run(&mut prompt, &home, &[]), 0);
+        let mut prompt = ScriptedPrompt::new();
+        assert_eq!(model_run(&mut prompt, &home, &["list"]), 0);
+    }
+
+    #[test]
+    fn a8e_model_status_reports_a_blocked_selection() {
+        // The A6g vacated-name shape: the ai.toml
+        // selector selects "Gone"; removing it
+        // vacates the name, clears the selector and
+        // records the block — so the fallthrough
+        // resolution status reads IS the blocked
+        // stand-in, and status reports it (exit 1)
+        // while list still reports (exit 0). An
+        // explicit selection of the survivor then
+        // resolves normally again.
+        let home = FlowHome::new("model-status-blocked");
+        std::fs::write(
+            home.ai(),
+            "provider = \"Gone\"\n\n[[providers]]\nname = \"Gone\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"GONE_KEY\"\nmodel = \"m1\"\n\n[[providers]]\nname = \"Stays\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"STAYS_KEY\"\nmodel = \"m2\"\n",
+        )
+        .unwrap();
+        let outcome = gev_ai::manage::remove_provider(&home.ai(), &home.state(), "Gone", None);
+        assert!(
+            outcome.selection_blocked,
+            "the staged removal recorded the block"
+        );
+        let mut prompt = ScriptedPrompt::new();
+        assert_eq!(model_run(&mut prompt, &home, &[]), 1, "status reports the block");
+        let mut prompt = ScriptedPrompt::new();
+        assert_eq!(model_run(&mut prompt, &home, &["list"]), 0, "list still reports");
+        let mut prompt = ScriptedPrompt::new();
+        let code = model_run(&mut prompt, &home, &["use", "Stays"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        let mut prompt = ScriptedPrompt::new();
+        assert_eq!(
+            model_run(&mut prompt, &home, &[]),
+            0,
+            "an explicit selection resolves past the fallthrough block"
+        );
     }
 
 }
