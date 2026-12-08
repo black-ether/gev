@@ -132,7 +132,7 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(()) => {
             eprintln!(
-                "{}\ntry gev --help for the full help page",
+                "{}\ntry gev-editor --help for the full help page",
                 help::USAGE
             );
             return ExitCode::from(2);
