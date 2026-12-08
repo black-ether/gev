@@ -1,0 +1,408 @@
+//! A8e — binary-level tests for the lightweight
+//! `gev` executable's `gev model` surface: the
+//! read-only verbs' stdout content over an
+//! editor-staged home (status and list describe
+//! what the management layer wrote, with no
+//! translation), the non-interactive behaviour of
+//! every verb (the interactive ones refuse by
+//! name and write nothing; use/rm work fine
+//! without a terminal), and the routing pins —
+//! `gev config` is a usage error pointing at
+//! `gev model`, and the deliberately dropped
+//! `edit`/`test` verbs do not exist.
+//!
+//! The interactive dialogues themselves (add's
+//! flow, key's masked prompt) are covered
+//! in-process through the Prompt seam (see the
+//! `a8e_*` unit tests in `src/main.rs`): a pipe
+//! cannot answer a masked prompt, by design.
+//!
+//! No stub is needed here — none of these verbs
+//! sends a request; the staged endpoints point
+//! at a dead loopback port so an accidental send
+//! would fail loudly instead of answering.
+
+use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
+use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
+use gev_ai::manage::AddDefinition;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+struct TempHome {
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl TempHome {
+    fn new(tag: &str) -> TempHome {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gev-a8e-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let cfg = home.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg).unwrap();
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg)
+            .unwrap();
+        TempHome { root, home }
+    }
+
+    fn ai(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("ai.toml")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("state.toml")
+    }
+
+    fn gevcard(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("gevcard.toml")
+    }
+
+    /// Run the real binary. `Command::output`
+    /// gives the child a non-TTY stdin — the
+    /// non-interactive shape under test.
+    fn run(&self, args: &[&str]) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gev"));
+        cmd.args(args)
+            .current_dir(&workdir)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home);
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.output().expect("the gev binary runs")
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const SECRET: &str = "<redacted>";
+const DEAD_URL: &str = "http://127.0.0.1:9/v1";
+
+/// Stage a two-provider home through gev-ai's
+/// management layer (the operations the editor
+/// drives): "Cli Alpha", stored, key in the file
+/// store, selected; "Cli Beta", env auth.
+fn stage_two_providers(home: &TempHome) {
+    std::fs::write(home.ai(), "[gevcard]\nstorage = \"file\"\n").unwrap();
+    let (ai, state) = (home.ai(), home.state());
+    let alpha = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: DEAD_URL.to_string(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: "cli-alpha-main".to_string(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &alpha);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    let envelope = CredentialEnvelope::new(DEAD_URL, SECRET).unwrap();
+    let outcome = gev_ai::manage::setup_credential(
+        &ai,
+        PlaintextConsent::Approved,
+        "cli-alpha-main",
+        &envelope,
+    )
+    .expect("the setup wrapper runs");
+    assert!(matches!(outcome, SetupOutcome::Complete { .. }));
+    let beta = Provider {
+        name: "Cli Beta".to_string(),
+        base_url: "http://127.0.0.1:8/v1".to_string(),
+        model: "stub/beta-1".to_string(),
+        api_key_env: "CLI_BETA_KEY".to_string(),
+        auth: AuthMethod::Env,
+        credential: String::new(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &beta);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    // The adds selected each in turn; put the pick
+    // back on Alpha for the status/list baseline.
+    let outcome = gev_ai::manage::select_provider(&ai, &state, "Cli Alpha");
+    assert!(matches!(outcome, gev_ai::manage::SelectOutcome::Landed { .. }));
+}
+
+#[test]
+fn model_status_and_list_describe_an_editor_staged_home() {
+    let home = TempHome::new("status-list");
+    stage_two_providers(&home);
+
+    let output = home.run(&["model"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("provider: Cli Alpha"), "status names the current provider: {out}");
+    assert!(out.contains(DEAD_URL), "status names the endpoint: {out}");
+    assert!(out.contains("model:    stub/alpha-1"), "status names the model: {out}");
+    assert!(
+        out.contains("stored (credential cli-alpha-main)"),
+        "status names the auth method and the credential reference: {out}"
+    );
+    assert!(
+        out.contains("a key resolved"),
+        "status reports the key's resolution class: {out}"
+    );
+    assert!(
+        !out.contains(SECRET) && !stderr(&output).contains(SECRET),
+        "no secret value is ever printed"
+    );
+
+    let output = home.run(&["model", "list"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        out.contains("* Cli Alpha"),
+        "the current provider is marked: {out}"
+    );
+    assert!(
+        out.contains("  Cli Beta"),
+        "the other provider is listed unmarked: {out}"
+    );
+    assert!(out.contains("auth stored"), "alpha's auth is listed: {out}");
+    assert!(out.contains("auth env"), "beta's auth is listed: {out}");
+    assert!(!out.contains(SECRET), "list never prints a secret");
+}
+
+#[test]
+fn model_use_and_rm_work_without_a_terminal() {
+    let home = TempHome::new("use-rm");
+    stage_two_providers(&home);
+
+    // A state-fallback provider too (the
+    // editor-shaped half of the set): the CLI
+    // verbs must see and preserve it.
+    let fallback = gev_ai::aistate::AddedProvider {
+        name: "Cli Fallback".to_string(),
+        base_url: "http://127.0.0.1:7/v1".to_string(),
+        model: "stub/fallback-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::None,
+        credential: String::new(),
+        unknown: Vec::new(),
+    };
+    let ops = [gev_ai::aistate::AiStateOp::SetAiProviders(vec![fallback])];
+    gev_ai::aistate::transact_state(
+        &home.state(),
+        &gev_ai::persist::TransactOpts::default(),
+        &ops,
+    )
+    .expect("the fallback is staged");
+
+    let output = home.run(&["model", "list"]);
+    assert!(
+        stdout(&output).contains("Cli Fallback"),
+        "list sees the state-fallback provider: {}",
+        stdout(&output)
+    );
+
+    let output = home.run(&["model", "use", "Cli Beta"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let output = home.run(&["model"]);
+    assert!(
+        stdout(&output).contains("provider: Cli Beta"),
+        "status follows the switch: {}",
+        stdout(&output)
+    );
+
+    // Beta is the SELECTED provider when it is
+    // removed, and nothing stands under its name:
+    // the A6g vacated-name rule records a block,
+    // so the name stays un-sendable (and nothing
+    // is silently substituted) until an explicit
+    // selection. The removal's stderr report and
+    // the list's `!` line both disclose it.
+    let output = home.run(&["model", "rm", "Cli Beta"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("removed"),
+        "the removal is reported: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("block was recorded"),
+        "the removal discloses the block: {}",
+        stderr(&output)
+    );
+    let output = home.run(&["model", "list"]);
+    let out = stdout(&output);
+    assert!(
+        !out.contains("Cli Beta —"),
+        "beta's definition is gone from the list: {out}"
+    );
+    assert!(
+        out.contains("! Cli Beta is the selected provider but is blocked"),
+        "the block on the vacated name is disclosed: {out}"
+    );
+    assert!(
+        out.contains("Cli Fallback"),
+        "the state fallback survived the CLI's writes untouched: {out}"
+    );
+    assert!(
+        !out.contains("* Cli Alpha"),
+        "no provider is current while the fallthrough is blocked: {out}"
+    );
+    let output = home.run(&["model"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "status reports the blocked selection"
+    );
+    // The explicit selection is the recovery: it
+    // resolves normally again (the block on the
+    // absent name no longer governs the walk).
+    let output = home.run(&["model", "use", "Cli Alpha"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let output = home.run(&["model"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        stdout(&output).contains("provider: Cli Alpha"),
+        "status is healthy again after the explicit selection: {}",
+        stdout(&output)
+    );
+
+    // Removing what is not there is a named
+    // refusal, not a silent success.
+    let output = home.run(&["model", "rm", "Cli Beta"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no provider named 'Cli Beta'"),
+        "the refusal names the absent provider: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn model_add_and_key_refuse_without_a_terminal() {
+    // Clean home: add refuses and creates
+    // nothing — not even the template.
+    let home = TempHome::new("nontty-add");
+    let output = home.run(&["model", "add"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("needs a terminal"),
+        "the refusal names the terminal requirement: {}",
+        stderr(&output)
+    );
+    assert!(
+        !home.ai().exists(),
+        "no configuration was created by a non-interactive add"
+    );
+
+    // Staged home: key refuses and the store is
+    // untouched (no gevcard.toml appears, the
+    // staged credential state is unchanged).
+    let home = TempHome::new("nontty-key");
+    std::fs::write(home.ai(), "[gevcard]\nstorage = \"file\"\n").unwrap();
+    let (ai, state) = (home.ai(), home.state());
+    let alpha = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: DEAD_URL.to_string(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: "cli-alpha-main".to_string(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &alpha);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    let output = home.run(&["model", "key", "Cli Alpha"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("needs a terminal"),
+        "the refusal names the terminal requirement: {}",
+        stderr(&output)
+    );
+    assert!(
+        !home.gevcard().exists(),
+        "no credential was written by a non-interactive key"
+    );
+}
+
+#[test]
+fn config_is_a_usage_error_and_the_dropped_verbs_do_not_exist() {
+    let home = TempHome::new("routing");
+    // `config` was removed at A8e — no alias. The
+    // refusal points at the replacement word.
+    for args in [&["config"][..], &["config", "list"][..]] {
+        let output = home.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args {args:?}, stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("`gev config` is not a command"),
+            "the refusal names the removal: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("gev model"),
+            "the refusal points at `gev model`: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "", "nothing reaches stdout");
+    }
+    // The deliberately dropped verbs (edit/test)
+    // and unknown verbs are usage errors showing
+    // the model help.
+    for args in [
+        &["model", "edit", "Cli Alpha"][..],
+        &["model", "test"][..],
+        &["model", "bogus"][..],
+        &["model", "use"][..],
+    ] {
+        let output = home.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args {args:?}, stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("gev model — provider and model settings"),
+            "the usage error shows the model help: {}",
+            stderr(&output)
+        );
+    }
+    // And the model help itself is a clean 0 on
+    // stdout.
+    let output = home.run(&["model", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let out = stdout(&output);
+    for form in ["gev model list", "gev model use", "gev model add", "gev model rm", "gev model key"] {
+        assert!(out.contains(form), "the help lists {form}: {out}");
+    }
+}

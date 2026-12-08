@@ -3808,7 +3808,6 @@ mod tests {
         let store = gev_ai::gevcard::installed_store(&home.ai())
             .unwrap()
             .expect("a store is installed");
-        use gev_ai::client::CredentialStore;
         assert!(
             store.get_credential("flow-alpha-main").is_ok(),
             "the orphaned credential remains stored"
