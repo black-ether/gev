@@ -14,8 +14,13 @@
 # independently below, and the resolved dependency closures of
 # gev-ai and gev-cli are checked against the forbidden set — the
 # AI crate and the lightweight executable must never depend on
-# rrg, gev (the editor package), ratatui, crossterm, syntect or
-# any tree-sitter crate, directly or transitively.
+# rrg, gev (the editor package), ratatui, syntect or any
+# tree-sitter crate, directly or transitively. gev-ai's set
+# also forbids crossterm; gev-cli's does NOT, since A8b:
+# crossterm (=0.29.0, the editor's pin) is gev-cli's one
+# approved terminal dependency, for masked key entry only
+# (plan B3) — it is the allowlist's single named exception,
+# and every other forbidden name still fails the step.
 name: test
 
 on:
@@ -56,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           tree="$(cargo tree -p gev-cli --prefix none --edges normal --manifest-path cli/Cargo.toml)"
-          if grep -E '^(rrg|gev|ratatui|crossterm|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
+          if grep -E '^(rrg|gev|ratatui|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
             echo "forbidden crate in gev-cli's resolved dependency closure" >&2
             exit 1
           fi
