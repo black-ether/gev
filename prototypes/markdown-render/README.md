@@ -37,7 +37,11 @@ verbatim — the parser finds no structure, so nothing is decorated).
 
 ## What's here
 
-- `pulldown/` — the renderer. Headings, paragraphs wrapped to the
+- `INTEGRATION.md` — the note for Ether: exact hook point in
+  gev-cli, the gate rules, acceptance checks.
+- `pulldown/` — the renderer plus the gate (`src/render.rs`, the
+  module Ether would lift into gev-cli; `src/main.rs` is a thin
+  stdin shell with `--raw` / `--render` to exercise the gate). Headings, paragraphs wrapped to the
   terminal's actual width (capped at 100; `MD_PULLDOWN_WIDTH` /
   `COLUMNS` override), tables fitted to that width with wrapped
   cells, long code lines and URLs hard-wrapped — agent output is
@@ -53,14 +57,17 @@ Run it: `cargo build --release` in `pulldown/`, then
 `../../target/release/md-pulldown < ../sample.md` (the repo's
 `.cargo/config.toml` puts binaries in the shared repo-root `target/`).
 
-## Not yet done (production decisions, not prototype gaps)
+## The gate (done, in render.rs)
 
-- The auto-render gate: raw when stdout is not a TTY / `NO_COLOR` /
-  `--raw`; per-block classification so short or plain answers stay
-  verbatim; a lone short fenced block shown without the language label
-  and box. The prototype always renders what it is given.
-- Streaming: buffer to block boundaries, hold tables and unclosed
-  fences until complete.
+`render_answer(answer, &gate)` decides once, on the whole answer —
+gev buffers the committed Final answer before printing, so there
+is no streaming timing problem. `--raw` wins; Auto + non-TTY /
+`NO_COLOR` / `TERM=dumb` stays byte-identical raw; a lone short
+fence returns its body for copying; bare JSON and structure-free
+answers stay verbatim; everything else renders fitted to width.
+Seven unit tests pin the rules.
+
+## Not yet done (production decisions, not prototype gaps)
 - Syntax highlighting inside code blocks (Full tier; syntect is already
   in gev-editor). Lite keeps the plain background.
 - Light/dark skin; CJK-aware visible-width counting (the
