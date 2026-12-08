@@ -210,6 +210,43 @@ pub fn load_from_path(path: &Path) -> AiSlice {
     }
 }
 
+/// Load the AI slice from an explicit state-file
+/// path, CHECKED (A8b): the public form of the
+/// checked-read discipline the editor's panel
+/// applies at reconcile (its `read_ai_slice_checked`,
+/// A7f.2 S3), so every host — editor and CLI alike —
+/// shares one definition of "read reliably". The
+/// taxonomy: the file is absent (the empty slice is
+/// the truth), or it reads as UTF-8 and parses as a
+/// TOML document (the per-field tolerance inside a
+/// parseable document is the established discipline,
+/// the same one the transaction machinery's parse
+/// applies). An I/O failure, invalid UTF-8, or a
+/// document that does not parse at all is
+/// unreliable — `Err` carries the reason — because
+/// the slice's security-relevant contents
+/// (definitions, removal blocks) cannot be known,
+/// and a host must refuse rather than resolve over
+/// stale security state. The tolerant
+/// [`load_from_path`] remains for hosts whose
+/// contract is absence-as-truth.
+pub fn load_from_path_checked(path: &Path) -> Result<AiSlice, String> {
+    use std::io::ErrorKind;
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            if text.trim().is_empty() {
+                return Ok(AiSlice::default());
+            }
+            if toml::from_str::<toml::Value>(&text).is_err() {
+                return Err("the file is not valid TOML".to_string());
+            }
+            Ok(parse_ai(&text))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(AiSlice::default()),
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
 /// Parse the AI slice out of state text. Never
 /// panics: any content yields some `AiSlice`
 /// (a document that does not parse as TOML at
@@ -617,6 +654,27 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a8b_checked_load_distinguishes_absent_valid_and_unreliable() {
+        // The A8b public checked loader's taxonomy,
+        // pinned at the surface the CLI consumes:
+        // absent = the empty slice is the truth; a
+        // parseable document = its tolerant slice;
+        // a document that does not parse at all =
+        // unreliable, with a reason.
+        let (dir, path) = temp_state_dir("a8b-checked-load");
+        assert_eq!(load_from_path_checked(&path).unwrap(), AiSlice::default());
+        std::fs::write(&path, "ai_provider = \"Local\"\n").unwrap();
+        let slice = load_from_path_checked(&path).unwrap();
+        assert_eq!(slice.provider.as_deref(), Some("Local"));
+        std::fs::write(&path, "this is = = not toml").unwrap();
+        let err = load_from_path_checked(&path).unwrap_err();
+        assert!(err.contains("not valid TOML"), "the reason names the class: {err}");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(load_from_path_checked(&path).unwrap(), AiSlice::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a7b_ai_owner_writes_preserve_the_viewer_triple_and_unknowns() {
