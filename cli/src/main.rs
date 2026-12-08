@@ -1368,7 +1368,6 @@ enum PickerEffect {
     RemoveProvider(String),
     ReplaceKey(String),
     AddProvider,
-    ManualModel(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1379,8 +1378,36 @@ enum PickerMode {
     PickModel {
         name: String,
         models: Vec<String>,
+        /// Index into the VISIBLE (filtered) models.
         selected: usize,
+        filter: String,
     },
+}
+
+/// The models a PickModel filter admits, as
+/// indices into the full list: the same
+/// case-insensitive substring rule as the
+/// provider page's filter.
+fn visible_model_indices(models: &[String], filter: &str) -> Vec<usize> {
+    let needle = filter.to_lowercase();
+    models
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| needle.is_empty() || m.to_lowercase().contains(&needle))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The model page's navigation rule, the
+/// provider page's clamp: the selection is an
+/// index into the visible list and clamps into
+/// its range after any change to the filter.
+fn clamp_model_selection(selected: usize, visible_count: usize) -> usize {
+    if visible_count == 0 {
+        0
+    } else {
+        selected.min(visible_count - 1)
+    }
 }
 
 struct ModelPicker {
@@ -1471,7 +1498,8 @@ impl ModelPicker {
                 name,
                 models,
                 selected,
-            } => self.pick_model_key(key, &name, &models, selected),
+                filter,
+            } => self.pick_model_key(key, &name, &models, selected, &filter),
         }
     }
 
@@ -1566,40 +1594,72 @@ impl ModelPicker {
         name: &str,
         models: &[String],
         selected: usize,
+        filter: &str,
     ) -> Vec<PickerEffect> {
-        // The manual-entry row sits one past the
-        // last model; the selection clamps over
-        // models + that row.
-        let last = models.len();
-        let set = |picker: &mut ModelPicker, selected: usize| {
+        // The model page has no letter-key
+        // actions, so printable characters TYPE
+        // into a filter directly — no `/` mode
+        // switch (j and k are letters here, as in
+        // the provider page's filter mode); ↑/↓
+        // move over the NARROWED list. There is
+        // no manual-entry row: discovery lists
+        // everything there is to pick.
+        let visible = visible_model_indices(models, filter);
+        let set = |picker: &mut ModelPicker, selected: usize, filter: &str| {
             picker.mode = PickerMode::PickModel {
                 name: name.to_string(),
                 models: models.to_vec(),
                 selected,
+                filter: filter.to_string(),
             };
         };
         match key {
-            PickerKey::Up | PickerKey::Char('k') => {
-                set(self, selected.saturating_sub(1));
+            PickerKey::Up => {
+                set(self, selected.saturating_sub(1), filter);
                 Vec::new()
             }
-            PickerKey::Down | PickerKey::Char('j') => {
-                set(self, (selected + 1).min(last));
+            PickerKey::Down => {
+                set(
+                    self,
+                    clamp_model_selection(selected + 1, visible.len()),
+                    filter,
+                );
                 Vec::new()
             }
-            PickerKey::Enter => {
-                self.mode = PickerMode::Browse;
-                if selected < models.len() {
+            PickerKey::Char(c) => {
+                let mut next = filter.to_string();
+                next.push(c);
+                let count = visible_model_indices(models, &next).len();
+                set(self, clamp_model_selection(selected, count), &next);
+                Vec::new()
+            }
+            PickerKey::Backspace => {
+                let mut next = filter.to_string();
+                next.pop();
+                let count = visible_model_indices(models, &next).len();
+                set(self, clamp_model_selection(selected, count), &next);
+                Vec::new()
+            }
+            PickerKey::Enter => match visible.get(selected) {
+                Some(&i) => {
+                    self.mode = PickerMode::Browse;
                     vec![PickerEffect::SelectProvider {
                         name: name.to_string(),
-                        model: models[selected].clone(),
+                        model: models[i].clone(),
                     }]
-                } else {
-                    vec![PickerEffect::ManualModel(name.to_string())]
                 }
-            }
+                None => Vec::new(),
+            },
             PickerKey::Esc => {
-                self.mode = PickerMode::Browse;
+                if filter.is_empty() {
+                    self.mode = PickerMode::Browse;
+                } else {
+                    // Esc clears the filter first;
+                    // a second Esc (the filter now
+                    // empty) backs out to the
+                    // provider list.
+                    set(self, clamp_model_selection(selected, models.len()), "");
+                }
                 Vec::new()
             }
             _ => Vec::new(),
@@ -1608,10 +1668,11 @@ impl ModelPicker {
 
     /// The runner's discovery result, fed back:
     /// models open the model list; an EMPTY list
-    /// falls back to manual entry (the A8b flow's
-    /// fallback); a failure is reported in the
-    /// message line and returns to the provider
-    /// list with nothing changed.
+    /// is reported in the message line exactly
+    /// like a failure and returns to the provider
+    /// list with nothing changed (the picker has
+    /// no manual-entry fallback — that lives in
+    /// the add/first-run flows only).
     fn on_models(
         &mut self,
         name: &str,
@@ -1623,6 +1684,7 @@ impl ModelPicker {
                     name: name.to_string(),
                     models,
                     selected: 0,
+                    filter: String::new(),
                 };
                 self.message = None;
                 Vec::new()
@@ -1630,9 +1692,9 @@ impl ModelPicker {
             Ok(_) => {
                 self.mode = PickerMode::Browse;
                 self.message = Some(format!(
-                    "gev: discovery returned no models for {name} — type a model name instead."
+                    "gev: discovery returned no models for {name} — nothing was changed."
                 ));
-                vec![PickerEffect::ManualModel(name.to_string())]
+                Vec::new()
             }
             Err(e) => {
                 self.mode = PickerMode::Browse;
@@ -1653,17 +1715,31 @@ impl ModelPicker {
                 name,
                 models,
                 selected,
+                filter,
             } => {
                 lines.push(format!("gev model — models for {name}"));
                 lines.push(String::new());
-                for (i, m) in models.iter().enumerate() {
-                    let cursor = if i == *selected { ">" } else { " " };
-                    lines.push(format!("{cursor} {m}"));
+                let visible = visible_model_indices(models, filter);
+                if visible.is_empty() {
+                    lines.push("  (no models match the filter)".to_string());
                 }
-                let cursor = if *selected == models.len() { ">" } else { " " };
-                lines.push(format!("{cursor} ✎ type a model name instead…"));
+                for (pos, &i) in visible.iter().enumerate() {
+                    let cursor = if pos == *selected { ">" } else { " " };
+                    lines.push(format!("{cursor} {}", models[i]));
+                }
+                if !filter.is_empty() {
+                    lines.push(String::new());
+                    lines.push(format!(
+                        "filter: {filter} ({} of {})",
+                        visible.len(),
+                        models.len()
+                    ));
+                }
                 lines.push(String::new());
-                lines.push("↑/↓ move · Enter select · Esc back".to_string());
+                lines.push(
+                    "type to filter · ↑/↓ move · Enter select · Esc clear, then back"
+                        .to_string(),
+                );
             }
             mode => {
                 lines.push("gev model — providers".to_string());
@@ -1885,38 +1961,6 @@ fn picker_loop(
                     } else {
                         "gev: the add did not complete — the details were shown above."
                             .to_string()
-                    });
-                }
-                PickerEffect::ManualModel(name) => {
-                    let picked = picker_suspend(|| {
-                        let mut tp = TerminalPrompt::new();
-                        match tp.line("type a model name: ") {
-                            Some(text) if !text.trim().is_empty() => {
-                                let model = text.trim().to_string();
-                                let code = model_use(
-                                    &mut tp,
-                                    ai_path,
-                                    state_path,
-                                    &name,
-                                    Some(&model),
-                                );
-                                if code == 0 {
-                                    Some(model)
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                    });
-                    picker_refresh(picker, prompt, ai_path, state_path);
-                    picker.message = Some(match picked {
-                        Some(model) => format!(
-                            "gev: {name} is now the current provider — model {model}."
-                        ),
-                        None => {
-                            "gev: no model was chosen — nothing was changed.".to_string()
-                        }
                     });
                 }
             }
@@ -5000,6 +5044,7 @@ mod tests {
                 name: "Alpha".to_string(),
                 models: vec!["alpha-1".to_string(), "alpha-2".to_string()],
                 selected: 0,
+                filter: String::new(),
             }
         );
         picker.on_key(PickerKey::Down);
@@ -5014,24 +5059,188 @@ mod tests {
     }
 
     #[test]
-    fn picker_model_list_esc_backs_out_and_the_manual_row_is_reachable() {
+    fn picker_model_list_has_no_manual_row_and_esc_backs_out() {
         let mut picker = three_row_picker();
         picker.on_key(PickerKey::Enter);
-        picker.on_models("Alpha", Ok(vec!["alpha-1".to_string()]));
-        // The manual row is one past the last
-        // model; Down clamps onto it.
+        picker.on_models(
+            "Alpha",
+            Ok(vec!["alpha-1".to_string(), "alpha-2".to_string()]),
+        );
+        // No manual-entry row exists on the page:
+        // the rendered lines name no such option,
+        // and Down clamps on the LAST MODEL — one
+        // more Down goes nowhere, and Enter there
+        // picks that model (before this change it
+        // landed on the manual row instead).
+        let lines = picker.view_lines().join("\n");
+        assert!(
+            !lines.contains("type a model name"),
+            "the manual row is gone from the model page: {lines}"
+        );
+        picker.on_key(PickerKey::Down);
         picker.on_key(PickerKey::Down);
         picker.on_key(PickerKey::Down);
         assert_eq!(
             picker.on_key(PickerKey::Enter),
-            vec![PickerEffect::ManualModel("Alpha".to_string())]
+            vec![PickerEffect::SelectProvider {
+                name: "Alpha".to_string(),
+                model: "alpha-2".to_string(),
+            }]
         );
-        // Esc from a fresh model list changes
-        // nothing and returns to Browse.
+        // Esc from a fresh model list (filter
+        // empty) changes nothing and returns to
+        // Browse.
         picker.on_key(PickerKey::Enter);
         picker.on_models("Alpha", Ok(vec!["alpha-1".to_string()]));
         assert!(picker.on_key(PickerKey::Esc).is_empty());
         assert_eq!(picker.mode, PickerMode::Browse);
+    }
+
+    // ---- A8e follow-up 2: the model page's
+    // type-to-filter ------------------------------
+    //
+    // Letters type directly on the model page
+    // (no `/` mode); the highlight is an index
+    // into the visible list and CLAMPS into its
+    // range when the filter narrows past it.
+
+    fn picker_on_alpha_models(models: Vec<&str>) -> ModelPicker {
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Enter);
+        picker.on_models(
+            "Alpha",
+            Ok(models.into_iter().map(str::to_string).collect()),
+        );
+        picker
+    }
+
+    fn picker_type(picker: &mut ModelPicker, text: &str) {
+        for c in text.chars() {
+            picker.on_key(PickerKey::Char(c));
+        }
+    }
+
+    #[test]
+    fn picker_model_page_typing_narrows_and_backspace_widens() {
+        let mut picker = picker_on_alpha_models(vec![
+            "gpt-oss-20b",
+            "gpt-oss-120b",
+            "llama-3.3-70b",
+            "mixtral-8x7b",
+        ]);
+        // Case-insensitive substring over the ids.
+        picker_type(&mut picker, "GPT-OSS-1");
+        match &picker.mode {
+            PickerMode::PickModel {
+                models,
+                selected,
+                filter,
+                ..
+            } => {
+                assert_eq!(filter, "GPT-OSS-1");
+                assert_eq!(
+                    visible_model_indices(models, filter),
+                    vec![1],
+                    "only gpt-oss-120b survives the filter"
+                );
+                assert_eq!(*selected, 0);
+            }
+            other => panic!("still on the model page: {other:?}"),
+        }
+        // The filter is rendered, with the count.
+        let lines = picker.view_lines().join("\n");
+        assert!(
+            lines.contains("filter: GPT-OSS-1 (1 of 4)"),
+            "the filter shows on the page: {lines}"
+        );
+        // Backspace widens the list again.
+        picker.on_key(PickerKey::Backspace);
+        picker.on_key(PickerKey::Backspace);
+        match &picker.mode {
+            PickerMode::PickModel {
+                models, filter, ..
+            } => {
+                assert_eq!(filter, "GPT-OSS");
+                assert_eq!(visible_model_indices(models, filter).len(), 2);
+            }
+            other => panic!("still on the model page: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn picker_model_page_highlight_clamps_when_the_filter_narrows_past_it() {
+        let mut picker = picker_on_alpha_models(vec![
+            "alpha-1", "alpha-2", "beta-1", "beta-2", "beta-3",
+        ]);
+        // Highlight the last of five…
+        for _ in 0..4 {
+            picker.on_key(PickerKey::Down);
+        }
+        // …then narrow to the two alpha models:
+        // the highlight clamps to the last
+        // VISIBLE row instead of pointing past
+        // the narrowed list.
+        picker_type(&mut picker, "alpha");
+        match &picker.mode {
+            PickerMode::PickModel { selected, .. } => {
+                assert_eq!(*selected, 1, "clamped into the narrowed range");
+            }
+            other => panic!("still on the model page: {other:?}"),
+        }
+        // Enter picks the narrowed highlight.
+        assert_eq!(
+            picker.on_key(PickerKey::Enter),
+            vec![PickerEffect::SelectProvider {
+                name: "Alpha".to_string(),
+                model: "alpha-2".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn picker_model_page_esc_clears_the_filter_before_backing_out() {
+        let mut picker =
+            picker_on_alpha_models(vec!["alpha-1", "alpha-2", "beta-1"]);
+        picker_type(&mut picker, "beta");
+        // First Esc: the filter clears, the page
+        // stays open on the full list.
+        assert!(picker.on_key(PickerKey::Esc).is_empty());
+        match &picker.mode {
+            PickerMode::PickModel {
+                models,
+                selected,
+                filter,
+                ..
+            } => {
+                assert_eq!(filter, "");
+                assert_eq!(visible_model_indices(models, filter).len(), 3);
+                assert_eq!(*selected, 0);
+            }
+            other => panic!("the first Esc stays on the model page: {other:?}"),
+        }
+        // Second Esc (filter now empty) backs
+        // out to the provider list.
+        assert!(picker.on_key(PickerKey::Esc).is_empty());
+        assert_eq!(picker.mode, PickerMode::Browse);
+    }
+
+    #[test]
+    fn picker_model_page_enter_on_an_empty_filter_match_picks_nothing() {
+        let mut picker = picker_on_alpha_models(vec!["alpha-1", "alpha-2"]);
+        picker_type(&mut picker, "zzz");
+        assert!(
+            picker.on_key(PickerKey::Enter).is_empty(),
+            "no visible row, no pick"
+        );
+        match &picker.mode {
+            PickerMode::PickModel { .. } => {}
+            other => panic!("still on the model page: {other:?}"),
+        }
+        let lines = picker.view_lines().join("\n");
+        assert!(
+            lines.contains("no models match the filter"),
+            "the empty match is rendered: {lines}"
+        );
     }
 
     #[test]
@@ -5046,12 +5255,18 @@ mod tests {
             message.contains("discovery for Alpha failed") && message.contains("nothing was changed"),
             "the failure is reported distinctly: {message}"
         );
-        // An empty discovery is the manual-entry
-        // fallback, as in the A8b flow.
+        // An empty discovery now reports exactly
+        // like a failure (A8e follow-up 2): the
+        // picker has no manual-entry fallback, so
+        // nothing is effected and nothing changes.
         picker.on_key(PickerKey::Enter);
-        assert_eq!(
-            picker.on_models("Alpha", Ok(Vec::new())),
-            vec![PickerEffect::ManualModel("Alpha".to_string())]
+        assert!(picker.on_models("Alpha", Ok(Vec::new())).is_empty());
+        assert_eq!(picker.mode, PickerMode::Browse);
+        let message = picker.message.clone().unwrap_or_default();
+        assert!(
+            message.contains("discovery returned no models for Alpha")
+                && message.contains("nothing was changed"),
+            "the empty result is reported like the failure: {message}"
         );
     }
 
