@@ -238,14 +238,26 @@ Each item: **verified** (evidence at this tip) or **open**.
 | 13 | Credential redaction in research logs, both hosts | **Verified** (§2 — this checkpoint's canary proof) |
 | 14 | Credentials never accepted as CLI arguments, never printed | **Verified** (no such argument exists; model status/list show references only — A8g sequence asserts no key in list output) |
 | 15 | Dependency boundary: gev links no rrg/tree-sitter; gev-ai boundary intact | **Verified** (§4 — CI steps + local negative checks) |
-| 16 | OpenRouter `usage` field host gate retires once live cost-without-field is confirmed | **OPEN — flagged, not a defect**: the gate (A8e GROQ fix) keeps OpenRouter byte-identical until someone with a live OpenRouter credential confirms cost still returns without the field; then gate and field can both go. Needs Jojo's Windows-side check or a credential on this VM |
+| 16 | OpenRouter `usage` field host gate retires once live cost-without-field is confirmed | **CLOSED (A8g follow-up, 2026-12-08)**: Jojo ran the live check on Windows (through his proxy, `nvidia/nemotron-3.5-lightning:free`) — a streaming request without the field returned a final usage chunk carrying tokens and `"cost":0` with full `cost_details`. Gate and field both deleted; the builder pin flipped to assert absence for openrouter.ai too. Evidence recorded as the Resolution in A8E-RECOVERY.md's GROQ-USAGE-FIX section |
 | 17 | CLI logger registers the turn's key only (editor: all keys) | **Verified with note** — assessed in §1: sound for the CLI's actual exposure |
 
 No other open items found. Nothing structural was silently
-fixed in this checkpoint; item 16 is reported for Jojo's
-decision, as is the standing pre-release proxy question
-(tests-only vs production transport, open since A6 — unchanged
-by A8, does not block acceptance).
+fixed in this checkpoint; item 16 was reported for Jojo's
+decision and has since been **closed** by the A8g follow-up
+(see the table above).
+
+The standing pre-release proxy question (tests-only vs
+production transport, open since A6) is likewise
+**RESOLVED** by Jojo's Windows experiment (2026-12-08),
+record-only, no code changed: the same gev build, two
+terminals — with no proxy env vars set, an OpenRouter ask
+failed with "timeout: connect"; with `HTTP_PROXY` /
+`HTTPS_PROXY` set to his local proxy, the identical ask
+succeeded. Conclusion: the production transport honours
+the standard proxy env vars; proxy stripping is
+tests-only. With item 16 closed and this question
+resolved, acceptance itself is the only remaining open
+item.
 
 ## 9. What A8 leaves standing
 

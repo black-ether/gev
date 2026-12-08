@@ -689,6 +689,55 @@ against this tree's release gev-editor:
    would, over time, support dropping the field
    entirely).
 
+## Resolution (2026-12-08): the gate is retired, the field is dropped
+
+The live check the fallback was waiting for has
+been run — by Jojo, on Windows, through his proxy,
+model `nvidia/nemotron-3.5-lightning:free`: a
+streaming request **without** the top-level
+`"usage": {"include": true}` field returned a
+final usage chunk carrying
+`prompt_tokens`/`completion_tokens`/`total_tokens`
+**and** `"cost":0` with full `cost_details` (the
+cost is 0 because the model is free; the
+accounting structure is present without the ask).
+OpenRouter returns usage and cost automatically,
+exactly as its docs say.
+
+Per Hana's original preferred fix, therefore:
+
+- `build_request_body` never sends the top-level
+  `usage` field, for any provider.
+  `stream_options.include_usage` still goes to
+  everyone.
+- The `usage_include_applies` predicate and the
+  `openrouter.ai` host gate are deleted
+  (`ai/src/client.rs`), along with the editor's
+  re-export of it (`tui/src/ai.rs`).
+- Both hosts' `session_start` `request_params`
+  summaries no longer build through the predicate:
+  they name only the standard asks that every
+  request actually carries, so the log never
+  claims a usage ask that no request sends.
+- Tests: the OpenRouter builder pin is flipped
+  and renamed —
+  `request_body_includes_usage_for_openrouter_hosts`
+  → `request_body_omits_usage_for_openrouter_hosts_too`
+  — asserting the field is absent for
+  openrouter.ai (canonical, mixed-case host,
+  explicit `:443`) with the standard ask intact.
+  The non-OpenRouter pin and the
+  `test_connection` wire pin stand unchanged.
+  Net test delta: **0** (one rename, no adds or
+  removals). Counts at the A8g follow-up tip:
+  root 259, gev-editor 551, gev-ai 307, gev-cli
+  114 — grand total **1231** Linux, expected
+  Windows **1228** (the standing −3 in gev-ai's
+  lib). Editor production code changed (the log
+  descriptor), so the PTY smoke was re-run:
+  **67/67** (log in
+  `~/workspace/a8g-usage-gate-smoke/`).
+
 # A8e follow-up 2 — the picker's model page: type-to-filter, no manual row (2026-12-08)
 
 Jojo, on the model selection page (Enter on a
