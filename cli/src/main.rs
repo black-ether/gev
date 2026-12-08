@@ -41,11 +41,23 @@
 //! with no duplicated logic — and then answers the
 //! original question in the same invocation. Setup
 //! needs a terminal: with stdin/stderr not a TTY it
-//! refuses by name and sends nothing. Companion
-//! delegation (`open`/`new`) is A8c, the `config`
-//! surface is A8e, pipes and `--file` are A8f —
-//! those routes are usage errors here that name
-//! their checkpoint, never silent stubs.
+//! refuses by name and sends nothing.
+//!
+//! A8c adds companion delegation: `gev open …`
+//! forwards its remaining argv to the gev-editor
+//! executable verbatim, and `gev new <path>`
+//! forwards as gev-editor's own `new` route — the
+//! editor is a companion process, discovered
+//! sibling-first (beside the running `gev`) and
+//! then on PATH, spawned with an argv array (never
+//! a shell), stdio inherited, its exit code
+//! propagated exactly. Lite is the absence of the
+//! companion: every AI route works without it, and
+//! only `open`/`new` fail, by name, when it is not
+//! found. The `config` surface is A8e, pipes and
+//! `--file` are A8f — those routes are usage errors
+//! here that name their checkpoint, never silent
+//! stubs.
 //!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
@@ -56,7 +68,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use gev_ai::client::{AiConfig, AiProviders, ChatMessage};
@@ -71,6 +83,8 @@ gev — ask a question, answered by your configured AI provider
 USAGE:
     gev \"question\"          ask
     gev --log \"question\"    ask, with research logging
+    gev open <path>         open in the editor
+    gev new <path>          create and edit a new file
     gev --help              this help
     gev --version           print the version
 
@@ -108,14 +122,15 @@ fn run(args: &[String]) -> i32 {
         // (2) The exact first-token verbs. There is
         // no `ask` verb (Jojo's correction, A8a.1):
         // `gev "question"` is the only direct AI
-        // invocation form.
-        "open" | "new" => {
-            eprintln!(
-                "gev: `gev {first}` is not available in this build — companion \
-                 delegation arrives in A8c. Until then, run gev-editor directly."
-            );
-            2
-        }
+        // invocation form. `open` and `new` are the
+        // editor's, reached by delegation (A8c):
+        // `open` forwards everything after it to
+        // gev-editor verbatim (the editor's own
+        // grammar takes over from there), and `new`
+        // forwards the whole argv, which is exactly
+        // gev-editor's `new <path>` route.
+        "open" => delegate(&args[1..]),
+        "new" => delegate(args),
         "config" => {
             eprintln!(
                 "gev: `gev config` is not available in this build — the \
@@ -236,6 +251,143 @@ fn path_like_input(tokens: &[String]) -> Option<String> {
             }
         }
     }
+}
+
+// ---- Companion delegation (A8c) ------------------
+//
+// `gev` never grows an editor: `open` and `new`
+// hand the invocation to the gev-editor executable
+// and get out of the way. Discovery is
+// sibling-first (the directory of the running
+// `gev`, where a Full bundle installs the two
+// together) and then PATH — a bundle stays
+// self-consistent even when an older install
+// shadows PATH. Execution is an argv array through
+// `std::process::Command`: never a shell
+// interpreter, anywhere in this package. The child
+// inherits stdio untouched (it is a terminal
+// editor; `gev` must not capture, pipe or raw-mode
+// the terminal around it), `gev` waits for it, and
+// its exit code is propagated exactly.
+//
+// Interrupt semantics are the natural child-wait
+// ones: the child runs in `gev`'s own process
+// group / console process group, so Ctrl+C is
+// delivered to both by the terminal itself — `gev`
+// does not survive to translate the code, and none
+// is needed. (On the rare non-signal path where a
+// status has no code, a Unix signal death maps to
+// the conventional 128+signal.)
+
+/// The companion's file name on this platform
+/// (`gev-editor`, `gev-editor.exe` on Windows).
+fn editor_file_name() -> String {
+    format!("gev-editor{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Locate gev-editor: the running executable's own
+/// directory first, then each PATH directory, in
+/// order. On failure, the candidate paths that
+/// were checked, in the order checked — the absent
+/// error names them, so "not found" always says
+/// where it looked. Pure over its inputs so the
+/// precedence is unit-testable without a process.
+fn locate_editor_from(
+    exe_dir: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, Vec<PathBuf>> {
+    let name = editor_file_name();
+    let mut looked: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        looked.push(candidate);
+    }
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            looked.push(candidate);
+        }
+    }
+    Err(looked)
+}
+
+fn locate_editor() -> Result<PathBuf, Vec<PathBuf>> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+    locate_editor_from(exe_dir.as_deref(), std::env::var_os("PATH").as_deref())
+}
+
+/// Hand `forward` (a complete argv tail) to
+/// gev-editor and return the exit code `gev`
+/// itself should exit with: the companion's own
+/// code, propagated exactly, or 1 with a named
+/// error when there is no companion to run.
+fn delegate(forward: &[String]) -> i32 {
+    match locate_editor() {
+        Ok(editor) => run_editor(&editor, forward),
+        Err(looked) => {
+            let places: Vec<String> =
+                looked.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "gev: gev-editor was not found, so the editor cannot be \
+                 opened. Looked for: {}",
+                places.join(", ")
+            );
+            eprintln!(
+                "gev: the editor ships in the Full edition — install \
+                 gev-editor beside gev or on your PATH. Asking questions \
+                 does not need it."
+            );
+            1
+        }
+    }
+}
+
+fn run_editor(editor: &Path, forward: &[String]) -> i32 {
+    let status = Command::new(editor)
+        .args(forward)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match status {
+        Ok(status) => match status.code() {
+            Some(code) => code,
+            None => status_without_code(&status),
+        },
+        Err(e) => {
+            eprintln!(
+                "gev: gev-editor at {} could not be started: {e}",
+                editor.display()
+            );
+            1
+        }
+    }
+}
+
+/// A finished child with no exit code died by
+/// signal (Unix): report the conventional
+/// 128+signal. Anything else without a code is a
+/// plain failure.
+#[cfg(unix)]
+fn status_without_code(status: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    match status.signal() {
+        Some(signal) => 128 + signal,
+        None => 1,
+    }
+}
+
+#[cfg(not(unix))]
+fn status_without_code(_status: &std::process::ExitStatus) -> i32 {
+    1
 }
 
 // ---- The ask host --------------------------------
@@ -1340,12 +1492,93 @@ mod tests {
     }
 
     #[test]
-    fn verbs_and_flags_route_as_usage_errors_in_this_checkpoint() {
-        assert_eq!(run(&tokens(&["open", "x.rs"])), 2);
-        assert_eq!(run(&tokens(&["new", "x.rs"])), 2);
+    fn config_and_unknown_flags_route_as_usage_errors() {
+        // `open`/`new` left this pin at A8c: they
+        // delegate to a real companion process now,
+        // so their routing is covered at binary
+        // level (tests/cli_delegate.rs), not by an
+        // in-process exit code. `config` (A8e) and
+        // unknown flags remain usage errors here.
         assert_eq!(run(&tokens(&["config"])), 2);
         assert_eq!(run(&tokens(&["--bogus"])), 2);
         assert_eq!(run(&tokens(&[])), 2);
+    }
+
+    // ---- A8c companion discovery ------------------
+    //
+    // locate_editor_from is pure over (exe dir,
+    // PATH), so the precedence is pinned here with
+    // scratch directories; the spawn itself is
+    // pinned at binary level in cli_delegate.rs.
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gev-a8c-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plant_editor(dir: &Path) -> PathBuf {
+        let path = dir.join(editor_file_name());
+        std::fs::write(&path, b"fake companion").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_sibling_companion_beats_path() {
+        let sibling_dir = scratch_dir("sibling");
+        let path_dir = scratch_dir("pathdir");
+        let sibling = plant_editor(&sibling_dir);
+        plant_editor(&path_dir);
+        let path_var = std::ffi::OsString::from(path_dir.as_os_str());
+        assert_eq!(
+            locate_editor_from(Some(&sibling_dir), Some(&path_var)),
+            Ok(sibling),
+            "the companion beside gev wins over PATH"
+        );
+        let _ = std::fs::remove_dir_all(&sibling_dir);
+        let _ = std::fs::remove_dir_all(&path_dir);
+    }
+
+    #[test]
+    fn path_is_the_fallback_when_there_is_no_sibling() {
+        let sibling_dir = scratch_dir("nosibling");
+        let path_dir = scratch_dir("pathonly");
+        let on_path = plant_editor(&path_dir);
+        let path_var = std::ffi::OsString::from(path_dir.as_os_str());
+        assert_eq!(
+            locate_editor_from(Some(&sibling_dir), Some(&path_var)),
+            Ok(on_path.clone())
+        );
+        // And with no exe dir at all, PATH still serves.
+        assert_eq!(locate_editor_from(None, Some(&path_var)), Ok(on_path));
+        let _ = std::fs::remove_dir_all(&sibling_dir);
+        let _ = std::fs::remove_dir_all(&path_dir);
+    }
+
+    #[test]
+    fn an_absent_companion_reports_where_it_looked() {
+        let sibling_dir = scratch_dir("absent-sibling");
+        let path_dir = scratch_dir("absent-path");
+        let path_var = std::ffi::OsString::from(path_dir.as_os_str());
+        let looked = locate_editor_from(Some(&sibling_dir), Some(&path_var))
+            .expect_err("no companion was planted anywhere");
+        assert_eq!(
+            looked,
+            vec![
+                sibling_dir.join(editor_file_name()),
+                path_dir.join(editor_file_name()),
+            ],
+            "the failure names the sibling candidate first, then PATH's"
+        );
+        let _ = std::fs::remove_dir_all(&sibling_dir);
+        let _ = std::fs::remove_dir_all(&path_dir);
     }
 
     #[test]
@@ -1365,10 +1598,12 @@ mod tests {
         // the guard has no override.)
         assert!(HELP.contains("gev \"question\""));
         assert!(HELP.contains("gev --log \"question\""), "the one flag is listed: {HELP}");
+        assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
+        assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
-            HELP.lines().count() <= 10,
+            HELP.lines().count() <= 12,
             "the help stays a conventional usage block: {HELP}"
         );
     }
