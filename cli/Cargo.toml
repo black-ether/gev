@@ -1,0 +1,29 @@
+[package]
+name = "gev-cli"
+version = "0.1.0"
+edition = "2021"
+description = "gev — the lightweight AI command line: questions, configuration and routing over the shared gev-ai engine"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/black-ether/rrg"
+
+[[bin]]
+name = "gev"
+path = "src/main.rs"
+
+[dependencies]
+# The entire dependency surface of the lightweight
+# executable (A8 plan R1/R2): the shared engine
+# library, and nothing else. No editor, no rrg
+# library, no tree-sitter, no ratatui/crossterm/
+# syntect — the boundary is the manifest, checked
+# in CI over the resolved closure.
+gev-ai = { path = "../ai" }
+
+[dev-dependencies]
+# Test builds only: the same gev-ai dependency with
+# gevcard's doc-hidden test-support surface on, so
+# the integration tests can stage credential-home
+# fixtures under controlled directory descriptors
+# (the ai package's own pattern). It enters no
+# release build.
+gev-ai = { path = "../ai", features = ["test-support"] }
