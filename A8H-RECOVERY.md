@@ -8,6 +8,14 @@ verification. A8i and A9 NOT begun. Baseline: `fd35372`
 Commits: `95f037b` (implementation + in-process tests),
 `f588993` (binary tests), plus this record.
 
+**Corrective follow-up staged on top** (Jojo's approval,
+2026-12-08): parent-process shell detection — see the
+follow-up section below. Commits `de4ecba` (implementation
++ unit tests), `609e567` (live nested-shell tests), plus
+the record update. The follow-up awaits Jojo's Windows
+manual verification (the six-scenario matrix in its
+section).
+
 ## What was built (gev-cli only; no other package touched)
 
 `gev -c "instruction"` generates ONE shell command for the
@@ -204,6 +212,179 @@ untouched). Goldens untouched.
 gev release: **9,412,832 B** (A8g: 9,398,240 B;
 +14,592 B measured).
 
+## Follow-up (2026-12-08): parent-process shell detection
+
+Jojo's hands-on found the env layer's structural limit:
+environment variables describe the process *ancestry*,
+not the invoking shell. Typing `bash` inside pwsh left
+the pwsh `PSModulePath` footprint in gev's inherited
+environment (detection said PowerShell 7 in a bash
+terminal), and an independently-launched Git Bash had no
+PowerShell footprint at all (detection fell back to
+5.1). Both are inheritance artefacts, and they cut in
+both nesting directions. The investigation
+(`~/workspace/a8h-parent-detect-probe/`) proposed a
+parent-process layer; Jojo approved it with binding
+terms, implemented here exactly:
+
+**Precedence, as built:** explicit `--shell` > a
+recognised **immediate parent** > env detection (the
+table above, unchanged) > the platform fallback.
+Immediate parent ONLY — no ancestry traversal, no
+recursive walk. The parent is consulted only when no
+explicit shell was given.
+
+**Implementation, per platform** (one function,
+`parent_exe_name`, behind cfgs; the dialect mapping is
+the pure `shell_dialect_for_parent_name`):
+
+- **Windows:** ONE ToolHelp snapshot
+  (`CreateToolhelp32Snapshot` / `Process32FirstW` /
+  `Process32NextW`) via the **already-locked
+  windows-sys 0.61.2** — gev-cli now names it under
+  `cfg(windows)` with the one added feature
+  `Win32_System_Diagnostics_ToolHelp`. **No new
+  crate.** Our own entry gives the parent pid; the
+  parent's entry gives its `szExeFile`; both come from
+  the same point-in-time view, so no second lookup can
+  race a reused pid, and no handle to the parent is
+  opened. One correction to the prototype: the name
+  is resolved AFTER the pass, not matched on the fly —
+  the parent's entry normally *precedes* ours in the
+  snapshot (it was created first), so an on-the-fly
+  match would miss it.
+- **Linux:** std-only — ppid parsed from
+  `/proc/self/stat` (after the last `)`, since comm
+  may contain spaces/parens), the parent named by
+  `read_link(/proc/<ppid>/exe)`.
+- **macOS:** the parent layer returns None — env
+  detection only there for now, per Jojo's ruling
+  (no unverified native implementation).
+
+**Recognition set** (exe file name, normalised:
+directory dropped, lowercased, one `.exe` stripped):
+
+| Exe name | Dialect |
+|---|---|
+| `pwsh` | PowerShell 7 |
+| `powershell` | Windows PowerShell 5.1 |
+| `bash` | bash |
+| `cmd` | cmd |
+| `zsh` / `fish` | zsh / fish |
+| `sh`, `dash` | sh (Debian's /bin/sh IS dash) |
+
+Anything else — terminal hosts, IDEs, explorer,
+interpreters, init — is unrecognised and the layer
+stays silent. Every failure mode (parent exited,
+snapshot/read failure, permission denied,
+reparenting) degrades silently to the env layer;
+detection can never make `-c` fail.
+
+**Basis indicator preserved:** the new basis renders
+on the progress line as
+`gev: generating command (bash, from parent shell)…`,
+distinct from Detected (no qualifier) and Fallback
+(`, fallback`). On the Parent basis the command
+prompt names the dialect with NO broadly-compatible
+hedge — that hedge remains the fallback's alone
+(pinned).
+
+**Tests** (gev-cli +5: unit 80 → 83, cli_command
+8 → 10):
+
+- `parent_exe_names_map_to_dialects` — the
+  recognition table, incl. `dash` → sh, case
+  insensitivity (`PWSH.EXE`, `PowerShell.exe`),
+  path reduction, and the unrecognised set staying
+  silent.
+- `the_parent_shell_beats_contradictory_env_evidence`
+  — the precedence composition over synthetic
+  inputs: pwsh-footprint env + bash parent → Bash
+  (Parent); $SHELL=bash env + pwsh parent →
+  PowerShell 7 (Parent); explicit beats parent;
+  no parent → env behaviour exactly as before.
+- `the_parent_basis_prompt_carries_no_fallback_hedge`.
+- `parent_shell_names_the_invoking_shell` (binary,
+  Linux) — gev spawned through script-file shell
+  chains (a trailing no-op defeats the shells'
+  exec-the-last-command optimisation): **bash**
+  alone, **bash → sh** (the parent's exe is dash;
+  the dialect is sh), and **bash → zsh** — all
+  three exercised in this sandbox (the zsh leg is
+  availability-probed for hosts without zsh).
+- `parent_shell_beats_a_contradictory_environment`
+  (binary, Linux) — parent bash with $SHELL
+  claiming zsh resolves to bash on the Parent
+  basis, on the progress line and on the wire.
+
+Windows-side verification here: the production
+`cfg(windows)` function, extracted verbatim,
+compile-checks clean for `x86_64-pc-windows-msvc`
+against windows-sys 0.61.2 (a full-crate local check
+is blocked by `ring`'s build script needing MSVC's
+`lib.exe`, absent on this VM — CI's windows-latest
+job has the tools and builds the full crate), and
+CI is green on both OSes (see below). Windows
+*runtime* behaviour is Jojo's manual matrix.
+
+**Counts and size (follow-up):** grand total
+**1254 Linux** (rrg 259, gev-ai 307, gev-editor 551,
+gev-cli **137**: unit 83, cli_ask 11, cli_command 10,
+cli_delegate 9, cli_model 4, cli_pipes 17,
+cli_setup 3). Expected Windows total: **1249** (the
+standing −3 in gev-ai's lib, +3 platform-independent
+unit tests; the two live parent tests are
+Linux-only). Goldens untouched. gev release:
+**9,416,744 B** — **+3,912 B measured** over the
+A8h baseline (9,412,832 B), below the
+investigation's ≈+7–15 KB prediction. Honest
+scope: this Linux binary carries only the /proc
+implementation; the Windows binary carries the
+ToolHelp code instead (the investigation measured
+≈ +7.1 KB of object code for that function), so
+Jojo's `gev.exe` delta is measured on his side in
+the matrix below.
+
+**Limitations (carried from the investigation):**
+exe-name recognition is a heuristic of the same
+class as the env footprints — a renamed shell
+binary fools it, which is why `--shell` stays above
+it and the basis is printed. WSL interop presents
+the Windows-side launcher as parent, not the Linux
+shell; `--shell` is the answer there. The Linux
+pid-reuse window (parent exits and the pid is
+recycled between reading ppid and the readlink) is
+microscopic and its worst case is a wrong dialect;
+the Windows route is structurally race-free (one
+snapshot). The `cmd /c` case resolves to Cmd — the
+immediate invoker is the context the command runs
+in, which is arguably correct and keeps the rule
+free of special cases.
+
+### Jojo's Windows verification matrix (the follow-up)
+
+Ritual first: `git pull`, rebuild the `cli/`
+manifest, confirm `target\release\gev.exe` is this
+build; note its size against 9,412,832 B (the A8h
+baseline — the Windows-side delta for the ToolHelp
+code). In every scenario run any `gev -c "…"` and
+read the progress line; stdout stays the bare
+command.
+
+| # | Scenario | Expected progress line |
+|---|---|---|
+| 1 | pwsh → enter `bash` (Git Bash) → `gev -c` | `(bash, from parent shell)` — env still carries the pwsh footprint; the parent overrules it |
+| 2 | Git Bash → enter `pwsh` → `gev -c` | `(PowerShell 7, from parent shell)` — env says bash; the parent overrules it |
+| 3 | Independent Git Bash → `gev -c` | `(bash, from parent shell)` — the case that fell back to 5.1 before this follow-up |
+| 4 | Independent PowerShell 7 → `gev -c` | `(PowerShell 7, from parent shell)` |
+| 5 | Independent Windows PowerShell 5.1 → `gev -c` | `(Windows PowerShell 5.1, from parent shell)` |
+| 6 | Independent CMD → `gev -c` | `(cmd, from parent shell)` |
+
+And in any scenario, `--shell <name>` still wins
+over the parent, and a `-c` from a non-shell parent
+(an IDE's run button, a script host) falls through
+to env detection exactly as before.
+
 ## Jojo's manual subset (Windows)
 
 Aligned with `~/workspace/rrg-a8h-verification-checklist.md`:
@@ -212,10 +393,15 @@ Aligned with `~/workspace/rrg-a8h-verification-checklist.md`:
    confirm `target\release\gev.exe` is this build.
 1. From your pwsh terminal in `~\scripts\rrg`:
    `gev -c "show the 5 most recent commits with their dates"`
-   — the progress line names **PowerShell 7** (detected
-   from the pwsh footprint); from a Windows PowerShell
-   5.1 window the same command names **Windows
-   PowerShell 5.1**. Stdout is exactly one command; run
+   — the progress line names **PowerShell 7**; from a
+   Windows PowerShell 5.1 window the same command names
+   **Windows PowerShell 5.1**. (Basis note: at A8h
+   this resolved by env detection; after the
+   parent-process follow-up an independent terminal
+   resolves via the parent layer — `(…, from parent
+   shell)` — and the follow-up's six-scenario matrix
+   above is the current verification for shell
+   choice.) Stdout is exactly one command; run
    it yourself and confirm it does what was asked.
 2. From a `cmd.exe` window:
    `gev -c "list files changed in the last day"` — the
