@@ -342,3 +342,128 @@ pipes as question input, `--file`, invocation-local
 `--provider`/`--model` (A8f); research-logging parity
 (A8g). No `tui/` file changed; no gev-ai surface
 changed beyond the additive checked loader.
+
+## Jojo's follow-up: no logging by default, a dedicated CLI prompt
+
+Three directives from Jojo, landed on this line
+after correction 2 (baseline `bc1c021`), to be
+verified together with A8b:
+
+1. **No logging by default; logging is the
+   `--log` flag.** Before this follow-up the CLI
+   never attached a logger at all — which also
+   meant the A8g "research-logging parity" item
+   had no CLI surface. Now the routing takes one
+   flag: `gev --log "question"` (leading position
+   only; `--log` alone, a second flag, or a
+   `--log` anywhere else is a usage error, and the
+   path-like guard applies to the question after
+   it unchanged). With `--log`, `run_turn` attaches
+   the engine logger exactly as the editor's
+   `ai_log_ensure` does: the directory resolves
+   through `ailog::resolve_log_dir` (the
+   `GEV_AI_LOG_DIR` env var beats `ai.toml`'s
+   `log_dir`, whose value `prepare` now returns
+   from the resolved provider set), `AiLogger::
+   create` makes the session directory, the
+   resolved key is handed over for scrubbing,
+   `session_start` is recorded (the CLI's own
+   field set: host `gev-cli`, no file block — the
+   CLI is document-free), and the logger is
+   attached; the Session then writes the turn and
+   request records itself, and `session_end`
+   lands on drop. With no directory configured the
+   flag notes that on stderr and asks unlogged —
+   the editor's behaviour (logging simply stays
+   off), announced because the user asked by name.
+   Without `--log` no logger exists and no log
+   file is ever created. One manifest consequence,
+   named deliberately: `session_start` takes a
+   `serde_json::Value`, so gev-cli now names
+   `serde_json = "=1.0.154"` (gev-ai's exact pin)
+   directly. serde_json was already in gev-ai's
+   resolved closure at that pin, so the resolved
+   tree gains **no crate** — only the CLI's right
+   to name the type.
+2. **A dedicated CLI system prompt — empty for
+   now.** The CLI no longer passes
+   `context::system_content` anywhere (its one
+   call is deleted, and the messages it hands the
+   session are the user question alone). The
+   finding that shaped the implementation: the
+   wire system message is built inside the
+   Session's dispatch from `system_content(&cfg)`
+   — the host's passed system entry never reached
+   the wire — so a call-site-only change could
+   not have made the prompt the CLI's own.
+   gev-ai therefore gains ONE additive surface:
+   `Session::set_system_prompt(String)` (with the
+   `system_prompt` field). A host that sets it
+   dispatches with its content verbatim; a host
+   that never sets it — the editor, permanently —
+   dispatches with `system_content(&cfg)` exactly
+   as before. `system_content` itself is
+   byte-identical (untouched file region, pins
+   below), and the CLI sets the prompt to
+   `CLI_SYSTEM_PROMPT` — a named constant in
+   gev-cli, empty by Jojo's directive. This
+   supersedes the parked brief
+   `~/workspace/rrg-cli-system-prompt-brief.md`
+   (which proposed a host-selected document-free
+   core inside gev-ai): Jojo chose the simpler
+   CLI-owned blank prompt; the brief is recorded
+   as superseded by this directive, and the
+   editor's cores did not move.
+3. **Regression tests, all binary- or
+   wire-level** (gev-cli; the stub now records
+   request bodies verbatim, under the same
+   blocking discipline):
+   - `a_default_ask_writes_no_log_files` — with
+     `GEV_AI_LOG_DIR` configured into the fixture
+     home, a default ask answers and the log base
+     is never created; a recursive walk of the
+     home finds no log artifact (an artifact in
+     the engine logger's terms: a session
+     directory holding `events.jsonl` / a
+     `payloads/` directory).
+   - `the_log_flag_writes_the_research_log` —
+     the same home WITH `--log`: exactly one
+     session's `events.jsonl` under the log base,
+     its `payloads/` beside it, the records
+     `session_start`, `turn_start`,
+     `request_start`, `request_end`, `turn_end`
+     all present, and the stored credential
+     scrubbed from the log text.
+   - `separate_invocations_do_not_share_
+     conversation_history` — two gev processes,
+     one stub: the second request's body contains
+     its own question and no trace of the first
+     question or the first answer; each
+     invocation is a fresh Session.
+   - `the_wire_carries_the_cli_system_prompt_
+     not_the_editors` — the request body holds no
+     "code-outline viewer" text and no NEED
+     protocol text, and its system message is
+     `{"content":"","role":"system"}` — empty.
+   - `the_log_flag_needs_a_question_and_keeps_
+     the_guard` (unit) — the routing pins above.
+   Editor-unchanged evidence: the full gev-ai
+   suite (lib 278 — incl.
+   `context::tests::system_content_layers_
+   extra_before_core` and the ailog tests — plus
+   integration 21, incl. ai_session 5/5 with its
+   byte-pinned bodies) and the full editor suite
+   (541) pass unchanged, and **zero `tui/` files
+   changed** in this follow-up.
+
+Counts: gev-cli unit 18 → **19** (+1), cli_ask
+6 → **10** (+4), cli_setup 3; gev-cli total
+27 → **32**. gev-ai 299, gev-editor 541, root
+259 — all unchanged. Grand total 1126 →
+**1131** (Linux); expected Windows 1123 →
+**1128**. Goldens untouched. gev release
+**9,097,864 B** (A8b's 9,077,512 B + 20,352 B
+measured: the logger path and the serde_json
+linkage). The EXIT CODES line stays in `--help`
+(Jojo: keep for now); the help stays terse, with
+the one `--log` line added in the same style.

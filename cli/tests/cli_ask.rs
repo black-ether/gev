@@ -33,6 +33,7 @@ struct Stub {
     base_url: String,
     addr: std::net::SocketAddr,
     heads: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<String>>>,
     dropped: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -62,6 +63,7 @@ fn serve_connection(
     stream: &mut std::net::TcpStream,
     chat_response: &str,
     seen_heads: &Mutex<Vec<String>>,
+    seen_bodies: &Mutex<Vec<String>>,
 ) -> bool {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -96,6 +98,8 @@ fn serve_connection(
         }
     }
     lock_unpoisoned(seen_heads).push(head);
+    lock_unpoisoned(seen_bodies)
+        .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
     stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
@@ -103,9 +107,11 @@ fn start_stub(reply_text: &str) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let heads = Arc::new(Mutex::new(Vec::new()));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
     let dropped = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let seen_heads = heads.clone();
+    let seen_bodies = bodies.clone();
     let dropped_count = dropped.clone();
     let stop_flag = stop.clone();
     let chat_response = sse_reply(reply_text);
@@ -121,7 +127,7 @@ fn start_stub(reply_text: &str) -> Stub {
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            if !serve_connection(&mut stream, &chat_response, &seen_heads) {
+            if !serve_connection(&mut stream, &chat_response, &seen_heads, &seen_bodies) {
                 dropped_count.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -130,6 +136,7 @@ fn start_stub(reply_text: &str) -> Stub {
         base_url: format!("http://{addr}/v1"),
         addr,
         heads,
+        bodies,
         dropped,
         stop,
         handle: Some(handle),
@@ -139,6 +146,12 @@ fn start_stub(reply_text: &str) -> Stub {
 impl Stub {
     fn heads(&self) -> Vec<String> {
         lock_unpoisoned(&self.heads).clone()
+    }
+
+    /// The request bodies, verbatim, in arrival
+    /// order — what actually reached the provider.
+    fn bodies(&self) -> Vec<String> {
+        lock_unpoisoned(&self.bodies).clone()
     }
 
     fn dropped(&self) -> usize {
@@ -203,6 +216,13 @@ impl TempHome {
     /// existing-file shape rule sees only what the
     /// fixture put there).
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(args, &[])
+    }
+
+    /// `run`, with extra environment for the child
+    /// (the log tests point `GEV_AI_LOG_DIR` into
+    /// the fixture home this way).
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &std::path::Path)]) -> Output {
         let workdir = self.root.join("work");
         std::fs::create_dir_all(&workdir).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gev"));
@@ -210,6 +230,9 @@ impl TempHome {
             .current_dir(&workdir)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home);
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
         for var in [
             "ALL_PROXY",
             "all_proxy",
@@ -411,6 +434,162 @@ fn a_removed_selected_provider_blocks_the_ask() {
         stub.heads().is_empty(),
         "Keeper was not substituted: nothing reached the endpoint"
     );
+}
+
+/// Every file under `dir`, recursively (relative
+/// paths, sorted) — the log-artifact walk.
+fn walk_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path.strip_prefix(dir).unwrap().to_path_buf());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A log artifact, in the engine logger's terms
+/// (`gev_ai::ailog::AiLogger::create`): a session
+/// directory under the log base holding an
+/// `events.jsonl` and a `payloads/` directory.
+fn is_log_artifact(relative: &std::path::Path) -> bool {
+    relative.ends_with("events.jsonl")
+        || relative
+            .components()
+            .any(|c| c.as_os_str() == "payloads")
+}
+
+#[test]
+fn a_default_ask_writes_no_log_files() {
+    // Even with a log directory fully configured
+    // (GEV_AI_LOG_DIR pointing into the home), a
+    // default invocation attaches no logger: the
+    // ask answers, and the log base is never even
+    // created. Logging is the --log flag's alone.
+    let stub = start_stub(REPLY);
+    let home = stored_home("nolog", &stub);
+    let logs = home.root.join("logs");
+    let output = home.run_with_env(
+        &["What does alpha do?"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(
+        !logs.exists(),
+        "no log directory was created: {:?}",
+        walk_files(&home.root)
+    );
+    let artifacts: Vec<_> = walk_files(&home.home)
+        .into_iter()
+        .filter(|p| is_log_artifact(p))
+        .collect();
+    assert!(artifacts.is_empty(), "no log artifacts in the home: {artifacts:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_log_flag_writes_the_research_log() {
+    // The same home and the same configured log
+    // directory, WITH --log: the engine logger is
+    // attached exactly as the editor attaches it,
+    // and its session directory lands under the
+    // log base with the session's records.
+    let stub = start_stub(REPLY);
+    let home = stored_home("withlog", &stub);
+    let logs = home.root.join("logs");
+    let output = home.run_with_env(
+        &["--log", "What does alpha do?"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let files = walk_files(&logs);
+    let events: Vec<_> = files.iter().filter(|p| p.ends_with("events.jsonl")).collect();
+    assert_eq!(events.len(), 1, "one session's events file: {files:?}");
+    assert!(
+        files.iter().any(|p| p.components().any(|c| c.as_os_str() == "payloads")),
+        "the session's payloads directory exists: {files:?}"
+    );
+    let text = std::fs::read_to_string(logs.join(&events[0])).unwrap();
+    for kind in ["session_start", "turn_start", "request_start", "request_end", "turn_end"] {
+        assert!(text.contains(&format!("\"{kind}\"")), "the log records {kind}: {text}");
+    }
+    assert!(
+        !text.contains(SECRET),
+        "the stored credential is scrubbed from the log: {text}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn separate_invocations_do_not_share_conversation_history() {
+    // Two separate gev processes, one stub: the
+    // second request's body is a fresh conversation
+    // — it carries its own question and no trace of
+    // the first question or the first answer. Each
+    // invocation is a fresh Session; nothing is
+    // resumed from anywhere.
+    let stub = start_stub(REPLY);
+    let home = stored_home("history", &stub);
+    let first = home.run(&["What does alpha do?"]);
+    assert_eq!(first.status.code(), Some(0), "stderr: {}", stderr(&first));
+    let second = home.run(&["Where does beta live?"]);
+    assert_eq!(second.status.code(), Some(0), "stderr: {}", stderr(&second));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "one request per invocation");
+    assert!(bodies[0].contains("What does alpha do?"));
+    assert!(bodies[1].contains("Where does beta live?"));
+    assert!(
+        !bodies[1].contains("What does alpha do?"),
+        "the second request carries no first question: {}",
+        bodies[1]
+    );
+    assert!(
+        !bodies[1].contains(REPLY),
+        "the second request carries no first answer: {}",
+        bodies[1]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_wire_carries_the_cli_system_prompt_not_the_editors() {
+    // The CLI's own system prompt is empty and the
+    // editor's document-protocol core never reaches
+    // the wire on a CLI ask: the request body holds
+    // no viewer/NEED text, and its system message
+    // content is empty.
+    let stub = start_stub(REPLY);
+    let home = stored_home("prompt", &stub);
+    let output = home.run(&["What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert!(
+        !body.contains("code-outline viewer"),
+        "no editor system prompt on the wire: {body}"
+    );
+    assert!(
+        !body.contains("NEED:"),
+        "no NEED protocol text on the wire: {body}"
+    );
+    assert!(
+        body.contains("{\"content\":\"\",\"role\":\"system\"}"),
+        "the system message is the CLI's own, empty: {body}"
+    );
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
