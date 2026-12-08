@@ -82,6 +82,26 @@
 //! handled, so typed and pasted keys are visible
 //! as they land (the value itself never is).
 //!
+//! A8f adds pipes and document context: piped
+//! stdin is the question when no question
+//! argument is given, and the document beside an
+//! argument question; `--file <path>` makes a
+//! file the document; `--provider`/`--model`
+//! select for one invocation only (no state
+//! writes). A document turn rides the shared
+//! Session machinery over a SNAPSHOT of the
+//! document — the bytes gev read at invocation
+//! start, identified by their content hash —
+//! and NEED fetches serve from that snapshot,
+//! never from a re-read. Structure for a source
+//! file comes from the `rrg` companion
+//! SUBPROCESS (sibling-first discovery, one
+//! `--json` invocation, hash-verified against
+//! the snapshot — the contract is written down
+//! in A8F-RECOVERY.md before the code); gev
+//! never links rrg. Without rrg the turn degrades
+//! to the plain document, announced on stderr.
+//!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
 //! deltas, no NEED protocol text); progress,
@@ -104,13 +124,16 @@ const HELP: &str = "\
 gev — ask a question, answered by your configured AI provider
 
 USAGE:
-    gev \"question\"          ask
-    gev --log \"question\"    ask, with research logging
-    gev open <path>         open in the editor
-    gev new <path>          create and edit a new file
-    gev model               provider and model settings
-    gev --help              this help
-    gev --version           print the version
+    gev \"question\"             ask
+    gev --log \"question\"       ask, with research logging
+    gev --file <path> \"…\"      ask about a file
+    gev --provider <name> \"…\"  ask via one provider, this once
+    gev --model <id> \"…\"       ask with one model, this once
+    gev open <path>            open in the editor
+    gev new <path>             create and edit a new file
+    gev model                  provider and model settings
+    gev --help                 this help
+    gev --version              print the version
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 ";
@@ -120,13 +143,58 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    ExitCode::from(run(&args) as u8)
+    // Only the ask route reads stdin (for a piped
+    // question or document), and only when stdin
+    // is not a terminal. The read happens HERE, in
+    // main, so `run` itself stays free of stdin
+    // acquisition — the routing tests drive it
+    // in-process with no pipe and must never block
+    // on one.
+    let piped = match collect_piped_stdin(&args) {
+        Ok(piped) => piped,
+        Err(code) => return ExitCode::from(code as u8),
+    };
+    ExitCode::from(run_with_stdin(&args, piped.as_deref()) as u8)
+}
+
+/// Read stdin's full contents when this
+/// invocation could be an ask and stdin is piped;
+/// `Ok(None)` when stdin is a terminal, or when
+/// the route is a verb route (delegation inherits
+/// the terminal untouched; `model` never reads
+/// stdin). A read failure names itself and is the
+/// invocation's exit code.
+fn collect_piped_stdin(args: &[String]) -> Result<Option<String>, i32> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    let first = args.first().map(|a| a.as_str());
+    let verb_route = matches!(first, Some("open" | "new" | "model" | "config"))
+        || (args.len() == 1 && matches!(first, Some("--help" | "-h" | "--version")));
+    if verb_route {
+        return Ok(None);
+    }
+    let mut buf = String::new();
+    match std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut buf) {
+        Ok(_) => Ok(Some(buf)),
+        Err(e) => {
+            eprintln!("gev: stdin could not be read: {e}");
+            Err(1)
+        }
+    }
 }
 
 /// The whole routing decision, returning the
 /// process exit code. Split from `main` so the
 /// shape rules are unit-testable without a process.
+/// `run` itself never reads stdin: the piped text
+/// (when `main` collected any) arrives as data.
 fn run(args: &[String]) -> i32 {
+    run_with_stdin(args, None)
+}
+
+fn run_with_stdin(args: &[String], piped: Option<&str>) -> i32 {
     // (1) --help / --version as sole arguments.
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         print!("{HELP}");
@@ -136,12 +204,18 @@ fn run(args: &[String]) -> i32 {
         println!("gev {VERSION}");
         return 0;
     }
-    if args.is_empty() {
-        eprint!("{HELP}");
-        return 2;
-    }
-
-    let first = args[0].as_str();
+    // Bare `gev` is NOT decided here: with piped
+    // stdin it is a question from the pipe (A8f),
+    // and only the ask route — which reads the
+    // pipe — can tell the two apart. It falls
+    // through to the ask route like any non-verb
+    // invocation; the ask route renders the usage
+    // error itself when there is nothing to ask.
+    let first = if args.is_empty() {
+        ""
+    } else {
+        args[0].as_str()
+    };
     match first {
         // (2) The exact first-token verbs. There is
         // no `ask` verb (Jojo's correction, A8a.1):
@@ -174,60 +248,179 @@ fn run(args: &[String]) -> i32 {
             );
             2
         }
-        // (3) `--log`, the one flag the question
-        // invocation takes: it leads the question
-        // (`gev --log "question"`) and turns on
-        // research logging for that ask. Everything
-        // after it is the question, shape-checked
-        // exactly like the plain ask.
-        _ if first == "--log" => {
-            let rest = &args[1..];
-            if rest.is_empty() {
-                eprint!("{HELP}");
-                return 2;
+        // (3) Everything else is the ask route:
+        // the ask flags (`--log`, and A8f's
+        // `--file` / `--provider` / `--model`)
+        // lead, the question follows, and piped
+        // stdin is resolved there (question source
+        // or document). See `parse_ask_args` and
+        // `ask_route`.
+        _ => ask_route(args, piped),
+    }
+}
+
+// ---- The ask route's grammar (A8f) ---------------
+//
+// The ask flags lead the question: `--log` (no
+// value), `--file <path>`, `--provider <name>`,
+// `--model <id>`, in any order, each at most
+// meaningful once (a repeat's last value wins).
+// The first non-flag token starts the question;
+// every remaining token joins it, and a `--` token
+// among them is a usage error — flags never appear
+// inside a question. Parsing is pure (no I/O), so
+// the whole grammar is unit-pinnable; the route
+// then applies the path-like guard to the question
+// tokens exactly as the pre-A8f grammar did, and
+// resolves piped stdin.
+
+struct AskArgs {
+    log: bool,
+    file: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    /// The question tokens, when any were given.
+    /// `None` — flags only, or no arguments at
+    /// all — leaves the question to piped stdin.
+    question_tokens: Option<Vec<String>>,
+}
+
+#[derive(Debug)]
+enum AskParseError {
+    /// A leading `--` token that is not an ask
+    /// flag (this is also where a bare `--` lands:
+    /// the delimiter mechanism does not exist).
+    UnknownFlag(String),
+    /// A value flag with no value after it (or
+    /// another flag where its value belongs).
+    MissingValue(&'static str),
+    /// A `--` token after the question started.
+    FlagInQuestion(String),
+}
+
+impl AskParseError {
+    fn render(&self) -> String {
+        match self {
+            AskParseError::UnknownFlag(flag) => {
+                format!("gev: unknown flag {flag} (see `gev --help`)\n")
             }
-            if rest.iter().any(|a| a.starts_with("--")) {
-                eprintln!(
-                    "gev: --log leads the question and takes no further \
-                     flags (see `gev --help`)"
-                );
-                return 2;
+            AskParseError::MissingValue(flag) => {
+                format!("gev: {flag} needs a value (see `gev --help`)\n")
             }
-            if let Some(input) = path_like_input(rest) {
-                eprintln!(
-                    "gev: {input} looks like a file path — open it with \
-                     `gev open <path>`"
-                );
-                return 2;
-            }
-            ask(&rest.join(" "), true)
-        }
-        // (4) Any other `--` flag is a usage error
-        // in this checkpoint (the ask-route flags
-        // are recognised from A8f).
-        _ if first.starts_with("--") => {
-            eprintln!("gev: unknown flag {first} (see `gev --help`)");
-            2
-        }
-        // (5) The implicit ask, shape-checked.
-        _ => {
-            if args.iter().any(|a| a.starts_with("--")) {
-                eprintln!(
-                    "gev: flags are not recognised on the implicit ask route \
-                     — only a leading --log (see `gev --help`)"
-                );
-                return 2;
-            }
-            if let Some(input) = path_like_input(args) {
-                eprintln!(
-                    "gev: {input} looks like a file path — open it with \
-                     `gev open <path>`"
-                );
-                return 2;
-            }
-            ask(&args.join(" "), false)
+            AskParseError::FlagInQuestion(flag) => format!(
+                "gev: flags must lead the question — {flag} comes after \
+                 it started (see `gev --help`)\n"
+            ),
         }
     }
+}
+
+fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
+    let mut parsed = AskArgs {
+        log: false,
+        file: None,
+        provider: None,
+        model: None,
+        question_tokens: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--log" => {
+                parsed.log = true;
+                i += 1;
+            }
+            "--file" | "--provider" | "--model" => {
+                // The error names the flag as a
+                // literal, not the borrowed token.
+                let flag: &'static str = match arg {
+                    "--file" => "--file",
+                    "--provider" => "--provider",
+                    _ => "--model",
+                };
+                let value = match args.get(i + 1) {
+                    Some(value) if !value.starts_with("--") => value.clone(),
+                    _ => return Err(AskParseError::MissingValue(flag)),
+                };
+                match arg {
+                    "--file" => parsed.file = Some(value),
+                    "--provider" => parsed.provider = Some(value),
+                    _ => parsed.model = Some(value),
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--") => {
+                return Err(AskParseError::UnknownFlag(arg.to_string()));
+            }
+            _ => break,
+        }
+    }
+    let rest = &args[i..];
+    if !rest.is_empty() {
+        if let Some(flag) = rest.iter().find(|a| a.starts_with("--")) {
+            return Err(AskParseError::FlagInQuestion(flag.clone()));
+        }
+        parsed.question_tokens = Some(rest.to_vec());
+    }
+    Ok(parsed)
+}
+
+/// The ask route: parse, guard, resolve stdin,
+/// and run the ask. Stdin's two roles (A8f,
+/// plan §3): with no question argument, piped
+/// text IS the question; beside an argument
+/// question, piped text is the turn's document.
+/// Whitespace-only piped text is no input at all.
+/// `--file` and a content-bearing pipe are two
+/// document sources for one turn — refused as
+/// ambiguous, a usage error, before anything is
+/// read or sent. `piped` is the text `main`
+/// collected from stdin (`None` — a terminal, or
+/// nothing piped — in every in-process test).
+fn ask_route(args: &[String], piped: Option<&str>) -> i32 {
+    let parsed = match parse_ask_args(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprint!("{}", err.render());
+            return 2;
+        }
+    };
+    if let Some(tokens) = &parsed.question_tokens {
+        if let Some(input) = path_like_input(tokens) {
+            eprintln!(
+                "gev: {input} looks like a file path — open it with \
+                 `gev open <path>`"
+            );
+            return 2;
+        }
+    }
+    let piped_text = piped.filter(|text| !text.trim().is_empty());
+    if parsed.file.is_some() && piped_text.is_some() {
+        eprintln!(
+            "gev: --file and piped stdin cannot both supply the document \
+             — use one or the other (see `gev --help`)"
+        );
+        return 2;
+    }
+    let (question, stdin_context) = match (&parsed.question_tokens, &piped_text) {
+        (Some(tokens), _) => (tokens.join(" "), piped_text.map(|t| t.to_string())),
+        (None, Some(text)) => (text.trim().to_string(), None),
+        (None, None) => {
+            eprint!("{HELP}");
+            return 2;
+        }
+    };
+    ask(&AskSpec {
+        question,
+        stdin_context,
+        file: parsed.file,
+        selection: Selection {
+            provider: parsed.provider,
+            model: parsed.model,
+        },
+        log: parsed.log,
+    })
 }
 
 // ---- The path-like rejection (R3.2) --------------
@@ -320,21 +513,24 @@ fn editor_file_name() -> String {
     format!("gev-editor{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Locate gev-editor: the running executable's own
-/// directory first, then each PATH directory, in
-/// order. On failure, the candidate paths that
-/// were checked, in the order checked — the absent
-/// error names them, so "not found" always says
-/// where it looked. Pure over its inputs so the
-/// precedence is unit-testable without a process.
-fn locate_editor_from(
+/// Locate a companion by file name: the running
+/// executable's own directory first, then each
+/// PATH directory, in order. On failure, the
+/// candidate paths that were checked, in the
+/// order checked — the absent error names them,
+/// so "not found" always says where it looked.
+/// Pure over its inputs so the precedence is
+/// unit-testable without a process. Both
+/// companions (gev-editor, A8c; rrg, A8f) are
+/// discovered this one way.
+fn locate_companion_from(
+    name: &str,
     exe_dir: Option<&Path>,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, Vec<PathBuf>> {
-    let name = editor_file_name();
     let mut looked: Vec<PathBuf> = Vec::new();
     if let Some(dir) = exe_dir {
-        let candidate = dir.join(&name);
+        let candidate = dir.join(name);
         if candidate.is_file() {
             return Ok(candidate);
         }
@@ -342,7 +538,7 @@ fn locate_editor_from(
     }
     if let Some(path_var) = path_var {
         for dir in std::env::split_paths(path_var) {
-            let candidate = dir.join(&name);
+            let candidate = dir.join(name);
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -350,6 +546,38 @@ fn locate_editor_from(
         }
     }
     Err(looked)
+}
+
+/// Locate gev-editor (see `locate_companion_from`).
+fn locate_editor_from(
+    exe_dir: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, Vec<PathBuf>> {
+    locate_companion_from(&editor_file_name(), exe_dir, path_var)
+}
+
+/// The rrg companion's file name on this platform
+/// (`rrg`, `rrg.exe` on Windows).
+fn rrg_file_name() -> String {
+    format!("rrg{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Locate the rrg companion for structural
+/// retrieval (A8f contract C1): sibling-first,
+/// then PATH, exactly as the editor is located.
+/// Absence is a normal outcome (the plain-document
+/// fallback), so it comes back as `None`, not an
+/// error with a looked-list.
+fn locate_rrg() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+    locate_companion_from(
+        &rrg_file_name(),
+        exe_dir.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+    .ok()
 }
 
 fn locate_editor() -> Result<PathBuf, Vec<PathBuf>> {
@@ -2031,6 +2259,442 @@ impl HostDocument for EmptyDoc {
     }
 }
 
+// ---- Document snapshots (A8f) --------------------
+//
+// A document turn serves ONE snapshot: the bytes
+// gev read at invocation start. Its identity is
+// its CONTENT HASH — FNV-1a over the raw bytes,
+// the same function rrg reports in its JSON
+// outline — never mtime+length. Structure for a
+// source file comes from the rrg SUBPROCESS under
+// the contract written in A8F-RECOVERY.md (C1–C8):
+// one `rrg --json -d 32 <path>` invocation whose
+// reported hash must equal the snapshot's before
+// its sections are trusted; one re-read + retry on
+// a mismatch, then a named refusal. After that
+// check the original path is never read again —
+// every NEED fetch (lines, section, find) is
+// served from the snapshot in-process, so a file
+// changing on disk mid-turn cannot leak into the
+// turn. gev links no part of rrg for any of this.
+
+/// FNV-1a 64-bit over `data`, first 6 hex chars of
+/// the 16-digit form — rrg's `fnv1a_hex`, mirrored
+/// (gev cannot link rrg to share it; the algorithm
+/// is the contract's identity function, C3/C4, and
+/// the mirror is pinned against values the real
+/// rrg binary produced).
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")[..6].to_string()
+}
+
+/// Normalize file text into lines — rrg's
+/// `normalize_lines`, mirrored for the same reason
+/// as the hash: strip a leading BOM, unify CRLF
+/// and lone CR to LF, split (a trailing newline
+/// creates no phantom line; empty text is no
+/// lines). Section line ranges from rrg and the
+/// snapshot's lines must be one coordinate system,
+/// so the rule must be rrg's, not a near miss.
+fn normalize_lines(text: &str) -> Vec<String> {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let owned;
+    let unified: &str = if stripped.contains('\r') {
+        owned = stripped.replace("\r\n", "\n").replace('\r', "\n");
+        &owned
+    } else {
+        stripped
+    };
+    unified.lines().map(|l| l.to_string()).collect()
+}
+
+/// One document snapshot: the turn's whole world.
+/// `lines` is the content every fetch serves;
+/// `sections` is the (possibly empty) structure
+/// over those lines; `outline` is the folded
+/// outline text for the first message (empty when
+/// there is no structure); `hash` is the
+/// snapshot's content identity.
+struct SnapshotDoc {
+    /// Display name for the context message (the
+    /// `--file` path as given, or `piped input`).
+    name: String,
+    /// Language id for the context message and its
+    /// fences (rrg's `lang` when structure was
+    /// used; the file extension, or `text`, when
+    /// not).
+    lang: String,
+    outline: String,
+    lines: Vec<String>,
+    sections: Vec<gev_ai::retrieval::SectionEntry>,
+    hash: String,
+}
+
+impl SnapshotDoc {
+    /// The stdin document: the piped bytes are the
+    /// snapshot. No path, no extension, no
+    /// structure (contract C5).
+    fn from_piped(text: &str) -> SnapshotDoc {
+        SnapshotDoc {
+            name: "piped input".to_string(),
+            lang: "text".to_string(),
+            outline: String::new(),
+            lines: normalize_lines(text),
+            sections: Vec::new(),
+            hash: fnv1a_hex(text.as_bytes()),
+        }
+    }
+
+    /// The first user message of a document turn:
+    /// the shared `context_message` builder, with
+    /// the target the whole document (plan §4.4 —
+    /// no cursor exists in CLI form, so no section
+    /// target is fabricated; the NEED loop is how
+    /// a section gets asked for).
+    fn context_message(&self, question: &str) -> String {
+        let source = self.lines.join("\n");
+        let end = self.lines.len().max(1);
+        let target = gev_ai::context::Target {
+            title: self.name.clone(),
+            breadcrumb: self.name.clone(),
+            start_line: 1,
+            end_line: end,
+            source: source.clone(),
+            gap: false,
+            selection: false,
+            blocks: vec![gev_ai::context::TargetBlock {
+                start_line: 1,
+                end_line: end,
+                source,
+            }],
+            container: None,
+        };
+        gev_ai::context::context_message(
+            &self.name,
+            &self.lang,
+            &self.outline,
+            &target,
+            question,
+        )
+    }
+}
+
+impl HostDocument for SnapshotDoc {
+    fn source_lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
+        self.sections.clone()
+    }
+
+    /// Find over the snapshot: the 0-based index of
+    /// every match of `term`, one entry per
+    /// occurrence (a line matching three times
+    /// appears three times) — the trait's spelling,
+    /// served from the snapshot's lines, never from
+    /// a subprocess re-read (contract C5).
+    fn find_match_lines(&self, term: &str) -> Vec<usize> {
+        if term.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            for _ in 0..line.matches(term).count() {
+                out.push(i);
+            }
+        }
+        out
+    }
+}
+
+/// One section of rrg's JSON outline, as gev reads
+/// it (contract C3): the fields gev needs, nothing
+/// else.
+struct RrgSection {
+    description: String,
+    kind: String,
+    start_line: usize,
+    end_line: usize,
+    children: Vec<RrgSection>,
+}
+
+/// rrg's JSON outline for one file (contract C3).
+struct RrgOutline {
+    hash: String,
+    lang: String,
+    total_lines: usize,
+    sections: Vec<RrgSection>,
+}
+
+fn parse_rrg_section(value: &serde_json::Value) -> Option<RrgSection> {
+    let children = value
+        .get("children")?
+        .as_array()?
+        .iter()
+        .map(parse_rrg_section)
+        .collect::<Option<Vec<_>>>()?;
+    Some(RrgSection {
+        description: value.get("description")?.as_str()?.to_string(),
+        kind: value.get("kind")?.as_str()?.to_string(),
+        start_line: value.get("start_line")?.as_u64()? as usize,
+        end_line: value.get("end_line")?.as_u64()? as usize,
+        children,
+    })
+}
+
+/// Parse the one JSON object rrg prints for a
+/// single file. Any missing needed field is a
+/// contract miss — `None`, which the caller treats
+/// as no-structure (contract C7), never a guess.
+fn parse_rrg_outline(stdout: &[u8]) -> Option<RrgOutline> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let line = text.lines().find(|l| !l.trim().is_empty())?;
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let sections = value
+        .get("sections")?
+        .as_array()?
+        .iter()
+        .map(parse_rrg_section)
+        .collect::<Option<Vec<_>>>()?;
+    Some(RrgOutline {
+        hash: value.get("hash")?.as_str()?.to_string(),
+        lang: value.get("lang")?.as_str()?.to_string(),
+        total_lines: value.get("total_lines")?.as_u64()? as usize,
+        sections,
+    })
+}
+
+/// The contract's one invocation (C2):
+/// `rrg --json -d 32 <path>`, argv array, stdin
+/// null, stdout captured. A spawn failure, a
+/// non-zero exit, or an unparseable payload is
+/// `None` — no structure — never a partial read.
+fn run_rrg_outline(rrg: &Path, file_path: &str) -> Option<RrgOutline> {
+    let output = Command::new(rrg)
+        .args(["--json", "-d", "32"])
+        .arg(file_path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_rrg_outline(&output.stdout)
+}
+
+/// A section's display title: its description,
+/// falling back to its kind when the description
+/// is empty — the editor's `section_title` rule,
+/// so gev's outline text and breadcrumbs spell
+/// sections the way the editor does.
+fn rrg_section_title(section: &RrgSection) -> String {
+    let d = section.description.trim();
+    if d.is_empty() {
+        section.kind.trim().to_string()
+    } else {
+        d.to_string()
+    }
+}
+
+/// The folded outline text, in the editor's
+/// `outline_context` format: one line per section,
+/// four spaces, two more per depth, then
+/// `{start}-{end}  {title}`. No `>>>` marker — the
+/// CLI's target is the whole document.
+fn render_outline_text(sections: &[RrgSection]) -> String {
+    fn walk(out: &mut String, sections: &[RrgSection], depth: usize) {
+        for s in sections {
+            out.push_str("    ");
+            for _ in 0..depth {
+                out.push_str("  ");
+            }
+            out.push_str(&format!(
+                "{}-{}  {}\n",
+                s.start_line,
+                s.end_line,
+                rrg_section_title(s)
+            ));
+            walk(out, &s.children, depth + 1);
+        }
+    }
+    let mut out = String::new();
+    walk(&mut out, sections, 0);
+    out
+}
+
+/// The flat section entries for NEED section
+/// fetches: breadcrumb paths (titles joined with
+/// ` > `, no file name — the retrieval protocol's
+/// spelling) with line ranges, in tree order.
+fn flatten_section_entries(
+    sections: &[RrgSection],
+) -> Vec<gev_ai::retrieval::SectionEntry> {
+    fn walk(
+        out: &mut Vec<gev_ai::retrieval::SectionEntry>,
+        sections: &[RrgSection],
+        crumbs: &mut Vec<String>,
+    ) {
+        for s in sections {
+            crumbs.push(rrg_section_title(s));
+            out.push(gev_ai::retrieval::SectionEntry {
+                path: crumbs.join(" > "),
+                start_line: s.start_line,
+                end_line: s.end_line,
+            });
+            walk(out, &s.children, crumbs);
+            crumbs.pop();
+        }
+    }
+    let mut out = Vec::new();
+    walk(&mut out, sections, &mut Vec::new());
+    out
+}
+
+/// The verified parts of one snapshot read: the
+/// normalized lines every fetch serves, and the
+/// content hash that identifies them.
+struct SnapshotParts {
+    lines: Vec<String>,
+    hash: String,
+}
+
+/// Read a `--file` document's bytes into snapshot
+/// parts, applying the text rules: NUL bytes or
+/// invalid UTF-8 mean this is not a text document
+/// a question can be asked about — a named
+/// failure, exit 1, before any resolution or
+/// network use.
+fn snapshot_parts(path_str: &str, bytes: &[u8]) -> Result<SnapshotParts, i32> {
+    if bytes.contains(&0) {
+        eprintln!(
+            "gev: the file {path_str} looks like a binary file (it contains \
+             NUL bytes) — nothing was sent."
+        );
+        return Err(1);
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        eprintln!(
+            "gev: the file {path_str} is not a text file (not valid \
+             UTF-8) — nothing was sent."
+        );
+        return Err(1);
+    };
+    Ok(SnapshotParts {
+        lines: normalize_lines(text),
+        hash: fnv1a_hex(bytes),
+    })
+}
+
+fn read_file_bytes(path_str: &str) -> Result<Vec<u8>, i32> {
+    match std::fs::read(Path::new(path_str)) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            eprintln!(
+                "gev: the file {path_str} could not be read: {e} — nothing \
+                 was sent."
+            );
+            Err(1)
+        }
+    }
+}
+
+/// A plain document over snapshot parts: the whole
+/// text, no structure, the extension (or `text`)
+/// as the language.
+fn plain_doc(name: &str, lang: &str, parts: &SnapshotParts) -> SnapshotDoc {
+    SnapshotDoc {
+        name: name.to_string(),
+        lang: lang.to_string(),
+        outline: String::new(),
+        lines: parts.lines.clone(),
+        sections: Vec::new(),
+        hash: parts.hash.clone(),
+    }
+}
+
+/// A structural document: rrg's hash-verified
+/// outline over the snapshot's lines.
+fn structural_doc(name: &str, parts: &SnapshotParts, outline: &RrgOutline) -> SnapshotDoc {
+    SnapshotDoc {
+        name: name.to_string(),
+        lang: outline.lang.clone(),
+        outline: render_outline_text(&outline.sections),
+        lines: parts.lines.clone(),
+        sections: flatten_section_entries(&outline.sections),
+        hash: parts.hash.clone(),
+    }
+}
+
+/// Build the `--file` document (contract C4–C7):
+/// read the snapshot, and for a source file
+/// (extension in the outline-supported set) try
+/// to certify rrg's structure against it by
+/// content hash — one retry on a fresh snapshot
+/// when the file changed between the two reads,
+/// then a named refusal. Every degradation is
+/// announced on stderr; the refusal is the only
+/// hard failure besides an unreadable/non-text
+/// file.
+fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
+    let path = Path::new(path_str);
+    let parts = snapshot_parts(path_str, &read_file_bytes(path_str)?)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let lang = ext.clone().unwrap_or_else(|| "text".to_string());
+    let is_source = ext
+        .as_deref()
+        .is_some_and(|e| KNOWN_EXTENSIONS.contains(&e));
+    if !is_source {
+        return Ok(plain_doc(path_str, &lang, &parts));
+    }
+    let Some(rrg) = locate_rrg() else {
+        eprintln!(
+            "gev: rrg was not found (beside gev or on PATH), so structural \
+             retrieval is unavailable for {path_str} — asking with the \
+             plain document."
+        );
+        return Ok(plain_doc(path_str, &lang, &parts));
+    };
+    let Some(outline) = run_rrg_outline(&rrg, path_str) else {
+        eprintln!(
+            "gev: rrg's outline for {path_str} could not be used — asking \
+             with the plain document."
+        );
+        return Ok(plain_doc(path_str, &lang, &parts));
+    };
+    if outline.hash == parts.hash && outline.total_lines == parts.lines.len() {
+        return Ok(structural_doc(path_str, &parts, &outline));
+    }
+    // The file changed between gev's read and
+    // rrg's (or the two views otherwise disagree):
+    // one retry over a fresh snapshot (C4).
+    let parts = snapshot_parts(path_str, &read_file_bytes(path_str)?)?;
+    let Some(outline) = run_rrg_outline(&rrg, path_str) else {
+        eprintln!(
+            "gev: rrg's outline for {path_str} could not be used — asking \
+             with the plain document."
+        );
+        return Ok(plain_doc(path_str, &lang, &parts));
+    };
+    if outline.hash == parts.hash && outline.total_lines == parts.lines.len() {
+        return Ok(structural_doc(path_str, &parts, &outline));
+    }
+    eprintln!(
+        "gev: the file {path_str} kept changing while it was being read, \
+         so no single snapshot of it can be certified — nothing was sent. \
+         Run gev again."
+    );
+    Err(1)
+}
+
 fn env_get(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
@@ -2778,10 +3442,81 @@ fn manual_model(prompt: &mut dyn Prompt, cfg: &AiConfig) -> Option<String> {
 /// config and the installed store are ready for
 /// the session; on failure the exit code is
 /// returned and every refusal has been announced.
+/// Invocation-local selection (A8f): the
+/// `--provider` / `--model` flags. They steer THIS
+/// invocation's resolution and nothing else — no
+/// state is written for them (the state file's
+/// bytes are unchanged by an override ask, pinned
+/// at binary level), and they ride the existing
+/// resolution, so the block semantics are the
+/// engine's, not a parallel path.
+#[derive(Default)]
+struct Selection {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+impl Selection {
+    const NONE: Selection = Selection {
+        provider: None,
+        model: None,
+    };
+
+    fn active(&self) -> bool {
+        self.provider.is_some() || self.model.is_some()
+    }
+}
+
+/// Resolve the invocation's config: with no
+/// provider override, the established
+/// `resolve_for_use` over the checked slice (a
+/// `--model` override then replaces the resolved
+/// model for this invocation). With a provider
+/// override, the merged set resolves with the
+/// named provider as the explicit selection —
+/// `AiProviders::resolve`'s own walk, so a name
+/// under a removal block or an auth rejection
+/// resolves to the blocked stand-in and refuses
+/// in `prepare` exactly as a blocked selection
+/// does; the override never lifts a block and
+/// never falls through to a substitute. A name
+/// that is none of those — not listed, not
+/// blocked, not rejected — is an unknown provider:
+/// an error, not a fallthrough.
+fn resolve_selection(
+    providers: &AiProviders,
+    slice: &gev_ai::aistate::AiSlice,
+    sel: &Selection,
+) -> Result<AiConfig, String> {
+    let Some(name) = &sel.provider else {
+        let mut cfg = providers.resolve_for_use(slice);
+        if let Some(model) = &sel.model {
+            cfg.model = model.clone();
+        }
+        return Ok(cfg);
+    };
+    let merged = providers.merged_with_state(slice);
+    let known = merged.provider_named(name).is_some()
+        || merged
+            .selection_blocks
+            .iter()
+            .any(|b| &b.provider_name == name)
+        || merged.auth_rejections.iter().any(|r| &r.name == name);
+    if !known {
+        return Err(format!(
+            "no provider named '{name}' is configured — see `gev model \
+             list`. Nothing was sent."
+        ));
+    }
+    let model_override = sel.model.as_deref().or_else(|| slice.model_for(name));
+    Ok(merged.resolve(Some(name), model_override))
+}
+
 fn prepare(
     prompt: &mut dyn Prompt,
     ai_path: &Path,
     state_path: Option<&Path>,
+    sel: &Selection,
 ) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
     if !ai_path.exists() {
         if !prompt.interactive() {
@@ -2819,7 +3554,13 @@ fn prepare(
     // resolve_for_use clones the file's set, so the
     // value here is the resolved set's own.
     let log_dir_cfg = providers.log_dir.clone();
-    let mut cfg: AiConfig = providers.resolve_for_use(&slice);
+    let mut cfg: AiConfig = match resolve_selection(&providers, &slice, sel) {
+        Ok(cfg) => cfg,
+        Err(message) => {
+            eprintln!("gev: {message}");
+            return Err(1);
+        }
+    };
 
     if let Some(block) = &cfg.selection_block {
         eprintln!(
@@ -2919,6 +3660,16 @@ fn prepare(
     }
 
     if cfg.model.trim().is_empty() {
+        if sel.active() {
+            // An invocation-local selection is
+            // one-off by definition: the model-pick
+            // dialogue would REMEMBER its pick in
+            // state, which an override ask must
+            // never do. A model-less override
+            // target refuses by name instead.
+            eprintln!("gev: {}", refusal_text(Refusal::NoModel));
+            return Err(1);
+        }
         ensure_model(prompt, state_path, &mut cfg, store.as_ref())?;
     }
 
@@ -2984,6 +3735,7 @@ fn verify_fresh_before_dispatch(
     ai_path: &Path,
     state_path: Option<&Path>,
     installed: &AiConfig,
+    sel: &Selection,
 ) -> Result<(), i32> {
     let slice = match state_path {
         Some(path) => match gev_ai::aistate::load_from_path_checked(path) {
@@ -3001,7 +3753,25 @@ fn verify_fresh_before_dispatch(
         },
         None => gev_ai::aistate::AiSlice::default(),
     };
-    let fresh = AiProviders::load_from(ai_path).resolve_for_use(&slice);
+    // The fresh resolution re-applies the
+    // invocation's own selection (A8f): the gate
+    // compares like with like, so an override is
+    // not itself flagged as a change — but an
+    // override target that has vanished or been
+    // blocked since `prepare` refuses here, as
+    // any freshness change does.
+    let fresh = match resolve_selection(&AiProviders::load_from(ai_path), &slice, sel) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            let name = sel.provider.as_deref().unwrap_or_default();
+            eprintln!(
+                "gev: the provider '{name}' selected for this invocation \
+                 is no longer configured — nothing was sent. Run gev \
+                 again to ask under the current configuration."
+            );
+            return Err(1);
+        }
+    };
     if let Some(change) = gev_ai::client::freshness_change(installed, &fresh) {
         eprintln!(
             "gev: {} since this invocation resolved its configuration — \
@@ -3019,24 +3789,38 @@ fn verify_fresh_before_dispatch(
 /// turn itself. Split out so the test flow drives
 /// exactly the ask route's post-prepare path.
 fn dispatch_after_prepare(
-    question: &str,
+    turn: &Turn,
     cfg: &AiConfig,
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
     ai_path: &Path,
     state_path: Option<&Path>,
+    sel: &Selection,
 ) -> Result<String, i32> {
-    verify_fresh_before_dispatch(ai_path, state_path, cfg)?;
-    run_turn(question, cfg, store, log_dir_cfg, log)
+    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel)?;
+    run_turn(turn, cfg, store, log_dir_cfg, log)
 }
 
-fn ask(question: &str, log: bool) -> i32 {
+/// One ask, fully specified (A8f): the question,
+/// its optional document sources (a `--file`
+/// path, or piped stdin as context — the route
+/// has already refused the two together), the
+/// invocation-local selection, and the log flag.
+struct AskSpec {
+    question: String,
+    stdin_context: Option<String>,
+    file: Option<String>,
+    selection: Selection,
+    log: bool,
+}
+
+fn ask(spec: &AskSpec) -> i32 {
     let mut prompt = TerminalPrompt::new();
-    ask_with_prompt(question, &mut prompt, log)
+    ask_with_prompt(spec, &mut prompt)
 }
 
-fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt, log: bool) -> i32 {
+fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
     let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
         eprintln!(
             "gev: no configuration directory could be resolved (no home \
@@ -3046,19 +3830,29 @@ fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt, log: bool) -> i32 {
     };
     let state_path: Option<PathBuf> =
         gev_ai::paths::config_file_path_with(&env_get, "state.toml");
-    let (cfg, store, log_dir_cfg) = match prepare(prompt, &ai_path, state_path.as_deref()) {
-        Ok(triple) => triple,
+    // The document is built before any provider
+    // work: a file that cannot be read (or kept
+    // changing) refuses the invocation before
+    // resolution, setup or network use.
+    let turn = match build_turn(spec) {
+        Ok(turn) => turn,
         Err(code) => return code,
     };
+    let (cfg, store, log_dir_cfg) =
+        match prepare(prompt, &ai_path, state_path.as_deref(), &spec.selection) {
+            Ok(triple) => triple,
+            Err(code) => return code,
+        };
 
     match dispatch_after_prepare(
-        question,
+        &turn,
         &cfg,
         store,
         log_dir_cfg.as_deref(),
-        log,
+        spec.log,
         &ai_path,
         state_path.as_deref(),
+        &spec.selection,
     ) {
         Ok(answer) => {
             let stdout = std::io::stdout();
@@ -3071,6 +3865,71 @@ fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt, log: bool) -> i32 {
             0
         }
         Err(code) => code,
+    }
+}
+
+/// Assemble the turn from the ask's document
+/// source: `--file` builds the file's snapshot
+/// document; piped stdin becomes the piped-input
+/// document; neither is a bare question over the
+/// empty document.
+fn build_turn(spec: &AskSpec) -> Result<Turn, i32> {
+    if let Some(file) = &spec.file {
+        let doc = build_file_document(file)?;
+        return Ok(Turn::with_doc(&spec.question, doc));
+    }
+    if let Some(text) = &spec.stdin_context {
+        let doc = SnapshotDoc::from_piped(text);
+        return Ok(Turn::with_doc(&spec.question, doc));
+    }
+    Ok(Turn::bare(&spec.question))
+}
+
+/// One turn's payload: the question (the log's
+/// and the send's own record), the first user
+/// message (the bare question, or the assembled
+/// context message for a document turn), the
+/// target descriptor the logger records, and the
+/// document NEED fetches serve from (`None` —
+/// the empty document — for a document-free ask).
+struct Turn {
+    question: String,
+    first_message: String,
+    target: gev_ai::ailog::TargetInfo,
+    doc: Option<SnapshotDoc>,
+}
+
+impl Turn {
+    fn bare(question: &str) -> Turn {
+        Turn {
+            question: question.to_string(),
+            first_message: question.to_string(),
+            target: gev_ai::ailog::TargetInfo {
+                kind: "document",
+                ranges: Vec::new(),
+                breadcrumb: String::new(),
+            },
+            doc: None,
+        }
+    }
+
+    fn with_doc(question: &str, doc: SnapshotDoc) -> Turn {
+        let first_message = doc.context_message(question);
+        let target = gev_ai::ailog::TargetInfo {
+            kind: "document",
+            ranges: if doc.lines.is_empty() {
+                Vec::new()
+            } else {
+                vec![(1, doc.lines.len())]
+            },
+            breadcrumb: doc.name.clone(),
+        };
+        Turn {
+            question: question.to_string(),
+            first_message,
+            target,
+            doc: Some(doc),
+        }
     }
 }
 
@@ -3156,18 +4015,21 @@ fn attach_cli_logger(
     session.attach_logger(logger);
 }
 
-/// Drive one turn over an empty document and
+/// Drive one turn — over the empty document, or
+/// over the turn's snapshot document (A8f) whose
+/// NEED fetches serve from the snapshot — and
 /// return the committed Final answer (the only
 /// text that may reach stdout). Refusals and
 /// turn failures announce themselves on stderr
 /// and come back as the exit code.
 fn run_turn(
-    question: &str,
+    turn: &Turn,
     cfg: &AiConfig,
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
 ) -> Result<String, i32> {
+    let question = turn.question.as_str();
     eprintln!(
         "gev: asking {} ({})…",
         cfg.provider_name, cfg.model
@@ -3182,24 +4044,20 @@ fn run_turn(
     if log {
         attach_cli_logger(&mut session, &cfg, store.as_ref(), log_dir_cfg);
     }
-    let target = gev_ai::ailog::TargetInfo {
-        kind: "document",
-        ranges: Vec::new(),
-        breadcrumb: String::new(),
-    };
-    let messages = vec![ChatMessage::user(question.to_string())];
+    let target = &turn.target;
+    let messages = vec![ChatMessage::user(turn.first_message.clone())];
     // The soft-cap gate: the first send over the
     // cap only arms the warning. A one-shot CLI has
     // no second Enter, so it notes the warning on
     // stderr and sends again — the question the
     // user asked is the confirmation.
-    let outcome = match session.send(question, messages.clone(), &target) {
+    let outcome = match session.send(question, messages.clone(), target) {
         SendOutcome::CapWarning { est_tokens } => {
             eprintln!(
                 "gev: the request is estimated at {est_tokens} tokens, over \
                  the soft cap — sending"
             );
-            session.send(question, messages, &target)
+            session.send(question, messages, target)
         }
         other => other,
     };
@@ -3218,13 +4076,17 @@ fn run_turn(
     // Drive the turn to its end, rendering nothing
     // yet: only a committed Final answer may reach
     // stdout, so the answer is buffered whole.
-    let doc = EmptyDoc;
+    let empty = EmptyDoc;
+    let doc: &dyn HostDocument = match &turn.doc {
+        Some(doc) => doc,
+        None => &empty,
+    };
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut pending = String::new();
     let mut committed: Option<String> = None;
     let mut notices: Vec<String> = Vec::new();
     loop {
-        let outcomes = session.poll(&doc);
+        let outcomes = session.poll(doc);
         let mut ended = false;
         for o in outcomes {
             match o {
@@ -3353,6 +4215,289 @@ mod tests {
         // And --log is not recognised anywhere but
         // the lead.
         assert_eq!(run(&tokens(&["hello", "--log"])), 2);
+    }
+
+    // ---- A8f ask grammar -------------------------
+    //
+    // parse_ask_args is pure, so the flag grammar
+    // is pinned here without a process; the stdin
+    // roles and the document turns are pinned at
+    // binary level in tests/cli_pipes.rs.
+
+    #[test]
+    fn ask_flags_lead_and_the_question_follows() {
+        let parsed = parse_ask_args(&tokens(&["--file", "src/main.rs", "what", "does", "it", "do"])).unwrap();
+        assert_eq!(parsed.file.as_deref(), Some("src/main.rs"));
+        assert_eq!(
+            parsed.question_tokens.as_deref(),
+            Some(&["what".to_string(), "does".to_string(), "it".to_string(), "do".to_string()][..])
+        );
+        assert!(!parsed.log && parsed.provider.is_none() && parsed.model.is_none());
+
+        // Flags in any leading order, combined.
+        let parsed = parse_ask_args(&tokens(&[
+            "--provider", "Beta", "--log", "--model", "stub/beta-9", "hello",
+        ]))
+        .unwrap();
+        assert!(parsed.log);
+        assert_eq!(parsed.provider.as_deref(), Some("Beta"));
+        assert_eq!(parsed.model.as_deref(), Some("stub/beta-9"));
+        assert_eq!(
+            parsed.question_tokens.as_deref(),
+            Some(&["hello".to_string()][..])
+        );
+
+        // Flags alone: no question tokens — the
+        // question is stdin's to supply (or a usage
+        // error when the pipe has nothing).
+        let parsed = parse_ask_args(&tokens(&["--provider", "Beta"])).unwrap();
+        assert_eq!(parsed.question_tokens, None);
+        let parsed = parse_ask_args(&tokens(&[])).unwrap();
+        assert_eq!(parsed.question_tokens, None);
+        assert!(!parsed.log && parsed.file.is_none());
+    }
+
+    #[test]
+    fn ask_flag_shapes_are_usage_errors() {
+        // A value flag with nothing after it, or
+        // another flag where its value belongs.
+        assert!(matches!(
+            parse_ask_args(&tokens(&["--file"])),
+            Err(AskParseError::MissingValue("--file"))
+        ));
+        assert!(matches!(
+            parse_ask_args(&tokens(&["--provider", "--log", "hello"])),
+            Err(AskParseError::MissingValue("--provider"))
+        ));
+        // An unknown leading flag — including the
+        // removed `--` delimiter, through the same
+        // arm.
+        assert!(matches!(
+            parse_ask_args(&tokens(&["--bogus", "hello"])),
+            Err(AskParseError::UnknownFlag(_))
+        ));
+        // A flag after the question started.
+        assert!(matches!(
+            parse_ask_args(&tokens(&["hello", "--file", "x.rs"])),
+            Err(AskParseError::FlagInQuestion(_))
+        ));
+        // And through run(): decided at parse, before
+        // stdin or any config load.
+        assert_eq!(run(&tokens(&["--file"])), 2);
+        assert_eq!(run(&tokens(&["--provider"])), 2);
+        assert_eq!(run(&tokens(&["hello", "--model", "x"])), 2);
+    }
+
+    // ---- A8f snapshot identity -------------------
+
+    #[test]
+    fn fnv1a_hex_matches_rrgs_reported_values() {
+        // Values the REAL rrg binary reported in
+        // its JSON outline for these exact bytes
+        // (captured at contract time): the mirror
+        // must reproduce rrg's identity function,
+        // or the hash certification in
+        // build_file_document can never agree.
+        assert_eq!(fnv1a_hex(b""), "cbf29c");
+        assert_eq!(fnv1a_hex(b"hello world"), "779a65");
+    }
+
+    #[test]
+    fn normalize_lines_mirrors_rrgs_rule() {
+        assert_eq!(normalize_lines(""), Vec::<String>::new());
+        assert_eq!(normalize_lines("a\n"), vec!["a"]);
+        assert_eq!(normalize_lines("a\n\n"), vec!["a", ""]);
+        assert_eq!(normalize_lines("a\r\nb\rc"), vec!["a", "b", "c"]);
+        assert_eq!(normalize_lines("\u{feff}fn main() {}"), vec!["fn main() {}"]);
+    }
+
+    /// Captured verbatim from the real rrg binary
+    /// (`rrg --json -d 4 nested.rs`, rrg 0.1.0)
+    /// for a 13-line file with a struct and an
+    /// impl: the parser pin stands on rrg's actual
+    /// output shape, not a hand-written likeness.
+    const RRG_NESTED_JSON: &str = r#"{"depth_requested":4,"depth_used":4,"hash":"1c8875","lang":"rust","path":"nested.rs","sections":[{"children":[{"children":[],"comment":null,"description":"count: u32,","end_byte":27,"end_line":2,"hidden_descendants":0,"kind":"field","start_byte":17,"start_line":2,"synthetic":false}],"comment":null,"description":"struct App {","end_byte":30,"end_line":3,"hidden_descendants":0,"kind":"struct","start_byte":0,"start_line":1,"synthetic":false},{"children":[{"children":[],"comment":null,"description":"fn new() -> App {","end_byte":95,"end_line":8,"hidden_descendants":0,"kind":"fn","members":[{"kind":"struct_expression","line":7,"text":"App { count: 0 }"}],"start_byte":47,"start_line":6,"synthetic":false},{"children":[],"comment":null,"description":"fn bump(&mut self) {","end_byte":152,"end_line":12,"hidden_descendants":0,"kind":"fn","start_byte":101,"start_line":10,"synthetic":false}],"comment":null,"description":"impl App {","end_byte":154,"end_line":13,"hidden_descendants":0,"kind":"impl","start_byte":32,"start_line":5,"synthetic":false}],"stats":{"error_region_line_share":0.0,"error_region_lines":0,"max_section_len":9,"median_section_len":3.0,"merges":0,"non_blank_lines":11,"parse_time_ms":0.648742,"sections_by_depth":[2,3],"splits":0,"synthetic_gap_line_share":0.0,"synthetic_gap_lines":0,"tier":"treesitter","total_lines":13,"total_sections":5},"tier":"treesitter","total_lines":13}"#;
+
+    #[test]
+    fn the_rrg_json_shape_parses_into_outline_and_entries() {
+        let outline = parse_rrg_outline(RRG_NESTED_JSON.as_bytes())
+            .expect("rrg's real output parses under the contract");
+        assert_eq!(outline.hash, "1c8875");
+        assert_eq!(outline.lang, "rust");
+        assert_eq!(outline.total_lines, 13);
+        // The folded outline, in the editor's
+        // outline_context format.
+        assert_eq!(
+            render_outline_text(&outline.sections),
+            "    1-3  struct App {\n      2-2  count: u32,\n    5-13  impl App {\n      6-8  fn new() -> App {\n      10-12  fn bump(&mut self) {\n"
+        );
+        // The NEED section entries: breadcrumb
+        // paths in tree order.
+        let entries = flatten_section_entries(&outline.sections);
+        let paths: Vec<(&str, usize, usize)> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.start_line, e.end_line))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("struct App {", 1, 3),
+                ("struct App { > count: u32,", 2, 2),
+                ("impl App {", 5, 13),
+                ("impl App { > fn new() -> App {", 6, 8),
+                ("impl App { > fn bump(&mut self) {", 10, 12),
+            ]
+        );
+        // A shape missing a needed field is a
+        // contract miss, not a partial parse.
+        assert!(parse_rrg_outline(b"{}").is_none());
+        assert!(parse_rrg_outline(b"not json").is_none());
+        assert!(parse_rrg_outline(b"").is_none());
+    }
+
+    #[test]
+    fn a_snapshot_doc_serves_lines_sections_and_find() {
+        // The engine's own fetch over the snapshot:
+        // what a NEED round receives, byte for byte
+        // in shape, without the file being re-read.
+        let doc = SnapshotDoc {
+            name: "sample.rs".to_string(),
+            lang: "rust".to_string(),
+            outline: String::new(),
+            lines: normalize_lines(
+                "fn alpha() {\n    needle(); needle();\n}\n\nfn beta() {\n    needle();\n}\n",
+            ),
+            sections: vec![
+                gev_ai::retrieval::SectionEntry {
+                    path: "fn alpha() {".to_string(),
+                    start_line: 1,
+                    end_line: 3,
+                },
+                gev_ai::retrieval::SectionEntry {
+                    path: "fn beta() {".to_string(),
+                    start_line: 5,
+                    end_line: 7,
+                },
+            ],
+            hash: fnv1a_hex(b"sample"),
+        };
+        use gev_ai::client::Need;
+        let fetched = gev_ai::retrieval::fetch(&doc, &Need::Section("fn beta() {".to_string()));
+        assert!(fetched.content.contains("[gev fetched: section \"fn beta() {\" (lines 5–7)]"));
+        assert!(fetched.content.contains("5: fn beta() {"));
+        let fetched = gev_ai::retrieval::fetch(&doc, &Need::Lines(2, 2));
+        assert!(fetched.content.contains("2:     needle(); needle();"));
+        // Find: one entry per occurrence — line 2
+        // matches twice, line 6 once.
+        assert_eq!(doc.find_match_lines("needle"), vec![1, 1, 5]);
+        let fetched = gev_ai::retrieval::fetch(&doc, &Need::Find("needle".to_string()));
+        assert!(fetched.line_count > 0, "the find fetch found the matches: {}", fetched.content);
+        // The context message: the shared builder's
+        // shape, whole document as the target.
+        let message = doc.context_message("what does beta do?");
+        assert!(message.contains("File: sample.rs (rust)"));
+        assert!(message.contains("Target: sample.rs (lines 1-7)"));
+        assert!(message.contains("fn beta() {"));
+        assert!(message.ends_with("Question: what does beta do?"));
+    }
+
+    // ---- A8f invocation-local selection ----------
+
+    const TWO_PROVIDERS: &str = "\
+[[providers]]
+name = \"Alpha\"
+base_url = \"http://127.0.0.1:9101/v1\"
+model = \"stub/alpha-1\"
+auth = \"none\"
+
+[[providers]]
+name = \"Beta\"
+base_url = \"http://127.0.0.1:9102/v1\"
+model = \"stub/beta-1\"
+auth = \"none\"
+";
+
+    #[test]
+    fn resolve_selection_applies_overrides_for_one_invocation() {
+        let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
+        let slice = gev_ai::aistate::AiSlice::default();
+        // No override: the standing resolution.
+        let cfg = resolve_selection(&providers, &slice, &Selection::NONE).unwrap();
+        assert_eq!(cfg.provider_name, "Alpha");
+        assert_eq!(cfg.model, "stub/alpha-1");
+        // --provider only: Beta under its own model.
+        let sel = Selection {
+            provider: Some("Beta".to_string()),
+            model: None,
+        };
+        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        assert_eq!(cfg.provider_name, "Beta");
+        assert_eq!(cfg.model, "stub/beta-1");
+        // --provider + --model.
+        let sel = Selection {
+            provider: Some("Beta".to_string()),
+            model: Some("stub/beta-9".to_string()),
+        };
+        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        assert_eq!(cfg.model, "stub/beta-9");
+        // --model only: the standing provider, the
+        // one-off model.
+        let sel = Selection {
+            provider: None,
+            model: Some("stub/alpha-9".to_string()),
+        };
+        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        assert_eq!(cfg.provider_name, "Alpha");
+        assert_eq!(cfg.model, "stub/alpha-9");
+        // A remembered per-provider model in state
+        // still applies under --provider when no
+        // --model is given (resolve_for_use's rule,
+        // one step over).
+        let slice = gev_ai::aistate::AiSlice {
+            models: vec![("Beta".to_string(), "stub/beta-7".to_string())],
+            ..Default::default()
+        };
+        let sel = Selection {
+            provider: Some("Beta".to_string()),
+            model: None,
+        };
+        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        assert_eq!(cfg.model, "stub/beta-7");
+    }
+
+    #[test]
+    fn resolve_selection_refuses_unknown_and_blocked_names() {
+        let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
+        let slice = gev_ai::aistate::AiSlice::default();
+        let sel = Selection {
+            provider: Some("NeverExisted".to_string()),
+            model: None,
+        };
+        let err = resolve_selection(&providers, &slice, &sel)
+            .expect_err("an unknown provider is an error, not a fallthrough");
+        assert!(err.contains("NeverExisted"), "the error names it: {err}");
+        // A name under a removal block resolves to
+        // the blocked stand-in — the override does
+        // not lift the block and does not substitute
+        // another provider.
+        let slice = gev_ai::aistate::AiSlice {
+            blocked: vec![gev_ai::aistate::BlockedSelection {
+                name: "Beta".to_string(),
+                reason: "removed".to_string(),
+            }],
+            ..Default::default()
+        };
+        let sel = Selection {
+            provider: Some("Beta".to_string()),
+            model: None,
+        };
+        let cfg = resolve_selection(&providers, &slice, &sel)
+            .expect("a blocked name still resolves — to the stand-in");
+        assert!(
+            cfg.selection_block.is_some(),
+            "the blocked stand-in, not Beta itself and not a substitute"
+        );
+        assert_eq!(cfg.provider_name, "Beta");
     }
 
     #[test]
@@ -3493,6 +4638,9 @@ mod tests {
         // the guard has no override.)
         assert!(HELP.contains("gev \"question\""));
         assert!(HELP.contains("gev --log \"question\""), "the one flag is listed: {HELP}");
+        assert!(HELP.contains("gev --file <path>"), "file is listed since A8f: {HELP}");
+        assert!(HELP.contains("gev --provider <name>"), "provider is listed since A8f: {HELP}");
+        assert!(HELP.contains("gev --model <id>"), "model flag is listed since A8f: {HELP}");
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
@@ -3500,8 +4648,9 @@ mod tests {
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
-            HELP.lines().count() <= 12,
-            "the help stays a conventional usage block: {HELP}"
+            HELP.lines().count() <= 15,
+            "the help stays a conventional usage block (bound re-based \
+             12 -> 15 at A8f for the three ask-flag lines): {HELP}"
         );
     }
     // ---- A8b setup-flow tests ---------------------
@@ -3775,15 +4924,16 @@ mod tests {
         home: &FlowHome,
         question: &str,
     ) -> (i32, Option<String>) {
-        match prepare(prompt, &home.ai(), Some(&home.state())) {
+        match prepare(prompt, &home.ai(), Some(&home.state()), &Selection::NONE) {
             Ok((cfg, store, log_dir_cfg)) => match dispatch_after_prepare(
-                question,
+                &Turn::bare(question),
                 &cfg,
                 store,
                 log_dir_cfg.as_deref(),
                 false,
                 &home.ai(),
                 Some(&home.state()),
+                &Selection::NONE,
             ) {
                 Ok(answer) => (0, Some(answer)),
                 Err(code) => (code, None),
@@ -3875,7 +5025,7 @@ mod tests {
             .with_line("")
             .with_secret(FLOW_SECRET)
             .with_confirm(true);
-        let (cfg, store, _log_dir_cfg) = prepare(&mut prompt, &home.ai(), Some(&home.state()))
+        let (cfg, store, _log_dir_cfg) = prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
             .expect("the default first run prepares");
         assert_eq!(cfg.provider_name, "OpenRouter");
         assert_eq!(cfg.credential, "openrouter-main");
@@ -3977,7 +5127,7 @@ mod tests {
         let home = FlowHome::new("nontty-clean");
         let mut prompt = ScriptedPrompt::default();
         prompt.interactive = false;
-        let result = prepare(&mut prompt, &home.ai(), Some(&home.state()));
+        let result = prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE);
         assert!(result.is_err(), "setup refuses without a terminal");
         assert!(!home.ai().exists(), "no template was created");
 
@@ -4021,7 +5171,7 @@ mod tests {
         let store = gev_ai::gevcard::installed_store(&home.ai())
             .unwrap()
             .expect("a store is installed for the CLI-stored credential");
-        let (code, answer) = match run_turn("second question", &cfg, Some(store), None, false) {
+        let (code, answer) = match run_turn(&Turn::bare("second question"), &cfg, Some(store), None, false) {
             Ok(answer) => (0, Some(answer)),
             Err(code) => (code, None),
         };
@@ -4065,7 +5215,7 @@ mod tests {
 
     fn a8d_prepare(home: &FlowHome) -> AiConfig {
         let mut prompt = ScriptedPrompt::new();
-        let (cfg, _store, _log) = prepare(&mut prompt, &home.ai(), Some(&home.state()))
+        let (cfg, _store, _log) = prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
             .expect("the staged home prepares");
         assert_eq!(cfg.provider_name, "Flow Alpha");
         cfg
@@ -4086,7 +5236,7 @@ mod tests {
             "the fresh resolution differs on the expected field"
         );
         assert!(
-            verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), cfg).is_err(),
+            verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), cfg, &Selection::NONE).is_err(),
             "the pre-dispatch check refuses"
         );
     }
@@ -4213,7 +5363,7 @@ mod tests {
         let home = a8d_home("w2-unrelated", &stub, A8D_BETA);
         let mut prompt = ScriptedPrompt::new();
         let (cfg, store, log_dir_cfg) =
-            prepare(&mut prompt, &home.ai(), Some(&home.state())).expect("prepare");
+            prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE).expect("prepare");
         // Process B changes only Beta's model: the
         // comparison is field-scoped to the selected
         // provider's resolution, not a whole-file
@@ -4232,13 +5382,14 @@ mod tests {
             "an unrelated provider's change is not a freshness change"
         );
         let answer = dispatch_after_prepare(
-            "hello?",
+            &Turn::bare("hello?"),
             &cfg,
             store,
             log_dir_cfg.as_deref(),
             false,
             &home.ai(),
             Some(&home.state()),
+            &Selection::NONE,
         )
         .expect("the turn dispatches under the unchanged resolution");
         assert_eq!(answer, FLOW_REPLY);
@@ -4253,7 +5404,7 @@ mod tests {
         let cfg = a8d_prepare(&home);
         std::fs::write(home.state(), "not [valid toml").unwrap();
         assert!(
-            verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), &cfg).is_err(),
+            verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), &cfg, &Selection::NONE).is_err(),
             "an unreliable fresh read refuses, never sends on stale state"
         );
         assert!(stub.heads().is_empty(), "zero requests reached the stub");
@@ -4315,7 +5466,7 @@ mod tests {
         // key entry runs — and during it, the
         // endpoint moves to /v2.
         let (cfg, store, log_dir_cfg) =
-            prepare(&mut prompt, &home.ai(), Some(&home.state())).expect("setup completes");
+            prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE).expect("setup completes");
         assert!(prompt.fired, "the saboteur acted during setup");
         assert_eq!(cfg.base_url, stub.base_url, "the resolution predates the change");
         assert_eq!(
@@ -4323,13 +5474,14 @@ mod tests {
             Some(FreshnessChange::EndpointChanged)
         );
         let result = dispatch_after_prepare(
-            "hello?",
+            &Turn::bare("hello?"),
             &cfg,
             store,
             log_dir_cfg.as_deref(),
             false,
             &home.ai(),
             Some(&home.state()),
+            &Selection::NONE,
         );
         assert!(result.is_err(), "the pre-dispatch check refuses the turn");
         assert!(
