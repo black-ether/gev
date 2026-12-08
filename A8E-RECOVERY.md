@@ -300,3 +300,261 @@ already siblings there):
 - W2's gates (A8d) are untouched: the model verbs
   never send, and the ask path's freshness checks are
   exactly as staged at `f074ed7`.
+
+---
+
+# A8e follow-up — Jojo's hands-on corrections (NOT yet accepted; A8e @ `265aa03` was not accepted — this follow-up lands on the same line)
+
+Jojo's feedback on the staged surface, in substance:
+
+1. The verb flow is not intuitive like the editor's
+   setup — "the command after model is invisible,
+   users won't know what to type."
+2. In `model add`, the API key should come before
+   the auth type.
+3. The masked key entry shows NOTHING when a key is
+   pasted — "not even a blink cursor."
+4. `gev model` itself should be an interactive
+   picker like the editor's, but simpler.
+
+And his amendment to (2), superseding it: **remove
+the auth-type choice from the CLI add flow
+entirely.** The CLI never asks auth type.
+
+## A. The interactive `gev model` picker
+
+Bare `gev model` on a real terminal now opens a
+single-screen picker (stderr, like every CLI
+dialogue; stdout stays clean). Non-TTY `gev model`
+keeps the plain status output, and ALL verbs
+(list/use/add/rm/key) are unchanged — the picker is
+the human front door, the verbs remain the
+scriptable forms. The gate is a new `Prompt`
+method, `is_terminal` (default false; only the real
+`TerminalPrompt` answers true), so a scripted seam
+can never open it.
+
+- Rows are the `model list` assembly
+  (`merged_with_state` over the checked slice —
+  fail closed as every model verb): name, endpoint,
+  effective model, auth; the current provider is
+  marked `*`, a blocked selection `!` (a block whose
+  name no longer stands in the list is reported as
+  the picker's opening message instead — it has no
+  row to mark).
+- Keys: ↑/↓ (and j/k) navigate — the stated rule is
+  CLAMP at both ends, no wrap; the selection starts
+  on the current provider. **Enter** runs discovery
+  against the highlighted provider and opens its
+  model list (same interaction shape, plus a
+  "type a model name instead…" row); Enter there
+  selects provider + model through the same
+  transactions as `use`. Esc backs out. Discovery
+  failure is reported in the message line and
+  returns to the provider list with nothing changed;
+  an empty discovery falls back to manual entry, as
+  in the A8b flow. **`d`** removes the highlighted
+  provider — inline y/n confirmation first — through
+  `manage::remove_provider`, with the full A6
+  disclosure (incl. credential fate) printed by the
+  suspended `model rm` run. **`r`** replaces the
+  highlighted provider's key (the `model key` flow;
+  env/keyless refusals are that flow's own, printed
+  verbatim). **`a`** adds a provider (the `model add`
+  flow below). **`/`** filters: typing narrows by
+  case-insensitive substring over name/endpoint/
+  model; while filtering, letters type instead of
+  triggering actions; Enter/Esc leave filter mode
+  keeping the filter; Esc in Browse (or `q`, or
+  Ctrl-C) quits.
+- Implementation shape: a pure state machine
+  (`ModelPicker`: rows + `PickerKey` in,
+  `PickerEffect`s out; discovery results fed back
+  through `on_models`) with a thin crossterm runner.
+  Mutations run by suspending raw mode and calling
+  the existing verb functions with a fresh
+  `TerminalPrompt`, so their notes/disclosure print
+  as ordinary lines and stay in scrollback; rows are
+  then reloaded. crossterm was already gev-cli's
+  dependency (masked entry) — **no new dependency,
+  no ratatui** (the manifest comment now says so).
+
+## B. The add flow: key first, no auth question (the amendment)
+
+`model add` (and the picker's `a`, which is the same
+flow) is now: **name → endpoint → API key (masked)
+→ discovery → model pick → save.** The
+stored/env/none question is GONE. A provider added
+from the CLI is Stored auth — the A6g ordinary
+default — with a generated credential id, and the
+already-asked key lands through
+`store_key_with_consent`, inside which the gevcard
+policy and plaintext-consent rules apply exactly as
+before (the consent question that is part of the
+storage policy remains; what was removed is the
+auth-METHOD selection). Cancelling or emptying the
+key prompt behaves as the ask route's
+provider-driven prompt always has (cancel: nothing
+is created; empty: the provider stands configured
+but unauthenticated). Env/none providers remain
+creatable/editable in gev-editor and via ai.toml,
+and every existing CLI behaviour toward them
+(list/use, the `key` refusals, status classes) is
+unchanged.
+
+First-run alignment: the A8b first-run flow never
+had an auth-type question — its custom path was
+always Stored-only — so no code changed there; a
+new pin (below) records the fact over its recorded
+prompt sequence, so the CLI-wide rule "never asks
+auth type" is tested on both flows.
+
+## C. Masked-entry feedback: root cause and fix
+
+Root cause, as found in the old `read_secret_key`:
+the loop matched only `Event::Key` and echoed
+NOTHING — no mask glyph, no cursor movement — so
+typed input produced zero visual feedback, and a
+paste the terminal delivered as a single
+`Event::Paste` was silently discarded by the
+catch-all `continue`; bracketed paste was never
+enabled. A pasted key therefore looked exactly like
+a dead prompt — "not even a blink cursor" is the
+accurate description of what the code did.
+
+The fix is one shared component, `SecretEntry`
+(every CLI key prompt uses it — add, key, first-run,
+the ask-time credential prompt): fed events
+accumulate the value (control characters are
+refused entry — a credential cannot hold them);
+what is RENDERED is one `•` per character, redrawn
+at the entry position after every event, with the
+cursor explicitly shown sitting after the last
+glyph. Bracketed paste is enabled around the read
+and `Event::Paste` feeds the whole string at once
+(the mask grows by the pasted length in one step);
+a paste arriving as ordinary key events registers
+char by char. Backspace removes one glyph. The key
+VALUE never appears on screen — the render is
+glyphs only, pinned by test.
+
+## Tests (13 new, 1 adjusted; the rest of A8e untouched)
+
+New in `cli/src/main.rs`'s unit suite (41 → 54):
+
+- Masked entry (3): typed characters + backspace
+  count and assemble exactly; a paste counts as one
+  event (mask grows by the pasted length) and its
+  control characters are dropped; the mask is
+  glyphs only — its length is the value's length
+  and the value never appears in it; Cancel
+  discards.
+- Picker state machine (8): navigation clamps at
+  both ends and starts on the current provider;
+  filter narrows and letters TYPE in filter mode
+  ('d' filters, removes nothing); matching is
+  case-insensitive over name/endpoint/model and Esc
+  leaves filter mode keeping the filter (Esc in
+  Browse is the quit); `d` asks for confirmation
+  before any removal effect exists (n backs out,
+  only y emits it); Enter emits discovery, a model
+  pick emits select-provider-and-model; the model
+  list's manual row is reachable and Esc backs out
+  changing nothing; discovery failure reports
+  distinctly with no effect, empty discovery falls
+  back to manual entry; `r`/`a`/`q`/Ctrl-C emit
+  their effects.
+- Flow shape (2): the recorded prompt sequence of
+  `model add` contains a key prompt, NO auth-type
+  question and no env question anywhere, and the
+  key precedes the model pick — and the created
+  provider is Stored with a generated credential
+  id; the same no-auth-question pin over the
+  first-run custom flow's recorded sequence.
+  (The seam now records every call —
+  `line:<label>` / `secret:<label>` /
+  `confirm:<label>` — in `ScriptedPrompt::calls`.)
+
+Adjusted (1): `a8e_model_add_stored_provider_completes_and_answers`
+— the scripted auth answer (`""` for stored) is
+removed from its script and its comment updated;
+the flow it drives is otherwise the same. No other
+pin changed: the verbs, the routing pins and the
+binary suites are exactly as staged at `265aa03`.
+
+PTY verification (this VM, real terminal, local
+blocking stub): the picker listed both staged
+providers with the current one marked; ↓ + Enter
+ran discovery and showed the model list; picking
+`stub/beta-2` persisted provider + model to
+state.toml and announced the selection; `/alp`
+narrowed to one row; Esc then `q` exited 0. A
+bracketed paste of a 17-character key into
+`gev model key` grew the mask by exactly 17 glyphs
+with the value never echoed; consent given, the
+key landed in gevcard.toml and the command exited
+0. (One staging note: the store's directory
+posture rule refused the first hand-made home
+whose config directory lacked the controlled
+descriptor — chmod 0o755, the fixture descriptor
+the test harness applies, resolved it; that is
+the A6 rule working, not a defect found.)
+
+## Counts (Linux, decomposed)
+
+| package | A8e @ 265aa03 | A8e follow-up |
+|---|---|---|
+| root (rrg) | 259 | 259 |
+| gev (editor) | 550 | 550 |
+| gev-ai | 300 | 300 |
+| gev-cli | 41 + 25 = 66 | **54 + 25 = 79** |
+| **grand total** | **1175** | **1188** |
+
+Delta: +13, all gev-cli unit tests. Expected
+Windows: **1185** (the standing −3 delta is in
+gev-ai's lib, untouched). Goldens untouched. The
+diff is `cli/src/main.rs` + `cli/Cargo.toml`
+(comment only) + this doc — no `tui/`, `ai/` or
+root file changed, so the editor PTY baseline
+(67/67, A8d) stands; the interactive surface this
+follow-up adds was PTY-verified directly (above).
+The build's only warning remains gev-ai's
+pre-existing `unused_mut`.
+
+## Measurements (reported as measured)
+
+- gev release: **9,316,544 B** (A8e: 9,263,320 B;
+  +53,224 B — the picker, the entry component and
+  their tests' share of the binary).
+
+## Jojo's manual verification (Windows)
+
+From `target\release`, with your real configuration:
+
+1. `gev model` — the picker opens on your
+   providers, current one marked. ↑/↓ moves; the
+   highlight clamps at the ends.
+2. `/` and type part of a name — the list narrows
+   as you type; Enter keeps the filter; Esc (in
+   Browse) or `q` quits.
+3. Enter on a provider — its models load; Enter on
+   a model selects it (status afterwards agrees);
+   Esc backs out without changing anything. Try
+   Enter on a provider whose endpoint is down: the
+   failure is reported and nothing changes.
+4. `d` on a provider you can spare — confirm with
+   `y` and read the disclosure, including the
+   credential-fate line; `n` (or Esc) cancels.
+5. `r` on a stored provider — paste a key with
+   Ctrl+V: the mask grows by the pasted length and
+   the cursor sits at its end; the key itself never
+   shows. Enter, consent if asked, and the next ask
+   uses the new key.
+6. `a` — add a provider: name, endpoint, then the
+   KEY (no auth question follows), then the model
+   pick. Paste the key here too — same mask.
+7. `gev model key <name>` in a normal shell —
+   paste there as well; all key prompts share the
+   fixed entry.
+8. Piped sanity: `gev model | more` still prints
+   the plain status (the picker is terminal-only).
