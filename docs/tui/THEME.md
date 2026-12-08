@@ -170,7 +170,7 @@ viewer's frame and footer (the "chrome pass"):
 
 With `footer_hints = false` and no status message there
 is no footer row at all — except in edit mode, where the
-plain `EDIT — Ctrl+S save · Esc exit` line still renders
+plain `EDIT — Ctrl+S save · Ctrl+Z undo · Esc exit` line still renders
 exactly as it did before the chrome pass.
 
 **Chrome-off equivalence.** `border = "none"` together

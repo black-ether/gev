@@ -595,7 +595,17 @@ impl Model {
             Some((target, depth)) => {
                 let section = model::section_at(&self.outline.sections, &target);
                 match self.make_edit_state(path.clone(), section, depth, 0) {
-                    Some(state) => {
+                    Some(mut state) => {
+                        // The undo history crosses the
+                        // save: the fresh buffer adopts the
+                        // old buffer's stacks, so Ctrl+Z
+                        // after a save can still step back
+                        // over it (see `EditState::absorb_
+                        // history`). `self.edit` still holds
+                        // the old state at this point.
+                        if let Some(old) = &mut self.edit {
+                            state.absorb_history(old);
+                        }
                         self.expanded.insert(path);
                         // The live provider's baseline is
                         // the new file state from here on.
@@ -658,6 +668,64 @@ impl Model {
         self.ensure_selected_visible();
     }
 
+    /// Ctrl+Z in edit mode: undo one unit of the edit
+    /// buffer's history (see `EditState::undo`).
+    ///
+    /// A step that stays inside the buffer is just a
+    /// restore. A step that CROSSES the save boundary —
+    /// the buffer was clean and the restore makes it
+    /// differ from the disk — is persisted through
+    /// `save_edit` itself: an undo of a save is a guarded
+    /// write like any other, so if the file changed on
+    /// disk since the save, the hash guard refuses, the
+    /// reload offer appears, and nothing is force-written
+    /// (the buffer keeps the restored text, dirty, and
+    /// the refusal is the status the user sees). When the
+    /// guarded write lands and edit mode stays open, the
+    /// status names the undo rather than a plain save.
+    fn undo_edit(&mut self) {
+        let Some(crossed) = self.edit.as_mut().and_then(|e| e.undo()) else {
+            self.status = Some("nothing to undo".to_string());
+            return;
+        };
+        if crossed {
+            self.save_edit();
+            if self.status.as_deref() == Some("saved")
+                && self.edit.as_ref().is_some_and(|e| e.pending.is_none())
+            {
+                self.status = Some("undone — saved".to_string());
+            }
+        } else {
+            self.status = Some("undone".to_string());
+            self.rebuild();
+            self.ensure_selected_visible();
+        }
+    }
+
+    /// Ctrl+Shift+Z / Ctrl+Y in edit mode: redo one
+    /// unit — the mirror of `undo_edit`, including the
+    /// guarded write when the step crosses the save
+    /// boundary (re-applying content the disk no longer
+    /// holds).
+    fn redo_edit(&mut self) {
+        let Some(crossed) = self.edit.as_mut().and_then(|e| e.redo()) else {
+            self.status = Some("nothing to redo".to_string());
+            return;
+        };
+        if crossed {
+            self.save_edit();
+            if self.status.as_deref() == Some("saved")
+                && self.edit.as_ref().is_some_and(|e| e.pending.is_none())
+            {
+                self.status = Some("redone — saved".to_string());
+            }
+        } else {
+            self.status = Some("redone".to_string());
+            self.rebuild();
+            self.ensure_selected_visible();
+        }
+    }
+
     pub(super) fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
         // A pending reload offer (a refused save) swallows
         // all keys: `y` reloads and discards the buffer —
@@ -713,6 +781,19 @@ impl Model {
             KeyCode::Char('c' | 'C') if ctrl => self.copy_or_cut_selection(false),
             KeyCode::Char('x' | 'X') if ctrl => self.copy_or_cut_selection(true),
             KeyCode::Char('s') if ctrl => self.save_edit(),
+            // Undo / redo (the undo checkpoint). Ctrl+Z
+            // undoes. Redo is Ctrl+Shift+Z or Ctrl+Y:
+            // crossterm reports Ctrl+Shift+Z as Char('Z')
+            // with CONTROL on terminals that fold the
+            // shift into the char, and as Char('z') with
+            // CONTROL|SHIFT on ones that report it as a
+            // modifier — both shapes are matched, before
+            // the plain Ctrl+Z arm. (Raw mode delivers
+            // Ctrl+Z as a key event: no SIGTSTP.)
+            KeyCode::Char('Z') if ctrl => self.redo_edit(),
+            KeyCode::Char('z') if ctrl && shift => self.redo_edit(),
+            KeyCode::Char('y') if ctrl => self.redo_edit(),
+            KeyCode::Char('z') if ctrl => self.undo_edit(),
             // Find in this section (Ctrl+F; `/` types
             // text here, so it cannot open the bar).
             KeyCode::Char('f' | 'F') if ctrl => self.open_find_bar(),

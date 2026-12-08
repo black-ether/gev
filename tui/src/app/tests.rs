@@ -1958,6 +1958,170 @@ fn save_of_a_vanishing_section_saves_but_closes_edit() {
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
+// ----- The undo checkpoint: Ctrl+Z / redo -----
+
+fn press_ctrl_z(m: &mut Model) {
+    let quit = m.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(!quit, "Ctrl+Z must not quit");
+}
+
+fn edit_first_line(m: &Model) -> String {
+    m.edit.as_ref().expect("in edit mode").lines[0].text.clone()
+}
+
+#[test]
+fn ctrl_z_undoes_a_typing_burst_and_redo_reapplies_it() {
+    let (mut m, path) = temp_model("undoburst", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    type_str(&mut m, "xyz");
+    assert_eq!(edit_first_line(&m), "xyzfn a() {");
+    assert!(m.edit.as_ref().unwrap().dirty);
+    // The whole burst is ONE unit (coalescing).
+    press_ctrl_z(&mut m);
+    assert_eq!(edit_first_line(&m), "fn a() {");
+    assert_eq!(m.status.as_deref(), Some("undone"));
+    assert!(
+        !m.edit.as_ref().unwrap().dirty,
+        "undo back to the entry content is clean"
+    );
+    // Nothing was ever saved: the disk never moved.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+    press_ctrl_z(&mut m);
+    assert_eq!(m.status.as_deref(), Some("nothing to undo"));
+    // Redo via Ctrl+Shift+Z (the Char('Z') + CONTROL
+    // shape), then undo and redo via Ctrl+Y.
+    let quit = m.handle_key(KeyEvent::new(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert!(!quit);
+    assert_eq!(edit_first_line(&m), "xyzfn a() {");
+    assert_eq!(m.status.as_deref(), Some("redone"));
+    press_ctrl_z(&mut m);
+    press_ctrl(&mut m, KeyCode::Char('y'));
+    assert_eq!(edit_first_line(&m), "xyzfn a() {");
+    assert_eq!(m.status.as_deref(), Some("redone"));
+    // Still nothing written: redo in an unsaved session
+    // is a buffer step, never a write.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn undo_after_save_restores_the_prior_file_bytes_and_redo_rewrites_them() {
+    let (mut m, path) = temp_model("undocross", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('x'));
+    press_ctrl_s(&mut m);
+    assert_eq!(m.status.as_deref(), Some("saved"));
+    let saved = std::fs::read(&path).unwrap();
+    assert!(saved.starts_with(b"xfn a() {"));
+    assert!(m.edit.is_some(), "save-and-stay keeps editing");
+    // Ctrl+Z now undoes THE SAVE: the pre-save content
+    // goes back through the guarded save path, and the
+    // file on disk returns to its prior bytes exactly.
+    press_ctrl_z(&mut m);
+    assert_eq!(m.status.as_deref(), Some("undone — saved"));
+    assert_eq!(std::fs::read(&path).unwrap(), TWO_ROOT_SRC.as_bytes());
+    let edit = m.edit.as_ref().expect("still editing after the crossing undo");
+    assert!(!edit.dirty, "buffer and disk agree again");
+    assert_eq!(edit.lines[0].text, "fn a() {");
+    // Redo re-applies the save the same way.
+    press_ctrl(&mut m, KeyCode::Char('y'));
+    assert_eq!(m.status.as_deref(), Some("redone — saved"));
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert!(!m.edit.as_ref().unwrap().dirty);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn undo_of_a_save_refuses_when_the_file_changed_externally() {
+    let (mut m, path) = temp_model("undoguard", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('x'));
+    press_ctrl_s(&mut m);
+    assert_eq!(m.status.as_deref(), Some("saved"));
+    // Someone else rewrites the file after the save.
+    let external = "fn ext() {\n    z();\n}\n";
+    std::fs::write(&path, external).expect("external rewrite");
+    // The crossing undo runs into the hash guard: it
+    // refuses, offers the reload, and force-writes
+    // nothing — the external bytes survive untouched.
+    press_ctrl_z(&mut m);
+    assert_eq!(
+        m.edit.as_ref().unwrap().pending,
+        Some(crate::edit::Pending::Reload)
+    );
+    assert!(m.status.as_deref().is_some_and(|s| s.contains("changed on disk")));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+    // `n` keeps editing: the buffer holds the restored
+    // pre-save text, dirty against the saved state.
+    press(&mut m, KeyCode::Char('n'));
+    let edit = m.edit.as_ref().expect("n keeps editing");
+    assert_eq!(edit.pending, None);
+    assert_eq!(edit.lines[0].text, "fn a() {");
+    assert!(edit.dirty);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn undo_within_the_buffer_after_a_save_does_not_write() {
+    let (mut m, path) = temp_model("undoinner", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('x'));
+    press_ctrl_s(&mut m);
+    let saved = std::fs::read(&path).unwrap();
+    // A post-save edit, then its undo: both are buffer
+    // steps around the saved state — the disk must not
+    // move, and landing back on the saved content is
+    // clean (no crossing, no write).
+    press(&mut m, KeyCode::Char('y'));
+    assert!(m.edit.as_ref().unwrap().dirty);
+    press_ctrl_z(&mut m);
+    assert_eq!(m.status.as_deref(), Some("undone"));
+    assert!(!m.edit.as_ref().unwrap().dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn paste_is_one_undo_unit() {
+    let (mut m, path) = temp_model("undopaste", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    m.handle_paste("hello\nworld");
+    let edit = m.edit.as_ref().unwrap();
+    assert_eq!(edit.lines[0].text, "hello");
+    assert_eq!(edit.lines[1].text, "worldfn a() {");
+    // One Ctrl+Z takes the whole paste back.
+    press_ctrl_z(&mut m);
+    assert_eq!(edit_first_line(&m), "fn a() {");
+    assert!(!m.edit.as_ref().unwrap().dirty);
+    press_ctrl_z(&mut m);
+    assert_eq!(m.status.as_deref(), Some("nothing to undo"));
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn esc_after_undo_back_to_clean_exits_without_asking() {
+    let (mut m, path) = temp_model("undoesc", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('x'));
+    press_ctrl_z(&mut m);
+    // The buffer is clean again, so Esc is the plain
+    // exit — no discard confirmation is armed.
+    let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!quit, "leaving edit mode does not quit the viewer");
+    assert!(m.edit.is_none(), "Esc exited at once: the buffer was clean");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
 // ----- Step 2 Stage 1: create sessions -----
 
 /// A create-session model for a path in a fresh temp

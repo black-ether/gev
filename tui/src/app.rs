@@ -306,6 +306,7 @@ pub enum ViewKind {
 /// The edit-mode footer hints, same shape as `VIEW_HINTS`.
 const EDIT_HINTS: &[(&str, &str, &str)] = &[
     ("save", "Ctrl+S", "save"),
+    ("undo", "Ctrl+Z", "undo"),
     ("discard", "Esc", "discard"),
     ("copy", "Ctrl+C", "copy"),
     ("cut", "Ctrl+X", "cut"),
@@ -1279,6 +1280,12 @@ impl Model {
         if self.edit.as_ref().is_none_or(|edit| edit.pending.is_some()) {
             return;
         }
+        // The whole paste is ONE undo unit, however many
+        // insert/split calls it decomposes into (the undo
+        // checkpoint's grouping; see `EditState::record`).
+        if let Some(edit) = &mut self.edit {
+            edit.begin_undo_group();
+        }
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
@@ -1302,6 +1309,9 @@ impl Model {
                     }
                 }
             }
+        }
+        if let Some(edit) = &mut self.edit {
+            edit.end_undo_group();
         }
         if self.edit.is_some() {
             self.rebuild();

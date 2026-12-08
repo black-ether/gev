@@ -114,13 +114,14 @@ impl BorderStyle {
 /// table renames labels by. View mode shows `fold`,
 /// `edit`, `save`, `compact`, `comments`, `theme`,
 /// `find`, `ask`, `quit`; edit mode shows `save`,
-/// `discard`, `copy`, `cut` (`save` is the same hint in
-/// both). The footer builds its badges from these ids
-/// (see `app`); an id not in this list is not a hint,
-/// and a `hint_labels` entry naming one is ignored.
-pub const HINT_IDS: [&str; 12] = [
+/// `undo`, `discard`, `copy`, `cut` (`save` is the same
+/// hint in both). The footer builds its badges from
+/// these ids (see `app`); an id not in this list is not
+/// a hint, and a `hint_labels` entry naming one is
+/// ignored.
+pub const HINT_IDS: [&str; 13] = [
     "fold", "edit", "save", "compact", "comments", "theme", "find", "ask", "quit", "discard",
-    "copy", "cut",
+    "copy", "cut", "undo",
 ];
 
 /// The resolved `[ui]` chrome settings.

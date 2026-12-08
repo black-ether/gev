@@ -141,9 +141,9 @@ keys — view:
 keys — AI panel:  Enter ask    Ctrl+P switch provider / model    Esc close
 
 keys — edit:
-  Ctrl+S save and stay    Esc discard (asks first when dirty)
+  Ctrl+S save and stay    Ctrl+Z undo    Ctrl+Shift+Z / Ctrl+Y redo
+  Esc discard (asks first when dirty)    Ctrl+F find in this section
   Ctrl+C copy    Ctrl+X cut    Shift+arrows extend the selection
-  Ctrl+F find in this section
 
 config:
   ~/.config/gev/theme.toml  the Custom theme preset — created
