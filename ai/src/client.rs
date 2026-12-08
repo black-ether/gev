@@ -1792,20 +1792,87 @@ pub fn append_provider_to_config(path: &std::path::Path, provider: &Provider) ->
 
 /// One entry of a provider's `GET /models` list, as the
 /// panel's switcher shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
     /// The model's context length, when the provider
-    /// reports one.
+    /// reports one (OpenRouter's `context_length`, or
+    /// Groq's `context_window` — see [`parse_models`]).
     pub context_length: Option<u64>,
+    /// Vision input, when the provider reports modality
+    /// information (OpenRouter's
+    /// `architecture.input_modalities`): `Some(true)`
+    /// when `image` is among the inputs, `Some(false)`
+    /// when modalities are reported without it, `None`
+    /// when the provider reports nothing. Never
+    /// inferred from the model id.
+    pub vision: Option<bool>,
+    /// Tool use, when the provider reports
+    /// `supported_parameters` (OpenRouter):
+    /// `Some(true)` when `tools` is listed,
+    /// `Some(false)` when parameters are reported
+    /// without it, `None` when unreported.
+    pub tools: Option<bool>,
     /// Zero-priced, or a `:free` slug: shown with a
     /// FREE tag in the switcher.
     pub free: bool,
 }
 
+/// A context length as both hosts' model lists show
+/// it: `262k ctx`, `1M ctx`, `128 ctx`. One shared
+/// rule (it lived in the editor's switcher first) so
+/// the CLI picker and the editor can never drift
+/// into different formats: exact millions collapse
+/// to `M`, anything at least a thousand collapses
+/// to whole `k` (integer division — 262144 is
+/// `262k ctx`), smaller values print raw.
+pub fn format_context_length(n: u64) -> String {
+    if n >= 1_000_000 && n % 1_000_000 == 0 {
+        format!("{}M ctx", n / 1_000_000)
+    } else if n >= 1_000 {
+        format!("{}k ctx", n / 1_000)
+    } else {
+        format!("{n} ctx")
+    }
+}
+
+impl ModelInfo {
+    /// The capability annotation both hosts append to
+    /// a model row — `128k ctx · vision · tools` —
+    /// built from what the provider REPORTED, or
+    /// `None` when nothing displayable was reported
+    /// (the row then renders exactly as it did before
+    /// capabilities existed). Only positive reports
+    /// render: a `Some(false)` vision/tools is a known
+    /// absence, shown by omitting the word, exactly
+    /// like an unreported one.
+    pub fn capability_annotation(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ctx) = self.context_length {
+            parts.push(format_context_length(ctx));
+        }
+        if self.vision == Some(true) {
+            parts.push("vision".to_string());
+        }
+        if self.tools == Some(true) {
+            parts.push("tools".to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+}
+
 /// Parse an OpenAI-shaped `GET /models` response body.
 /// Per-entry tolerant: entries without a usable id are
 /// skipped; a body without a `data` array is an error.
+/// Capability fields are read per-field tolerantly the
+/// same way (see [`ModelInfo`]): the bare OpenAI shape
+/// reports none of them, OpenRouter reports all three,
+/// Groq reports context only — anything unrecognised
+/// stays `None`, never guessed.
 pub fn parse_models(body: &str) -> Result<Vec<ModelInfo>, String> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| format!("the model list was not valid JSON ({e})"))?;
@@ -1829,9 +1896,30 @@ pub fn parse_models(body: &str) -> Result<Vec<ModelInfo>, String> {
                 .and_then(|s| s.parse::<f64>().ok())
                 .is_some_and(|v| v == 0.0)
         };
+        // Capabilities, each read tolerantly: a field
+        // of an unexpected shape yields None for THAT
+        // field and never costs the model its row.
+        // Context: the first USABLE number wins —
+        // OpenRouter's `context_length`, then Groq's
+        // `context_window`.
+        let context_length = entry
+            .get("context_length")
+            .and_then(|c| c.as_u64())
+            .or_else(|| entry.get("context_window").and_then(|c| c.as_u64()));
+        // A reported list answers the question either
+        // way (Some(true/false)); an absent or
+        // misshapen one leaves it unreported (None).
+        let listed = |pointer: &str, needle: &str| -> Option<bool> {
+            entry
+                .pointer(pointer)
+                .and_then(|v| v.as_array())
+                .map(|items| items.iter().any(|i| i.as_str() == Some(needle)))
+        };
         out.push(ModelInfo {
             id: id.to_string(),
-            context_length: entry.get("context_length").and_then(|c| c.as_u64()),
+            context_length,
+            vision: listed("/architecture/input_modalities", "image"),
+            tools: listed("/supported_parameters", "tools"),
             free: id.ends_with(":free") || (zero_priced("prompt") && zero_priced("completion")),
         });
     }
@@ -4650,6 +4738,112 @@ credential = "cred-c"
         assert!(!models[3].free);
         assert!(parse_models("{}").is_err(), "no data array is an error");
         assert!(parse_models("not json").is_err());
+    }
+
+    #[test]
+    fn parse_models_reads_reported_capabilities_per_provider_shape() {
+        // OpenRouter's full record: all three
+        // capabilities reported.
+        let body = r#"{"data": [
+            {"id": "openai/gpt-oss-20b", "context_length": 131072,
+             "architecture": {"input_modalities": ["text", "image"],
+                              "output_modalities": ["text"]},
+             "supported_parameters": ["tools", "temperature"]},
+            {"id": "vendor/text-only", "context_length": 64000,
+             "architecture": {"input_modalities": ["text"]},
+             "supported_parameters": ["temperature"]}
+        ]}"#;
+        let models = parse_models(body).expect("the list parses");
+        assert_eq!(models[0].context_length, Some(131072));
+        assert_eq!(models[0].vision, Some(true), "image among the inputs");
+        assert_eq!(models[0].tools, Some(true), "tools among the parameters");
+        assert_eq!(models[1].vision, Some(false), "reported, without image");
+        assert_eq!(models[1].tools, Some(false), "reported, without tools");
+
+        // Groq's shape: context under its own key,
+        // nothing else reported.
+        let body = r#"{"data": [
+            {"id": "openai/gpt-oss-20b", "context_window": 131072,
+             "created": 1700000000, "owned_by": "groq"}
+        ]}"#;
+        let models = parse_models(body).expect("the list parses");
+        assert_eq!(models[0].context_length, Some(131072));
+        assert_eq!(models[0].vision, None);
+        assert_eq!(models[0].tools, None);
+
+        // The bare OpenAI shape: nothing detectable.
+        let body = r#"{"data": [
+            {"id": "deepseek-chat", "object": "model",
+             "created": 1700000000, "owned_by": "deepseek"}
+        ]}"#;
+        let models = parse_models(body).expect("the list parses");
+        assert_eq!(models[0].context_length, None);
+        assert_eq!(models[0].vision, None);
+        assert_eq!(models[0].tools, None);
+
+        // Both context keys present: OpenRouter's
+        // `context_length` wins.
+        let body = r#"{"data": [
+            {"id": "vendor/both", "context_length": 100, "context_window": 200}
+        ]}"#;
+        let models = parse_models(body).expect("the list parses");
+        assert_eq!(models[0].context_length, Some(100));
+    }
+
+    #[test]
+    fn parse_models_tolerates_malformed_capability_fields() {
+        // Every capability field misshapen: the model
+        // keeps its row, the fields stay unreported.
+        let body = r#"{"data": [
+            {"id": "vendor/weird", "context_length": "lots",
+             "architecture": "not-an-object", "supported_parameters": 42},
+            {"id": "vendor/fallback", "context_length": "lots",
+             "context_window": 4096}
+        ]}"#;
+        let models = parse_models(body).expect("the list still parses");
+        assert_eq!(models.len(), 2, "no model is lost to a bad field");
+        assert_eq!(models[0].context_length, None);
+        assert_eq!(models[0].vision, None);
+        assert_eq!(models[0].tools, None);
+        // An unusable `context_length` falls through
+        // to a usable `context_window`.
+        assert_eq!(models[1].context_length, Some(4096));
+    }
+
+    #[test]
+    fn capability_annotation_renders_only_what_was_reported() {
+        let bare = |id: &str| ModelInfo {
+            id: id.to_string(),
+            context_length: None,
+            vision: None,
+            tools: None,
+            free: false,
+        };
+        assert_eq!(bare("a/b").capability_annotation(), None);
+        let mut m = bare("a/full");
+        m.context_length = Some(128_000);
+        m.vision = Some(true);
+        m.tools = Some(true);
+        assert_eq!(
+            m.capability_annotation().as_deref(),
+            Some("128k ctx · vision · tools")
+        );
+        // The shared context format: the editor's
+        // established rule, now pinned here so the
+        // two hosts cannot drift.
+        let mut m = bare("a/ctx");
+        m.context_length = Some(262_144);
+        assert_eq!(m.capability_annotation().as_deref(), Some("262k ctx"));
+        m.context_length = Some(1_000_000);
+        assert_eq!(m.capability_annotation().as_deref(), Some("1M ctx"));
+        m.context_length = Some(999);
+        assert_eq!(m.capability_annotation().as_deref(), Some("999 ctx"));
+        // Known absences render as no annotation at
+        // all — omission, not a negative claim.
+        let mut m = bare("a/text");
+        m.vision = Some(false);
+        m.tools = Some(false);
+        assert_eq!(m.capability_annotation(), None);
     }
 
     /// Restores an env var's previous value on drop,
