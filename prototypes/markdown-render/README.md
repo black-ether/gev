@@ -11,7 +11,7 @@ shell with no dependencies, so the delta is the rendering cost.
 | Variant | Unstripped | Stripped | Delta (stripped) |
 |---|---:|---:|---:|
 | baseline (no deps) | 453,776 B | 343,728 B | — |
-| pulldown-cmark 0.13.6 + own ANSI renderer | 1,269,912 B | 769,568 B | **+425,840 B** |
+| pulldown-cmark 0.13.6 + own ANSI renderer | 1,277,560 B | 779,032 B | **+435,304 B** |
 | mdcat renderer, trimmed | 27,073,504 B | 21,254,864 B | +20,911,136 B |
 
 ## Verdict
@@ -28,16 +28,20 @@ default-features build was not finished once the trimmed number landed;
 it can only be larger. The mdcat prototype code was deleted; this note
 is the record.
 
-**pulldown-cmark + own renderer is the route.** ~0.43 MB over the
-floor, 3 transitive crates (memchr, bitflags, unicase), full control
+**pulldown-cmark + own renderer is the route.** ~0.44 MB over the
+floor (including `terminal_size` for width detection; gev already
+carries crossterm, so production may not need it), full control
 of the skin, and plain text passes through
 unchanged (`Yes, use the second one.` and `ls | grep foo` render
 verbatim — the parser finds no structure, so nothing is decorated).
 
 ## What's here
 
-- `pulldown/` — the renderer. Headings, paragraphs with width-88
-  wrapping, ordered/unordered/task lists (nested), boxed tables, code
+- `pulldown/` — the renderer. Headings, paragraphs wrapped to the
+  terminal's actual width (capped at 100; `MD_PULLDOWN_WIDTH` /
+  `COLUMNS` override), tables fitted to that width with wrapped
+  cells, long code lines and URLs hard-wrapped — agent output is
+  routinely wider than the window, and nothing may overflow it. ordered/unordered/task lists (nested), boxed tables, code
   fences (background + language label, no syntax highlighting), quote
   bar, horizontal rule, inline bold/italic/strikethrough/code, OSC 8
   links, footnote references.
@@ -59,5 +63,5 @@ Run it: `cargo build --release` in `pulldown/`, then
   fences until complete.
 - Syntax highlighting inside code blocks (Full tier; syntect is already
   in gev-editor). Lite keeps the plain background.
-- Width from the terminal instead of the fixed 88; light/dark skin;
-  CJK-aware visible-width counting (the prototype counts chars).
+- Light/dark skin; CJK-aware visible-width counting (the
+  prototype counts chars, so wide glyphs can still overflow).

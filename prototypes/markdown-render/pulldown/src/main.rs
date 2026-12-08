@@ -8,7 +8,28 @@ use std::io::{self, Read};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-const WIDTH: usize = 88;
+/// Prose cap for readability on wide terminals; narrower terminals win.
+const MAX_WIDTH: usize = 100;
+
+/// Render width: `MD_PULLDOWN_WIDTH` / `COLUMNS` override, else the
+/// terminal's actual width, capped at MAX_WIDTH. Agent output is often
+/// far wider than the window (wide tables, long code lines, URLs), so
+/// everything wraps to this — see flush_table / flush_code.
+fn detect_width() -> usize {
+    for var in ["MD_PULLDOWN_WIDTH", "COLUMNS"] {
+        if let Ok(v) = std::env::var(var) {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n >= 20 {
+                    return n.min(MAX_WIDTH);
+                }
+            }
+        }
+    }
+    match terminal_size::terminal_size() {
+        Some((terminal_size::Width(w), _)) if w >= 20 => (w as usize).min(MAX_WIDTH),
+        _ => 88,
+    }
+}
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const ITALIC: &str = "\x1b[3m";
@@ -51,26 +72,87 @@ fn visible_len(s: &str) -> usize {
     n
 }
 
-/// Word-wrap a styled string; ANSI codes ride along with their words.
-fn wrap(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String> {
+/// Split a styled word into chunks of at most `max` visible chars,
+/// re-emitting its escape sequences at the start of each chunk so
+/// styling survives the break (long URLs, paths, inline code).
+fn split_styled(word: &str, max: usize) -> Vec<String> {
+    if visible_len(word) <= max {
+        return vec![word.to_string()];
+    }
+    let mut escapes = String::new();
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0;
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            let mut seq = String::from(c);
+            match chars.next() {
+                Some('[') => {
+                    seq.push('[');
+                    for c in chars.by_ref() {
+                        seq.push(c);
+                        if c.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    seq.push(']');
+                    let mut prev = '\0';
+                    for c in chars.by_ref() {
+                        seq.push(c);
+                        if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                            break;
+                        }
+                        prev = c;
+                    }
+                }
+                Some(other) => seq.push(other),
+                None => {}
+            }
+            escapes.push_str(&seq);
+            cur.push_str(&seq);
+            continue;
+        }
+        if cur_w == max {
+            chunks.push(format!("{cur}{RESET}"));
+            cur = escapes.clone();
+            cur_w = 0;
+        }
+        cur.push(c);
+        cur_w += 1;
+    }
+    if cur_w > 0 || chunks.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// Word-wrap a styled string to `width`; ANSI codes ride along with
+/// their words, and words longer than a line are hard-broken.
+fn wrap(text: &str, first_prefix: &str, cont_prefix: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut prefix = first_prefix.to_string();
     let mut line = String::new();
     let mut line_w = visible_len(&prefix);
     for word in text.split_whitespace() {
-        let w = visible_len(word);
-        if line_w + w > WIDTH && !line.is_empty() {
-            lines.push(format!("{prefix}{line}"));
-            prefix = cont_prefix.to_string();
-            line = String::new();
-            line_w = visible_len(&prefix);
+        let avail = width.saturating_sub(visible_len(cont_prefix)).max(1);
+        for piece in split_styled(word, avail) {
+            let w = visible_len(&piece);
+            if line_w + 1 + w > width && !line.is_empty() {
+                lines.push(format!("{prefix}{line}"));
+                prefix = cont_prefix.to_string();
+                line = String::new();
+                line_w = visible_len(&prefix);
+            }
+            if !line.is_empty() {
+                line.push(' ');
+                line_w += 1;
+            }
+            line.push_str(&piece);
+            line_w += w;
         }
-        if !line.is_empty() {
-            line.push(' ');
-            line_w += 1;
-        }
-        line.push_str(word);
-        line_w += w;
     }
     if !line.is_empty() || lines.is_empty() {
         lines.push(format!("{prefix}{line}"));
@@ -79,6 +161,7 @@ fn wrap(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String> {
 }
 
 struct Renderer {
+    width: usize,
     out: Vec<String>,
     inline: String,
     styles: Vec<&'static str>,
@@ -93,8 +176,9 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new() -> Self {
+    fn new(width: usize) -> Self {
         Renderer {
+            width,
             out: Vec::new(),
             inline: String::new(),
             styles: Vec::new(),
@@ -141,7 +225,7 @@ impl Renderer {
             }
         };
         let in_list = !self.lists.is_empty();
-        self.out.extend(wrap(text.trim(), &first, &cont));
+        self.out.extend(wrap(text.trim(), &first, &cont, self.width));
         if !in_list {
             self.out.push(String::new());
         }
@@ -155,7 +239,7 @@ impl Renderer {
         if level == HeadingLevel::H1 {
             self.out.push(format!(
                 "{DIM}{}{RESET}",
-                "─".repeat(visible_len(text.trim()).min(WIDTH))
+                "─".repeat(visible_len(text.trim()).min(self.width))
             ));
         }
         self.out.push(String::new());
@@ -167,13 +251,37 @@ impl Renderer {
         if !lang.is_empty() {
             self.out.push(format!("{DIM}  {lang}{RESET}"));
         }
-        let w = body
-            .lines()
+        // Wrap lines wider than the terminal, continuation aligned
+        // under the code indent; background spans the full block.
+        let avail = self.width.saturating_sub(4).max(10);
+        let mut display: Vec<String> = Vec::new();
+        for line in body.lines() {
+            if line.chars().count() <= avail {
+                display.push(line.to_string());
+            } else {
+                let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+                let mut rest = line;
+                while rest.chars().count() > avail {
+                    let cut = rest
+                        .char_indices()
+                        .nth(avail)
+                        .map(|(i, _)| i)
+                        .unwrap_or(rest.len());
+                    // Prefer breaking at the last space in range.
+                    let cut = rest[..cut].rfind(' ').filter(|&i| i > avail / 2).unwrap_or(cut);
+                    display.push(rest[..cut].to_string());
+                    rest = rest[cut..].trim_start();
+                }
+                display.push(format!("{indent}  {rest}"));
+            }
+        }
+        let w = display
+            .iter()
             .map(|l| l.chars().count())
             .max()
             .unwrap_or(0)
-            .min(WIDTH - 4);
-        for line in body.lines() {
+            .min(avail);
+        for line in &display {
             let pad = w.saturating_sub(line.chars().count());
             self.out
                 .push(format!("  {CODE_BG} {line}{} {RESET}", " ".repeat(pad)));
@@ -193,6 +301,16 @@ impl Renderer {
                 widths[i] = widths[i].max(visible_len(cell));
             }
         }
+        // Fit the table to the terminal: shrink the widest columns
+        // first, then wrap cell text inside the fitted widths.
+        let budget = self.width.saturating_sub(cols * 3 + 1).max(cols * 6);
+        while widths.iter().sum::<usize>() > budget {
+            let widest = (0..cols).max_by_key(|&i| widths[i]).unwrap();
+            if widths[widest] <= 6 {
+                break;
+            }
+            widths[widest] -= 1;
+        }
         let border = |l: &str, m: &str, r: &str| {
             let mut s = format!("{DIM}{l}");
             for (i, w) in widths.iter().enumerate() {
@@ -204,17 +322,29 @@ impl Renderer {
         };
         self.out.push(border("┌", "┬", "┐"));
         for (ri, row) in rows.iter().enumerate() {
-            let mut s = format!("{DIM}│{RESET}");
-            for i in 0..cols {
-                let cell = row.get(i).map(String::as_str).unwrap_or("");
-                let pad = widths[i] - visible_len(cell);
-                if ri == 0 {
-                    s.push_str(&format!(" {BOLD}{cell}{RESET}{} {DIM}│{RESET}", " ".repeat(pad)));
-                } else {
-                    s.push_str(&format!(" {cell}{} {DIM}│{RESET}", " ".repeat(pad)));
+            let cell_lines: Vec<Vec<String>> = (0..cols)
+                .map(|i| {
+                    let cell = row.get(i).map(String::as_str).unwrap_or("");
+                    wrap(cell, "", "", widths[i])
+                })
+                .collect();
+            let height = cell_lines.iter().map(|c| c.len()).max().unwrap_or(1);
+            for li in 0..height {
+                let mut s = format!("{DIM}│{RESET}");
+                for i in 0..cols {
+                    let cell = cell_lines[i].get(li).map(String::as_str).unwrap_or("");
+                    let pad = widths[i].saturating_sub(visible_len(cell));
+                    if ri == 0 {
+                        s.push_str(&format!(
+                            " {BOLD}{cell}{RESET}{} {DIM}│{RESET}",
+                            " ".repeat(pad)
+                        ));
+                    } else {
+                        s.push_str(&format!(" {cell}{} {DIM}│{RESET}", " ".repeat(pad)));
+                    }
                 }
+                self.out.push(s);
             }
-            self.out.push(s);
             if ri == 0 {
                 self.out.push(border("├", "┼", "┤"));
             }
@@ -351,7 +481,7 @@ impl Renderer {
             Event::HardBreak => self.inline.push('\n'),
             Event::Rule => {
                 self.out
-                    .push(format!("{DIM}{}{RESET}", "─".repeat(WIDTH)));
+                    .push(format!("{DIM}{}{RESET}", "─".repeat(self.width)));
                 self.out.push(String::new());
             }
             Event::TaskListMarker(checked) => {
@@ -380,7 +510,7 @@ fn main() {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES;
-    let mut renderer = Renderer::new();
+    let mut renderer = Renderer::new(detect_width());
     for event in Parser::new_ext(&input, options) {
         renderer.event(event);
     }
