@@ -253,8 +253,9 @@ so a scratch home is one environment variable. In a
 NEW PowerShell window:
 
 ```powershell
-cd cli
-cargo build --release
+# from the repo root (since the A8c follow-up all packages
+# share the root target dir — see A8C-RECOVERY.md)
+cargo build --release --manifest-path cli\Cargo.toml
 $env:HOME = "$env:TEMP\gev-a8b-scratch"
 New-Item -ItemType Directory -Force "$env:HOME" | Out-Null
 .\target\release\gev.exe "what is the capital of France?"

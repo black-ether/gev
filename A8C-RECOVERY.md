@@ -80,27 +80,35 @@ hands-on use demands one).
 
 ## The dev-target-dirs reality, and how it is handled
 
-In a dev tree the two binaries are **not** siblings:
-`gev` builds into `cli/target/release/` and gev-editor
-into `tui/target/release/` (separate standalone packages,
+As originally built, the two binaries were **not**
+siblings in a dev tree: `gev` built into
+`cli/target/release/` and gev-editor into
+`tui/target/release/` (separate standalone packages,
 separate target directories). Nothing in the
-implementation or the tests assumes otherwise:
+implementation or the tests assumed otherwise:
 
 - The **tests construct the sibling case honestly**: each
-  binary-level test copies the real `gev` binary into a
-  scratch layout directory and plants (or deliberately
-  withholds) the companion in the layout's sibling slot
-  and/or its PATH directory. The companion is a stand-in —
-  a twenty-line program compiled once per test run with
-  the toolchain's own rustc — that records the argv it
-  received (and its own path, so precedence is provable)
-  to a file, and exits with a chosen code. A spaced path
-  arriving split would appear as extra record lines; the
-  record's own argc line cross-checks the count.
-- The **manual run** (below) exercises the sibling case by
-  copying `gev.exe` beside `gev-editor.exe`, and the PATH
-  case by removing the sibling copy and putting the
-  editor's directory on PATH.
+  binary-level test copies the real `gev` binary (its
+  path taken from Cargo's `CARGO_BIN_EXE_gev`, never
+  from a layout assumption) into a scratch layout
+  directory and plants (or deliberately withholds) the
+  companion in the layout's sibling slot and/or its PATH
+  directory. The companion is a stand-in — a twenty-line
+  program compiled once per test run with the toolchain's
+  own rustc — that records the argv it received (and its
+  own path, so precedence is provable) to a file, and
+  exits with a chosen code. A spaced path arriving split
+  would appear as extra record lines; the record's own
+  argc line cross-checks the count.
+- The **manual run** originally exercised the sibling
+  case by copying `gev.exe` beside `gev-editor.exe`.
+
+**That copying chore is now gone** — see the follow-up
+section at the end of this record (shared target dir,
+Jojo's decision of 2026-12-08). The tests are unchanged
+in method: constructed layouts keep precedence and the
+absent case provable whatever sits beside the test
+binary.
 
 ## Tests
 
@@ -192,40 +200,40 @@ cited, not re-run.
 
 ## Jojo's manual verification (Windows)
 
-Build both binaries (each package builds into its own
-target dir — that is expected, see above):
+Since the follow-up below, all packages share one
+target dir at the repo root: build both binaries and
+they are **already siblings** in `target\release\` —
+no copying.
 
 ```powershell
-cd cli;  cargo build --release   # cli\target\release\gev.exe
-cd ..\tui; cargo build --release # tui\target\release\gev-editor.exe
-cd ..
+# from the repo root
+cargo build --release --manifest-path cli\Cargo.toml   # target\release\gev.exe
+cargo build --release --manifest-path tui\Cargo.toml   # target\release\gev-editor.exe
+cd target\release
 ```
 
-**Sibling arrangement** (the Full layout): copy `gev.exe`
-beside the editor —
+**Sibling arrangement** (the Full layout) — you are
+already in it:
 
 ```powershell
-copy cli\target\release\gev.exe tui\target\release\
-cd tui\target\release
 .\gev.exe open <some file.rs>     # the editor opens on it
 .\gev.exe new <a new file.rs>     # the editor's create route
 .\gev.exe "what is the capital of France?"   # asking still works
 ```
 
-**PATH arrangement:** delete the copied `gev.exe` from
-`tui\target\release`, keep running the one in
-`cli\target\release`, and put the editor's directory on
-PATH for the session —
+**PATH arrangement:** copy `gev.exe` alone into a
+scratch directory, run it from there, and put the
+editor's directory on PATH for the session —
 
 ```powershell
-del tui\target\release\gev.exe
-$env:PATH = "$PWD\tui\target\release;$env:PATH"
-.\cli\target\release\gev.exe open <some file.rs>   # found via PATH
+$env:PATH = "$PWD;$env:PATH"      # while still in target\release
+cd <a scratch dir holding only gev.exe>
+.\gev.exe open <some file.rs>   # found via PATH
 ```
 
 **Absent companion (Lite):** rename `gev-editor.exe`
-away (or use a fresh directory holding only `gev.exe`
-and a PATH without the editor) —
+away in `target\release` (or use the scratch dir
+without the PATH addition) —
 
 ```powershell
 .\gev.exe open <some file.rs>   # named error, exit 1, says where it looked
@@ -236,3 +244,79 @@ Exit-code spot check: quit the editor with a usage
 error (e.g. `.\gev.exe open --bogus-flag` — the editor
 rejects it) and confirm `$LASTEXITCODE` matches what
 `.\gev-editor.exe --bogus-flag` gives directly (2).
+
+---
+
+## Follow-up (Jojo, 2026-12-08): shared target dir; companion download deferred to A9
+
+Two rulings from Jojo's hands-on use of this checkpoint:
+
+### 1. Shared Cargo target dir — DONE here
+
+The per-package target dirs made the sibling
+arrangement a copying chore. The repo root now carries
+`.cargo/config.toml`:
+
+```toml
+[build]
+target-dir = "target"
+```
+
+The relative form is deliberate: Cargo resolves a
+relative path in a config file against the parent of
+the `.cargo` directory holding the config, **not**
+against the caller's working directory — so `target`
+means `<repo>/target` from every package directory.
+Verified empirically, two ways:
+
+- `cargo metadata` run from the repo root and from
+  `cli/`, `tui/` and `ai/` reports
+  `target_directory = <repo>/target` in all four cases.
+- A clean build (root `target/` deleted first) of all
+  three binaries lands them side by side in
+  `target/release/`:
+
+  | binary | bytes |
+  |---|---|
+  | `gev` | 9,110,936 (byte-identical size to the A8c measurement above) |
+  | `gev-editor` | 53,649,544 |
+  | `rrg` | 44,583,168 |
+
+The packages remain standalone (no workspace was
+introduced); only build-output placement changed.
+`.gitignore` already covered the root `/target/`, so
+no ignore change was needed. The old per-package
+target dirs are ignored build residue, left on disk
+untouched; no live doc or script points at them
+anymore (this record's manual section and the
+dev-target-dirs section above were rewritten;
+`cli/tests/cli_delegate.rs`'s header comment now
+describes the shared layout and the tests'
+cargo-reported binary path; the A8B clean-home manual
+run now builds from the repo root). Historical A8a/A8b
+records keep their then-accurate per-package paths as
+past-tense measurements. Ether's local PTY smoke
+harness (`~/workspace/rrg-tui-screenshots/pty_ai_smoke.py`,
+not in this repo) now points at
+`target/release/gev-editor`.
+
+Full suites re-run from the shared dir: counts
+unchanged — rrg 259, gev-editor 541, gev-ai 299,
+gev-cli 43, **grand total 1142** (expected Windows
+**1139**). The delegate tests pass against the new
+layout via their cargo-reported binary paths, as
+designed.
+
+### 2. Companion download + `gev update` — DEFERRED to A9
+
+The ideal end-state — `gev open` noticing gev-editor
+is missing and offering to download it (y/n prompt),
+plus a `gev update` verb — is **A9 packaging work**,
+per Jojo's decision. There is no distribution to
+download from during development, so none of it is
+built now and nothing is published (the crates.io
+hold until gev AI Phase 2 stands). Until A9, the
+absent-companion behaviour is exactly what this
+checkpoint built: a named error listing where it
+looked, exit 1, Lite unaffected. Recorded likewise in
+the plan (`rrg-a8-plan.md`, Revision 2 amendment 3).

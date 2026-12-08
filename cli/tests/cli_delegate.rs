@@ -2,15 +2,20 @@
 //! delegation: the real `gev` binary handing
 //! `open`/`new` to a gev-editor executable.
 //!
-//! The dev tree never has the two binaries side
-//! by side — `gev` builds into `cli/target/` and
-//! gev-editor into `tui/target/` — so the sibling
-//! case is CONSTRUCTED, never assumed: each test
+//! These tests take the binary path from Cargo
+//! (`CARGO_BIN_EXE_gev`), never from a layout
+//! assumption. (Since the A8c follow-up, all
+//! packages share one target dir at the repo root
+//! — `.cargo/config.toml` — so a dev release build
+//! does drop `gev` and gev-editor side by side in
+//! `<repo>/target/release/`.) The sibling case is
+//! still CONSTRUCTED, never assumed: each test
 //! copies the real `gev` binary into a scratch
 //! layout directory and plants (or deliberately
 //! does not plant) the companion where the layout
-//! says it should be found. Jojo's manual run
-//! does the same thing by hand (A8C-RECOVERY.md).
+//! says it should be found, so precedence and the
+//! absent case stay provable regardless of what
+//! happens to sit beside the test binary.
 //!
 //! The companion is a stand-in, not the editor: a
 //! twenty-line program compiled once per test run
