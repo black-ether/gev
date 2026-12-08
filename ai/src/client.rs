@@ -2996,6 +2996,33 @@ pub enum AiEvent {
     Error(String),
 }
 
+/// Whether the request body for `base_url` carries
+/// OpenRouter's usage-accounting ask
+/// (`"usage": { "include": true }`). That field is an
+/// OpenRouter extension, not a standard OpenAI
+/// property: strict providers reject the whole
+/// request over the unknown top-level property
+/// (Groq: HTTP 400, "property 'usage' is
+/// unsupported" — Hana's repro, 2026-12-08). It is
+/// therefore sent only when the endpoint's host —
+/// parsed by the shared [`endpoint_origin`], never
+/// string-matched — is exactly `openrouter.ai`.
+/// The standard `stream_options.include_usage` ask
+/// is unrelated and goes to every provider.
+///
+/// Why not drop the field everywhere: OpenRouter's
+/// docs now say usage returns automatically, but
+/// that could not be verified on a live OpenRouter
+/// request from the build environment (no
+/// OpenRouter credential is reachable there — the
+/// local config names an env var that is unset),
+/// so the conservative gate stands until the live
+/// check is run. See the GROQ-USAGE-FIX record in
+/// A8E-RECOVERY.md.
+pub fn usage_include_applies(base_url: &str) -> bool {
+    endpoint_origin(base_url).is_some_and(|o| o.host == "openrouter.ai")
+}
+
 /// The exact request body a chat request sends, as a
 /// JSON value: the model, the messages, and gev's
 /// fixed streaming/usage asks. One builder for the
@@ -3006,13 +3033,16 @@ pub fn build_request_body(cfg: &AiConfig, messages: &[ChatMessage]) -> serde_jso
         .iter()
         .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
         .collect();
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": cfg.model,
         "messages": msgs,
         "stream": true,
-        "usage": { "include": true },
         "stream_options": { "include_usage": true },
-    })
+    });
+    if usage_include_applies(&cfg.base_url) {
+        body["usage"] = serde_json::json!({ "include": true });
+    }
+    body
 }
 
 /// The request body's exact bytes. The client sends
@@ -6405,6 +6435,94 @@ credential = "cred-c"
             String::from_utf8_lossy(&recorded[1].body).contains("\"model\":\"m1\""),
             "the chat step used the provider's configured model"
         );
+    }
+
+    // ---- GROQ-USAGE-FIX (2026-12-08) ----
+    // `"usage": {"include": true}` is OpenRouter's
+    // extension, not a standard field; strict
+    // providers (Groq) 400 the whole request over
+    // it. The body carries it only for the
+    // openrouter.ai host; the standard
+    // stream_options ask goes everywhere.
+
+    fn body_for(base_url: &str) -> serde_json::Value {
+        let cfg = AiConfig {
+            base_url: base_url.to_string(),
+            model: "m1".to_string(),
+            ..Default::default()
+        };
+        build_request_body(&cfg, &[ChatMessage::user("hi".to_string())])
+    }
+
+    #[test]
+    fn request_body_omits_usage_for_non_openrouter_hosts() {
+        for base_url in [
+            // Hana's repro: Groq's OpenAI-compatible API.
+            "https://api.groq.com/openai/v1",
+            // A lookalike host is not OpenRouter: the
+            // gate is host equality after parsing,
+            // never a prefix/substring match.
+            "https://openrouter.ai.example.com/v1",
+            // Loopback/local providers.
+            "http://localhost:11434/v1",
+            // No parseable origin at all.
+            "not a url",
+        ] {
+            let body = body_for(base_url);
+            assert!(
+                body.get("usage").is_none(),
+                "{base_url}: no top-level usage field: {body}"
+            );
+            assert_eq!(
+                body["stream_options"]["include_usage"], true,
+                "{base_url}: the standard usage ask still goes out"
+            );
+        }
+    }
+
+    #[test]
+    fn request_body_includes_usage_for_openrouter_hosts() {
+        for base_url in [
+            "https://openrouter.ai/api/v1",
+            // Host case and an explicit port do not
+            // change the parsed host.
+            "https://OpenRouter.AI/api/v1",
+            "https://openrouter.ai:443/api/v1",
+        ] {
+            let body = body_for(base_url);
+            assert_eq!(
+                body["usage"],
+                serde_json::json!({ "include": true }),
+                "{base_url}: the OpenRouter ask is present: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_connection_chat_step_sends_no_usage_off_openrouter() {
+        // The wire half of the pin, through
+        // test_connection itself (its chat step
+        // spawns the real request over the same
+        // builder): the body the stub receives for
+        // a non-OpenRouter host has no usage field.
+        scrub_proxy_env();
+        let (base, recorded) = recording_stub(vec![
+            models_ok_response(&["m1"]),
+            sse_response("pong"),
+        ]);
+        let provider = probe_provider(&format!("{base}/openai/v1"), "m1");
+        let report = test_connection(&provider, Some("sk-probe"));
+        assert_eq!(report.chat, ChatStep::Ok);
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].head.starts_with("POST /openai/v1/chat/completions"));
+        let body: serde_json::Value =
+            serde_json::from_slice(&recorded[1].body).expect("the chat body is JSON");
+        assert!(
+            body.get("usage").is_none(),
+            "no top-level usage field on the wire: {body}"
+        );
+        assert_eq!(body["stream_options"]["include_usage"], true);
     }
 
     #[test]
