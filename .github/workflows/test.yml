@@ -9,11 +9,13 @@
 # command validated locally on Windows: `cargo test --all`.
 #
 # The repo holds standalone packages, not a workspace (A7 plan R3):
-# the root package (rrg), tui/ (gev) and ai/ (gev-ai) are built and
-# tested independently below, and gev-ai's resolved dependency
-# closure is checked against the forbidden set — the AI crate must
-# never depend on rrg, gev, ratatui, crossterm, syntect or any
-# tree-sitter crate, directly or transitively.
+# the root package (rrg), tui/ (gev-editor), ai/ (gev-ai) and cli/
+# (gev-cli, the lightweight gev binary) are built and tested
+# independently below, and the resolved dependency closures of
+# gev-ai and gev-cli are checked against the forbidden set — the
+# AI crate and the lightweight executable must never depend on
+# rrg, gev (the editor package), ratatui, crossterm, syntect or
+# any tree-sitter crate, directly or transitively.
 name: test
 
 on:
@@ -44,5 +46,17 @@ jobs:
           tree="$(cargo tree -p gev-ai --prefix none --edges normal --manifest-path ai/Cargo.toml)"
           if grep -E '^(rrg|gev|ratatui|crossterm|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
             echo "forbidden crate in gev-ai's resolved dependency closure" >&2
+            exit 1
+          fi
+      - name: gev (cli package)
+        working-directory: cli
+        run: cargo test --all
+      - name: gev dependency boundary (resolved closure)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p gev-cli --prefix none --edges normal --manifest-path cli/Cargo.toml)"
+          if grep -E '^(rrg|gev|ratatui|crossterm|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
+            echo "forbidden crate in gev-cli's resolved dependency closure" >&2
             exit 1
           fi
