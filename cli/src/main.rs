@@ -94,7 +94,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use gev_ai::client::{AiConfig, AiProviders, ChatMessage};
+use gev_ai::client::{AiConfig, AiProviders, ChatMessage, ModelInfo};
 use gev_ai::retrieval::HostDocument;
 use gev_ai::session::{AnswerDisposition, Outcome, Refusal, SendOutcome, Session};
 
@@ -597,12 +597,15 @@ fn no_config_note(prompt: &mut dyn Prompt, ai_path: &Path) {
     ));
 }
 
-/// `gev model` — the current provider, endpoint,
-/// model and authentication state, resolved
-/// through the one assembly. Read-only: the report
-/// is data and goes to stdout; a blocked selection
-/// reports as blocked and exits 1 (the
-/// configuration cannot send as it stands).
+/// `gev model` — the current provider, model and
+/// authentication state, resolved through the one
+/// assembly. (The endpoint is deliberately NOT
+/// printed: Jojo's amendment 2 — the URL is messy
+/// in a status report; name, model and auth state
+/// are the report.) Read-only: the report is data
+/// and goes to stdout; a blocked selection reports
+/// as blocked and exits 1 (the configuration
+/// cannot send as it stands).
 fn model_status(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>) -> i32 {
     if !ai_path.exists() {
         no_config_note(prompt, ai_path);
@@ -623,7 +626,6 @@ fn model_status(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Pat
         return 1;
     }
     println!("provider: {}", cfg.provider_name);
-    println!("endpoint: {}", cfg.base_url);
     println!(
         "model:    {}",
         if cfg.model.trim().is_empty() {
@@ -710,9 +712,8 @@ fn model_list(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>
             model
         };
         println!(
-            "  {marker} {} — {} — model {model} — auth {}",
+            "  {marker} {} — model {model} — auth {}",
             p.name,
-            p.base_url,
             p.auth.as_str()
         );
     }
@@ -1244,7 +1245,6 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
 /// selection shown distinctly).
 struct ProviderRow {
     name: String,
-    base_url: String,
     model: String,
     auth: gev_ai::client::AuthMethod,
     current: bool,
@@ -1291,7 +1291,6 @@ fn provider_rows(
                 .unwrap_or(p.model.as_str());
             ProviderRow {
                 name: p.name.clone(),
-                base_url: p.base_url.clone(),
                 model: if model.trim().is_empty() {
                     "(no model chosen)".to_string()
                 } else {
@@ -1319,7 +1318,7 @@ fn discover_models(
     ai_path: &Path,
     state_path: Option<&Path>,
     name: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<ModelInfo>, String> {
     let slice = match state_path {
         Some(path) => gev_ai::aistate::load_from_path(path),
         None => gev_ai::aistate::AiSlice::default(),
@@ -1336,12 +1335,11 @@ fn discover_models(
     );
     let store = install_store(ai_path)?;
     let key = gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref())).into_key();
-    let discovered = if cfg.auth == gev_ai::client::AuthMethod::Stored {
+    if cfg.auth == gev_ai::client::AuthMethod::Stored {
         gev_ai::client::list_models_stored(&cfg.base_url, key.as_deref())
     } else {
         gev_ai::client::list_models(&cfg.base_url, key.as_deref())
-    };
-    discovered.map(|models| models.into_iter().map(|m| m.id).collect())
+    }
 }
 
 /// A key for the picker, in the state machine's
@@ -1377,7 +1375,7 @@ enum PickerMode {
     ConfirmRemove(String),
     PickModel {
         name: String,
-        models: Vec<String>,
+        models: Vec<ModelInfo>,
         /// Index into the VISIBLE (filtered) models.
         selected: usize,
         filter: String,
@@ -1387,13 +1385,15 @@ enum PickerMode {
 /// The models a PickModel filter admits, as
 /// indices into the full list: the same
 /// case-insensitive substring rule as the
-/// provider page's filter.
-fn visible_model_indices(models: &[String], filter: &str) -> Vec<usize> {
+/// provider page's filter, matched over model
+/// IDS only — the capability annotation is
+/// display text, not filter input.
+fn visible_model_indices(models: &[ModelInfo], filter: &str) -> Vec<usize> {
     let needle = filter.to_lowercase();
     models
         .iter()
         .enumerate()
-        .filter(|(_, m)| needle.is_empty() || m.to_lowercase().contains(&needle))
+        .filter(|(_, m)| needle.is_empty() || m.id.to_lowercase().contains(&needle))
         .map(|(i, _)| i)
         .collect()
 }
@@ -1442,7 +1442,10 @@ impl ModelPicker {
 
     /// The rows the filter admits, as indices into
     /// `rows`: a case-insensitive substring match
-    /// over name, endpoint and model.
+    /// over name and model. The endpoint is NOT
+    /// filter input (amendment 2): it is no longer
+    /// displayed on the row, and nothing may match
+    /// on invisible text.
     fn visible_indices(&self) -> Vec<usize> {
         let needle = self.filter.to_lowercase();
         self.rows
@@ -1451,7 +1454,6 @@ impl ModelPicker {
             .filter(|(_, row)| {
                 needle.is_empty()
                     || row.name.to_lowercase().contains(&needle)
-                    || row.base_url.to_lowercase().contains(&needle)
                     || row.model.to_lowercase().contains(&needle)
             })
             .map(|(i, _)| i)
@@ -1592,7 +1594,7 @@ impl ModelPicker {
         &mut self,
         key: PickerKey,
         name: &str,
-        models: &[String],
+        models: &[ModelInfo],
         selected: usize,
         filter: &str,
     ) -> Vec<PickerEffect> {
@@ -1645,7 +1647,7 @@ impl ModelPicker {
                     self.mode = PickerMode::Browse;
                     vec![PickerEffect::SelectProvider {
                         name: name.to_string(),
-                        model: models[i].clone(),
+                        model: models[i].id.clone(),
                     }]
                 }
                 None => Vec::new(),
@@ -1676,7 +1678,7 @@ impl ModelPicker {
     fn on_models(
         &mut self,
         name: &str,
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<ModelInfo>, String>,
     ) -> Vec<PickerEffect> {
         match result {
             Ok(models) if !models.is_empty() => {
@@ -1725,7 +1727,16 @@ impl ModelPicker {
                 }
                 for (pos, &i) in visible.iter().enumerate() {
                     let cursor = if pos == *selected { ">" } else { " " };
-                    lines.push(format!("{cursor} {}", models[i]));
+                    // The capability annotation rides
+                    // the row when the provider reported
+                    // capabilities; a model with none
+                    // renders exactly as before — no
+                    // placeholder, no "unknown".
+                    let mut line = format!("{cursor} {}", models[i].id);
+                    if let Some(ann) = models[i].capability_annotation() {
+                        line.push_str(&format!(" · {ann}"));
+                    }
+                    lines.push(line);
                 }
                 if !filter.is_empty() {
                     lines.push(String::new());
@@ -1763,11 +1774,8 @@ impl ModelPicker {
                         " "
                     };
                     lines.push(format!(
-                        "{cursor} {mark} {} — {} — model {} — auth {}",
-                        row.name,
-                        row.base_url,
-                        row.model,
-                        row.auth.as_str()
+                        "{cursor} {mark} {} — model {} — auth {}",
+                        row.name, row.model, row.auth.as_str()
                     ));
                 }
                 if !self.filter.is_empty() || matches!(mode, PickerMode::Filter) {
@@ -4923,7 +4931,6 @@ mod tests {
     fn picker_row(name: &str, model: &str, current: bool) -> ProviderRow {
         ProviderRow {
             name: name.to_string(),
-            base_url: format!("http://{}.example/v1", name.to_lowercase()),
             model: model.to_string(),
             auth: gev_ai::client::AuthMethod::Stored,
             current,
@@ -4937,6 +4944,18 @@ mod tests {
             picker_row("Beta", "beta-1", false),
             picker_row("Gamma", "gamma-1", false),
         ])
+    }
+
+    /// A discovered model whose provider reported
+    /// no capabilities — the bare OpenAI shape.
+    fn bare_model(id: &str) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            context_length: None,
+            vision: None,
+            tools: None,
+            free: false,
+        }
     }
 
     #[test]
@@ -4986,7 +5005,28 @@ mod tests {
     }
 
     #[test]
-    fn picker_filter_matching_is_case_insensitive_over_name_endpoint_and_model() {
+    fn picker_provider_rows_do_not_show_the_endpoint() {
+        // Amendment 2: name, model and auth state
+        // are the row; the endpoint URL is gone.
+        let picker = three_row_picker();
+        let lines = picker.view_lines().join("\n");
+        assert!(
+            lines.contains("Alpha — model alpha-1 — auth stored"),
+            "the row keeps name, model and auth: {lines}"
+        );
+        assert!(
+            !lines.contains("http") && !lines.contains("example"),
+            "no endpoint text anywhere on the provider page: {lines}"
+        );
+    }
+
+    #[test]
+    fn picker_filter_matching_is_case_insensitive_over_name_and_model() {
+        // Re-based under amendment 2 (was
+        // `..._over_name_endpoint_and_model`): the
+        // endpoint left the provider row, so it
+        // left the filter too — nothing matches on
+        // invisible text.
         let mut picker = three_row_picker();
         picker.on_key(PickerKey::Char('/'));
         for c in "BETA-1".chars() {
@@ -5002,6 +5042,21 @@ mod tests {
         assert!(picker.on_key(PickerKey::Esc).is_empty());
         assert_eq!(picker.mode, PickerMode::Browse);
         assert_eq!(picker.filter, "BETA-1");
+        // Endpoint text matches NOTHING now: every
+        // staged row's endpoint contained
+        // "example" (http://<name>.example/v1), and
+        // no name or model does.
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Char('/'));
+        for c in "EXAMPLE".chars() {
+            picker.on_key(PickerKey::Char(c));
+        }
+        assert_eq!(
+            picker.visible_indices().len(),
+            0,
+            "endpoint text is not filter input"
+        );
+        assert!(picker.highlighted().is_none());
     }
 
     #[test]
@@ -5035,14 +5090,14 @@ mod tests {
         );
         let effects = picker.on_models(
             "Alpha",
-            Ok(vec!["alpha-1".to_string(), "alpha-2".to_string()]),
+            Ok(vec![bare_model("alpha-1"), bare_model("alpha-2")]),
         );
         assert!(effects.is_empty());
         assert_eq!(
             picker.mode,
             PickerMode::PickModel {
                 name: "Alpha".to_string(),
-                models: vec!["alpha-1".to_string(), "alpha-2".to_string()],
+                models: vec![bare_model("alpha-1"), bare_model("alpha-2")],
                 selected: 0,
                 filter: String::new(),
             }
@@ -5064,7 +5119,7 @@ mod tests {
         picker.on_key(PickerKey::Enter);
         picker.on_models(
             "Alpha",
-            Ok(vec!["alpha-1".to_string(), "alpha-2".to_string()]),
+            Ok(vec![bare_model("alpha-1"), bare_model("alpha-2")]),
         );
         // No manual-entry row exists on the page:
         // the rendered lines name no such option,
@@ -5091,7 +5146,7 @@ mod tests {
         // empty) changes nothing and returns to
         // Browse.
         picker.on_key(PickerKey::Enter);
-        picker.on_models("Alpha", Ok(vec!["alpha-1".to_string()]));
+        picker.on_models("Alpha", Ok(vec![bare_model("alpha-1")]));
         assert!(picker.on_key(PickerKey::Esc).is_empty());
         assert_eq!(picker.mode, PickerMode::Browse);
     }
@@ -5107,10 +5162,7 @@ mod tests {
     fn picker_on_alpha_models(models: Vec<&str>) -> ModelPicker {
         let mut picker = three_row_picker();
         picker.on_key(PickerKey::Enter);
-        picker.on_models(
-            "Alpha",
-            Ok(models.into_iter().map(str::to_string).collect()),
-        );
+        picker.on_models("Alpha", Ok(models.into_iter().map(bare_model).collect()));
         picker
     }
 
@@ -5240,6 +5292,54 @@ mod tests {
         assert!(
             lines.contains("no models match the filter"),
             "the empty match is rendered: {lines}"
+        );
+    }
+
+    // ---- A8e follow-up 3: reported capabilities
+    // on the model page ---------------------------
+    //
+    // The annotation is gev-ai's shared format —
+    // the same string the editor's dropdown
+    // renders. Display only: the filter keeps
+    // matching ids, never annotation text.
+
+    #[test]
+    fn picker_model_page_renders_reported_capabilities_and_bare_rows_unchanged() {
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Enter);
+        let mut full = bare_model("alpha-vision");
+        full.context_length = Some(128_000);
+        full.vision = Some(true);
+        full.tools = Some(true);
+        picker.on_models("Alpha", Ok(vec![full, bare_model("alpha-plain")]));
+        let lines = picker.view_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "> alpha-vision · 128k ctx · vision · tools"),
+            "the reported capabilities ride the row: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "  alpha-plain"),
+            "a model with nothing reported renders exactly as before: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn picker_model_filter_matches_ids_not_capability_text() {
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Enter);
+        let mut capable = bare_model("alpha-1");
+        capable.vision = Some(true);
+        capable.tools = Some(true);
+        picker.on_models("Alpha", Ok(vec![capable]));
+        // "vision" is in the row's annotation but
+        // not in its id: the filter must NOT match.
+        picker_type(&mut picker, "vision");
+        let lines = picker.view_lines().join("\n");
+        assert!(
+            lines.contains("no models match the filter"),
+            "annotation text is not filter input: {lines}"
         );
     }
 

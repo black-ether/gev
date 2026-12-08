@@ -162,7 +162,10 @@ fn model_status_and_list_describe_an_editor_staged_home() {
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     let out = stdout(&output);
     assert!(out.contains("provider: Cli Alpha"), "status names the current provider: {out}");
-    assert!(out.contains(DEAD_URL), "status names the endpoint: {out}");
+    assert!(
+        !out.contains(DEAD_URL),
+        "status no longer prints the endpoint (amendment 2): {out}"
+    );
     assert!(out.contains("model:    stub/alpha-1"), "status names the model: {out}");
     assert!(
         out.contains("stored (credential cli-alpha-main)"),
@@ -190,6 +193,10 @@ fn model_status_and_list_describe_an_editor_staged_home() {
     );
     assert!(out.contains("auth stored"), "alpha's auth is listed: {out}");
     assert!(out.contains("auth env"), "beta's auth is listed: {out}");
+    assert!(
+        !out.contains(DEAD_URL) && !out.contains("127.0.0.1:8"),
+        "list rows no longer print endpoints (amendment 2): {out}"
+    );
     assert!(!out.contains(SECRET), "list never prints a secret");
 }
 
