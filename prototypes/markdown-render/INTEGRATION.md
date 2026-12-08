@@ -104,3 +104,40 @@ regression check that the gate is honest.
   Jo's to tune after living with it.
 - CJK visible width: the prototype counts chars, so wide glyphs
   can still overflow; `unicode-width` is the fix if it bites.
+
+## If/when streaming output becomes a setting
+
+The renderer survives it: `StreamRenderer` in the same module
+takes deltas (`push`) and returns rendered text per *completed
+block* — paragraphs stream paragraph-by-paragraph, tables and
+fences appear whole (their layout is unknowable earlier), a lone
+first fence is held until more content proves it isn't a lone
+command. Chunk boundaries may fall anywhere, including inside a
+fence marker; 6 stream tests pin this, including char-by-char
+feeding. The gate rules are unchanged; raw mode streams verbatim.
+
+The hard part is not rendering, it is gev's disposition contract:
+`AnswerDelta` is provisional and a reply may complete as
+`DiscardedNeed` — protocol text that must never present as an
+answer. Streaming deltas to stdout would leak NEED replies into
+scrollback, where they cannot be taken back (the editor removes
+the provisional entry; a terminal cannot). Options, in order of
+preference:
+
+1. **Provisional display on stderr, committed answer on stdout.**
+   Stream rendered blocks to stderr as progress; stdout still
+   carries only the committed Final answer (rendered or raw per
+   gate). Contract intact, scripts unaffected. Cost: the answer
+   appears twice for a human watching both — mitigate by clearing
+   the provisional region (cursor-up erase) when the final lands,
+   or accept it as a transcript.
+2. **Stream to stdout only on rounds known final in advance**
+   (e.g. after the fetch cap, `must_answer`). First rounds still
+   buffer; inconsistent feel.
+3. **Opt-in contract change**: the streaming setting explicitly
+   trades the committed-only guarantee for immediacy, holding
+   back any block containing a `NEED:` line. Earlier blocks of a
+   NEED reply can still leak before the NEED line arrives.
+
+Recommendation: (1) if streaming is for human feel, keep stdout
+exactly as it is today. Decide with Jo before building.

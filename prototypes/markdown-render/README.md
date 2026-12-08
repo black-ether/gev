@@ -65,7 +65,13 @@ is no streaming timing problem. `--raw` wins; Auto + non-TTY /
 `NO_COLOR` / `TERM=dumb` stays byte-identical raw; a lone short
 fence returns its body for copying; bare JSON and structure-free
 answers stay verbatim; everything else renders fitted to width.
-Seven unit tests pin the rules.
+Seven unit tests pin the rules. `StreamRenderer` in the same
+module is the streaming variant for a future streaming-output
+setting: deltas in, rendered completed blocks out (tables/fences
+whole, lone first fence held); 6 more tests, char-by-char
+feeding included. See INTEGRATION.md for the disposition caveat
+that makes stdout streaming a contract decision, not a renderer
+problem.
 
 ## Not yet done (production decisions, not prototype gaps)
 - Syntax highlighting inside code blocks (Full tier; syntect is already

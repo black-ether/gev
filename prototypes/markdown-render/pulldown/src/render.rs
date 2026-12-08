@@ -709,3 +709,328 @@ mod tests {
         assert_eq!(render_answer(a, &gate(RenderMode::Auto, true)), a);
     }
 }
+
+/// Streaming renderer: feed answer deltas as they arrive, get back
+/// rendered text for each *completed block*. Markdown cannot be
+/// rendered token-by-token — a table's column widths, a fence's
+/// end, a list's numbering are only known when the block closes —
+/// so chunks accumulate until a safe block boundary, then that
+/// block renders once, fitted to width, and enters scrollback for
+/// good. Paragraphs appear paragraph-by-paragraph; tables and
+/// fences appear whole. That is the honest streaming granularity.
+///
+/// The first block is held if it is a fence (it may turn out to be
+/// a lone command, which the gate returns verbatim for copying) —
+/// released as soon as more content arrives, or at `finish`.
+pub struct StreamRenderer {
+    gate: Gate,
+    buffer: String,
+    held_first: Option<String>,
+    emitted_any: bool,
+}
+
+impl StreamRenderer {
+    pub fn new(gate: Gate) -> StreamRenderer {
+        StreamRenderer {
+            gate,
+            buffer: String::new(),
+            held_first: None,
+            emitted_any: false,
+        }
+    }
+
+    fn raw_mode(&self) -> bool {
+        self.gate.mode == RenderMode::Never
+            || (self.gate.mode == RenderMode::Auto
+                && (!self.gate.stdout_is_tty || self.gate.no_color || self.gate.term_dumb))
+    }
+
+    /// Feed one delta; returns text ready to write (often empty
+    /// while a block is still incomplete).
+    pub fn push(&mut self, delta: &str) -> String {
+        if self.raw_mode() {
+            return delta.to_string();
+        }
+        self.buffer.push_str(delta);
+        let mut out = String::new();
+        while let Some(block) = extract_block(&mut self.buffer, false) {
+            out.push_str(&self.emit(block, false));
+        }
+        out
+    }
+
+    /// Flush whatever remains at end of answer.
+    pub fn finish(&mut self) -> String {
+        if self.raw_mode() {
+            return String::new();
+        }
+        let mut out = String::new();
+        while let Some(block) = extract_block(&mut self.buffer, true) {
+            out.push_str(&self.emit(block, true));
+        }
+        if let Some(held) = self.held_first.take() {
+            // Nothing followed it: it was the whole answer.
+            out.push_str(&render_answer(&held, &self.gate));
+            out.push('\n');
+        }
+        out
+    }
+
+    fn emit(&mut self, block: String, _final: bool) -> String {
+        if block.trim().is_empty() {
+            return String::new();
+        }
+        if !self.emitted_any && self.held_first.is_none() && block.trim_start().starts_with("```")
+        {
+            self.held_first = Some(block);
+            return String::new();
+        }
+        let mut out = String::new();
+        if let Some(held) = self.held_first.take() {
+            out.push_str(&render_markdown(&held, self.gate.width));
+            out.push_str("\n\n");
+            self.emitted_any = true;
+        }
+        // Per-block gate: structure-free blocks stay verbatim,
+        // structured blocks render. (render_answer's whole-answer
+        // rules — lone fence, bare JSON — are handled by the
+        // first-block hold and by finish().)
+        if has_structure(&block) {
+            out.push_str(&render_markdown(&block, self.gate.width));
+        } else {
+            out.push_str(block.trim_end());
+        }
+        out.push_str("\n\n");
+        self.emitted_any = true;
+        out
+    }
+}
+
+fn is_fence(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+fn is_table_line(line: &str) -> bool {
+    line.trim_start().starts_with('|')
+}
+
+fn is_list_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return true;
+    }
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    !digits.is_empty()
+        && (t[digits.len()..].starts_with(". ") || t[digits.len()..].starts_with(") "))
+}
+
+fn starts_block(line: &str) -> bool {
+    let t = line.trim_start();
+    is_fence(line)
+        || is_table_line(line)
+        || is_list_line(line)
+        || t.starts_with('#')
+        || t.starts_with('>')
+        || t == "---"
+        || t == "***"
+}
+
+/// Cut the first complete block out of `buffer`, if one is complete.
+/// A block is complete when a following line proves it ended (blank
+/// line, a line that cannot belong to it, a closing fence) — the
+/// proving line stays in the buffer. With `final`, whatever remains
+/// is the last block. Long paragraphs flush early at a sentence
+/// boundary so a wall of prose still streams.
+fn extract_block(buffer: &mut String, final_: bool) -> Option<String> {
+    // Skip leading blank lines between blocks.
+    let trimmed_len = buffer.len() - buffer.trim_start_matches(['\n', '\r']).len();
+    if trimmed_len > 0 {
+        buffer.drain(..trimmed_len);
+    }
+    if buffer.trim().is_empty() {
+        if final_ {
+            buffer.clear();
+        }
+        return None;
+    }
+    // Complete lines with their end offsets; a trailing partial
+    // line is not yet evidence of anything.
+    let mut lines: Vec<(usize, &str)> = Vec::new(); // (end offset incl \n, text)
+    let mut start = 0;
+    for (i, c) in buffer.char_indices() {
+        if c == '\n' {
+            lines.push((i + 1, buffer[start..i].trim_end_matches('\r')));
+            start = i + 1;
+        }
+    }
+    let first = lines.first().map(|(_, l)| *l).unwrap_or("");
+    let cut: Option<usize> = if is_fence(first) {
+        // Until the closing fence line.
+        lines
+            .iter()
+            .skip(1)
+            .find(|(_, l)| is_fence(l))
+            .map(|(end, _)| *end)
+    } else if first.trim_start().starts_with('#') || first.trim() == "---" {
+        lines.first().map(|(end, _)| *end)
+    } else if is_table_line(first) {
+        // Until a blank or non-table line proves the table ended.
+        lines
+            .iter()
+            .skip(1)
+            .find(|(_, l)| l.trim().is_empty() || !is_table_line(l))
+            .map(|(end, _)| end - (l_len(buffer, *end)))
+            .or_else(|| {
+                // Buffer ends right after a table line + newline and
+                // more may come: wait, unless final.
+                None
+            })
+    } else if is_list_line(first) {
+        // List lines, indented continuations, and blank lines that
+        // are followed by more list. Ends at a blank line followed
+        // by non-list, or an unindented non-list line.
+        let mut end = None;
+        for (idx, (off, l)) in lines.iter().enumerate().skip(1) {
+            if l.trim().is_empty() {
+                match lines.get(idx + 1) {
+                    Some((_, next)) if is_list_line(next) || next.starts_with("  ") => {}
+                    Some(_) => {
+                        end = Some(*off);
+                        break;
+                    }
+                    None => break, // wait for the proving line
+                }
+            } else if is_list_line(l) || l.starts_with("  ") || l.starts_with('\t') {
+                continue;
+            } else {
+                end = Some(off - l_len(buffer, *off));
+                break;
+            }
+        }
+        end
+    } else if first.trim_start().starts_with('>') {
+        lines
+            .iter()
+            .skip(1)
+            .find(|(_, l)| l.trim().is_empty() || !l.trim_start().starts_with('>'))
+            .map(|(end, _)| end - l_len(buffer, *end))
+    } else {
+        // Paragraph: until a blank line or a line that starts a
+        // new block.
+        let mut end = None;
+        for (off, l) in lines.iter().skip(1) {
+            if l.trim().is_empty() {
+                end = Some(*off);
+                break;
+            }
+            if starts_block(l) {
+                end = Some(off - l_len(buffer, *off));
+                break;
+            }
+        }
+        end.or_else(|| {
+            // Long-paragraph early flush at a sentence boundary,
+            // only when inline markers look balanced.
+            if buffer.len() > 1200 {
+                let upto = &buffer[..1200];
+                if upto.matches("**").count() % 2 == 0 && upto.matches('`').count() % 2 == 0 {
+                    if let Some(pos) = upto.rfind(". ") {
+                        return Some(pos + 1);
+                    }
+                }
+            }
+            None
+        })
+    };
+    match cut {
+        Some(n) if n > 0 => Some(buffer.drain(..n).collect()),
+        _ if final_ => Some(std::mem::take(buffer)),
+        _ => None,
+    }
+}
+
+/// Length in bytes of the line ending at `end` (including its \n),
+/// so a cut can be placed *before* the proving line.
+fn l_len(buffer: &str, end: usize) -> usize {
+    let before = &buffer[..end - 1]; // exclude the \n itself
+    match before.rfind('\n') {
+        Some(prev) => end - prev - 1,
+        None => end,
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn stream_gate() -> Gate {
+        Gate {
+            mode: RenderMode::Auto,
+            stdout_is_tty: true,
+            no_color: false,
+            term_dumb: false,
+            width: 80,
+        }
+    }
+
+    #[test]
+    fn char_by_char_chunks_render_whole_answer() {
+        let answer = "# Title\n\nSome **bold** text here.\n\n- one\n- two\n\n| A | B |\n|---|---|\n| x | y |\n\nDone.\n";
+        let mut sr = StreamRenderer::new(stream_gate());
+        let mut out = String::new();
+        for c in answer.chars() {
+            out.push_str(&sr.push(&c.to_string()));
+        }
+        out.push_str(&sr.finish());
+        assert!(out.contains("Title"), "{out}");
+        assert!(out.contains('•'), "{out}");
+        assert!(out.contains('┌'), "{out}");
+        assert!(!out.contains("**"), "{out}");
+        for line in out.lines() {
+            assert!(visible_len(line) <= 80, "too wide: {line:?}");
+        }
+    }
+
+    #[test]
+    fn table_held_until_complete() {
+        let mut sr = StreamRenderer::new(stream_gate());
+        assert_eq!(sr.push("| A | B |\n|---|---|\n| x | y |\n"), "");
+        let out = sr.push("\nAfter.\n");
+        assert!(out.contains('┌'), "{out}");
+    }
+
+    #[test]
+    fn lone_fence_held_then_returned_verbatim() {
+        let mut sr = StreamRenderer::new(stream_gate());
+        assert_eq!(sr.push("```bash\ngit status\n```\n"), "");
+        assert_eq!(sr.finish(), "git status\n");
+    }
+
+    #[test]
+    fn fence_followed_by_prose_renders_as_code_block() {
+        let mut sr = StreamRenderer::new(stream_gate());
+        let mut out = sr.push("```rust\nfn main() {}\n```\n\nExplanation.\n");
+        out.push_str(&sr.finish());
+        assert!(out.contains("fn main()"), "{out}");
+        assert!(out.contains("Explanation."), "{out}");
+    }
+
+    #[test]
+    fn raw_gate_streams_verbatim_immediately() {
+        let mut g = stream_gate();
+        g.mode = RenderMode::Never;
+        let mut sr = StreamRenderer::new(g);
+        assert_eq!(sr.push("# Ti"), "# Ti");
+        assert_eq!(sr.push("tle"), "tle");
+        assert_eq!(sr.finish(), "");
+    }
+
+    #[test]
+    fn plain_paragraph_streams_verbatim() {
+        let mut sr = StreamRenderer::new(stream_gate());
+        let mut out = sr.push("Just a plain answer.\n\n");
+        out.push_str(&sr.finish());
+        assert_eq!(out, "Just a plain answer.\n\n");
+    }
+}
