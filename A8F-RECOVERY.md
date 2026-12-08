@@ -474,7 +474,10 @@ follow-up plain ask using the standing selection.
 - Goldens: untouched (the only modified file is
   `cli/src/main.rs`; `cli/tests/cli_pipes.rs` is
   new).
-- CI: (recorded at staging below.)
+- CI: run 48039471770 on the staged tip — SUCCESS on
+  both ubuntu-latest (2m41s) and windows-latest
+  (3m19s), the dependency-boundary step included:
+  gev's closure still carries no rrg.
 
 ### Jojo's manual subset
 
