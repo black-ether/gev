@@ -40,6 +40,21 @@ crossterm = "=0.29.0"
 # tree, only the CLI's right to name the type.
 serde_json = "=1.0.154"
 
+[target.'cfg(windows)'.dependencies]
+# Windows-only (A8h follow-up): the parent-process
+# shell detection reads the immediate parent's exe
+# name from ONE ToolHelp snapshot. windows-sys is
+# already in the resolved closure at this version
+# (via gev-ai and keyring's native store); naming
+# it here adds NO crate — it enables the one extra
+# feature (Win32_System_Diagnostics_ToolHelp) on
+# the locked 0.61.2, the rest of the surface being
+# already enabled. Bindings only: kernel32 is
+# already linked. Non-Windows builds never see
+# it; Linux detection is std-only /proc, and
+# macOS takes the env layer alone for now.
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp"] }
+
 [dev-dependencies]
 # Test builds only: the same gev-ai dependency with
 # gevcard's doc-hidden test-support surface on, so

@@ -489,14 +489,19 @@ impl ShellDialect {
 }
 
 /// How the invocation's shell was chosen: an
-/// explicit `--shell` always wins; detection
-/// reads environment evidence; the fallback is
-/// the platform family with no evidence behind
-/// it, and is named as a fallback wherever the
-/// choice is shown.
+/// explicit `--shell` always wins; a recognised
+/// immediate parent process names it next; then
+/// detection reads environment evidence; the
+/// fallback is the platform family with no
+/// evidence behind it, and is named as a
+/// fallback wherever the choice is shown. Each
+/// basis is distinguishable wherever the choice
+/// is reported (the progress line), so a wrong
+/// answer is always visible as what it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ShellBasis {
     Explicit,
+    Parent,
     Detected,
     Fallback,
 }
@@ -587,6 +592,169 @@ fn detect_shell(
 /// shape `detect_shell` consumes.
 fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+/// Map an executable file name to the shell
+/// dialect it names, for the parent-process
+/// layer. The name is normalised — any directory
+/// part dropped, lowercased, one `.exe` suffix
+/// stripped — and matched against the recognised
+/// shells. Anything else (terminal hosts, IDEs,
+/// other tools, init) is unrecognised: None, and
+/// the layer stays silent.
+fn shell_dialect_for_parent_name(name: &str) -> Option<ShellDialect> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lowered = base.to_lowercase();
+    let base = lowered.strip_suffix(".exe").unwrap_or(&lowered);
+    match base {
+        "pwsh" => Some(ShellDialect::PowerShell7),
+        "powershell" => Some(ShellDialect::PowerShell51),
+        "bash" => Some(ShellDialect::Bash),
+        "cmd" => Some(ShellDialect::Cmd),
+        "zsh" => Some(ShellDialect::Zsh),
+        "fish" => Some(ShellDialect::Fish),
+        // Debian's /bin/sh resolves to the dash
+        // binary, so the exe name is dash, not sh.
+        "sh" | "dash" => Some(ShellDialect::Sh),
+        _ => None,
+    }
+}
+
+/// The shell named by the immediate parent
+/// process, when that parent is a recognised
+/// shell. Layer 2 of the `-c` shell precedence
+/// (Jojo's approval, 2026-12-08): explicit
+/// `--shell`, then the parent, then env
+/// detection, then the platform fallback. The
+/// parent is inspected — never walked: one
+/// process, one level, no ancestry traversal.
+/// Every failure (parent gone, snapshot or read
+/// failure, no permission, unrecognised name) is
+/// None and the env layer decides instead;
+/// detection can never make `-c` fail.
+fn parent_shell() -> Option<ShellDialect> {
+    shell_dialect_for_parent_name(&parent_exe_name()?)
+}
+
+/// The immediate parent's executable file name,
+/// or None when it cannot be determined.
+///
+/// Windows: ONE ToolHelp snapshot — our own
+/// entry gives the parent pid and the parent's
+/// entry gives its name, both from the same
+/// point-in-time view, so no second lookup can
+/// race a reused pid; no handle to the parent is
+/// opened (a protected parent's name is still
+/// readable from the snapshot). Linux: std-only
+/// /proc. Everywhere else — macOS included, by
+/// Jojo's ruling (env detection only there until
+/// a native route is verified): None.
+#[cfg(windows)]
+fn parent_exe_name() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let result = (|| {
+            let me = std::process::id();
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut parent_pid: Option<u32> = None;
+            let mut names: Vec<(u32, String)> = Vec::new();
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    if entry.th32ProcessID == me {
+                        parent_pid = Some(entry.th32ParentProcessID);
+                    }
+                    names.push((entry.th32ProcessID, wide_exe_name(&entry.szExeFile)));
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            // Resolved AFTER the pass, not matched
+            // on the fly: the parent's entry
+            // normally precedes ours in the
+            // snapshot (it was created first), so
+            // the name is looked up once the parent
+            // pid is known. If the parent has
+            // already exited, its entry is simply
+            // absent and the answer is None.
+            let parent_pid = parent_pid?;
+            names
+                .into_iter()
+                .find(|(pid, _)| *pid == parent_pid)
+                .map(|(_, name)| name)
+        })();
+        CloseHandle(snapshot);
+        result
+    }
+}
+
+/// `szExeFile` is a fixed [u16; 260] buffer,
+/// NUL-terminated.
+#[cfg(windows)]
+fn wide_exe_name(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+#[cfg(target_os = "linux")]
+fn parent_exe_name() -> Option<String> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The comm field is parenthesised and may
+    // contain spaces or parens, so the fields
+    // after the LAST ')' are the safe parse:
+    // state, then ppid.
+    let after = stat.rsplit(')').next()?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    // read_link fails when the parent is gone or
+    // not ours to inspect — both are None (fall
+    // through), by design.
+    let target = std::fs::read_link(format!("/proc/{ppid}/exe")).ok()?;
+    target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn parent_exe_name() -> Option<String> {
+    None
+}
+
+/// The `-c` shell precedence, composed over its
+/// evidence sources (Jojo's approval,
+/// 2026-12-08): an explicit `--shell` always
+/// wins; a recognised immediate parent names the
+/// shell next — the process that actually
+/// launched gev, which environment inheritance
+/// can misdescribe in BOTH nesting directions
+/// (pwsh→bash inherits the pwsh footprint;
+/// bash→pwsh inherits $SHELL); env detection
+/// follows; the platform fallback is
+/// `detect_shell`'s own last resort.
+fn resolve_command_shell(
+    explicit: Option<ShellDialect>,
+    parent: Option<ShellDialect>,
+    get: &dyn Fn(&str) -> Option<String>,
+    windows: bool,
+) -> (ShellDialect, ShellBasis) {
+    if let Some(dialect) = explicit {
+        return (dialect, ShellBasis::Explicit);
+    }
+    if let Some(dialect) = parent {
+        return (dialect, ShellBasis::Parent);
+    }
+    detect_shell(get, windows)
 }
 
 /// The CLI's command-generation system prompt —
@@ -746,13 +914,17 @@ fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseErr
     }))
 }
 
-/// The command route: resolve the shell (explicit
-/// `--shell` over detection, always), refuse a
-/// piped document (v1 has no document context for
-/// `-c`), and run the generation. Piped stdin is
-/// refused only when it carries content — a
-/// whitespace-only pipe is no input at all, the
-/// ask route's own rule.
+/// The command route: resolve the shell by the
+/// precedence (explicit `--shell` over the
+/// immediate parent over env detection over the
+/// platform fallback), refuse a piped document
+/// (v1 has no document context for `-c`), and run
+/// the generation. Piped stdin is refused only
+/// when it carries content — a whitespace-only
+/// pipe is no input at all, the ask route's own
+/// rule. The parent is only inspected when no
+/// explicit shell was given: its answer could
+/// not matter then.
 fn command_route(parsed: CommandArgs, piped: Option<&str>) -> i32 {
     if piped.filter(|text| !text.trim().is_empty()).is_some() {
         eprintln!(
@@ -761,10 +933,16 @@ fn command_route(parsed: CommandArgs, piped: Option<&str>) -> i32 {
         );
         return 2;
     }
-    let (dialect, basis) = match parsed.shell {
-        Some(dialect) => (dialect, ShellBasis::Explicit),
-        None => detect_shell(&env_string, cfg!(windows)),
-    };
+    let (dialect, basis) = resolve_command_shell(
+        parsed.shell,
+        if parsed.shell.is_none() {
+            parent_shell()
+        } else {
+            None
+        },
+        &env_string,
+        cfg!(windows),
+    );
     command(&CommandSpec {
         instruction: parsed.instruction,
         selection: parsed.selection,
@@ -863,6 +1041,10 @@ fn dispatch_command_after_prepare(
         ShellBasis::Fallback => {
             format!("gev: generating command ({}, fallback)…", dialect.prompt_name())
         }
+        ShellBasis::Parent => format!(
+            "gev: generating command ({}, from parent shell)…",
+            dialect.prompt_name()
+        ),
         _ => format!("gev: generating command ({})…", dialect.prompt_name()),
     };
     run_turn(
@@ -5172,6 +5354,142 @@ mod tests {
     }
 
     #[test]
+    fn parent_exe_names_map_to_dialects() {
+        // The parent layer's recognition set, over
+        // exe names as the platforms report them
+        // (szExeFile on Windows; the /proc/<ppid>/exe
+        // basename on Linux).
+        assert_eq!(
+            shell_dialect_for_parent_name("pwsh.exe"),
+            Some(ShellDialect::PowerShell7)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("powershell.exe"),
+            Some(ShellDialect::PowerShell51)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("bash.exe"),
+            Some(ShellDialect::Bash)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("bash"),
+            Some(ShellDialect::Bash)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("cmd.exe"),
+            Some(ShellDialect::Cmd)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("zsh"),
+            Some(ShellDialect::Zsh)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("fish"),
+            Some(ShellDialect::Fish)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("sh"),
+            Some(ShellDialect::Sh)
+        );
+        // Debian's /bin/sh IS dash: the exe name is
+        // the binary's own, not the link's.
+        assert_eq!(
+            shell_dialect_for_parent_name("dash"),
+            Some(ShellDialect::Sh)
+        );
+        // Case does not matter: the snapshot
+        // reports the on-disk casing.
+        assert_eq!(
+            shell_dialect_for_parent_name("PWSH.EXE"),
+            Some(ShellDialect::PowerShell7)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("PowerShell.exe"),
+            Some(ShellDialect::PowerShell51)
+        );
+        // A path, if one ever arrives, reduces to
+        // its file name.
+        assert_eq!(
+            shell_dialect_for_parent_name("C:\\Program Files\\PowerShell\\7\\pwsh.exe"),
+            Some(ShellDialect::PowerShell7)
+        );
+        assert_eq!(
+            shell_dialect_for_parent_name("/usr/bin/bash"),
+            Some(ShellDialect::Bash)
+        );
+        // Unrecognised parents stay silent:
+        // terminal hosts, IDEs, other tools, init.
+        for name in [
+            "WindowsTerminal.exe",
+            "explorer.exe",
+            "python3.12",
+            "systemd",
+            "tmux",
+            "Code.exe",
+            "",
+        ] {
+            assert_eq!(shell_dialect_for_parent_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_parent_shell_beats_contradictory_env_evidence() {
+        use std::collections::HashMap;
+        let resolve = |explicit: Option<ShellDialect>,
+                       parent: Option<ShellDialect>,
+                       pairs: &[(&str, &str)],
+                       windows: bool| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            resolve_command_shell(explicit, parent, &|name| map.get(name).cloned(), windows)
+        };
+        // pwsh→bash→gev: the environment still
+        // carries the pwsh footprint (inherited
+        // from the outer shell), the immediate
+        // parent is bash — the parent wins.
+        assert_eq!(
+            resolve(
+                None,
+                Some(ShellDialect::Bash),
+                &[("PSModulePath", "C:\\Program Files\\PowerShell\\7\\Modules")],
+                true
+            ),
+            (ShellDialect::Bash, ShellBasis::Parent)
+        );
+        // bash→pwsh→gev: the environment says bash
+        // ($SHELL, inherited), the immediate
+        // parent is pwsh — the parent wins the
+        // other way.
+        assert_eq!(
+            resolve(
+                None,
+                Some(ShellDialect::PowerShell7),
+                &[("SHELL", "/bin/bash")],
+                false
+            ),
+            (ShellDialect::PowerShell7, ShellBasis::Parent)
+        );
+        // An explicit --shell beats the parent too.
+        assert_eq!(
+            resolve(Some(ShellDialect::Cmd), Some(ShellDialect::Bash), &[], true),
+            (ShellDialect::Cmd, ShellBasis::Explicit)
+        );
+        // No recognised parent: env detection
+        // decides, exactly as before the layer
+        // existed.
+        assert_eq!(
+            resolve(None, None, &[("SHELL", "/bin/zsh")], false),
+            (ShellDialect::Zsh, ShellBasis::Detected)
+        );
+        assert_eq!(
+            resolve(None, None, &[], true),
+            (ShellDialect::PowerShell51, ShellBasis::Fallback)
+        );
+    }
+
+    #[test]
     fn the_command_prompt_names_the_dialect() {
         let prompt = command_system_prompt(ShellDialect::PowerShell7, ShellBasis::Explicit);
         assert!(prompt.contains("PowerShell 7"), "{prompt}");
@@ -5189,6 +5507,18 @@ mod tests {
         assert!(fallback.contains("broadly compatible POSIX sh syntax"), "{fallback}");
         let fallback_ps = command_system_prompt(ShellDialect::PowerShell51, ShellBasis::Fallback);
         assert!(fallback_ps.contains("broadly compatible PowerShell syntax"), "{fallback_ps}");
+    }
+
+    #[test]
+    fn the_parent_basis_prompt_carries_no_fallback_hedge() {
+        // A parent-named shell is established, not
+        // guessed: the prompt names the dialect and
+        // does NOT ask for broadly-compatible
+        // syntax — that hedge belongs to the
+        // fallback basis alone.
+        let prompt = command_system_prompt(ShellDialect::Bash, ShellBasis::Parent);
+        assert!(prompt.contains("The user's shell is bash."), "{prompt}");
+        assert!(!prompt.contains("broadly compatible"), "{prompt}");
     }
 
     #[test]
