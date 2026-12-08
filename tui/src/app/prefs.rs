@@ -75,10 +75,11 @@ impl Model {
         compact_flag: bool,
     ) {
         self.state_path = path;
-        // The triple the file is known to hold — only a
-        // fully-stated file pins it; a partial file means
-        // the next change writes the whole effective
-        // triple.
+        // The reconciliation basis for the viewer
+        // triple (A7f.1: per-field — see `state_ops`):
+        // only a fully-stated file pins it; a partial
+        // file means the next change writes the whole
+        // effective triple.
         self.state_known = match (
             stored.preset.as_deref().and_then(PresetId::from_name),
             stored.compact,
@@ -136,7 +137,7 @@ impl Model {
     /// The field-level changes the state file is
     /// owed, derived by diffing the effective state
     /// (the theme triple and `state_ai`) against
-    /// what the file is known to hold. Split by
+    /// the known state. Split by
     /// persistence class and, since A7b, by owner:
     /// provider *definitions* (the fallback list)
     /// are strict (AI owner); everything else —
@@ -152,6 +153,19 @@ impl Model {
     /// write leaves exactly the unlanded fields
     /// outstanding — coalesced to the latest intent
     /// by construction, never a stale snapshot.
+    ///
+    /// "Known" here is a **per-field reconciliation
+    /// basis**, not a snapshot of what the file
+    /// currently holds (A7f.1): each field's known
+    /// value is the value this process last
+    /// reconciled for that field — at attach, at a
+    /// reload, or by a committed op naming exactly
+    /// that field (see `note_state_commit` /
+    /// `note_ai_commit`). A field another process
+    /// changed on disk stays at its old known
+    /// value until a transaction names it or a
+    /// reload adopts it, so the diff can only ever
+    /// report changes this process authored.
     fn state_ops(&self) -> (Vec<AiStateOp>, Vec<StateOp>, Vec<AiStateOp>) {
         let mut strict = Vec::new();
         let mut pref = Vec::new();
@@ -196,41 +210,114 @@ impl Model {
     }
 
     /// Fold a committed viewer-owner transaction
-    /// back into the known state: the file now
-    /// holds exactly `commit.state` (the fresh
-    /// viewer contents with the ops applied), so
-    /// the known triple adopts it wholesale.
-    /// Returns the disclosure the commit carries,
-    /// if any — a recovery (a backup was taken)
-    /// or an uncertain durability — for the
-    /// caller to put on the status line.
+    /// back into the known state, adopting **only
+    /// the fields the transaction's ops named**
+    /// (A7f.1): each op's field takes the value
+    /// the op landed, at the op's granularity;
+    /// every other field keeps its previous known
+    /// value. Returns the disclosure the commit
+    /// carries, if any — a recovery (a backup was
+    /// taken) or an uncertain durability — for
+    /// the caller to put on the status line.
+    ///
+    /// The pre-A7f.1 fold adopted `commit.state`
+    /// wholesale — the fresh file contents with
+    /// the ops applied — so a field another
+    /// process had changed since this process's
+    /// last read entered `known` while the
+    /// working value stayed older, and the next
+    /// diff derived an op this process never
+    /// authored (a fold artefact: the A7F probes
+    /// showed one process's compact toggle
+    /// reverted by another's unrelated theme
+    /// cycle). Per-op adoption makes that
+    /// impossible: a field no op named cannot
+    /// move in `known`, so it cannot diff.
     ///
     /// Since A7d each owner's commit carries only
     /// its own contents, so each commit folds
     /// only its own owner's known state (the AI
     /// owner's commits fold through
-    /// `note_ai_commit`). In a single process the
-    /// two folds together adopt exactly what the
-    /// pre-split whole-file commit adopted.
-    fn note_state_commit(&mut self, commit: &StateCommit<ViewerState>) -> Option<String> {
-        self.state_known = match (
-            commit.state.preset.as_deref().and_then(PresetId::from_name),
-            commit.state.compact,
-            commit.state.comments,
-        ) {
-            (Some(preset), Some(compact), Some(comments)) => Some((preset, compact, comments)),
+    /// `note_ai_commit`).
+    fn note_state_commit(
+        &mut self,
+        commit: &StateCommit<ViewerState>,
+        ops: &[StateOp],
+    ) -> Option<String> {
+        let (mut kp, mut kc, mut km) = match self.state_known {
+            Some((p, c, m)) => (Some(p), Some(c), Some(m)),
+            None => (None, None, None),
+        };
+        for op in ops {
+            match op {
+                // The op's landed value, parsed the
+                // way the working triple carries it;
+                // an unusable name (not producible
+                // from the panel's own cycle) leaves
+                // the field unpinned rather than
+                // adopting a value working lacks.
+                StateOp::SetPreset(name) => kp = PresetId::from_name(name),
+                StateOp::SetCompact(value) => kc = Some(*value),
+                StateOp::SetComments(value) => km = Some(*value),
+            }
+        }
+        self.state_known = match (kp, kc, km) {
+            (Some(preset), Some(compact), Some(comments)) => {
+                Some((preset, compact, comments))
+            }
             _ => None,
         };
         Self::commit_disclosure(commit)
     }
 
     /// Fold a committed AI-owner transaction back
-    /// into the known state: the known AI slice
-    /// adopts the committed slice wholesale.
-    /// The disclosure rule is the viewer owner's
+    /// into the known state, adopting **only the
+    /// fields the transaction's ops named**, at
+    /// each op's actual granularity (A7f.1): a
+    /// model op acknowledges only that provider's
+    /// entry in the known model map, never the
+    /// whole map; a pick op only the pick; a
+    /// providers op only the fallback list; a
+    /// blocked op only the block list. Fields no
+    /// op named keep their previous known values,
+    /// so a foreign change to an untouched field
+    /// is never adopted into `known` behind the
+    /// working slice's back — the fold-artefact
+    /// hazard of the pre-A7f.1 wholesale fold
+    /// (see `note_state_commit`). The disclosure
+    /// rule is the viewer owner's
     /// (`commit_disclosure`).
-    fn note_ai_commit(&mut self, commit: &StateCommit<AiSlice>) -> Option<String> {
-        self.state_ai_known = Some(commit.state.clone());
+    fn note_ai_commit(
+        &mut self,
+        commit: &StateCommit<AiSlice>,
+        ops: &[AiStateOp],
+    ) -> Option<String> {
+        // `state_ai_known` is pinned at attach, so
+        // the base is the previous known slice; the
+        // default base is defensive only (no AI
+        // transaction can run while the slice is
+        // unpinned — `state_ops` derives none).
+        let mut known = self.state_ai_known.clone().unwrap_or_default();
+        for op in ops {
+            match op {
+                AiStateOp::SetAiProvider(provider) => {
+                    known.provider = provider.clone()
+                }
+                AiStateOp::SetAiModel { provider, model } => {
+                    known.set_model(provider, model)
+                }
+                AiStateOp::RemoveAiModel { provider } => {
+                    known.models.retain(|(name, _)| name != provider)
+                }
+                AiStateOp::SetAiProviders(providers) => {
+                    known.providers = providers.clone()
+                }
+                AiStateOp::SetAiBlocked(blocked) => {
+                    known.blocked = blocked.clone()
+                }
+            }
+        }
+        self.state_ai_known = Some(known);
         Self::commit_disclosure(commit)
     }
 
@@ -297,7 +384,7 @@ impl Model {
             let opts = TransactOpts::new(strict_deadline);
             match gev_ai::aistate::transact_state(&path, &opts, &strict_ops) {
                 Ok(commit) => {
-                    if let Some(message) = self.note_ai_commit(&commit) {
+                    if let Some(message) = self.note_ai_commit(&commit, &strict_ops) {
                         self.status = Some(message);
                         disclosed = true;
                     }
@@ -311,14 +398,14 @@ impl Model {
         if !pref_ops.is_empty() {
             let opts = TransactOpts::new(pref_deadline);
             let result = crate::state::transact_state(&path, &opts, &pref_ops);
-            if self.note_pref_result(result, Self::note_state_commit) {
+            if self.note_pref_result(result, |m, c| m.note_state_commit(c, &pref_ops)) {
                 disclosed = true;
             }
         }
         if !ai_pref_ops.is_empty() {
             let opts = TransactOpts::new(pref_deadline);
             let result = gev_ai::aistate::transact_state(&path, &opts, &ai_pref_ops);
-            if self.note_pref_result(result, Self::note_ai_commit) {
+            if self.note_pref_result(result, |m, c| m.note_ai_commit(c, &ai_pref_ops)) {
                 disclosed = true;
             }
         }
@@ -342,7 +429,7 @@ impl Model {
     fn note_pref_result<S>(
         &mut self,
         result: Result<StateCommit<S>, StateError>,
-        fold: fn(&mut Self, &StateCommit<S>) -> Option<String>,
+        fold: impl FnOnce(&mut Self, &StateCommit<S>) -> Option<String>,
     ) -> bool {
         let mut disclosed = false;
         match result {

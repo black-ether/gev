@@ -72,10 +72,17 @@ pub trait OpApply<S> {
 
 /// What a committed state transaction did: the
 /// outcome, the contents the file now holds (the
-/// fresh contents with the ops applied — the
-/// caller's accurate "known" state, in the
+/// fresh contents with the ops applied, in the
 /// caller's owner's view), and the recovery facts
-/// the caller must disclose.
+/// the caller must disclose. Callers folding this
+/// back into a "known" state must adopt only the
+/// fields their ops named, at the ops'
+/// granularity (A7f.1): `state` also carries
+/// whatever other processes landed in the
+/// meantime, and adopting it wholesale would
+/// manufacture diffs the caller never authored —
+/// "known" is a per-field reconciliation basis,
+/// not this snapshot.
 #[derive(Debug)]
 pub struct StateCommit<S> {
     pub outcome: TransactOutcome,

@@ -301,6 +301,358 @@ fn compact_toggle_persists_and_the_next_run_restores_it() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A7f.1 fold-artefact regression (the A7F probe 1,
+/// landed permanently): process B adds a fallback
+/// provider on disk; A lands an unrelated pick. The
+/// pre-fix wholesale fold adopted B's list into
+/// `known` while A's working list stayed stale, and
+/// the next flush derived a `SetAiProviders` nobody
+/// authored and deleted Y. Per-op adoption: the
+/// pick commit acknowledges only the pick, so no
+/// such diff can be derived.
+#[test]
+fn a7f1_foreign_fallback_provider_survives_an_unrelated_pick_and_exit_flush() {
+    let (dir, path) = state_home("a7f1-providers");
+    let entry = |name: &str| {
+        format!(
+            "\n[[ai_providers]]\nname = \"{name}\"\nbase_url = \"http://localhost:9/v1\"\napi_key_env = \"\"\nmodel = \"\"\n"
+        )
+    };
+    std::fs::write(&path, entry("X")).unwrap();
+    let stored = crate::state::load_from_path(&path);
+    assert_eq!(stored.ai.providers.len(), 1);
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), stored, false);
+    // Process B adds fallback provider Y on disk.
+    std::fs::write(&path, format!("{}{}", entry("X"), entry("Y"))).unwrap();
+    // A lands a preference change (the pick) through
+    // the ordinary persist path: the transaction
+    // applies to the fresh file, so B's provider
+    // survives the landing itself.
+    m.state_ai.provider = Some("X".to_string());
+    m.persist_state();
+    let after_pick = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after_pick.contains("\"Y\""),
+        "B's provider survives A's pick:\n{after_pick}"
+    );
+    // The fold adopted ONLY the pick: the known
+    // providers list is still this process's
+    // attach-time list (known is a per-field
+    // reconciliation basis, not a disk snapshot).
+    assert_eq!(m.state_ai.providers.len(), 1, "working list is the stale one");
+    assert_eq!(
+        m.state_ai_known.as_ref().unwrap().providers.len(),
+        1,
+        "known did NOT adopt B's list wholesale"
+    );
+    assert_eq!(
+        m.state_ai_known.as_ref().unwrap().provider.as_deref(),
+        Some("X"),
+        "the pick itself was acknowledged"
+    );
+    // Any later strict-including flush (exit flush
+    // here) recomputes the diff: with per-op
+    // adoption nothing is outstanding, and Y stays.
+    m.flush_state_on_exit();
+    let after_exit = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after_exit.contains("\"Y\""),
+        "Y was clobbered by an outstanding stale SetAiProviders diff:\n{after_exit}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A7f.1 fold-artefact regression (the A7F probe 2,
+/// landed permanently), with the granularity pin:
+/// B changes the pick on disk and adds a model
+/// override for another provider; A lands a model
+/// override for X. The model commit must
+/// acknowledge only X's entry in the known model
+/// map — not the pick, not the whole map — so
+/// neither B's pick nor B's other model entry can
+/// be reverted by a derived op.
+#[test]
+fn a7f1_foreign_pick_survives_an_unrelated_model_override() {
+    let (dir, path) = state_home("a7f1-pick");
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    m.state_ai.provider = Some("X".to_string());
+    m.persist_state();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("ai_provider = \"X\"")
+    );
+    // B changes the pick on disk and adds a model
+    // override for a different provider.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n[ai_models]\n\"B\" = \"b/model\"\n",
+            text.replace("ai_provider = \"X\"", "ai_provider = \"Y\"")
+        ),
+    )
+    .unwrap();
+    // A lands a model override (an unrelated field).
+    m.state_ai.set_model("X", "x/model-1");
+    m.persist_state();
+    // The fold acknowledged only X's model entry:
+    // the known pick is A's own landed X (never
+    // B's Y), and B's model entry was not adopted
+    // into the known map.
+    let known = m.state_ai_known.as_ref().unwrap();
+    assert_eq!(known.provider.as_deref(), Some("X"));
+    assert_eq!(known.model_for("X"), Some("x/model-1"));
+    assert_eq!(
+        known.model_for("B"),
+        None,
+        "a model commit adopts only its own provider's entry"
+    );
+    assert_eq!(m.state_ai.provider.as_deref(), Some("X"));
+    // The next flush therefore derives nothing, and
+    // B's on-disk state stands.
+    m.flush_state_on_exit();
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after.contains("ai_provider = \"Y\""),
+        "B's pick was clobbered by a fold-derived SetAiProvider:\n{after}"
+    );
+    assert!(
+        after.contains("\"B\" = \"b/model\""),
+        "B's model entry survives:\n{after}"
+    );
+    assert!(
+        after.contains("x/model-1"),
+        "A's own override landed through the fresh transaction:\n{after}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A7f.1 viewer-fold regression (the viewer probe,
+/// landed permanently): the same wholesale-fold
+/// artefact existed on the viewer triple — B flips
+/// `compact` on disk, A lands an unrelated theme
+/// cycle, and the pre-fix fold adopted B's compact
+/// into `known` while A's working compact stayed
+/// false, so a later flush reverted B's toggle
+/// with a `SetCompact` A never authored. Per-op
+/// adoption acknowledges only the preset.
+#[test]
+fn a7f1_foreign_compact_survives_an_unrelated_theme_cycle() {
+    let (dir, path) = state_home("a7f1-viewer");
+    std::fs::write(
+        &path,
+        "preset = \"Default\"\ncompact = false\ncomments = false\n",
+    )
+    .unwrap();
+    let stored = crate::state::load_from_path(&path);
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), stored, false);
+    assert_eq!(m.state_known, Some((PresetId::Default, false, false)));
+    // Process B flips compact on disk.
+    std::fs::write(
+        &path,
+        "preset = \"Default\"\ncompact = true\ncomments = false\n",
+    )
+    .unwrap();
+    // A lands an unrelated viewer change: one `t`
+    // theme cycle through the ordinary persist path.
+    press(&mut m, KeyCode::Char('t'));
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after.contains("compact = true"),
+        "B's compact survives A's theme cycle:\n{after}"
+    );
+    assert!(
+        after.contains("preset = \"Midnight\""),
+        "A's own change landed:\n{after}"
+    );
+    // The fold acknowledged only the preset: known
+    // compact is still A's reconciliation-basis
+    // value (false), NOT B's adopted true.
+    assert_eq!(
+        m.state_known,
+        Some((m.theme_set.active(), false, false)),
+        "known adopted only the preset field"
+    );
+    assert!(!m.compact, "working compact is A's older value");
+    // Any later flush derives ops from known vs
+    // working: nothing is outstanding, so B's
+    // compact stands.
+    m.flush_state_on_exit();
+    let after_exit = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after_exit.contains("compact = true"),
+        "B's compact was clobbered by a fold-derived SetCompact:\n{after_exit}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A7f.1: genuine unlanded intent is not eaten by
+/// the narrower fold. A authors a model override
+/// in memory (never flushed); B commits a new
+/// fallback provider in between; A then lands its
+/// intent (plus a pick) through the ordinary
+/// persist — the transaction applies to the fresh
+/// file, the intent lands, B's provider survives,
+/// and a further unrelated commit plus the exit
+/// flush still cannot clobber it.
+#[test]
+fn a7f1_genuine_unlanded_intent_survives_an_intervening_foreign_commit() {
+    let (dir, path) = state_home("a7f1-intent");
+    let entry = |name: &str| {
+        format!(
+            "\n[[ai_providers]]\nname = \"{name}\"\nbase_url = \"http://localhost:9/v1\"\napi_key_env = \"\"\nmodel = \"\"\n"
+        )
+    };
+    std::fs::write(&path, entry("X")).unwrap();
+    let stored = crate::state::load_from_path(&path);
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), stored, false);
+    // A's intent, authored in memory only.
+    m.state_ai.set_model("X", "x/model-1");
+    // B commits in between: fallback provider Y.
+    std::fs::write(&path, format!("{}{}", entry("X"), entry("Y"))).unwrap();
+    // A lands its intent, plus a pick.
+    m.state_ai.provider = Some("X".to_string());
+    m.persist_state();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("\"Y\""),
+        "B's provider survives A's landing:\n{text}"
+    );
+    assert!(text.contains("ai_provider = \"X\""), "A's pick landed:\n{text}");
+    assert!(
+        text.contains("x/model-1"),
+        "A's unlanded intent landed:\n{text}"
+    );
+    // The known basis adopted exactly the landed
+    // fields — pick and X's model entry — and not
+    // B's providers list.
+    let known = m.state_ai_known.as_ref().unwrap();
+    assert_eq!(known.provider.as_deref(), Some("X"));
+    assert_eq!(known.model_for("X"), Some("x/model-1"));
+    assert_eq!(known.providers.len(), 1, "B's list was not adopted");
+    // A further unrelated commit, then the exit
+    // flush: Y still stands.
+    m.state_ai.set_model("X", "x/model-2");
+    m.persist_state();
+    m.flush_state_on_exit();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("\"Y\""),
+        "B's provider survives A's later commits:\n{text}"
+    );
+    assert!(text.contains("x/model-2"), "A's second intent landed:\n{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A7f.1 first-write behaviour: no state file at
+/// attach (known unpinned / empty). The first
+/// viewer write completes the whole triple (the
+/// historical first-write rule), the fold pins
+/// exactly the written triple, and the first AI
+/// write (a pick) pins only its own field in the
+/// known slice. Nothing stays outstanding.
+#[test]
+fn a7f1_first_write_from_no_state_file() {
+    let (dir, path) = state_home("a7f1-first-write");
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    assert!(!path.exists(), "attaching alone writes nothing");
+    press(&mut m, KeyCode::Char('c'));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "preset = \"Default\"\ncompact = true\ncomments = false\n"
+    );
+    assert_eq!(
+        m.state_known,
+        Some((PresetId::Default, true, false)),
+        "the first write pins the whole triple it wrote"
+    );
+    // The first AI write on the empty basis: a
+    // pick lands alone.
+    m.state_ai.provider = Some("X".to_string());
+    m.persist_state();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("ai_provider = \"X\""), "{text}");
+    let known = m.state_ai_known.as_ref().unwrap();
+    assert_eq!(known.provider.as_deref(), Some("X"));
+    assert!(
+        known.providers.is_empty() && known.models.is_empty() && known.blocked.is_empty(),
+        "only the pick field was acknowledged: {known:?}"
+    );
+    // Nothing outstanding: the exit flush leaves
+    // the file byte-identical.
+    m.flush_state_on_exit();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A7f.1 partially populated state: the file
+/// states one viewer key and only the AI pick.
+/// The viewer triple stays unpinned (so the next
+/// viewer change completes it, per the first-write
+/// rule), the stated compact applies, and on the
+/// AI side a later pick change acknowledges only
+/// the pick — a model override B added on disk in
+/// the meantime is neither adopted into `known`
+/// nor clobbered by the exit flush.
+#[test]
+fn a7f1_partially_populated_state_file() {
+    let (dir, path) = state_home("a7f1-partial");
+    std::fs::write(&path, "compact = true\nai_provider = \"X\"\n").unwrap();
+    let stored = crate::state::load_from_path(&path);
+    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
+    m.attach_state(Some(path.clone()), stored, false);
+    assert!(m.compact, "the stated compact applies");
+    assert_eq!(
+        m.state_known, None,
+        "a partial file leaves the triple unpinned"
+    );
+    // The next viewer change completes the triple.
+    press(&mut m, KeyCode::Char('t'));
+    assert_eq!(
+        m.state_known,
+        Some((PresetId::Midnight, true, false)),
+        "the completing write pins the triple it wrote"
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("preset = \"Midnight\"")
+            && text.contains("compact = true")
+            && text.contains("comments = false")
+            && text.contains("ai_provider = \"X\""),
+        "the triple completed around the stated keys:\n{text}"
+    );
+    // B adds a model override on disk; A changes
+    // only the pick.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\n[ai_models]\n\"X\" = \"x/from-b\"\n")).unwrap();
+    m.state_ai.provider = Some("Z".to_string());
+    m.persist_state();
+    let known = m.state_ai_known.as_ref().unwrap();
+    assert_eq!(known.provider.as_deref(), Some("Z"));
+    assert_eq!(
+        known.model_for("X"),
+        None,
+        "B's model entry was not adopted by the pick commit"
+    );
+    m.flush_state_on_exit();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("x/from-b"),
+        "B's model override survives:\n{text}"
+    );
+    assert!(
+        text.contains("ai_provider = \"Z\""),
+        "A's pick landed:\n{text}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn cycling_to_a_preset_persists_and_the_next_run_restores_it() {
     use crate::theme::PresetId;

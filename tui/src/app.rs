@@ -91,20 +91,27 @@ pub struct Model {
     /// Persisted viewer state (see `crate::state`): the
     /// state file's path when this run persists its
     /// choices, and the `(preset, compact, comments)`
-    /// triple the file is known to hold, so a write
-    /// happens only when the effective triple actually
-    /// moves. `main` attaches both for interactive runs
-    /// only — `--dump` runs and tests never attach, so
-    /// they neither read nor write state. The watcher
-    /// above is unaffected: it keys on the theme file
-    /// alone, never this one.
+    /// reconciliation basis for the viewer triple —
+    /// per field, the value this process last
+    /// reconciled (A7f.1; see `state_ops` in
+    /// `app::prefs`), *not* a snapshot of the file's
+    /// current contents — so a write happens only
+    /// when the effective triple actually moves
+    /// against it. `main` attaches both for
+    /// interactive runs only — `--dump` runs and
+    /// tests never attach, so they neither read nor
+    /// write state. The watcher above is unaffected:
+    /// it keys on the theme file alone, never this
+    /// one.
     state_path: Option<PathBuf>,
     state_known: Option<(PresetId, bool, bool)>,
     /// The AI slice of the persisted state: the panel's
     /// remembered provider/model choices, in the same
     /// write-through discipline as the triple above (a
     /// write happens when either moves). Names only —
-    /// never a key.
+    /// never a key. `state_ai_known` is its per-field
+    /// reconciliation basis (A7f.1), not a disk
+    /// snapshot: see `state_ops` in `app::prefs`.
     state_ai: gev_ai::aistate::AiSlice,
     state_ai_known: Option<gev_ai::aistate::AiSlice>,
     /// The pending-write bookkeeping for the state
