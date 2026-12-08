@@ -1,247 +1,276 @@
-# A7F — HALTED at the S4 verification gate (finding, no fix landed)
+# A7F — completed record (A7f.1 fold correction + A7f.2 reload-and-reconcile)
 
 Baseline: `windows-w5-verify` @ `2fc1d45` (A7e @ `cafa57d` + the
-CI workflow commit). This record is staged on `wip/a7f-checkpoint`
-only; `windows-w5-verify` does not move. **No production code was
-changed, no test was added or removed, and the tree is byte-identical
-to the baseline apart from this file** (gev lib re-verified green at
-the baseline count, 503/503, after the investigation probes were
-reverted).
+CI workflow commit). The line landed as two independently
+committed corrections on `wip/a7f-checkpoint`, staged together on
+`windows-w5-verify`:
+
+- `e453755` — **A7f.1**, the fold correction (Jojo's Option 1,
+  approved for both folds).
+- `2b414cd` — **A7f.2**, the originally approved
+  reload-and-reconcile at panel open, re-based on the corrected
+  fold.
 
 Approval condition (Jojo): A7f was approved as a separate
 checkpoint before final A7 acceptance, *subject to A7e Windows
-verification* — Jojo's Windows run at the A7f tip would have covered
-the combined A7e+A7f line, the established pattern. The checkpoint
-halted before implementation (below), so there is no combined line
-to verify yet.
+verification* — Jojo's Windows run at this tip covers the
+combined A7e+A7f line, the established pattern. **A8 not begun.**
 
-## 1. S4 verdict — the brief's claim is FALSE
+## 1. History: the S4 halt (preserved)
 
-Jojo's S4 term required verifying the brief's claim that **no
-outstanding `SetAiProviders` diff can occur at panel open**, and
-stopping to report if the claim is false. It is false — in the
-derived-diff sense that matters — and the checkpoint stops here,
-before any design work around it.
+A7f was first dispatched on the brief's claim that no
+outstanding `SetAiProviders` diff can occur at panel open. The
+S4 verification found the claim **FALSE** and the checkpoint
+halted with no production code changed (record committed as
+`d0434d4`; the full halt record, including the two probe sources
+verbatim, is preserved in that revision of this file).
 
-### The half of the claim that holds (grep-verified)
+The mechanism the brief missed is the **commit fold**:
+`state_ops()` derives outstanding ops by diffing working vs
+known, and `note_ai_commit` folded every committed transaction
+**wholesale** into `state_ai_known` (`commit.state` being the
+fresh file contents with the ops applied). When this process
+landed any AI write while another process had changed an
+untouched field, `known` adopted the other process's value while
+`working` kept the older one, and the next derivation reported
+an op on a field this process never changed — a **fold
+artefact, not user intent** — which could stand outstanding at
+panel open. Two probes (run on the baseline, reverted, sources
+in `d0434d4`) proved real harm with no panel open, on the
+ordinary persist/exit-flush path: (1) a foreign-added fallback
+provider Y deleted by a derived `SetAiProviders([X])`; (2) a
+foreign pick reverted by a derived `SetAiProvider` after an
+unrelated model write. A third probe (recorded in
+`~/workspace/rrg-a7f-viewer-fold-probe.md`) proved the same
+artefact on the **viewer fold**: a foreign `compact = true`
+adopted into known by an unrelated theme-cycle commit, then
+reverted by a derived `SetCompact(false)` at exit flush.
 
-The panel never authors provider definitions. In production code,
-the working slice's `providers` and `blocked` fields are mutated
-nowhere: `state_ai` is assigned only at `attach_state`
-(`prefs.rs`, working and known set from the same stored slice) and
-at `ai_reload_state` (`ai_panel.rs`, working and known both set to
-the fresh slice). The only direct working-slice mutations are the
-pick (`state_ai.provider = …`, three sites) and model overrides
-(`state_ai.set_model`, two sites) — preference class, exactly as
-the brief said. No panel code path writes a stale provider list
-*deliberately*.
+Jojo's decision (2026-12-08): **Option 1 for both folds** —
+narrow the fold to per-op adoption — run as A7f.1, gated, then
+resume the approved reconcile as A7f.2. No explicit op queue, no
+three-way live merge, no new dependencies or architecture.
 
-### The mechanism the brief's reasoning missed: the commit fold
+## 2. A7f.1 — the fold correction (`e453755`)
 
-`state_ops()` does not read a queue; it *derives* the outstanding
-ops by diffing the working slice against the known slice. And the
-known slice moves without the working slice on **every committed
-AI transaction**: `note_ai_commit` (`prefs.rs`) folds the commit
-wholesale —
+`note_ai_commit` and `note_state_commit` (`tui/src/app/prefs.rs`)
+now receive the committed transaction's op list (threaded from
+`flush_state`, the only caller) and adopt **only the fields the
+ops named, at their actual granularity**:
 
-```rust
-self.state_ai_known = Some(commit.state.clone());
-```
+| Op | Known adopts |
+|---|---|
+| `SetAiProvider(p)` | the pick only |
+| `SetAiModel { provider, .. }` | that provider's entry in the model map only |
+| `RemoveAiModel { provider }` | that entry's removal only |
+| `SetAiProviders(..)` | the fallback list only |
+| `SetAiBlocked(..)` | the block list only |
+| `SetPreset` / `SetCompact` / `SetComments` | that viewer field only |
 
-`commit.state` is the fresh file contents with the transaction's
-ops applied. So whenever this process lands *any* AI write (a
-pick, a model override) while another process has changed a field
-the write did not touch, the fold adopts the other process's value
-into `known` for that field while `working` keeps this process's
-older value. The next `state_ops()` derivation then reports a diff
-on the untouched field — an outstanding op that is **not user
-intent in this process; it is a fold artefact**. This can stand
-outstanding at panel open (the panel need never have been opened
-when it arose), contradicting the claim.
+Untouched fields keep their previous known values; the wholesale
+fold is gone, so a foreign change to an untouched field can
+never enter `known` behind the working value's back, and no
+derived op can be manufactured from it.
 
-### Probe evidence (scratch tests, run, then reverted)
+**Definition (docs updated in code):** `known` is a **per-field
+reconciliation basis**, not a complete disk snapshot — each
+field's known value is the value this process last reconciled
+for that field: at attach, at a reload, or by a committed op
+naming exactly that field. Recorded on `state_ops`,
+`note_state_commit` / `note_ai_commit`, the `Model` state fields,
+and `StateCommit` in gev-ai's `statefile` (which now warns
+callers against wholesale adoption).
 
-Two probes were written against the baseline, run, and reverted;
-both failed in exactly the shape the mechanism predicts. The full
-probe sources are preserved below the verdict summary.
+Preserved exactly: op coalescing (the diff still recomputes
+from the known/intended pair), the bounded retry mechanism
+(`MAX_PENDING_ATTEMPTS`, poll retry, stuck disclosure), and
+exit-flush behaviour — the full pre-existing suites pass
+unchanged. First-write and partially populated behaviour are
+pinned by new tests (below): an unpinned basis still diffs as
+"every field", so the historical complete-the-triple first
+write falls out as before, and the fold then pins exactly the
+fields that write landed.
 
-**Probe 1 — providers (the S4 field itself).** Attach with
-`providers = [X]` (working == known). Process B adds fallback
-provider Y to the file. A lands a pick through the ordinary
-`persist_state` path: the preference transaction applies to the
-fresh file and the fold adopts `[X, Y]` into `known`; `working`
-still holds `[X]`. The next strict-including flush (the probe used
-`flush_state_on_exit`) derives `SetAiProviders([X])`, lands it,
-and **Y is deleted from the file** — another process's provider
-definition clobbered by a stale list nobody authored. Observed
-final file: `ai_provider = "X"` with a single `[[ai_providers]]`
-entry for X; the assertion "B's provider survives" failed.
+**Permanent regression tests** (gev lib, all in
+`tui/src/app/tests.rs`):
 
-**Probe 2 — the pick (same fold, preference field).** A lands pick
-X. B changes the on-disk pick to Y. A lands an unrelated model
-override: the fold adopts Y into `known`, `working` keeps X, and
-the derived `SetAiProvider(X)` re-asserts A's old pick at the next
-flush — observed final file `ai_provider = "X"`, B's pick
-reverted. The model-override field derives the same way (the diff
-iterates working models against known), so all three diffed AI
-fields can carry fold artefacts, not only the strict one.
+- `a7f1_foreign_fallback_provider_survives_an_unrelated_pick_and_exit_flush`
+  — AI probe 1, landed: B's added fallback Y survives A's pick
+  and exit flush; known's providers list is NOT adopted
+  wholesale (the probe's intermediate assertion inverted, as the
+  fix requires).
+- `a7f1_foreign_pick_survives_an_unrelated_model_override`
+  — AI probe 2, landed, with the granularity pin: A's model
+  commit acknowledges only X's entry (known's pick stays A's
+  landed X, never B's Y; B's own model entry for another
+  provider is not adopted into the known map); B's pick and B's
+  model entry both survive the exit flush.
+- `a7f1_foreign_compact_survives_an_unrelated_theme_cycle`
+  — the viewer probe, landed: **the viewer fold DID exhibit
+  the artefact** (evidence: §1 and the probe record); under the
+  fix the theme-cycle commit acknowledges only the preset, known
+  compact keeps A's basis value, and B's `compact = true`
+  survives the exit flush.
+- `a7f1_genuine_unlanded_intent_survives_an_intervening_foreign_commit`
+  — intent authored in memory, a foreign commit lands in
+  between, the intent still flushes correctly (pick + model
+  land through the fresh transaction) and clobbers nothing of
+  B's, including across a further unrelated commit.
+- `a7f1_first_write_from_no_state_file` — no file at attach:
+  first viewer write completes and pins the whole triple; first
+  AI write pins only its own field; nothing stays outstanding.
+- `a7f1_partially_populated_state_file` — one viewer key + only
+  the AI pick stated: the triple stays unpinned until the next
+  viewer change completes it; a later pick change acknowledges
+  only the pick, and a model override B added on disk is
+  neither adopted nor clobbered.
 
-### Why this halts the checkpoint (implications, not a design)
+**A7f.1 gate (green before A7f.2 began):** gev lib 509/509
+(503 + 6), all other counts at baseline; grand total 1091.
 
-1. **The reconcile as briefed cannot source its "outstanding
-   intent" from `state_ops()`.** The brief's step 1 computes the
-   outstanding preference ops from the (known, working) pair and
-   step 4 re-applies them after adopting fresh state. After a
-   fold, that derived set mixes genuine unlanded intent with fold
-   artefacts; re-applying the artefacts would override the other
-   process's *later, landed* same-field changes with this
-   process's *already-landed* values — the opposite of the
-   approved conflict rule, which covers unlanded intent only.
-2. **The strict artefact is dangerous even without panel open.**
-   Probe 1's clobber happened on the ordinary persist/exit-flush
-   path: an outstanding derived `SetAiProviders(stale)` deletes
-   the other process's fallback definitions whenever any later
-   strict-including flush runs. This is a cross-process integrity
-   hazard adjacent to W1 (same family: the held slice pair vs the
-   fresh file), reachable whenever two gev processes share a state
-   file and one of them writes AI state — no panel re-open is
-   required.
-3. **Jojo's S1 safeguard interacts directly.** A reconcile that
-   re-applied derived ops wholesale could restore a removed
-   provider definition (if the stale working list still names it)
-   — S1 forbids exactly that. Filtering re-applied ops against
-   fresh removals/blocks (the S1/S2 design) would contain the
-   strict artefact, but the artefact's existence *outside* the
-   reconcile (point 2) means the panel-open fix alone would not
-   close the hazard the S4 check uncovered.
+## 3. A7f.2 — reload-and-reconcile at panel open (`2b414cd`)
 
-**The decision Jojo needs to make** (no recommendation is made
-here, per the stop-and-report term): how the diff machinery should
-distinguish authored intent from fold artefacts — or whether the
-fold itself should change (e.g. what a commit is allowed to adopt
-into `known` for fields its ops did not touch) — before the
-reload-and-reconcile design is re-based on a verified picture of
-the pending set. The W1 fix itself (reload at panel open) is not
-impugned by this finding; its step-1 input is.
+`open_ai_panel` now calls `ai_reconcile_state_at_open` before
+`ai_reresolve` (`tui/src/app/ai_panel.rs`):
 
-## 2. What was NOT done
+1. **Outstanding ops** are computed from the current
+   (known, working) pair via `state_ops()` (visibility widened
+   to `pub(super)` for this call; no other change).
+2. **Checked fresh read** of the slice from the attached state
+   path (`read_ai_slice_checked`, §4).
+3. **Adoption:** the fresh slice becomes both known and
+   working. Definitions and blocks arrive exactly as the other
+   process left them — the panel never authors either, so
+   adoption can restore nothing and overwrite nothing (S1).
+4. **Re-application:** the outstanding preference ops are
+   re-applied onto the adopted working slice — local intent
+   wins same-field conflicts — filtered (below), so the diff
+   machinery re-derives exactly that intent against the new
+   known slice and the ordinary bounded retry / exit flush
+   lands it (S5). Resolution then proceeds through the single
+   `merged_with_state(&state_ai)` call in `ai_reresolve`, on
+   the reconciled slice.
 
-- No reload-and-reconcile implementation (halted at S4, above).
-- S3's fail-closed definition and behaviour were not implemented.
-  For the record, the load taxonomy the definition would have been
-  built from: the AI slice's loads (`aistate::load_from_path`,
-  the host's `state::load_from_path`) are infallible tolerant
-  reads — read error → empty slice, unparseable document → empty
-  slice, per-field tolerance within a parseable document — while
-  the transaction machinery's `StateError` taxonomy
-  (`LockUnavailable` / `LockContended` / `ReadFailed` /
-  `BackupFailed` / `PreCommit`, with malformed content recovered
-  inside a transaction by backup-and-proceed) covers writes only.
-  Any checked read for S3 is therefore new surface whose shape
-  belongs to the same decision as §1.
-- No counts changed: grand total remains 1085 (Linux) at the
-  baseline, expected Windows 1082. Goldens untouched. The PTY
-  smoke was not run — no production code changed.
+**S4 re-verified in its new form:** outstanding ops at panel
+open are now genuinely authored intent only. The fold-artefact
+source is removed by A7f.1 (a commit advances `known` only for
+fields its own ops named, so no diff can be manufactured from a
+foreign change). No other source of non-intent ops exists: the
+working slice's fields are mutated only by the pick and model
+writes the diff reads, and by reloads, which adopt known and
+working together. A derived `SetAiProviders` — which the panel
+cannot author — is in any case never re-applied at reconcile
+(step 4 handles only preference ops, and drops it explicitly).
 
-## 3. W2 — unresolved pre-release security requirement (recorded)
+**Safeguards, as implemented:**
+
+- **S1** — removed definitions are never restored and fresh
+  blocks never overwritten: both come only from the step-3
+  adoption; the re-application touches only the pick and model
+  fields, and a re-applied pick of a removed provider is safe
+  by construction (the adopted block is untouched by preference
+  ops, so resolution returns the blocked stand-in; the block
+  lift remains manage's explicit-selection rule).
+- **S2** — a model override is NOT re-applied when its provider
+  is blocked in the fresh slice or defined nowhere fresh
+  (neither a fresh fallback definition nor a file definition
+  from the same `load_providers` the resolution uses).
+- **S3** — fail closed (§4): the failure is announced in the
+  transcript, recorded on the panel (`AiPanel::state_unreliable`),
+  and `ai_apply_provider` installs only the blocked stand-in
+  while it stands — whatever the pick does — and the
+  provider-driven credential prompt stays shut. A successful
+  reconcile or state reload clears it (not sticky).
+- **S5** — pending intent and the bounded retry mechanism are
+  untouched: re-applied intent is ordinary working-slice state,
+  landed by the existing poll retry and exit flush.
+
+**Tests** (gev lib, `tui/src/app/tests.rs`; the B-side changes
+are simulated by rewriting the state file / ai.toml between
+attach and open, the established harness pattern):
+
+- `a7f2_reopen_adopts_a_state_defined_providers_removal_and_block`
+  — W1 shape (a): no resurrection in the list or on disk,
+  blocked stand-in at open.
+- `a7f2_reopen_adopts_the_block_on_a_promoted_twin`
+  — W1 shape (b): the state twin stands in the list but
+  resolves blocked under the adopted block.
+- `a7f2_reopen_preserves_unlanded_intent_and_adopts_foreign_changes`
+  — unlanded pick + override win their fields, B's fallback
+  provider is adopted, resolution consumes the reconciled
+  slice, and the landing clobbers nothing of B's.
+- `a7f2_reopen_filters_intent_against_fresh_removals_and_blocks`
+  — S1/S2: definition not restored, override not recreated,
+  block adopted; the surviving pick resolves blocked; the exit
+  flush writes back only the pick.
+- `a7f2_reopen_fails_closed_when_the_state_file_cannot_be_read_reliably`
+  — S3: announced, stand-in only, clears on repair + re-open.
+- `a7f2_reopen_treats_an_absent_state_file_as_empty_not_unreliable`
+  — absence is the empty slice, not a failure.
+- `a7f2_reopen_with_no_disk_change_is_a_no_op`
+  — held slice unchanged, known == working, the open writes
+  nothing.
+
+## 4. S3's "reliably", defined
+
+The ordinary slice loads are infallible tolerant reads (any
+failure yields the empty slice), which cannot distinguish "no
+state" from "state unreadable". The reconcile's checked read
+defines **reliably** against that taxonomy: the file is
+**absent** (the empty slice is the truth), or it **reads as
+UTF-8 and parses as a TOML document** — per-field tolerance
+inside a parseable document is the established discipline, the
+same one the transaction machinery's parse applies. An I/O
+failure, invalid UTF-8, or a document that does not parse at
+all is unreliable: its security-relevant contents (definitions,
+blocks) cannot be known, so the open fails closed instead of
+resolving from the stale slice.
+
+## 5. W2 — unresolved pre-release security requirement (standing)
 
 Per Jojo's classification, recorded here as required:
 
 **W2 (an already-open panel's installed session config predates
 another process's provider removal and block) remains UNRESOLVED
-and is a pre-release security requirement.** It is inherent to the
-A5 resolve-once snapshot design: a panel that is already open when
-process B removes the selected provider and records the block
-keeps sending under the config it resolved at open (or at its last
-re-resolution) until it re-resolves. A7f explicitly does not
-address W2, and neither did A7e; closing it would need a send-time
-freshness rule, which no approved checkpoint currently scopes.
-It must be resolved — or explicitly accepted as a documented
-residual risk by Jojo — before release. A pointer to this record
-was added to the A7 plan's approval record
-(`~/workspace/rrg-a7-plan.md`).
+and is a pre-release security requirement.** It is inherent to
+the A5 resolve-once snapshot design: a panel that is already
+open when process B removes the selected provider and records
+the block keeps sending under the config it resolved at open (or
+at its last re-resolution) until it re-resolves. A7f closes W1
+(the re-open window) only; W2 would need a send-time freshness
+rule, which no approved checkpoint currently scopes. It must be
+resolved — or explicitly accepted as a documented residual risk
+by Jojo — before release. A pointer to this record stands in
+the A7 plan's approval record (`~/workspace/rrg-a7-plan.md`).
 
-## 4. Probe sources (preserved verbatim, reverted from the tree)
+## 6. Counts, footprint, smoke
 
-Both probes were appended to `tui/src/app/tests.rs` for the
-investigation and reverted with `git checkout` afterwards; the
-tree's test file is byte-identical to the baseline.
+Linux, decomposed (baseline @ `2fc1d45` → this tip):
 
-```rust
-#[test]
-fn scratch_s4_fold_divergence_probe() {
-    let (dir, path) = state_home("s4-probe");
-    let entry = |name: &str| {
-        format!(
-            "\n[[ai_providers]]\nname = \"{name}\"\nbase_url = \"http://localhost:9/v1\"\napi_key_env = \"\"\nmodel = \"\"\n"
-        )
-    };
-    std::fs::write(&path, entry("X")).unwrap();
-    let stored = crate::state::load_from_path(&path);
-    assert_eq!(stored.ai.providers.len(), 1);
-    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-    m.attach_state(Some(path.clone()), stored, false);
-    // Process B adds fallback provider Y on disk.
-    std::fs::write(&path, format!("{}{}", entry("X"), entry("Y"))).unwrap();
-    // A lands a preference change (the pick) through the
-    // ordinary persist path: the transaction applies to
-    // the fresh file (which now lists X and Y) and the
-    // commit fold adopts that list into `known`.
-    m.state_ai.provider = Some("X".to_string());
-    m.persist_state();
-    let after_pick = std::fs::read_to_string(&path).unwrap();
-    assert!(after_pick.contains("\"Y\""), "B's provider survives A's pick:\n{after_pick}");
-    // Working slice still holds the attach-time list.
-    assert_eq!(m.state_ai.providers.len(), 1, "working list is the stale one");
-    assert_eq!(
-        m.state_ai_known.as_ref().unwrap().providers.len(),
-        2,
-        "known adopted the fresh list at the fold"
-    );
-    // Any later strict-including flush (exit flush here)
-    // recomputes the diff: if a SetAiProviders(stale)
-    // op is outstanding, it lands and Y disappears.
-    m.flush_state_on_exit();
-    let after_exit = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        after_exit.contains("\"Y\""),
-        "Y was clobbered by an outstanding stale SetAiProviders diff:\n{after_exit}"
-    );
-    std::fs::remove_dir_all(&dir).ok();
-}
+| Package | Lib | Bin | Integration | Total |
+|---|---|---|---|---|
+| rrg (root) | 195 + 46 + 9 + 3 + 4 + 2 = 259 | — | — | 259 (unchanged) |
+| gev | 503 → **516** (+6 A7f.1, +7 A7f.2) | 7 | 18 | 528 → **541** |
+| gev-ai | 277 | — | 21 | 298 (unchanged) |
+| **Grand total** | | | | 1085 → **1098** (+13, all named above) |
 
-#[test]
-fn scratch_s4_fold_divergence_probe_pick_variant() {
-    let (dir, path) = state_home("s4-probe-pick");
-    let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-    m.attach_state(Some(path.clone()), PersistedState::default(), false);
-    m.state_ai.provider = Some("X".to_string());
-    m.persist_state();
-    assert!(std::fs::read_to_string(&path).unwrap().contains("ai_provider = \"X\""));
-    // B changes the pick on disk.
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("ai_provider = \"X\"", "ai_provider = \"Y\"")).unwrap();
-    // A lands a model override (an unrelated field).
-    m.state_ai.set_model("X", "x/model-1");
-    m.persist_state();
-    assert_eq!(m.state_ai_known.as_ref().unwrap().provider.as_deref(), Some("Y"));
-    assert_eq!(m.state_ai.provider.as_deref(), Some("X"));
-    // The next strict-including flush would re-assert
-    // the derived pick. Observe through the exit flush.
-    m.flush_state_on_exit();
-    let after = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        after.contains("ai_provider = \"Y\""),
-        "B's pick was clobbered by a fold-derived SetAiProvider:\n{after}"
-    );
-    std::fs::remove_dir_all(&dir).ok();
-}
-```
+Expected Windows grand total: **1082 + 13 = 1095** (the −3
+platform delta sits in gev-ai's lib, untouched by this line; all
+13 new tests are platform-neutral panel/state tests in gev's
+lib).
 
-Observed outcomes: probe 1 FAILED at the final assertion (file
-after exit flush held only provider X — Y clobbered); probe 2
-FAILED at the final assertion (file after exit flush held
-`ai_provider = "X"` — B's pick reverted). Both failures are the
-finding's evidence, not test defects: each probe's intermediate
-assertions (the fold adopting the fresh values into `known`,
-`working` retaining the older values) passed.
+Every A6h security case, A6d pin and A6f-3 block pin passes
+unchanged (gev-ai integration 21/21 incl. the host proof;
+gev lib's block/selection pins green). Goldens untouched (no
+golden file in the diff). `cargo check --all-targets` clean in
+gev and gev-ai with the baseline warning sets (gev lib 1, gev
+lib-test 2, gev-ai lib 1 — identical to the pre-line sets).
+
+**PTY smoke: 67/67** against this tree's release binary
+(scratch/log in `~/workspace/a7f-smoke/`).
+
+**Footprint (measured):** gev release **53,647,928 B** vs
+53,638,392 B at the `2fc1d45` baseline = **+9,536 B** (the
+reconcile + checked read + per-op folds, reported as measured);
+rrg release **44,583,168 B**, identical. gev-ai closure
+unchanged (no dependency changed anywhere in this line).
