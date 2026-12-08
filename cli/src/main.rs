@@ -121,12 +121,14 @@
 //! `$SHELL` basename. No document context and no
 //! pipes for `-c` in v1 — a content-bearing pipe
 //! beside `-c` is a usage error. On a real
-//! terminal the cleaned command is also handed
-//! to the clipboard via OSC 52 — the sequence
-//! travels on stderr, so stdout stays the bare
-//! command even then; off a terminal (a pipe, a
-//! redirect, captured output) no sequence is
-//! emitted at all.
+//! terminal the cleaned command is also copied
+//! to the clipboard — on Windows through the
+//! Win32 clipboard API, which reports real
+//! success or failure; elsewhere through an
+//! OSC 52 sequence on stderr, so stdout stays
+//! the bare command even then. Off a terminal
+//! (a pipe, a redirect, captured output) no
+//! copy is attempted at all.
 //!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
@@ -809,32 +811,54 @@ fn clean_command_output(answer: &str) -> String {
     text.to_string()
 }
 
-// ---- Clipboard copy for `-c` (A8h follow-up 2) ---
+// ---- Clipboard copy for `-c` (A8h follow-ups 2+3) -
 //
 // After a successful `-c`, the cleaned command is
-// ALSO handed to the terminal clipboard via OSC 52
-// — the mechanism the editor uses for its panel and
-// edit-selection copies (tui/src/clipboard.rs) — so
-// the user can paste it at their prompt instead of
-// re-typing or mouse-copying it. The framing is
-// matched byte for byte with the editor's:
-// `ESC ] 52 ; c ; <base64> BEL`. The encoder is a
-// small duplicate of the editor's, deliberately:
-// gev-cli does not depend on the editor crate (the
-// lightweight boundary), and gev-ai hosts no such
-// helper. OSC 52 is fire-and-forget — the terminal
-// gives no acknowledgement — so the copy is only
-// ever REPORTED as handed to the terminal, never as
-// a confirmed clipboard read-back; a terminal that
-// ignores OSC 52 (or gates it behind a setting)
-// simply keeps today's behaviour, with the command
-// still on stdout.
+// ALSO copied to the clipboard, so the user can
+// paste it at their prompt instead of re-typing or
+// mouse-copying it. The mechanism is the platform's
+// own, behind the prompt seam, and the seam reports
+// whether the copy succeeded:
+//
+// - Windows (follow-up 3): the Win32 clipboard API
+//   directly (`windows_set_clipboard_text` below).
+//   Follow-up 2 shipped OSC 52 everywhere, and
+//   Jojo's hands-on found its structural limit on
+//   Windows: mintty (Git Bash) gates remote
+//   clipboard writes behind its own setting
+//   (default off), so the sequence was emitted, the
+//   note claimed the copy, and the clipboard never
+//   changed — OSC 52 is fire-and-forget and cannot
+//   tell. The API call either sets the clipboard
+//   or says it didn't, so on Windows the success
+//   note is printed only when the copy landed.
+// - Everywhere else (follow-up 2, unchanged): an
+//   OSC 52 sequence on stderr — the mechanism the
+//   editor uses for its panel and edit-selection
+//   copies (tui/src/clipboard.rs), framed byte for
+//   byte the same. There the seam's success means
+//   the sequence was emitted, nothing more; a
+//   terminal that ignores OSC 52 (or gates it
+//   behind a setting) simply keeps the
+//   pre-follow-up behaviour, with the command
+//   still on stdout.
+//
+// The success semantics therefore differ by
+// platform — confirmed on Windows, emitted
+// elsewhere — stated plainly rather than papered
+// over. The encoder below is a small duplicate of
+// the editor's, deliberately: gev-cli does not
+// depend on the editor crate (the lightweight
+// boundary), and gev-ai hosts no such helper. It
+// compiles only where OSC 52 is the mechanism.
 
+#[cfg(not(windows))]
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Encode bytes as standard base64, including
 /// padding — the editor's encoder, mirrored.
+#[cfg(not(windows))]
 fn base64_encode(bytes: &[u8]) -> String {
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -859,26 +883,125 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// Build the OSC 52 clipboard sequence for `text`.
+#[cfg(not(windows))]
 fn osc52_sequence(text: &str) -> String {
     format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
 }
 
-/// Hand the generated command to the terminal
-/// clipboard, through the prompt seam: the sequence
-/// goes to the diagnostics channel (stderr), never
-/// to stdout, and only when the seam is the real
-/// terminal — a pipe, a file redirect or captured
-/// output sees no sequence, no note, and stdout
-/// stays exactly the command. The plain-words note
-/// follows the sequence and appears only when the
-/// sequence was actually emitted. `-c` only: no
-/// other flow calls this.
+/// The platform's clipboard copy, behind one
+/// function (the parent-detection shape: cfg
+/// variants, one contract). Returns whether the
+/// copy succeeded — on Windows, that the API set
+/// the clipboard; elsewhere, that the OSC 52
+/// sequence was written to stderr, emission being
+/// the only success that mechanism can report.
+#[cfg(windows)]
+fn platform_clipboard_copy(text: &str) -> bool {
+    windows_set_clipboard_text(text)
+}
+
+/// The platform's clipboard copy: the OSC 52
+/// sequence on stderr, never on stdout, so stdout
+/// stays exactly the command even on a terminal.
+#[cfg(not(windows))]
+fn platform_clipboard_copy(text: &str) -> bool {
+    let sequence = osc52_sequence(text);
+    std::io::stderr().write_all(sequence.as_bytes()).is_ok()
+        && std::io::stderr().flush().is_ok()
+}
+
+/// Set the Windows clipboard's text through the
+/// Win32 clipboard API, per its contract: open,
+/// empty, hand over ONE moveable global block
+/// holding the text as UTF-16 with its
+/// terminating NUL under CF_UNICODETEXT, close on
+/// every path. A successful SetClipboardData
+/// transfers the block's ownership to the system
+/// (it must NOT be freed here); a failed one
+/// leaves the block ours to free. OpenClipboard
+/// fails while another process holds the
+/// clipboard open, so the open carries a small
+/// bounded retry — 5 attempts, 50 ms apart, is
+/// the whole policy.
+#[cfg(windows)]
+fn windows_set_clipboard_text(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+
+    // CF_UNICODETEXT (13): UTF-16, NUL-terminated.
+    // (windows-sys types the named constant under
+    // Ole as a u16 format id, while SetClipboardData
+    // takes the plain u32 — the value is named here
+    // rather than pulling the Ole surface for it.)
+    const CF_UNICODETEXT: u32 = 13;
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = units.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if !opened {
+            return false;
+        }
+        let result = (|| {
+            if EmptyClipboard() == 0 {
+                return false;
+            }
+            let block = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if block.is_null() {
+                return false;
+            }
+            let locked = GlobalLock(block);
+            if locked.is_null() {
+                GlobalFree(block);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), locked as *mut u16, units.len());
+            GlobalUnlock(block);
+            if SetClipboardData(CF_UNICODETEXT, block).is_null() {
+                GlobalFree(block);
+                return false;
+            }
+            true
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+/// Copy the generated command to the clipboard,
+/// through the prompt seam, and report the
+/// outcome honestly: the success note appears
+/// only when the seam reports the copy landed;
+/// on failure a distinct note says so, and the
+/// run still exits 0 — the command itself is
+/// already on stdout and the copy is an adjunct.
+/// Only over the real terminal: a pipe, a file
+/// redirect or captured output attempts nothing,
+/// notes nothing, and stdout stays exactly the
+/// command. `-c` only: no other flow calls this.
 fn copy_command_to_clipboard(prompt: &mut dyn Prompt, text: &str) {
     if !prompt.is_terminal() {
         return;
     }
-    prompt.clipboard_sequence(&osc52_sequence(text));
-    prompt.note("gev: copied to clipboard");
+    if prompt.copy_to_clipboard(text) {
+        prompt.note("gev: copied to clipboard");
+    } else {
+        prompt.note("gev: could not copy to clipboard — the command is printed above");
+    }
 }
 
 /// The `-c` form, fully parsed: the instruction,
@@ -1055,8 +1178,8 @@ fn command(spec: &CommandSpec) -> i32 {
 /// — a bare turn (no document) whose reply is
 /// cleaned and printed. The generated text goes
 /// to stdout (and, over a real terminal, to the
-/// clipboard via OSC 52 on stderr — the A8h
-/// follow-up-2 copy); nothing in this path
+/// clipboard by the platform's mechanism — the
+/// A8h follow-up-2/3 copy); nothing in this path
 /// executes it.
 fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
     let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
@@ -1094,8 +1217,7 @@ fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
             let _ = lock.flush();
             drop(lock);
             // The clipboard copy rides AFTER the
-            // stdout write, on the diagnostics
-            // channel, and only over a real
+            // stdout write, and only over a real
             // terminal (see copy_command_to_clipboard).
             copy_command_to_clipboard(prompt, &text);
             0
@@ -3738,14 +3860,19 @@ trait Prompt {
     /// A progress/explanation line (stderr in the
     /// real terminal; recorded under test).
     fn note(&mut self, text: &str);
-    /// Write an OSC 52 clipboard sequence verbatim
-    /// to the diagnostics channel — no newline is
-    /// added (the sequence is self-terminating).
-    /// Only the real terminal writes anything;
-    /// scripted seams record the sequence instead.
-    /// The default writes nothing, so a seam that
-    /// does not model a terminal stays silent.
-    fn clipboard_sequence(&mut self, _sequence: &str) {}
+    /// Copy `text` to the system clipboard by the
+    /// platform's mechanism (the Win32 clipboard
+    /// API on Windows, an OSC 52 sequence on
+    /// stderr elsewhere) and report whether the
+    /// copy succeeded. Only the real terminal
+    /// attempts anything; scripted seams record
+    /// the attempt and script its outcome. The
+    /// default attempts nothing and reports
+    /// failure, so a seam that does not model a
+    /// terminal can never claim a copy.
+    fn copy_to_clipboard(&mut self, _text: &str) -> bool {
+        false
+    }
     /// A visible one-line answer; `None` when the
     /// user cancels (Esc/Ctrl-C) or input ends.
     fn line(&mut self, label: &str) -> Option<String>;
@@ -3796,9 +3923,8 @@ impl Prompt for TerminalPrompt {
         eprintln!("{text}");
     }
 
-    fn clipboard_sequence(&mut self, sequence: &str) {
-        let _ = std::io::stderr().write_all(sequence.as_bytes());
-        let _ = std::io::stderr().flush();
+    fn copy_to_clipboard(&mut self, text: &str) -> bool {
+        platform_clipboard_copy(text)
     }
 
     fn line(&mut self, label: &str) -> Option<String> {
@@ -5646,6 +5772,11 @@ mod tests {
         );
     }
 
+    // Non-Windows only since follow-up 3: OSC 52
+    // is the clipboard mechanism there alone —
+    // Windows sets the clipboard through the API
+    // and compiles no sequence at all.
+    #[cfg(not(windows))]
     #[test]
     fn osc52_sequence_matches_the_editor_framing() {
         // The editor's own vectors (its clipboard
@@ -5673,33 +5804,59 @@ mod tests {
     }
 
     #[test]
-    fn command_clipboard_copy_is_emitted_iff_terminal() {
-        // The seam pin for the -c clipboard copy:
-        // over a terminal seam the sequence — of
-        // exactly the text handed in, which the
-        // caller has already cleaned — is recorded
-        // on the diagnostics capture, and the
-        // plain-words note accompanies it.
+    fn command_clipboard_copy_is_attempted_iff_terminal() {
+        // The seam pin for the -c clipboard copy,
+        // adapted for follow-up 3 (the seam now
+        // performs the copy and reports its
+        // outcome, where follow-up 2 recorded the
+        // emitted sequence): over a terminal seam
+        // the copy is attempted with exactly the
+        // text handed in — which the caller has
+        // already cleaned — and the success note
+        // accompanies a successful copy.
         let mut prompt = ScriptedPrompt::new().with_terminal();
         copy_command_to_clipboard(&mut prompt, "git log --oneline -5");
-        assert_eq!(
-            prompt.clipboards,
-            vec!["\x1b]52;c;Z2l0IGxvZyAtLW9uZWxpbmUgLTU=\x07".to_string()]
-        );
+        assert_eq!(prompt.copies, vec!["git log --oneline -5".to_string()]);
         assert!(
-            prompt.notes_text().contains("copied to clipboard"),
-            "the note accompanies the sequence: {}",
+            prompt.notes_text().contains("gev: copied to clipboard"),
+            "the success note accompanies a successful copy: {}",
             prompt.notes_text()
         );
         // Off a terminal (a pipe, a redirect,
-        // captured output): no sequence, no note —
+        // captured output): no attempt, no note —
         // the run is exactly today's.
         let mut prompt = ScriptedPrompt::new();
         copy_command_to_clipboard(&mut prompt, "git log --oneline -5");
-        assert!(prompt.clipboards.is_empty(), "no sequence off a terminal");
+        assert!(prompt.copies.is_empty(), "no copy attempt off a terminal");
         assert!(
-            !prompt.notes_text().contains("copied to clipboard"),
-            "no note off a terminal"
+            prompt.notes.is_empty(),
+            "no clipboard note off a terminal: {}",
+            prompt.notes_text()
+        );
+    }
+
+    #[test]
+    fn command_clipboard_copy_never_claims_a_failed_copy() {
+        // Follow-up 3's honesty pin (Jojo's ruling:
+        // the note claims `copied` only when the
+        // copy actually succeeded — the mintty run
+        // claimed it over an unchanged clipboard):
+        // the scripted seam reports the copy failed.
+        // The attempt was still made, but the note
+        // is the distinct failure wording and the
+        // success claim never appears.
+        let mut prompt = ScriptedPrompt::new().with_terminal().with_copy_failure();
+        copy_command_to_clipboard(&mut prompt, "git log --oneline -5");
+        assert_eq!(prompt.copies, vec!["git log --oneline -5".to_string()]);
+        assert!(
+            prompt.notes_text().contains("could not copy to clipboard"),
+            "the failure is reported in plain words: {}",
+            prompt.notes_text()
+        );
+        assert!(
+            !prompt.notes_text().contains("gev: copied to clipboard"),
+            "a failed copy is never claimed as copied: {}",
+            prompt.notes_text()
         );
     }
 
@@ -6165,10 +6322,14 @@ auth = \"none\"
         secrets: VecDeque<Option<String>>,
         confirms: VecDeque<bool>,
         notes: Vec<String>,
-        /// The OSC 52 sequences the seam was asked
-        /// to emit, verbatim — the stderr capture
-        /// the clipboard pins read.
-        clipboards: Vec<String>,
+        /// The texts the clipboard seam was asked
+        /// to copy, verbatim — the clipboard pins
+        /// read the attempts from this record.
+        copies: Vec<String>,
+        /// What the scripted clipboard copy
+        /// reports: success, unless a test scripts
+        /// the failure (`with_copy_failure`).
+        copy_result: bool,
         /// Every prompt call, in order, as
         /// `line:<label>` / `secret:<label>` /
         /// `confirm:<label>` — the A8e follow-up's
@@ -6182,6 +6343,7 @@ auth = \"none\"
         fn new() -> ScriptedPrompt {
             ScriptedPrompt {
                 interactive: true,
+                copy_result: true,
                 ..Default::default()
             }
         }
@@ -6201,6 +6363,10 @@ auth = \"none\"
             self.terminal = true;
             self
         }
+        fn with_copy_failure(mut self) -> ScriptedPrompt {
+            self.copy_result = false;
+            self
+        }
         fn notes_text(&self) -> String {
             self.notes.join("\n")
         }
@@ -6216,8 +6382,9 @@ auth = \"none\"
         fn note(&mut self, text: &str) {
             self.notes.push(text.to_string());
         }
-        fn clipboard_sequence(&mut self, sequence: &str) {
-            self.clipboards.push(sequence.to_string());
+        fn copy_to_clipboard(&mut self, text: &str) -> bool {
+            self.copies.push(text.to_string());
+            self.copy_result
         }
         fn line(&mut self, label: &str) -> Option<String> {
             self.calls.push(format!("line:{label}"));
@@ -6955,8 +7122,8 @@ auth = \"none\"
         fn note(&mut self, text: &str) {
             self.inner.note(text);
         }
-        fn clipboard_sequence(&mut self, sequence: &str) {
-            self.inner.clipboard_sequence(sequence);
+        fn copy_to_clipboard(&mut self, text: &str) -> bool {
+            self.inner.copy_to_clipboard(text)
         }
         fn line(&mut self, label: &str) -> Option<String> {
             self.inner.line(label)
