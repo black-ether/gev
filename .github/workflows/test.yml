@@ -31,7 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: rrg (root package)
         run: cargo test --all
-      - name: gev (tui package)
+      - name: gev-editor (tui package)
         working-directory: tui
         run: cargo test --all
       - name: gev-ai (ai package)

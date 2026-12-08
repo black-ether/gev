@@ -2,29 +2,30 @@
 //! (TUI Step 0 prototype; see `docs/tui/STEP-0-PLAN.md`).
 //!
 //! Usage:
-//!   gev <file>         open the file's outline in the viewer
-//!   gev new <path>     create a new file at <path>: opens
-//!                           directly in edit mode on an empty
-//!                           buffer (Step 2). If <path> already
-//!                           exists, it opens as a completely
-//!                           normal view session instead —
-//!                           `new` never overwrites. A bare
-//!                           path that does not exist is still
-//!                           an error, exactly as before: the
-//!                           `new` verb is what carries the
-//!                           creation intent.
-//!   gev --dump <file>  print the collapsed view's rows as
-//!                           plain text and exit (the first frame,
-//!                           for parity checks against `rrg`)
-//!   gev --compact <file>
-//!                           open (or dump, with `--dump`) in
-//!                           compact mode: the root line rows
-//!                           (lines belonging to no top-level
-//!                           section) are omitted; the `c` key
-//!                           toggles the mode live in the viewer
-//!   gev --help         print the full help page (usage,
-//!                           key bindings, config files,
-//!                           supported languages) and exit
+//!   gev-editor <file>         open the file's outline in the viewer
+//!   gev-editor new <path>     create a new file at <path>: opens
+//!                                directly in edit mode on an empty
+//!                                buffer (Step 2). If <path> already
+//!                                exists, it opens as a completely
+//!                                normal view session instead —
+//!                                `new` never overwrites. A bare
+//!                                path that does not exist is still
+//!                                an error, exactly as before: the
+//!                                `new` verb is what carries the
+//!                                creation intent.
+//!   gev-editor --dump <file>  print the collapsed view's rows as
+//!                                plain text and exit (the first
+//!                                frame, for parity checks
+//!                                against `rrg`)
+//!   gev-editor --compact <file>
+//!                                open (or dump, with `--dump`) in
+//!                                compact mode: the root line rows
+//!                                (lines belonging to no top-level
+//!                                section) are omitted; the `c` key
+//!                                toggles the mode live in the viewer
+//!   gev-editor --help         print the full help page (usage,
+//!                                key bindings, config files,
+//!                                supported languages) and exit
 
 use std::io;
 use std::process::ExitCode;
@@ -198,7 +199,7 @@ fn main() -> ExitCode {
     match app::run(model) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("gev: {e}");
+            eprintln!("gev-editor: {e}");
             ExitCode::from(1)
         }
     }

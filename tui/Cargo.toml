@@ -9,7 +9,7 @@ keywords = ["tui", "terminal", "editor", "outline", "viewer"]
 categories = ["command-line-utilities", "text-editors"]
 
 [[bin]]
-name = "gev"
+name = "gev-editor"
 path = "src/main.rs"
 
 [lib]

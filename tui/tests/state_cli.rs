@@ -30,12 +30,12 @@ fn write_fixture(dir: &Path) -> PathBuf {
 }
 
 fn run_dump(home: &Path, fixture: &Path) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gev"))
+    let out = Command::new(env!("CARGO_BIN_EXE_gev-editor"))
         .arg("--dump")
         .arg(fixture)
         .env("HOME", home)
         .output()
-        .expect("the gev binary runs");
+        .expect("the gev-editor binary runs");
     assert!(out.status.success(), "dump exits cleanly: {out:?}");
     String::from_utf8(out.stdout).expect("dump output is UTF-8")
 }
