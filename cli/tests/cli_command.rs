@@ -486,6 +486,42 @@ fn a_fenced_reply_prints_without_the_fence() {
 }
 
 #[test]
+fn a_thinking_reply_prints_only_the_command() {
+    // Follow-up 4: reasoning the model leaked
+    // into the reply as a think block is stripped
+    // before the fence step; stdout is still the
+    // bare command and nothing else.
+    let stub = start_stub("<think>The user wants the recent commits.</think>\ngit log --oneline -5");
+    let home = stored_home("thinkstrip", &stub);
+    let output = home.run(&["-c", "show the last five commits", "--shell", "bash"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{COMMAND}\n"));
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn a_think_only_reply_is_a_named_failure() {
+    // Follow-up 4: a reply that is only reasoning
+    // contains no command. The run fails as a
+    // named generation failure — exit 1, stdout
+    // EMPTY (not even the bare newline the
+    // pre-follow-up code printed), and no success
+    // or clipboard claim anywhere.
+    let stub = start_stub("<think>pondering the request at length</think>");
+    let home = stored_home("thinkonly", &stub);
+    let output = home.run(&["-c", "show the last five commits", "--shell", "bash"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "", "a failed generation prints nothing");
+    let err = stderr(&output);
+    assert!(
+        err.contains("gev: the model returned no command"),
+        "the failure is named: {err}"
+    );
+    assert!(!err.contains("copied to clipboard"), "no copy claim: {err}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
 fn the_generated_command_is_never_executed() {
     // The safety pin: the model's reply IS a
     // command with a filesystem side effect, aimed

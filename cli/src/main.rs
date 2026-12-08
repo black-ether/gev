@@ -791,15 +791,139 @@ fn command_system_prompt(dialect: ShellDialect, basis: ShellBasis) -> String {
     prompt
 }
 
+/// The tag names whose blocks count as the
+/// model's reasoning, not its command (follow-up
+/// 4, adopted from aichat's cleaner via Hana's
+/// A8h reference): the two spellings reasoning
+/// models emit inline, matched case-insensitively.
+const THINK_TAG_NAMES: [&str; 2] = ["think", "thinking"];
+
+/// If a think opening tag starts at byte `i` of
+/// `bytes` — `<name`, a name from
+/// THINK_TAG_NAMES (ASCII case-insensitive),
+/// followed by `>`, whitespace, `/` or the end of
+/// the input — return the tag name's length.
+/// Byte scanning is safe here: the tag syntax is
+/// pure ASCII, and no byte of a multi-byte UTF-8
+/// character can equal one of those ASCII bytes.
+fn think_open_tag_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'<') || bytes.get(i + 1) == Some(&b'/') {
+        return None;
+    }
+    let rest = &bytes[i + 1..];
+    for name in THINK_TAG_NAMES {
+        let name = name.as_bytes();
+        if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+            match rest.get(name.len()) {
+                None => return Some(name.len()),
+                Some(&b) if b == b'>' || b == b'/' || b.is_ascii_whitespace() => {
+                    return Some(name.len());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Find the end of the first think closing tag at
+/// or after byte `from` — `</name`, optional
+/// whitespace, then `>` — returning the index
+/// just past that `>`. Either recognised name
+/// closes a block: reasoning ends at the first
+/// close tag, whatever spelling opened it.
+fn think_close_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let rest = &bytes[i + 2..];
+            for name in THINK_TAG_NAMES {
+                let name = name.as_bytes();
+                if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+                    let mut j = i + 2 + name.len();
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'>') {
+                        return Some(j + 1);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Remove every think block from the reply
+/// (follow-up 4): a paired block goes whole,
+/// fences and all; a tag that never closes takes
+/// the rest of the reply with it — a reply that
+/// opens a think block and never leaves it is all
+/// reasoning and no command. A self-closing tag
+/// (`<think/>`) has no block and only the tag
+/// goes. Hand-rolled scanning, no regex: the rule
+/// stays small, deterministic and auditable, in
+/// the codebase's style. Deliberately naive in
+/// one recorded way (the A8h cleaner is defensive,
+/// not a parser): a command whose literal text
+/// contains a think tag loses everything from
+/// that tag on, exactly as a fenced command block
+/// inside reasoning is lost with the block.
+fn strip_think_blocks(answer: &str) -> String {
+    let bytes = answer.as_bytes();
+    let mut out = String::with_capacity(answer.len());
+    let mut segment = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if think_open_tag_at(bytes, i).is_some() {
+            // The opening tag runs to its `>`; no
+            // `>` at all means the tag itself is
+            // the tail of the reply.
+            let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') else {
+                out.push_str(&answer[segment..i]);
+                return out;
+            };
+            let tag_end = i + gt + 1;
+            out.push_str(&answer[segment..i]);
+            if bytes[tag_end - 2] == b'/' {
+                // Self-closing: nothing follows it
+                // that belongs to a block.
+                segment = tag_end;
+                i = tag_end;
+                continue;
+            }
+            match think_close_tag_end(bytes, tag_end) {
+                Some(end) => {
+                    segment = end;
+                    i = end;
+                }
+                None => return out,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&answer[segment..]);
+    out
+}
+
 /// The model's reply, made printable as the
-/// command: surrounding whitespace trimmed, and
+/// command, in the pinned order (follow-up 4):
+/// think blocks stripped first (see
+/// `strip_think_blocks`), the result trimmed,
 /// ONE surrounding Markdown fence stripped when
 /// the model disobeyed the prompt and wrapped
 /// its answer anyway (defensive; the fence's
-/// language-tag line goes with it). Anything
-/// else is verbatim.
+/// language-tag line goes with it), and a final
+/// trim. Anything else is verbatim. The result
+/// may be EMPTY — an empty reply, or one that
+/// was only reasoning, only whitespace or only a
+/// fence — and the caller treats that as a
+/// generation failure, never as a command.
 fn clean_command_output(answer: &str) -> String {
-    let text = answer.trim();
+    let stripped = strip_think_blocks(answer);
+    let text = stripped.trim();
     if text.len() >= 6 && text.starts_with("```") && text.ends_with("```") {
         let inner = &text[3..text.len() - 3];
         let inner = match inner.find('\n') {
@@ -1208,22 +1332,42 @@ fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
         spec.dialect,
         spec.basis,
     ) {
-        Ok(answer) => {
-            let text = clean_command_output(&answer);
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            let _ = lock.write_all(text.as_bytes());
-            let _ = lock.write_all(b"\n");
-            let _ = lock.flush();
-            drop(lock);
-            // The clipboard copy rides AFTER the
-            // stdout write, and only over a real
-            // terminal (see copy_command_to_clipboard).
-            copy_command_to_clipboard(prompt, &text);
-            0
-        }
+        Ok(answer) => emit_command(&answer, prompt),
         Err(code) => code,
     }
+}
+
+/// The `-c` run's last step: the committed reply,
+/// cleaned, becomes the printed command — or the
+/// run fails. A reply that cleans down to NOTHING
+/// (empty, whitespace only, fence only, or think
+/// blocks only) is a named generation failure
+/// (follow-up 4, aichat's rule via Hana's
+/// reference): the note names it, the exit code is
+/// 1, stdout stays empty and no clipboard copy is
+/// attempted — where the pre-follow-up code
+/// printed a bare newline, copied the empty string
+/// and exited 0 as if a command had been
+/// generated. A real command prints to stdout,
+/// then copies over a real terminal (see
+/// copy_command_to_clipboard), and exits 0.
+fn emit_command(answer: &str, prompt: &mut dyn Prompt) -> i32 {
+    let text = clean_command_output(answer);
+    if text.is_empty() {
+        prompt.note("gev: the model returned no command");
+        return 1;
+    }
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = lock.write_all(text.as_bytes());
+    let _ = lock.write_all(b"\n");
+    let _ = lock.flush();
+    drop(lock);
+    // The clipboard copy rides AFTER the stdout
+    // write, and only over a real terminal (see
+    // copy_command_to_clipboard).
+    copy_command_to_clipboard(prompt, &text);
+    0
 }
 
 /// The command form's dispatch boundary: the
@@ -5769,6 +5913,112 @@ mod tests {
         assert_eq!(
             clean_command_output("echo `date`"),
             "echo `date`"
+        );
+    }
+
+    #[test]
+    fn command_output_cleaning_strips_think_blocks() {
+        // Follow-up 4 (aichat's cleaner, via Hana's
+        // reference; Jojo's adoption): reasoning the
+        // model leaked into the reply as a think
+        // block is not part of the command. The
+        // pinned order is think-strip → trim →
+        // fence-strip → trim.
+        // A paired block before the command goes
+        // whole; the command survives.
+        assert_eq!(
+            clean_command_output("<think>The user wants recent commits.</think>\ngit status"),
+            "git status"
+        );
+        // Multiline blocks, the `<thinking>`
+        // spelling, and case-insensitivity.
+        assert_eq!(
+            clean_command_output("<thinking>\nfirst line\nsecond line\n</thinking>\nls -la"),
+            "ls -la"
+        );
+        assert_eq!(
+            clean_command_output("<THINK>loud reasoning</THINK>  git status"),
+            "git status"
+        );
+        // A fence INSIDE the block goes with it —
+        // it is never mistaken for the command's
+        // own fence.
+        assert_eq!(
+            clean_command_output("<think>maybe:\n```\nfoo\n```\n</think>\ngit status"),
+            "git status"
+        );
+        // The block goes first, so a fenced command
+        // after it still loses its fence to the
+        // fence step.
+        assert_eq!(
+            clean_command_output("<think>plan</think>\n```bash\ngit status\n```"),
+            "git status"
+        );
+        // An unclosed tag takes the rest of the
+        // reply: text before it survives, and a
+        // reply that opens a block and never
+        // leaves it cleans to nothing.
+        assert_eq!(
+            clean_command_output("git status\n<think>trailing reasoning"),
+            "git status"
+        );
+        assert_eq!(clean_command_output("<think>reasoning that never ends"), "");
+        // Replies with no command in them clean to
+        // empty — the caller fails those as a
+        // no-command generation (the seam pin
+        // below), never prints or copies them.
+        assert_eq!(clean_command_output("<think>only reasoning</think>"), "");
+        assert_eq!(clean_command_output(""), "");
+        assert_eq!(clean_command_output("  \n\t "), "");
+        assert_eq!(clean_command_output("```\n```"), "");
+        // A tag name that merely starts alike is
+        // not a think tag, and a stray close tag
+        // opens nothing.
+        assert_eq!(
+            clean_command_output("echo <thinkingfoo>"),
+            "echo <thinkingfoo>"
+        );
+        assert_eq!(clean_command_output("echo </think>"), "echo </think>");
+    }
+
+    #[test]
+    fn command_with_no_command_fails_without_touching_the_clipboard() {
+        // Follow-up 4's failure pin, over the
+        // scripted seam on a terminal: a think-only
+        // reply (and, the same shape, a
+        // whitespace-only one) fails as a named
+        // generation failure — exit 1, the
+        // no-command note, and NO clipboard attempt
+        // of either kind (no copy recorded, no copy
+        // note). Stdout is empty by construction:
+        // emit_command returns before the write.
+        let mut prompt = ScriptedPrompt::new().with_terminal();
+        let code = emit_command("<think>only reasoning, no command</think>", &mut prompt);
+        assert_eq!(code, 1);
+        assert!(
+            prompt.copies.is_empty(),
+            "no clipboard attempt for a failed generation: {:?}",
+            prompt.copies
+        );
+        assert!(
+            prompt.notes_text().contains("gev: the model returned no command"),
+            "the failure is named: {}",
+            prompt.notes_text()
+        );
+        assert!(
+            !prompt.notes_text().contains("copied to clipboard")
+                && !prompt.notes_text().contains("could not copy"),
+            "no copy note of either kind: {}",
+            prompt.notes_text()
+        );
+        let mut prompt = ScriptedPrompt::new().with_terminal();
+        let code = emit_command("  \n ", &mut prompt);
+        assert_eq!(code, 1);
+        assert!(prompt.copies.is_empty());
+        assert!(
+            prompt.notes_text().contains("gev: the model returned no command"),
+            "the failure is named: {}",
+            prompt.notes_text()
         );
     }
 
