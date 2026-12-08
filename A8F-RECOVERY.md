@@ -293,4 +293,208 @@ forbidden set.
 
 ---
 
-(Implementation record follows as the checkpoint lands.)
+## IMPLEMENTATION RECORD (landed 2026-12-08)
+
+All in `cli/src/main.rs` plus the new binary suite
+`cli/tests/cli_pipes.rs`. No other package changed;
+no golden moved.
+
+### Grammar as built
+
+Leading ask flags in any order — `--log`, `--file
+<path>`, `--provider <name>`, `--model <id>` (last
+value wins; a missing value or a value starting with
+`--` is a usage error, exit 2) — then the question:
+the first non-flag token starts it and the remaining
+tokens join it. An unknown leading `--` token is a
+usage error; a `--` token at/after the question start
+is a usage error (no delimiter mechanism exists). The
+path-like typo guard applies to the question tokens in
+every ask form. HELP gained the three flag lines (the
+terse-help pin's line bound was re-based 12 → 15 and
+says so).
+
+### Stdin
+
+Read exactly once, in `main` only
+(`collect_piped_stdin`): skipped when stdin is a TTY
+or the route is a verb route (open/new/model/config,
+sole --help/-h/--version — delegation inherits the
+terminal untouched). `run`/`run_with_stdin` receive
+the pipe as data, so in-process tests never touch
+stdin. In the ask route: whitespace-only pipe = no
+input; `--file` + a content-bearing pipe = usage
+error, exit 2 (refusal, not precedence — the two
+document sources are ambiguous together); no question
+tokens + pipe content = the pipe IS the question;
+question tokens + pipe content = the pipe is the
+document context; neither = HELP on stderr, exit 2.
+
+### The document turn
+
+`Turn { question, target, doc }`; the first message
+is computed at send time from the resolved config's
+context policy (C9). `SnapshotDoc` holds the
+snapshot's normalized lines (rrg's rule: BOM strip,
+CRLF/CR → LF), the rrg section tree, and the flat
+`SectionEntry` list; it implements gev-ai's
+`HostDocument` — lines from the snapshot, sections
+from the entries, find as per-line occurrence counts
+over the snapshot's lines. `rrg line`/`rrg find` are
+never invoked (C5). Logging is unchanged: with
+`--log`, document turns log exactly as editor
+document turns do (the engine's own request-payload
+records carry the document); without `--log` no
+logger exists and no log file is created — pinned
+for a document ask.
+
+### The snapshot and rrg (C4/C7 as built)
+
+`build_file_document`: ONE `fs::read` (a read failure
+is a named failure, exit 1, before any resolution);
+NUL bytes or invalid UTF-8 = named "not a text file"
+failure, exit 1. A non-source extension is a plain
+document from the start (no invocation, no note,
+C6). A source file: locate rrg (the generalized
+companion helper, sibling then PATH) → write the
+captured bytes to the snapshot temp file
+(`gev-snapshot-<pid>-<nanos>.<ext>` in the system
+temp dir, drop-guard deletion) → `rrg --json -d 32
+<temp>` → parse (first non-empty stdout line; every
+C3 field required). The outline is used iff the
+reported hash AND total_lines equal the snapshot's.
+The three failure classes degrade with the three
+contract notes, word for word. The live path is
+never read again; there is no retry and no
+changing-file refusal — nothing re-reads the file,
+so there is nothing to refuse.
+
+### Invocation-local selection
+
+`Selection { provider, model }` rides the existing
+resolution: no provider → `resolve_for_use` (plus an
+optional model replacement); a named provider must
+be listed, blocked, or auth-rejected in the merged
+view — otherwise the named error `no provider named
+'<name>' is configured — see \`gev model list\`.
+Nothing was sent.`, exit 1 — and then resolves
+through `merged.resolve` with the model override (or
+the provider's own model), so blocked/rejected names
+land on the blocked stand-in and `prepare` refuses
+them in the established classes. An active selection
+with an empty resolved model refuses with the
+NoModel wording instead of running `ensure_model`
+(an override ask writes NO state). The A8d freshness
+gate re-resolves with the SAME selection before
+dispatch, so an override is freshness-checked like
+any selection, and a vanished override target
+refuses by name. State bytes after an override ask
+are pinned unchanged by the binary tests, as is the
+follow-up plain ask using the standing selection.
+
+### Jojo's acceptance bars (2026-12-08) — each addressed
+
+1. **Context policies preserved.** Document turns
+   assemble through gev-ai's shared builders under
+   `context_policy` (C9): View = folded view only,
+   Folded = view + reference-only target, Full =
+   outline + the document-as-target's source. No
+   whole-file-always policy exists. Pinned: the
+   View first request contains the top-level header
+   and NO section body (snapshot test); Folded
+   contains "reference only: no source is attached"
+   and no body (policy test); Full contains the
+   nested outline and the source (policy test); a
+   unit pin fixes the folded view's exact shape.
+2. **Same bytes, not just same hash.** rrg is
+   invoked on the snapshot temp file holding the
+   captured bytes (C4); NEED serves the in-memory
+   capture. The mutating-fake-rrg test proves both
+   consumers: the fake rewrites the live file
+   BEFORE reading its argument, yet the outline in
+   request 1 and the NEED fetch in request 2 both
+   serve the original bytes; the recorded argv is
+   the temp path (never the live path), the
+   recorded hash is the original bytes' hash, and
+   the temp file is gone afterwards.
+3. **Piped documents are context, not
+   instructions.** Document content reaches the
+   model only inside the C9 framing (`File:` /
+   `View:` / `Outline:` / fenced target), exactly
+   as editor turns frame it; gev itself never acts
+   on document content — it is data to the message
+   builder and the fetch server, nothing else.
+4. **Stateless contract across all new modes.**
+   ai.toml + state.toml bytes are asserted
+   unchanged after a stdin-question ask, a
+   stdin-context ask, a --file ask, and an override
+   ask; a document ask with a configured log dir
+   and no `--log` creates no log directory.
+5. **Overrides never persist, never fall back.**
+   State-bytes pin (bar 4) plus: unknown name →
+   named refusal, zero requests; blocked name →
+   block refusal, zero requests, and the standing
+   provider is NOT substituted (asserted at the
+   stub: no request at all).
+6. **Three distinct rrg failure classes.** C7 as
+   built: not-found / execution-failure / malformed
+   notes, each its own fake-companion test, each
+   asserting the other classes' wording is absent.
+   All degrade (rrg is optional; the document is in
+   hand) — distinctly, never silently.
+7. **Dependency boundary preserved.** gev-cli's
+   closure gains nothing (the snapshot/rrg code is
+   std-only; serde_json was already a dependency).
+   The CI boundary step is the proof — see the CI
+   line below.
+8. **Piped content is never an auth/confirmation
+   response.** Every prompt sits behind
+   `interactive()` (stdin AND stderr terminals);
+   a piped invocation that would prompt refuses.
+   Pinned: absent credential + a pipe carrying a
+   key-shaped secret → credential-absent refusal,
+   zero requests, and no file under the config home
+   contains the piped secret afterwards.
+9. **Stdout/stderr discipline.** Every binary test
+   asserts stdout is exactly the answer (or empty);
+   all notes, refusals and progress go to stderr.
+
+### Counts and size
+
+- gev-cli: **112** (unit 70, cli_ask 10,
+  cli_delegate 8, cli_model 4, cli_pipes 17,
+  cli_setup 3) — baseline 86, +26 (unit +9,
+  cli_pipes +17).
+- Unchanged: rrg 259, gev-editor 551, gev-ai 306.
+- **Grand total 1228 Linux; expected Windows 1225**
+  (the standing −3 delta lives in gev-ai's lib).
+- gev release: **9,398,240 B** (baseline at
+  `cea8dad`: 9,330,680 B; +67,560 B for A8f).
+  gev-editor untouched.
+- Goldens: untouched (the only modified file is
+  `cli/src/main.rs`; `cli/tests/cli_pipes.rs` is
+  new).
+- CI: (recorded at staging below.)
+
+### Jojo's manual subset
+
+From a Full install (gev + gev-editor + rrg built
+into `target/release`):
+
+1. Pipe a file in: `cat src/main.rs | gev "what
+   does this file do"` — and `echo "what is a
+   fold?" | gev` for the pipe-as-question form.
+2. `--file` a source file and ask about a
+   function: `gev --file src/main.rs "what does
+   run_turn do"` — with rrg beside gev, the answer
+   comes from the outline + NEED fetches; watch
+   stderr for the asking line only.
+3. rrg renamed away: rename `rrg.exe`, repeat (2) —
+   the ask still answers, with the one-line
+   not-found note on stderr.
+4. A `--provider` one-off: `gev --provider <other>
+   --model <id> "hello"` — then `gev model` shows
+   the standing selection unchanged.
+
+**STOP — A8f awaits Jojo's review and Windows
+verification. A8g does not begin.**
