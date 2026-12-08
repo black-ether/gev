@@ -4596,6 +4596,356 @@ fn a6d_fix_rejected_state_pick_blocks_the_send_and_a_switch_lifts_it() {
     assert_eq!(ai_answers(&m), vec!["Chosen answer.".to_string()]);
 }
 
+/// A7f.2 W1 fixture: a temp HOME whose ai.toml
+/// holds the given text; the state file starts as
+/// `attach_text`; the model attaches state from
+/// that file (its process-start slice). Returns
+/// the home, the model (NOT yet opened), and the
+/// state path — the test then rewrites the state
+/// file (and ai.toml, via the home) as "process B"
+/// before opening the panel.
+fn a7f2_panel(
+    tag: &str,
+    ai_toml: &str,
+    attach_text: &str,
+) -> (ConfigHome, Model, std::path::PathBuf) {
+    let home = ConfigHome::new(tag);
+    home.write_ai_toml(ai_toml);
+    let state_path = home.config_dir().join("state.toml");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    std::fs::write(&state_path, attach_text).unwrap();
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(state_path.clone()),
+        crate::state::load_from_path(&state_path),
+        false,
+    );
+    (home, m, state_path)
+}
+
+const A7F2_ALPHA_TOML: &str = "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n";
+const A7F2_TWIN_STATE_ENTRY: &str = "\n[[ai_providers]]\nname = \"Twin\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"twin/m\"\n";
+const A7F2_TWIN_BLOCK: &str = "\n[[ai_blocked]]\nname = \"Twin\"\nreason = \"provider \\\"Twin\\\" was removed\"\n";
+
+/// A7f.2, W1 shape (a): the selected provider was
+/// STATE-defined; process B removes it (definition
+/// deleted, block recorded) after this process
+/// attached. At re-open the reconcile adopts B's
+/// state: Twin is not resurrected in the provider
+/// list, resolution returns the blocked stand-in,
+/// and a later flush writes none of it back.
+#[test]
+fn a7f2_reopen_adopts_a_state_defined_providers_removal_and_block() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, state_path) = a7f2_panel(
+        "a7f2-w1-state",
+        A7F2_ALPHA_TOML,
+        &format!("ai_provider = \"Twin\"\n{A7F2_TWIN_STATE_ENTRY}"),
+    );
+    assert_eq!(m.state_ai.providers.len(), 1, "attach-time slice holds Twin");
+    // Process B removes Twin: definition deleted,
+    // block recorded; the pick still names it.
+    std::fs::write(
+        &state_path,
+        format!("ai_provider = \"Twin\"\n{A7F2_TWIN_BLOCK}"),
+    )
+    .unwrap();
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    assert!(
+        !m.ai.providers.iter().any(|p| p.name == "Twin"),
+        "the removed provider is not resurrected in the list: {:?}",
+        m.ai.providers.iter().map(|p| &p.name).collect::<Vec<_>>()
+    );
+    assert!(
+        m.state_ai.providers.is_empty(),
+        "the working slice adopted the removal"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Twin");
+    assert!(
+        cfg.selection_block.is_some(),
+        "resolution is the blocked stand-in, not the removed provider"
+    );
+    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
+    // Nothing is written back: the exit flush
+    // derives no providers op from the adopted
+    // slice, so B's file stands byte-for-byte in
+    // the respects that matter.
+    m.flush_state_on_exit();
+    let text = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        !text.contains("[[ai_providers]]"),
+        "the removal was not written back:\n{text}"
+    );
+    assert!(text.contains("[[ai_blocked]]"), "the block stands:\n{text}");
+}
+
+/// A7f.2, W1 shape (b): the selected provider was
+/// FILE-defined with a state twin; process B
+/// removes the file definition and records the
+/// block (the state definition stands — the
+/// NameVacated shape). This process's stale slice
+/// holds the twin with NO block, so without the
+/// reconcile the twin would resolve unblocked —
+/// the promoted-twin scenario. At re-open the
+/// adopted block makes resolution the stand-in.
+#[test]
+fn a7f2_reopen_adopts_the_block_on_a_promoted_twin() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let twin_toml = format!(
+        "{A7F2_ALPHA_TOML}\n[[providers]]\nname = \"Twin\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"twin/m\"\n"
+    );
+    let (home, mut m, state_path) = a7f2_panel(
+        "a7f2-w1-twin",
+        &twin_toml,
+        &format!("ai_provider = \"Twin\"\n{A7F2_TWIN_STATE_ENTRY}"),
+    );
+    assert!(
+        m.state_ai.blocked.is_empty(),
+        "the attach-time slice has no block — that is the window"
+    );
+    // Process B removes Twin's file definition and
+    // records the block in state; the state twin
+    // definition stands.
+    home.write_ai_toml(A7F2_ALPHA_TOML);
+    std::fs::write(
+        &state_path,
+        format!("ai_provider = \"Twin\"\n{A7F2_TWIN_STATE_ENTRY}{A7F2_TWIN_BLOCK}"),
+    )
+    .unwrap();
+    m.open_ai_panel();
+    assert!(
+        m.ai.providers.iter().any(|p| p.name == "Twin"),
+        "the state twin still stands in the list"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Twin");
+    assert!(
+        cfg.selection_block.is_some(),
+        "the twin resolves BLOCKED under the adopted block, not unblocked"
+    );
+    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
+    assert_eq!(m.state_ai.blocked.len(), 1, "the block was adopted");
+}
+
+/// A7f.2 intent preservation: A's unlanded pick
+/// and model override (authored in memory, never
+/// flushed) survive the open-time reload, win
+/// their fields against B's on-disk values, and
+/// land afterwards through the ordinary flush —
+/// while B's own landed change (a new fallback
+/// provider) is adopted and never clobbered.
+#[test]
+fn a7f2_reopen_preserves_unlanded_intent_and_adopts_foreign_changes() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let alpha_beta_toml = format!(
+        "{A7F2_ALPHA_TOML}\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n"
+    );
+    let (_home, mut m, state_path) = a7f2_panel(
+        "a7f2-intent",
+        &alpha_beta_toml,
+        "ai_provider = \"Alpha\"\n",
+    );
+    // A's unlanded intent: a pick and a model
+    // override, authored in memory only.
+    m.state_ai.provider = Some("Beta".to_string());
+    m.state_ai.set_model("Beta", "beta/model-x");
+    // B lands its own change: a fallback provider
+    // in state; its on-disk pick stays Alpha.
+    std::fs::write(
+        &state_path,
+        "ai_provider = \"Alpha\"\n\n[[ai_providers]]\nname = \"Gamma\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"g/1\"\n",
+    )
+    .unwrap();
+    m.open_ai_panel();
+    // Intent re-applied over the adopted slice;
+    // B's provider adopted alongside.
+    assert_eq!(
+        m.state_ai.provider.as_deref(),
+        Some("Beta"),
+        "the unlanded pick wins its field"
+    );
+    assert_eq!(m.state_ai.model_for("Beta"), Some("beta/model-x"));
+    assert!(
+        m.state_ai.providers.iter().any(|p| p.name == "Gamma"),
+        "B's fallback provider was adopted"
+    );
+    // Resolution consumed the reconciled slice.
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Beta");
+    assert_eq!(cfg.model, "beta/model-x");
+    // The intent lands through the ordinary
+    // machinery, against the adopted basis, and
+    // B's provider is not clobbered by the landing.
+    m.flush_state_on_exit();
+    let text = std::fs::read_to_string(&state_path).unwrap();
+    assert!(text.contains("ai_provider = \"Beta\""), "{text}");
+    assert!(text.contains("beta/model-x"), "{text}");
+    assert!(
+        text.contains("\"Gamma\""),
+        "B's provider survives A's landing:\n{text}"
+    );
+}
+
+/// A7f.2 safeguards S1/S2 at the reconcile: A's
+/// unlanded intent names Twin (pick + model
+/// override); B has since REMOVED Twin and
+/// recorded the block. The reconcile must not
+/// restore Twin's definition (adoption is the
+/// only source of definitions) and must not
+/// recreate Twin's model override; the re-applied
+/// pick is safe because the adopted block makes
+/// resolution the blocked stand-in — and nothing
+/// of Twin's definition or override is written
+/// back by the exit flush.
+#[test]
+fn a7f2_reopen_filters_intent_against_fresh_removals_and_blocks() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, state_path) = a7f2_panel(
+        "a7f2-filters",
+        A7F2_ALPHA_TOML,
+        &format!("ai_provider = \"Alpha\"\n{A7F2_TWIN_STATE_ENTRY}"),
+    );
+    // A's unlanded intent names Twin.
+    m.state_ai.provider = Some("Twin".to_string());
+    m.state_ai.set_model("Twin", "twin/m-x");
+    // B removes Twin (definition gone) and records
+    // the block; B's landed pick is Alpha.
+    std::fs::write(
+        &state_path,
+        format!("ai_provider = \"Alpha\"\n{A7F2_TWIN_BLOCK}"),
+    )
+    .unwrap();
+    m.open_ai_panel();
+    assert!(
+        m.state_ai.providers.is_empty(),
+        "S1: Twin's definition was not restored"
+    );
+    assert_eq!(m.state_ai.blocked.len(), 1, "the fresh block was adopted");
+    assert_eq!(
+        m.state_ai.model_for("Twin"),
+        None,
+        "S2: no model override recreated for the removed provider"
+    );
+    // The pick intent stands, but under the
+    // adopted block it resolves to the stand-in —
+    // it cannot resurrect or un-block Twin.
+    assert_eq!(m.state_ai.provider.as_deref(), Some("Twin"));
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Twin");
+    assert!(cfg.selection_block.is_some(), "the pick resolves blocked");
+    assert!(cfg.base_url.is_empty());
+    // The exit flush lands only the pick; no
+    // definition, no override, block intact.
+    m.flush_state_on_exit();
+    let text = std::fs::read_to_string(&state_path).unwrap();
+    assert!(!text.contains("[[ai_providers]]"), "no definition restored:\n{text}");
+    assert!(!text.contains("twin/m-x"), "no override recreated:\n{text}");
+    assert!(text.contains("[[ai_blocked]]"), "the block stands:\n{text}");
+}
+
+/// A7f.2 safeguard S3: the state file becomes
+/// unreadable-as-TOML between attach and open.
+/// The open fails closed: the failure is announced
+/// in the transcript, the session's config is the
+/// blocked stand-in (no stale resolution sends),
+/// and the failure is not sticky — repairing the
+/// file and re-opening resolves normally.
+#[test]
+fn a7f2_reopen_fails_closed_when_the_state_file_cannot_be_read_reliably() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, state_path) = a7f2_panel(
+        "a7f2-fail-closed",
+        A7F2_ALPHA_TOML,
+        "ai_provider = \"Alpha\"\n",
+    );
+    // B (or an accident) corrupts the state file.
+    std::fs::write(&state_path, "not [valid toml").unwrap();
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel still opens — the switcher stays reachable");
+    assert!(
+        m.ai.state_unreliable.is_some(),
+        "the failure is recorded on the panel"
+    );
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().any(|n| n.contains("could not be re-read reliably")),
+        "the failure is announced, not silent: {notices:?}"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert!(
+        cfg.selection_block.is_some(),
+        "the only config is the blocked stand-in — no stale send is possible"
+    );
+    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
+    // Not sticky: repair the file, re-open, and
+    // resolution is the real provider again.
+    std::fs::write(&state_path, "ai_provider = \"Alpha\"\n").unwrap();
+    m.open_ai_panel();
+    assert!(m.ai.state_unreliable.is_none(), "a successful read clears the failure");
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert!(cfg.selection_block.is_none(), "the real provider resolves again");
+}
+
+/// A7f.2: a state file ABSENT at open is not a
+/// reliability failure — the empty slice is the
+/// truth (the checked read's NotFound case), the
+/// open proceeds, and resolution falls back to
+/// the ai.toml provider with no failure notice.
+#[test]
+fn a7f2_reopen_treats_an_absent_state_file_as_empty_not_unreliable() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, state_path) = a7f2_panel(
+        "a7f2-absent",
+        A7F2_ALPHA_TOML,
+        "ai_provider = \"Alpha\"\n",
+    );
+    std::fs::remove_file(&state_path).unwrap();
+    m.open_ai_panel();
+    assert!(m.ai.state_unreliable.is_none(), "absence is not a failure");
+    let notices = ai_notices(&m);
+    assert!(
+        !notices.iter().any(|n| n.contains("could not be re-read")),
+        "no failure is announced: {notices:?}"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert!(cfg.selection_block.is_none());
+}
+
+/// A7f.2 no-op case: nothing changed on disk
+/// between attach and open — the reconcile adopts
+/// exactly what the panel already held, writes
+/// nothing, and the open behaves as before.
+#[test]
+fn a7f2_reopen_with_no_disk_change_is_a_no_op() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let alpha_beta_toml = format!(
+        "{A7F2_ALPHA_TOML}\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n"
+    );
+    let (_home, mut m, state_path) =
+        a7f2_panel("a7f2-noop", &alpha_beta_toml, "ai_provider = \"Beta\"\n");
+    let before = std::fs::read_to_string(&state_path).unwrap();
+    let held = m.state_ai.clone();
+    m.open_ai_panel();
+    assert_eq!(m.state_ai, held, "the held slice is unchanged");
+    assert_eq!(
+        m.state_ai_known.as_ref(),
+        Some(&held),
+        "known and working still agree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap(),
+        before,
+        "the open wrote nothing"
+    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Beta");
+    assert!(cfg.selection_block.is_none());
+}
+
 /// The A6g step-2 fixture: a temp HOME whose
 /// state file holds a fallback provider "Twin"
 /// (at `twin_url`), the pick naming it, and a

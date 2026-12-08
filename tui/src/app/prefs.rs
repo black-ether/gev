@@ -166,7 +166,7 @@ impl Model {
     /// value until a transaction names it or a
     /// reload adopts it, so the diff can only ever
     /// report changes this process authored.
-    fn state_ops(&self) -> (Vec<AiStateOp>, Vec<StateOp>, Vec<AiStateOp>) {
+    pub(super) fn state_ops(&self) -> (Vec<AiStateOp>, Vec<StateOp>, Vec<AiStateOp>) {
         let mut strict = Vec::new();
         let mut pref = Vec::new();
         let mut ai_pref = Vec::new();

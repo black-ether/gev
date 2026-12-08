@@ -165,6 +165,17 @@ pub struct AiPanel {
     /// an explicit provider selection supersedes it
     /// (see `ai_apply_provider`).
     selection_block: Option<ai::SelectionBlock>,
+    /// A7f.2 fail-closed state: the open-time
+    /// reconcile could not read the fresh AI slice
+    /// reliably, so the panel must not resolve or
+    /// send from its stale slice. While this is
+    /// `Some`, `ai_apply_provider` installs only
+    /// the blocked stand-in and the credential
+    /// prompt stays shut; the value is the
+    /// failure's wording for the transcript.
+    /// Cleared by the next successful reconcile or
+    /// state reload.
+    pub(super) state_unreliable: Option<String>,
     /// The provider/model switcher dropdown, while open.
     pub(super) dropdown: Option<AiDropdown>,
     /// The in-flight `GET /models` receiver, and the
@@ -782,6 +793,15 @@ impl Model {
     /// file and the variable instead of a broken panel.
     pub(super) fn open_ai_panel(&mut self) {
         let _ = ai::ensure_template();
+        // A7f.2: reconcile the held AI slice against
+        // the fresh state file before anything
+        // builds on it — another process's provider
+        // removal and selection block must be in
+        // force at this open (the W1 window), and an
+        // unreadable state file fails the open
+        // closed rather than resolving from stale
+        // security state.
+        self.ai_reconcile_state_at_open();
         // A fresh load on every open: an ai.toml edit
         // takes effect on the next open. Providers the
         // panel itself added that live in state join
@@ -918,8 +938,12 @@ impl Model {
         // absent gets the masked key entry
         // automatically — unless a selection block
         // is armed, in which case no listed
-        // provider's state may drive anything.
-        if selected.selection_block.is_none() {
+        // provider's state may drive anything. A
+        // failed open-time reconcile (A7f.2) shuts
+        // the prompt for the same reason: nothing
+        // provider-shaped may be driven from state
+        // whose fresh contents are unknown.
+        if selected.selection_block.is_none() && self.ai.state_unreliable.is_none() {
             let idx = self.ai.active_provider;
             self.ai_maybe_prompt_credential(idx);
         }
@@ -948,6 +972,37 @@ impl Model {
     /// model pick for the displayed provider writes
     /// no pick and so never lifts it.
     fn ai_apply_provider(&mut self) {
+        // A7f.2 fail-closed (S3): the open-time
+        // reconcile could not read the fresh state,
+        // so no resolution from the stale slice may
+        // install a sendable config — the blocked
+        // stand-in is the only config, whatever the
+        // pick does, until a successful reconcile or
+        // reload clears the failure.
+        if let Some(reason) = self.ai.state_unreliable.clone() {
+            let name = self
+                .state_ai
+                .provider
+                .clone()
+                .or_else(|| {
+                    self.ai
+                        .providers
+                        .get(self.ai.active_provider)
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_else(|| "provider".to_string());
+            let block = ai::SelectionBlock {
+                provider_name: name,
+                reason,
+            };
+            let cfg = ai::blocked_config(
+                &block,
+                &self.ai.system_extra,
+                self.ai.context_policy,
+            );
+            self.ai.session.set_config(cfg);
+            return;
+        }
         if let Some(block) = self.ai.selection_block.clone() {
             let moved_on = self.state_ai.provider.as_deref().is_some_and(|pick| {
                 pick != block.provider_name && self.ai.providers.iter().any(|p| p.name == pick)
@@ -1065,6 +1120,192 @@ impl Model {
         let fresh = gev_ai::aistate::load_from_path(&path);
         self.state_ai = fresh.clone();
         self.state_ai_known = Some(fresh);
+        // A fresh adoption supersedes an open-time
+        // reconcile failure (A7f.2): the slice this
+        // reload adopted is the truth a management
+        // operation just transacted on.
+        self.ai.state_unreliable = None;
+    }
+
+    /// A7f.2: reload-and-reconcile the AI slice at
+    /// panel open, before `ai_reresolve` builds on
+    /// it — closing the W1 re-open window (A7E §1):
+    /// the slice the panel held was loaded at state
+    /// attach and refreshed only after its own
+    /// writes, so another process's provider
+    /// removal and selection block could be missed
+    /// at a re-open, resurrecting a removed
+    /// state-defined provider or resolving its
+    /// unblocked twin.
+    ///
+    /// The reconcile, in order:
+    /// 1. Compute the outstanding ops from the
+    ///    current (known, working) pair. Since
+    ///    A7f.1's per-op fold adoption, every op
+    ///    this derivation reports is genuinely
+    ///    authored intent in this process — the
+    ///    fold-artefact source of non-intent ops
+    ///    is removed, and no other source exists:
+    ///    the working slice's fields are mutated
+    ///    only by the pick/model writes (which the
+    ///    diff reads) and by reloads (which adopt
+    ///    known and working together). This is the
+    ///    brief's S4 question in its post-A7f.1
+    ///    form, verified against the machinery.
+    /// 2. Fresh-read the slice through the checked
+    ///    read (`read_ai_slice_checked`). If it
+    ///    cannot be read reliably, fail closed
+    ///    (S3): keep the stale slice untouched,
+    ///    record the failure, announce it, and let
+    ///    `ai_apply_provider` install only the
+    ///    blocked stand-in — never resolve or send
+    ///    from stale security state.
+    /// 3. Adopt the fresh slice as both known and
+    ///    working. The panel never authors
+    ///    provider definitions or block records, so
+    ///    adopting them wholesale from the fresh
+    ///    file can restore nothing and overwrite
+    ///    nothing: the fresh removals and blocks
+    ///    arrive exactly as the other process left
+    ///    them (S1).
+    /// 4. Re-apply the outstanding preference
+    ///    intent onto the adopted working slice, so
+    ///    the diff machinery re-derives exactly
+    ///    that intent against the new known slice
+    ///    and the ordinary bounded retry / exit
+    ///    flush lands it (S5). Local intent wins
+    ///    same-field conflicts. Two filters guard
+    ///    the re-application: a model override is
+    ///    NOT recreated for a provider the fresh
+    ///    state removed or blocks (S2); and a
+    ///    derived `SetAiProviders` is never
+    ///    re-applied — definitions come only from
+    ///    the adoption in step 3 (S1). A re-applied
+    ///    *pick* of a removed provider is safe by
+    ///    construction: the adopted block is never
+    ///    touched by a preference op, so resolution
+    ///    still returns the blocked stand-in, and
+    ///    the block lift remains the management
+    ///    layer's explicit-selection rule.
+    fn ai_reconcile_state_at_open(&mut self) {
+        let Some(path) = self.state_path.clone() else {
+            return;
+        };
+        let fresh = match Self::read_ai_slice_checked(&path) {
+            Ok(fresh) => fresh,
+            Err(detail) => {
+                let reason =
+                    format!("the state file could not be re-read reliably ({detail})");
+                self.ai.state_unreliable = Some(reason.clone());
+                self.ai_notice(format!(
+                    "{reason} — sending is blocked until it can be read; \
+                     the panel is showing the last known state, which may be stale"
+                ));
+                return;
+            }
+        };
+        self.ai.state_unreliable = None;
+        // Step 1: outstanding intent, computed
+        // against the pre-adoption pair.
+        let (strict_ops, _viewer_ops, ai_pref_ops) = self.state_ops();
+        // A derived providers write would be a
+        // definition restore waiting to happen; it
+        // cannot be authored intent (the panel
+        // never authors definitions, and since
+        // A7f.1 the fold cannot manufacture one),
+        // so it is dropped by the adoption below,
+        // never re-applied (S1).
+        let _ = &strict_ops;
+        // Step 4's filter (S2), applied while the
+        // fresh slice is still in hand: what the
+        // fresh world still defines, and what it
+        // blocks. The file definitions are the same
+        // load `ai_reresolve` is about to make.
+        // The surviving intent is collected as owned
+        // values, so the adoption below can move
+        // the fresh slice freely.
+        let file_providers = ai::load_providers();
+        let mut reapply: Vec<gev_ai::aistate::AiStateOp> = Vec::new();
+        for op in &ai_pref_ops {
+            use gev_ai::aistate::AiStateOp;
+            match op {
+                AiStateOp::SetAiProvider(_) => reapply.push(op.clone()),
+                AiStateOp::SetAiModel { provider, model } => {
+                    let blocked =
+                        fresh.blocked.iter().any(|b| &b.name == provider);
+                    let defined = fresh.providers.iter().any(|p| &p.name == provider)
+                        || file_providers.provider_named(provider).is_some();
+                    if !blocked && defined {
+                        reapply.push(AiStateOp::SetAiModel {
+                            provider: provider.clone(),
+                            model: model.clone(),
+                        });
+                    }
+                }
+                // Blocks and override-drops are the
+                // management layer's writes, never
+                // this derivation's intent; the
+                // adoption already carries the fresh
+                // truth for both.
+                AiStateOp::SetAiBlocked(_)
+                | AiStateOp::RemoveAiModel { .. }
+                | AiStateOp::SetAiProviders(_) => {}
+            }
+        }
+        // Step 3: adopt fresh as known and working.
+        self.state_ai = fresh.clone();
+        self.state_ai_known = Some(fresh);
+        // Step 4: re-apply the surviving intent.
+        for op in &reapply {
+            use gev_ai::aistate::AiStateOp;
+            match op {
+                AiStateOp::SetAiProvider(pick) => {
+                    self.state_ai.provider = pick.clone();
+                }
+                AiStateOp::SetAiModel { provider, model } => {
+                    self.state_ai.set_model(provider, model);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The checked fresh read the open-time
+    /// reconcile (A7f.2, S3) is built on — the
+    /// ordinary slice loads are infallible tolerant
+    /// reads (any failure yields the empty slice),
+    /// which cannot distinguish "no state" from
+    /// "state unreadable"; this read can.
+    /// "Reliably" is defined against the existing
+    /// load taxonomy: the file is absent (the
+    /// empty slice is the truth), or it reads as
+    /// UTF-8 and parses as a TOML document (the
+    /// per-field tolerance inside a parseable
+    /// document is the established discipline, the
+    /// same one the transaction machinery's parse
+    /// applies). An I/O failure, invalid UTF-8, or
+    /// a document that does not parse at all is
+    /// unreliable: its security-relevant contents
+    /// (definitions, blocks) cannot be known.
+    fn read_ai_slice_checked(
+        path: &std::path::Path,
+    ) -> Result<gev_ai::aistate::AiSlice, String> {
+        use std::io::ErrorKind;
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                if text.trim().is_empty() {
+                    return Ok(gev_ai::aistate::AiSlice::default());
+                }
+                if toml::from_str::<toml::Value>(&text).is_err() {
+                    return Err("the file is not valid TOML".to_string());
+                }
+                Ok(gev_ai::aistate::parse_ai(&text))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                Ok(gev_ai::aistate::AiSlice::default())
+            }
+            Err(e) => Err(format!("{e}")),
+        }
     }
 
     /// Retry an outstanding provider selection
