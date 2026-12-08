@@ -4160,16 +4160,14 @@ fn attach_cli_logger(
     let key = gev_ai::client::resolve_key_live(cfg, store_ref(store)).into_key();
     logger.add_secret(key.as_deref());
     // The request asks as the builder will actually
-    // send them: the OpenRouter usage extension only
-    // goes to openrouter.ai (GROQ-USAGE-FIX), so the
-    // record names it only there.
-    let mut request_params = serde_json::json!({
+    // send them. No top-level `usage` ask exists in
+    // any request since the GROQ-USAGE-FIX gate
+    // retired, so the record names only the standard
+    // asks.
+    let request_params = serde_json::json!({
         "stream": true,
         "stream_options": { "include_usage": true },
     });
-    if gev_ai::client::usage_include_applies(&cfg.base_url) {
-        request_params["usage"] = serde_json::json!({ "include": true });
-    }
     logger.session_start(serde_json::json!({
         "gev_version": VERSION,
         "host": "gev-cli",

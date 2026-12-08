@@ -1402,17 +1402,14 @@ impl Model {
         let cfg = self.ai.session.config().cloned().unwrap_or_default();
         logger.add_secret(self.ai_key_for(&cfg).as_deref());
         // The request asks as the builder will
-        // actually send them: the OpenRouter usage
-        // extension only goes to openrouter.ai
-        // (GROQ-USAGE-FIX), so the record names it
-        // only there.
-        let mut request_params = serde_json::json!({
+        // actually send them. No top-level `usage`
+        // ask exists in any request since the
+        // GROQ-USAGE-FIX gate retired, so the record
+        // names only the standard asks.
+        let request_params = serde_json::json!({
             "stream": true,
             "stream_options": { "include_usage": true },
         });
-        if ai::usage_include_applies(&cfg.base_url) {
-            request_params["usage"] = serde_json::json!({ "include": true });
-        }
         logger.session_start(serde_json::json!({
             "gev_version": env!("CARGO_PKG_VERSION"),
             "file": {

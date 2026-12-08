@@ -42,7 +42,6 @@ pub use gev_ai::client::{
     resolve_key_outcome, resolve_key_with_store, resolve_provider_key,
     resolve_provider_key_live, resolve_provider_key_with_store, spawn_models,
     spawn_models_stored, spawn_request, spawn_request_traced, test_connection,
-    usage_include_applies,
     try_append_provider_to_config, AiConfig, AiEvent, AiProviders, AppendAttempt,
     AppendFailure, AppendOutcome, AuthMethod, AuthRejection, ChatMessage,
     ChatStep, ConnectionReport, ContextPolicy, CredentialEnvelope, CredentialError,

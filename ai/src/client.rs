@@ -3084,53 +3084,37 @@ pub enum AiEvent {
     Error(String),
 }
 
-/// Whether the request body for `base_url` carries
-/// OpenRouter's usage-accounting ask
-/// (`"usage": { "include": true }`). That field is an
-/// OpenRouter extension, not a standard OpenAI
-/// property: strict providers reject the whole
-/// request over the unknown top-level property
-/// (Groq: HTTP 400, "property 'usage' is
-/// unsupported" — Hana's repro, 2026-12-08). It is
-/// therefore sent only when the endpoint's host —
-/// parsed by the shared [`endpoint_origin`], never
-/// string-matched — is exactly `openrouter.ai`.
-/// The standard `stream_options.include_usage` ask
-/// is unrelated and goes to every provider.
-///
-/// Why not drop the field everywhere: OpenRouter's
-/// docs now say usage returns automatically, but
-/// that could not be verified on a live OpenRouter
-/// request from the build environment (no
-/// OpenRouter credential is reachable there — the
-/// local config names an env var that is unset),
-/// so the conservative gate stands until the live
-/// check is run. See the GROQ-USAGE-FIX record in
-/// A8E-RECOVERY.md.
-pub fn usage_include_applies(base_url: &str) -> bool {
-    endpoint_origin(base_url).is_some_and(|o| o.host == "openrouter.ai")
-}
-
 /// The exact request body a chat request sends, as a
 /// JSON value: the model, the messages, and gev's
-/// fixed streaming/usage asks. One builder for the
-/// wire and the research logger, so both see the same
-/// request (see `request_body_bytes`).
+/// fixed streaming ask. One builder for the wire and
+/// the research logger, so both see the same request
+/// (see `request_body_bytes`).
+///
+/// The body never carries OpenRouter's
+/// usage-accounting extension
+/// (`"usage": { "include": true }`): it is not a
+/// standard OpenAI property and strict providers
+/// reject the whole request over the unknown
+/// top-level property (Groq: HTTP 400, "property
+/// 'usage' is unsupported" — Hana's repro,
+/// 2026-12-08). OpenRouter returns usage and cost
+/// automatically without the ask — confirmed live
+/// by Jojo on Windows, 2026-12-08 — so the field
+/// is dropped for every provider. The standard
+/// `stream_options.include_usage` ask is unrelated
+/// and goes to every provider. See the GROQ-USAGE-FIX
+/// record in A8E-RECOVERY.md.
 pub fn build_request_body(cfg: &AiConfig, messages: &[ChatMessage]) -> serde_json::Value {
     let msgs: Vec<serde_json::Value> = messages
         .iter()
         .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
         .collect();
-    let mut body = serde_json::json!({
+    serde_json::json!({
         "model": cfg.model,
         "messages": msgs,
         "stream": true,
         "stream_options": { "include_usage": true },
-    });
-    if usage_include_applies(&cfg.base_url) {
-        body["usage"] = serde_json::json!({ "include": true });
-    }
-    body
+    })
 }
 
 /// The request body's exact bytes. The client sends
@@ -6635,8 +6619,12 @@ credential = "cred-c"
     // `"usage": {"include": true}` is OpenRouter's
     // extension, not a standard field; strict
     // providers (Groq) 400 the whole request over
-    // it. The body carries it only for the
-    // openrouter.ai host; the standard
+    // it. The body never carries it, for any host:
+    // Jojo's live check (Windows, 2026-12-08)
+    // confirmed OpenRouter returns usage and cost
+    // automatically without the ask, so the earlier
+    // openrouter.ai host gate was retired and the
+    // field dropped everywhere. The standard
     // stream_options ask goes everywhere.
 
     fn body_for(base_url: &str) -> serde_json::Value {
@@ -6653,9 +6641,9 @@ credential = "cred-c"
         for base_url in [
             // Hana's repro: Groq's OpenAI-compatible API.
             "https://api.groq.com/openai/v1",
-            // A lookalike host is not OpenRouter: the
-            // gate is host equality after parsing,
-            // never a prefix/substring match.
+            // A lookalike host is not OpenRouter
+            // (and gets no special treatment either
+            // way, now that the field is gone).
             "https://openrouter.ai.example.com/v1",
             // Loopback/local providers.
             "http://localhost:11434/v1",
@@ -6675,19 +6663,29 @@ credential = "cred-c"
     }
 
     #[test]
-    fn request_body_includes_usage_for_openrouter_hosts() {
+    fn request_body_omits_usage_for_openrouter_hosts_too() {
+        // The field is dropped for OpenRouter as
+        // well: Jojo's live check (Windows,
+        // 2026-12-08, nvidia/nemotron-3.5-lightning:
+        // free) showed a field-less streaming
+        // request still returns a final usage chunk
+        // carrying tokens and cost, so no host needs
+        // the ask. Host case and an explicit port
+        // are covered to show no host variant brings
+        // the field back.
         for base_url in [
             "https://openrouter.ai/api/v1",
-            // Host case and an explicit port do not
-            // change the parsed host.
             "https://OpenRouter.AI/api/v1",
             "https://openrouter.ai:443/api/v1",
         ] {
             let body = body_for(base_url);
+            assert!(
+                body.get("usage").is_none(),
+                "{base_url}: no top-level usage field: {body}"
+            );
             assert_eq!(
-                body["usage"],
-                serde_json::json!({ "include": true }),
-                "{base_url}: the OpenRouter ask is present: {body}"
+                body["stream_options"]["include_usage"], true,
+                "{base_url}: the standard usage ask still goes out"
             );
         }
     }
