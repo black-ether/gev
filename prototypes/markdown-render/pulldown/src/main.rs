@@ -1,0 +1,391 @@
+//! Prototype: hand-rolled ANSI renderer over pulldown-cmark events.
+//! Covers what LLM answers actually contain: headings, paragraphs,
+//! lists (ordered/unordered/task), tables, code fences, quotes, rules,
+//! and inline bold/italic/strike/code/links. No syntax highlighting
+//! inside code blocks (that is the Full/syntect tier, not Lite).
+
+use std::io::{self, Read};
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+const WIDTH: usize = 88;
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const ITALIC: &str = "\x1b[3m";
+const STRIKE: &str = "\x1b[9m";
+const DIM: &str = "\x1b[2m";
+const GREEN: &str = "\x1b[38;5;42m";
+const CYAN: &str = "\x1b[38;5;81m";
+const CODE_BG: &str = "\x1b[48;5;236m\x1b[38;5;223m";
+const LINK: &str = "\x1b[4m\x1b[38;5;81m";
+
+fn visible_len(s: &str) -> usize {
+    let mut n = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if c.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC sequence, terminated by BEL or ST.
+                    let mut prev = '\0';
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                            break;
+                        }
+                        prev = c;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Word-wrap a styled string; ANSI codes ride along with their words.
+fn wrap(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut prefix = first_prefix.to_string();
+    let mut line = String::new();
+    let mut line_w = visible_len(&prefix);
+    for word in text.split_whitespace() {
+        let w = visible_len(word);
+        if line_w + w > WIDTH && !line.is_empty() {
+            lines.push(format!("{prefix}{line}"));
+            prefix = cont_prefix.to_string();
+            line = String::new();
+            line_w = visible_len(&prefix);
+        }
+        if !line.is_empty() {
+            line.push(' ');
+            line_w += 1;
+        }
+        line.push_str(word);
+        line_w += w;
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(format!("{prefix}{line}"));
+    }
+    lines
+}
+
+struct Renderer {
+    out: Vec<String>,
+    inline: String,
+    styles: Vec<&'static str>,
+    heading: Option<HeadingLevel>,
+    lists: Vec<Option<u64>>, // Some(next) = ordered
+    item_prefix: Option<String>,
+    quote_depth: usize,
+    code: Option<(String, String)>, // (language, body)
+    table: Option<Vec<Vec<String>>>,
+    row: Vec<String>,
+    in_cell: bool,
+}
+
+impl Renderer {
+    fn new() -> Self {
+        Renderer {
+            out: Vec::new(),
+            inline: String::new(),
+            styles: Vec::new(),
+            heading: None,
+            lists: Vec::new(),
+            item_prefix: None,
+            quote_depth: 0,
+            code: None,
+            table: None,
+            row: Vec::new(),
+            in_cell: false,
+        }
+    }
+
+    fn restyle(&mut self) {
+        self.inline.push_str(RESET);
+        for s in &self.styles {
+            self.inline.push_str(s);
+        }
+    }
+
+    fn quote_prefix(&self) -> String {
+        if self.quote_depth == 0 {
+            String::new()
+        } else {
+            format!("{DIM}▐{RESET} ").repeat(self.quote_depth)
+        }
+    }
+
+    fn flush_paragraph(&mut self) {
+        let text = std::mem::take(&mut self.inline);
+        if text.trim().is_empty() {
+            return;
+        }
+        let quote = self.quote_prefix();
+        let (first, cont) = match self.item_prefix.take() {
+            Some(p) => {
+                let cont = format!("{quote}{}", " ".repeat(visible_len(&p)));
+                (format!("{quote}{p}"), cont)
+            }
+            None => {
+                let indent = "  ".repeat(self.lists.len());
+                (format!("{quote}{indent}"), format!("{quote}{indent}"))
+            }
+        };
+        let in_list = !self.lists.is_empty();
+        self.out.extend(wrap(text.trim(), &first, &cont));
+        if !in_list {
+            self.out.push(String::new());
+        }
+    }
+
+    fn flush_heading(&mut self, level: HeadingLevel) {
+        let text = std::mem::take(&mut self.inline);
+        let color = if level == HeadingLevel::H1 { GREEN } else { CYAN };
+        self.out
+            .push(format!("{BOLD}{color}{}{RESET}", text.trim()));
+        if level == HeadingLevel::H1 {
+            self.out.push(format!(
+                "{DIM}{}{RESET}",
+                "─".repeat(visible_len(text.trim()).min(WIDTH))
+            ));
+        }
+        self.out.push(String::new());
+    }
+
+    fn flush_code(&mut self) {
+        let (lang, body) = self.code.take().unwrap();
+        let body = body.trim_end_matches('\n');
+        if !lang.is_empty() {
+            self.out.push(format!("{DIM}  {lang}{RESET}"));
+        }
+        let w = body
+            .lines()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(WIDTH - 4);
+        for line in body.lines() {
+            let pad = w.saturating_sub(line.chars().count());
+            self.out
+                .push(format!("  {CODE_BG} {line}{} {RESET}", " ".repeat(pad)));
+        }
+        self.out.push(String::new());
+    }
+
+    fn flush_table(&mut self) {
+        let rows = self.table.take().unwrap();
+        if rows.is_empty() {
+            return;
+        }
+        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        let mut widths = vec![0usize; cols];
+        for row in &rows {
+            for (i, cell) in row.iter().enumerate() {
+                widths[i] = widths[i].max(visible_len(cell));
+            }
+        }
+        let border = |l: &str, m: &str, r: &str| {
+            let mut s = format!("{DIM}{l}");
+            for (i, w) in widths.iter().enumerate() {
+                s.push_str(&"─".repeat(w + 2));
+                s.push_str(if i + 1 == cols { r } else { m });
+            }
+            s.push_str(RESET);
+            s
+        };
+        self.out.push(border("┌", "┬", "┐"));
+        for (ri, row) in rows.iter().enumerate() {
+            let mut s = format!("{DIM}│{RESET}");
+            for i in 0..cols {
+                let cell = row.get(i).map(String::as_str).unwrap_or("");
+                let pad = widths[i] - visible_len(cell);
+                if ri == 0 {
+                    s.push_str(&format!(" {BOLD}{cell}{RESET}{} {DIM}│{RESET}", " ".repeat(pad)));
+                } else {
+                    s.push_str(&format!(" {cell}{} {DIM}│{RESET}", " ".repeat(pad)));
+                }
+            }
+            self.out.push(s);
+            if ri == 0 {
+                self.out.push(border("├", "┼", "┤"));
+            }
+        }
+        self.out.push(border("└", "┴", "┘"));
+        self.out.push(String::new());
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => {}
+                Tag::Heading { level, .. } => self.heading = Some(level),
+                Tag::BlockQuote(_) => self.quote_depth += 1,
+                Tag::CodeBlock(kind) => {
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => {
+                            info.split_whitespace().next().unwrap_or("").to_string()
+                        }
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    self.code = Some((lang, String::new()));
+                }
+                Tag::List(start) => {
+                    // Tight parent item text sits in `inline` unflushed
+                    // when a nested list begins.
+                    if !self.inline.trim().is_empty() {
+                        self.flush_paragraph();
+                    }
+                    self.lists.push(start);
+                }
+                Tag::Item => {
+                    let indent = "  ".repeat(self.lists.len() - 1);
+                    let marker = match self.lists.last_mut() {
+                        Some(Some(n)) => {
+                            let m = format!("{n}. ");
+                            *n += 1;
+                            m
+                        }
+                        _ => format!("{GREEN}•{RESET} "),
+                    };
+                    self.item_prefix = Some(format!("{indent}{marker}"));
+                }
+                Tag::Table(_) => self.table = Some(Vec::new()),
+                Tag::TableHead | Tag::TableRow => self.row = Vec::new(),
+                Tag::TableCell => {
+                    self.in_cell = true;
+                    self.inline.clear();
+                }
+                Tag::Emphasis => {
+                    self.styles.push(ITALIC);
+                    self.inline.push_str(ITALIC);
+                }
+                Tag::Strong => {
+                    self.styles.push(BOLD);
+                    self.inline.push_str(BOLD);
+                }
+                Tag::Strikethrough => {
+                    self.styles.push(STRIKE);
+                    self.inline.push_str(STRIKE);
+                }
+                Tag::Link { dest_url, .. } => {
+                    self.inline
+                        .push_str(&format!("\x1b]8;;{dest_url}\x07{LINK}"));
+                }
+                Tag::Image { dest_url, .. } => {
+                    self.inline.push_str(&format!("{DIM}[image: {dest_url}]{RESET}"));
+                }
+                _ => {}
+            },
+            Event::End(tag) => match tag {
+                TagEnd::Paragraph => {
+                    if self.heading.is_none() {
+                        self.flush_paragraph();
+                    }
+                }
+                TagEnd::Heading(level) => {
+                    self.heading = None;
+                    self.flush_heading(level);
+                }
+                TagEnd::BlockQuote(_) => {
+                    self.quote_depth = self.quote_depth.saturating_sub(1);
+                }
+                TagEnd::CodeBlock => self.flush_code(),
+                TagEnd::List(_) => {
+                    self.lists.pop();
+                    if self.lists.is_empty() {
+                        self.out.push(String::new());
+                    }
+                }
+                TagEnd::Item => {
+                    // Tight list items may not wrap content in Paragraph.
+                    if !self.inline.trim().is_empty() {
+                        self.flush_paragraph();
+                    }
+                    self.item_prefix = None;
+                }
+                TagEnd::Table => self.flush_table(),
+                TagEnd::TableHead | TagEnd::TableRow => {
+                    let row = std::mem::take(&mut self.row);
+                    if let Some(t) = &mut self.table {
+                        t.push(row);
+                    }
+                }
+                TagEnd::TableCell => {
+                    self.in_cell = false;
+                    let cell = std::mem::take(&mut self.inline);
+                    self.row.push(cell.trim().to_string());
+                }
+                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
+                    self.styles.pop();
+                    self.restyle();
+                }
+                TagEnd::Link => {
+                    self.inline.push_str("\x1b]8;;\x07");
+                    self.restyle();
+                }
+                _ => {}
+            },
+            Event::Text(text) => {
+                if let Some((_, body)) = &mut self.code {
+                    body.push_str(&text);
+                } else {
+                    self.inline.push_str(&text);
+                }
+            }
+            Event::Code(text) => {
+                self.inline.push_str(&format!("{CODE_BG} {text} {RESET}"));
+                for s in &self.styles {
+                    self.inline.push_str(s);
+                }
+            }
+            Event::SoftBreak => self.inline.push(' '),
+            Event::HardBreak => self.inline.push('\n'),
+            Event::Rule => {
+                self.out
+                    .push(format!("{DIM}{}{RESET}", "─".repeat(WIDTH)));
+                self.out.push(String::new());
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some(p) = &mut self.item_prefix {
+                    let mark = if checked { "☑" } else { "☐" };
+                    *p = p.replace('•', mark);
+                }
+            }
+            Event::FootnoteReference(name) => {
+                self.inline.push_str(&format!("{DIM}[^{name}]{RESET}"));
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                if self.code.is_none() && !self.in_cell {
+                    self.inline.push_str(&format!("{DIM}{}{RESET}", html.trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input).unwrap();
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES;
+    let mut renderer = Renderer::new();
+    for event in Parser::new_ext(&input, options) {
+        renderer.event(event);
+    }
+    while renderer.out.last().is_some_and(|l| l.is_empty()) {
+        renderer.out.pop();
+    }
+    println!("{}", renderer.out.join("\n"));
+}

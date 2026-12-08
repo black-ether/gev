@@ -1,0 +1,13 @@
+[package]
+name = "md-pulldown"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+
+[profile.release]
+opt-level = 2
+debug = false

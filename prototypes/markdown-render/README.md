@@ -1,0 +1,63 @@
+# Markdown rendering prototype (scratch)
+
+Question: what does it cost, in binary size, to render gev's AI answers
+as styled terminal markdown instead of raw text?
+
+Two routes were prototyped on 2026-12-08 (Linux x86-64, rustc 1.100.0,
+release `opt-level = 2`, matching the repo profile). Sizes are for a
+standalone stdin→stdout binary per variant; the baseline is the same
+shell with no dependencies, so the delta is the rendering cost.
+
+| Variant | Unstripped | Stripped | Delta (stripped) |
+|---|---:|---:|---:|
+| baseline (no deps) | 453,776 B | 343,728 B | — |
+| pulldown-cmark 0.13.6 + own ANSI renderer | 1,269,912 B | 769,568 B | **+425,840 B** |
+| mdcat renderer, trimmed | 27,073,504 B | 21,254,864 B | +20,911,136 B |
+
+## Verdict
+
+**mdcat is out** (Jo, 2026-12-08: too big). The trimmed build is
+`pulldown-cmark-mdcat` 2.20.2 with default features off (no
+svg/image-processing/sixel) and an empty syntect `SyntaxSet`, i.e. no
+code highlighting — the same scope as the hand-rolled prototype. It is
+still 21 MB stripped because Mermaid rendering, LaTeX math with
+embedded fonts, emoji substitution, frontmatter parsing
+(YAML/TOML/JSON) and syntect are non-optional dependencies. Its
+`Cargo.lock` held 437 packages against pulldown's 5. The
+default-features build was not finished once the trimmed number landed;
+it can only be larger. The mdcat prototype code was deleted; this note
+is the record.
+
+**pulldown-cmark + own renderer is the route.** ~0.43 MB over the
+floor, 3 transitive crates (memchr, bitflags, unicase), full control
+of the skin, and plain text passes through
+unchanged (`Yes, use the second one.` and `ls | grep foo` render
+verbatim — the parser finds no structure, so nothing is decorated).
+
+## What's here
+
+- `pulldown/` — the renderer. Headings, paragraphs with width-88
+  wrapping, ordered/unordered/task lists (nested), boxed tables, code
+  fences (background + language label, no syntax highlighting), quote
+  bar, horizontal rule, inline bold/italic/strikethrough/code, OSC 8
+  links, footnote references.
+- `baseline/` — no-dependency shell for the size floor.
+- `sample.md` — one representative LLM answer; both variants render it.
+- `measure.sh` — rebuild and re-measure.
+
+Run it: `cargo build --release` in `pulldown/`, then
+`../../target/release/md-pulldown < ../sample.md` (the repo's
+`.cargo/config.toml` puts binaries in the shared repo-root `target/`).
+
+## Not yet done (production decisions, not prototype gaps)
+
+- The auto-render gate: raw when stdout is not a TTY / `NO_COLOR` /
+  `--raw`; per-block classification so short or plain answers stay
+  verbatim; a lone short fenced block shown without the language label
+  and box. The prototype always renders what it is given.
+- Streaming: buffer to block boundaries, hold tables and unclosed
+  fences until complete.
+- Syntax highlighting inside code blocks (Full tier; syntect is already
+  in gev-editor). Lite keeps the plain background.
+- Width from the terminal instead of the fixed 88; light/dark skin;
+  CJK-aware visible-width counting (the prototype counts chars).
