@@ -70,6 +70,18 @@
 //! usage errors here that name their checkpoint,
 //! never silent stubs.
 //!
+//! A8e follow-up (Jojo's hands-on corrections):
+//! bare `gev model` on a real terminal opens an
+//! interactive provider picker (the verbs stay
+//! as the scriptable forms); the add flow asks
+//! name → endpoint → key → model and NEVER asks
+//! an auth type — a CLI-added provider is Stored
+//! auth, the A6g ordinary default; and the
+//! masked key entry renders one mask glyph per
+//! character with a live cursor, bracketed paste
+//! handled, so typed and pasted keys are visible
+//! as they land (the value itself never is).
+//!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
 //! deltas, no NEED protocol text); progress,
@@ -447,7 +459,8 @@ const MODEL_HELP: &str = "\
 gev model — provider and model settings
 
 USAGE:
-    gev model                   show the current provider and model
+    gev model                   open the provider picker (terminal)
+                                or show the current provider (piped)
     gev model list              list providers and their models
     gev model use <name> [model]
                                 switch to a provider (and set its model)
@@ -522,7 +535,17 @@ fn model_command(
         return 1;
     };
     match verb {
-        Verb::Status => model_status(prompt, ai_path, state_path),
+        // Bare `gev model`: the interactive picker
+        // over a real terminal (A8e follow-up);
+        // the plain status report everywhere else
+        // (pipes, scripts, tests).
+        Verb::Status => {
+            if prompt.is_terminal() && ai_path.exists() {
+                model_picker(prompt, ai_path, state_path)
+            } else {
+                model_status(prompt, ai_path, state_path)
+            }
+        }
         Verb::List => model_list(prompt, ai_path, state_path),
         Verb::Use => model_use(
             prompt,
@@ -1013,12 +1036,20 @@ fn model_key(
 /// `gev model add` — add a provider interactively.
 /// The flow is the A8b first-run custom flow's
 /// components, invoked on demand: name → endpoint
-/// → auth → (for a stored provider) the
-/// provider-driven masked key prompt → discovery
-/// and the model pick — with the definition saved
-/// through the management layer's add (which also
-/// selects the new provider, the editor's add
-/// semantics). Needs a terminal; without one it
+/// → the masked key prompt → discovery and the
+/// model pick — with the definition saved through
+/// the management layer's add (which also selects
+/// the new provider, the editor's add semantics).
+/// There is NO auth-type question (A8e follow-up,
+/// Jojo's amendment: the CLI never asks auth
+/// type): a provider added here is Stored auth —
+/// the A6g ordinary default — with a generated
+/// credential id, and the key lands through
+/// `store_key_with_consent`, inside which the
+/// gevcard policy and plaintext-consent rules
+/// apply exactly as before. Env and keyless
+/// providers remain creatable in gev-editor and
+/// via ai.toml. Needs a terminal; without one it
 /// refuses before anything is written.
 fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>) -> i32 {
     if !prompt.interactive() {
@@ -1071,40 +1102,13 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
         prompt.note("gev: a base URL is required — nothing was created.");
         return 1;
     }
-    let Some(auth_choice) = prompt.line(
-        "Auth — press Enter for a stored key, or type 'env' (key from an \
-         environment variable) or 'none' (no key): ",
-    ) else {
+    // The key is asked BEFORE anything is created
+    // (A8e follow-up): it is the flow's only
+    // credential question, and cancelling it
+    // cancels the whole add with nothing written.
+    let Some(key) = prompt.secret("API key (input hidden): ") else {
         prompt.note("gev: setup cancelled — nothing was created.");
         return 1;
-    };
-    let (auth, api_key_env) = match auth_choice.trim().to_ascii_lowercase().as_str() {
-        "" | "stored" => (gev_ai::client::AuthMethod::Stored, String::new()),
-        "env" => {
-            let Some(var) = prompt
-                .line("Environment variable name: ")
-                .map(|s| s.trim().to_string())
-            else {
-                prompt.note("gev: setup cancelled — nothing was created.");
-                return 1;
-            };
-            if var.is_empty() {
-                prompt.note(
-                    "gev: an environment variable name is required for env \
-                     auth — nothing was created.",
-                );
-                return 1;
-            }
-            (gev_ai::client::AuthMethod::Env, var)
-        }
-        "none" => (gev_ai::client::AuthMethod::None, String::new()),
-        _ => {
-            prompt.note(
-                "gev: answer 'env', 'none', or press Enter for a stored key \
-                 — nothing was created.",
-            );
-            return 1;
-        }
     };
     // The template lands first when there is no
     // configuration yet (the default provider and
@@ -1115,17 +1119,13 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
     if !ai_path.exists() {
         gev_ai::client::ensure_template_at(ai_path);
     }
-    let credential = if auth == gev_ai::client::AuthMethod::Stored {
-        gev_ai::manage::generate_credential_id(ai_path, state_path, &name)
-    } else {
-        String::new()
-    };
+    let credential = gev_ai::manage::generate_credential_id(ai_path, state_path, &name);
     let provider = gev_ai::client::Provider {
         name: name.clone(),
         base_url,
         model: String::new(),
-        api_key_env,
-        auth,
+        api_key_env: String::new(),
+        auth: gev_ai::client::AuthMethod::Stored,
         credential,
     };
     let outcome = gev_ai::manage::add_provider(ai_path, state_path, &provider);
@@ -1155,35 +1155,43 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
         return 1;
     }
     prompt.note(&format!("gev: provider {name} added and selected."));
-    // The key step for a stored provider: the same
-    // provider-driven prompt the ask route uses
-    // when the selected provider's credential is
-    // absent.
-    let mut store = None;
-    if auth == gev_ai::client::AuthMethod::Stored {
-        let cfg = gev_ai::client::config_for(
-            &provider,
-            None,
-            "",
-            gev_ai::client::ContextPolicy::default(),
+    // The key step: the key asked above lands
+    // through the consent wrapper (the gevcard
+    // policy decides the backend; plaintext needs
+    // the terminal's explicit consent inside that
+    // call). An empty key leaves the provider
+    // configured but unauthenticated — the ask
+    // route's provider-driven prompt will ask
+    // again when the provider is used.
+    if key.is_empty() {
+        prompt.note(
+            "gev: no key entered — the provider stays configured but \
+             unauthenticated.",
         );
-        if let Err(code) = prompt_for_key(prompt, ai_path, &cfg) {
-            return code;
-        }
-        // Re-install the store: the setup may have
-        // persisted the backend pointer the first
-        // install read before it existed (the ask
-        // route's own discipline in `prepare`).
-        store = match install_store(ai_path) {
-            Ok(store) => store,
-            Err(e) => {
-                prompt.note(&format!(
-                    "gev: the credential store policy could not be loaded: {e}"
-                ));
-                return 1;
-            }
-        };
+        return 1;
     }
+    let cfg = gev_ai::client::config_for(
+        &provider,
+        None,
+        "",
+        gev_ai::client::ContextPolicy::default(),
+    );
+    if let Err(code) = store_key_with_consent(prompt, ai_path, &cfg, &key) {
+        return code;
+    }
+    // Re-install the store: the setup may have
+    // persisted the backend pointer the first
+    // install read before it existed (the ask
+    // route's own discipline in `prepare`).
+    let store = match install_store(ai_path) {
+        Ok(store) => store,
+        Err(e) => {
+            prompt.note(&format!(
+                "gev: the credential store policy could not be loaded: {e}"
+            ));
+            return 1;
+        }
+    };
     // The model step: discovery first, manual
     // entry as the fallback — the same step the
     // ask runs for a model-less provider.
@@ -1200,6 +1208,749 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
         "gev: provider {name} is ready — ask with `gev \"question\"`."
     ));
     0
+}
+
+// ---- The `gev model` picker (A8e follow-up) -----
+//
+// Jojo's hands-on verdict on the verb surface:
+// "the command after model is invisible, users
+// won't know what to type." So bare `gev model`
+// on a real terminal opens this picker — the
+// editor's provider-list idea in its simplest
+// terminal form (one screen, arrow keys, single-
+// letter actions), rendered thinly over crossterm
+// (already this package's dependency for masked
+// entry; no ratatui, nothing new). The verbs stay
+// as the scriptable forms; the picker is the
+// human front door over the SAME operations
+// (model_use / model_rm / model_key / model_add
+// run, suspended out of raw mode, when an action
+// needs the line dialogue — their notes and the
+// removal disclosure print normally and stay in
+// scrollback).
+//
+// The picker itself is a pure state machine:
+// rows + a key in, effects out. Discovery, the
+// management transactions and the terminal are
+// the runner's business, so every behaviour is
+// unit-tested in-process without a PTY.
+// Navigation CLAMPS at both ends (no wrap) — the
+// stated rule the tests pin.
+
+/// One provider as the picker shows it — the same
+/// assembly `model_list` prints (effective set
+/// through `merged_with_state`, effective model,
+/// the current provider marked, a blocked
+/// selection shown distinctly).
+struct ProviderRow {
+    name: String,
+    base_url: String,
+    model: String,
+    auth: gev_ai::client::AuthMethod,
+    current: bool,
+    blocked: bool,
+}
+
+/// The rows for the picker, over the checked
+/// slice (the model verbs' fail-closed
+/// discipline). The second element is the note
+/// for a selection block whose name no longer
+/// stands in the list at all (the vacated-name
+/// shape): it has no row to mark, so it is
+/// reported as a message instead.
+fn provider_rows(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+) -> Result<(Vec<ProviderRow>, Option<String>), i32> {
+    let slice = checked_slice(prompt, state_path)?;
+    let file = AiProviders::load_from(ai_path);
+    let merged = file.merged_with_state(&slice);
+    let cfg = file.resolve_for_use(&slice);
+    let current: Option<&str> = if cfg.selection_block.is_some() {
+        None
+    } else {
+        Some(cfg.provider_name.as_str())
+    };
+    let mut blocked_note = None;
+    if let Some(block) = &cfg.selection_block {
+        if !merged.list.iter().any(|p| p.name == block.provider_name) {
+            blocked_note = Some(format!(
+                "{} is the selected provider but is blocked: {}",
+                block.provider_name, block.reason
+            ));
+        }
+    }
+    let rows = merged
+        .list
+        .iter()
+        .map(|p| {
+            let model = slice
+                .model_for(&p.name)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(p.model.as_str());
+            ProviderRow {
+                name: p.name.clone(),
+                base_url: p.base_url.clone(),
+                model: if model.trim().is_empty() {
+                    "(no model chosen)".to_string()
+                } else {
+                    model.to_string()
+                },
+                auth: p.auth,
+                current: Some(p.name.as_str()) == current,
+                blocked: cfg
+                    .selection_block
+                    .as_ref()
+                    .map(|b| b.provider_name == p.name)
+                    .unwrap_or(false),
+            }
+        })
+        .collect();
+    Ok((rows, blocked_note))
+}
+
+/// Discovery for one provider, the `ensure_model`
+/// step's fetch in isolation: resolve the key
+/// live, list the models under the stored-auth
+/// redirect discipline when the provider is
+/// Stored, plain otherwise.
+fn discover_models(
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    let slice = match state_path {
+        Some(path) => gev_ai::aistate::load_from_path(path),
+        None => gev_ai::aistate::AiSlice::default(),
+    };
+    let merged = AiProviders::load_from(ai_path).merged_with_state(&slice);
+    let Some(provider) = merged.list.iter().find(|p| p.name == name) else {
+        return Err(format!("no provider named '{name}'"));
+    };
+    let cfg = gev_ai::client::config_for(
+        provider,
+        None,
+        "",
+        gev_ai::client::ContextPolicy::default(),
+    );
+    let store = install_store(ai_path)?;
+    let key = gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref())).into_key();
+    let discovered = if cfg.auth == gev_ai::client::AuthMethod::Stored {
+        gev_ai::client::list_models_stored(&cfg.base_url, key.as_deref())
+    } else {
+        gev_ai::client::list_models(&cfg.base_url, key.as_deref())
+    };
+    discovered.map(|models| models.into_iter().map(|m| m.id).collect())
+}
+
+/// A key for the picker, in the state machine's
+/// own terms (translated from crossterm by the
+/// runner, driven directly under test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerKey {
+    Up,
+    Down,
+    Enter,
+    Esc,
+    Backspace,
+    Char(char),
+    CtrlC,
+}
+
+/// A side effect the runner performs on the
+/// state machine's behalf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerEffect {
+    Quit,
+    Discover(String),
+    SelectProvider { name: String, model: String },
+    RemoveProvider(String),
+    ReplaceKey(String),
+    AddProvider,
+    ManualModel(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerMode {
+    Browse,
+    Filter,
+    ConfirmRemove(String),
+    PickModel {
+        name: String,
+        models: Vec<String>,
+        selected: usize,
+    },
+}
+
+struct ModelPicker {
+    rows: Vec<ProviderRow>,
+    /// Index into the VISIBLE (filtered) rows.
+    selected: usize,
+    filter: String,
+    mode: PickerMode,
+    message: Option<String>,
+}
+
+impl ModelPicker {
+    fn new(rows: Vec<ProviderRow>) -> ModelPicker {
+        let mut picker = ModelPicker {
+            rows,
+            selected: 0,
+            filter: String::new(),
+            mode: PickerMode::Browse,
+            message: None,
+        };
+        // Start on the current provider — the row
+        // the user most likely came for.
+        let visible = picker.visible_indices();
+        if let Some(pos) = visible
+            .iter()
+            .position(|&i| picker.rows[i].current)
+        {
+            picker.selected = pos;
+        }
+        picker
+    }
+
+    /// The rows the filter admits, as indices into
+    /// `rows`: a case-insensitive substring match
+    /// over name, endpoint and model.
+    fn visible_indices(&self) -> Vec<usize> {
+        let needle = self.filter.to_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                needle.is_empty()
+                    || row.name.to_lowercase().contains(&needle)
+                    || row.base_url.to_lowercase().contains(&needle)
+                    || row.model.to_lowercase().contains(&needle)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The navigation rule: the selection CLAMPS
+    /// into the visible range (no wrap at either
+    /// end), after any change to the list or the
+    /// filter.
+    fn clamp_selection(&mut self) {
+        let count = self.visible_indices().len();
+        self.selected = if count == 0 {
+            0
+        } else {
+            self.selected.min(count - 1)
+        };
+    }
+
+    fn highlighted(&self) -> Option<&ProviderRow> {
+        self.visible_indices()
+            .get(self.selected)
+            .map(|&i| &self.rows[i])
+    }
+
+    /// Replace the rows after a mutation the
+    /// runner performed; back to Browse, the
+    /// filter kept, the selection clamped.
+    fn set_rows(&mut self, rows: Vec<ProviderRow>) {
+        self.rows = rows;
+        self.mode = PickerMode::Browse;
+        self.clamp_selection();
+    }
+
+    fn on_key(&mut self, key: PickerKey) -> Vec<PickerEffect> {
+        if key == PickerKey::CtrlC {
+            return vec![PickerEffect::Quit];
+        }
+        match self.mode.clone() {
+            PickerMode::Browse => self.browse_key(key),
+            PickerMode::Filter => self.filter_key(key),
+            PickerMode::ConfirmRemove(name) => self.confirm_key(key, &name),
+            PickerMode::PickModel {
+                name,
+                models,
+                selected,
+            } => self.pick_model_key(key, &name, &models, selected),
+        }
+    }
+
+    fn browse_key(&mut self, key: PickerKey) -> Vec<PickerEffect> {
+        match key {
+            PickerKey::Up | PickerKey::Char('k') => {
+                self.selected = self.selected.saturating_sub(1);
+                Vec::new()
+            }
+            PickerKey::Down | PickerKey::Char('j') => {
+                let count = self.visible_indices().len();
+                if count > 0 {
+                    self.selected = (self.selected + 1).min(count - 1);
+                }
+                Vec::new()
+            }
+            PickerKey::Enter => match self.highlighted() {
+                Some(row) => vec![PickerEffect::Discover(row.name.clone())],
+                None => Vec::new(),
+            },
+            PickerKey::Esc | PickerKey::Char('q') => vec![PickerEffect::Quit],
+            PickerKey::Char('/') => {
+                self.mode = PickerMode::Filter;
+                Vec::new()
+            }
+            PickerKey::Char('d') => {
+                if let Some(row) = self.highlighted() {
+                    let name = row.name.clone();
+                    self.mode = PickerMode::ConfirmRemove(name);
+                }
+                Vec::new()
+            }
+            PickerKey::Char('r') => match self.highlighted() {
+                Some(row) => vec![PickerEffect::ReplaceKey(row.name.clone())],
+                None => Vec::new(),
+            },
+            PickerKey::Char('a') => vec![PickerEffect::AddProvider],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Filter mode: letters TYPE (the action keys
+    /// are inert as actions), Backspace edits,
+    /// Enter/Esc leave the mode keeping the
+    /// filter. Navigation still works.
+    fn filter_key(&mut self, key: PickerKey) -> Vec<PickerEffect> {
+        match key {
+            PickerKey::Char(c) => {
+                self.filter.push(c);
+                self.clamp_selection();
+            }
+            PickerKey::Backspace => {
+                self.filter.pop();
+                self.clamp_selection();
+            }
+            PickerKey::Up => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            PickerKey::Down => {
+                let count = self.visible_indices().len();
+                if count > 0 {
+                    self.selected = (self.selected + 1).min(count - 1);
+                }
+            }
+            PickerKey::Enter | PickerKey::Esc => {
+                self.mode = PickerMode::Browse;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn confirm_key(&mut self, key: PickerKey, name: &str) -> Vec<PickerEffect> {
+        match key {
+            PickerKey::Char('y') => {
+                self.mode = PickerMode::Browse;
+                vec![PickerEffect::RemoveProvider(name.to_string())]
+            }
+            PickerKey::Char('n') | PickerKey::Esc => {
+                self.mode = PickerMode::Browse;
+                self.message =
+                    Some("gev: removal cancelled — nothing was removed.".to_string());
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn pick_model_key(
+        &mut self,
+        key: PickerKey,
+        name: &str,
+        models: &[String],
+        selected: usize,
+    ) -> Vec<PickerEffect> {
+        // The manual-entry row sits one past the
+        // last model; the selection clamps over
+        // models + that row.
+        let last = models.len();
+        let set = |picker: &mut ModelPicker, selected: usize| {
+            picker.mode = PickerMode::PickModel {
+                name: name.to_string(),
+                models: models.to_vec(),
+                selected,
+            };
+        };
+        match key {
+            PickerKey::Up | PickerKey::Char('k') => {
+                set(self, selected.saturating_sub(1));
+                Vec::new()
+            }
+            PickerKey::Down | PickerKey::Char('j') => {
+                set(self, (selected + 1).min(last));
+                Vec::new()
+            }
+            PickerKey::Enter => {
+                self.mode = PickerMode::Browse;
+                if selected < models.len() {
+                    vec![PickerEffect::SelectProvider {
+                        name: name.to_string(),
+                        model: models[selected].clone(),
+                    }]
+                } else {
+                    vec![PickerEffect::ManualModel(name.to_string())]
+                }
+            }
+            PickerKey::Esc => {
+                self.mode = PickerMode::Browse;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The runner's discovery result, fed back:
+    /// models open the model list; an EMPTY list
+    /// falls back to manual entry (the A8b flow's
+    /// fallback); a failure is reported in the
+    /// message line and returns to the provider
+    /// list with nothing changed.
+    fn on_models(
+        &mut self,
+        name: &str,
+        result: Result<Vec<String>, String>,
+    ) -> Vec<PickerEffect> {
+        match result {
+            Ok(models) if !models.is_empty() => {
+                self.mode = PickerMode::PickModel {
+                    name: name.to_string(),
+                    models,
+                    selected: 0,
+                };
+                self.message = None;
+                Vec::new()
+            }
+            Ok(_) => {
+                self.mode = PickerMode::Browse;
+                self.message = Some(format!(
+                    "gev: discovery returned no models for {name} — type a model name instead."
+                ));
+                vec![PickerEffect::ManualModel(name.to_string())]
+            }
+            Err(e) => {
+                self.mode = PickerMode::Browse;
+                self.message = Some(format!(
+                    "gev: model discovery for {name} failed ({e}) — nothing was changed."
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// The whole screen, as lines (the runner
+    /// clears and reprints them each frame).
+    fn view_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match &self.mode {
+            PickerMode::PickModel {
+                name,
+                models,
+                selected,
+            } => {
+                lines.push(format!("gev model — models for {name}"));
+                lines.push(String::new());
+                for (i, m) in models.iter().enumerate() {
+                    let cursor = if i == *selected { ">" } else { " " };
+                    lines.push(format!("{cursor} {m}"));
+                }
+                let cursor = if *selected == models.len() { ">" } else { " " };
+                lines.push(format!("{cursor} ✎ type a model name instead…"));
+                lines.push(String::new());
+                lines.push("↑/↓ move · Enter select · Esc back".to_string());
+            }
+            mode => {
+                lines.push("gev model — providers".to_string());
+                lines.push(String::new());
+                let visible = self.visible_indices();
+                if visible.is_empty() {
+                    if self.filter.is_empty() {
+                        lines.push("  (no providers — press a to add one)".to_string());
+                    } else {
+                        lines.push("  (no providers match the filter)".to_string());
+                    }
+                }
+                for (pos, &i) in visible.iter().enumerate() {
+                    let row = &self.rows[i];
+                    let cursor = if pos == self.selected { ">" } else { " " };
+                    let mark = if row.blocked {
+                        "!"
+                    } else if row.current {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    lines.push(format!(
+                        "{cursor} {mark} {} — {} — model {} — auth {}",
+                        row.name,
+                        row.base_url,
+                        row.model,
+                        row.auth.as_str()
+                    ));
+                }
+                if !self.filter.is_empty() || matches!(mode, PickerMode::Filter) {
+                    lines.push(String::new());
+                    let typing = if matches!(mode, PickerMode::Filter) {
+                        " (typing — Enter/Esc when done)"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!("filter: {}{typing}", self.filter));
+                }
+                if let Some(message) = &self.message {
+                    lines.push(String::new());
+                    lines.push(message.clone());
+                }
+                lines.push(String::new());
+                match mode {
+                    PickerMode::ConfirmRemove(name) => {
+                        lines.push(format!(
+                            "remove {name}? press y to confirm, n or Esc to cancel"
+                        ))
+                    }
+                    PickerMode::Filter => {
+                        lines.push(
+                            "type to filter · Backspace deletes · Enter/Esc done"
+                                .to_string(),
+                        )
+                    }
+                    _ => lines.push(
+                        "↑/↓ move · Enter models · d remove · r replace key · a add · / filter · q quit"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+        lines
+    }
+}
+
+/// Run a verb with the terminal restored to its
+/// line mode, then re-arm raw mode for the
+/// picker: the verb's notes (and the removal
+/// disclosure) print as ordinary stderr lines and
+/// stay in scrollback after the picker redraws.
+fn picker_suspend<T>(f: impl FnOnce() -> T) -> T {
+    let _ = crossterm::terminal::disable_raw_mode();
+    let out = f();
+    let _ = crossterm::terminal::enable_raw_mode();
+    out
+}
+
+fn picker_render(picker: &ModelPicker) {
+    use crossterm::terminal::{Clear, ClearType};
+    let _ = crossterm::execute!(
+        std::io::stderr(),
+        Clear(ClearType::All),
+        crossterm::cursor::MoveTo(0, 0)
+    );
+    let mut err = std::io::stderr();
+    let _ = err.write_all(picker.view_lines().join("\r\n").as_bytes());
+    let _ = err.flush();
+}
+
+/// Reload the rows after a mutation and put them
+/// in the picker (a failed reload keeps the old
+/// rows — the verbs' own reports already told the
+/// user what happened).
+fn picker_refresh(
+    picker: &mut ModelPicker,
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+) {
+    if let Ok((rows, note)) = provider_rows(prompt, ai_path, state_path) {
+        picker.set_rows(rows);
+        if let Some(note) = note {
+            picker.message = Some(format!("gev: {note}"));
+        }
+    }
+}
+
+/// Translate one crossterm event into the state
+/// machine's key terms; `None` means "not a key
+/// the picker takes" (or the read ended).
+fn picker_read_key() -> Option<PickerKey> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    loop {
+        match event::read() {
+            Ok(Event::Key(key)) => {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('c')
+                {
+                    return Some(PickerKey::CtrlC);
+                }
+                return match key.code {
+                    KeyCode::Up => Some(PickerKey::Up),
+                    KeyCode::Down => Some(PickerKey::Down),
+                    KeyCode::Enter => Some(PickerKey::Enter),
+                    KeyCode::Esc => Some(PickerKey::Esc),
+                    KeyCode::Backspace => Some(PickerKey::Backspace),
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        Some(PickerKey::Char(c))
+                    }
+                    _ => None,
+                };
+            }
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The picker's runner: render → read → effects,
+/// performing each effect (discovery over the
+/// network; the mutation verbs suspended into the
+/// line dialogue) and feeding results back into
+/// the state machine.
+fn picker_loop(
+    picker: &mut ModelPicker,
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+) -> i32 {
+    let mut queue: std::collections::VecDeque<PickerEffect> =
+        std::collections::VecDeque::new();
+    loop {
+        if let Some(effect) = queue.pop_front() {
+            match effect {
+                PickerEffect::Quit => return 0,
+                PickerEffect::Discover(name) => {
+                    picker.message =
+                        Some(format!("gev: fetching the model list for {name}…"));
+                    picker_render(picker);
+                    let result = discover_models(ai_path, state_path, &name);
+                    queue.extend(picker.on_models(&name, result));
+                }
+                PickerEffect::SelectProvider { name, model } => {
+                    let code = picker_suspend(|| {
+                        let mut tp = TerminalPrompt::new();
+                        model_use(&mut tp, ai_path, state_path, &name, Some(&model))
+                    });
+                    picker_refresh(picker, prompt, ai_path, state_path);
+                    picker.message = Some(if code == 0 {
+                        format!("gev: {name} is now the current provider — model {model}.")
+                    } else {
+                        "gev: the selection could not be saved — the details were shown above."
+                            .to_string()
+                    });
+                }
+                PickerEffect::RemoveProvider(name) => {
+                    let code = picker_suspend(|| {
+                        let mut tp = TerminalPrompt::new();
+                        model_rm(&mut tp, ai_path, state_path, &name)
+                    });
+                    picker_refresh(picker, prompt, ai_path, state_path);
+                    picker.message = Some(if code == 0 {
+                        format!(
+                            "gev: {name} removed — the disclosure above says what stands under the name now and the credential's fate."
+                        )
+                    } else {
+                        "gev: the removal did not complete — the details were shown above."
+                            .to_string()
+                    });
+                }
+                PickerEffect::ReplaceKey(name) => {
+                    let code = picker_suspend(|| {
+                        let mut tp = TerminalPrompt::new();
+                        model_key(&mut tp, ai_path, state_path, &name)
+                    });
+                    picker.message = Some(if code == 0 {
+                        format!("gev: the key for {name} was updated.")
+                    } else {
+                        "gev: the key was not changed — the details were shown above."
+                            .to_string()
+                    });
+                }
+                PickerEffect::AddProvider => {
+                    let code = picker_suspend(|| {
+                        let mut tp = TerminalPrompt::new();
+                        model_add(&mut tp, ai_path, state_path)
+                    });
+                    picker_refresh(picker, prompt, ai_path, state_path);
+                    picker.message = Some(if code == 0 {
+                        "gev: the provider was added.".to_string()
+                    } else {
+                        "gev: the add did not complete — the details were shown above."
+                            .to_string()
+                    });
+                }
+                PickerEffect::ManualModel(name) => {
+                    let picked = picker_suspend(|| {
+                        let mut tp = TerminalPrompt::new();
+                        match tp.line("type a model name: ") {
+                            Some(text) if !text.trim().is_empty() => {
+                                let model = text.trim().to_string();
+                                let code = model_use(
+                                    &mut tp,
+                                    ai_path,
+                                    state_path,
+                                    &name,
+                                    Some(&model),
+                                );
+                                if code == 0 {
+                                    Some(model)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    });
+                    picker_refresh(picker, prompt, ai_path, state_path);
+                    picker.message = Some(match picked {
+                        Some(model) => format!(
+                            "gev: {name} is now the current provider — model {model}."
+                        ),
+                        None => {
+                            "gev: no model was chosen — nothing was changed.".to_string()
+                        }
+                    });
+                }
+            }
+            continue;
+        }
+        picker_render(picker);
+        match picker_read_key() {
+            Some(key) => queue.extend(picker.on_key(key)),
+            None => continue,
+        }
+    }
+}
+
+/// Bare `gev model` over a real terminal: the
+/// picker. The rows build over the checked slice
+/// first (fail closed, like every model verb); if
+/// raw mode cannot be armed the plain status
+/// report stands in.
+fn model_picker(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>) -> i32 {
+    let (rows, blocked_note) = match provider_rows(prompt, ai_path, state_path) {
+        Ok(rows) => rows,
+        Err(code) => return code,
+    };
+    let mut picker = ModelPicker::new(rows);
+    if let Some(note) = blocked_note {
+        picker.message = Some(format!("gev: {note}"));
+    }
+    if crossterm::terminal::enable_raw_mode().is_err() {
+        return model_status(prompt, ai_path, state_path);
+    }
+    let code = picker_loop(&mut picker, prompt, ai_path, state_path);
+    let _ = crossterm::terminal::disable_raw_mode();
+    eprintln!();
+    code
 }
 
 // ---- The ask host --------------------------------
@@ -1294,19 +2045,28 @@ fn refusal_text(refusal: Refusal) -> String {
 // The setup dialogue's presentation seam. The real
 // terminal implementation writes prompts to stderr
 // (stdout stays the answer channel) and reads from
-// stdin; the secret prompt is the ONLY place
-// crossterm is used — a raw-mode guard so the key
-// is never echoed (plan B3: std has no echo control
-// on either platform). Tests drive the same seam
-// with a scripted prompt, so the whole flow is
-// testable without a real TTY and no mocking
-// framework is involved.
+// stdin; crossterm serves the raw-mode surfaces —
+// the secret prompt (plan B3: std has no echo
+// control on either platform) and, since the A8e
+// follow-up, the `gev model` picker's key loop.
+// Tests drive the same seam with a scripted
+// prompt, so the whole flow is testable without a
+// real TTY and no mocking framework is involved.
 
 trait Prompt {
     /// Whether prompts can run at all: an
     /// interactive terminal is attached. When this
     /// is false the flow must refuse, never read.
     fn interactive(&self) -> bool;
+    /// Whether this prompt is the REAL terminal
+    /// (the interactive `gev model` picker drives
+    /// crossterm raw mode directly and opens only
+    /// over it — a scripted seam, however
+    /// interactive it claims to be, gets the plain
+    /// status report instead).
+    fn is_terminal(&self) -> bool {
+        false
+    }
     /// A progress/explanation line (stderr in the
     /// real terminal; recorded under test).
     fn note(&mut self, text: &str);
@@ -1352,6 +2112,10 @@ impl Prompt for TerminalPrompt {
         self.interactive
     }
 
+    fn is_terminal(&self) -> bool {
+        self.interactive
+    }
+
     fn note(&mut self, text: &str) {
         eprintln!("{text}");
     }
@@ -1372,7 +2136,21 @@ impl Prompt for TerminalPrompt {
         if crossterm::terminal::enable_raw_mode().is_err() {
             return None;
         }
-        let result = read_secret_key();
+        // Bracketed paste lets the terminal deliver
+        // a paste as ONE event (handled in the entry
+        // loop); the cursor is explicitly shown —
+        // the entry's feedback is the mask glyphs
+        // plus a live cursor at the entry position.
+        let _ = crossterm::execute!(
+            std::io::stderr(),
+            crossterm::event::EnableBracketedPaste,
+            crossterm::cursor::Show
+        );
+        let result = read_secret_key(label.chars().count());
+        let _ = crossterm::execute!(
+            std::io::stderr(),
+            crossterm::event::DisableBracketedPaste
+        );
         let _ = crossterm::terminal::disable_raw_mode();
         eprintln!();
         result
@@ -1389,35 +2167,146 @@ impl Prompt for TerminalPrompt {
     }
 }
 
-/// Read one masked line under raw mode: printable
-/// characters accumulate, Backspace removes, Enter
-/// finishes, Esc / Ctrl-C cancels. Nothing is
-/// echoed — raw mode has no echo and this loop
-/// prints nothing but the caller's trailing
-/// newline.
-fn read_secret_key() -> Option<String> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    let mut value = String::new();
-    loop {
-        let Event::Key(key) = event::read().ok()? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
+/// One input event for the masked entry, in the
+/// component's own terms (translated from
+/// crossterm events by `read_secret_key`, driven
+/// directly under test).
+enum SecretEvent {
+    Char(char),
+    /// A bracketed paste: the whole pasted string
+    /// in one event.
+    Paste(String),
+    Backspace,
+    Enter,
+    Cancel,
+}
+
+/// What one fed event did to the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretStep {
+    Pending,
+    Done,
+    Cancelled,
+}
+
+/// The masked key entry's state (A8e follow-up,
+/// Jojo's hands-on report): the value accumulates
+/// here and is NEVER rendered — what is rendered
+/// is one mask glyph per character, so typing and
+/// pasting produce visible feedback (the mask
+/// grows, the cursor sits after the last glyph)
+/// while the key itself stays off the screen.
+/// Control characters cannot enter the value:
+/// a credential cannot hold them (the store path
+/// refuses them), and a paste's line breaks must
+/// not smuggle extra lines into the entry.
+struct SecretEntry {
+    value: String,
+}
+
+impl SecretEntry {
+    fn new() -> SecretEntry {
+        SecretEntry { value: String::new() }
+    }
+
+    fn feed(&mut self, event: SecretEvent) -> SecretStep {
+        match event {
+            SecretEvent::Char(c) => {
+                if !c.is_control() {
+                    self.value.push(c);
+                }
+                SecretStep::Pending
+            }
+            SecretEvent::Paste(text) => {
+                for c in text.chars() {
+                    if !c.is_control() {
+                        self.value.push(c);
+                    }
+                }
+                SecretStep::Pending
+            }
+            SecretEvent::Backspace => {
+                self.value.pop();
+                SecretStep::Pending
+            }
+            SecretEvent::Enter => SecretStep::Done,
+            SecretEvent::Cancel => SecretStep::Cancelled,
         }
-        match key.code {
-            KeyCode::Enter => return Some(value),
-            KeyCode::Esc => return None,
-            KeyCode::Backspace => {
-                value.pop();
+    }
+
+    /// The rendered form: one mask glyph per
+    /// character in the value, and nothing else —
+    /// the value never appears in it.
+    fn mask(&self) -> String {
+        "•".repeat(self.value.chars().count())
+    }
+
+    fn take(self) -> String {
+        self.value
+    }
+}
+
+/// Draw the entry at its position (just past the
+/// caller's label): the mask glyphs, the rest of
+/// the line cleared (a backspace leaves no stale
+/// glyph), and the cursor shown — printing the
+/// mask leaves the cursor immediately after the
+/// last glyph, at the entry position.
+fn draw_secret_entry(entry: &SecretEntry, label_columns: usize) {
+    use crossterm::terminal::{Clear, ClearType};
+    let _ = crossterm::execute!(
+        std::io::stderr(),
+        crossterm::cursor::MoveToColumn(label_columns as u16),
+        crossterm::style::Print(entry.mask()),
+        Clear(ClearType::UntilNewLine),
+        crossterm::cursor::Show
+    );
+}
+
+/// Read one masked line under raw mode, rendering
+/// the entry's mask as it grows. The root cause
+/// this replaces (A8e follow-up record): the old
+/// loop matched only `Event::Key` and echoed
+/// NOTHING — no mask, no cursor movement — so
+/// typed input was invisible, and a paste the
+/// terminal delivered as a single `Event::Paste`
+/// (or a burst the user could not see landing)
+/// looked exactly like a dead prompt, "not even a
+/// blink cursor". Bracketed paste is now enabled
+/// by the caller and `Event::Paste` feeds the
+/// entry whole; a paste that arrives as ordinary
+/// key events still registers char by char.
+fn read_secret_key(label_columns: usize) -> Option<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    let mut entry = SecretEntry::new();
+    draw_secret_entry(&entry, label_columns);
+    loop {
+        let event = match event::read() {
+            Ok(Event::Key(key)) => {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Enter => SecretEvent::Enter,
+                    KeyCode::Esc => SecretEvent::Cancel,
+                    KeyCode::Backspace => SecretEvent::Backspace,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        SecretEvent::Cancel
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        SecretEvent::Char(c)
+                    }
+                    _ => continue,
+                }
             }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return None;
-            }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                value.push(c);
-            }
-            _ => {}
+            Ok(Event::Paste(text)) => SecretEvent::Paste(text),
+            Ok(_) => continue,
+            Err(_) => return None,
+        };
+        match entry.feed(event) {
+            SecretStep::Pending => draw_secret_entry(&entry, label_columns),
+            SecretStep::Done => return Some(entry.take()),
+            SecretStep::Cancelled => return None,
         }
     }
 }
@@ -2583,6 +3472,13 @@ mod tests {
         secrets: VecDeque<Option<String>>,
         confirms: VecDeque<bool>,
         notes: Vec<String>,
+        /// Every prompt call, in order, as
+        /// `line:<label>` / `secret:<label>` /
+        /// `confirm:<label>` — the A8e follow-up's
+        /// order pins read the flow's shape from
+        /// this record (which question came first,
+        /// and which questions were never asked).
+        calls: Vec<String>,
     }
 
     impl ScriptedPrompt {
@@ -2616,13 +3512,16 @@ mod tests {
         fn note(&mut self, text: &str) {
             self.notes.push(text.to_string());
         }
-        fn line(&mut self, _label: &str) -> Option<String> {
+        fn line(&mut self, label: &str) -> Option<String> {
+            self.calls.push(format!("line:{label}"));
             self.lines.pop_front().flatten()
         }
-        fn secret(&mut self, _label: &str) -> Option<String> {
+        fn secret(&mut self, label: &str) -> Option<String> {
+            self.calls.push(format!("secret:{label}"));
             self.secrets.pop_front().flatten()
         }
-        fn confirm(&mut self, _label: &str) -> bool {
+        fn confirm(&mut self, label: &str) -> bool {
+            self.calls.push(format!("confirm:{label}"));
             self.confirms.pop_front().unwrap_or(false)
         }
     }
@@ -3487,18 +4386,19 @@ mod tests {
     #[test]
     fn a8e_model_add_stored_provider_completes_and_answers() {
         // The full add flow (name → endpoint →
-        // stored auth → masked key → consent →
-        // discovery pick), then the added provider
-        // is usable by an ask and visible to the
-        // editor-side resolution — the minimal
-        // set's interoperability, CLI → ask/editor
-        // direction.
+        // masked key → consent → discovery pick;
+        // Stored is the only auth the CLI add
+        // creates — the A8e follow-up removed the
+        // auth-type question), then the added
+        // provider is usable by an ask and visible
+        // to the editor-side resolution — the
+        // minimal set's interoperability, CLI →
+        // ask/editor direction.
         let stub = start_flow_stub(true);
         let home = FlowHome::new("model-add");
         let mut prompt = ScriptedPrompt::new()
             .with_line("Stub Added")
             .with_line(&stub.base_url)
-            .with_line("")
             .with_secret(FLOW_SECRET)
             .with_confirm(true)
             .with_line("1");
@@ -3903,6 +4803,357 @@ mod tests {
             0,
             "an explicit selection resolves past the fallthrough block"
         );
+    }
+
+    // ---- A8e follow-up: masked-entry component ---
+    //
+    // The entry state driven directly: typed and
+    // pasted input count visibly (the mask grows),
+    // the rendered form is glyphs only, and the
+    // assembled value is exactly what was fed.
+
+    #[test]
+    fn secret_entry_counts_typed_characters_and_backspace() {
+        let mut entry = SecretEntry::new();
+        for c in "sk-live".chars() {
+            assert_eq!(entry.feed(SecretEvent::Char(c)), SecretStep::Pending);
+        }
+        assert_eq!(entry.mask(), "•".repeat(7));
+        assert_eq!(entry.feed(SecretEvent::Backspace), SecretStep::Pending);
+        assert_eq!(entry.mask(), "•".repeat(6));
+        assert_eq!(entry.feed(SecretEvent::Enter), SecretStep::Done);
+        assert_eq!(entry.take(), "sk-liv");
+    }
+
+    #[test]
+    fn secret_entry_counts_a_paste_as_one_event_and_drops_control_characters() {
+        let mut entry = SecretEntry::new();
+        // One paste event carrying the whole key —
+        // the mask grows by the pasted length at
+        // once (the feedback Jojo's report said
+        // was missing entirely).
+        assert_eq!(
+            entry.feed(SecretEvent::Paste("sk-pasted-123".to_string())),
+            SecretStep::Pending
+        );
+        assert_eq!(entry.mask(), "•".repeat(13));
+        // A paste's line breaks and tabs are
+        // control characters: they cannot enter a
+        // credential and do not count.
+        assert_eq!(
+            entry.feed(SecretEvent::Paste("ab\ncd\t".to_string())),
+            SecretStep::Pending
+        );
+        assert_eq!(entry.mask(), "•".repeat(17));
+        assert_eq!(entry.feed(SecretEvent::Enter), SecretStep::Done);
+        assert_eq!(entry.take(), "sk-pasted-123abcd");
+    }
+
+    #[test]
+    fn secret_entry_mask_is_glyphs_only_and_cancel_discards() {
+        let mut entry = SecretEntry::new();
+        entry.feed(SecretEvent::Paste(FLOW_SECRET.to_string()));
+        let mask = entry.mask();
+        assert_eq!(mask.chars().count(), FLOW_SECRET.chars().count());
+        assert!(
+            mask.chars().all(|c| c == '•'),
+            "the rendered form is mask glyphs only: {mask}"
+        );
+        assert!(!mask.contains(FLOW_SECRET), "the value is never rendered");
+        assert_eq!(entry.feed(SecretEvent::Cancel), SecretStep::Cancelled);
+    }
+
+    // ---- A8e follow-up: the picker state machine -
+    //
+    // Rows + keys in, effects out — no terminal,
+    // no PTY. The navigation rule is CLAMP at both
+    // ends (no wrap).
+
+    fn picker_row(name: &str, model: &str, current: bool) -> ProviderRow {
+        ProviderRow {
+            name: name.to_string(),
+            base_url: format!("http://{}.example/v1", name.to_lowercase()),
+            model: model.to_string(),
+            auth: gev_ai::client::AuthMethod::Stored,
+            current,
+            blocked: false,
+        }
+    }
+
+    fn three_row_picker() -> ModelPicker {
+        ModelPicker::new(vec![
+            picker_row("Alpha", "alpha-1", true),
+            picker_row("Beta", "beta-1", false),
+            picker_row("Gamma", "gamma-1", false),
+        ])
+    }
+
+    #[test]
+    fn picker_navigation_clamps_at_both_ends_and_starts_on_the_current_provider() {
+        let mut picker = three_row_picker();
+        assert_eq!(picker.selected, 0, "Alpha is current and first");
+        assert!(picker.on_key(PickerKey::Up).is_empty());
+        assert_eq!(picker.selected, 0, "Up at the top clamps, never wraps");
+        picker.on_key(PickerKey::Down);
+        picker.on_key(PickerKey::Char('j'));
+        assert_eq!(picker.selected, 2);
+        picker.on_key(PickerKey::Down);
+        assert_eq!(picker.selected, 2, "Down at the bottom clamps, never wraps");
+        picker.on_key(PickerKey::Char('k'));
+        assert_eq!(picker.selected, 1);
+        assert_eq!(picker.highlighted().map(|r| r.name.as_str()), Some("Beta"));
+    }
+
+    #[test]
+    fn picker_filter_narrows_and_letters_type_instead_of_triggering_actions() {
+        let mut picker = three_row_picker();
+        assert!(picker.on_key(PickerKey::Char('/')).is_empty());
+        assert_eq!(picker.mode, PickerMode::Filter);
+        // 'd' would remove in Browse; in Filter it
+        // is a letter of the filter.
+        assert!(picker.on_key(PickerKey::Char('d')).is_empty());
+        assert_eq!(picker.filter, "d");
+        assert!(
+            picker.visible_indices().is_empty(),
+            "'d' the letter matches no row — and removed nothing"
+        );
+        picker.on_key(PickerKey::Backspace);
+        assert_eq!(picker.filter, "");
+        for c in "amm".chars() {
+            picker.on_key(PickerKey::Char(c));
+        }
+        assert_eq!(picker.visible_indices().len(), 1, "only Gamma matches");
+        assert_eq!(picker.highlighted().map(|r| r.name.as_str()), Some("Gamma"));
+        // Enter leaves filter mode KEEPING the
+        // filter; the narrowed list stays.
+        assert!(picker.on_key(PickerKey::Enter).is_empty());
+        assert_eq!(picker.mode, PickerMode::Browse);
+        assert_eq!(picker.filter, "amm");
+        assert_eq!(picker.visible_indices().len(), 1);
+        // Esc in Browse (not filter) quits.
+        assert_eq!(picker.on_key(PickerKey::Esc), vec![PickerEffect::Quit]);
+    }
+
+    #[test]
+    fn picker_filter_matching_is_case_insensitive_over_name_endpoint_and_model() {
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Char('/'));
+        for c in "BETA-1".chars() {
+            picker.on_key(PickerKey::Char(c));
+        }
+        assert_eq!(
+            picker.highlighted().map(|r| r.name.as_str()),
+            Some("Beta"),
+            "the model string matched, case-insensitively"
+        );
+        // Esc leaves filter mode keeping the
+        // filter (it does NOT quit from here).
+        assert!(picker.on_key(PickerKey::Esc).is_empty());
+        assert_eq!(picker.mode, PickerMode::Browse);
+        assert_eq!(picker.filter, "BETA-1");
+    }
+
+    #[test]
+    fn picker_remove_asks_for_confirmation_before_any_removal_effect() {
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Down);
+        let effects = picker.on_key(PickerKey::Char('d'));
+        assert!(effects.is_empty(), "d alone removes nothing: {effects:?}");
+        assert_eq!(
+            picker.mode,
+            PickerMode::ConfirmRemove("Beta".to_string())
+        );
+        // n backs out, still no effect.
+        assert!(picker.on_key(PickerKey::Char('n')).is_empty());
+        assert_eq!(picker.mode, PickerMode::Browse);
+        // d then y is the only path to the effect.
+        picker.on_key(PickerKey::Char('d'));
+        assert_eq!(
+            picker.on_key(PickerKey::Char('y')),
+            vec![PickerEffect::RemoveProvider("Beta".to_string())]
+        );
+        assert_eq!(picker.mode, PickerMode::Browse);
+    }
+
+    #[test]
+    fn picker_enter_discovers_and_a_pick_selects_provider_and_model() {
+        let mut picker = three_row_picker();
+        assert_eq!(
+            picker.on_key(PickerKey::Enter),
+            vec![PickerEffect::Discover("Alpha".to_string())]
+        );
+        let effects = picker.on_models(
+            "Alpha",
+            Ok(vec!["alpha-1".to_string(), "alpha-2".to_string()]),
+        );
+        assert!(effects.is_empty());
+        assert_eq!(
+            picker.mode,
+            PickerMode::PickModel {
+                name: "Alpha".to_string(),
+                models: vec!["alpha-1".to_string(), "alpha-2".to_string()],
+                selected: 0,
+            }
+        );
+        picker.on_key(PickerKey::Down);
+        assert_eq!(
+            picker.on_key(PickerKey::Enter),
+            vec![PickerEffect::SelectProvider {
+                name: "Alpha".to_string(),
+                model: "alpha-2".to_string(),
+            }]
+        );
+        assert_eq!(picker.mode, PickerMode::Browse);
+    }
+
+    #[test]
+    fn picker_model_list_esc_backs_out_and_the_manual_row_is_reachable() {
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Enter);
+        picker.on_models("Alpha", Ok(vec!["alpha-1".to_string()]));
+        // The manual row is one past the last
+        // model; Down clamps onto it.
+        picker.on_key(PickerKey::Down);
+        picker.on_key(PickerKey::Down);
+        assert_eq!(
+            picker.on_key(PickerKey::Enter),
+            vec![PickerEffect::ManualModel("Alpha".to_string())]
+        );
+        // Esc from a fresh model list changes
+        // nothing and returns to Browse.
+        picker.on_key(PickerKey::Enter);
+        picker.on_models("Alpha", Ok(vec!["alpha-1".to_string()]));
+        assert!(picker.on_key(PickerKey::Esc).is_empty());
+        assert_eq!(picker.mode, PickerMode::Browse);
+    }
+
+    #[test]
+    fn picker_discovery_failure_reports_and_changes_nothing() {
+        let mut picker = three_row_picker();
+        picker.on_key(PickerKey::Enter);
+        let effects = picker.on_models("Alpha", Err("connection refused".to_string()));
+        assert!(effects.is_empty(), "a failure produces no effect: {effects:?}");
+        assert_eq!(picker.mode, PickerMode::Browse);
+        let message = picker.message.clone().unwrap_or_default();
+        assert!(
+            message.contains("discovery for Alpha failed") && message.contains("nothing was changed"),
+            "the failure is reported distinctly: {message}"
+        );
+        // An empty discovery is the manual-entry
+        // fallback, as in the A8b flow.
+        picker.on_key(PickerKey::Enter);
+        assert_eq!(
+            picker.on_models("Alpha", Ok(Vec::new())),
+            vec![PickerEffect::ManualModel("Alpha".to_string())]
+        );
+    }
+
+    #[test]
+    fn picker_action_keys_emit_their_effects_and_quit_keys_quit() {
+        let mut picker = three_row_picker();
+        assert_eq!(
+            picker.on_key(PickerKey::Char('r')),
+            vec![PickerEffect::ReplaceKey("Alpha".to_string())]
+        );
+        assert_eq!(
+            picker.on_key(PickerKey::Char('a')),
+            vec![PickerEffect::AddProvider]
+        );
+        assert_eq!(picker.on_key(PickerKey::Char('q')), vec![PickerEffect::Quit]);
+        assert_eq!(picker.on_key(PickerKey::CtrlC), vec![PickerEffect::Quit]);
+    }
+
+    // ---- A8e follow-up: the add flow's shape -----
+    //
+    // The recorded prompt sequence is the pin: a
+    // key prompt is present, NO auth-type question
+    // exists anywhere in it (Jojo's amendment —
+    // the CLI never asks auth type), and the key
+    // precedes the model pick.
+
+    #[test]
+    fn a8e_followup_add_asks_for_a_key_and_never_for_an_auth_type() {
+        let stub = start_flow_stub(true);
+        let home = FlowHome::new("model-add-order");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("Stub Added")
+            .with_line(&stub.base_url)
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true)
+            .with_line("1");
+        let code = model_run(&mut prompt, &home, &["add"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        let calls = &prompt.calls;
+        let secret_at = calls
+            .iter()
+            .position(|c| c.starts_with("secret"))
+            .expect("the key was prompted");
+        assert!(
+            calls.iter().all(|c| !c.contains("Auth —")),
+            "no auth-type question is asked anywhere in the flow: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.contains("Environment variable name")),
+            "no env question either — Stored is the only CLI add: {calls:?}"
+        );
+        let pick_at = calls
+            .iter()
+            .position(|c| c.starts_with("line:pick a model"))
+            .expect("the discovery pick ran");
+        assert!(secret_at < pick_at, "the key precedes the model pick: {calls:?}");
+        // And the provider the flow created is
+        // Stored, with a generated credential id.
+        let providers = AiProviders::load_from(&home.ai());
+        let added = providers
+            .list
+            .iter()
+            .find(|p| p.name == "Stub Added")
+            .expect("the provider was added");
+        assert_eq!(added.auth, gev_ai::client::AuthMethod::Stored);
+        assert!(!added.credential.is_empty());
+        assert_eq!(stub.dropped(), 0);
+    }
+
+    #[test]
+    fn a8e_followup_first_run_never_asks_an_auth_type_either() {
+        // The A8b first-run custom flow shares the
+        // CLI's rule (it never had an auth-type
+        // question — the custom provider was
+        // always Stored): the recorded sequence
+        // pins that the amendment's removal leaves
+        // first-run aligned, Stored-only.
+        let stub = start_flow_stub(true);
+        let home = FlowHome::new("firstrun-noauth");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("custom")
+            .with_line("Stub Custom")
+            .with_line(&stub.base_url)
+            .with_secret(FLOW_SECRET)
+            .with_confirm(true)
+            .with_line("2");
+        let (code, answer) = flow_ask(&mut prompt, &home, "What does the stub do?");
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        assert!(
+            prompt.calls.iter().any(|c| c.starts_with("secret")),
+            "the key was prompted: {:?}",
+            prompt.calls
+        );
+        assert!(
+            prompt.calls.iter().all(|c| !c.contains("Auth —")),
+            "no auth-type question in first-run either: {:?}",
+            prompt.calls
+        );
+        let providers = AiProviders::load_from(&home.ai());
+        let added = providers
+            .list
+            .iter()
+            .find(|p| p.name == "Stub Custom")
+            .expect("the provider was added");
+        assert_eq!(added.auth, gev_ai::client::AuthMethod::Stored);
+        assert_eq!(stub.dropped(), 0);
     }
 
 }
