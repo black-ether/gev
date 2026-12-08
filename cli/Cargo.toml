@@ -29,6 +29,15 @@ gev-ai = { path = "../ai" }
 # the prompt arms raw mode, reads key events
 # until Enter/Esc, and restores the terminal.
 crossterm = "=0.29.0"
+# The research logger's session_start record takes
+# a serde_json::Value (A8b follow-up, the --log
+# flag): the editor builds that value with the
+# json! macro, and the CLI records its own
+# session_start the same way. serde_json is
+# already in gev-ai's resolved closure at this
+# exact pin — naming it here adds no crate to the
+# tree, only the CLI's right to name the type.
+serde_json = "=1.0.154"
 
 [dev-dependencies]
 # Test builds only: the same gev-ai dependency with

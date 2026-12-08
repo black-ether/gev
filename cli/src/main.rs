@@ -19,6 +19,19 @@
 //! entirely), plus `--help`, `--version`.
 //! Document-free questions only.
 //!
+//! A8b follow-up (Jojo's directives): the ask is
+//! unlogged by default — research logging is a
+//! dedicated flag, `--log`, which attaches the
+//! engine logger exactly as the editor does (same
+//! directory resolution, same record machinery);
+//! without it no logger exists and no log file is
+//! ever created. And the CLI speaks with its OWN
+//! system prompt — empty for now — never the
+//! editor's document-protocol core: the session is
+//! handed the CLI's prompt through gev-ai's
+//! host-prompt substitution, and the editor's
+//! `system_content` is neither used nor changed.
+//!
 //! A8b adds first-run authentication and setup:
 //! from a clean configuration home (or a configured
 //! provider whose credential is missing), the ask
@@ -57,6 +70,7 @@ gev — ask a question, answered by your configured AI provider
 
 USAGE:
     gev \"question\"          ask
+    gev --log \"question\"    ask, with research logging
     gev --help              this help
     gev --version           print the version
 
@@ -110,19 +124,47 @@ fn run(args: &[String]) -> i32 {
             );
             2
         }
-        // (3) Any `--` flag is a usage error
+        // (3) `--log`, the one flag the question
+        // invocation takes: it leads the question
+        // (`gev --log "question"`) and turns on
+        // research logging for that ask. Everything
+        // after it is the question, shape-checked
+        // exactly like the plain ask.
+        _ if first == "--log" => {
+            let rest = &args[1..];
+            if rest.is_empty() {
+                eprint!("{HELP}");
+                return 2;
+            }
+            if rest.iter().any(|a| a.starts_with("--")) {
+                eprintln!(
+                    "gev: --log leads the question and takes no further \
+                     flags (see `gev --help`)"
+                );
+                return 2;
+            }
+            if let Some(input) = path_like_input(rest) {
+                eprintln!(
+                    "gev: {input} looks like a file path — open it with \
+                     `gev open <path>`"
+                );
+                return 2;
+            }
+            ask(&rest.join(" "), true)
+        }
+        // (4) Any other `--` flag is a usage error
         // in this checkpoint (the ask-route flags
         // are recognised from A8f).
         _ if first.starts_with("--") => {
             eprintln!("gev: unknown flag {first} (see `gev --help`)");
             2
         }
-        // (4) The implicit ask, shape-checked.
+        // (5) The implicit ask, shape-checked.
         _ => {
             if args.iter().any(|a| a.starts_with("--")) {
                 eprintln!(
                     "gev: flags are not recognised on the implicit ask route \
-                     yet (see `gev --help`)"
+                     — only a leading --log (see `gev --help`)"
                 );
                 return 2;
             }
@@ -133,7 +175,7 @@ fn run(args: &[String]) -> i32 {
                 );
                 return 2;
             }
-            ask(&args.join(" "))
+            ask(&args.join(" "), false)
         }
     }
 }
@@ -835,7 +877,7 @@ fn prepare(
     prompt: &mut dyn Prompt,
     ai_path: &Path,
     state_path: Option<&Path>,
-) -> Result<(AiConfig, Option<Store>), i32> {
+) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
     if !ai_path.exists() {
         if !prompt.interactive() {
             eprintln!(
@@ -867,6 +909,11 @@ fn prepare(
     };
 
     let providers = AiProviders::load_from(ai_path);
+    // The configured research-log directory rides
+    // along for the --log path: the merge inside
+    // resolve_for_use clones the file's set, so the
+    // value here is the resolved set's own.
+    let log_dir_cfg = providers.log_dir.clone();
     let mut cfg: AiConfig = providers.resolve_for_use(&slice);
 
     if let Some(block) = &cfg.selection_block {
@@ -970,15 +1017,15 @@ fn prepare(
         ensure_model(prompt, state_path, &mut cfg, store.as_ref())?;
     }
 
-    Ok((cfg, store))
+    Ok((cfg, store, log_dir_cfg))
 }
 
-fn ask(question: &str) -> i32 {
+fn ask(question: &str, log: bool) -> i32 {
     let mut prompt = TerminalPrompt::new();
-    ask_with_prompt(question, &mut prompt)
+    ask_with_prompt(question, &mut prompt, log)
 }
 
-fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt) -> i32 {
+fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt, log: bool) -> i32 {
     let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
         eprintln!(
             "gev: no configuration directory could be resolved (no home \
@@ -988,12 +1035,12 @@ fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt) -> i32 {
     };
     let state_path: Option<PathBuf> =
         gev_ai::paths::config_file_path_with(&env_get, "state.toml");
-    let (cfg, store) = match prepare(prompt, &ai_path, state_path.as_deref()) {
-        Ok(pair) => pair,
+    let (cfg, store, log_dir_cfg) = match prepare(prompt, &ai_path, state_path.as_deref()) {
+        Ok(triple) => triple,
         Err(code) => return code,
     };
 
-    match run_turn(question, &cfg, store) {
+    match run_turn(question, &cfg, store, log_dir_cfg.as_deref(), log) {
         Ok(answer) => {
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
@@ -1008,6 +1055,81 @@ fn ask_with_prompt(question: &str, prompt: &mut dyn Prompt) -> i32 {
     }
 }
 
+/// The CLI's own system prompt: its content, owned
+/// here, never the editor's document-protocol core
+/// (`gev_ai::context::system_content` — neither
+/// called nor changed by this package). Empty for
+/// now, by Jojo's directive: a document-free
+/// question needs no system instructions, and a
+/// blank prompt is the honest starting point. The
+/// session is handed it through gev-ai's
+/// host-prompt substitution
+/// (`Session::set_system_prompt`), so it — not the
+/// editor's core — is what reaches the wire.
+const CLI_SYSTEM_PROMPT: &str = "";
+
+/// Attach the research logger for a `--log` ask,
+/// exactly as the editor does (its `ai_log_ensure`
+/// shape): the directory resolves through
+/// `ailog::resolve_log_dir` (the `GEV_AI_LOG_DIR`
+/// env var beats `ai.toml`'s `log_dir`), the logger
+/// is created by gev-ai's `AiLogger`, the resolved
+/// key is handed over for scrubbing, `session_start`
+/// is recorded, and the logger is attached. With no
+/// directory configured, logging simply stays off —
+/// the editor's behaviour — with a note saying so,
+/// since the user asked for it by name. Without
+/// `--log` this is never called: no logger exists,
+/// and no log file is ever created.
+fn attach_cli_logger(
+    session: &mut Session,
+    cfg: &AiConfig,
+    store: Option<&Store>,
+    log_dir_cfg: Option<&str>,
+) {
+    let Some(dir) = gev_ai::ailog::resolve_log_dir(log_dir_cfg) else {
+        eprintln!(
+            "gev: --log: no log directory is configured (set log_dir in \
+             ai.toml or GEV_AI_LOG_DIR) — asking without logging"
+        );
+        return;
+    };
+    let Some(logger) = gev_ai::ailog::AiLogger::create(&dir) else {
+        eprintln!(
+            "gev: --log: the log directory {} could not be created — \
+             asking without logging",
+            dir.display()
+        );
+        return;
+    };
+    // The key, handed over only so the logger can
+    // scrub it out of anything it records.
+    let key = gev_ai::client::resolve_key_live(cfg, store_ref(store)).into_key();
+    logger.add_secret(key.as_deref());
+    logger.session_start(serde_json::json!({
+        "gev_version": VERSION,
+        "host": "gev-cli",
+        "provider": cfg.provider_name,
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "api_key_env": cfg.api_key_env,
+        "auth": cfg.auth.as_str(),
+        "key_present": key.is_some(),
+        "system_prompt_extra": cfg.system_prompt_extra,
+        "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
+        "context_policy": cfg.context_policy.as_str(),
+        "request_params": {
+            "stream": true,
+            "usage": { "include": true },
+            "stream_options": { "include_usage": true },
+        },
+        "soft_cap_tokens": gev_ai::session::SOFT_CAP_TOKENS,
+        "max_fetch_rounds": gev_ai::session::MAX_FETCH_ROUNDS,
+        "log_dir": dir.display().to_string(),
+    }));
+    session.attach_logger(logger);
+}
+
 /// Drive one turn over an empty document and
 /// return the committed Final answer (the only
 /// text that may reach stdout). Refusals and
@@ -1017,6 +1139,8 @@ fn run_turn(
     question: &str,
     cfg: &AiConfig,
     store: Option<Store>,
+    log_dir_cfg: Option<&str>,
+    log: bool,
 ) -> Result<String, i32> {
     eprintln!(
         "gev: asking {} ({})…",
@@ -1024,19 +1148,20 @@ fn run_turn(
     );
     let mut session = Session::new();
     session.set_config((*cfg).clone());
+    session.set_system_prompt(CLI_SYSTEM_PROMPT.to_string());
     let cfg = cfg.clone();
-    if let Some(store) = store {
-        session.attach_store(store);
+    if let Some(store) = &store {
+        session.attach_store(store.clone());
+    }
+    if log {
+        attach_cli_logger(&mut session, &cfg, store.as_ref(), log_dir_cfg);
     }
     let target = gev_ai::ailog::TargetInfo {
         kind: "document",
         ranges: Vec::new(),
         breadcrumb: String::new(),
     };
-    let messages = vec![
-        ChatMessage::system(gev_ai::context::system_content(&cfg)),
-        ChatMessage::user(question.to_string()),
-    ];
+    let messages = vec![ChatMessage::user(question.to_string())];
     // The soft-cap gate: the first send over the
     // cap only arms the warning. A one-shot CLI has
     // no second Enter, so it notes the warning on
@@ -1188,6 +1313,23 @@ mod tests {
     }
 
     #[test]
+    fn the_log_flag_needs_a_question_and_keeps_the_guard() {
+        // --log alone is a usage error; --log in
+        // front of a path-like token meets the same
+        // guard as the plain ask (exit 2, before any
+        // config load — these run in-process with no
+        // home staged, so reaching the ask would
+        // change the code); a second flag after
+        // --log is a usage error too.
+        assert_eq!(run(&tokens(&["--log"])), 2);
+        assert_eq!(run(&tokens(&["--log", "main.rs"])), 2);
+        assert_eq!(run(&tokens(&["--log", "--bogus", "hello"])), 2);
+        // And --log is not recognised anywhere but
+        // the lead.
+        assert_eq!(run(&tokens(&["hello", "--log"])), 2);
+    }
+
+    #[test]
     fn there_is_no_ask_verb() {
         // `ask` as a first token is not a verb: it
         // is simply the first word of a question,
@@ -1222,6 +1364,7 @@ mod tests {
         // entirely by Jojo's later A8b decision;
         // the guard has no override.)
         assert!(HELP.contains("gev \"question\""));
+        assert!(HELP.contains("gev --log \"question\""), "the one flag is listed: {HELP}");
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
@@ -1491,7 +1634,13 @@ mod tests {
         question: &str,
     ) -> (i32, Option<String>) {
         match prepare(prompt, &home.ai(), Some(&home.state())) {
-            Ok((cfg, store)) => match run_turn(question, &cfg, store) {
+            Ok((cfg, store, log_dir_cfg)) => match run_turn(
+                question,
+                &cfg,
+                store,
+                log_dir_cfg.as_deref(),
+                false,
+            ) {
                 Ok(answer) => (0, Some(answer)),
                 Err(code) => (code, None),
             },
@@ -1582,7 +1731,7 @@ mod tests {
             .with_line("")
             .with_secret(FLOW_SECRET)
             .with_confirm(true);
-        let (cfg, store) = prepare(&mut prompt, &home.ai(), Some(&home.state()))
+        let (cfg, store, _log_dir_cfg) = prepare(&mut prompt, &home.ai(), Some(&home.state()))
             .expect("the default first run prepares");
         assert_eq!(cfg.provider_name, "OpenRouter");
         assert_eq!(cfg.credential, "openrouter-main");
@@ -1728,7 +1877,7 @@ mod tests {
         let store = gev_ai::gevcard::installed_store(&home.ai())
             .unwrap()
             .expect("a store is installed for the CLI-stored credential");
-        let (code, answer) = match run_turn("second question", &cfg, Some(store)) {
+        let (code, answer) = match run_turn("second question", &cfg, Some(store), None, false) {
             Ok(answer) => (0, Some(answer)),
             Err(code) => (code, None),
         };

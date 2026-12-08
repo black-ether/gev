@@ -679,6 +679,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "gev-ai",
+ "serde_json",
 ]
 
 [[package]]

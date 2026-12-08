@@ -360,6 +360,17 @@ pub struct Session {
     /// configured, and attached here. `None` — the
     /// default — changes nothing at all.
     log: Option<Arc<AiLogger>>,
+    /// A host-supplied system prompt replacing the
+    /// engine's document-protocol core
+    /// (`context::system_content`) on the wire
+    /// (A8b follow-up): a host that does not speak
+    /// the viewer's NEED protocol — the lightweight
+    /// CLI, whose prompt is its own and empty for
+    /// now — sets this; `None` — the default, and
+    /// the editor's permanent state — dispatches
+    /// build the system message from the config
+    /// exactly as before, byte-identically.
+    system_prompt: Option<String>,
     /// The active turn's log id, while a turn runs,
     /// and the per-turn id sequence.
     log_turn: Option<u64>,
@@ -408,6 +419,19 @@ impl Session {
     /// request worker).
     pub fn attach_logger(&mut self, log: Arc<AiLogger>) {
         self.log = Some(log);
+    }
+
+    /// Substitute the host's own system content for
+    /// the engine's document-protocol core on every
+    /// dispatch (see the `system_prompt` field). The
+    /// content is used verbatim — an empty string is
+    /// a legitimate prompt (the CLI's, for now).
+    /// Hosts that never call this — the editor,
+    /// permanently — dispatch with
+    /// `context::system_content` exactly as before;
+    /// that builder itself is untouched.
+    pub fn set_system_prompt(&mut self, content: String) {
+        self.system_prompt = Some(content);
     }
 
     /// Attach the installed credential store
@@ -611,7 +635,11 @@ impl Session {
         let Some(cfg) = self.config.clone() else {
             return;
         };
-        let mut messages = vec![ChatMessage::system(system_content(&cfg))];
+        let system = match &self.system_prompt {
+            Some(content) => content.clone(),
+            None => system_content(&cfg),
+        };
+        let mut messages = vec![ChatMessage::system(system)];
         messages.extend(self.history.iter().cloned());
         // The body is built once, here: the research
         // logger records these exact bytes and the
