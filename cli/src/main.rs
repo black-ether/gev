@@ -102,6 +102,26 @@
 //! never links rrg. Without rrg the turn degrades
 //! to the plain document, announced on stderr.
 //!
+//! A8h adds command generation: `gev -c
+//! "instruction"` prints ONE shell command for
+//! the instruction and never executes it — there
+//! is no code path from the generated text to a
+//! shell; the text is printed, full stop. It has
+//! its own CLI-owned system prompt (the command
+//! prompt, naming the target shell dialect) and
+//! rides the ask path wholesale — resolution, the
+//! A8d freshness gate, invocation-local
+//! overrides, the `--log` opt-in. The shell is
+//! chosen by `--shell <name>` when given, else
+//! detected from environment evidence (never
+//! from the OS alone): on Windows the
+//! `PSModulePath` footprints distinguish
+//! PowerShell 7 from Windows PowerShell 5.1, with
+//! `COMSPEC` → cmd behind them; on Unix the
+//! `$SHELL` basename. No document context and no
+//! pipes for `-c` in v1 — a content-bearing pipe
+//! beside `-c` is a usage error.
+//!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
 //! deltas, no NEED protocol text); progress,
@@ -126,6 +146,8 @@ gev — ask a question, answered by your configured AI provider
 USAGE:
     gev \"question\"             ask
     … | gev \"question\"         piped text is the document (no question: the question)
+    gev -c \"instruction\"       print a shell command for it
+    gev -c \"…\" --shell <name>  in that shell's dialect
     gev --log \"question\"       ask, with research logging
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
@@ -300,6 +322,15 @@ enum AskParseError {
     MissingValue(&'static str),
     /// A `--` token after the question started.
     FlagInQuestion(String),
+    /// A `--shell` value that is not a supported
+    /// shell name (A8h).
+    UnknownShell(String),
+    /// A token in the `-c` form that is neither
+    /// the instruction nor a flag (A8h).
+    ExtraArgument(String),
+    /// A flag that belongs to the ask form used
+    /// with `-c` (A8h): `--file`.
+    NotWithCommand(&'static str),
 }
 
 impl AskParseError {
@@ -314,6 +345,17 @@ impl AskParseError {
             AskParseError::FlagInQuestion(flag) => format!(
                 "gev: flags must lead the question — {flag} comes after \
                  it started (see `gev --help`)\n"
+            ),
+            AskParseError::UnknownShell(name) => format!(
+                "gev: unknown shell '{name}' — supported shells: \
+                 {SUPPORTED_SHELLS} (see `gev --help`)\n"
+            ),
+            AskParseError::ExtraArgument(token) => format!(
+                "gev: unexpected argument {token} — `gev -c` takes \
+                 exactly one instruction (see `gev --help`)\n"
+            ),
+            AskParseError::NotWithCommand(flag) => format!(
+                "gev: {flag} does not apply to `gev -c` (see `gev --help`)\n"
             ),
         }
     }
@@ -370,6 +412,470 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     Ok(parsed)
 }
 
+// ---- Command generation (A8h) -------------------
+//
+// `gev -c "instruction"` prints ONE shell command
+// for the instruction. Generation only: the text
+// is printed, never executed — this module has no
+// path from a model's reply to a shell. The form
+// rides the ask path (resolution, the A8d
+// freshness gate, invocation-local overrides,
+// credential rules, the `--log` opt-in) with its
+// own CLI-owned system prompt naming the target
+// shell dialect.
+//
+// Grammar: `-c` is found while the leading ask
+// flags are still being scanned (`--log`,
+// `--provider`, `--model`, `--shell` may precede
+// it); `-c` takes exactly one instruction token;
+// after it, only flags may follow (`--shell`
+// commonly rides there: `gev -c "…" --shell
+// pwsh`). A `-c` appearing after a question token
+// is just question text — the ask route owns it.
+
+/// The supported `--shell` names, spelled as the
+/// usage error lists them.
+const SUPPORTED_SHELLS: &str = "powershell, pwsh, cmd, bash, sh, zsh, fish";
+
+/// A shell dialect the command prompt can target.
+/// Windows PowerShell 5.1 and PowerShell 7 are
+/// distinct dialects (Jojo's shell ruling): their
+/// syntax genuinely differs (`&&` chaining parses
+/// in 7 and not in 5.1), so neither detection nor
+/// `--shell` may blur them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShellDialect {
+    PowerShell51,
+    PowerShell7,
+    Cmd,
+    Bash,
+    Sh,
+    Zsh,
+    Fish,
+}
+
+impl ShellDialect {
+    /// The dialect's name as the generation
+    /// prompt and the progress line speak it.
+    /// Family-level, never an invented minor
+    /// version: the exact version is not
+    /// env-reliable, so the prompt names the
+    /// dialect that decides the syntax.
+    fn prompt_name(self) -> &'static str {
+        match self {
+            ShellDialect::PowerShell51 => "Windows PowerShell 5.1",
+            ShellDialect::PowerShell7 => "PowerShell 7",
+            ShellDialect::Cmd => "cmd",
+            ShellDialect::Bash => "bash",
+            ShellDialect::Sh => "sh",
+            ShellDialect::Zsh => "zsh",
+            ShellDialect::Fish => "fish",
+        }
+    }
+
+    /// The family whose broadly-compatible syntax
+    /// the prompt asks for when the dialect rests
+    /// on the fallback rather than evidence.
+    fn family_name(self) -> &'static str {
+        match self {
+            ShellDialect::PowerShell51 | ShellDialect::PowerShell7 => "PowerShell",
+            ShellDialect::Cmd => "cmd",
+            ShellDialect::Bash => "bash",
+            ShellDialect::Sh => "POSIX sh",
+            ShellDialect::Zsh => "zsh",
+            ShellDialect::Fish => "fish",
+        }
+    }
+}
+
+/// How the invocation's shell was chosen: an
+/// explicit `--shell` always wins; detection
+/// reads environment evidence; the fallback is
+/// the platform family with no evidence behind
+/// it, and is named as a fallback wherever the
+/// choice is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShellBasis {
+    Explicit,
+    Detected,
+    Fallback,
+}
+
+/// Parse a `--shell` name. `powershell` is the
+/// 5.1 dialect and `pwsh` is the 7 dialect —
+/// the distinction is the ruling's whole point.
+fn parse_shell_dialect(name: &str) -> Option<ShellDialect> {
+    match name {
+        "powershell" => Some(ShellDialect::PowerShell51),
+        "pwsh" => Some(ShellDialect::PowerShell7),
+        "cmd" => Some(ShellDialect::Cmd),
+        "bash" => Some(ShellDialect::Bash),
+        "sh" => Some(ShellDialect::Sh),
+        "zsh" => Some(ShellDialect::Zsh),
+        "fish" => Some(ShellDialect::Fish),
+        _ => None,
+    }
+}
+
+/// Detect the shell from environment evidence —
+/// env inspection only: no process-tree walking,
+/// no spawning a shell to ask it. The shell is
+/// never inferred from the OS alone; `windows`
+/// only decides WHICH evidence to read.
+///
+/// Windows: `PSModulePath` is set by the
+/// PowerShell host that launched this process,
+/// and its entries carry the dialect's footprint
+/// — a `PowerShell\7` component or the per-user
+/// `PowerShell\Modules` layout is pwsh 7; a
+/// `WindowsPowerShell` component is 5.1. (The
+/// per-user check keys on `\powershell\modules`
+/// with its leading separator: the 5.1 path's
+/// `WindowsPowerShell\Modules` contains the
+/// substring `powershell\modules` but never
+/// `\powershell\modules`.) Neither footprint →
+/// `COMSPEC` names cmd. No evidence at all → the
+/// family fallback (Windows PowerShell 5.1),
+/// reported as a fallback.
+///
+/// Unix: the `$SHELL` basename, for the named
+/// shells; anything else (or nothing) → the sh
+/// fallback, reported as a fallback.
+fn detect_shell(
+    get: &dyn Fn(&str) -> Option<String>,
+    windows: bool,
+) -> (ShellDialect, ShellBasis) {
+    if windows {
+        if let Some(modules) = get("PSModulePath") {
+            let entries: Vec<String> = modules
+                .split(';')
+                .map(|e| e.to_lowercase().replace('/', "\\"))
+                .collect();
+            if entries
+                .iter()
+                .any(|e| e.contains("powershell\\7") || e.contains("\\powershell\\modules"))
+            {
+                return (ShellDialect::PowerShell7, ShellBasis::Detected);
+            }
+            if entries.iter().any(|e| e.contains("windowspowershell")) {
+                return (ShellDialect::PowerShell51, ShellBasis::Detected);
+            }
+        }
+        if get("COMSPEC").is_some() {
+            return (ShellDialect::Cmd, ShellBasis::Detected);
+        }
+        (ShellDialect::PowerShell51, ShellBasis::Fallback)
+    } else {
+        if let Some(shell) = get("SHELL") {
+            let base = shell.rsplit('/').next().unwrap_or("");
+            let dialect = match base {
+                "bash" => Some(ShellDialect::Bash),
+                "zsh" => Some(ShellDialect::Zsh),
+                "fish" => Some(ShellDialect::Fish),
+                "sh" => Some(ShellDialect::Sh),
+                _ => None,
+            };
+            if let Some(dialect) = dialect {
+                return (dialect, ShellBasis::Detected);
+            }
+        }
+        (ShellDialect::Sh, ShellBasis::Fallback)
+    }
+}
+
+/// An environment read for detection, in the
+/// shape `detect_shell` consumes.
+fn env_string(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// The CLI's command-generation system prompt —
+/// its own constant, separate from the blank ask
+/// prompt and from the editor's prompts. It names
+/// the target dialect; on the fallback basis it
+/// additionally asks for the family's
+/// broadly-compatible syntax, since no exact
+/// dialect was established.
+fn command_system_prompt(dialect: ShellDialect, basis: ShellBasis) -> String {
+    let name = dialect.prompt_name();
+    let mut prompt = format!(
+        "You are a shell command generator. The user's shell is {name}. \
+         Reply with exactly one command, in {name} syntax, that does what \
+         the instruction asks. Output the command and nothing else: no \
+         Markdown code fences, no explanation, no comments, nothing \
+         before or after the command."
+    );
+    if basis == ShellBasis::Fallback {
+        prompt.push_str(&format!(
+            " The exact shell could not be determined, so use broadly \
+             compatible {} syntax and avoid version-specific features.",
+            dialect.family_name()
+        ));
+    }
+    prompt
+}
+
+/// The model's reply, made printable as the
+/// command: surrounding whitespace trimmed, and
+/// ONE surrounding Markdown fence stripped when
+/// the model disobeyed the prompt and wrapped
+/// its answer anyway (defensive; the fence's
+/// language-tag line goes with it). Anything
+/// else is verbatim.
+fn clean_command_output(answer: &str) -> String {
+    let text = answer.trim();
+    if text.len() >= 6 && text.starts_with("```") && text.ends_with("```") {
+        let inner = &text[3..text.len() - 3];
+        let inner = match inner.find('\n') {
+            Some(idx) => &inner[idx + 1..],
+            None => inner,
+        };
+        return inner.trim().to_string();
+    }
+    text.to_string()
+}
+
+/// The `-c` form, fully parsed: the instruction,
+/// the shell name as given (validated during the
+/// parse), and the ask flags it composes with.
+struct CommandArgs {
+    log: bool,
+    shell: Option<ShellDialect>,
+    selection: Selection,
+    instruction: String,
+}
+
+/// Find and parse the `-c` form. `None` — no
+/// `-c` stands in the leading-flag region — is
+/// the ask route's signal to proceed as an ask;
+/// `Some` carries the command form's parse, or
+/// the usage error it failed with.
+fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseError>> {
+    let mut log = false;
+    let mut shell: Option<String> = None;
+    let mut selection = Selection::default();
+    // Phase 1: scan the leading flags for `-c`.
+    // A question token (or an ask-only flag, or an
+    // unknown flag) ends the scan — the argv is
+    // the ask route's, and its own parse rules on
+    // it.
+    let mut i = 0;
+    loop {
+        let arg = args.get(i)?.as_str();
+        match arg {
+            "-c" => break,
+            "--log" => {
+                log = true;
+                i += 1;
+            }
+            "--provider" | "--model" | "--shell" => {
+                let flag: &'static str = match arg {
+                    "--provider" => "--provider",
+                    "--model" => "--model",
+                    _ => "--shell",
+                };
+                let value = match args.get(i + 1) {
+                    Some(value) if !value.starts_with("--") => value.clone(),
+                    _ => return Some(Err(AskParseError::MissingValue(flag))),
+                };
+                match arg {
+                    "--provider" => selection.provider = Some(value),
+                    "--model" => selection.model = Some(value),
+                    _ => shell = Some(value),
+                }
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    // Phase 2: the instruction is the one token
+    // after `-c`.
+    let instruction = match args.get(i + 1) {
+        Some(value) if !value.starts_with("--") => value.clone(),
+        _ => return Some(Err(AskParseError::MissingValue("-c"))),
+    };
+    // Phase 3: only flags may follow the
+    // instruction.
+    let mut j = i + 2;
+    while j < args.len() {
+        let arg = args[j].as_str();
+        match arg {
+            "--log" => {
+                log = true;
+                j += 1;
+            }
+            "--provider" | "--model" | "--shell" => {
+                let flag: &'static str = match arg {
+                    "--provider" => "--provider",
+                    "--model" => "--model",
+                    _ => "--shell",
+                };
+                let value = match args.get(j + 1) {
+                    Some(value) if !value.starts_with("--") => value.clone(),
+                    _ => return Some(Err(AskParseError::MissingValue(flag))),
+                };
+                match arg {
+                    "--provider" => selection.provider = Some(value),
+                    "--model" => selection.model = Some(value),
+                    _ => shell = Some(value),
+                }
+                j += 2;
+            }
+            "--file" => return Some(Err(AskParseError::NotWithCommand("--file"))),
+            _ if arg.starts_with("--") => {
+                return Some(Err(AskParseError::UnknownFlag(arg.to_string())));
+            }
+            _ => return Some(Err(AskParseError::ExtraArgument(arg.to_string()))),
+        }
+    }
+    // The shell name is validated here, in the
+    // parse, so an unknown name is a usage error
+    // before any configuration is loaded.
+    let shell = match shell {
+        Some(name) => match parse_shell_dialect(&name) {
+            Some(dialect) => Some(dialect),
+            None => return Some(Err(AskParseError::UnknownShell(name))),
+        },
+        None => None,
+    };
+    Some(Ok(CommandArgs {
+        log,
+        shell,
+        selection,
+        instruction,
+    }))
+}
+
+/// The command route: resolve the shell (explicit
+/// `--shell` over detection, always), refuse a
+/// piped document (v1 has no document context for
+/// `-c`), and run the generation. Piped stdin is
+/// refused only when it carries content — a
+/// whitespace-only pipe is no input at all, the
+/// ask route's own rule.
+fn command_route(parsed: CommandArgs, piped: Option<&str>) -> i32 {
+    if piped.filter(|text| !text.trim().is_empty()).is_some() {
+        eprintln!(
+            "gev: piped stdin does not apply to `gev -c` — the \
+             instruction is its argument (see `gev --help`)"
+        );
+        return 2;
+    }
+    let (dialect, basis) = match parsed.shell {
+        Some(dialect) => (dialect, ShellBasis::Explicit),
+        None => detect_shell(&env_string, cfg!(windows)),
+    };
+    command(&CommandSpec {
+        instruction: parsed.instruction,
+        selection: parsed.selection,
+        log: parsed.log,
+        dialect,
+        basis,
+    })
+}
+
+/// One command generation, fully specified: the
+/// instruction, the invocation-local selection,
+/// the log flag, and the resolved shell with its
+/// basis.
+struct CommandSpec {
+    instruction: String,
+    selection: Selection,
+    log: bool,
+    dialect: ShellDialect,
+    basis: ShellBasis,
+}
+
+fn command(spec: &CommandSpec) -> i32 {
+    let mut prompt = TerminalPrompt::new();
+    command_with_prompt(spec, &mut prompt)
+}
+
+/// `command` over a given prompt seam — the
+/// shape the in-process flow tests drive. The
+/// ask's own spine, unchanged: configuration
+/// resolution in `prepare`, the A8d freshness
+/// gate at the dispatch boundary, then the turn
+/// — a bare turn (no document) whose reply is
+/// cleaned and printed. The generated text goes
+/// to stdout and nowhere else; nothing in this
+/// path executes it.
+fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
+    let Some(ai_path) = gev_ai::paths::config_file_path_with(&env_get, "ai.toml") else {
+        eprintln!(
+            "gev: no configuration directory could be resolved (no home \
+             directory), so no provider configuration can be loaded"
+        );
+        return 1;
+    };
+    let state_path: Option<PathBuf> =
+        gev_ai::paths::config_file_path_with(&env_get, "state.toml");
+    let (cfg, store, log_dir_cfg) =
+        match prepare(prompt, &ai_path, state_path.as_deref(), &spec.selection) {
+            Ok(triple) => triple,
+            Err(code) => return code,
+        };
+    match dispatch_command_after_prepare(
+        &Turn::bare(&spec.instruction),
+        &cfg,
+        store,
+        log_dir_cfg.as_deref(),
+        spec.log,
+        &ai_path,
+        state_path.as_deref(),
+        &spec.selection,
+        spec.dialect,
+        spec.basis,
+    ) {
+        Ok(answer) => {
+            let text = clean_command_output(&answer);
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = lock.write_all(text.as_bytes());
+            let _ = lock.write_all(b"\n");
+            let _ = lock.flush();
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+/// The command form's dispatch boundary: the
+/// same A8d pre-dispatch freshness check as the
+/// ask's, then the turn under the command prompt
+/// and its own progress line (the shell and its
+/// basis, named on stderr — the dialect the user
+/// is about to read is never a surprise).
+fn dispatch_command_after_prepare(
+    turn: &Turn,
+    cfg: &AiConfig,
+    store: Option<Store>,
+    log_dir_cfg: Option<&str>,
+    log: bool,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    sel: &Selection,
+    dialect: ShellDialect,
+    basis: ShellBasis,
+) -> Result<String, i32> {
+    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel)?;
+    let announce = match basis {
+        ShellBasis::Fallback => {
+            format!("gev: generating command ({}, fallback)…", dialect.prompt_name())
+        }
+        _ => format!("gev: generating command ({})…", dialect.prompt_name()),
+    };
+    run_turn(
+        turn,
+        cfg,
+        store,
+        log_dir_cfg,
+        log,
+        &announce,
+        &command_system_prompt(dialect, basis),
+    )
+}
+
 /// The ask route: parse, guard, resolve stdin,
 /// and run the ask. Stdin's two roles (A8f,
 /// plan §3): with no question argument, piped
@@ -383,6 +889,19 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
 /// collected from stdin (`None` — a terminal, or
 /// nothing piped — in every in-process test).
 fn ask_route(args: &[String], piped: Option<&str>) -> i32 {
+    // The `-c` form (A8h) is recognised first,
+    // while its flag region is being scanned; an
+    // argv with no `-c` there falls through to
+    // the ask parse untouched.
+    if let Some(command) = parse_command_args(args) {
+        return match command {
+            Ok(parsed) => command_route(parsed, piped),
+            Err(err) => {
+                eprint!("{}", err.render());
+                2
+            }
+        };
+    }
     let parsed = match parse_ask_args(args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -3967,7 +4486,8 @@ fn dispatch_after_prepare(
     sel: &Selection,
 ) -> Result<String, i32> {
     verify_fresh_before_dispatch(ai_path, state_path, cfg, sel)?;
-    run_turn(turn, cfg, store, log_dir_cfg, log)
+    let announce = format!("gev: asking {} ({})…", cfg.provider_name, cfg.model);
+    run_turn(turn, cfg, store, log_dir_cfg, log, &announce, CLI_SYSTEM_PROMPT)
 }
 
 /// One ask, fully specified (A8f): the question,
@@ -4201,15 +4721,14 @@ fn run_turn(
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
+    announce: &str,
+    system_prompt: &str,
 ) -> Result<String, i32> {
     let question = turn.question.as_str();
-    eprintln!(
-        "gev: asking {} ({})…",
-        cfg.provider_name, cfg.model
-    );
+    eprintln!("{announce}");
     let mut session = Session::new();
     session.set_config((*cfg).clone());
-    session.set_system_prompt(CLI_SYSTEM_PROMPT.to_string());
+    session.set_system_prompt(system_prompt.to_string());
     let cfg = cfg.clone();
     if let Some(store) = &store {
         session.attach_store(store.clone());
@@ -4459,6 +4978,243 @@ mod tests {
         assert_eq!(run(&tokens(&["--file"])), 2);
         assert_eq!(run(&tokens(&["--provider"])), 2);
         assert_eq!(run(&tokens(&["hello", "--model", "x"])), 2);
+    }
+
+    // ---- A8h command generation ------------------
+    //
+    // The `-c` grammar, the shell evidence table,
+    // the command prompt, and the output cleaning —
+    // all pure, all pinned here. The flow through
+    // prepare + the freshness gate + the stub is
+    // pinned with the flow tests below; the binary
+    // level is cli/tests/cli_command.rs.
+
+    #[test]
+    fn command_form_parses_in_its_flag_region() {
+        // The plain form.
+        let parsed = parse_command_args(&tokens(&["-c", "list files"]))
+            .expect("the -c form is present")
+            .expect("it parses");
+        assert_eq!(parsed.instruction, "list files");
+        assert_eq!(parsed.shell, None);
+        assert!(!parsed.log);
+        // --shell rides after the instruction (the
+        // checklist's shape), and before -c alike.
+        let parsed = parse_command_args(&tokens(&["-c", "list files", "--shell", "pwsh"]))
+            .expect("present")
+            .expect("parses");
+        assert_eq!(parsed.shell, Some(ShellDialect::PowerShell7));
+        let parsed = parse_command_args(&tokens(&["--shell", "bash", "-c", "list files"]))
+            .expect("present")
+            .expect("parses");
+        assert_eq!(parsed.shell, Some(ShellDialect::Bash));
+        // The ask flags compose: --log and the
+        // invocation-local overrides, on both sides.
+        let parsed = parse_command_args(&tokens(&[
+            "--log",
+            "--provider",
+            "Beta",
+            "-c",
+            "list files",
+            "--model",
+            "m-1",
+        ]))
+        .expect("present")
+        .expect("parses");
+        assert!(parsed.log);
+        assert_eq!(parsed.selection.provider.as_deref(), Some("Beta"));
+        assert_eq!(parsed.selection.model.as_deref(), Some("m-1"));
+        // No `-c` in the flag region — a question
+        // that merely mentions it, and a plain ask —
+        // are the ask route's, untouched.
+        assert!(parse_command_args(&tokens(&["what", "does", "-c", "do"])).is_none());
+        assert!(parse_command_args(&tokens(&["--log", "a question"])).is_none());
+        assert!(parse_command_args(&tokens(&[])).is_none());
+    }
+
+    #[test]
+    fn command_form_shapes_are_usage_errors() {
+        // No instruction after -c.
+        assert!(matches!(
+            parse_command_args(&tokens(&["-c"])),
+            Some(Err(AskParseError::MissingValue("-c")))
+        ));
+        // An unknown shell name, decided in the
+        // parse — the error lists the supported set.
+        assert!(matches!(
+            parse_command_args(&tokens(&["-c", "anything", "--shell", "tcsh"])),
+            Some(Err(AskParseError::UnknownShell(_)))
+        ));
+        let rendered = match parse_command_args(&tokens(&["-c", "anything", "--shell", "tcsh"])) {
+            Some(Err(err)) => err.render(),
+            _ => panic!("the unknown shell is a usage error"),
+        };
+        assert!(rendered.contains("powershell, pwsh, cmd, bash, sh, zsh, fish"), "{rendered}");
+        // A second bare token is not a second
+        // instruction.
+        assert!(matches!(
+            parse_command_args(&tokens(&["-c", "one", "two"])),
+            Some(Err(AskParseError::ExtraArgument(_)))
+        ));
+        // --file belongs to the ask form.
+        assert!(matches!(
+            parse_command_args(&tokens(&["-c", "one", "--file", "x.rs"])),
+            Some(Err(AskParseError::NotWithCommand("--file")))
+        ));
+        // Through run(): all decided at parse, exit
+        // 2, before any config load or request.
+        assert_eq!(run(&tokens(&["-c"])), 2);
+        assert_eq!(run(&tokens(&["-c", "anything", "--shell", "tcsh"])), 2);
+        assert_eq!(run(&tokens(&["-c", "one", "two"])), 2);
+    }
+
+    #[test]
+    fn command_form_refuses_a_piped_document() {
+        // v1 has no document context for -c: a
+        // content-bearing pipe beside it is a usage
+        // error, decided in the route before any
+        // configuration is read. (The whitespace-only
+        // pipe — no input at all, by the ask route's
+        // rule — proceeds into the command path, so
+        // it is pinned at binary level in
+        // cli/tests/cli_command.rs, where the child
+        // process owns a temp home.)
+        assert_eq!(
+            run_with_stdin(&tokens(&["-c", "summarize"]), Some("git log output")),
+            2
+        );
+    }
+
+    #[test]
+    fn shell_names_distinguish_the_powershell_dialects() {
+        // Jojo's ruling: `powershell` is the 5.1
+        // dialect, `pwsh` is the 7 dialect — in
+        // explicit selection as in detection.
+        assert_eq!(parse_shell_dialect("powershell"), Some(ShellDialect::PowerShell51));
+        assert_eq!(parse_shell_dialect("pwsh"), Some(ShellDialect::PowerShell7));
+        assert_eq!(parse_shell_dialect("cmd"), Some(ShellDialect::Cmd));
+        assert_eq!(parse_shell_dialect("bash"), Some(ShellDialect::Bash));
+        assert_eq!(parse_shell_dialect("sh"), Some(ShellDialect::Sh));
+        assert_eq!(parse_shell_dialect("zsh"), Some(ShellDialect::Zsh));
+        assert_eq!(parse_shell_dialect("fish"), Some(ShellDialect::Fish));
+        assert_eq!(parse_shell_dialect("tcsh"), None);
+        assert_eq!(ShellDialect::PowerShell51.prompt_name(), "Windows PowerShell 5.1");
+        assert_eq!(ShellDialect::PowerShell7.prompt_name(), "PowerShell 7");
+    }
+
+    #[test]
+    fn shell_detection_reads_the_env_evidence() {
+        use std::collections::HashMap;
+        let detect = |pairs: &[(&str, &str)], windows: bool| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            detect_shell(&|name| map.get(name).cloned(), windows)
+        };
+        // pwsh 7's footprint: the versioned module
+        // path, and the per-user PowerShell\Modules
+        // layout.
+        assert_eq!(
+            detect(
+                &[("PSModulePath", "C:\\Program Files\\PowerShell\\7\\Modules")],
+                true
+            ),
+            (ShellDialect::PowerShell7, ShellBasis::Detected)
+        );
+        assert_eq!(
+            detect(
+                &[("PSModulePath", "C:\\Users\\u\\Documents\\PowerShell\\Modules;C:\\Program Files\\PowerShell\\7\\Modules")],
+                true
+            ),
+            (ShellDialect::PowerShell7, ShellBasis::Detected)
+        );
+        // 5.1's footprint: WindowsPowerShell paths —
+        // including its per-user Modules path, whose
+        // `powershell\modules` substring must NOT
+        // trip the pwsh check (no leading separator
+        // before `powershell` there).
+        assert_eq!(
+            detect(
+                &[("PSModulePath", "C:\\Users\\u\\Documents\\WindowsPowerShell\\Modules;C:\\Program Files\\WindowsPowerShell\\Modules")],
+                true
+            ),
+            (ShellDialect::PowerShell51, ShellBasis::Detected)
+        );
+        // No PowerShell footprint: COMSPEC names cmd.
+        assert_eq!(
+            detect(&[("COMSPEC", "C:\\Windows\\system32\\cmd.exe")], true),
+            (ShellDialect::Cmd, ShellBasis::Detected)
+        );
+        // No evidence at all on Windows: the family
+        // fallback, named as one.
+        assert_eq!(detect(&[], true), (ShellDialect::PowerShell51, ShellBasis::Fallback));
+        // Unix: the $SHELL basename for the named
+        // shells; an unnamed shell or none at all
+        // falls back to sh.
+        assert_eq!(
+            detect(&[("SHELL", "/bin/bash")], false),
+            (ShellDialect::Bash, ShellBasis::Detected)
+        );
+        assert_eq!(
+            detect(&[("SHELL", "/usr/local/bin/zsh")], false),
+            (ShellDialect::Zsh, ShellBasis::Detected)
+        );
+        assert_eq!(
+            detect(&[("SHELL", "/usr/bin/fish")], false),
+            (ShellDialect::Fish, ShellBasis::Detected)
+        );
+        assert_eq!(
+            detect(&[("SHELL", "/bin/tcsh")], false),
+            (ShellDialect::Sh, ShellBasis::Fallback)
+        );
+        assert_eq!(detect(&[], false), (ShellDialect::Sh, ShellBasis::Fallback));
+    }
+
+    #[test]
+    fn the_command_prompt_names_the_dialect() {
+        let prompt = command_system_prompt(ShellDialect::PowerShell7, ShellBasis::Explicit);
+        assert!(prompt.contains("PowerShell 7"), "{prompt}");
+        assert!(prompt.contains("exactly one command"), "{prompt}");
+        assert!(prompt.contains("no Markdown code fences"), "{prompt}");
+        // The prompt is the CLI's own — never the
+        // editor's document-protocol text, and never
+        // an invented minor version.
+        assert!(!prompt.contains("code-outline viewer"), "{prompt}");
+        let prompt51 = command_system_prompt(ShellDialect::PowerShell51, ShellBasis::Detected);
+        assert!(prompt51.contains("Windows PowerShell 5.1"), "{prompt51}");
+        // On the fallback basis the prompt asks for
+        // the family's broadly-compatible syntax.
+        let fallback = command_system_prompt(ShellDialect::Sh, ShellBasis::Fallback);
+        assert!(fallback.contains("broadly compatible POSIX sh syntax"), "{fallback}");
+        let fallback_ps = command_system_prompt(ShellDialect::PowerShell51, ShellBasis::Fallback);
+        assert!(fallback_ps.contains("broadly compatible PowerShell syntax"), "{fallback_ps}");
+    }
+
+    #[test]
+    fn command_output_cleaning_strips_one_fence() {
+        // Unfenced: verbatim but for the trim.
+        assert_eq!(clean_command_output("git status"), "git status");
+        assert_eq!(clean_command_output("  git status \n"), "git status");
+        // One surrounding fence goes, with or
+        // without a language tag.
+        assert_eq!(clean_command_output("```\ngit status\n```"), "git status");
+        assert_eq!(
+            clean_command_output("```powershell\nGet-ChildItem -Recurse\n```"),
+            "Get-ChildItem -Recurse"
+        );
+        assert_eq!(clean_command_output("```git status```"), "git status");
+        // A multi-line command survives whole.
+        assert_eq!(
+            clean_command_output("```bash\nls -la\nwc -l\n```"),
+            "ls -la\nwc -l"
+        );
+        // Text that merely contains backticks is
+        // not a fence and stays verbatim.
+        assert_eq!(
+            clean_command_output("echo `date`"),
+            "echo `date`"
+        );
     }
 
     // ---- A8f snapshot identity -------------------
@@ -4867,6 +5623,8 @@ auth = \"none\"
         // entirely by Jojo's later A8b decision;
         // the guard has no override.)
         assert!(HELP.contains("gev \"question\""));
+        assert!(HELP.contains("gev -c \"instruction\""), "the -c form is listed since A8h: {HELP}");
+        assert!(HELP.contains("--shell <name>"), "the shell flag is listed since A8h: {HELP}");
         assert!(HELP.contains("gev --log \"question\""), "the one flag is listed: {HELP}");
         assert!(HELP.contains("gev --file <path>"), "file is listed since A8f: {HELP}");
         assert!(HELP.contains("gev --provider <name>"), "provider is listed since A8f: {HELP}");
@@ -4882,10 +5640,11 @@ auth = \"none\"
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
-            HELP.lines().count() <= 16,
+            HELP.lines().count() <= 18,
             "the help stays a conventional usage block (bound re-based \
              12 -> 15 at A8f for the three ask-flag lines, 15 -> 16 at \
-             A8g for the stdin line): {HELP}"
+             A8g for the stdin line, 16 -> 18 at A8h for the -c and \
+             --shell lines): {HELP}"
         );
     }
     // ---- A8b setup-flow tests ---------------------
@@ -5010,6 +5769,7 @@ auth = \"none\"
         base_url: String,
         addr: std::net::SocketAddr,
         heads: Arc<Mutex<Vec<String>>>,
+        bodies: Arc<Mutex<Vec<String>>>,
         dropped: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
@@ -5027,6 +5787,7 @@ auth = \"none\"
         stream: &mut std::net::TcpStream,
         models_ok: bool,
         heads: &Mutex<Vec<String>>,
+        bodies: &Mutex<Vec<String>>,
     ) -> bool {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -5061,6 +5822,10 @@ auth = \"none\"
             }
         }
         heads.lock().unwrap_or_else(|e| e.into_inner()).push(head.clone());
+        bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
         let response = if head.contains(" /models") || head.contains("/models ") {
             if models_ok {
                 let body = "{\"data\":[{\"id\":\"stub/alpha-1\"},{\"id\":\"stub/beta-2\"}]}";
@@ -5095,9 +5860,10 @@ auth = \"none\"
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let heads = Arc::new(Mutex::new(Vec::new()));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
         let dropped = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (h, d, s) = (heads.clone(), dropped.clone(), stop.clone());
+        let (h, b, d, s) = (heads.clone(), bodies.clone(), dropped.clone(), stop.clone());
         let handle = std::thread::spawn(move || {
             while !s.load(Ordering::SeqCst) {
                 let (mut stream, _) = match listener.accept() {
@@ -5110,7 +5876,7 @@ auth = \"none\"
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
-                if !flow_serve(&mut stream, models_ok, &h) {
+                if !flow_serve(&mut stream, models_ok, &h, &b) {
                     d.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -5119,6 +5885,7 @@ auth = \"none\"
             base_url: format!("http://{addr}/v1"),
             addr,
             heads,
+            bodies,
             dropped,
             stop,
             handle: Some(handle),
@@ -5134,6 +5901,12 @@ auth = \"none\"
                 .into_iter()
                 .filter(|h| h.contains("/chat/completions"))
                 .collect()
+        }
+        /// The request bodies, verbatim, in
+        /// arrival order (the A8h flow tests read
+        /// the system message off the wire here).
+        fn bodies(&self) -> Vec<String> {
+            self.bodies.lock().unwrap_or_else(|e| e.into_inner()).clone()
         }
         fn dropped(&self) -> usize {
             self.dropped.load(Ordering::SeqCst)
@@ -5406,7 +6179,15 @@ auth = \"none\"
         let store = gev_ai::gevcard::installed_store(&home.ai())
             .unwrap()
             .expect("a store is installed for the CLI-stored credential");
-        let (code, answer) = match run_turn(&Turn::bare("second question"), &cfg, Some(store), None, false) {
+        let (code, answer) = match run_turn(
+            &Turn::bare("second question"),
+            &cfg,
+            Some(store),
+            None,
+            false,
+            "gev: asking (test)",
+            CLI_SYSTEM_PROMPT,
+        ) {
             Ok(answer) => (0, Some(answer)),
             Err(code) => (code, None),
         };
@@ -5723,6 +6504,196 @@ auth = \"none\"
             stub.chat_heads().is_empty(),
             "zero chat requests reached the stub: {:?}",
             stub.heads()
+        );
+        assert_eq!(stub.dropped(), 0);
+    }
+
+    // ---- A8h command generation (flow) -----------
+    //
+    // The `-c` spine in-process: prepare + the
+    // command dispatch (freshness gate, then the
+    // turn under the command prompt), over the
+    // flow stub. The dialect is read off the wire
+    // from the recorded request bodies; stdout
+    // itself (cleaning, the trailing newline, the
+    // never-executes pin) is binary-level in
+    // cli/tests/cli_command.rs.
+
+    /// Drive prepare + the command dispatch
+    /// exactly as the `-c` route does, returning
+    /// the exit code and the raw committed answer.
+    fn flow_command(
+        prompt: &mut ScriptedPrompt,
+        home: &FlowHome,
+        instruction: &str,
+        sel: &Selection,
+        dialect: ShellDialect,
+        basis: ShellBasis,
+    ) -> (i32, Option<String>) {
+        match prepare(prompt, &home.ai(), Some(&home.state()), sel) {
+            Ok((cfg, store, log_dir_cfg)) => match dispatch_command_after_prepare(
+                &Turn::bare(instruction),
+                &cfg,
+                store,
+                log_dir_cfg.as_deref(),
+                false,
+                &home.ai(),
+                Some(&home.state()),
+                sel,
+                dialect,
+                basis,
+            ) {
+                Ok(answer) => (0, Some(answer)),
+                Err(code) => (code, None),
+            },
+            Err(code) => (code, None),
+        }
+    }
+
+    #[test]
+    fn a8h_command_flow_sends_the_dialect_prompt() {
+        let stub = start_flow_stub(true);
+        let home = a8d_home("cmd-dialects", &stub, "");
+        let mut prompt = ScriptedPrompt::new();
+        // Explicit pwsh: the system message names
+        // PowerShell 7 — and not the 5.1 dialect.
+        let (code, answer) = flow_command(
+            &mut prompt,
+            &home,
+            "list files",
+            &Selection::NONE,
+            ShellDialect::PowerShell7,
+            ShellBasis::Explicit,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("The user's shell is PowerShell 7."),
+            "the system message names the pwsh dialect: {}",
+            bodies[0]
+        );
+        assert!(
+            !bodies[0].contains("Windows PowerShell 5.1"),
+            "the 5.1 dialect is not named: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("list files"),
+            "the instruction rides as the user message: {}",
+            bodies[0]
+        );
+        // Explicit powershell: the 5.1 dialect, same
+        // home, a second request.
+        let (code, _) = flow_command(
+            &mut prompt,
+            &home,
+            "list files",
+            &Selection::NONE,
+            ShellDialect::PowerShell51,
+            ShellBasis::Explicit,
+        );
+        assert_eq!(code, 0);
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies[1].contains("The user's shell is Windows PowerShell 5.1."),
+            "the system message names the 5.1 dialect: {}",
+            bodies[1]
+        );
+        assert_eq!(stub.dropped(), 0);
+    }
+
+    #[test]
+    fn a8h_command_dispatch_refuses_a_freshness_change_with_zero_requests() {
+        let stub = start_flow_stub(true);
+        let home = a8d_home("cmd-fresh", &stub, "");
+        let mut prompt = ScriptedPrompt::new();
+        let (cfg, store, log_dir_cfg) =
+            prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
+                .expect("the staged home prepares");
+        // Process B moves the endpoint after
+        // prepare: the -c dispatch hits the same
+        // A8d gate as the ask's and refuses.
+        let moved = stub.base_url.trim_end_matches("/v1").to_string() + "/v2";
+        std::fs::write(
+            home.ai(),
+            format!(
+                "[[providers]]\nname = \"Flow Alpha\"\nbase_url = \"{moved}\"\nmodel = \"stub/alpha-1\"\napi_key_env = \"\"\n"
+            ),
+        )
+        .unwrap();
+        let result = dispatch_command_after_prepare(
+            &Turn::bare("list files"),
+            &cfg,
+            store,
+            log_dir_cfg.as_deref(),
+            false,
+            &home.ai(),
+            Some(&home.state()),
+            &Selection::NONE,
+            ShellDialect::Bash,
+            ShellBasis::Explicit,
+        );
+        assert!(result.is_err(), "the freshness gate refuses the -c dispatch");
+        assert!(stub.heads().is_empty(), "zero requests reached the stub");
+        assert_eq!(stub.dropped(), 0);
+    }
+
+    #[test]
+    fn a8h_command_overrides_compose_and_write_no_state() {
+        let stub = start_flow_stub(true);
+        let home = FlowHome::new("cmd-override");
+        // Two providers, both at the stub; Alpha is
+        // the standing pick, Beta the override.
+        std::fs::write(
+            home.ai(),
+            format!(
+                "[[providers]]\nname = \"Flow Alpha\"\nbase_url = \"{}\"\nmodel = \"stub/alpha-1\"\napi_key_env = \"\"\n\n[[providers]]\nname = \"Flow Beta\"\nbase_url = \"{}\"\nmodel = \"stub/beta-2\"\napi_key_env = \"\"\n",
+                stub.base_url, stub.base_url
+            ),
+        )
+        .unwrap();
+        std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
+        let state_before = std::fs::read(home.state()).unwrap();
+        let ai_before = std::fs::read(home.ai()).unwrap();
+        let sel = Selection {
+            provider: Some("Flow Beta".to_string()),
+            model: Some("stub/beta-9".to_string()),
+        };
+        let mut prompt = ScriptedPrompt::new();
+        let (code, answer) = flow_command(
+            &mut prompt,
+            &home,
+            "list files",
+            &sel,
+            ShellDialect::Bash,
+            ShellBasis::Explicit,
+        );
+        assert_eq!(code, 0, "the override command generation sends");
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("stub/beta-9"),
+            "the invocation-local model is on the wire: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("The user's shell is bash."),
+            "the dialect is on the wire: {}",
+            bodies[0]
+        );
+        assert_eq!(
+            std::fs::read(home.state()).unwrap(),
+            state_before,
+            "an override -c writes no state"
+        );
+        assert_eq!(
+            std::fs::read(home.ai()).unwrap(),
+            ai_before,
+            "an override -c writes no configuration"
         );
         assert_eq!(stub.dropped(), 0);
     }
