@@ -1,0 +1,129 @@
+#!/bin/sh
+# Installer smoke test (A9.1a follow-up) — Linux and macOS.
+# Exercises scripts/install/install.sh under a sandboxed HOME:
+# both channel installation orders, PATH resolution (bare `gev`
+# is always stable; the dev channel exposes no `gev`), explicit
+# registration roots under a hostile ambient GEV_CONFIG_DIR,
+# refresh preservation, and failed-registration behaviour.
+#
+# Prerequisite: release binaries in target/release (or $GEV_FROM).
+# Run from anywhere:  sh scripts/install/smoke-test.sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+INSTALL="$SCRIPT_DIR/install.sh"
+FROM=${GEV_FROM:-$SCRIPT_DIR/../../target/release}
+
+FAILURES=0
+check() {
+    # check <description> <command...>
+    desc=$1; shift
+    if "$@" >/dev/null 2>&1; then
+        echo "PASS $desc"
+    else
+        echo "FAIL $desc"
+        FAILURES=$((FAILURES + 1))
+    fi
+}
+check_not() {
+    desc=$1; shift
+    if "$@" >/dev/null 2>&1; then
+        echo "FAIL $desc"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS $desc"
+    fi
+}
+
+run_scenario() {
+    ORDER=$1
+    SB=$(mktemp -d)
+    export HOME="$SB/home"
+    mkdir -p "$HOME"
+    # A hostile ambient value: registration must ignore it and
+    # use each channel's explicit root.
+    export GEV_CONFIG_DIR="$SB/ambient-junk"
+
+    if [ "$ORDER" = dev-first ]; then
+        sh "$INSTALL" --dev --from "$FROM" >/dev/null
+        sh "$INSTALL" --stable --from "$FROM" >/dev/null
+    else
+        sh "$INSTALL" --stable --from "$FROM" >/dev/null
+        sh "$INSTALL" --dev --from "$FROM" >/dev/null
+    fi
+
+    STABLE_BIN="$HOME/.local/gev/bin"
+    DEV_ROOT="$HOME/.local/gev-dev"
+    DEV_BIN="$DEV_ROOT/bin"
+
+    check "$ORDER: stable gev runs" "$STABLE_BIN/gev" --version
+    check "$ORDER: gev-dev launcher runs" "$DEV_BIN/gev-dev" --version
+    check "$ORDER: no dev gev executable in the launcher dir" test ! -e "$DEV_BIN/gev"
+    check "$ORDER: dev binaries live in libexec" test -x "$DEV_ROOT/libexec/gev"
+    check "$ORDER: stable manifest written" test -f "$STABLE_BIN/gev-install.toml"
+    check "$ORDER: dev manifest written" test -f "$DEV_ROOT/libexec/gev-install.toml"
+    check "$ORDER: stable editor registered" \
+        env GEV_CONFIG_DIR="$HOME/.config/gev" "$STABLE_BIN/gev" ext list
+    # (ext list exits 0 either way; content is asserted below via grep checks)
+    check "$ORDER: stable registry has the editor" \
+        sh -c "GEV_CONFIG_DIR='$HOME/.config/gev' '$STABLE_BIN/gev' ext list | grep -q '^gev-editor '"
+    check "$ORDER: dev registry has the editor" \
+        sh -c "'$DEV_BIN/gev-dev' ext list | grep -q '^gev-editor '"
+    check "$ORDER: ambient root got no registry" test ! -e "$SB/ambient-junk/extensions"
+
+    # Refresh preservation: plant markers, re-run dev install.
+    mkdir -p "$HOME/.config/gev-dev/extension-data/gev-editor"
+    echo keep > "$HOME/.config/gev-dev/extension-data/gev-editor/marker.txt"
+    echo '# marker' > "$HOME/.config/gev-dev/ai.toml"
+    sh "$INSTALL" --dev --from "$FROM" >/dev/null
+    check "$ORDER: refresh preserves extension data" \
+        grep -q keep "$HOME/.config/gev-dev/extension-data/gev-editor/marker.txt"
+    check "$ORDER: refresh preserves configuration" \
+        grep -q marker "$HOME/.config/gev-dev/ai.toml"
+    check "$ORDER: refresh keeps the editor registered" \
+        sh -c "'$DEV_BIN/gev-dev' ext list | grep -q '^gev-editor '"
+
+    # Failed registration: block the registry path with a file.
+    SB2="$SB/fail-home"
+    mkdir -p "$SB2/.config/gev"
+    : > "$SB2/.config/gev/extensions"
+    if HOME="$SB2" sh "$INSTALL" --stable --from "$FROM" >/dev/null 2>&1; then
+        echo "FAIL $ORDER: blocked registration must fail the install"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS $ORDER: blocked registration fails the install"
+    fi
+    check "$ORDER: failed install writes no manifest" \
+        test ! -e "$SB2/.local/gev/bin/gev-install.toml"
+
+    # Failed REFRESH: a good install exists; block its registry
+    # and re-run. The previous binaries and manifest must survive
+    # untouched (rollback), and the install must fail.
+    MANIFEST_SUM=$(md5sum "$STABLE_BIN/gev-install.toml" | awk '{print $1}')
+    GEV_SUM=$(md5sum "$STABLE_BIN/gev" | awk '{print $1}')
+    rm -rf "$HOME/.config/gev/extensions"
+    : > "$HOME/.config/gev/extensions"
+    if sh "$INSTALL" --stable --from "$FROM" >/dev/null 2>&1; then
+        echo "FAIL $ORDER: blocked refresh must fail the install"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS $ORDER: blocked refresh fails the install"
+    fi
+    check "$ORDER: rollback keeps the previous manifest" \
+        sh -c "[ \"\$(md5sum '$STABLE_BIN/gev-install.toml' | awk '{print \$1}')\" = '$MANIFEST_SUM' ]"
+    check "$ORDER: rollback keeps the previous binary" \
+        sh -c "[ \"\$(md5sum '$STABLE_BIN/gev' | awk '{print \$1}')\" = '$GEV_SUM' ]"
+    check "$ORDER: rolled-back gev still runs" "$STABLE_BIN/gev" --version
+
+    unset GEV_CONFIG_DIR
+    rm -rf "$SB"
+}
+
+run_scenario stable-first
+run_scenario dev-first
+
+if [ "$FAILURES" -gt 0 ]; then
+    echo "smoke-test: $FAILURES failure(s)"
+    exit 1
+fi
+echo "smoke-test: all checks passed"

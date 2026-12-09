@@ -172,6 +172,29 @@ Implemented 2026-12-09:
   passed cleanly in three subsequent runs. Recorded here rather
   than silently dropped.
 
+**A9.1a follow-up (installer hardening, 2026-12-09)** — source
+review found edge cases in the first installer cut; fixed in both
+installers, same behaviour: the development binaries moved to a
+`libexec` directory that is never a PATH entry (only the
+`gev-dev` launcher directory is), so bare `gev` always resolves
+to the stable installation regardless of installation order;
+editor registration always runs with `GEV_CONFIG_DIR` explicitly
+set to the channel's own root, and the caller's previous value
+(or unset state) is restored on exit; editor removal happens
+only when registered and its failure aborts; on registration
+failure the previous binaries and editor registration are
+restored from an installer backup and **`gev-install.toml` is
+written only after registration succeeds**; path values in the
+manifest are serialized as properly escaped TOML strings and the
+generated launchers quote paths safely (non-ASCII included).
+Automated smoke tests (`scripts/install/smoke-test.sh` /
+`.ps1`) cover both installation orders, PATH layout, environment
+preservation, refresh preservation, and failed registration with
+rollback, and run natively in a new four-platform CI `installer`
+job — including native Windows execution of the PowerShell
+installer. The A9.2 updater and its transaction infrastructure
+remain out of scope.
+
 ### A9.1b — Tag-driven release pipeline
 One new workflow, `release.yml`, triggered by pushing a version tag
 `vX.Y.Z` (prerelease suffix `-dev.N` allowed). It reuses the

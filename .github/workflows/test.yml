@@ -30,6 +30,13 @@
 # (scripts/README.md): Hana's independent lifecycle driver
 # scripts/extensions/a8j3d_verify.py on every platform, plus
 # Codex's Darwin probe and native editor verification on macOS.
+#
+# The installer job (A9.1a follow-up) builds the release binaries
+# and runs the installer smoke tests natively on each platform —
+# the PowerShell installer under Windows PowerShell, the shell
+# installer elsewhere — covering both channel installation
+# orders, refresh preservation, environment preservation and
+# failed-registration behaviour under a sandboxed home.
 name: test
 
 on:
@@ -129,3 +136,29 @@ jobs:
             --rrg "target/release/rrg$exe" \
             --editor "target/release/gev-editor$exe" \
             --editor-manifest tui/extension.toml
+
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries (rrg, gev, gev-editor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path cli/Cargo.toml
+          cargo build --release --locked --manifest-path tui/Cargo.toml
+      - name: Installer smoke test (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\scripts\install\smoke-test.ps1
+      - name: Installer smoke test (shell)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh scripts/install/smoke-test.sh

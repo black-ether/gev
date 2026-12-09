@@ -7,6 +7,10 @@
   development channel directory, write `gev-install.toml`, and
   register the editor through the extension mechanism. See
   `docs/INSTALL.md`.
+- `install/smoke-test.sh` and `install/smoke-test.ps1` exercise
+  the installers under a sandboxed home (both channel orders,
+  refresh, environment preservation, failed registration with
+  rollback) and run natively in CI's `installer` job.
 
 ## Verification scripts
 
