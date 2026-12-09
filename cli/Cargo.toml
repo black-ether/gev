@@ -3,7 +3,7 @@ name = "gev-cli"
 version = "0.1.0"
 edition = "2021"
 description = "gev — the lightweight AI command line: questions, configuration and routing over the shared gev-ai engine"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/black-ether/rrg"
 
 [[bin]]
