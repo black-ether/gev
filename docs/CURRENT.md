@@ -10,4 +10,6 @@
 
 ## Next objective
 
-**A9 — packaging.** Not begun; begins only on assignment. It includes the deferred companion-download prompt and `gev update` (deferred from A8c/A8g). No release has been published and the crates.io hold remains in force.
+**A9 — packaging**, planned in [A9-PLAN.md](A9-PLAN.md). Preparation done 2026-12-09: the repository was renamed by Jojo to **`black-ether/gev`** (the `rrg` package/binary keeps its name — product, not repo); the branch cleanup is complete (only `main` remains on the remote; record in [docs/archive/BRANCH-CLEANUP-2026-12-09.md](archive/BRANCH-CLEANUP-2026-12-09.md)); crates.io names `gev`, `rrg`, `gev-ai`, `gev-cli`, `gev-editor` were all unclaimed when checked. The update command is resolved as **`gev --update`**. No crates published, no public releases, no updater implemented; the crates.io hold remains in force.
+
+**Next bounded assignment — A9.0 (rename sweep):** update the active references inventoried in A9-PLAN.md (the four Cargo `repository` fields, the two `HTTP-Referer` headers in `ai/src/client.rs`, the `tui/README.md` link) from `black-ether/rrg` to `black-ether/gev`; historical records are not rewritten. No behaviour change; the four-platform gate must stay green; staged for Jojo's acceptance like previous checkpoints. Later A9 slices (release pipeline, `gev --update`, crates.io decision, clean-machine verification) start only on assignment.
