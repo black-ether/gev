@@ -1,6 +1,6 @@
 # A8j executable extensions
 
-**Status** · A8j.1 through A8j.3c are accepted. A8j.3d completes independent lifecycle acceptance for acceptance; macOS support is a separate later checkpoint and packaging has not begun. See [CURRENT.md](../CURRENT.md) for the active checkpoint and its verification, and the [extension user guide](README.md) for the public lifecycle and migration instructions.
+**Status** · A8j.1 through A8j.3c are accepted. A8j.3d (independent lifecycle acceptance, Hana) and A8j.4a/4b (macOS support, Codex) are integrated on `development/a8j`; A8j.4c completes the integrated cross-platform verification for acceptance. Packaging has not begun. See [CURRENT.md](../CURRENT.md) for the active checkpoint and its verification, and the [extension user guide](README.md) for the public lifecycle and migration instructions.
 
 ## Validated baseline
 
@@ -128,6 +128,7 @@ A package is a local directory holding the manifest, declared native executables
 
 | **A8j.4a Darwin investigation** | Verify exclusive rename, descriptor-relative access, process behavior and executable formats with focused native experiments. |
 | **A8j.4b Darwin integration** | Extend the lifecycle and editor bindings to Apple Silicon and Intel macOS. Preserve V1 validation and lock boundaries and run branch-scoped native checks before independent verification. |
+| **A8j.4c Integrated verification** | Merge A8j.3d and A8j.4a/4b into one baseline. Reuse the independent lifecycle script on every supported platform and the Darwin probes on macOS, run the full four-package regression gate on Windows, Linux, Apple Silicon and Intel macOS in CI, confirm the dependency boundaries, and record release footprints per platform. |
 
 Use isolated test registries for the first two checkpoints. Ship the editor cutover with the public installer in A8j.3 so users can migrate at release. Run `cargo test --all` per package on Windows, Linux and macOS (Apple Silicon and Intel), keep both dependency checks green, and measure the release CLI footprint against the baseline. Pull and rebuild for manual terminal checks. Use the existing blocking fixture discipline for HTTP tests.
 

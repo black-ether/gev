@@ -192,19 +192,29 @@ def lifecycle(gev, work, target, exe_suffix):
           "probe-marker: <absent>" in out.stdout)
     check("restricted env: no HOME/USERPROFILE",
           "probe-home: absent" in out.stdout)
+    # The host supplies the canonical data path; on Windows that is
+    # the verbatim (\\?\) form of the same directory.
+    reported = next((line.split(": ", 1)[1] for line in out.stdout.splitlines()
+                     if line.startswith("probe-data-dir: ")), "")
+    if reported.startswith("\\\\?\\"):
+        reported = reported[4:]
     check("data dir supplied and created",
-          f"probe-data-dir: {data_dir}" in out.stdout and data_dir.is_dir())
+          reported == str(data_dir) and data_dir.is_dir())
     check("persistent counter starts at 1",
           "probe-count: 1" in out.stdout)
 
     out = run([gev, "ext", "run", "example-probe", "probe"], env)
     check("persistent counter increments", "probe-count: 2" in out.stdout)
 
-    out = run([gev, "ext", "run", "example-probe", "echo"], env,
-              stdin="piped hello\n")
+    # Bytes, not text: a text-mode pipe translates "\n" to the
+    # platform line ending (CRLF on Windows) before the child sees
+    # it, which would test the harness, not the host's raw piping.
+    raw = subprocess.run(
+        [str(gev), "ext", "run", "example-probe", "echo"], env=env,
+        input=b"piped hello\n", capture_output=True, timeout=60)
     check("stdin reaches child raw",
-          out.returncode == 0 and "stdin-bytes: 12" in out.stdout
-          and "piped hello" in out.stdout)
+          raw.returncode == 0 and b"stdin-bytes: 12" in raw.stdout
+          and b"piped hello" in raw.stdout)
 
     out = run([gev, "ext", "run", "example-probe", "fail"], env)
     check("child exit code propagates exactly (7)",
