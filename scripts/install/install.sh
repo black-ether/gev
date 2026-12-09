@@ -80,23 +80,31 @@ case "$OS/$ARCH" in
     *) echo "install.sh: unsupported platform $OS/$ARCH" >&2; exit 1 ;;
 esac
 
+# Physical (symlink-resolved) home: the extension installer's
+# checked path walk rejects symlinked components, and on macOS
+# $HOME and the temp dir both sit behind /var -> /private/var.
+# Resolve every path the installer hands to gev.
+HOME_PHYS=$(CDPATH= cd -- "$HOME" && pwd -P)
 if [ "$CHANNEL" = dev ]; then
-    ROOT_DIR=${INSTALL_DIR:-$HOME/.local/gev-dev}
+    ROOT_DIR=${INSTALL_DIR:-$HOME_PHYS/.local/gev-dev}
     BIN_DIR="$ROOT_DIR/libexec"
     LAUNCHER_DIR="$ROOT_DIR/bin"
-    CONFIG_ROOT="$HOME/.config/gev-dev"
+    CONFIG_ROOT="$HOME_PHYS/.config/gev-dev"
 else
-    BIN_DIR=${INSTALL_DIR:-$HOME/.local/gev/bin}
+    BIN_DIR=${INSTALL_DIR:-$HOME_PHYS/.local/gev/bin}
     LAUNCHER_DIR=""
-    CONFIG_ROOT="$HOME/.config/gev"
+    CONFIG_ROOT="$HOME_PHYS/.config/gev"
 fi
 mkdir -p "$BIN_DIR"
 [ -n "$LAUNCHER_DIR" ] && mkdir -p "$LAUNCHER_DIR"
+BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd -P)
+[ -n "$LAUNCHER_DIR" ] && LAUNCHER_DIR=$(CDPATH= cd -- "$LAUNCHER_DIR" && pwd -P)
 
 VERSION=$("$FROM/gev" --version | awk '{print $2}')
 echo "installing gev $VERSION ($TRIPLE, $CHANNEL) into $BIN_DIR"
 
 WORK=$(mktemp -d)
+WORK=$(CDPATH= cd -- "$WORK" && pwd -P)
 trap 'rm -rf "$WORK"; restore_env' EXIT
 
 # Editor package staging: single-target manifest for this host.

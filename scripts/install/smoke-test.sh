@@ -40,6 +40,12 @@ run_scenario() {
     SB=$(mktemp -d)
     export HOME="$SB/home"
     mkdir -p "$HOME"
+    # Physical spelling (macOS /var -> /private/var): the
+    # extension installer's checked path walk rejects symlinked
+    # components, so test with resolved paths like real usage
+    # under a normal home directory.
+    HOME=$(CDPATH= cd -- "$HOME" && pwd -P)
+    SB=$(CDPATH= cd -- "$SB" && pwd -P)
     # A hostile ambient value: registration must ignore it and
     # use each channel's explicit root.
     export GEV_CONFIG_DIR="$SB/ambient-junk"

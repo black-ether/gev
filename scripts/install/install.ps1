@@ -50,15 +50,21 @@ try {
     $Triple = 'x86_64-pc-windows-msvc'
     $EditorFile = 'gev-editor.exe'
 
+    # Home resolution must match gev's own paths chain, which
+    # reads the HOME environment variable: use $env:HOME when set
+    # and fall back to the automatic $HOME profile directory.
+    # (Using $HOME alone would ignore a HOME override and could
+    # register into a different root than gev itself uses.)
+    $HomeDir = if ($env:HOME) { $env:HOME } else { $HOME }
     if ($Channel -eq 'dev') {
         $RootDir = if ($InstallDir) { $InstallDir } else { Join-Path $env:LOCALAPPDATA 'gev-dev' }
         $BinDir = Join-Path $RootDir 'libexec'
         $LauncherDir = Join-Path $RootDir 'bin'
-        $ConfigRoot = Join-Path $HOME '.config\gev-dev'
+        $ConfigRoot = Join-Path $HomeDir '.config\gev-dev'
     } else {
         $BinDir = if ($InstallDir) { $InstallDir } else { Join-Path $env:LOCALAPPDATA 'gev\bin' }
         $LauncherDir = ''
-        $ConfigRoot = Join-Path $HOME '.config\gev'
+        $ConfigRoot = Join-Path $HomeDir '.config\gev'
     }
     New-Item -ItemType Directory -Force $BinDir | Out-Null
     if ($LauncherDir) { New-Item -ItemType Directory -Force $LauncherDir | Out-Null }
