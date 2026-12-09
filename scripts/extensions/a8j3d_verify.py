@@ -24,6 +24,13 @@ Usage:
 
 Exit code 0 means every check passed. Each check prints one
 PASS/FAIL line; a summary count ends the run.
+
+Supported hosts: Windows, Linux and macOS (Apple Silicon and
+Intel). The work directory is resolved to a physical path before
+use: on macOS the default temp directory sits behind the
+`/var` -> `/private/var` symlink (and a user-supplied `--workdir`
+may sit behind `/tmp`), and the extension registry requires
+physical source and home paths.
 """
 
 import argparse
@@ -66,8 +73,11 @@ def host_target():
         return f"{arch}-unknown-linux-gnu", ""
     if sys.platform == "win32":
         return f"{arch}-pc-windows-msvc", ".exe"
+    if sys.platform == "darwin":
+        return f"{arch}-apple-darwin", ""
     raise SystemExit(
-        f"gev extensions are supported on Windows and Linux, not {sys.platform}")
+        f"gev extensions are supported on Windows, Linux and macOS, "
+        f"not {sys.platform}")
 
 
 def run(cmd, env, cwd=None, stdin=None, timeout=60):
@@ -429,7 +439,7 @@ def main():
     gev = Path(args.gev).resolve()
     target, exe_suffix = host_target()
     work = (Path(args.workdir).resolve() if args.workdir
-            else Path(tempfile.mkdtemp(prefix="a8j3d-")))
+            else Path(tempfile.mkdtemp(prefix="a8j3d-")).resolve())
     work.mkdir(parents=True, exist_ok=True)
     print(f"gev: {gev}\ntarget: {target}\nworkdir: {work}")
 

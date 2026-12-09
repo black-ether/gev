@@ -932,10 +932,13 @@ generation target for it.
 ## 11. Cross-platform verification
 
 - **CI** (`.github/workflows/test.yml`) runs the full suite on
-  **ubuntu-latest and windows-latest** on every push and pull
+  **ubuntu-latest, windows-latest, macos-15 (Apple Silicon) and
+  macos-15-intel** on every push and pull
   request: `cargo test --all` independently in each of the four
   package directories, plus the two dependency-boundary checks of
-  §2. The matrix exists because the Windows round caught defects
+  §2. A second job builds the release binaries on the same four
+  platforms and runs the extension lifecycle verification scripts
+  (see `scripts/README.md`). The matrix exists because the Windows round caught defects
   Linux never showed (a recursive-`Section`-drop stack overflow,
   Unix-only path assertions, CRLF golden mismatches). Windows
   runners need the MSVC C++ build tools for the tree-sitter

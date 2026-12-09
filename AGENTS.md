@@ -65,8 +65,9 @@ records invariants that were each bought with a real failure.
 ## Platform
 
 - **Windows-first local development, Linux fully supported.** The
-  primary developer works on Windows; CI runs both `windows-latest`
-  and `ubuntu-latest` and both must be green.
+  primary developer works on Windows; CI runs `windows-latest`,
+  `ubuntu-latest`, `macos-15` (Apple Silicon) and `macos-15-intel`
+  and all four must be green.
 - Windows target checks must use `--tests` / `--all-targets` — a
   lib-only check misses errors in test code.
 - Before any manual verification pass: `git pull` and rebuild.
