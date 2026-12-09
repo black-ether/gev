@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "gev — the lightweight AI command line: questions, configuration and routing over the shared gev-ai engine"
 license = "Apache-2.0"
-repository = "https://github.com/black-ether/rrg"
+repository = "https://github.com/black-ether/gev"
 
 [[bin]]
 name = "gev"

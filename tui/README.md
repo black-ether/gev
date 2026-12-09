@@ -1,7 +1,7 @@
 # gev — Glance, Edit, View
 
 `gev` is the companion terminal viewer for
-[rrg](https://github.com/black-ether/rrg) code outlines. It renders
+[rrg](https://github.com/black-ether/gev) code outlines. It renders
 inline in your terminal — no full-screen takeover, and the final
 frame stays in your scrollback when you quit.
 

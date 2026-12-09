@@ -2,10 +2,15 @@
 
 **Status** · Prepared 2026-12-09 after the A8j consolidation and the
 repository rename `black-ether/rrg` → **`black-ether/gev`** (done by
-Jojo, 2026-12-09). Nothing in this plan is implemented yet: no
-crates published, no public releases, no updater. A9.0 below is the
-next bounded assignment; later slices start only on assignment,
-each staged and verified like the A8 checkpoints.
+Jojo, 2026-12-09); amended the same day with Jojo's six A9.0
+decisions (modular artifacts, explicit compatibility, separated
+stable/dev installations, gev-managed-only updater with journal
+recovery, GitHub Releases primary with crates.io deferred, license
+and notices in packaging). **A9.0 is complete** (rename sweep +
+license verification + these amendments), staged for acceptance.
+Nothing else is implemented: no crates published, no public
+releases, no updater. Later slices start only on assignment, each
+staged and verified like the A8 checkpoints.
 
 ## Resolved decisions
 
@@ -20,6 +25,26 @@ each staged and verified like the A8 checkpoints.
   layout and the config/state/credential identity do not change.
   `gev` stays lightweight; update logic lives in `gev-cli` and
   shells out to no editor/rrg code.
+- **Architecture preserved in distribution** (amended 2026-12-09):
+  release artifacts distinguish the three roles — the **`gev` core
+  binary**, the **installable `gev-editor` extension package**, and
+  the **standalone `rrg` companion**. A complete distribution may
+  bundle all three, but the registered editor is the copy inside
+  the extension registry (`~/.config/gev/extensions/gev-editor/…`),
+  installed through the extension mechanism: replacing a sibling
+  `gev-editor` binary next to `gev` does **not** update the
+  registered editor, and neither the installer nor the updater may
+  pretend otherwise. Editor updates go through the registry
+  (install-over / reinstall path), never raw file replacement.
+- **Compatibility is explicit**: every release states the core and
+  editor versions it pairs. Coordinated versions (one version
+  number for the whole set) are acceptable initially and are the
+  default until a measured need for independent versioning appears;
+  the extension contract version remains the hard compatibility
+  gate between core and any registered extension.
+- **Licensing in packaging**: every release archive includes the
+  project's `LICENSE-APACHE` and a generated third-party notices
+  file covering the full dependency set of the shipped binaries.
 
 ## Repository rename — reference inventory (A9.0 sweep)
 
@@ -61,33 +86,41 @@ Two structural facts drive the strategy:
    only be published once every path dependency is itself published
    with a version requirement. Order would be `gev-ai` → `rrg` →
    `gev-cli` → `gev`.
-2. **`gev-ai` is strictly internal** (AGENTS.md: never publish it).
-   That rule currently makes publishing `gev-cli` and `gev`
-   impossible without either lifting the rule or restructuring.
+2. **`gev-ai` is an internal library** (AGENTS.md: not a product;
+   no third-party product may depend on it). Publishing it as a
+   plain implementation dependency — present on crates.io only so
+   that `cargo install gev` can build — is **not ruled out**
+   (amended 2026-12-09); it is deferred until Jojo authorizes it,
+   and it would not make `gev-ai` a supported public API.
 
 **Recommended naming strategy** (decision for Jojo at A9.3):
 
-- Publish **`rrg`** first and alone: it has no internal
-  dependencies, its name is free, and `cargo install rrg` is a
-  complete, honest offer.
-- For the gev family, prefer **binary distribution** (below) as the
-  primary channel and keep crates.io for the family deferred until
-  Jojo decides the `gev-ai` question. If the family is published,
-  rename packages to match the binaries users install: package
-  **`gev`** = the CLI (today's `gev-cli`), package
-  **`gev-editor`** = the editor (today's `gev`), so
-  `cargo install gev` installs the `gev` binary. That rename is a
-  metadata change, not a code change, but it must happen before
-  first publish — published names are permanent.
+- **GitHub Releases is the primary distribution channel.**
+  Prepare **`rrg`** for eventual crates.io publication (metadata,
+  dry-run, clean install check) but **defer actual publication
+  until Jojo authorizes it**. `rrg` has no internal dependencies,
+  its name is free, and `cargo install rrg` is a complete, honest
+  offer when authorized.
+- For the gev family, binary distribution is primary. If the
+  family is published later, rename packages to match the binaries
+  users install: package **`gev`** = the CLI (today's `gev-cli`),
+  package **`gev-editor`** = the editor (today's `gev`), so
+  `cargo install gev` installs the `gev` binary, with `gev-ai`
+  published only as its internal implementation dependency. That
+  rename is a metadata change, not a code change, but it must
+  happen before first publish — published names are permanent.
 - Cargo-managed installs stay supported regardless (see A9.2).
 
 ## Bounded slices
 
-### A9.0 — Rename sweep + this plan (next assignment)
-Update the inventory above (Cargo `repository` fields, the two
-`HTTP-Referer` headers, `tui/README.md`), land this plan and the
-branch-cleanup record, and refresh CURRENT.md. No behaviour change;
-the full four-platform gate must stay green. Exit: Jojo accepts.
+### A9.0 — Rename sweep + this plan (COMPLETE, staged for acceptance)
+The inventory above is swept (Cargo `repository` fields, the two
+`HTTP-Referer` headers, `tui/README.md` — all now
+`black-ether/gev`), the Apache-2.0-only license change is verified
+(all four manifests, `LICENSE-APACHE` present, no `LICENSE-MIT`),
+this plan carries the 2026-12-09 amendments, and CURRENT.md is
+refreshed. No behaviour change; the full four-platform gate must
+stay green. Exit: Jojo accepts.
 
 ### A9.1 — Tag-driven release pipeline
 One new workflow, `release.yml`, triggered by pushing a version tag
@@ -96,78 +129,126 @@ existing four-platform matrix (windows-latest, ubuntu-latest,
 macos-15, macos-15-intel), builds the three release binaries per
 platform, and publishes a GitHub Release with:
 
-- Archives named `gev-<version>-<target>.zip` / `.tar.gz`
-  containing `gev`, `gev-editor`, `rrg` for that platform
-  (the Full set; a Lite archive with `gev` alone is a stretch goal,
-  not A9.1 scope).
+- Three artifact kinds per platform, reflecting the architecture:
+  the `gev` core binary; the `gev-editor` **extension package**
+  (the editor binary plus its `extension.toml`, laid out for the
+  extension installer); and the standalone `rrg` companion binary.
+  A complete archive `gev-<version>-<target>.zip` / `.tar.gz` may
+  bundle all three, but the editor component is installed from it
+  through the extension mechanism (A9.2), not by placing a sibling
+  binary.
+- Every archive contains `LICENSE-APACHE` and a generated
+  `THIRD-PARTY-NOTICES` file for its binaries' dependency set.
 - A `SHA256SUMS` file covering every archive.
-- Release notes generated from the tag annotation.
+- Release notes generated from the tag annotation, stating the
+  coordinated core/editor/rrg version set explicitly.
 
 Version source of truth: the tag. The four `Cargo.toml` versions
 are bumped in the same commit the tag points at; the workflow fails
 if tag and manifests disagree. Stable vs development separation:
 a plain `vX.Y.Z` tag is a **stable** release; a `-dev.N` tag is a
 **prerelease** and is marked as such on GitHub, so the stable
-channel (below) never sees it.
+channel (below) never sees it. Separation is physical, not just
+labelling: stable and development installations use **separate
+install directories, separate extension registries and separate
+configuration roots** (the development root is selected by an
+explicit environment override documented for testers, e.g.
+`GEV_CONFIG_DIR`), so a dev build can never register into,
+overwrite, or read the stable installation's extensions or
+credentials. Development builds must not require publishing
+releases: a dev installation is produced from CI artifacts or a
+local build and is managed exactly like a release install of the
+dev channel, just never via the Releases page.
 
-### A9.2 — `gev --update` (stable channel, safe self-update)
+### A9.2 — `gev --update` (safe self-update, gev-managed installs only)
 Behaviour, all explicit and user-invoked (no background checks, no
 automatic updates):
 
-1. Query the GitHub Releases API for the latest **stable**
-   (non-prerelease) release of `black-ether/gev`.
-2. Compare with the running version (`gev --version`). If current,
-   say so and exit 0.
-3. Download the archive for the running target triple plus
-   `SHA256SUMS`; verify the checksum before touching anything.
-   Mismatch or download failure = abort, installation untouched.
-4. Stage the new binaries beside the current ones, then swap:
-   rename the current `gev`/`gev-editor`/`rrg` to a versioned
-   backup directory (`<install-dir>/backup/<old-version>/`), move
-   the new set in. Any failure mid-swap restores from the backup.
-   `gev --update` prints exactly what was replaced and where the
-   backup lives; the backup is kept until the next successful
-   update replaces it (one generation of recovery, no more).
-5. **Cargo-managed installs are detected and refused**: if the
-   running `gev` lives under `~/.cargo/bin`, `--update` explains
-   that this install is managed by Cargo and prints the
-   `cargo install …` command instead of overwriting Cargo's files.
-   The same refusal applies to a read-only install directory.
-6. Channel pinning: an install created from a prerelease archive
-   records its channel in a small marker file next to the binaries;
-   `--update` follows that channel (dev installs track prereleases,
-   stable installs never do). Release-archive installs default to
-   stable. Install **locations** stay separate by construction:
-   the documented stable location is the user's normal bin dir;
-   dev installs are directed to a separate directory (docs instruct
-   `~/gev-dev/bin` or platform equivalent) so the two never share a
-   directory or a backup chain.
+1. **Eligibility is by explicit marker, never by path guessing.**
+   The installer (and the updater itself) writes an install
+   manifest (`gev-install.toml`, beside the binaries) recording
+   channel, version, target and the file set it manages. `--update`
+   operates **only** when that manifest exists and matches the
+   running binary's location. An installation without a manifest —
+   Cargo-managed (`~/.cargo/bin` is one example, not the
+   detection rule), package-manager-managed, or manually copied —
+   is refused with an explanation naming the likely manager and
+   the correct update route for it. A read-only install directory
+   is likewise refused.
+2. Query the GitHub Releases API for the latest release **in the
+   install's recorded channel** (stable installs see only
+   non-prerelease releases; dev installs track prereleases).
+   Compare with the running version; if current, say so, exit 0.
+3. **Integrity and authenticity policy**: download the archive for
+   the running target triple plus `SHA256SUMS` over the same
+   authenticated GitHub connection; the checksum must verify
+   before anything is staged — mismatch or download failure =
+   abort, installation untouched. Checksums are the integrity
+   floor; release signing (e.g. minisign) is a recorded future
+   hardening, not an A9 blocker, and the plan does not claim
+   signature-level authenticity until it exists.
+4. **Staged swap with a journal.** New files are extracted to a
+   staging directory inside the install root; an update journal
+   (`update-in-progress.toml`) records the phase and the backup
+   location before the first replacement. The previous file set is
+   moved to `backup/<old-version>/` (one generation kept), staged
+   files move in, the install manifest is rewritten **last**, and
+   the journal is then deleted. If `--update` (or any `gev`
+   invocation) finds a journal at startup, it reports the
+   interrupted update and offers recovery: complete the swap if
+   staging is intact and verified, otherwise restore the backup —
+   never a silent half-updated state.
+5. **Windows replacement**: a running executable cannot be
+   overwritten on Windows, but it can be renamed. The swap renames
+   the running `gev.exe` to a temporary name in the same directory,
+   moves the new binary into place, and deletes the renamed old
+   binary on the next invocation (a pending-delete marker in the
+   manifest covers the case where it is still locked). The same
+   rename-based path is used for `rrg.exe`; the editor is never
+   file-swapped (see 6).
+6. **Editor and compatibility handling**: the `gev-editor`
+   extension package from the new archive is installed through the
+   extension mechanism into the registry of the install's channel,
+   replacing the previously registered official editor package —
+   the sibling binary in the install directory is only the package
+   source, never the registered copy. Before swapping, the updater
+   checks the new editor package's contract version against the
+   new core and the recorded compatibility statement of the
+   release; an incompatible set aborts the whole update (core,
+   editor and `rrg` move as one coordinated set or not at all).
+   `rrg` is swapped as a companion binary in the same transaction.
+   Third-party extensions are never touched by the updater.
 
-Editor/extension distribution ties in here: `gev-editor` and `rrg`
-are companions in the same archive and are updated as one set with
-`gev` (one version, one swap, one backup), which keeps the A8j
-editor-registration contract — the editor is still registered as
-an extension from a local package; A9 adds only the documented
-first-install step that registers the bundled editor package from
-the extracted archive. Third-party extensions are unaffected.
+First install is the documented manual counterpart: extract the
+archive, run the bundled install step that writes the manifest and
+registers the bundled editor package through the extension
+mechanism. Nothing about the A8j registration contract changes.
 
-### A9.3 — crates.io (decision-gated)
-On Jojo's decision: publish `rrg` (ready as-is apart from the
-A9.0 repository field), and either lift the `gev-ai` internal rule
-with the package renames above and publish in dependency order,
-or record binary-only distribution for the gev family as the final
-strategy. Dry-run (`cargo publish --dry-run`) and a clean-registry
-`cargo install` verification precede any real publish.
+### A9.3 — crates.io (preparation now, publication decision-gated)
+Prepare `rrg` for eventual publication (metadata complete after
+A9.0, `cargo publish --dry-run` clean, clean-registry
+`cargo install rrg` verified against a local registry or with
+`--index` staging where possible) but **publish nothing until
+Jojo authorizes it**. At that later decision point the gev family
+question is decided on its merits: publish in dependency order
+(`gev-ai` as internal implementation dependency, then `rrg`, then
+`gev`, then `gev-editor`, with the package renames above), or
+record binary-only distribution for the family as the final
+strategy. Neither outcome is pre-judged by A9.
 
 ### A9.4 — Clean-machine verification
 Repeat the A8j lifecycle pattern on clean machines (CI runners with
 no Rust toolchain and no prior config, one per platform):
 install from the release archives, run `gev --help` / a stubbed ask,
-register the bundled editor, run `gev --update` across a staged
-version bump (a `-dev` pair on a fork or a draft release), force a
-checksum failure and confirm the installation is untouched, and
-roll back from the backup. Results recorded in CURRENT.md like
-previous checkpoints. Exit: Jojo accepts; A9 closes.
+register the bundled editor **through the extension mechanism** and
+confirm the registered copy (not a sibling binary) is what runs,
+run `gev --update` across a staged version bump (a `-dev` pair on a
+fork or a draft release), force a checksum failure and confirm the
+installation is untouched, kill an update mid-swap and confirm the
+journal recovery path restores or completes it, roll back from the
+backup, and confirm a stable and a dev installation coexist with
+separate registries and configuration. Results recorded in
+CURRENT.md like previous checkpoints. Exit: Jojo accepts; A9 closes.
 
 ## Out of scope for A9
 

@@ -2015,7 +2015,7 @@ fn list_models_status(
         .new_agent();
     let mut req = agent
         .get(&url)
-        .header("HTTP-Referer", "https://github.com/black-ether/rrg")
+        .header("HTTP-Referer", "https://github.com/black-ether/gev")
         .header("X-Title", "gev");
     if let Some(key) = key {
         req = req.header("Authorization", &format!("Bearer {key}"));
@@ -3325,7 +3325,7 @@ fn run_stream(
     let mut req = agent
         .post(&url)
         .header("Content-Type", "application/json")
-        .header("HTTP-Referer", "https://github.com/black-ether/rrg")
+        .header("HTTP-Referer", "https://github.com/black-ether/gev")
         .header("X-Title", "gev");
     if let Some(key) = key {
         req = req.header("Authorization", &format!("Bearer {key}"));

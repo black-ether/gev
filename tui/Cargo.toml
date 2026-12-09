@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Inline terminal viewer and section editor for rrg code outlines — Glance, Edit, View"
 license = "Apache-2.0"
-repository = "https://github.com/black-ether/rrg"
+repository = "https://github.com/black-ether/gev"
 keywords = ["tui", "terminal", "editor", "outline", "viewer"]
 categories = ["command-line-utilities", "text-editors"]
 
