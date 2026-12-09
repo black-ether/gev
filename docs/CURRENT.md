@@ -11,7 +11,7 @@ Apple Silicon jobs.
 
 Implementation commit `71f332b`. The
 [development artifact run](https://github.com/black-ether/gev/actions/runs/48321386939)
-and [regression run](https://github.com/black-ether/gev/actions/runs/48321360031)
+and [twelve-job regression run](https://github.com/black-ether/gev/actions/runs/48327967460)
 are the verification of record.
 
 - Specification and archive layout are in [A9-PLAN.md](A9-PLAN.md).
@@ -37,10 +37,12 @@ are the verification of record.
   notes, rejected mismatched and lightweight tags, and rejected a
   changed archive checksum.
 
-The regression run has eleven passing jobs, including the four
-Cargo test jobs and their dependency checks. GitHub cancelled the
-Apple Silicon installer job before assigning a runner on attempt 1.
-Attempt 2 reruns that job and is queued at this checkpoint.
+All twelve regression jobs passed at documentation commit
+`815466d`, which carries the same implementation and workflow.
+The [first regression run](https://github.com/black-ether/gev/actions/runs/48321360031)
+passed eleven jobs. GitHub cancelled its Apple Silicon installer
+job before assigning a runner on both attempts. The test counts
+below are from that run's passing Cargo jobs.
 
 | Package | Windows | Linux | Apple Silicon macOS | Intel macOS |
 |---|---:|---:|---:|---:|
@@ -49,6 +51,5 @@ Attempt 2 reruns that job and is queued at this checkpoint.
 | `gev-cli` | 159 | 163 | 163 | 163 |
 | `gev-editor` | 612 | 612 | 612 | 612 |
 
-**Next** · Confirm the Apple Silicon installer result in the
-linked regression run, then stop at A9.1b for acceptance. A9.2
-starts only after acceptance and assignment.
+**Next** · A9.1b is ready for acceptance. A9.2 starts only after
+acceptance and assignment.

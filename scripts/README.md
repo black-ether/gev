@@ -21,10 +21,10 @@
 - `release/verify.py` checks the native archives, registers the
   modular editor, and installs the extracted bundle in a temporary
   home. Its `--collect` mode checks and combines downloaded matrix
-  artifacts. Run `python scripts/release/package.py --target <triple>
-  --out target/release-check` followed by `python scripts/release/verify.py
-  target/release-check`. Both default to the dev channel for local
-  and CI verification.
+  artifacts. Use a fresh output directory, for example run
+  `python scripts/release/package.py --target <triple> --out target/release-artifacts`
+  followed by `python scripts/release/verify.py target/release-artifacts`.
+  Both default to the dev channel for local and CI verification.
 - `gh workflow run release.yml --ref main -f channel=dev` produces
   the artifact `gev-release-set` for all four platforms. Use
   `gh run download <run-id> -n gev-release-set` to retrieve it.
