@@ -1,0 +1,227 @@
+//! Identities of the exact bundle files eligible to reach live paths.
+
+use super::{archive, Target, MAX_METADATA};
+use crate::extensions::open_managed_file;
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::io::{self, Read};
+use std::path::Path;
+
+/// The serialized identity is suitable for binding a private staged file to
+/// an installation journal. A checksum of a different file of the same size
+/// is never interchangeable.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileSeal {
+    bytes: u64,
+    sha256: String,
+}
+
+impl FileSeal {
+    fn read(root: &Path, relative: &str, limit: u64) -> io::Result<Self> {
+        let mut input = open_managed_file(root, relative)?.take(limit + 1);
+        let mut hash = Context::new(&SHA256);
+        let mut bytes = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            bytes += count as u64;
+            if bytes > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file exceeds its staging limit",
+                ));
+            }
+            hash.update(&buffer[..count]);
+        }
+        let mut sha256 = String::with_capacity(64);
+        for byte in hash.finish().as_ref() {
+            write!(&mut sha256, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Ok(Self { bytes, sha256 })
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BundleSeal {
+    release: FileSeal,
+    core: FileSeal,
+    companion: FileSeal,
+    editor: FileSeal,
+    editor_manifest: FileSeal,
+}
+
+impl BundleSeal {
+    pub(super) fn read(root: &Path, target: Target) -> Result<Self, String> {
+        let file = |name: &str, limit| {
+            FileSeal::read(root, name, limit)
+                .map_err(|e| format!("cannot verify staged {name}: {e}"))
+        };
+        Ok(Self {
+            release: file("release.toml", MAX_METADATA)?,
+            core: file(&format!("bin/{}", target.core), archive::MAX_EXECUTABLE)?,
+            companion: file(
+                &format!("bin/{}", target.companion),
+                archive::MAX_EXECUTABLE,
+            )?,
+            editor: file(
+                &format!("{}/{}", archive::EDITOR_DIR, target.editor),
+                archive::MAX_EXECUTABLE,
+            )?,
+            editor_manifest: file(
+                &format!("{}/extension.toml", archive::EDITOR_DIR),
+                MAX_METADATA,
+            )?,
+        })
+    }
+
+    pub(super) fn verify(&self, root: &Path, target: Target) -> Result<(), String> {
+        let actual = Self::read(root, target)?;
+        if actual == *self {
+            Ok(())
+        } else {
+            Err("verified update staging changed".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::{publish_managed, Staging};
+    use std::fs;
+    use std::io::Write;
+    use std::process::{Child, Command};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn prepared_bundle_seal_rejects_changes_of_the_same_length() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let scratch = Staging::new(&temp, "bundle-seal").unwrap();
+        let root = scratch.path();
+        let target = Target::native().unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join(archive::EDITOR_DIR)).unwrap();
+        for (path, bytes) in [
+            (root.join("release.toml"), b"release".as_slice()),
+            (root.join("bin").join(target.core), b"core"),
+            (root.join("bin").join(target.companion), b"companion"),
+            (
+                root.join(archive::EDITOR_DIR).join(target.editor),
+                b"editor",
+            ),
+            (
+                root.join(archive::EDITOR_DIR).join("extension.toml"),
+                b"extension",
+            ),
+        ] {
+            fs::write(path, bytes).unwrap();
+        }
+        let seal = BundleSeal::read(root, target).unwrap();
+        let recorded = toml::to_string(&seal).unwrap();
+        let seal: BundleSeal = toml::from_str(&recorded).unwrap();
+        seal.verify(root, target).unwrap();
+        fs::write(root.join("bin").join(target.core), b"Core").unwrap();
+        assert!(seal
+            .verify(root, target)
+            .unwrap_err()
+            .contains("staging changed"));
+    }
+
+    struct RunningImage(Child);
+
+    impl Drop for RunningImage {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    const CHILD_READY: &str = "GEV_TEST_MAPPED_IMAGE_READY";
+
+    #[test]
+    fn mapped_child() {
+        let Some(ready) = std::env::var_os(CHILD_READY) else {
+            return;
+        };
+        fs::write(ready, b"running").unwrap();
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn native_rename_preserves_a_running_image_and_publishes_new_bytes() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let scratch = Staging::new(&temp, "mapped-image").unwrap();
+        let root = scratch.path();
+        let name = format!("running{}", std::env::consts::EXE_SUFFIX);
+        let pending = format!("replacement{}", std::env::consts::EXE_SUFFIX);
+        let displaced = format!("retired{}", std::env::consts::EXE_SUFFIX);
+        let running = root.join(&name);
+        let replacement = root.join(&pending);
+        let retired = root.join(&displaced);
+        let original = std::env::current_exe().unwrap();
+        fs::copy(&original, &running).unwrap();
+        fs::copy(&original, &replacement).unwrap();
+        // A trailing overlay keeps the test binary executable and changes its
+        // seal. Native publication deliberately does not overwrite the old file.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&replacement)
+            .unwrap()
+            .write_all(b"A9")
+            .unwrap();
+        let before = FileSeal::read(root, &name, archive::MAX_EXECUTABLE).unwrap();
+        let after = FileSeal::read(root, &pending, archive::MAX_EXECUTABLE).unwrap();
+        let ready = root.join("ready");
+        let mut child = RunningImage(
+            Command::new(&running)
+                .args(["--exact", "update::seal::tests::mapped_child"])
+                .env(CHILD_READY, &ready)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.is_file() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "mapped child exited before signalling"
+            );
+            assert!(Instant::now() < deadline, "mapped child never signalled");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(publish_managed(&replacement, &running).is_err());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            let restrictive = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&running)
+                .unwrap();
+            assert!(publish_managed(&running, &retired).is_err());
+            assert!(running.exists());
+            drop(restrictive);
+        }
+        publish_managed(&running, &retired).unwrap();
+        assert!(!running.exists());
+        publish_managed(&replacement, &running).unwrap();
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert_eq!(
+            FileSeal::read(root, &displaced, archive::MAX_EXECUTABLE).unwrap(),
+            before
+        );
+        assert_eq!(
+            FileSeal::read(root, &name, archive::MAX_EXECUTABLE).unwrap(),
+            after
+        );
+        drop(child);
+        fs::remove_file(retired).unwrap();
+    }
+}

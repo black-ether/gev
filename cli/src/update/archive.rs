@@ -9,10 +9,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 
-const EDITOR_DIR: &str = "extensions/gev-editor";
+pub(super) const EDITOR_DIR: &str = "extensions/gev-editor";
 const MAX_MEMBERS: usize = 128;
 const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
-const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
 const MAX_NOTICES: u64 = 16 * 1024 * 1024;
 
 struct Bundle<'a> {

@@ -377,6 +377,24 @@ Keep one indexed previous generation. On Windows retain displaced
 executables that are still mapped and retry their cleanup after
 the handles close.
 
+**A9.2b.2 — staged file identities and native rename verification.**
+`cli/src/update/seal.rs` captures byte lengths and SHA-256 for
+release metadata, both managed executables, and the staged editor
+manifest and executable. The preview rechecks that seal and the
+compatibility metadata from the private stage. The seal has a
+serializable representation for the journal. The live transaction
+must persist and compare the seal before changing installed files
+and when recovering, and add equivalent identities for the old
+installation and any registry snapshots.
+
+The focused native rename fixture starts a real executable image
+from a temporary directory, verifies exclusive publication, moves
+the running image aside and publishes new bytes at its old name.
+On Windows it also opens a handle without delete sharing, checks
+that the rename is refused while that handle is held, and retries
+after releasing it. This verifies the native primitive before
+wiring it into the live transaction.
+
 Refactor both installers to invoke the shared transaction code in
 their source `gev` binary. It must hold the same installation lock
 through refresh and take the existing registry lock in the same

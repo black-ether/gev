@@ -272,6 +272,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+#[cfg(test)]
+pub(crate) fn publish_managed(from: &Path, to: &Path) -> io::Result<()> {
+    platform::publish(from, to)
+}
+
 fn copy_new(source: &platform::Source, package: &Path, relative: &str) -> io::Result<()> {
     let mut input = source.file(relative)?;
     let path = package.join(relative);

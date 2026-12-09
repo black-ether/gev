@@ -2,6 +2,7 @@
 
 mod archive;
 mod release;
+mod seal;
 pub(crate) mod transaction;
 #[cfg(test)]
 mod tests;
@@ -252,6 +253,15 @@ fn download_archive(
 struct Prepared {
     version: Version,
     stage: Staging,
+    bundle_seal: seal::BundleSeal,
+}
+
+impl Prepared {
+    fn revalidate(&self, install: &ManagedInstall) -> Result<(), String> {
+        let bundle = self.stage.path().join("bundle");
+        self.bundle_seal.verify(&bundle, install.target)?;
+        archive::validate(&bundle, install.target, install.manifest.channel, &self.version)
+    }
 }
 
 fn prepare(install: &ManagedInstall, client: &release::Client) -> Result<Option<Prepared>, String> {
@@ -270,9 +280,11 @@ fn prepare(install: &ManagedInstall, client: &release::Client) -> Result<Option<
     archive::extract(verified, &bundle, target)
         .map_err(|e| format!("cannot stage release archive: {e}"))?;
     archive::validate(&bundle, target, channel, &candidate.version)?;
+    let bundle_seal = seal::BundleSeal::read(&bundle, target)?;
     Ok(Some(Prepared {
         version: candidate.version,
         stage,
+        bundle_seal,
     }))
 }
 
@@ -284,6 +296,7 @@ pub(crate) fn run() -> i32 {
             .ok_or("cannot resolve the managed installation's home directory")?;
         let install = ManagedInstall::open(&exe, &home, crate::VERSION, Target::native()?)?;
         if let Some(ready) = prepare(&install, &release::Client::new())? {
+            ready.revalidate(&install)?;
             // The preview owns the stage. A9.2b will consume it with the lock
             // still held. Never discover or reuse a stage from another run.
             drop(ready.stage);
