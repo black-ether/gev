@@ -4,10 +4,13 @@
 
 ## Implemented
 
-- A8j.4a validated the native filesystem and process mechanisms on both macOS 15 runners. See the [probe run](https://github.com/black-ether/rrg/actions/runs/48266575867), [xattr follow-up](https://github.com/black-ether/rrg/actions/runs/48266897806) and [engineering notes](ENGINEERING.md#darwin-extension-staging-and-launch).
-- A8j.4b shares the Unix source walk, advisory lock and argv launcher. Darwin publishes with `renameatx_np(RENAME_EXCL)`, keeps extended attributes in staging and preflights a matching 64-bit executable Mach-O slice. Physical source and home paths retain the linked-ancestor checks. The editor manifest names both Darwin targets. macOS uses exact entry spelling for explicit registry and alias lookup to preserve the contract on case-insensitive volumes.
-- The branch workflow runs native probes and `gev-cli` delegation tests on Apple Silicon and Intel, plus the same focused delegation suite on Windows and Linux. It builds the native editor on each macOS runner and compares direct and registered dumps from an isolated home. The local Windows build exhausted disk space and the Debian WSL offline cache lacked crossterm, so CI is the regression environment.
+- A8j.4a validated the native filesystem and process mechanisms on Apple Silicon and Intel. See the [Darwin probe run](https://github.com/black-ether/rrg/actions/runs/48266575867), [quarantine probe run](https://github.com/black-ether/rrg/actions/runs/48266897806) and [engineering notes](ENGINEERING.md#darwin-extension-staging-and-launch).
+- A8j.4b shares the Unix source walk, advisory lock and argv launcher with macOS. Darwin publishes with `renameatx_np(RENAME_EXCL)`, preserves extended attributes in staging and preflights a matching 64-bit executable Mach-O slice. Source and home use physical paths. Explicit registry and alias lookups require exact directory-entry spelling on macOS. The editor manifest covers both Darwin targets.
+
+## Verification
+
+[Branch CI for a1c08e4](https://github.com/black-ether/rrg/actions/runs/48268635607) passed the `gev-cli` delegation suite on macOS 15 Apple Silicon (29), macOS 15 Intel (29), Linux (27) and Windows (25). Both macOS jobs passed the native probe and the real `gev-editor` install, list, registered-versus-direct dump and removal smoke. The local Windows build exhausted disk space and the Debian WSL offline cache lacked crossterm, so the regression results come from CI.
 
 ## Next action
 
-The [first integrated run](https://github.com/black-ether/rrg/actions/runs/48267841172) passed on all four runners. Check the native editor smoke and case-sensitive name regression on this commit before handing the branch to Hana for independent verification after A8j.3d.
+Hana independently verifies the integrated work after A8j.3d and A8j.4b. The full regression gate and final acceptance remain with that verification.
