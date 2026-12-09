@@ -1338,6 +1338,49 @@ mod extension_tests {
             .unwrap();
         assert_eq!(output.status.code(), Some(41), "{}", stderr(&output));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_case_folded_paths_do_not_register_ids_or_aliases() {
+        let layout = Layout::new("extension-case");
+        let config = layout.root.join(".config/gev");
+        let foreign = config.join("extensions/Example/package");
+        write_extension_package(&foreign, "example");
+        let list = extension_command(&layout)
+            .args(["ext", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+        assert!(list.stdout.is_empty());
+        for args in [
+            &["ext", "run", "example", "probe"][..],
+            &["ext", "remove", "example"][..],
+        ] {
+            let result = extension_command(&layout).args(args).output().unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(stderr(&result).contains("extension 'example' is not installed"));
+        }
+        assert!(foreign.join("extension.toml").is_file());
+
+        stage_extension(&layout, "other");
+        let aliases = config.join("extension-aliases");
+        std::fs::create_dir(&aliases).unwrap();
+        let definition = "id = 'other'\ncommand = 'probe'\n";
+        std::fs::write(aliases.join("Shortcut.toml"), definition).unwrap();
+        let shortcut = || {
+            extension_command(&layout)
+                .args(["shortcut", "--unexpected-option"])
+                .output()
+                .unwrap()
+        };
+        let ignored = shortcut();
+        assert_eq!(ignored.status.code(), Some(2), "{}", stderr(&ignored));
+        std::fs::remove_file(aliases.join("Shortcut.toml")).unwrap();
+        std::fs::write(aliases.join("shortcut.toml"), definition).unwrap();
+        let invoked = shortcut();
+        assert_eq!(invoked.status.code(), Some(0), "{}", stderr(&invoked));
+        assert_eq!(invoked.stdout, b"ran without reading stdin\n");
+    }
 }
 
 // ---- Delegation: argv integrity ------------------

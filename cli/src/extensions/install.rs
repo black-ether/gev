@@ -85,6 +85,8 @@ pub(super) fn remove(id: &str) -> Result<i32, String> {
 
 fn unregister(registry: &Path, id: &str) -> Result<PathBuf, String> {
     let _lock = registry_lock(registry)?;
+    #[cfg(target_os = "macos")]
+    super::require_exact_registration(registry, id)?;
     let registration = registration_path(registry, id)?;
     let mut stage = Staging::new(registry, "remove")
         .map_err(|e| format!("cannot create removal staging directory: {e}"))?;

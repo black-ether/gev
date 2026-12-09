@@ -530,7 +530,9 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 - Darwin shares Linux's descriptor-relative source walk, private directories
   and close-on-exec registry lock. `renameatx_np(RENAME_EXCL)` makes publication
   atomic even against a writer outside the advisory lock. The macOS 15
-  runners also refused a case-folded destination collision.
+  runners also refused a case-folded destination collision. Registry lookup,
+  removal and alias routing require the exact directory-entry spelling on
+  macOS, where a lowercase path can otherwise resolve an uppercase entry.
 - System aliases such as `/var` and `/tmp` are symlinks. The production checks
   reject linked ancestors. Native tests resolve the system temp directory
   before creating isolated homes and sources.

@@ -101,6 +101,14 @@ pub(crate) fn run_alias(alias: &str, tail: &[OsString]) -> Option<i32> {
         Err(e) => return Some(report(Err(format!("cannot read alias '{alias}': {e}")))),
         Ok(_) => {}
     }
+    #[cfg(target_os = "macos")]
+    match checked_path(&root, "extension-aliases", true)
+        .and_then(|dir| has_exact_name(&dir, &format!("{alias}.toml")))
+    {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => return Some(report(Err(format!("cannot read alias '{alias}': {e}")))),
+    }
     let result = (|| {
         let record = checked_path(&root, &alias_path, false).map_err(|e| e.to_string())?;
         let mut table = read_table(&record)?;
@@ -140,6 +148,31 @@ pub(crate) fn run_registered(id: &str, command: &str, tail: &[OsString]) -> i32 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn registration_path(registry: &Path, id: &str) -> Result<PathBuf, String> {
     checked_path(registry, id, true).map_err(|e| registration_error(registry, id, e))
+}
+
+// APFS can resolve a lowercase path to an entry that the contract excludes.
+// List already gets the exact spelling from its directory enumeration.
+#[cfg(target_os = "macos")]
+fn require_exact_registration(registry: &Path, id: &str) -> Result<(), String> {
+    match has_exact_name(registry, id) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(registration_error(
+            registry,
+            id,
+            io::ErrorKind::NotFound.into(),
+        )),
+        Err(error) => Err(registration_error(registry, id, error)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_exact_name(dir: &Path, name: &str) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -291,6 +324,8 @@ fn list() -> Result<i32, String> {
 fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
     let registry = resolve_registry(root, id)?;
     let lock = install::registry_lock(&registry)?;
+    #[cfg(target_os = "macos")]
+    require_exact_registration(&registry, id)?;
     let (installation, package, manifest) = load_manifest(&registry, id)?;
     let prefix = manifest
         .commands

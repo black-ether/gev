@@ -104,12 +104,12 @@ One line per registration, in ID order, on stdout:
 - `contract …` is the host contract version it declares;
 - `commands: …` lists every command the package declares, in
   alphabetical order;
-- `launchable: yes` means every check a launch performs has already
-  passed: the manifest is valid and matches the directory ID, this
+- `launchable: yes` means the pre-launch checks passed. The manifest
+  is valid and matches the directory ID, this
   target is supported, the executable is present and native, every
   declared resource is present, and any environment approval is
-  well-formed. Listing does not start the extension, and it does not
-  create its data directory.
+  well-formed. The OS validates the image when the extension starts.
+  Listing does not start the extension or create its data directory.
 
 A damaged registration still appears, with the diagnostic a launch
 would report, and is marked not launchable:
