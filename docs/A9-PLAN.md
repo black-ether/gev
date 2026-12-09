@@ -326,7 +326,7 @@ SHA-256 and SemVer crates were already in the CLI lockfile.
 
 #### A9.2b — installation, rollback and recovery
 
-Begin after A9.2a acceptance. Hold the installation sidecar lock
+A9.2a was accepted at `69c4762`. Hold the installation sidecar lock
 from discovery through apply and acquire the existing registry
 lock second, before changing the selected channel's official
 editor registration. The A9.2a stage belongs to the lock-holding
@@ -340,6 +340,59 @@ registry replacement, journal transition, and managed-marker
 publication boundary, including replacement of a running
 Windows executable. Preserve third-party extensions and all
 configuration, credentials, and extension data.
+
+**A9.2b.1 — locking and journal foundation.** The installation lock
+wraps the existing `.gev-update.lock` and is already shared by
+update discovery and the recovery entry. Journal transitions in
+`cli/src/update/transaction.rs` use the existing persistence
+machinery. The journal binds a unique transaction ID to the native
+target, channel, configuration root and before/after versions.
+`prepared` permits no live mutations. Publish any registry claim and
+persist `applying` before the first destructive move. `restoring`
+selects the reverse direction. `committed` and `restored` permit
+cleanup. Clear the registry claim and then the terminal journal.
+
+The registry uses its existing lock for both extension operations
+and transaction access. Its `.gev-managed-update` claim records the
+installation root and transaction ID, survives process exit and
+prevents other registry callers from acting on a partially replaced
+registration. Ordinary startup checks for the journal and reports
+the recovery command. The `--recover` route already works from a
+separate `gev-recover[.exe]` image. At this checkpoint it cancels
+`prepared` transactions, repeats terminal cleanup safely, and
+refuses later phases. Production provisioning of that image and
+generation of live-update journals belong to the replacement slice.
+
+**Replacement checkpoint.** Before writing intent, make a separate
+recovery executable available and prepare private, hash-verified
+snapshots of the managed files and any editor registration selected
+for replacement. Bind the snapshots to the journal. Keep durable
+sources for both directions so recovery can revalidate staged and
+backup bytes after the live path disappears. Move each old
+executable by native same-volume rename and publish its verified
+replacement. Reconcile completed moves from journal phase and
+validated file identity instead of assuming a rename and a journal
+write complete together. Publish the installation manifest last.
+Keep one indexed previous generation. On Windows retain displaced
+executables that are still mapped and retry their cleanup after
+the handles close.
+
+Refactor both installers to invoke the shared transaction code in
+their source `gev` binary. It must hold the same installation lock
+through refresh and take the existing registry lock in the same
+order. Select the editor replacement while holding the registry
+lock. An absent editor on a refresh stays absent, and a restricted
+editor keeps its environment policy. Keep registry snapshots on
+the registry filesystem and leave extension data and unrelated
+extensions outside the transaction.
+
+**Final verification checkpoint.** Use actual packaged builds of
+two versions with local release fixtures on all four native
+platforms. Terminate the updater at each destructive boundary,
+recover using the independent executable, retry recovery, and
+exercise rollback, tampering, registry failures, installer and
+updater contention, and Windows handles that prevent a rename.
+Measure the shipped core archives and run the final regression gate.
 
 The full update behaviour remains explicit and user-invoked:
 

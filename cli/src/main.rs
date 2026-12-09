@@ -169,6 +169,13 @@ EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if args.first().is_none_or(|arg| arg != "--recover") {
+        if let Err(error) = update::transaction::startup() {
+            eprintln!("gev: {error}");
+            std::process::exit(1);
+        }
+    }
     std::process::exit(run_invocation(&args, collect_piped_stdin));
 }
 
@@ -225,6 +232,14 @@ fn run_invocation(
                 eprintln!("gev: no update packages for this platform");
                 return 1;
             }
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        Some("--recover") => {
+            if args.len() != 1 {
+                eprintln!("Usage: gev --recover");
+                return 2;
+            }
+            return update::transaction::recover();
         }
         Some(command @ ("open" | "new")) => {
             return extensions::run_registered("gev-editor", command, &args[1..]);

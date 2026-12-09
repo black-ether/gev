@@ -2,24 +2,23 @@
 
 mod archive;
 mod release;
+pub(crate) mod transaction;
 #[cfg(test)]
 mod tests;
 
-use crate::extensions::{checked_metadata, open_managed_file, sidecar_lock, Staging};
-use gev_ai::persist::LockGuard;
+use crate::extensions::{checked_metadata, open_managed_file, Staging};
 use ring::digest::{Context, SHA256};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use transaction::InstallLock;
 
 const MANIFEST: &str = "gev-install.toml";
-const LOCK: &str = ".gev-update.lock";
 const MAX_METADATA: u64 = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Channel {
     Stable,
@@ -105,7 +104,7 @@ struct ManagedInstall {
     version: Version,
     // Keep this until staging is cleaned up. A9.2b keeps it through apply and
     // acquires the existing registry lock second, for the registry mutation.
-    _lock: LockGuard,
+    _lock: InstallLock,
 }
 
 impl ManagedInstall {
@@ -132,22 +131,14 @@ impl ManagedInstall {
         {
             return Err("gev-install.toml does not match the running managed installation".into());
         }
-        let physical_home = home
-            .canonicalize()
-            .map_err(|e| format!("home directory: {e}"))?;
-        let config = physical_home.join(".config");
-        let expected = config.join(manifest.channel.config_name());
-        for dir in [&config, &expected] {
-            checked_metadata(dir, true).map_err(|e| format!("managed configuration root: {e}"))?;
-        }
+        let expected = managed_config_root(home, manifest.channel)?;
         if !manifest.config_root.is_absolute()
             || manifest.config_root.canonicalize().ok().as_ref() != Some(&expected)
         {
             return Err("gev-install.toml configuration root does not match its channel".into());
         }
-        let lock = sidecar_lock(&root.join(LOCK), Duration::from_secs(2)).map_err(|e| {
-            format!("cannot lock the managed install for update (busy or not writable): {e}")
-        })?;
+        let lock = InstallLock::acquire(&root)?;
+        lock.require_idle()?;
         if install_manifest(&root)? != manifest {
             return Err(
                 "managed installation changed while acquiring the update lock; retry".into(),
@@ -161,6 +152,16 @@ impl ManagedInstall {
             _lock: lock,
         })
     }
+}
+
+fn managed_config_root(home: &Path, channel: Channel) -> Result<PathBuf, String> {
+    let config = home.canonicalize()
+        .map_err(|e| format!("home directory: {e}"))?.join(".config");
+    let expected = config.join(channel.config_name());
+    for dir in [&config, &expected] {
+        checked_metadata(dir, true).map_err(|e| format!("managed configuration root: {e}"))?;
+    }
+    Ok(expected)
 }
 
 fn install_manifest(root: &Path) -> Result<InstallManifest, String> {

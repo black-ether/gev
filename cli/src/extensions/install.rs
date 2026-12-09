@@ -3,6 +3,7 @@
 use super::{check_file_type, check_native_executable, checked_metadata, config_root, Manifest};
 use super::{registration_path, resolve_registry, INHERIT_ENV, MANIFEST};
 use gev_ai::persist::{acquire_open_lock_guard, LockGuard};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const REGISTRY_LOCK: &str = ".registry.lock";
+const UPDATE_CLAIM: &str = ".gev-managed-update";
 
 pub(super) fn run(source: &Path, inherit: bool) -> Result<i32, String> {
     let source = std::path::absolute(source).map_err(|e| format!("package source: {e}"))?;
@@ -104,7 +106,7 @@ fn cleanup_removed(id: &str, staged: &Path) -> Result<(), String> {
     })
 }
 
-pub(super) fn registry_path(root: &Path, create: bool) -> io::Result<PathBuf> {
+pub(crate) fn registry_path(root: &Path, create: bool) -> io::Result<PathBuf> {
     let registry = root.join("extensions");
     let ancestors: Vec<_> = registry.ancestors().collect();
     for dir in ancestors.into_iter().rev() {
@@ -120,8 +122,113 @@ pub(super) fn registry_path(root: &Path, create: bool) -> io::Result<PathBuf> {
 /// All registry operations lock this stable sidecar. Leave the file in place
 /// when releasing the guard so a waiter and a new opener lock the same inode.
 pub(super) fn registry_lock(registry: &Path) -> Result<LockGuard, String> {
+    let lock = raw_registry_lock(registry)?;
+    if let Some(owner) = RegistryClaim::read(registry)? {
+        return Err(format!(
+            "extension registry has an interrupted managed update; run the recovery executable in {:?} with --recover",
+            owner.install_root
+        ));
+    }
+    Ok(lock)
+}
+
+fn raw_registry_lock(registry: &Path) -> Result<LockGuard, String> {
     sidecar_lock(&registry.join(REGISTRY_LOCK), Duration::from_secs(2))
         .map_err(|e| format!("extension registry lock: {e}"))
+}
+
+/// The persistent interlock survives the loss of the process and its OS lock.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RegistryClaim {
+    pub(crate) id: String,
+    pub(crate) install_root: PathBuf,
+}
+
+impl RegistryClaim {
+    fn read(registry: &Path) -> Result<Option<Self>, String> {
+        let file = match open_managed_file(registry, UPDATE_CLAIM) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read managed registry interlock: {e}")),
+        };
+        let mut text = String::new();
+        file.take(65537).read_to_string(&mut text)
+            .map_err(|e| format!("cannot read managed registry interlock: {e}"))?;
+        if text.len() > 65536 {
+            return Err("managed registry interlock exceeds its size limit".into());
+        }
+        let claim: Self = toml::from_str(&text).map_err(|_| "invalid managed registry interlock")?;
+        if !claim.install_root.is_absolute()
+            || claim.id.len() != 32
+            || !claim.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("invalid managed registry interlock identity".into());
+        }
+        Ok(Some(claim))
+    }
+}
+
+pub(crate) struct UpdateRegistryLock {
+    registry: PathBuf,
+    owner: RegistryClaim,
+    _lock: LockGuard,
+}
+
+pub(crate) fn update_registry_lock(
+    registry: &Path,
+    owner: RegistryClaim,
+) -> Result<UpdateRegistryLock, String> {
+    let lock = raw_registry_lock(registry)?;
+    if let Some(claim) = RegistryClaim::read(registry)? {
+        if claim != owner {
+            return Err(format!(
+                "extension registry belongs to another interrupted update in {:?}",
+                claim.install_root
+            ));
+        }
+    }
+    Ok(UpdateRegistryLock { registry: registry.to_owned(), owner, _lock: lock })
+}
+
+impl UpdateRegistryLock {
+    /// Publish a complete claim while holding the same OS lock as ext install.
+    pub(crate) fn claim(&self) -> Result<(), String> {
+        if RegistryClaim::read(&self.registry)?.is_some() {
+            return Ok(());
+        }
+        let stage = Staging::new(&self.registry, "registry-claim")
+            .map_err(|e| format!("cannot stage managed registry interlock: {e}"))?;
+        let temp = stage.path().join("claim");
+        let text = toml::to_string(&self.owner).map_err(|e| e.to_string())?;
+        write_new(&temp, text.as_bytes())
+            .and_then(|()| platform::publish(&temp, &self.registry.join(UPDATE_CLAIM)))
+            .and_then(|()| sync_managed_directory(&self.registry))
+            .map_err(|e| format!("cannot publish managed registry interlock: {e}"))
+    }
+
+    pub(crate) fn release(&self) -> Result<(), String> {
+        if let Some(owner) = RegistryClaim::read(&self.registry)? {
+            if owner != self.owner {
+                return Err("managed registry interlock ownership changed".into());
+            }
+            fs::remove_file(self.registry.join(UPDATE_CLAIM))
+                .and_then(|()| sync_managed_directory(&self.registry))
+                .map_err(|e| format!("cannot release managed registry interlock: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn sync_managed_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return File::open(path)?.sync_all();
+    #[cfg(windows)]
+    {
+        // Windows std handles do not offer a supported directory fsync.
+        let _ = path;
+        Ok(())
+    }
 }
 
 pub(crate) fn sidecar_lock(path: &Path, timeout: Duration) -> io::Result<LockGuard> {

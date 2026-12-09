@@ -1,0 +1,354 @@
+//! Durable installation intent and recovery lock ordering.
+
+use super::{
+    managed_config_root, parse_toml, read_limited, version_channel, Channel, Target, MAX_METADATA,
+};
+use crate::extensions::{
+    checked_metadata, open_managed_file, registry_path, sidecar_lock, sync_managed_directory,
+    update_registry_lock, RegistryClaim,
+};
+use gev_ai::persist::{transact, LockGuard, TransactOpts};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const JOURNAL: &str = "update-in-progress.toml";
+const INSTALL_LOCK: &str = ".gev-update.lock";
+
+pub(crate) struct InstallLock {
+    root: PathBuf,
+    _guard: LockGuard,
+}
+
+impl InstallLock {
+    pub(super) fn acquire(root: &Path) -> Result<Self, String> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("installation directory: {e}"))?;
+        checked_metadata(&root, true).map_err(|e| format!("installation directory: {e}"))?;
+        let guard =
+            sidecar_lock(&root.join(INSTALL_LOCK), Duration::from_secs(2)).map_err(|e| {
+                format!("cannot lock the managed installation (busy or not writable): {e}")
+            })?;
+        Ok(Self {
+            root,
+            _guard: guard,
+        })
+    }
+
+    pub(super) fn require_idle(&self) -> Result<(), String> {
+        require_idle(&self.root)
+    }
+
+    fn load(&self) -> Result<Option<Journal>, String> {
+        let mut file = match open_managed_file(&self.root, JOURNAL) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot open update journal: {e}")),
+        };
+        let journal: Journal =
+            parse_toml(&read_limited(&mut file, MAX_METADATA, JOURNAL)?, JOURNAL)?;
+        journal.validate()?;
+        Ok(Some(journal))
+    }
+
+    /// Persist a phase transition before changing the associated live paths.
+    /// The install lock encloses this write and all registry-side operations.
+    fn save(&self, expected: Option<&Journal>, next: &Journal) -> Result<(), String> {
+        next.validate()?;
+        if !next.follows(expected) {
+            return Err("invalid update journal transition".into());
+        }
+        let text =
+            toml::to_string(next).map_err(|e| format!("cannot serialize update journal: {e}"))?;
+        let opts = TransactOpts::default();
+        #[cfg(unix)]
+        let opts = opts.with_mode(0o600);
+        transact(&self.root.join(JOURNAL), &opts, |current| {
+            let current = current
+                .map(|text| parse_toml::<Journal>(text.as_bytes(), JOURNAL))
+                .transpose()?;
+            if current.as_ref() != expected {
+                return Err(
+                    "update journal changed while its installation lock was held".to_owned(),
+                );
+            }
+            Ok(Some(text))
+        })
+        .map_err(|e| format!("cannot persist update journal: {e}"))?;
+        sync_managed_directory(&self.root)
+            .map_err(|e| format!("cannot sync update journal directory: {e}"))
+    }
+
+    fn finish(&self, journal: &Journal) -> Result<(), String> {
+        if !matches!(journal.phase, Phase::Committed | Phase::Restored)
+            || self.load()?.as_ref() != Some(journal)
+        {
+            return Err("update journal must record a terminal phase before cleanup".into());
+        }
+        fs::remove_file(self.root.join(JOURNAL))
+            .and_then(|()| sync_managed_directory(&self.root))
+            .map_err(|e| format!("cannot remove completed update journal: {e}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Prepared,
+    Applying,
+    Restoring,
+    Committed,
+    Restored,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    schema: u32,
+    id: String,
+    phase: Phase,
+    channel: Channel,
+    target: String,
+    config_root: PathBuf,
+    before_version: Option<String>,
+    after_version: String,
+    registry_change: bool,
+}
+
+impl Journal {
+    fn validate(&self) -> Result<(), String> {
+        let allowed_version = |text: &str| {
+            text.len() <= 64
+                && Version::parse(text)
+                    .ok()
+                    .and_then(|version| version_channel(&version))
+                    .is_some_and(|channel| {
+                        self.channel == Channel::Dev || channel == Channel::Stable
+                    })
+        };
+        if self.schema != 1
+            || self.id.len() != 32
+            || !self.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || self.target != Target::native()?.triple
+            || !self.config_root.is_absolute()
+            || self
+                .before_version
+                .as_deref()
+                .is_some_and(|version| !allowed_version(version))
+            || !allowed_version(&self.after_version)
+        {
+            return Err("invalid update journal identity, version, or target".into());
+        }
+        Ok(())
+    }
+
+    fn follows(&self, prior: Option<&Self>) -> bool {
+        let Some(prior) = prior else {
+            return self.phase == Phase::Prepared;
+        };
+        let mut old = prior.clone();
+        old.phase = self.phase;
+        old == *self
+            && matches!(
+                (prior.phase, self.phase),
+                (Phase::Prepared, Phase::Applying | Phase::Restored)
+                    | (Phase::Applying, Phase::Restoring | Phase::Committed)
+                    | (Phase::Restoring, Phase::Restored)
+            )
+    }
+}
+
+fn recovery_name() -> &'static str {
+    if cfg!(windows) {
+        "gev-recover.exe"
+    } else {
+        "gev-recover"
+    }
+}
+
+fn require_idle(root: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(root.join(JOURNAL)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!(
+            "an installation update is pending; run {:?} --recover",
+            root.join(recovery_name())
+        )),
+        Err(e) => Err(format!("cannot check for an interrupted update: {e}")),
+    }
+}
+
+/// Ordinary invocations only check for a journal. The network belongs to the
+/// explicit update command, and changing state belongs to explicit recovery.
+pub(crate) fn startup() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate gev: {e}"))?;
+    if let Some(root) = exe.parent() {
+        require_idle(root)?;
+    }
+    Ok(())
+}
+
+fn recover_at(root: &Path, home: &Path) -> Result<bool, String> {
+    let install = InstallLock::acquire(root)?;
+    let Some(journal) = install.load()? else {
+        return Ok(false);
+    };
+    if !matches!(journal.phase, Phase::Prepared | Phase::Restored) {
+        return Err(
+            "this checkpoint can only cancel a prepared update; journal kept for recovery".into(),
+        );
+    }
+    let expected = managed_config_root(home, journal.channel)?;
+    if journal.config_root.canonicalize().ok().as_ref() != Some(&expected) {
+        return Err("update journal configuration root does not match its channel".into());
+    }
+    // Acquire the installation lock first. Existing extension operations
+    // acquire only the registry lock and refuse a durable claim.
+    let registry = if journal.registry_change {
+        let path =
+            registry_path(&expected, false).map_err(|e| format!("extension registry: {e}"))?;
+        Some(update_registry_lock(
+            &path,
+            RegistryClaim {
+                id: journal.id.clone(),
+                install_root: install.root.clone(),
+            },
+        )?)
+    } else {
+        None
+    };
+    let mut terminal = journal.clone();
+    if journal.phase == Phase::Prepared {
+        if let Some(registry) = &registry {
+            registry.claim()?;
+        }
+        // Prepared is the last state in which no live move is permitted.
+        terminal.phase = Phase::Restored;
+        install.save(Some(&journal), &terminal)?;
+    }
+    if let Some(registry) = &registry {
+        registry.release()?;
+    }
+    install.finish(&terminal)?;
+    Ok(true)
+}
+
+pub(crate) fn recover() -> i32 {
+    let result = (|| {
+        let exe =
+            std::env::current_exe().map_err(|e| format!("cannot locate gev recovery: {e}"))?;
+        let target = Target::native()?;
+        if exe
+            .file_name()
+            .is_none_or(|name| name != target.core && name != recovery_name())
+        {
+            return Err("run recovery from the installed gev or its recovery executable".into());
+        }
+        let root = exe.parent().ok_or("missing installation directory")?;
+        // An unmanaged recovery probe must not leave a lock in its directory.
+        match fs::symlink_metadata(root.join(JOURNAL)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("cannot check update journal: {e}")),
+            Ok(_) => {}
+        }
+        let home = gev_ai::paths::home_dir_with(&|key| std::env::var_os(key))
+            .ok_or("cannot resolve the managed installation's home directory")?;
+        recover_at(root, &home)
+    })();
+    match result {
+        Ok(true) => {
+            println!("Cancelled the prepared update. Installed files were untouched.");
+            0
+        }
+        Ok(false) => {
+            println!("No interrupted update to recover.");
+            0
+        }
+        Err(e) => {
+            eprintln!("gev: recovery: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::Staging;
+
+    #[test]
+    fn durable_phase_progress_and_registry_recovery() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Staging::new(&temp, "managed-journal-test").unwrap();
+        let home = home.path();
+        let root = home.join("install");
+        fs::create_dir(&root).unwrap();
+        let config = home.join(".config/gev");
+        let registry = registry_path(&config, true).unwrap();
+        let install = InstallLock::acquire(&root).unwrap();
+        let mut journal = Journal {
+            schema: 1,
+            id: "1".repeat(32),
+            phase: Phase::Prepared,
+            channel: Channel::Stable,
+            target: Target::native().unwrap().triple.to_owned(),
+            config_root: config,
+            before_version: Some("0.1.0".into()),
+            after_version: "0.2.0".into(),
+            registry_change: true,
+        };
+        assert!(install.require_idle().is_ok());
+        let mut invalid = journal.clone();
+        invalid.phase = Phase::Committed;
+        assert!(install.save(None, &invalid).is_err());
+        install.save(None, &journal).unwrap();
+        assert!(install.require_idle().is_err());
+        assert_eq!(install.load().unwrap().unwrap(), journal);
+        let claim = RegistryClaim {
+            id: journal.id.clone(),
+            install_root: install.root.clone(),
+        };
+        let lock = update_registry_lock(&registry, claim.clone()).unwrap();
+        lock.claim().unwrap();
+        drop(lock); // As if a process lost the OS lock.
+        assert!(update_registry_lock(
+            &registry,
+            RegistryClaim {
+                id: "2".repeat(32),
+                install_root: install.root.clone(),
+            }
+        )
+        .err()
+        .unwrap()
+        .contains("another interrupted update"));
+
+        let prepared = journal.clone();
+        journal.phase = Phase::Applying;
+        install.save(Some(&prepared), &journal).unwrap();
+        drop(install);
+        assert!(recover_at(&root, home)
+            .unwrap_err()
+            .contains("journal kept"));
+        let install = InstallLock::acquire(&root).unwrap();
+        assert_eq!(install.load().unwrap().unwrap(), journal);
+        // Isolate the other crash case, before Applying was published.
+        fs::remove_file(root.join(JOURNAL)).unwrap();
+        install.save(None, &prepared).unwrap();
+        drop(install);
+        assert!(recover_at(&root, home).unwrap());
+        assert!(!recover_at(&root, home).unwrap());
+        let other = update_registry_lock(
+            &registry,
+            RegistryClaim {
+                id: "2".repeat(32),
+                install_root: root,
+            },
+        )
+        .unwrap();
+        other.claim().unwrap();
+        other.release().unwrap();
+    }
+}
