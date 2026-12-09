@@ -1,0 +1,11 @@
+contract = 1
+id = "gev-editor"
+version = "0.1.0"
+
+[executables]
+x86_64-pc-windows-msvc = "gev-editor.exe"
+x86_64-unknown-linux-gnu = "gev-editor"
+
+[commands]
+open = []
+new = ["new"]

@@ -1,39 +1,8 @@
-//! A8c — binary-level tests for companion
-//! delegation: the real `gev` binary handing
-//! `open`/`new` to a gev-editor executable.
+//! Binary-level tests for generic executable dispatch and the editor bindings.
 //!
-//! These tests take the binary path from Cargo
-//! (`CARGO_BIN_EXE_gev`), never from a layout
-//! assumption. (Since the A8c follow-up, all
-//! packages share one target dir at the repo root
-//! — `.cargo/config.toml` — so a dev release build
-//! does drop `gev` and gev-editor side by side in
-//! `<repo>/target/release/`.) The sibling case is
-//! still CONSTRUCTED, never assumed: each test
-//! copies the real `gev` binary into a scratch
-//! layout directory and plants (or deliberately
-//! does not plant) the companion where the layout
-//! says it should be found, so precedence and the
-//! absent case stay provable regardless of what
-//! happens to sit beside the test binary.
-//!
-//! The companion is a stand-in, not the editor: a
-//! twenty-line program compiled once per test run
-//! with the toolchain's own rustc. It records the
-//! argv it received (and its own path, so a test
-//! can tell WHICH candidate ran) to a file named
-//! by an environment variable, and exits with the
-//! code that variable asks for. That is the whole
-//! instrument: argv integrity and exit-code
-//! propagation are asserted against the record,
-//! byte-exact — a path containing spaces arriving
-//! as more than one record line would be a split,
-//! and the record counts lines.
-//!
-//! The provider stub (for the Lite test) follows
-//! the standing blocking-socket discipline
-//! (docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md), as in
-//! cli_ask.rs / cli_setup.rs.
+//! Each test stages its own registry under an isolated home. A native fixture
+//! records which executable ran and the argv it received. The blocking provider
+//! fixture also checks that a missing or broken editor cannot reach AI dispatch.
 
 use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
 use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
@@ -179,16 +148,35 @@ impl Layout {
         self.bin.join(exe_name("gev"))
     }
 
-    /// Plant the fake companion beside the gev
-    /// copy (the sibling candidate).
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn stage_editor(&self, inherit: bool) -> PathBuf {
+        let installation = self.home().join(".config/gev/extensions/gev-editor");
+        let package = installation.join("package");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("extension.toml"),
+            include_str!("../../tui/extension.toml"),
+        )
+        .unwrap();
+        let binary = package.join(exe_name("gev-editor"));
+        std::fs::copy(fake_editor_master(), &binary).unwrap();
+        if inherit {
+            std::fs::write(installation.join(".inherit-environment"), "inherit\n").unwrap();
+        }
+        binary
+    }
+
+    /// Place a decoy beside the gev copy.
     fn plant_sibling(&self) -> PathBuf {
         let target = self.bin.join(exe_name("gev-editor"));
         std::fs::copy(fake_editor_master(), &target).unwrap();
         target
     }
 
-    /// Plant the fake companion in the PATH
-    /// directory (the fallback candidate).
+    /// Place a decoy on PATH.
     fn plant_on_path(&self) -> PathBuf {
         let target = self.path_dir.join(exe_name("gev-editor"));
         std::fs::copy(fake_editor_master(), &target).unwrap();
@@ -210,6 +198,8 @@ impl Layout {
         cmd.args(args)
             .current_dir(&workdir)
             .env("PATH", path)
+            .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env_remove("FAKE_EDITOR_RECORD")
             .env_remove("FAKE_EDITOR_EXIT");
         for var in [
@@ -245,6 +235,8 @@ impl Layout {
         cmd.args(args)
             .current_dir(&workdir)
             .env("PATH", path)
+            .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env_remove("FAKE_EDITOR_RECORD")
             .env_remove("FAKE_EDITOR_EXIT");
         for var in [
@@ -626,7 +618,7 @@ mod extension_tests {
 #[test]
 fn open_forwards_argv_verbatim_including_spaces() {
     let layout = Layout::new("open-argv");
-    layout.plant_sibling();
+    layout.stage_editor(true);
     let record = layout.record_path("record.txt");
     let record_str = record.display().to_string();
     let output = layout.run(
@@ -646,7 +638,7 @@ fn open_forwards_argv_verbatim_including_spaces() {
 #[test]
 fn new_forwards_as_new_plus_the_path() {
     let layout = Layout::new("new-argv");
-    layout.plant_sibling();
+    layout.stage_editor(true);
     let record = layout.record_path("record.txt");
     let record_str = record.display().to_string();
     let output = layout.run(
@@ -668,7 +660,7 @@ fn new_forwards_as_new_plus_the_path() {
 #[test]
 fn exit_codes_propagate_exactly() {
     let layout = Layout::new("exit-codes");
-    layout.plant_sibling();
+    layout.stage_editor(true);
     for code in [0, 2, 7] {
         let record = layout.record_path(&format!("record-{code}.txt"));
         let record_str = record.display().to_string();
@@ -684,7 +676,8 @@ fn exit_codes_propagate_exactly() {
         assert_eq!(
             output.status.code(),
             Some(code),
-            "a companion exit of {code} is gev's own exit code"
+            "a companion exit of {code} is gev's own exit code: {}",
+            stderr(&output)
         );
         assert!(record.exists(), "the companion ran for code {code}");
     }
@@ -693,66 +686,73 @@ fn exit_codes_propagate_exactly() {
 // ---- Discovery: precedence and absence -----------
 
 #[test]
-fn a_sibling_companion_beats_the_path_candidate() {
+fn registered_editor_wins_over_sibling_and_path() {
     let layout = Layout::new("precedence");
-    let sibling = layout.plant_sibling();
+    let editor = layout.stage_editor(true);
+    layout.plant_sibling();
     layout.plant_on_path();
-    let record = layout.record_path("record.txt");
-    let record_str = record.display().to_string();
-    let output = layout.run(
-        &["open", "x.rs"],
-        &layout.path_dir,
-        &[("FAKE_EDITOR_RECORD", &record_str)],
-    );
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    let rec = read_record(&record);
-    assert_eq!(
-        canonical(Path::new(&rec.exe)),
-        canonical(&sibling),
-        "the companion beside gev ran, not the one on PATH"
-    );
+    for args in [
+        &["open", "x.rs"][..],
+        &["ext", "run", "gev-editor", "open", "x.rs"][..],
+    ] {
+        let record = layout.record_path("record.txt");
+        let output = layout.run(
+            args,
+            &layout.path_dir,
+            &[("FAKE_EDITOR_RECORD", record.to_str().unwrap())],
+        );
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let rec = read_record(&record);
+        assert_eq!(canonical(Path::new(&rec.exe)), canonical(&editor));
+        assert_eq!(rec.args, ["x.rs"]);
+        std::fs::remove_file(record).unwrap();
+    }
 }
 
 #[test]
-fn path_is_used_when_there_is_no_sibling() {
-    let layout = Layout::new("path-fallback");
-    let on_path = layout.plant_on_path();
-    let record = layout.record_path("record.txt");
-    let record_str = record.display().to_string();
-    let output = layout.run(
-        &["open", "x.rs"],
-        &layout.path_dir,
-        &[("FAKE_EDITOR_RECORD", &record_str)],
-    );
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    let rec = read_record(&record);
-    assert_eq!(
-        canonical(Path::new(&rec.exe)),
-        canonical(&on_path),
-        "with no sibling planted, the PATH candidate ran"
-    );
+fn editor_bindings_keep_a_restricted_installation_restricted() {
+    let layout = Layout::new("restricted");
+    layout.stage_editor(false);
+    let record = layout.record_path("must-not-be-written.txt");
+    for args in [
+        &["open", "x.rs"][..],
+        &["new", "x.rs"][..],
+        &["ext", "run", "gev-editor", "open", "x.rs"][..],
+    ] {
+        let output = layout.run(
+            args,
+            &layout.path_dir,
+            &[
+                ("FAKE_EDITOR_RECORD", record.to_str().unwrap()),
+                ("FAKE_EDITOR_EXIT", "7"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert!(
+            !record.exists(),
+            "the restricted editor did not receive the parent's record path"
+        );
+    }
 }
 
 #[test]
-fn an_absent_companion_is_a_named_error() {
+fn missing_editor_ignores_sibling_and_path() {
     let layout = Layout::new("absent");
+    layout.plant_sibling();
+    layout.plant_on_path();
+    let record = layout.record_path("must-not-be-written.txt");
     for verb in ["open", "new"] {
-        let output = layout.run(&[verb, "x.rs"], &layout.empty_dir, &[]);
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "`gev {verb}` with no companion is a failure, not a usage error"
+        let output = layout.run(
+            &[verb, "x.rs"],
+            &layout.path_dir,
+            &[("FAKE_EDITOR_RECORD", record.to_str().unwrap())],
         );
+        assert_eq!(output.status.code(), Some(1));
         let err = stderr(&output);
-        assert!(
-            err.contains("gev-editor was not found"),
-            "the error names what is missing: {err}"
-        );
-        assert!(
-            err.contains(&layout.bin.display().to_string()),
-            "the error names where it looked (the sibling directory): {err}"
-        );
-        assert_eq!(stdout(&output), "", "nothing reaches stdout");
+        assert!(err.contains("extension 'gev-editor' is not installed"), "{err}");
+        assert!(err.contains("extension.toml"), "{err}");
+        assert!(output.stdout.is_empty());
+        assert!(!record.exists());
     }
 }
 
@@ -760,13 +760,7 @@ fn an_absent_companion_is_a_named_error() {
 
 #[test]
 fn the_cli_source_never_invokes_a_shell() {
-    // The A7 source-boundary discipline, applied
-    // to delegation (plan R3.3): gev spawns the
-    // companion as an argv array through
-    // std::process::Command — no shell interpreter
-    // is invoked anywhere in this package's
-    // sources, so there is no quoting layer for a
-    // path to escape through.
+    // Keep subprocess invocation argv-only at the source boundary.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     let mut stack = vec![src];
@@ -997,9 +991,21 @@ fn lite_ask_works_with_no_companion_anywhere() {
     );
     assert_eq!(stub.dropped(), 0);
 
-    // And in the same companionless environment,
-    // the AI surface stays up while open fails:
-    // the two facts are the Lite property.
+    for broken in [false, true] {
+        if broken {
+            let executable = layout.stage_editor(false);
+            std::fs::remove_file(executable).unwrap();
+        }
+        for verb in ["open", "new"] {
+            let output = layout.run(&[verb, "x.rs"], &layout.empty_dir, &[("HOME", &home_str)]);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let expected = if broken { "executable is unavailable" } else { "is not installed" };
+            assert!(stderr(&output).contains(expected), "{}", stderr(&output));
+        }
+    }
+    assert_eq!(stub.heads().len(), 1, "the editor failures never contact the provider");
+    assert_eq!(stub.dropped(), 0);
     let output = layout.run(&["--version"], &layout.empty_dir, &[]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "gev 0.1.0\n");
@@ -1015,7 +1021,7 @@ fn lite_ask_works_with_no_companion_anywhere() {
 // verbs read and switch; the editor's own
 // resolution machinery reads the CLI's switch back
 // (interoperability, both directions, at the
-// integrated tip); open delegates to the sibling;
+// integrated tip); open dispatches the registered editor;
 // the pipe shapes and --file answer; a --log run
 // leaves a log tree with no credential in it; and
 // the viewer's own state keys — seeded before any
@@ -1057,11 +1063,11 @@ fn stage_provider(
 fn a8g_clean_home_end_to_end_sequence() {
     let stub = start_stub(REPLY);
     let layout = Layout::new("a8g-e2e");
-    layout.plant_sibling();
     let home = layout.root.join("home");
     let cfg_dir = home.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg_dir).unwrap();
+    layout.stage_editor(true);
     let ai = cfg_dir.join("ai.toml");
     let state = cfg_dir.join("state.toml");
     let home_str = home.display().to_string();
@@ -1137,8 +1143,7 @@ fn a8g_clean_home_end_to_end_sequence() {
     assert_eq!(resolved.provider_name, "Cli Beta", "the editor resolves the CLI's selection");
     assert_eq!(resolved.model, "stub/beta-1");
 
-    // Step 6 — open delegates to the sibling
-    // companion, argv verbatim.
+    // Step 6 — open dispatches the registered editor with the path intact.
     let record = layout.record_path("a8g-open-record.txt");
     let record_str = record.display().to_string();
     let out = layout.run(

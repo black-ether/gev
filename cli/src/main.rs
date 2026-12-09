@@ -43,18 +43,9 @@
 //! needs a terminal: with stdin/stderr not a TTY it
 //! refuses by name and sends nothing.
 //!
-//! A8c adds companion delegation: `gev open …`
-//! forwards its remaining argv to the gev-editor
-//! executable verbatim, and `gev new <path>`
-//! forwards as gev-editor's own `new` route — the
-//! editor is a companion process, discovered
-//! sibling-first (beside the running `gev`) and
-//! then on PATH, spawned with an argv array (never
-//! a shell), stdio inherited, its exit code
-//! propagated exactly. Lite is the absence of the
-//! companion: every AI route works without it, and
-//! only `open`/`new` fail, by name, when it is not
-//! found.
+//! A8j binds `gev open` and `gev new` to the registered editor.
+//! They share the native argv launcher used by `gev ext run`. The editor
+//! manifest supplies each argv prefix and the child owns the terminal.
 //!
 //! A8e adds the configuration surface as
 //! `gev model` — Jojo's simplification of the
@@ -219,8 +210,9 @@ fn run_invocation(
             println!("gev {VERSION}");
             return 0;
         }
-        Some("open") => return delegate(&args[1..]),
-        Some("new") => return delegate(args),
+        Some(command @ ("open" | "new")) => {
+            return extensions::run_registered("gev-editor", command, &args[1..]);
+        }
         Some("model") => return model(&text_args(&args[1..])),
         Some("config") => {
             eprintln!(
@@ -1506,176 +1498,28 @@ fn path_like_input(tokens: &[String]) -> Option<String> {
     }
 }
 
-// ---- Companion delegation (A8c) ------------------
-//
-// `gev` never grows an editor: `open` and `new`
-// hand the invocation to the gev-editor executable
-// and get out of the way. Discovery is
-// sibling-first (the directory of the running
-// `gev`, where a Full bundle installs the two
-// together) and then PATH — a bundle stays
-// self-consistent even when an older install
-// shadows PATH. Execution is an argv array through
-// `std::process::Command`: never a shell
-// interpreter, anywhere in this package. The child
-// inherits stdio untouched (it is a terminal
-// editor; `gev` must not capture, pipe or raw-mode
-// the terminal around it), `gev` waits for it, and
-// its exit code is propagated exactly.
-//
-// Interrupt semantics are the natural child-wait
-// ones: the child runs in `gev`'s own process
-// group / console process group, so Ctrl+C is
-// delivered to both by the terminal itself — `gev`
-// does not survive to translate the code, and none
-// is needed. (On the rare non-signal path where a
-// status has no code, a Unix signal death maps to
-// the conventional 128+signal.)
+// ---- Optional rrg discovery ----------------------
 
-/// The companion's file name on this platform
-/// (`gev-editor`, `gev-editor.exe` on Windows).
-fn editor_file_name() -> String {
-    format!("gev-editor{}", std::env::consts::EXE_SUFFIX)
-}
-
-/// Locate a companion by file name: the running
-/// executable's own directory first, then each
-/// PATH directory, in order. On failure, the
-/// candidate paths that were checked, in the
-/// order checked — the absent error names them,
-/// so "not found" always says where it looked.
-/// Pure over its inputs so the precedence is
-/// unit-testable without a process. Both
-/// companions (gev-editor, A8c; rrg, A8f) are
-/// discovered this one way.
-fn locate_companion_from(
-    name: &str,
-    exe_dir: Option<&Path>,
-    path_var: Option<&std::ffi::OsStr>,
-) -> Result<PathBuf, Vec<PathBuf>> {
-    let mut looked: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = exe_dir {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        looked.push(candidate);
-    }
-    if let Some(path_var) = path_var {
-        for dir in std::env::split_paths(path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-            looked.push(candidate);
-        }
-    }
-    Err(looked)
-}
-
-/// Locate gev-editor (see `locate_companion_from`).
-fn locate_editor_from(
-    exe_dir: Option<&Path>,
-    path_var: Option<&std::ffi::OsStr>,
-) -> Result<PathBuf, Vec<PathBuf>> {
-    locate_companion_from(&editor_file_name(), exe_dir, path_var)
-}
-
-/// The rrg companion's file name on this platform
-/// (`rrg`, `rrg.exe` on Windows).
 fn rrg_file_name() -> String {
     format!("rrg{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Locate the rrg companion for structural
-/// retrieval (A8f contract C1): sibling-first,
-/// then PATH, exactly as the editor is located.
-/// Absence is a normal outcome (the plain-document
-/// fallback), so it comes back as `None`, not an
-/// error with a looked-list.
+fn locate_rrg_from(exe_dir: Option<&Path>, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let name = rrg_file_name();
+    exe_dir
+        .into_iter()
+        .map(Path::to_owned)
+        .chain(path_var.into_iter().flat_map(std::env::split_paths))
+        .map(|dir| dir.join(&name))
+        .find(|candidate| candidate.is_file())
+}
+
 fn locate_rrg() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
-    locate_companion_from(
-        &rrg_file_name(),
-        exe_dir.as_deref(),
+    let exe = std::env::current_exe().ok();
+    locate_rrg_from(
+        exe.as_deref().and_then(Path::parent),
         std::env::var_os("PATH").as_deref(),
     )
-    .ok()
-}
-
-fn locate_editor() -> Result<PathBuf, Vec<PathBuf>> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
-    locate_editor_from(exe_dir.as_deref(), std::env::var_os("PATH").as_deref())
-}
-
-/// Hand `forward` (a complete argv tail) to
-/// gev-editor and return the exit code `gev`
-/// itself should exit with: the companion's own
-/// code, propagated exactly, or 1 with a named
-/// error when there is no companion to run.
-fn delegate(forward: &[OsString]) -> i32 {
-    match locate_editor() {
-        Ok(editor) => run_editor(&editor, forward),
-        Err(looked) => {
-            let places: Vec<String> =
-                looked.iter().map(|p| p.display().to_string()).collect();
-            eprintln!(
-                "gev: gev-editor was not found, so the editor cannot be \
-                 opened. Looked for: {}",
-                places.join(", ")
-            );
-            eprintln!(
-                "gev: the editor ships in the Full edition — install \
-                 gev-editor beside gev or on your PATH. Asking questions \
-                 does not need it."
-            );
-            1
-        }
-    }
-}
-
-fn run_editor(editor: &Path, forward: &[OsString]) -> i32 {
-    let status = Command::new(editor)
-        .args(forward)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
-    match status {
-        Ok(status) => match status.code() {
-            Some(code) => code,
-            None => status_without_code(&status),
-        },
-        Err(e) => {
-            eprintln!(
-                "gev: gev-editor at {} could not be started: {e}",
-                editor.display()
-            );
-            1
-        }
-    }
-}
-
-/// A finished child with no exit code died by
-/// signal (Unix): report the conventional
-/// 128+signal. Anything else without a code is a
-/// plain failure.
-#[cfg(unix)]
-fn status_without_code(status: &std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    match status.signal() {
-        Some(signal) => 128 + signal,
-        None => 1,
-    }
-}
-
-#[cfg(not(unix))]
-fn status_without_code(_status: &std::process::ExitStatus) -> i32 {
-    1
 }
 
 // ---- The model surface (A8e) ---------------------
@@ -3610,6 +3454,9 @@ enum RrgOutcome {
 /// snapshot temp file (C4), never the user's live
 /// file.
 fn run_rrg_outline(rrg: &Path, snapshot_path: &Path) -> RrgOutcome {
+    let Ok(rrg) = std::path::absolute(rrg) else {
+        return RrgOutcome::ExecFailed;
+    };
     let output = match Command::new(rrg)
         .args(["--json", "-d", "32"])
         .arg(snapshot_path)
@@ -6392,12 +6239,7 @@ auth = \"none\"
         assert_eq!(run(&tokens(&["model", "use", "--help"])), 2);
     }
 
-    // ---- A8c companion discovery ------------------
-    //
-    // locate_editor_from is pure over (exe dir,
-    // PATH), so the precedence is pinned here with
-    // scratch directories; the spawn itself is
-    // pinned at binary level in cli_delegate.rs.
+    // ---- Optional rrg discovery ------------------
 
     fn scratch_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -6405,67 +6247,56 @@ auth = \"none\"
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "gev-a8c-{tag}-{}-{nanos}",
+            "gev-rrg-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn plant_editor(dir: &Path) -> PathBuf {
-        let path = dir.join(editor_file_name());
+    fn plant_rrg(dir: &Path) -> PathBuf {
+        let path = dir.join(rrg_file_name());
         std::fs::write(&path, b"fake companion").unwrap();
         path
     }
 
     #[test]
-    fn a_sibling_companion_beats_path() {
+    fn a_sibling_rrg_beats_path() {
         let sibling_dir = scratch_dir("sibling");
         let path_dir = scratch_dir("pathdir");
-        let sibling = plant_editor(&sibling_dir);
-        plant_editor(&path_dir);
+        let sibling = plant_rrg(&sibling_dir);
+        plant_rrg(&path_dir);
         let path_var = std::ffi::OsString::from(path_dir.as_os_str());
         assert_eq!(
-            locate_editor_from(Some(&sibling_dir), Some(&path_var)),
-            Ok(sibling),
-            "the companion beside gev wins over PATH"
+            locate_rrg_from(Some(&sibling_dir), Some(&path_var)),
+            Some(sibling),
+            "the rrg binary beside gev wins over PATH"
         );
         let _ = std::fs::remove_dir_all(&sibling_dir);
         let _ = std::fs::remove_dir_all(&path_dir);
     }
 
     #[test]
-    fn path_is_the_fallback_when_there_is_no_sibling() {
+    fn rrg_uses_path_when_there_is_no_sibling() {
         let sibling_dir = scratch_dir("nosibling");
         let path_dir = scratch_dir("pathonly");
-        let on_path = plant_editor(&path_dir);
+        let on_path = plant_rrg(&path_dir);
         let path_var = std::ffi::OsString::from(path_dir.as_os_str());
         assert_eq!(
-            locate_editor_from(Some(&sibling_dir), Some(&path_var)),
-            Ok(on_path.clone())
+            locate_rrg_from(Some(&sibling_dir), Some(&path_var)),
+            Some(on_path.clone())
         );
         // And with no exe dir at all, PATH still serves.
-        assert_eq!(locate_editor_from(None, Some(&path_var)), Ok(on_path));
+        assert_eq!(locate_rrg_from(None, Some(&path_var)), Some(on_path));
         let _ = std::fs::remove_dir_all(&sibling_dir);
         let _ = std::fs::remove_dir_all(&path_dir);
     }
 
     #[test]
-    fn an_absent_companion_reports_where_it_looked() {
-        let sibling_dir = scratch_dir("absent-sibling");
+    fn rrg_can_be_absent() {
         let path_dir = scratch_dir("absent-path");
         let path_var = std::ffi::OsString::from(path_dir.as_os_str());
-        let looked = locate_editor_from(Some(&sibling_dir), Some(&path_var))
-            .expect_err("no companion was planted anywhere");
-        assert_eq!(
-            looked,
-            vec![
-                sibling_dir.join(editor_file_name()),
-                path_dir.join(editor_file_name()),
-            ],
-            "the failure names the sibling candidate first, then PATH's"
-        );
-        let _ = std::fs::remove_dir_all(&sibling_dir);
+        assert_eq!(locate_rrg_from(None, Some(&path_var)), None);
         let _ = std::fs::remove_dir_all(&path_dir);
     }
 
@@ -6990,6 +6821,7 @@ auth = \"none\"
             .with_line("custom")
             .with_line("Stub Manual")
             .with_line(&stub.base_url)
+            .with_file_store_on_key_entry(home.ai())
             .with_secret(FLOW_SECRET)
             .with_confirm(true)
             .with_line("stub/manual-1");
@@ -7066,6 +6898,7 @@ auth = \"none\"
             .with_line("custom")
             .with_line("Stub Interop")
             .with_line(&stub.base_url)
+            .with_file_store_on_key_entry(home.ai())
             .with_secret(FLOW_SECRET)
             .with_confirm(true)
             .with_line("1");

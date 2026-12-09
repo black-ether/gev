@@ -22,7 +22,7 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
                 .zip(command.to_str())
                 .filter(|(id, command)| valid_id(id) && valid_name(command));
             match target {
-                Some((id, command)) => report(dispatch(id, command, tail)),
+                Some((id, command)) => run_registered(id, command, tail),
                 None => {
                     eprintln!("gev: invalid extension ID or command name");
                     2
@@ -86,15 +86,21 @@ fn config_root() -> Option<PathBuf> {
     gev_ai::paths::config_dir_with(&crate::env_get).filter(|path| path.is_absolute())
 }
 
-fn dispatch(id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
-    let root = config_root().ok_or("extensions require an absolute gev configuration directory")?;
-    dispatch_at(&root, id, command, tail)
+pub(crate) fn run_registered(id: &str, command: &str, tail: &[OsString]) -> i32 {
+    let result = config_root()
+        .ok_or_else(|| format!("extension '{id}' requires an absolute gev configuration directory"))
+        .and_then(|root| dispatch_at(&root, id, command, tail));
+    report(result)
 }
 
 fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
     let installation = checked_path(root, &format!("extensions/{id}"), true).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            format!("extension '{id}' is not installed")
+            let manifest = root.join(format!("extensions/{id}/package/{MANIFEST}"));
+            format!(
+                "extension '{id}' is not installed (expected {})",
+                manifest.display()
+            )
         } else {
             format!("cannot access extension '{id}': {e}")
         }
@@ -150,7 +156,18 @@ fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Resul
         .map_err(|e| format!("extension '{id}' could not be started or waited for: {e}"))?;
     Ok(status
         .code()
-        .unwrap_or_else(|| crate::status_without_code(&status)))
+        .unwrap_or_else(|| status_without_code(&status)))
+}
+
+#[cfg(unix)]
+fn status_without_code(status: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().map_or(1, |signal| 128 + signal)
+}
+
+#[cfg(not(unix))]
+fn status_without_code(_status: &std::process::ExitStatus) -> i32 {
+    1
 }
 
 struct Manifest {

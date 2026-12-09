@@ -506,33 +506,30 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   non-source paths never invoke rrg at all
   (`a_non_source_file_never_invokes_rrg`, `cli/tests/cli_pipes.rs`).
 
-### Subprocess delegation is argv-only; discovery is sibling-first; exit codes propagate exactly
+### Subprocess delegation uses argv and preserves child status
 
-- **Invariant:** gev invokes gev-editor and rrg as argv arrays
-  through `std::process::Command` — never through a shell, never by
-  string concatenation. Companion discovery checks the running
-  executable's own directory first, then PATH, in order. The
-  editor's exit code is gev's exit code, exactly (a signal death
-  maps to the conventional 128+signal on Unix).
-- **Why:** A shell in the middle would reinterpret paths and
-  arguments (spaces, metacharacters) and break the exit-code
-  contract scripts rely on. Sibling-first is what makes a Full
-  install (gev + gev-editor + rrg in one directory) deterministic
-  regardless of PATH.
-- **Enforced by:** `delegate` / `run_editor` /
-  `locate_companion_from` in `cli/src/main.rs`. Tests
+- **Invariant** · `gev open` and `gev new` use the same registered
+  executable lookup and argv launcher as `gev ext run`. The launcher
+  inherits the working directory and stdio, waits, and propagates the
+  status, using `128 + signal` on Unix when applicable. Shell interpretation
+  is prohibited. `rrg` remains an independent subprocess with sibling-first,
+  then ordered PATH discovery and snapshot-specific I/O.
+- **Why** · Native argument and status forwarding preserves paths with
+  spaces and metacharacters and keeps terminal behavior and scripting intact.
+- **Enforced by** · `cli/src/extensions.rs` and `locate_rrg_from`
+  in `cli/src/main.rs`. Tests
   (`cli/tests/cli_delegate.rs`):
   `open_forwards_argv_verbatim_including_spaces`,
-  `a_sibling_companion_beats_the_path_candidate`,
-  `path_is_used_when_there_is_no_sibling`,
+  `registered_editor_wins_over_sibling_and_path`,
+  `editor_bindings_keep_a_restricted_installation_restricted`,
   `exit_codes_propagate_exactly`,
   `the_cli_source_never_invokes_a_shell` (a source-level pin).
 
 ### Piped stdin is document/context — never prompt or credential input
 
-- **Invariant:** Content piped on stdin can only ever become the
-  document/context of an ask. It is never consumed as an answer to a
-  setup prompt or a credential prompt. Interactive prompts run only
+- **Invariant** · The AI route uses piped stdin for question or
+  document content. Extension routes hand stdin to the child untouched.
+  Interactive setup and credential prompts run only
   behind the both-terminals check (`TerminalPrompt::interactive`:
   stdin **and** stderr are terminals); with a pipe attached, setup
   refuses by name instead of reading the pipe.
@@ -552,9 +549,8 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   also forbids crossterm; gev-cli's one approved exception is
   crossterm itself, for masked key entry). gev links no part of rrg;
   structure comes from the rrg *subprocess* (above).
-- **Why:** Lite installs are gev alone. One transitive dependency on
-  the editor stack would multiply the binary and break the
-  Lite/Full edition split.
+- **Why** · The core runs on its own. Keeping the editor stack in the
+  extension keeps the CLI binary small and the two releases independent.
 - **Enforced by:** the CI boundary steps in
   `.github/workflows/test.yml`: `cargo tree` for `gev-ai` and for
   `gev-cli` is grepped against the forbidden set, and a `cargo tree`

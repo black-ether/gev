@@ -12,10 +12,10 @@ Cargo packages:
   prints a compact, folded outline of a source file, every section
   labelled by the exact source lines it spans.
 
-`gev` works on its own. With `gev-editor` and `rrg` installed
-alongside it, it gains the editor and structural retrieval over
-documents; the three are built together here and land side by
-side in `target/release/`.
+`gev` works on its own. Register `gev-editor` to open and edit
+documents from `gev`. Install `rrg` separately to add structural
+retrieval over source files. Building all three places their
+binaries side by side in `target/release/`.
 
 ## gev — ask, generate, manage
 
@@ -68,9 +68,9 @@ blocks the send rather than silently falling back to another
 provider. Logging is off by default; `gev --log "…"` opts a single
 run into research logging.
 
-**Editor.** `gev open <path>` and `gev new <path>` delegate to
-`gev-editor` when it is installed (sibling binary first, then
-PATH) and propagate its exit code.
+**Editor.** `gev open <path>` and `gev new <path>` run the registered
+`gev-editor` extension and propagate its exit code. You can also
+run `gev-editor` directly. See the [editor registration layout](docs/extensions/A8J.md#a8j2--editor-and-structural-retrieval).
 
 ## gev-editor — Glance, Edit, View
 

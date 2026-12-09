@@ -1,7 +1,7 @@
 # Architecture — rrg / gev
 
-This document describes the system **as it exists** at the A8i.1 tip
-(branch `windows-w5-verify`, commit `154a6a4`). It is the onboarding
+This document uses the A8i.1 baseline (commit `154a6a4`) with
+the executable routing and discovery changes through A8j.2. It is the onboarding
 reference for a new contributor or coding agent: what the packages
 are, where the boundaries sit, which invariants are load-bearing, and
 where in the source each behaviour lives. Behavioural history and
@@ -81,8 +81,8 @@ There is no workspace, but repo-root `.cargo/config.toml` sets
 file resolves against the parent of the `.cargo` directory, so every
 package — built from any directory — drops its artifacts into
 `<repo>/target/`, and a release build leaves `gev`, `gev-editor` and
-`rrg` side by side in `<repo>/target/release/`. That co-location is
-what the sibling-first companion discovery (§9) relies on.
+`rrg` side by side in `<repo>/target/release/`. The CLI can discover a sibling
+`rrg` there (§9). Editor commands resolve through the registry.
 
 ## 3. Process model
 
@@ -100,8 +100,8 @@ Three processes, three roles:
   invocations** — no history, no session file; the only persistence
   is the shared config/state/credential files (§7).
 
-`gev` never spawns a shell, anywhere. Editor delegation and the `rrg`
-outline call are argv-array `std::process::Command` invocations.
+`gev` invokes the editor and `rrg` by argv. See §9 for the
+extension launcher and structural executable discovery.
 
 ## 4. `rrg` — the outline engine (root package)
 
@@ -374,19 +374,21 @@ reported it.
 
 ## 6. `gev` — the lightweight CLI (`cli/`)
 
-One file: `cli/src/main.rs` (~8.8k lines including its test suite).
-`main()` collects argv (lossy UTF-8), reads piped stdin up front
-(`collect_piped_stdin`), and calls `run_with_stdin`.
+`cli/src/main.rs` collects native argv and resolves the route in
+`run_invocation`. The AI branch converts arguments to text and validates
+its grammar before collecting piped stdin. Registered commands forward
+their native argv tail through `cli/src/extensions.rs`.
 
 ### 6.1 Routing
 
-`run_with_stdin` dispatches on the first token:
+`run_invocation` dispatches on the first token:
 
 | First token | Route |
 |---|---|
 | `--help` / `-h`, `--version` (sole argument) | print and exit 0 |
-| `open` | delegate `args[1..]` to `gev-editor` verbatim (§9) |
-| `new` | delegate the **whole argv** to `gev-editor` (its own `new <path>` route) |
+| `open`, `new` | dispatch the matching command of the registered `gev-editor` (§9) |
+| `ext` | run an explicitly named extension command |
+| configured alias | dispatch its registered extension command after built-ins |
 | `model` | the `gev model` surface (§6.3) |
 | `config` | **removed, not aliased**: usage error (exit 2) pointing at `gev model` |
 | anything else | the ask route (§6.2) — including bare `gev` |
@@ -690,32 +692,23 @@ mismatch, then a named refusal"); the implemented behaviour is the
 table above — a mismatch degrades like malformed output. The comment
 is stale; the code governs.
 
-## 9. Companion discovery and delegation (A8c)
+## 9. Editor dispatch and structural discovery
 
-`gev` never grows an editor. `open`/`new` locate `gev-editor` and
-hand over (`locate_companion_from`, `locate_editor`, `delegate`,
-`run_editor` in `cli/src/main.rs`):
+`open` and `new` are built-in bindings to the matching commands of the
+registered `gev-editor`. They use the same generic lookup and execution
+as `gev ext run`. The editor manifest in `tui/extension.toml` defines
+the argv prefixes. The launcher inherits cwd and stdio, waits in the
+same process group, and propagates the child's status. Windows uses
+`std::process::Command` and Linux uses `posix_spawn` by absolute path.
+A missing or broken registration fails before stdin collection or AI
+dispatch. A user grant enables ambient environment inheritance for
+the registered editor. Direct `gev-editor` remains a standalone entry
+point. See the [extension specification](extensions/A8J.md).
 
-- **Discovery is sibling-first**: the running `gev`'s own directory,
-  then each PATH directory in order. A Full bundle (the three
-  binaries co-located by the shared target dir, §2) stays
-  self-consistent even when an older install shadows PATH. The same
-  one function locates `rrg` for §8 (`locate_rrg`); the only
-  difference is failure shape — a missing editor is an error that
-  **names every candidate path checked**, while a missing `rrg` is
-  the normal `None` that triggers plain-document degradation.
-- **Execution** is an argv array through `std::process::Command`,
-  stdio **inherited untouched** (the child is a terminal editor;
-  `gev` must not capture, pipe or raw-mode the terminal around it).
-  `gev` waits, and propagates the child's exit code exactly; a
-  signal death without a code maps to the conventional 128+signal
-  on Unix. Ctrl+C needs no translation: child and parent share a
-  process group, so the terminal delivers it to both.
-- Absent companion = named error, exit 1, plus the note that asking
-  questions does not need it. **Lite is exactly this absence**: `gev`
-  alone, every AI route working, only `open`/`new` failing by name.
-  Full is `gev` + `gev-editor` + `rrg` — the same `gev` binary in
-  both.
+Structural retrieval independently searches for `rrg` beside `gev`
+and then through PATH in order. It launches the selected file by
+absolute path and keeps the snapshot and plain-document fallback in §8.
+The editor itself uses the linked rrg library.
 
 Editor-side grammar (`tui/src/main.rs::parse_args`): `gev-editor
 <path>` opens; `gev-editor new <path>` creates — an absent path
