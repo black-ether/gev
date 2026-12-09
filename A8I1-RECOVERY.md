@@ -10,6 +10,13 @@ design — Jojo approved the plan as amended 2026-12-09, decisions
 only** — the vertical slice. A8i.1b (blank-file generation) and
 A8i.2 (edges and refusals) are NOT begun.
 
+**Follow-up (2026-12-09): the offer fix** — Jojo's first live
+use produced no apply-as-draft offer on either target kind;
+the diagnosis and the relaxed extraction rule are recorded in
+the follow-up section at the end of this document (plan
+Amendment 3). The follow-up is staged on `wip/a8i1-offer-fix`
+and `windows-w5-verify`, awaiting Jojo's retest.
+
 ## What was built
 
 The modeless selection-edit flow, end to end, in `tui/` only.
@@ -253,3 +260,184 @@ hash-guard-through-draft pin, the folded-header preview
 wording, refusal polish) are untouched and unbegun, per the
 checkpoint discipline. The keyboard line-selection gap
 (plan §2.4) remains a separate viewer question.
+
+## Follow-up (2026-12-09): the offer fix
+
+Jojo's live report (Windows, the A8i.1 build): with a
+function targeted by **title click**, he asked "add a short
+comment at top this function". The model replied with a
+thinking segment (rendered as `▸ thinking` in the panel)
+and a single fenced rust block holding the whole function
+with the comment added — and **no apply-as-draft offer
+appeared**; it stayed a chat answer. The **drag selection**
+approach failed the same way. His summary: "it can't
+distinguish between chat vs modification request."
+
+### Diagnosis — reproduced in-process, per reply shape
+
+Each shape was driven end-to-end (recording stub +
+scripted panel flow) for BOTH target kinds — title-click
+section selection and drag selection — against the
+`41a396d` build, before any fix:
+
+| # | Reply shape | Target | Offer at `41a396d` | Where it died |
+|---|---|---|---|---|
+| a | `<think>…</think>` in the content + exactly one complete fenced block, nothing else | drag | **yes** | — (already pinned) |
+| a | same | title click | **yes** | — |
+| b | short prose line + one complete fenced block | drag | **no** | `extract_proposal`: `prose_outside` |
+| b | one block + trailing prose remark | drag | **no** | `extract_proposal`: `prose_outside` |
+| b | prose lead-in + one block | title click | **no** | `extract_proposal`: `prose_outside` |
+| c | reasoning in the provider's `reasoning` delta field + block-only content | drag | **yes** | — |
+| c | same | title click | **yes** | — |
+| c | reasoning in the `reasoning_content` field + block-only content | drag | **yes** | — |
+| c′ | reasoning field + prose around the block in the content (Jojo's composite live shape) | drag | **no** | `extract_proposal`: `prose_outside` |
+
+Mechanisms, stated precisely:
+
+- **The protocol note is NOT the defect.** It is appended
+  for both target kinds — asserted on the recorded request
+  bodies in the title-click and drag flows (the note rides
+  the first user message whenever `target.selection` holds,
+  and `selection_target()` sets that flag for the
+  title-click's section selection exactly as for a drag).
+- **Target classification is NOT the defect.** Both kinds
+  reach `ai_note_proposal` as selection targets; with a
+  laboratory reply (block only) both offered before the
+  fix.
+- **Reasoning delivery is NOT the defect.** In this
+  codebase a reasoning model's thinking arrives as
+  `reasoning` / `reasoning_content` SSE deltas, which the
+  client routes to `AiEvent::Reasoning` → the session's
+  `Outcome::ReasoningDelta` → the panel's own `Thinking`
+  entry. The `Answer` entry — the only text the extractor
+  reads — holds content only. That is why Jojo's panel
+  showed `▸ thinking` as a separate collapsed segment:
+  field-delivered reasoning never touches the extracted
+  text. Think content delivered *inside* the content
+  stream (`<think>` tags) is likewise handled, by
+  `strip_think_blocks` (shape a).
+- **No proposal is cleared early.** The clearing sites are
+  all user-initiated (a new send's dispatch, Esc closing
+  the panel, a conversation reset); the follow-selection
+  path never touches the proposal, and a proposal set at
+  completion is what the preview line reads.
+- **The one defect is extraction's strictness.**
+  `extract_proposal` required whitespace-only outside the
+  fence (`prose_outside`). A real model answering a
+  rewrite ask in chat shape — a lead-in line, the block, a
+  closing remark — failed that one condition on both
+  target kinds, and the failure was silent (Amendment 2's
+  "it was just an answer"), so the feature read as unable
+  to tell a modification request from a question. Jojo's
+  pasted reply cannot rule out the second retained shape
+  either (his paste ends mid-block; an unclosed fence
+  failed the same silent way) — the fix covers both.
+
+### The fix
+
+- **The offer rule is relaxed** (`extract_proposal`, now
+  returning a classified `ProposalExtraction`): after
+  think-stripping, the reply is a proposal exactly when
+  it contains **exactly one complete fenced block with
+  non-whitespace content — regardless of prose elsewhere
+  in the reply**. The original strictness goal (prose
+  must never become file content) is preserved by
+  construction: the landing only ever inserts the
+  block's own lines into the buffer, so prose around
+  the block has no path into the file — asserted by the
+  landing pin (buffer contents are the section with
+  only the block's lines spliced). Zero blocks, or two
+  or more complete blocks (gev never guesses which is
+  the replacement), still extract to nothing.
+- **The retained failures are now visible.** When a
+  selection-target reply carries exactly one fenced
+  block but the offer still cannot be made, the panel
+  names it instead of staying silent:
+  - unclosed fence → `no draft — the reply's code block
+    was cut off before it closed; ask again`
+  - empty block → `no draft — the reply's code block
+    was empty`
+  Ordinary prose answers (no block) and multi-block
+  replies stay silent — no notice, no offer, just an
+  answer, as Amendment 2 intends.
+- The plan's extraction description carries the dated
+  note as **Amendment 3** (§3.5, relaxing rule 2).
+
+### Changed pins, named
+
+- `a8i_prose_and_multi_block_replies_offer_no_draft` →
+  renamed `a8i_prose_only_and_multi_block_replies_offer_no_draft`:
+  its **prose-around-one-block case asserted the old
+  rule and is removed** (the case now lives, inverted,
+  in `a8i_prose_around_one_block_offers_and_lands_only_the_block`);
+  its **empty-block case moved** to
+  `a8i_empty_block_names_the_failure_and_offers_nothing`,
+  which also pins the new notice. The prose-only and
+  two-blocks cases stand, the latter gaining a
+  no-`no draft`-notice assertion (the guessing case
+  stays silent).
+- No other existing pin changed. All other A8i.1 pins
+  green, unchanged.
+
+### New tests (9, all gev-editor, all platform-independent)
+
+- `a8i_title_click_think_tags_plus_block_offers_the_draft`
+  (shape a × title click; the drag half was already
+  pinned).
+- `a8i_prose_around_one_block_offers_and_lands_only_the_block`
+  (shape b × drag, prose before AND after; the landing
+  asserts the buffer holds only the block's lines and
+  the file is untouched before save).
+- `a8i_title_click_prose_around_block_offers_the_draft`
+  (shape b × title click; also asserts the protocol
+  note on the recorded request).
+- `a8i_reasoning_field_reply_offers_the_draft` (shape
+  c × drag; asserts the Thinking entry exists, the
+  note went out, the offer lands).
+- `a8i_title_click_reasoning_field_reply_offers_the_draft`
+  (shape c × title click).
+- `a8i_reasoning_content_field_reply_offers_the_draft`
+  (shape c via `reasoning_content`).
+- `a8i_reasoning_field_and_prose_around_block_offers_the_draft`
+  (shape c′ — Jojo's composite).
+- `a8i_unclosed_fence_names_the_failure_and_offers_nothing`
+  (drag + title click; notice pinned verbatim; Enter
+  is a send again, not a landing).
+- `a8i_empty_block_names_the_failure_and_offers_nothing`
+  (notice pinned verbatim).
+
+### Counts (Linux, decomposed; all suites green)
+
+| Package | Lib/bin unit | Integration | Total | Δ vs `41a396d` |
+|---|---:|---:|---:|---:|
+| rrg (root) | 195 | 64 | 259 | — |
+| gev-editor (tui) | 589 | 18 | **607** | **+9** |
+| gev-ai (ai) | 285 | 22 | 307 | — |
+| gev-cli (cli) | 88 | 57 | 145 | — |
+| **Grand total** | | | **1318** | **+9** |
+
+Expected Windows grand total **1312** (1303 + 9; every
+new test is platform-independent — loopback stubs, temp
+files, byte assertions; no platform-gated code added).
+
+**Goldens: unchanged** (2/2). **PTY smoke: 67/67**
+against the rebuilt release gev-editor.
+
+**Footprint:** gev-editor release **53,697,528 B**
+(+368 B vs A8i.1's 53,697,160 — the extraction
+classification and the two notices). gev and rrg
+untouched (this follow-up changes `tui/` only: 2 source
+files, `tui/src/app/ai_panel.rs` and
+`tui/src/app/tests.rs`).
+
+### Jojo's retest (Windows)
+
+Pull, rebuild, then repeat the exact first attempt:
+title-click the function, ask `add a short comment at
+top this function`. Expected now: when the reply
+carries one fenced block — with or without chat prose
+around it — the panel shows `draft ready` and Enter
+lands the draft. If a reply's block is ever cut off
+mid-fence, the panel now says so (`no draft — the
+reply's code block was cut off…`) instead of leaving
+the answer sitting in the chat unexplained.
