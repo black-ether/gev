@@ -118,7 +118,7 @@ Two structural facts drive the strategy:
 
 ## Bounded slices
 
-### A9.0 — Rename sweep + this plan (COMPLETE, staged for acceptance)
+### A9.0 — Rename sweep + this plan (accepted)
 The inventory above is swept (Cargo `repository` fields, the two
 `HTTP-Referer` headers, `tui/README.md` — all now
 `black-ether/gev`), the Apache-2.0-only license change is verified
@@ -127,7 +127,7 @@ this plan carries the 2026-12-09 amendments, and CURRENT.md is
 refreshed. No behaviour change; the full four-platform gate must
 stay green. Exit: Jojo accepts.
 
-### A9.1a — Local installation and development workflow (COMPLETE, staged for acceptance)
+### A9.1a — Local installation and development workflow (accepted)
 Implemented 2026-12-09:
 
 - **Explicit configuration root**: `GEV_CONFIG_DIR` is honoured at
@@ -271,8 +271,9 @@ Schema 1 of `release.toml` gives the archive kind, coordinated
 version, channel, target, source revision, extension contract and
 the explicit `[compatibility]` versions for `gev`, `gev-editor`
 and `rrg`. The existing `gev-install.toml` still describes
-the installed state. The bundle installer binds channel and target
-to the archive metadata and registers the provided editor package
+the installed state. Windows PowerShell 5.1 writes that local
+manifest with a UTF-8 BOM. The bundle installer binds channel
+and target to the archive metadata and registers the provided editor package
 through the existing extension mechanism. Archive metadata contains
 no installation paths, registry state or user configuration.
 

@@ -66,10 +66,12 @@ that channel. Follow the same PATH directions as for local builds.
 
 The modular archives are `gev-core-<version>-<target>`,
 `gev-editor-<version>-<target>` and `rrg-<version>-<target>`.
-The core and companion can be run from their respective `bin/`
-directories. To register the modular editor with an installed core,
-extract its archive and pass the extracted `extensions/gev-editor/`
-directory to `gev ext install <directory> --inherit-env` (use
+The core and companion are in their respective `bin/` directories.
+Set `GEV_CONFIG_DIR` to your development root before running a
+standalone development core directly. The bundled `gev-dev`
+launcher sets it for you. To register the modular editor with an
+installed core, extract its archive and pass the
+`extensions/gev-editor/` directory to `gev ext install <directory> --inherit-env` (use
 `gev-dev ext install` for the development registry). Match the
 channel, target and coordinated versions in `release.toml` to your
 installation. The complete bundle supplies the managed-installation
