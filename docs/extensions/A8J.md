@@ -1,6 +1,6 @@
 # A8j executable extensions
 
-**Status** · A8j.1 through A8j.3a are accepted. A8j.3b implements removal and launch synchronization. See [CURRENT.md](../CURRENT.md) for the active checkpoint and its verification.
+**Status** · A8j.1 through A8j.3b are accepted. A8j.3c implements listing, help, diagnostics and migration documentation. See [CURRENT.md](../CURRENT.md) for the active checkpoint and its verification, and the [extension user guide](README.md) for the public lifecycle and migration instructions.
 
 ## Validated baseline
 
@@ -59,7 +59,7 @@ Resolve routes before reading stdin. Sole help/version and built-in first-token 
 | `gev config [<arg> ...]` | Existing usage error pointing to `gev model`. |
 | `gev ext -h`, `gev ext --help` | Show supported extension usage. Bare `gev ext` and malformed forms return 2. |
 | `gev ext install <directory> [--inherit-env]` | A8j.3a. Copy and register a local package. The optional flag authorizes ambient environment inheritance for this installation. |
-| `gev ext list` | A8j.3c. Print IDs, package and contract versions, commands, and launchability to stdout in ID order. An empty registry produces an empty list. |
+| `gev ext list` | A8j.3c. Print IDs, package and contract versions, commands, and launchability to stdout in ID order, one line per registration. A damaged registration prints its diagnostic on its line, collapsed to one line, and the listing still returns 0; only a registry that cannot be enumerated returns 1. An empty registry produces an empty list. |
 | `gev ext run <id> <command> [<arg> ...]` | Dispatch an installed manifest command. Everything after `<command>` belongs to the child, including flags and literal `--`. |
 | `gev ext remove <id>` | A8j.3b. Unregister and remove the managed package. |
 | `gev open [<arg> ...]`, `gev new [<arg> ...]` | Bind to `gev-editor/open` and `gev-editor/new` through the generic launcher. |

@@ -157,7 +157,7 @@ USAGE:
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
     gev model                  provider and model settings
-    gev ext run <id> <command>  run a registered extension
+    gev ext                    extensions (see gev ext --help)
     gev --help                 this help
     gev --version              print the version
 
@@ -6325,7 +6325,10 @@ auth = \"none\"
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
-        assert!(HELP.contains("gev ext run <id> <command>"));
+        assert!(
+            HELP.contains("gev ext"),
+            "extensions are listed since A8j, with their own help: {HELP}"
+        );
         assert!(
             HELP.contains("… | gev \"question\""),
             "the stdin behaviour is listed since A8g: {HELP}"

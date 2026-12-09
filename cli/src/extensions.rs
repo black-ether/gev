@@ -11,13 +11,22 @@ mod install;
 
 const MANIFEST: &str = "extension.toml";
 const INHERIT_ENV: &str = ".inherit-environment";
-const HELP: &str = "Usage: gev ext run <id> <command> [<arg> ...]\n       gev ext install <directory> [--inherit-env]\n       gev ext remove <id>\n";
+const HELP: &str = "Usage: gev ext list\n       gev ext install <directory> [--inherit-env]\n       gev ext run <id> <command> [<arg> ...]\n       gev ext remove <id>\n";
 
 pub(crate) fn run(args: &[OsString]) -> i32 {
     match args {
         [help] if help == "-h" || help == "--help" => {
             print!("{HELP}");
             0
+        }
+        [verb] if verb == "list" => {
+            #[cfg(any(windows, target_os = "linux"))]
+            return report(list());
+
+            #[cfg(not(any(windows, target_os = "linux")))]
+            report(Err(
+                "extension listing is supported on Windows and Linux".into(),
+            ))
         }
         [verb, source, options @ ..]
             if verb == "install"
@@ -155,36 +164,49 @@ fn resolve_registry(root: &Path, id: &str) -> Result<PathBuf, String> {
     })
 }
 
+/// Load and validate the manifest of one registered installation.
+/// Shared by dispatch and `list`, so both report the same package.
 #[cfg(any(windows, target_os = "linux"))]
-fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
-    let registry = resolve_registry(root, id)?;
-    let lock = install::registry_lock(&registry)?;
-    let installation = registration_path(&registry, id)?;
+fn load_manifest(
+    registry: &Path,
+    id: &str,
+) -> Result<(PathBuf, PathBuf, Manifest), String> {
+    let installation = registration_path(registry, id)?;
     let package = checked_path(&installation, "package", true)
         .map_err(|e| format!("extension '{id}' package is unavailable: {e}"))?;
     let manifest = checked_path(&package, MANIFEST, false)
         .map_err(|e| format!("extension '{id}' manifest is unavailable: {e}"))?;
     let manifest =
         Manifest::read(&manifest, id).map_err(|e| format!("extension '{id}' manifest: {e}"))?;
-    let prefix = manifest
-        .commands
-        .get(command)
-        .ok_or_else(|| format!("extension '{id}' does not declare command '{command}'"))?;
+    Ok((installation, package, manifest))
+}
+
+/// Every check dispatch performs before it may spawn: target support,
+/// a native executable, every declared resource, and a valid
+/// environment-inheritance approval. Returns the canonical executable
+/// and whether ambient inheritance was approved. Creates nothing.
+#[cfg(any(windows, target_os = "linux"))]
+fn launch_check(
+    installation: &Path,
+    package: &Path,
+    manifest: &Manifest,
+    id: &str,
+) -> Result<(PathBuf, bool), String> {
     let target = env!("GEV_BUILD_TARGET");
     let executable = manifest
         .executables
         .get(target)
         .ok_or_else(|| format!("extension '{id}' does not support target '{target}'"))?;
-    let executable = checked_path(&package, executable, false)
+    let executable = checked_path(package, executable, false)
         .and_then(|path| path.canonicalize())
         .map_err(|e| format!("extension '{id}' executable is unavailable: {e}"))?;
     check_native_executable(&executable)
         .map_err(|e| format!("extension '{id}' executable is invalid: {e}"))?;
     for resource in &manifest.resources {
-        checked_path(&package, resource, false)
+        checked_path(package, resource, false)
             .map_err(|e| format!("extension '{id}' resource '{resource}' is unavailable: {e}"))?;
     }
-    let inherit = match checked_path(&installation, INHERIT_ENV, false) {
+    let inherit = match checked_path(installation, INHERIT_ENV, false) {
         Ok(path) => {
             let approved =
                 fs::read(path).map_err(|e| format!("cannot read environment approval: {e}"))?;
@@ -200,6 +222,79 @@ fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Resul
             ))
         }
     };
+    Ok((executable, inherit))
+}
+
+/// Collapse a diagnostic to one line, so a multi-line cause (a TOML
+/// parse error, say) cannot break the one-line-per-entry list shape.
+#[cfg(any(windows, target_os = "linux"))]
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `gev ext list`: every valid-ID registration, in ID order, on
+/// stdout. A healthy entry names its package version, contract,
+/// commands and launchability; a damaged entry names its diagnostic
+/// instead and is not launchable. Broken entries do not fail the
+/// listing (exit 0); only a registry that cannot be enumerated at
+/// all fails (exit 1, through `report`). An absent registry is an
+/// empty list. Listing never creates a data directory, never spawns
+/// a child, and holds the registry lock only while enumerating.
+#[cfg(any(windows, target_os = "linux"))]
+fn list() -> Result<i32, String> {
+    let root =
+        config_root().ok_or("extensions require an absolute gev configuration directory")?;
+    let registry = match install::registry_path(&root, false) {
+        Ok(registry) => registry,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("cannot enumerate extension registry: {e}")),
+    };
+    let _lock = install::registry_lock(&registry)?;
+    let entries = fs::read_dir(&registry)
+        .map_err(|e| format!("cannot enumerate extension registry: {e}"))?;
+    let mut ids: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("cannot enumerate extension registry: {e}"))?;
+        // Only valid IDs name registrations. This excludes the
+        // `.registry.lock` sidecar, `.install-…` / `.remove-…`
+        // staging directories, and any other foreign entry.
+        if let Some(id) = entry.file_name().to_str().filter(|id| valid_id(id)) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    for id in &ids {
+        match load_manifest(&registry, id) {
+            Ok((installation, package, manifest)) => {
+                let commands: Vec<_> = manifest.commands.keys().map(String::as_str).collect();
+                let head = format!(
+                    "{id}  version {}  contract {}  commands: {}",
+                    manifest.version,
+                    manifest.contract,
+                    commands.join(", ")
+                );
+                match launch_check(&installation, &package, &manifest, id) {
+                    Ok(_) => println!("{head}  launchable: yes"),
+                    Err(error) => println!("{head}  launchable: no ({})", one_line(&error)),
+                }
+            }
+            Err(error) => println!("{id}  launchable: no ({})", one_line(&error)),
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
+    let registry = resolve_registry(root, id)?;
+    let lock = install::registry_lock(&registry)?;
+    let (installation, package, manifest) = load_manifest(&registry, id)?;
+    let prefix = manifest
+        .commands
+        .get(command)
+        .ok_or_else(|| format!("extension '{id}' does not declare command '{command}'"))?;
+    let (executable, inherit) = launch_check(&installation, &package, &manifest, id)?;
     let data = data_dir(root, id)
         .map_err(|e| format!("cannot open extension '{id}' data directory: {e}"))?;
     let args: Vec<_> = prefix
@@ -235,7 +330,9 @@ fn status_without_code(_status: &std::process::ExitStatus) -> i32 {
 }
 
 struct Manifest {
+    contract: i64,
     id: String,
+    version: String,
     executables: BTreeMap<String, String>,
     commands: BTreeMap<String, Vec<String>>,
     resources: Vec<String>,
@@ -297,7 +394,9 @@ impl Manifest {
         }
         validate_package_paths(&executables, &resources)?;
         Ok(Self {
+            contract,
             id,
+            version,
             executables,
             commands,
             resources,

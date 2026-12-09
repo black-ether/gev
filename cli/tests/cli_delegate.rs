@@ -647,6 +647,153 @@ mod extension_tests {
         );
     }
 
+    fn list(layout: &Layout) -> Output {
+        extension_command(layout).args(["ext", "list"]).output().unwrap()
+    }
+
+    #[test]
+    fn extension_list_is_empty_for_an_absent_or_empty_registry() {
+        let layout = Layout::new("extension-list-empty");
+        // No registry at all: an empty list, not an error, and
+        // listing must not create the registry as a side effect.
+        let result = list(&layout);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert!(result.stdout.is_empty(), "{}", stdout(&result));
+        assert!(result.stderr.is_empty(), "{}", stderr(&result));
+        assert!(!layout.root.join(".config/gev/extensions").exists());
+
+        std::fs::create_dir_all(layout.root.join(".config/gev/extensions")).unwrap();
+        let result = list(&layout);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert!(result.stdout.is_empty(), "{}", stdout(&result));
+    }
+
+    #[test]
+    fn extension_list_reports_healthy_and_broken_in_id_order() {
+        let layout = Layout::new("extension-list");
+        // Healthy, in full: version, contract, commands, launchable.
+        stage_extension(&layout, "example");
+        // Valid manifest, damaged payload: not launchable, with the
+        // same resource diagnostic dispatch would report.
+        let alpha = stage_extension(&layout, "alpha");
+        std::fs::remove_file(alpha.join("data/defaults.txt")).unwrap();
+        // Damaged manifest: listed with its diagnostic, still exit 0.
+        let broken = stage_extension(&layout, "broken");
+        std::fs::write(broken.join("extension.toml"), "malformed TOML").unwrap();
+        // A regular file where a registration directory belongs.
+        std::fs::write(
+            layout.root.join(".config/gev/extensions/stray"),
+            "not a directory",
+        )
+        .unwrap();
+        // Foreign entries are not registrations: the lock sidecar,
+        // staging directories and invalid-ID names never appear.
+        let registry = layout.root.join(".config/gev/extensions");
+        std::fs::write(registry.join(".registry.lock"), "").unwrap();
+        std::fs::create_dir_all(registry.join(".install-1-2")).unwrap();
+        std::fs::create_dir_all(registry.join(".remove-1-2")).unwrap();
+        std::fs::create_dir_all(registry.join("NotAnId")).unwrap();
+
+        let result = list(&layout);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert!(result.stderr.is_empty(), "{}", stderr(&result));
+        let out = stdout(&result);
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        assert!(
+            lines[0].starts_with("alpha  version 1.0  contract 1  commands: "),
+            "{out}"
+        );
+        assert!(lines[0].contains("launchable: no"), "{out}");
+        assert!(lines[0].contains("resource 'data/defaults.txt' is unavailable"), "{out}");
+        assert!(lines[1].starts_with("broken  launchable: no ("), "{out}");
+        assert!(lines[1].contains("manifest"), "{out}");
+        assert_eq!(
+            lines[2],
+            "example  version 1.0  contract 1  commands: hold, probe, read, stop  launchable: yes",
+            "{out}"
+        );
+        assert!(lines[3].starts_with("stray  launchable: no ("), "{out}");
+        // Listing is a pure report: no data directory, no child ran.
+        assert!(!layout.root.join(".config/gev/extension-data").exists());
+    }
+
+    #[test]
+    fn extension_list_fails_only_when_the_registry_cannot_be_enumerated() {
+        let layout = Layout::new("extension-list-unreadable");
+        let gev_dir = layout.root.join(".config/gev");
+        std::fs::create_dir_all(&gev_dir).unwrap();
+        // `extensions` as a regular file cannot be enumerated.
+        std::fs::write(gev_dir.join("extensions"), "not a directory").unwrap();
+        let result = list(&layout);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty(), "{}", stdout(&result));
+        assert!(
+            stderr(&result).contains("cannot enumerate extension registry"),
+            "{}",
+            stderr(&result)
+        );
+    }
+
+    #[test]
+    fn extension_list_refuses_a_held_registry_lock() {
+        let layout = Layout::new("extension-list-lock");
+        stage_extension(&layout, "example");
+        let sidecar = layout.root.join(".config/gev/extensions/.registry.lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&sidecar)
+            .unwrap();
+        lock.lock().unwrap();
+        let result = list(&layout);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty(), "{}", stdout(&result));
+        assert!(
+            stderr(&result).contains("extension registry lock"),
+            "{}",
+            stderr(&result)
+        );
+        drop(lock);
+        let result = list(&layout);
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert!(stdout(&result).contains("example"), "{}", stdout(&result));
+    }
+
+    #[test]
+    fn extension_help_lists_the_full_lifecycle_and_malformed_forms_fail() {
+        let layout = Layout::new("extension-help");
+        for args in [&["ext", "--help"][..], &["ext", "-h"][..]] {
+            let result = extension_command(&layout).args(args).output().unwrap();
+            assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+            let out = stdout(&result);
+            for form in [
+                "gev ext list",
+                "gev ext install <directory> [--inherit-env]",
+                "gev ext run <id> <command>",
+                "gev ext remove <id>",
+            ] {
+                assert!(out.contains(form), "{form}: {out}");
+            }
+            assert!(result.stderr.is_empty(), "{}", stderr(&result));
+        }
+        for args in [
+            &["ext"][..],
+            &["ext", "list", "extra"][..],
+            &["ext", "bogus"][..],
+        ] {
+            let result = extension_command(&layout).args(args).output().unwrap();
+            assert_eq!(result.status.code(), Some(2), "{args:?}");
+            assert!(result.stdout.is_empty(), "{}", stdout(&result));
+            assert!(
+                stderr(&result).contains("gev ext list"),
+                "{}",
+                stderr(&result)
+            );
+        }
+    }
+
     fn write_alias(layout: &Layout, name: &str, body: &str) {
         let directory = layout.root.join(".config/gev/extension-aliases");
         std::fs::create_dir_all(&directory).unwrap();

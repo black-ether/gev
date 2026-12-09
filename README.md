@@ -70,7 +70,22 @@ run into research logging.
 
 **Editor.** `gev open <path>` and `gev new <path>` run the registered
 `gev-editor` extension and propagate its exit code. You can also
-run `gev-editor` directly. See the [editor registration layout](docs/extensions/A8J.md#a8j2--editor-and-structural-retrieval).
+run `gev-editor` directly.
+
+**Extensions.** Local executable packages are managed with one
+lifecycle — `gev ext install <directory> [--inherit-env]`,
+`gev ext list`, `gev ext run <id> <command>` and
+`gev ext remove <id>`. `gev ext list` shows every registration in
+ID order with its package version, contract, commands and whether
+it can launch, including a diagnostic for a damaged registration.
+An extension runs with an empty environment unless you explicitly
+grant your ambient environment with `--inherit-env`. Migrating an
+existing editor setup means registering it once with
+`gev ext install <editor-package> --inherit-env` and checking
+`gev ext list` shows `gev-editor … launchable: yes`. The full
+lifecycle, diagnostics and migration steps are in the
+[extension user guide](docs/extensions/README.md); the design is
+specified in [A8J.md](docs/extensions/A8J.md).
 
 ## gev-editor — Glance, Edit, View
 
@@ -217,6 +232,9 @@ crates. Details are in the
   state or send-path code.
 - [docs/HANDOFF.md](docs/HANDOFF.md) — current baseline, known
   debt, and what is stable vs. likely to change.
+- [Extension user guide](docs/extensions/README.md) — installing,
+  listing, running and removing extensions, reading `gev ext list`
+  diagnostics, and migrating the editor to a registration.
 - [Technical reference](docs/TECHNICAL.md) — the full rrg CLI
   reference, exit codes, layout, robustness notes, and the
   test/benchmark details.

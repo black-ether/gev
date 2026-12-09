@@ -540,6 +540,30 @@ and the wording differs by platform because the mechanisms differ:
 - Off a terminal (pipe, redirect, captured output) no copy is
   attempted at all.
 
+### 6.5 `gev ext` — the extension lifecycle
+
+`extensions.rs::run` owns four verbs over the registry described
+in §9 and the [extension specification](extensions/A8J.md):
+`install` and `remove` (in `extensions/install.rs`), `run`
+(dispatch, §9), and `list`. `list` is a pure report: it resolves
+the registry through the same checked `registry_path` (an absent
+registry is an empty list, exit 0), holds the same stable
+`.registry.lock` sidecar while enumerating, and considers only
+directory names that pass `valid_id` — which excludes the lock
+sidecar and the `.install-…` / `.remove-…` staging names. Entries
+print in ID order, one line each, on stdout: ID, the manifest's
+retained package `version` and `contract`, the declared commands,
+and launchability. Launchability is decided by the *same*
+`load_manifest` + `launch_check` code dispatch uses (manifest
+valid and matching the directory, target support, native
+executable, every resource, a well-formed inheritance approval),
+minus the data-directory creation and the spawn; a damaged entry
+prints its diagnostic collapsed to that one line and the listing
+still exits 0. Only a registry that cannot be enumerated at all
+exits 1. The user-facing lifecycle, diagnostics and editor
+migration steps live in the
+[extension user guide](extensions/README.md).
+
 ## 7. Configuration, state and credentials
 
 ### 7.1 Files and paths
