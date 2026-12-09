@@ -383,6 +383,52 @@ quoting and spacing, the round cap bounds the cost, and
 the transcript shows every fetch, so a misbehaving loop
 is visible rather than silent.
 
+## Asking for a rewrite: selection-based AI editing
+
+The panel is also how you ask the model to *change*
+code. Select the lines you want changed — drag over
+them, or click a section's title text to select the
+whole section — then open the panel and ask in plain
+words ("rewrite this to use iterators", "add a short
+comment at the top of this function"). There is no
+separate edit mode or extra shortcut: the same ask,
+with a selection attached.
+
+When a selection is attached, gev quietly adds a note
+to the request asking the model to answer with the
+complete replacement for the selection as a single
+fenced code block. If the reply contains exactly one
+complete fenced block, the replacement **lands in the
+section editor as a draft** the moment the reply
+finishes — spliced over exactly the lines you
+selected, nothing more. (If you are already typing a
+follow-up when the reply finishes, the draft waits
+instead, and pressing Enter on the empty input lands
+it.) Prose around the block stays in the chat; only
+the block's own lines are ever inserted. A reply with
+no block, two blocks, or a cut-off block lands
+nothing — it is simply an answer, and when a block
+was present but unusable the panel says why.
+
+A landed draft is an ordinary unsaved edit, with the
+ordinary protections:
+
+- The file on disk does not change until you press
+  **Ctrl+S** in the editor. **Esc** discards the draft
+  untouched, and **Ctrl+Z** undoes it — including after
+  a save.
+- If the reply's block looks wider than your selection
+  (its edges repeat the lines next to the selection),
+  the draft's status line warns you to check for
+  duplicated lines before saving.
+- The selection must be one contiguous range inside
+  one section. A cross-section selection is refused
+  before anything is sent, and editing is not
+  available in the comments view.
+- The model never writes the file itself: it proposes
+  text, and gev applies it only into the editor buffer
+  you then review.
+
 ## Research logging (opt-in, off by default)
 
 For research on how the ask loop behaves, gev can
