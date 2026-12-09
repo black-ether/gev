@@ -60,7 +60,7 @@ pub(super) enum AiEntry {
 }
 
 /// An A8i proposal: a completed turn's reply extracted
-/// to exactly one clean fenced block (see
+/// to exactly one complete fenced block (see
 /// `extract_proposal`), held as panel state tied to
 /// that turn — the selection target it answers, the
 /// containing section it would land in, and the
@@ -128,7 +128,7 @@ pub struct AiPanel {
     pub(super) target_path: Option<Path>,
     /// The pending A8i proposal from the last
     /// completed turn, when its reply extracted to
-    /// one clean fenced block against a selection
+    /// one complete fenced block against a selection
     /// target (see `AiProposal`). Enter on an empty
     /// input applies it as a draft.
     proposal: Option<AiProposal>,
@@ -834,37 +834,75 @@ fn strip_think_blocks(answer: &str) -> String {
     out
 }
 
-/// Extract the A8i proposal from a completed turn's
-/// reply (the plan's §3.5 rule, strict): strip think
-/// blocks first, then the reply is a proposal
-/// exactly when what remains is ONE complete fenced
-/// block with nothing but whitespace outside it —
-/// and the block's content is not itself all
-/// whitespace (the empty rule: an empty block is a
-/// model failing, not a deletion request). Anything
-/// else — prose, prose around a block, two blocks,
-/// an unclosed fence — extracts to nothing: the
-/// reply stays an ordinary answer and no draft is
-/// ever offered. gev never guesses which part of a
-/// mixed reply is code.
+/// The outcome of extracting an A8i proposal from
+/// a completed turn's reply: the proposal itself,
+/// or the reason there is none — split by whether
+/// the panel should say so. Most non-proposals are
+/// silent (the reply was just an answer); the two
+/// retained structural failures are named, because
+/// the user asked for an edit, the reply visibly
+/// tried to carry one, and silence there reads as
+/// gev ignoring the request (Jojo's live report,
+/// 2026-12-09 — the A8i.1 offer fix).
+enum ProposalExtraction {
+    /// Exactly one complete fenced block with
+    /// non-whitespace content: its lines are the
+    /// proposal.
+    Lines(Vec<String>),
+    /// No proposal, nothing said: no fenced block
+    /// at all (a prose answer), or two or more
+    /// complete blocks (gev never guesses which
+    /// one is the replacement).
+    Silent,
+    /// A fence opened and never closed — the
+    /// reply was cut off (or malformed) before
+    /// its block completed. Named in the panel.
+    CutOff,
+    /// Exactly one complete fenced block whose
+    /// content is all whitespace — the empty
+    /// rule: an empty block is a model failing,
+    /// not a deletion request. Named in the panel.
+    EmptyBlock,
+}
+
+/// Extract the A8i proposal from a completed
+/// turn's reply (the plan's §3.5 rule, as relaxed
+/// by the A8i.1 offer fix — Amendment note in the
+/// plan): strip think blocks first, then count
+/// complete fenced blocks in what remains.
+/// Exactly one, with real content, is the
+/// proposal — REGARDLESS of prose elsewhere in
+/// the reply. The original rule also demanded
+/// whitespace-only outside the fence; Jojo's
+/// first live use showed real models answer a
+/// rewrite ask in chat shape (a lead-in line, the
+/// block, a closing remark), and every such reply
+/// silently stayed a chat answer — the feature
+/// read as unable to tell a modification request
+/// from a question. The relaxation is safe by
+/// construction: the landing only ever inserts
+/// the block's own lines into the buffer, so
+/// prose around the block cannot become file
+/// content — the strictness goal is preserved by
+/// what the landing consumes, not by rejecting
+/// the reply. Zero blocks, or two or more (gev
+/// never guesses which block is the
+/// replacement), extract to nothing, silently.
+/// An unclosed fence and an empty block also
+/// extract to nothing, but are named (see
+/// `ProposalExtraction`).
 ///
-/// This deliberately differs from the CLI `-c`
-/// cleaner, which strips one surrounding fence and
-/// otherwise accepts the raw reply: a `-c` reply
-/// lands on a clipboard for a human to read, while
-/// an A8i reply lands in a code buffer one Ctrl+S
-/// from disk. The returned lines are the block's
-/// content lines (`str::lines`: a trailing newline
-/// makes no phantom final line, and a `\r\n` loses
-/// its `\r` — the model does not get to smuggle
-/// endings past Policy B, which assigns them at the
-/// splice).
-fn extract_proposal(reply: &str) -> Option<Vec<String>> {
+/// The returned lines are the block's content
+/// lines (`str::lines`: a trailing newline makes
+/// no phantom final line, and a `\r\n` loses its
+/// `\r` — the model does not get to smuggle
+/// endings past Policy B, which assigns them at
+/// the splice).
+fn extract_proposal(reply: &str) -> ProposalExtraction {
     let stripped = strip_think_blocks(reply);
     let mut blocks: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut in_fence = false;
-    let mut prose_outside = false;
     for line in stripped.lines() {
         if line.trim_start().starts_with("```") {
             if in_fence {
@@ -875,18 +913,19 @@ fn extract_proposal(reply: &str) -> Option<Vec<String>> {
             }
         } else if in_fence {
             current.push(line.to_string());
-        } else if !line.trim().is_empty() {
-            prose_outside = true;
         }
     }
-    if in_fence || prose_outside || blocks.len() != 1 {
-        return None;
+    if in_fence {
+        return ProposalExtraction::CutOff;
+    }
+    if blocks.len() != 1 {
+        return ProposalExtraction::Silent;
     }
     let lines = blocks.pop().unwrap();
     if lines.iter().all(|l| l.trim().is_empty()) {
-        return None;
+        return ProposalExtraction::EmptyBlock;
     }
-    Some(lines)
+    ProposalExtraction::Lines(lines)
 }
 
 impl Model {
@@ -5760,15 +5799,20 @@ impl Model {
 
     /// A8i: a Final reply against a selection target
     /// is offered as a draft when it extracts to
-    /// exactly one clean fenced block (see
+    /// exactly one complete fenced block (see
     /// `extract_proposal`). The proposal is held as
     /// panel state tied to the turn — the target
     /// snapshot, its containing section, the lines —
     /// and the offer is announced once, here; the
     /// preview line carries it from then on. A reply
-    /// that doesn't extract is just an answer
-    /// (Amendment 2): no offer, no failure notice,
-    /// nothing held.
+    /// with no block (or several) is just an answer
+    /// (Amendment 2): no offer, nothing held. The
+    /// two retained extraction failures — a block
+    /// cut off mid-fence, an empty block — ARE
+    /// named here (the A8i.1 offer fix): the user
+    /// asked for an edit and the reply visibly
+    /// tried to carry one, so silence would read
+    /// as the request being ignored.
     fn ai_note_proposal(&mut self, entry: Option<usize>) {
         let Some(target) = &self.ai.target else {
             return;
@@ -5783,8 +5827,22 @@ impl Model {
             return;
         };
         let text = text.clone();
-        let Some(lines) = extract_proposal(&text) else {
-            return;
+        let lines = match extract_proposal(&text) {
+            ProposalExtraction::Lines(lines) => lines,
+            ProposalExtraction::Silent => return,
+            ProposalExtraction::CutOff => {
+                self.ai_notice(
+                    "no draft — the reply's code block was cut off before it closed; ask again"
+                        .to_string(),
+                );
+                return;
+            }
+            ProposalExtraction::EmptyBlock => {
+                self.ai_notice(
+                    "no draft — the reply's code block was empty".to_string(),
+                );
+                return;
+            }
         };
         let Some(container_path) = self.ai.target_path.clone() else {
             return;

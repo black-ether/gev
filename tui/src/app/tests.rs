@@ -13131,10 +13131,11 @@ fn a8i_draft_discard_leaves_the_file_byte_identical() {
 }
 
 #[test]
-fn a8i_prose_and_multi_block_replies_offer_no_draft() {
-    // Prose only: just an answer (Amendment 2) — no
-    // offer, and Enter on the empty input is a send
-    // again, not a landing.
+fn a8i_prose_only_and_multi_block_replies_offer_no_draft() {
+    // Prose only (no block at all): just an answer
+    // (Amendment 2) — no offer, no failure notice,
+    // and Enter on the empty input is a send again,
+    // not a landing.
     let (mut m, path, bodies) = a8i_setup(
         "a8i-prose",
         vec![
@@ -13157,7 +13158,10 @@ fn a8i_prose_and_multi_block_replies_offer_no_draft() {
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 
     // Two fenced blocks: gev never guesses which one
-    // is the replacement — no offer.
+    // is the replacement — no offer, and silently so
+    // (the retained named failures are only the
+    // cut-off and empty blocks; see the offer-fix
+    // tests below).
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-two-blocks",
         vec![
@@ -13168,32 +13172,22 @@ fn a8i_prose_and_multi_block_replies_offer_no_draft() {
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
     assert!(!m.ai_preview().contains("draft ready"));
+    assert!(
+        !ai_notices(&m).iter().any(|n| n.starts_with("no draft")),
+        "{:?}",
+        ai_notices(&m)
+    );
     press(&mut m, KeyCode::Enter);
     assert!(m.edit.is_none());
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 
-    // Prose AROUND one block: still not a clean
-    // block — no offer (the strict rule; a mixed
-    // reply's prose must never become file content).
-    let (mut m, path, _bodies) = a8i_setup(
-        "a8i-mixed",
-        vec![ai_sse(&["Here is the replacement:\n\n```rust\n    y();\n}\n```\n\nHope that helps!"])],
-    );
-    ai_ask(&mut m, "Rewrite these lines.");
-    ai_wait_idle(&mut m);
-    assert!(!m.ai_preview().contains("draft ready"));
-    std::fs::remove_file(&path).expect("temp file is cleaned up");
-
-    // An empty block: the empty rule — a model
-    // failing, not a deletion request. No offer.
-    let (mut m, path, _bodies) = a8i_setup(
-        "a8i-empty-block",
-        vec![ai_sse(&["```rust\n\n```"])],
-    );
-    ai_ask(&mut m, "Rewrite these lines.");
-    ai_wait_idle(&mut m);
-    assert!(!m.ai_preview().contains("draft ready"));
-    std::fs::remove_file(&path).expect("temp file is cleaned up");
+    // (Prose around ONE block offered nothing under
+    // the original strict rule; the offer fix
+    // relaxed it — that case now lives in
+    // `a8i_prose_around_one_block_offers_and_lands_only_the_block`.
+    // The empty block moved to
+    // `a8i_empty_block_names_the_failure_and_offers_nothing`,
+    // which also pins its new notice.)
 }
 
 #[test]
@@ -13569,5 +13563,367 @@ fn a8i_file_without_a_final_newline_stays_without_one() {
         "fn a() {\n    y();\n}".as_bytes(),
         "no trailing newline was invented"
     );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+// ------------------------------------------------
+// A8i.1 offer fix: real model reply shapes. Jojo's
+// first live use (2026-12-09) got no offer on
+// either target kind — the diagnosis (in
+// A8I1-RECOVERY.md) is that the only defect was
+// extraction's whitespace-only-outside rule: the
+// protocol note goes out for both target kinds,
+// field-delivered reasoning never reaches the
+// answer text, and think-tagged reasoning is
+// stripped — but any prose in the content around
+// the one block silently killed the offer. The
+// rule is now: exactly one complete fenced block
+// is the proposal, prose regardless (the landing
+// only ever inserts the block's lines).
+// ------------------------------------------------
+
+/// A title-click counterpart of `a8i_setup`: fn b's
+/// title text clicked (the whole section is the
+/// selection), the panel open on that selection
+/// against a recording stub serving `responses`.
+fn a8i_title_setup(
+    name: &str,
+    responses: Vec<String>,
+) -> (Model, std::path::PathBuf, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+    let (url, bodies) = ai_stub_recording(responses);
+    let (mut m, path) = temp_model(name, TWO_ROOT_SRC);
+    set_viewport(&mut m, 80, 24, 0);
+    // Rows: 0 header, 1 a header, 2 root 4, 3 b
+    // header.
+    click_at(&mut m, 8, 3);
+    assert_eq!(m.selection_section, Some(vec![1]));
+    open_ai_on_selection(&mut m, &url);
+    (m, path, bodies)
+}
+
+/// An SSE response whose reasoning arrives in the
+/// provider's `reasoning` delta field (OpenRouter
+/// style), the content chunks after it — the way
+/// reasoning models actually deliver in this
+/// codebase: reasoning and content are separate
+/// streams, the session routes reasoning to its
+/// own outcome, and only content reaches the
+/// answer entry the extractor reads.
+fn ai_sse_reasoning_field(reasoning: &str, contents: &[&str]) -> String {
+    let mut events: Vec<String> = vec![
+        serde_json::json!({"choices":[{"delta":{"reasoning": reasoning}}]}).to_string(),
+    ];
+    for c in contents {
+        events.push(
+            serde_json::json!({"choices":[{"delta":{"content": c}}]}).to_string(),
+        );
+    }
+    let refs: Vec<&str> = events.iter().map(|s| s.as_str()).collect();
+    ai_sse_events(&refs)
+}
+
+/// Same, with the DeepSeek-style `reasoning_content`
+/// delta field.
+fn ai_sse_reasoning_content_field(reasoning: &str, contents: &[&str]) -> String {
+    let mut events: Vec<String> = vec![
+        serde_json::json!({"choices":[{"delta":{"reasoning_content": reasoning}}]})
+            .to_string(),
+    ];
+    for c in contents {
+        events.push(
+            serde_json::json!({"choices":[{"delta":{"content": c}}]}).to_string(),
+        );
+    }
+    let refs: Vec<&str> = events.iter().map(|s| s.as_str()).collect();
+    ai_sse_events(&refs)
+}
+
+#[test]
+fn a8i_title_click_think_tags_plus_block_offers_the_draft() {
+    // Shape (a) on a title-click target: think
+    // content inline in the reply (tags in the
+    // content stream), then exactly one block —
+    // the think strip leaves the block, the offer
+    // appears, Enter lands it on the clicked
+    // section.
+    let (mut m, path, _bodies) = a8i_title_setup(
+        "a8i-fix-a-title",
+        vec![ai_sse(&[
+            "<think>The user wants a comment on fn b.</think>\n```rust\nfn b() {\n    // Does y.\n    y();\n}\n```",
+        ])],
+    );
+    ai_ask(&mut m, "Add a short comment at the top of this function.");
+    ai_wait_idle(&mut m);
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("the draft landed");
+    assert_eq!(edit.path, vec![1]);
+    let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, vec!["fn b() {", "    // Does y.", "    y();", "}"]);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_prose_around_one_block_offers_and_lands_only_the_block() {
+    // Shape (b), the offer fix's core: prose
+    // BEFORE the block (a chat-style lead-in) —
+    // the offer appears, and the landing splices
+    // the block's lines only: the prose is in the
+    // buffer nowhere, because the landing consumes
+    // the block, never the reply around it.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-fix-b-before",
+        vec![ai_sse(&[
+            "Here is the replacement:\n\n```rust\n    x();\n    z();\n}\n```",
+        ])],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("the draft landed");
+    let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, vec!["fn a() {", "    x();", "    z();", "}", ""]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+
+    // Prose AFTER the block (a closing remark):
+    // same offer.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-fix-b-after",
+        vec![ai_sse(&[
+            "```rust\n    x();\n    z();\n}\n```\n\nThis adds the z call before the close.",
+        ])],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    press(&mut m, KeyCode::Enter);
+    assert!(m.edit.is_some(), "the draft landed");
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_title_click_prose_around_block_offers_the_draft() {
+    // Shape (b) on a title-click target — Jojo's
+    // exact first attempt ("add a short comment at
+    // top this function" on a clicked function):
+    // the protocol note went out (asserted on the
+    // recorded request), the reply is chat-shaped,
+    // and the offer now appears and lands.
+    let (mut m, path, bodies) = a8i_title_setup(
+        "a8i-fix-b-title",
+        vec![ai_sse(&[
+            "Sure — here is the function with the comment added:\n\n```rust\nfn b() {\n    // Does y.\n    y();\n}\n```",
+        ])],
+    );
+    ai_ask(&mut m, "Add a short comment at the top of this function.");
+    ai_wait_idle(&mut m);
+    {
+        let seen = lock_unpoisoned(&bodies);
+        assert_eq!(seen.len(), 1);
+        let text = String::from_utf8_lossy(&seen[0]).into_owned();
+        assert!(text.contains("[gev note:"), "note missing: {text}");
+    }
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("the draft landed");
+    assert_eq!(edit.path, vec![1]);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_reasoning_field_reply_offers_the_draft() {
+    // Shape (c), drag target: reasoning delivered
+    // in the provider's `reasoning` field — it
+    // lands in its own Thinking entry, the answer
+    // entry holds content only, and the block-only
+    // content offers and lands.
+    let (mut m, path, bodies) = a8i_setup(
+        "a8i-fix-c-drag",
+        vec![ai_sse_reasoning_field(
+            "The user wants these lines rewritten with z.",
+            &["```rust\n    x();\n    z();\n}\n```"],
+        )],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    {
+        let seen = lock_unpoisoned(&bodies);
+        assert_eq!(seen.len(), 1);
+        let text = String::from_utf8_lossy(&seen[0]).into_owned();
+        assert!(text.contains("[gev note:"), "note missing: {text}");
+    }
+    assert!(
+        m.ai.entries.iter().any(|e| matches!(e, AiEntry::Thinking { .. })),
+        "the reasoning arrived as a thinking entry"
+    );
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    press(&mut m, KeyCode::Enter);
+    assert!(m.edit.is_some(), "the draft landed");
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_title_click_reasoning_field_reply_offers_the_draft() {
+    // Shape (c) on a title-click target.
+    let (mut m, path, _bodies) = a8i_title_setup(
+        "a8i-fix-c-title",
+        vec![ai_sse_reasoning_field(
+            "Add a comment at the top of fn b.",
+            &["```rust\nfn b() {\n    // Does y.\n    y();\n}\n```"],
+        )],
+    );
+    ai_ask(&mut m, "Add a short comment at the top of this function.");
+    ai_wait_idle(&mut m);
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    press(&mut m, KeyCode::Enter);
+    assert!(m.edit.is_some(), "the draft landed");
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_reasoning_content_field_reply_offers_the_draft() {
+    // Shape (c) via the DeepSeek-style
+    // `reasoning_content` field: same routing,
+    // same offer.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-fix-c-rc",
+        vec![ai_sse_reasoning_content_field(
+            "Rewrite with z.",
+            &["```rust\n    x();\n    z();\n}\n```"],
+        )],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_reasoning_field_and_prose_around_block_offers_the_draft() {
+    // Jojo's composite live shape: reasoning in
+    // its own field (the panel showed `▸ thinking`)
+    // AND chat prose around the block in the
+    // content. Before the fix this died on the
+    // prose; now the offer appears and Enter lands
+    // the block.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-fix-c-composite",
+        vec![ai_sse_reasoning_field(
+            "The user wants a comment added at the top.",
+            &["Here's the updated function:\n\n```rust\n    x();\n    z();\n}\n```"],
+        )],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    press(&mut m, KeyCode::Enter);
+    let edit = m.edit.as_ref().expect("the draft landed");
+    let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, vec!["fn a() {", "    x();", "    z();", "}", ""]);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_unclosed_fence_names_the_failure_and_offers_nothing() {
+    // A retained refusal, now VISIBLE: the reply
+    // starts a block and never closes it (the
+    // truncated-reply shape). No offer — but the
+    // panel names the failure instead of leaving
+    // the user to wonder whether the request was
+    // understood. Enter on the empty input is a
+    // send again, not a landing.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-fix-unclosed",
+        vec![
+            ai_sse(&["Here is the replacement:\n\n```rust\n    x();\n    z();"]),
+            ai_sse(&["Follow-up answer."]),
+        ],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(!m.ai_preview().contains("draft ready"));
+    assert!(
+        ai_notices(&m).iter().any(|n| n
+            == "no draft — the reply's code block was cut off before it closed; ask again"),
+        "{:?}",
+        ai_notices(&m)
+    );
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert!(m.edit.is_none(), "no draft ever opened");
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+
+    // Same on a title-click target.
+    let (mut m, path, _bodies) = a8i_title_setup(
+        "a8i-fix-unclosed-title",
+        vec![ai_sse(&["```rust\nfn b() {\n    // Does y.\n    y();"])],
+    );
+    ai_ask(&mut m, "Add a short comment at the top of this function.");
+    ai_wait_idle(&mut m);
+    assert!(!m.ai_preview().contains("draft ready"));
+    assert!(
+        ai_notices(&m).iter().any(|n| n
+            == "no draft — the reply's code block was cut off before it closed; ask again"),
+        "{:?}",
+        ai_notices(&m)
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_empty_block_names_the_failure_and_offers_nothing() {
+    // The other retained refusal, now visible: one
+    // complete block, all whitespace inside — the
+    // empty rule (a model failing, not a deletion
+    // request), named in the panel.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-fix-empty-block",
+        vec![ai_sse(&["```rust\n\n```"])],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(!m.ai_preview().contains("draft ready"));
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n == "no draft — the reply's code block was empty"),
+        "{:?}",
+        ai_notices(&m)
+    );
+    assert!(m.edit.is_none());
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
