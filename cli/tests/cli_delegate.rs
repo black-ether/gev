@@ -41,6 +41,15 @@ fn main() {
             writeln!(std::io::stdout(), "ran without reading stdin").unwrap();
             return;
         }
+        Some("extension-hold") => {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "ready").unwrap();
+            stdout.flush().unwrap();
+            let mut input = [0];
+            std::io::stdin().read_exact(&mut input).unwrap();
+            assert_eq!(input, [b'x']);
+            std::process::exit(42);
+        }
         #[cfg(target_os = "linux")]
         Some("extension-signal") => {
             unsafe extern "C" { fn raise(sig: i32) -> i32; }
@@ -337,6 +346,7 @@ mod extension_tests {
             "contract = 1\nid = '{id}'\nversion = '1.0'\nresources = ['data/defaults.txt']\n\
              [executables]\n'{}' = 'bin/{}'\n\
              [commands]\nread = ['extension-read']\nprobe = ['extension-no-read']\n\
+             hold = ['extension-hold']\n\
              stop = ['extension-signal']\n",
             env!("GEV_BUILD_TARGET"),
             exe_name("fixture"),
@@ -641,6 +651,211 @@ mod extension_tests {
         let directory = layout.root.join(".config/gev/extension-aliases");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(format!("{name}.toml")), body).unwrap();
+    }
+
+    fn remove(layout: &Layout, id: &str) -> Command {
+        let mut command = extension_command(layout);
+        command.args(["ext", "remove", id]);
+        command
+    }
+
+    #[test]
+    fn extension_remove_clears_a_damaged_registration_and_preserves_user_files() {
+        let layout = Layout::new("extension-remove-damaged");
+        let package = stage_extension(&layout, "example");
+        let installation = package.parent().unwrap();
+        std::fs::write(package.join("extension.toml"), "malformed TOML").unwrap();
+        std::fs::write(installation.join(".inherit-environment"), "inherit\n").unwrap();
+        let cfg = layout.root.join(".config/gev");
+        let data = cfg.join("extension-data/example");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("keep"), "extension data").unwrap();
+        std::fs::write(cfg.join("ai.toml"), "# user config\n").unwrap();
+        let alias = "id = 'example'\ncommand = 'probe'\n";
+        write_alias(&layout, "kept", alias);
+        stage_extension(&layout, "other");
+        let source = layout.root.join("source");
+        write_extension_package(&source, "example");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, package.join("points-outside")).unwrap();
+
+        for id in ["nul", "../outside", "EXAMPLE"] {
+            assert_eq!(remove(&layout, id).output().unwrap().status.code(), Some(2));
+        }
+        let result = remove(&layout, "example").output().unwrap();
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert_registry_entries(&layout, &[".registry.lock", "other"]);
+        assert_eq!(
+            std::fs::read_to_string(data.join("keep")).unwrap(),
+            "extension data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cfg.join("ai.toml")).unwrap(),
+            "# user config\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cfg.join("extension-aliases/kept.toml")).unwrap(),
+            alias
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join("data/defaults.txt")).unwrap(),
+            "fixture-data"
+        );
+
+        let stale = extension_command(&layout).arg("kept").output().unwrap();
+        assert_eq!(stale.status.code(), Some(1));
+        assert!(stderr(&stale).contains("extension 'example' is not installed"));
+        let missing = remove(&layout, "example").output().unwrap();
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(stderr(&missing).contains("could not be unregistered"));
+    }
+
+    #[test]
+    fn extension_launch_and_remove_lock_before_inspecting_a_registration() {
+        let layout = Layout::new("extension-operation-lock");
+        let package = stage_extension(&layout, "example");
+        std::fs::write(package.join("extension.toml"), "malformed TOML").unwrap();
+        let sidecar = layout.root.join(".config/gev/extensions/.registry.lock");
+        let guard = std::fs::File::create(sidecar).unwrap();
+        guard.lock().unwrap();
+
+        let run = extension_command(&layout)
+            .args(["ext", "run", "example", "probe"])
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(1));
+        assert!(
+            stderr(&run).contains("extension registry lock"),
+            "{}",
+            stderr(&run)
+        );
+        assert!(stderr(&run).contains("another gev process"));
+        let blocked_remove = remove(&layout, "example").output().unwrap();
+        assert_eq!(blocked_remove.status.code(), Some(1));
+        assert!(stderr(&blocked_remove).contains("extension registry lock"));
+        assert_registry_entries(&layout, &[".registry.lock", "example"]);
+    }
+
+    #[test]
+    fn extension_remove_serializes_competing_unregistrations() {
+        use std::process::Stdio;
+        let layout = Layout::new("extension-remove-race");
+        stage_extension(&layout, "example");
+        let start = || {
+            remove(&layout, "example")
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let first = start();
+        let second = start();
+        let first = first.wait_with_output().unwrap();
+        let second = second.wait_with_output().unwrap();
+        assert_ne!(first.status.success(), second.status.success());
+        let loser = if first.status.success() {
+            &second
+        } else {
+            &first
+        };
+        assert!(
+            stderr(loser).contains("is not installed"),
+            "{}",
+            stderr(loser)
+        );
+        assert_registry_entries(&layout, &[".registry.lock"]);
+    }
+
+    #[test]
+    fn extension_launch_releases_the_registry_lock_while_the_child_is_running() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let layout = Layout::new("extension-wait-unlocked");
+        let package = stage_extension(&layout, "example");
+        let installation = package.parent().unwrap();
+        #[cfg(windows)]
+        let deny_delete = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(installation)
+                .unwrap()
+        };
+        let mut launch = extension_command(&layout)
+            .args(["ext", "run", "example", "hold"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = launch.stdout.take().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let ready = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+            let _ = send.send(ready);
+        });
+        let ready = receive.recv_timeout(Duration::from_secs(10));
+        if !matches!(&ready, Ok(Ok(line)) if line.trim() == "ready") {
+            drop(launch.stdin.take());
+            let _ = launch.kill();
+            let output = launch.wait_with_output().unwrap();
+            panic!(
+                "child did not reach stdin barrier: {ready:?}, {}",
+                stderr(&output)
+            );
+        }
+
+        let sidecar = layout.root.join(".config/gev/extensions/.registry.lock");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(sidecar)
+            .unwrap();
+        let probe_result = probe.try_lock();
+        drop(probe);
+        let during_child = remove(&layout, "example").output().unwrap();
+        let remained_registered = installation.is_dir();
+        launch.stdin.take().unwrap().write_all(b"x").unwrap();
+        let child_result = launch.wait_with_output().unwrap();
+        assert_eq!(
+            child_result.status.code(),
+            Some(42),
+            "{}",
+            stderr(&child_result)
+        );
+        assert!(
+            probe_result.is_ok(),
+            "the registry was still locked during child wait"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                during_child.status.code(),
+                Some(0),
+                "{}",
+                stderr(&during_child)
+            );
+            assert!(!remained_registered);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(during_child.status.code(), Some(1));
+            assert!(
+                stderr(&during_child).contains("could not be unregistered"),
+                "{}",
+                stderr(&during_child)
+            );
+            assert!(remained_registered);
+            drop(deny_delete);
+            let retry = remove(&layout, "example").output().unwrap();
+            assert_eq!(retry.status.code(), Some(0), "{}", stderr(&retry));
+        }
+        assert_registry_entries(&layout, &[".registry.lock"]);
     }
 
     fn output_with_open_input(mut command: Command) -> Output {

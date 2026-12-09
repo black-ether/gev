@@ -11,7 +11,7 @@ mod install;
 
 const MANIFEST: &str = "extension.toml";
 const INHERIT_ENV: &str = ".inherit-environment";
-const HELP: &str = "Usage: gev ext run <id> <command> [<arg> ...]\n       gev ext install <directory> [--inherit-env]\n";
+const HELP: &str = "Usage: gev ext run <id> <command> [<arg> ...]\n       gev ext install <directory> [--inherit-env]\n       gev ext remove <id>\n";
 
 pub(crate) fn run(args: &[OsString]) -> i32 {
     match args {
@@ -44,6 +44,22 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
                     eprintln!("gev: invalid extension ID or command name");
                     2
                 }
+            }
+        }
+        [verb, id] if verb == "remove" => {
+            let Some(id) = id.to_str().filter(|id| valid_id(id)) else {
+                eprintln!("gev: invalid extension ID");
+                return 2;
+            };
+            #[cfg(any(windows, target_os = "linux"))]
+            return report(install::remove(id));
+
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                let _ = id;
+                report(Err(
+                    "extension removal is supported on Windows and Linux".into()
+                ))
             }
         }
         _ => {
@@ -110,18 +126,40 @@ pub(crate) fn run_registered(id: &str, command: &str, tail: &[OsString]) -> i32 
     report(result)
 }
 
-fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
-    let installation = checked_path(root, &format!("extensions/{id}"), true).map_err(|e| {
+#[cfg(any(windows, target_os = "linux"))]
+fn registration_path(registry: &Path, id: &str) -> Result<PathBuf, String> {
+    checked_path(registry, id, true).map_err(|e| registration_error(registry, id, e))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn registration_error(registry: &Path, id: &str, error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::NotFound {
+        let expected = registry.join(id).join("package").join(MANIFEST);
+        format!(
+            "extension '{id}' is not installed (expected {})",
+            expected.display()
+        )
+    } else {
+        format!("cannot access extension '{id}': {error}")
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn resolve_registry(root: &Path, id: &str) -> Result<PathBuf, String> {
+    install::registry_path(root, false).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            let manifest = root.join(format!("extensions/{id}/package/{MANIFEST}"));
-            format!(
-                "extension '{id}' is not installed (expected {})",
-                manifest.display()
-            )
+            registration_error(&root.join("extensions"), id, e)
         } else {
-            format!("cannot access extension '{id}': {e}")
+            format!("cannot access extension registry: {e}")
         }
-    })?;
+    })
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
+    let registry = resolve_registry(root, id)?;
+    let lock = install::registry_lock(&registry)?;
+    let installation = registration_path(&registry, id)?;
     let package = checked_path(&installation, "package", true)
         .map_err(|e| format!("extension '{id}' package is unavailable: {e}"))?;
     let manifest = checked_path(&package, MANIFEST, false)
@@ -169,11 +207,20 @@ fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Resul
         .map(OsString::from)
         .chain(tail.iter().cloned())
         .collect();
-    let status = launch(&executable, &args, &data, inherit)
-        .map_err(|e| format!("extension '{id}' could not be started or waited for: {e}"))?;
+    let mut child = spawn(&executable, &args, &data, inherit)
+        .map_err(|e| format!("extension '{id}' could not be started: {e}"))?;
+    drop(lock);
+    let status = child
+        .wait()
+        .map_err(|e| format!("extension '{id}' could not be waited for: {e}"))?;
     Ok(status
         .code()
         .unwrap_or_else(|| status_without_code(&status)))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn dispatch_at(_root: &Path, _id: &str, _command: &str, _tail: &[OsString]) -> Result<i32, String> {
+    Err("extension launch is supported on Windows and Linux".into())
 }
 
 #[cfg(unix)]
@@ -439,12 +486,12 @@ fn check_native_executable(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn launch(
+fn spawn(
     executable: &Path,
     args: &[OsString],
     data: &Path,
     inherit: bool,
-) -> io::Result<std::process::ExitStatus> {
+) -> io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(executable);
     if !inherit {
@@ -456,18 +503,18 @@ fn launch(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
+        .spawn()
 }
 
 #[cfg(target_os = "linux")]
-fn launch(
+fn spawn(
     executable: &Path,
     args: &[OsString],
     data: &Path,
     inherit: bool,
-) -> io::Result<std::process::ExitStatus> {
+) -> io::Result<LinuxChild> {
     use std::ffi::{c_char, CString};
-    use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
+    use std::os::unix::ffi::OsStrExt;
 
     let executable = CString::new(executable.as_os_str().as_bytes())?;
     let args: Vec<_> = std::iter::once(Ok(executable.clone()))
@@ -516,28 +563,26 @@ fn launch(
     if error != 0 {
         return Err(io::Error::from_raw_os_error(error));
     }
-    let mut status = 0;
-    loop {
-        // Spawn succeeded, so pid is the child's PID and status is writable.
-        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-            return Ok(std::process::ExitStatus::from_raw(status));
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    Ok(LinuxChild(pid))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-fn launch(
-    _executable: &Path,
-    _args: &[OsString],
-    _data: &Path,
-    _inherit: bool,
-) -> io::Result<std::process::ExitStatus> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "extension launch is supported on Windows and Linux",
-    ))
+#[cfg(target_os = "linux")]
+struct LinuxChild(libc::pid_t);
+
+#[cfg(target_os = "linux")]
+impl LinuxChild {
+    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt;
+        let mut status = 0;
+        loop {
+            // Spawn supplied a child PID and status is writable.
+            if unsafe { libc::waitpid(self.0, &mut status, 0) } == self.0 {
+                return Ok(std::process::ExitStatus::from_raw(status));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
 }

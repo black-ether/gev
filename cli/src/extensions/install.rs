@@ -1,7 +1,7 @@
-//! Transactional installation from an explicitly supplied local directory.
+//! Transactional updates to the local extension registry.
 
 use super::{check_file_type, check_native_executable, checked_metadata, config_root, Manifest};
-use super::{INHERIT_ENV, MANIFEST};
+use super::{registration_path, resolve_registry, INHERIT_ENV, MANIFEST};
 use gev_ai::persist::{acquire_open_lock_guard, LockGuard};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -32,14 +32,7 @@ pub(super) fn run(source: &Path, inherit: bool) -> Result<i32, String> {
         )
     })?;
     let root = config_root().ok_or("extensions require an absolute gev configuration directory")?;
-    let registry = root.join("extensions");
-    let ancestors: Vec<_> = registry.ancestors().collect();
-    for dir in ancestors.into_iter().rev() {
-        ensure_registry_dir(dir).map_err(|e| format!("extension registry: {e}"))?;
-    }
-    let registry = registry
-        .canonicalize()
-        .map_err(|e| format!("extension registry: {e}"))?;
+    let registry = registry_path(&root, true).map_err(|e| format!("extension registry: {e}"))?;
     let _lock = registry_lock(&registry)?;
     let destination = registry.join(&manifest.id);
     let already_installed = || format!("extension '{}' is already installed", manifest.id);
@@ -49,7 +42,7 @@ pub(super) fn run(source: &Path, inherit: bool) -> Result<i32, String> {
         Err(e) => return Err(format!("cannot check extension '{}': {e}", manifest.id)),
     }
 
-    let stage = Staging::new(&registry)
+    let stage = Staging::new(&registry, "install")
         .map_err(|e| format!("cannot create private staging directory: {e}"))?;
     let package = stage.path().join("package");
     fs::create_dir(&package).map_err(|e| format!("cannot stage package: {e}"))?;
@@ -75,6 +68,51 @@ pub(super) fn run(source: &Path, inherit: bool) -> Result<i32, String> {
     })?;
     eprintln!("gev: installed extension '{}'", manifest.id);
     Ok(0)
+}
+
+pub(super) fn remove(id: &str) -> Result<i32, String> {
+    let staged = (|| {
+        let root =
+            config_root().ok_or("extensions require an absolute gev configuration directory")?;
+        let registry = resolve_registry(&root, id)?;
+        unregister(&registry, id)
+    })()
+    .map_err(|e| format!("extension '{id}' could not be unregistered: {e}"))?;
+    cleanup_removed(id, &staged)?;
+    eprintln!("gev: removed extension '{id}'");
+    Ok(0)
+}
+
+fn unregister(registry: &Path, id: &str) -> Result<PathBuf, String> {
+    let _lock = registry_lock(registry)?;
+    let registration = registration_path(registry, id)?;
+    let mut stage = Staging::new(registry, "remove")
+        .map_err(|e| format!("cannot create removal staging directory: {e}"))?;
+    platform::publish(&registration, &stage.path().join("installation"))
+        .map_err(|e| format!("cannot move the registration: {e}"))?;
+    Ok(stage.0.take().expect("registration moved into staging"))
+}
+
+fn cleanup_removed(id: &str, staged: &Path) -> Result<(), String> {
+    fs::remove_dir_all(staged).map_err(|e| {
+        format!(
+            "extension '{id}' was unregistered. Cleanup failed at {}: {e}",
+            staged.display()
+        )
+    })
+}
+
+pub(super) fn registry_path(root: &Path, create: bool) -> io::Result<PathBuf> {
+    let registry = root.join("extensions");
+    let ancestors: Vec<_> = registry.ancestors().collect();
+    for dir in ancestors.into_iter().rev() {
+        if create {
+            ensure_registry_dir(dir)?;
+        } else {
+            checked_metadata(dir, true)?;
+        }
+    }
+    registry.canonicalize()
 }
 
 /// All registry operations lock this stable sidecar. Leave the file in place
@@ -137,12 +175,12 @@ fn copy_new(source: &platform::Source, package: &Path, relative: &str) -> io::Re
 struct Staging(Option<PathBuf>);
 
 impl Staging {
-    fn new(registry: &Path) -> io::Result<Self> {
+    fn new(registry: &Path, operation: &str) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = registry.join(format!(".install-{}-{nonce}", std::process::id()));
+        let path = registry.join(format!(".{operation}-{}-{nonce}", std::process::id()));
         platform::private_dir(&path)?;
         Ok(Self(Some(path)))
     }
@@ -169,6 +207,44 @@ impl Drop for Staging {
             }
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn extension_remove_reports_cleanup_failure_after_unregistration() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let registry =
+        std::env::temp_dir().join(format!("gev-remove-cleanup-{}-{nonce}", std::process::id()));
+    fs::create_dir(&registry).unwrap();
+    let registered = registry.join("example");
+    fs::create_dir(&registered).unwrap();
+    fs::write(registered.join("held"), b"package bytes").unwrap();
+
+    let staged = unregister(&registry, "example").unwrap();
+    let held = staged.join("installation/held");
+    // Deny deletion after the rename so only cleanup can fail.
+    let guard = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&held)
+        .unwrap();
+    let error = cleanup_removed("example", &staged).unwrap_err();
+    assert!(
+        error.contains("was unregistered. Cleanup failed"),
+        "{error}"
+    );
+    assert!(error.contains(&staged.display().to_string()), "{error}");
+    assert!(!registered.exists());
+    assert_eq!(fs::read(held).unwrap(), b"package bytes");
+    drop(guard);
+    cleanup_removed("example", &staged).unwrap();
+    fs::remove_dir_all(registry).unwrap();
 }
 
 #[cfg(target_os = "linux")]
