@@ -77,8 +77,6 @@ def filesystem(root):
     assert not stage.exists() and published.is_dir()
 
     (published / "link").symlink_to(occupied)
-    (published / "fifo").touch()
-    (published / "fifo").unlink()
     os.mkfifo(published / "fifo")
     fd = os.open(published, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     try:
@@ -113,7 +111,7 @@ def processes(root, arch):
     subprocess.run(["file", str(thin), str(foreign), str(universal), str(dylib)], check=True)
     cpu = {"arm64": 0x0100000C, "x86_64": 0x01000007}[arch]
     with thin.open("rb") as stream:
-        assert struct.unpack("<IIII", stream.read(16))[::1][:2] == (0xFEEDFACF, cpu)
+        assert struct.unpack("<IIII", stream.read(16))[:2] == (0xFEEDFACF, cpu)
     with dylib.open("rb") as stream:
         assert struct.unpack("<IIII", stream.read(16))[3] == 6  # MH_DYLIB
     with universal.open("rb") as stream:
@@ -159,6 +157,33 @@ def processes(root, arch):
     print("Copied thin and universal binaries ran; exec closed the lock FD; unlink preserved child")
 
 
+def copy_attributes(root):
+    lib = ctypes.CDLL(None, use_errno=True)
+    copy = lib.fcopyfile
+    copy.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+    copy.restype = ctypes.c_int
+    get = lib.fgetxattr
+    get.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                    ctypes.c_uint32, ctypes.c_int]
+    get.restype = ctypes.c_ssize_t
+    name = b"com.apple.quarantine"
+    value = b"0081;60000000;gev-native-probe;"
+    source = root / "attributed"
+    source.write_bytes(b"source")
+    subprocess.run(["xattr", "-w", name.decode(), value.decode(), str(source)], check=True)
+    with source.open("rb") as input_file, (root / "copy").open("x+b") as output:
+        output.write(b"already copied")
+        output.flush()
+        # Darwin <copyfile.h> COPYFILE_XATTR. No data, ACL, or mode flags.
+        assert copy(input_file.fileno(), output.fileno(), None, 1 << 2) == 0, ctypes.get_errno()
+        buffer = ctypes.create_string_buffer(128)
+        length = get(output.fileno(), name, buffer, len(buffer), 0, 0)
+        assert length == len(value) and buffer.raw[:length] == value, (length, buffer.value)
+        output.seek(0)
+        assert output.read() == b"already copied"
+    print("Descriptor-based XATTR copy preserved quarantine and left destination bytes intact")
+
+
 if __name__ == "__main__":
     assert sys.platform == "darwin" and platform.machine() == sys.argv[1]
     os.environ["PROBE_AMBIENT"] = "parent-only"
@@ -166,3 +191,4 @@ if __name__ == "__main__":
         root = Path(directory).resolve()
         filesystem(root)
         processes(root, sys.argv[1])
+        copy_attributes(root)
