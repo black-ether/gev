@@ -1,21 +1,31 @@
 # Current development checkpoint
 
-**Branch** · `main` — the accepted baseline. **A8j (executable extensions) is COMPLETE**: A8j.4c was accepted at `3ac7b10` on `development/a8j` (2026-12-09), and that branch was merged into `main` the same day (merge `72ff072`, history-preserving; main's two unique historical merges — PR #1 `f40e575` and the `feature/tui-viewer` merge `1eefe6e` — are retained, and their tree content was already contained in the A8j line, so the merged tree is identical to the accepted A8j tree). The milestone is tagged **`a8j-complete`**.
+**Branch** · `main`. Ether's accepted A9.1a checkpoint is `cf08c06`.
+The accepted baseline includes the four standalone Cargo packages,
+A8j executable extensions, and the A9.1a stable/dev managed
+installers. Baseline verification [48316137249](https://github.com/black-ether/gev/actions/runs/48316137249)
+passed all twelve regression jobs after rerunning two cancelled
+Apple Silicon jobs.
 
-## Accepted baseline
+## A9.1b — release packaging verification in progress
 
-- Four standalone Cargo packages, three executables: `rrg` (root, tree-sitter outline CLI), `gev-ai` (`ai/`, internal AI engine library), `gev` (`cli/`, package `gev-cli`, the lightweight AI utility and primary surface), `gev-editor` (`tui/`, package `gev`, the full-screen editor). All A6–A8 features and the A8j extension architecture (manifest, registry, restricted-environment dispatch, editor-as-extension migration, Windows/Linux/macOS support) are in this tree.
-- Verification of record for the accepted tree: integrated CI run [48278047604](https://github.com/black-ether/rrg/actions/runs/48278047604) passed all eight jobs (test + lifecycle × Windows, Linux, Apple Silicon, Intel macOS) — per-package counts `rrg` 259 everywhere, `gev-ai` 307/304/305 (Linux/Windows/macOS), `gev-cli` 163/159/163, `gev-editor` 612 everywhere; both dependency-boundary checks green everywhere; the independent lifecycle script passed 53/53 on all four platforms. Per-platform release footprints and the local Linux pass are recorded in the A8j.4c verification paragraph at the end of [A8J.md](extensions/A8J.md). The post-merge `main` CI run is identified in the `a8j-complete` tag annotation.
-- Reusable verification assets live in `scripts/` (indexed in `scripts/README.md`): the cross-platform lifecycle verifier `scripts/extensions/a8j3d_verify.py` with its standalone probe source `scripts/extensions/probe.rs`, and the macOS probe/editor verifiers. Engineering invariants are in `docs/ENGINEERING.md`; per-stage evidence is preserved in `docs/extensions/A8J.md` and `docs/archive/checkpoints/`.
+- Specification and archive layout are in [A9-PLAN.md](A9-PLAN.md).
+  [INSTALL.md](INSTALL.md) covers installation and
+  [scripts/README.md](../scripts/README.md) lists reusable verification commands.
+- The new release workflow builds four native targets. Each target
+  contributes core, editor extension, rrg companion, and complete
+  bundle archives. The assembly job verifies downloaded checksums
+  and uploads `gev-release-set`. Publication requires a matching
+  annotated version tag push.
+- Bundle installation uses the A9.1a channel directories and registry
+  operations. Archive compatibility metadata is in `release.toml`,
+  separate from the local `gev-install.toml` used for eligibility
+  by the future updater.
+- The native Windows development packaging check passed locally
+  for all four archive kinds, including modular and bundled editor
+  registration. The remaining gate is the four-platform CI
+  artifact run and the twelve-job regression workflow for this change.
 
-## Next objective
-
-**A9 — packaging**, planned in [A9-PLAN.md](A9-PLAN.md). Preparation done 2026-12-09: the repository was renamed by Jojo to **`black-ether/gev`** (the `rrg` package/binary keeps its name — product, not repo); the branch cleanup is complete (only `main` remains on the remote; record in [docs/archive/BRANCH-CLEANUP-2026-12-09.md](archive/BRANCH-CLEANUP-2026-12-09.md)); crates.io names `gev`, `rrg`, `gev-ai`, `gev-cli`, `gev-editor` were all unclaimed when checked. The update command is resolved as **`gev --update`**. No crates published, no public releases, no updater implemented; the crates.io hold remains in force.
-
-**A9.0 COMPLETE — accepted by Jojo 2026-12-09 at `88a09eb`.** The rename sweep is done: the four Cargo `repository` fields, the two `HTTP-Referer` headers in `ai/src/client.rs` and the `tui/README.md` link now point at `black-ether/gev` (verified by grep — no active references to the old name remain outside the plan's inventory table and historical evidence links). The Apache-2.0-only license change is verified: all four manifests carry `license = "Apache-2.0"`, `LICENSE-APACHE` is present at root and `tui/`, no `LICENSE-MIT` remains. A9-PLAN.md now carries Jojo's six amendments (modular artifacts distinguishing core / editor extension package / rrg companion with registry-true editor updates; explicit coordinated compatibility; physically separated stable/dev installations including registries and configuration, with dev builds not requiring published releases; a gev-managed-only updater with install manifest, journal recovery, Windows rename-based replacement and a checksum integrity floor; GitHub Releases primary with `rrg` prepared for crates.io but publication deferred and `gev-ai` publication not ruled out; license + third-party notices in every archive). No behaviour change in this checkpoint.
-
-**A9.1a COMPLETE — staged for Jojo's acceptance.** Local installation and development workflow, per [A9-PLAN.md](A9-PLAN.md): `GEV_CONFIG_DIR` explicitly selects the configuration root through the shared `gev-ai` paths chain (core and editor identical); the keyring backend derives its native-store service namespace from the configuration directory (`gevcard` for the default root, `gevcard-<hash>` otherwise), so stable and development credentials are isolated in the shared OS store — proven by a unit test over one physical mock store, not assumed from directory separation. `scripts/install/install.sh` / `install.ps1` install a local build per channel (separate bin directories and config roots), write the `gev-install.toml` managed-installation manifest for the future updater, register the editor through the extension mechanism with a single-target manifest, and add a script `gev-dev` launcher for the dev channel (no second compiled core). Refresh preserves configuration, credentials and extension data. Verified from outside the repository under a sandboxed HOME (both channels from PATH, registry isolation, registered-editor dump identical to direct, refresh preservation with planted markers); local suites: `gev-ai` 312, `gev-cli` 163, `rrg` 259, `gev-editor` 612 — one `cli_delegate` failure in a combined run did not reproduce in three reruns and is recorded in the plan. Docs: [INSTALL.md](INSTALL.md). Windows installer verification remains Jojo's hands-on gate.
-
-**A9.1a follow-up COMPLETE — staged for Jojo's acceptance.** Installer hardening from source review, applied identically to `install.sh` and `install.ps1`: development binaries now live in a `libexec` directory that is never a PATH entry (only the `gev-dev` launcher directory is), so bare `gev` always resolves to the stable installation regardless of installation order; editor registration always runs with `GEV_CONFIG_DIR` explicitly set to the channel's own root, and the caller's previous value (or unset state) is restored on exit; editor removal happens only when registered and aborts on failure; on registration failure the previous binaries and editor registration are restored from an installer backup, and `gev-install.toml` is written only after registration succeeds; manifest path values are serialized as properly escaped TOML strings and generated launchers quote paths safely (non-ASCII included). New automated smoke tests (`scripts/install/smoke-test.sh` / `.ps1`) cover both installation orders, PATH layout, environment preservation, refresh preservation and failed-registration rollback, and run natively in a new four-platform CI `installer` job, including native Windows execution of the PowerShell installer. Shell smoke test: 38/38 checks pass locally (both orders). No product code changed. The new CI job earned its keep immediately: its first runs caught three real installer defects, each fixed and re-verified — macOS registration failed on symlinked `/var` paths (installers now resolve physical paths), the PowerShell installer derived the config root from the automatic `$HOME` instead of the `HOME` environment variable gev honours (now matched), and PowerShell 5.1 turned the installers' redirected-stderr `ext list` probes into terminating `NativeCommandError`s mid-backup (probes now lower the error preference locally). Final gate: CI run 48312233537 — all twelve jobs green (test, lifecycle and installer on all four platforms; the two macos-15 jobs were cancelled by the runner on the first attempt and passed on re-run).
-
-**Next:** A9.1b (automated four-platform release packaging) starts only on assignment. Nothing is published, no public releases exist, and no updater is implemented.
+**Next** · Record CI evidence and stop at A9.1b for acceptance.
+A9.2 starts only after acceptance and assignment. The updater and
+public release publication remain outside this verification run.

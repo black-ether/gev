@@ -1,10 +1,9 @@
-# Installing gev locally (A9.1a)
+# Installing gev
 
 gev has two installation channels. **Stable** is the normal
 installation. **Development** is a parallel installation for
-local builds, so testing a fresh build never disturbs the stable
-setup. Both are installed from a local build — no GitHub release
-is involved.
+testing builds in an isolated configuration and extension registry.
+Both channels support local builds and prebuilt bundles.
 
 | | Stable | Development |
 |---|---|---|
@@ -37,7 +36,46 @@ existing credentials stay reachable) and `gevcard-<hash>` for any
 other root. The file credential store (`gevcard.toml`) is per
 configuration root by construction.
 
-## Build
+## Install a prebuilt bundle
+
+Choose the complete `gev-<version>-<target>` archive from the
+`gev-release-set` CI artifact or a tagged GitHub Release. Use the
+target for your machine:
+
+| Platform | Target | Format |
+|---|---|---|
+| Windows x64 | `x86_64-pc-windows-msvc` | ZIP |
+| Linux x64 | `x86_64-unknown-linux-gnu` | tar.gz |
+| Apple Silicon macOS | `aarch64-apple-darwin` | tar.gz |
+| Intel macOS | `x86_64-apple-darwin` | tar.gz |
+
+Before extracting, compare the archive's SHA-256 digest with its
+line in the accompanying `SHA256SUMS`. Use `Get-FileHash -Algorithm SHA256 <archive>`
+on Windows, `sha256sum <archive>` on Linux or `shasum -a 256 <archive>`
+on macOS. Extract into a new directory and run the bundled installer
+from that directory. On Linux/macOS run `sh ./install.sh`. On
+Windows run `.\install.ps1` with PowerShell 5.1 or 7.
+
+The installer takes its channel and target from the bundle's
+`release.toml`. CI development artifacts and tagged prereleases
+install into the development layout and are invoked as `gev-dev`.
+Stable releases install as `gev`. The bundle installs `gev` and
+`rrg` from `bin/` and registers the supplied editor package from
+`extensions/gev-editor/`. Re-run the bundled installer to refresh
+that channel. Follow the same PATH directions as for local builds.
+
+The modular archives are `gev-core-<version>-<target>`,
+`gev-editor-<version>-<target>` and `rrg-<version>-<target>`.
+The core and companion can be run from their respective `bin/`
+directories. To register the modular editor with an installed core,
+extract its archive and pass the extracted `extensions/gev-editor/`
+directory to `gev ext install <directory> --inherit-env` (use
+`gev-dev ext install` for the development registry). Match the
+channel, target and coordinated versions in `release.toml` to your
+installation. The complete bundle supplies the managed-installation
+manifest.
+
+## Build locally
 
 From the repository root (all packages share `target/release/`):
 
@@ -47,7 +85,7 @@ cargo build --release --locked --manifest-path cli/Cargo.toml
 cargo build --release --locked --manifest-path tui/Cargo.toml
 ```
 
-## Install
+## Install a local build
 
 Linux / macOS:
 
@@ -68,8 +106,8 @@ Each install:
 1. copies `gev` and `rrg` into the channel's binary directory,
 2. registers `gev-editor` through gev's own extension mechanism
    with a single-target `extension.toml` generated for the host
-   platform (the repository's `tui/extension.toml` is the
-   multi-target source used by release packaging later),
+   platform (release packaging uses the multi-target source
+   `tui/extension.toml`),
 3. writes `gev-install.toml` next to the binaries — **only after
    registration succeeds**.
 
@@ -83,7 +121,8 @@ manifest is written for the failed state.
 
 On Linux/macOS the script prints the PATH line to add; on Windows
 it updates the user PATH itself (stable adds its bin directory,
-dev adds only the launcher directory). Put the stable bin
+dev adds only the launcher directory). Use `-NoPath` to manage the
+Windows PATH yourself. Put the stable bin
 directory and, if you use it, the dev launcher directory on your
 PATH. `--from DIR` / `-From DIR` installs from a different build
 directory; `--install-dir DIR` / `-InstallDir DIR` overrides the

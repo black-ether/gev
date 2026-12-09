@@ -1,0 +1,121 @@
+name: release packaging
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Installation channel to verify with CI artifacts
+        type: choice
+        options: [dev, stable]
+        default: dev
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+  SNAPSHOT_CHANNEL: ${{ inputs.channel || 'dev' }}
+
+jobs:
+  package:
+    name: package (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-docs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and package the three binaries
+        shell: bash
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python scripts/release/package.py --target "$RELEASE_TARGET" --out release-out \
+            --tag="$RELEASE_TAG" --snapshot-channel "$SNAPSHOT_CHANNEL"
+      - name: Verify the archives and install from the extracted packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/release/verify.py release-out --tag="$RELEASE_TAG" \
+            --snapshot-channel "$SNAPSHOT_CHANNEL"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: release-out/
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: packages
+      - name: Verify uploaded checksums and assemble the release set
+        env:
+          PYTHONUNBUFFERED: '1'
+        run: |
+          python scripts/release/verify.py packages --collect dist --tag="$RELEASE_TAG" \
+            --snapshot-channel "$SNAPSHOT_CHANNEL"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gev-release-set
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: assemble
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: gev-release-set
+          path: dist
+      - name: Publish the verified tagged release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum --strict --check SHA256SUMS
+          mapfile -t assets < <(cut -c 67- SHA256SUMS)
+          flags=()
+          if [[ "$RELEASE_TAG" == *-dev.* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" SHA256SUMS \
+            --verify-tag --title "$RELEASE_TAG" --notes-file RELEASE-NOTES.md "${flags[@]}"

@@ -8,10 +8,9 @@ stable/dev installations, gev-managed-only updater with journal
 recovery, GitHub Releases primary with crates.io deferred, license
 and notices in packaging). **A9.0 is complete and accepted** (rename sweep +
 license verification + these amendments). **A9.1a is complete**
-(local installation and development workflow), staged for
-acceptance. Nothing else is implemented: no crates published, no
-public releases, no updater. Later slices (A9.1b next) start only
-on assignment, each staged and verified like the A8 checkpoints.
+(local installation and development workflow), accepted at
+`cf08c06`. A9.1b verification and acceptance are tracked in
+[CURRENT.md](CURRENT.md). Later slices start only on assignment.
 
 ## Resolved decisions
 
@@ -240,6 +239,51 @@ credentials. Development builds must not require publishing
 releases: a dev installation is produced from CI artifacts or a
 local build and is managed exactly like a release install of the
 dev channel, just never via the Releases page.
+
+#### Implemented artifact contract
+
+`.github/workflows/release.yml` builds the four supported native
+targets. A manual dispatch uploads CI artifacts for the chosen
+installation channel (default `dev`). Only a tag push can enter
+the publication job. An annotated tag must match all four Cargo
+manifests and resolve to the checked-out commit.
+
+| Filename stem before `-<version>-<target>` | Kind | Payload |
+|---|---|---|
+| `gev-core` | `gev` | `bin/gev[.exe]` |
+| `gev-editor` | `gev-editor` | `extensions/gev-editor/` with the executable and its single-target `extension.toml` |
+| `rrg` | `rrg` | `bin/rrg[.exe]` |
+| `gev` | `bundle` | All three payloads and the native install script |
+
+Use ZIP for Windows and tar.gz for Unix. Members are relative
+regular files with portable slash-separated names, no enclosing
+directory, and explicit executable modes. Every archive carries
+`LICENSE-APACHE`, `THIRD-PARTY-NOTICES`, the Rust toolchain's
+standard-library copyright and license files, and `release.toml`.
+Notices are generated from the locked Cargo build's actual
+compiler-artifact package IDs, including build dependencies.
+The editor notices include the embedded syntax definitions. The
+checked-in texts under `scripts/release/licenses/` cover pinned
+crates that omit their own license text and the vendored syntax
+sources. Each text names its upstream revision.
+
+Schema 1 of `release.toml` gives the archive kind, coordinated
+version, channel, target, source revision, extension contract and
+the explicit `[compatibility]` versions for `gev`, `gev-editor`
+and `rrg`. The existing `gev-install.toml` still describes
+the installed state. The bundle installer binds channel and target
+to the archive metadata and registers the provided editor package
+through the existing extension mechanism. Archive metadata contains
+no installation paths, registry state or user configuration.
+
+The assemble job rechecks each archive against its matrix job's
+checksums after download. It emits one `SHA256SUMS` with the
+SHA-256 and filename of every archive and adds the coordinated
+versions to the release notes. A9.2 can select the coordinated
+bundle by filename, verify the checksum before extraction into
+staging, and check compatibility and expected file paths before
+changing the installation. Updater-side parsing, validation,
+transactions and recovery are part of A9.2.
 
 ### A9.2 — `gev --update` (safe self-update, gev-managed installs only)
 Behaviour, all explicit and user-invoked (no background checks, no

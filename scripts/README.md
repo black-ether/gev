@@ -1,6 +1,6 @@
 # Scripts
 
-## Installation (A9.1a)
+## Installation
 
 - `install/install.sh` (Linux/macOS) and `install/install.ps1`
   (Windows) install a locally built gev set into the stable or
@@ -11,6 +11,25 @@
   the installers under a sandboxed home (both channel orders,
   refresh, environment preservation, failed registration with
   rollback) and run natively in CI's `installer` job.
+
+## Release packaging
+
+- `release/package.py` builds the locked release binaries and
+  produces the archives and checksums for one native Rust target.
+  It uses Python 3.12+ and the Rust `rust-docs` component for the
+  standard library notices (`rustup component add rust-docs`).
+- `release/verify.py` checks the native archives, registers the
+  modular editor, and installs the extracted bundle in a temporary
+  home. Its `--collect` mode checks and combines downloaded matrix
+  artifacts. Run `python scripts/release/package.py --target <triple>
+  --out target/release-check` followed by `python scripts/release/verify.py
+  target/release-check`. Both default to the dev channel for local
+  and CI verification.
+- `gh workflow run release.yml --ref main -f channel=dev` produces
+  the artifact `gev-release-set` for all four platforms. Use
+  `gh run download <run-id> -n gev-release-set` to retrieve it.
+  The manual workflow can also verify the stable layout with
+  `-f channel=stable`.
 
 ## Verification scripts
 

@@ -23,7 +23,7 @@
 # written after registration succeeds.
 set -eu
 
-CHANNEL=stable
+CHANNEL=""
 FROM=""
 INSTALL_DIR=""
 
@@ -59,17 +59,6 @@ sh_escape() {
     printf '%s' "$1" | sed -e "s/'/'\\\\''/g"
 }
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ -z "$FROM" ]; then
-    FROM="$SCRIPT_DIR/../../target/release"
-fi
-for bin in gev gev-editor rrg; do
-    if [ ! -x "$FROM/$bin" ]; then
-        echo "install.sh: $FROM/$bin not found or not executable — build first (cargo build --release for the root, cli/ and tui/ packages)" >&2
-        exit 1
-    fi
-done
-
 OS=$(uname -s)
 ARCH=$(uname -m)
 case "$OS/$ARCH" in
@@ -79,6 +68,51 @@ case "$OS/$ARCH" in
     Darwin/x86_64) TRIPLE=x86_64-apple-darwin;       EDITOR_FILE=gev-editor-macos ;;
     *) echo "install.sh: unsupported platform $OS/$ARCH" >&2; exit 1 ;;
 esac
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+PKG=""
+if [ -f "$SCRIPT_DIR/release.toml" ]; then
+    release_field() {
+        sed -n "s/^$1 = \"\([a-zA-Z0-9._-]*\)\"$/\1/p" "$SCRIPT_DIR/release.toml"
+    }
+    PACKAGE_CHANNEL=$(release_field channel)
+    case "$PACKAGE_CHANNEL" in
+        stable|dev) ;;
+        *) echo "install.sh: invalid release channel" >&2; exit 1 ;;
+    esac
+    if [ -n "$FROM" ] || [ "${CHANNEL:-$PACKAGE_CHANNEL}" != "$PACKAGE_CHANNEL" ]; then
+        echo "install.sh: the bundle fixes the source directory and channel ($PACKAGE_CHANNEL)" >&2
+        exit 2
+    fi
+    if [ "$(release_field target)" != "$TRIPLE" ] || [ "$(release_field kind)" != bundle ]; then
+        echo "install.sh: expected a bundle for $TRIPLE" >&2
+        exit 1
+    fi
+    CHANNEL=$PACKAGE_CHANNEL
+    FROM="$SCRIPT_DIR/bin"
+    PKG="$SCRIPT_DIR/extensions/gev-editor"
+    EDITOR="$PKG/$EDITOR_FILE"
+else
+    CHANNEL=${CHANNEL:-stable}
+    FROM=${FROM:-$SCRIPT_DIR/../../target/release}
+    EDITOR="$FROM/gev-editor"
+fi
+for bin in "$FROM/gev" "$FROM/rrg" "$EDITOR"; do
+    if [ ! -x "$bin" ]; then
+        echo "install.sh: $bin not found or not executable" >&2
+        exit 1
+    fi
+done
+if [ -n "$PKG" ] && [ ! -f "$PKG/extension.toml" ]; then
+    echo "install.sh: bundled editor manifest is missing" >&2
+    exit 1
+fi
+VERSION=$("$FROM/gev" --version)
+VERSION=${VERSION#gev }
+if [ -n "$PKG" ] && [ "$VERSION" != "$(release_field version)" ]; then
+    echo "install.sh: core version does not match release metadata" >&2
+    exit 1
+fi
 
 # Physical (symlink-resolved) home: the extension installer's
 # checked path walk rejects symlinked components, and on macOS
@@ -100,18 +134,17 @@ mkdir -p "$BIN_DIR"
 BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd -P)
 [ -n "$LAUNCHER_DIR" ] && LAUNCHER_DIR=$(CDPATH= cd -- "$LAUNCHER_DIR" && pwd -P)
 
-VERSION=$("$FROM/gev" --version | awk '{print $2}')
 echo "installing gev $VERSION ($TRIPLE, $CHANNEL) into $BIN_DIR"
 
-WORK=$(mktemp -d)
-WORK=$(CDPATH= cd -- "$WORK" && pwd -P)
-trap 'rm -rf "$WORK"; restore_env' EXIT
-
-# Editor package staging: single-target manifest for this host.
-PKG="$WORK/pkg"
-mkdir -p "$PKG"
-install -m 0755 "$FROM/gev-editor" "$PKG/$EDITOR_FILE"
-cat > "$PKG/extension.toml" <<EOF
+# Local build staging. Release bundles already contain the editor package.
+if [ -z "$PKG" ]; then
+    WORK=$(mktemp -d)
+    WORK=$(CDPATH= cd -- "$WORK" && pwd -P)
+    trap 'rm -rf "$WORK"; restore_env' EXIT
+    PKG="$WORK/pkg"
+    mkdir -p "$PKG"
+    install -m 0755 "$EDITOR" "$PKG/$EDITOR_FILE"
+    cat > "$PKG/extension.toml" <<EOF
 contract = 1
 id = "gev-editor"
 version = "$VERSION"
@@ -123,6 +156,7 @@ $TRIPLE = "$EDITOR_FILE"
 open = []
 new = ["new"]
 EOF
+fi
 
 GEV_BIN="$BIN_DIR/gev"
 # Run a gev command against the channel's configuration root,

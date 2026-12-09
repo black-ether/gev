@@ -22,9 +22,10 @@
 # only after registration succeeds.
 param(
     [ValidateSet('stable', 'dev')]
-    [string]$Channel = 'stable',
+    [string]$Channel,
     [string]$From = '',
-    [string]$InstallDir = ''
+    [string]$InstallDir = '',
+    [switch]$NoPath
 )
 $ErrorActionPreference = 'Stop'
 
@@ -38,17 +39,50 @@ function ConvertTo-TomlString([string]$Value) {
 $HadConfigDir = Test-Path Env:GEV_CONFIG_DIR
 $SavedConfigDir = $env:GEV_CONFIG_DIR
 try {
-    if (-not $From) {
-        $From = Join-Path $PSScriptRoot '..\..\target\release'
-    }
-    foreach ($bin in 'gev.exe', 'gev-editor.exe', 'rrg.exe') {
-        if (-not (Test-Path (Join-Path $From $bin))) {
-            throw "install.ps1: $From\$bin not found - build first (cargo build --release for the root, cli and tui packages)"
-        }
-    }
-
     $Triple = 'x86_64-pc-windows-msvc'
     $EditorFile = 'gev-editor.exe'
+    $Pkg = ''
+    $ReleaseManifest = Join-Path $PSScriptRoot 'release.toml'
+    if (Test-Path -LiteralPath $ReleaseManifest) {
+        $Release = Get-Content -Raw -LiteralPath $ReleaseManifest
+        function Get-ReleaseField([string]$Name) {
+            $fields = [regex]::Matches($Release, ('(?m)^' + $Name + ' = "([a-zA-Z0-9._-]*)"\r?$'))
+            if ($fields.Count -ne 1) { throw "invalid release metadata field: $Name" }
+            $fields[0].Groups[1].Value
+        }
+        $PackageChannel = Get-ReleaseField channel
+        if ($PackageChannel -cnotin 'stable', 'dev') { throw 'invalid release channel' }
+        if ($From -or ($Channel -and $Channel -ne $PackageChannel)) {
+            throw "the bundle fixes the source directory and channel ($PackageChannel)"
+        }
+        if ((Get-ReleaseField target) -cne $Triple -or (Get-ReleaseField kind) -cne 'bundle') {
+            throw "expected a bundle for $Triple"
+        }
+        $Channel = $PackageChannel
+        $From = Join-Path $PSScriptRoot 'bin'
+        $Pkg = Join-Path $PSScriptRoot 'extensions\gev-editor'
+        $Editor = Join-Path $Pkg $EditorFile
+        if (-not (Test-Path -LiteralPath (Join-Path $Pkg 'extension.toml') -PathType Leaf)) {
+            throw 'bundled editor manifest is missing'
+        }
+    } else {
+        if (-not $Channel) { $Channel = 'stable' }
+        if (-not $From) { $From = Join-Path $PSScriptRoot '..\..\target\release' }
+        $Editor = Join-Path $From $EditorFile
+    }
+    foreach ($bin in (Join-Path $From 'gev.exe'), (Join-Path $From 'rrg.exe'), $Editor) {
+        if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+            throw "install.ps1: $bin not found"
+        }
+    }
+    $Version = & (Join-Path $From 'gev.exe') --version
+    if ($LASTEXITCODE -ne 0 -or $Version -cnotmatch '^gev ([0-9][a-zA-Z0-9.+_-]*)$') {
+        throw 'could not read the core version'
+    }
+    $Version = $Matches[1]
+    if ($Pkg -and $Version -cne (Get-ReleaseField version)) {
+        throw 'core version does not match release metadata'
+    }
 
     # Home resolution must match gev's own paths chain, which
     # reads the HOME environment variable: use $env:HOME when set
@@ -69,17 +103,17 @@ try {
     New-Item -ItemType Directory -Force $BinDir | Out-Null
     if ($LauncherDir) { New-Item -ItemType Directory -Force $LauncherDir | Out-Null }
 
-    $Version = ((& (Join-Path $From 'gev.exe') --version) -split ' ')[1]
     Write-Host "installing gev $Version ($Triple, $Channel) into $BinDir"
 
-    $Work = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-install-" + [System.Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force $Work | Out-Null
+    $Work = ''
     try {
-        # Editor package staging: single-target manifest.
-        $Pkg = Join-Path $Work 'pkg'
-        New-Item -ItemType Directory -Force $Pkg | Out-Null
-        Copy-Item (Join-Path $From 'gev-editor.exe') (Join-Path $Pkg $EditorFile)
-        $pkgManifest = @"
+        # Local build staging. Release bundles already contain the editor package.
+        if (-not $Pkg) {
+            $Work = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-install-" + [System.Guid]::NewGuid().ToString('N'))
+            $Pkg = Join-Path $Work 'pkg'
+            New-Item -ItemType Directory -Force $Pkg | Out-Null
+            Copy-Item -LiteralPath $Editor -Destination (Join-Path $Pkg $EditorFile)
+            $pkgManifest = @"
 contract = 1
 id = "gev-editor"
 version = "$Version"
@@ -91,7 +125,8 @@ $Triple = "$EditorFile"
 open = []
 new = ["new"]
 "@
-        Set-Content -Path (Join-Path $Pkg 'extension.toml') -Value $pkgManifest -Encoding Ascii
+            Set-Content -Path (Join-Path $Pkg 'extension.toml') -Value $pkgManifest -Encoding Ascii
+        }
 
         $GevBin = Join-Path $BinDir 'gev.exe'
         # Run gev against the channel's configuration root,
@@ -178,7 +213,7 @@ new = ["new"]
         # Registration succeeded: drop the previous backup.
         Remove-Item -Recurse -Force $PrevBin, $BackupDir -ErrorAction SilentlyContinue
     } finally {
-        Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
+        if ($Work) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
     # The gev-dev launcher (development channel only).
@@ -215,7 +250,7 @@ editor_package = "gev-editor"
     # PATH: stable adds its bin dir; dev adds only the launcher dir.
     $PathDir = if ($Channel -eq 'dev') { $LauncherDir } else { $BinDir }
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (($userPath -split ';') -notcontains $PathDir) {
+    if (-not $NoPath -and ($userPath -split ';') -notcontains $PathDir) {
         [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $PathDir), 'User')
         Write-Host "added $PathDir to your user PATH (new terminals will see it)"
     }
