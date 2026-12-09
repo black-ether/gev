@@ -342,10 +342,11 @@ fn check_machine(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[cfg(windows)]
     fn fixture(names: &[&str], mode: u32) -> Vec<u8> {
+        use std::io::Write;
+
         let mut archive = rawzip::ZipArchiveWriter::new(Vec::new());
         for name in names {
             let (mut entry, config) = archive
