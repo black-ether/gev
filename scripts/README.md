@@ -1,4 +1,14 @@
-# Verification scripts
+# Scripts
+
+## Installation (A9.1a)
+
+- `install/install.sh` (Linux/macOS) and `install/install.ps1`
+  (Windows) install a locally built gev set into the stable or
+  development channel directory, write `gev-install.toml`, and
+  register the editor through the extension mechanism. See
+  `docs/INSTALL.md`.
+
+## Verification scripts
 
 Cross-platform:
 

@@ -60,13 +60,37 @@ pub fn home_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> 
     None
 }
 
+/// The environment variable that explicitly
+/// selects gev's configuration root (A9.1a):
+/// when set and non-empty, it IS the
+/// configuration directory, ahead of the home
+/// chain. Both hosts (the `gev` CLI and the
+/// editor) resolve through this module, so one
+/// variable moves the whole environment —
+/// configuration, extension registry and the
+/// file credential store — which is what makes
+/// separated stable/development installations
+/// possible. Native credential storage does NOT
+/// follow the directory by itself; the keyring
+/// backend namespaces its service by the
+/// resolved configuration directory instead
+/// (see `gevcard::keyring`), so the two never
+/// disagree about which environment a credential
+/// belongs to.
+pub const CONFIG_DIR_ENV: &str = "GEV_CONFIG_DIR";
+
 /// gev's configuration directory under a given
-/// environment lookup: `<home>/.config/gev`, or
-/// `None` when no home directory resolves (then
-/// there is nowhere for any configuration file
-/// to live, and every consumer degrades to its
-/// no-config behavior).
+/// environment lookup: the explicit
+/// [`CONFIG_DIR_ENV`] override when set and
+/// non-empty, else `<home>/.config/gev`, or
+/// `None` when neither resolves (then there is
+/// nowhere for any configuration file to live,
+/// and every consumer degrades to its no-config
+/// behavior).
 pub fn config_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = get(CONFIG_DIR_ENV).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     home_dir_with(get).map(|home| home.join(".config").join("gev"))
 }
 
@@ -106,4 +130,53 @@ pub fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf
 /// same home resolution (A6e-E1).
 pub fn gevcard_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     config_file_path_with(get, "gevcard.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn fake_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), OsString::from(v)))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn config_dir_defaults_to_home_chain() {
+        let get = fake_env(&[("HOME", "/home/tester")]);
+        assert_eq!(
+            config_dir_with(&get),
+            Some(PathBuf::from("/home/tester/.config/gev"))
+        );
+    }
+
+    #[test]
+    fn config_dir_env_override_wins_over_home() {
+        let get = fake_env(&[
+            ("HOME", "/home/tester"),
+            ("GEV_CONFIG_DIR", "/srv/gev-dev/config"),
+        ]);
+        assert_eq!(
+            config_dir_with(&get),
+            Some(PathBuf::from("/srv/gev-dev/config"))
+        );
+        // Every config file follows the same root.
+        assert_eq!(
+            gevcard_path_with(&get),
+            Some(PathBuf::from("/srv/gev-dev/config/gevcard.toml"))
+        );
+    }
+
+    #[test]
+    fn config_dir_empty_override_is_ignored() {
+        let get = fake_env(&[("HOME", "/home/tester"), ("GEV_CONFIG_DIR", "")]);
+        assert_eq!(
+            config_dir_with(&get),
+            Some(PathBuf::from("/home/tester/.config/gev"))
+        );
+    }
 }

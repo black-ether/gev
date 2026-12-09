@@ -508,9 +508,9 @@ pub fn installed_store(
         return Ok(None);
     };
     let store: std::sync::Arc<dyn CredentialStore> = match backend {
-        StorageBackend::Keyring => {
-            std::sync::Arc::new(super::keyring::KeyringCredentialStore::new())
-        }
+        StorageBackend::Keyring => std::sync::Arc::new(
+            super::keyring::KeyringCredentialStore::for_ai_path(ai_path),
+        ),
         StorageBackend::File => {
             let dir = ai_path.parent().unwrap_or_else(|| Path::new(""));
             std::sync::Arc::new(super::FileCredentialStore::new(

@@ -248,6 +248,40 @@ use super::validate_id;
 /// entry lives under (the D1 record).
 const SERVICE: &str = "gevcard";
 
+/// The keyring service namespace for one
+/// configuration directory (A9.1a). Native
+/// credential storage is global to the user
+/// account — it does NOT follow the
+/// configuration directory the way the file
+/// backend does — so separated installations
+/// (stable vs development) would silently share
+/// one credential namespace if the service were
+/// constant. The rule: the DEFAULT configuration
+/// directory keeps the historical [`SERVICE`]
+/// name, so existing stored credentials stay
+/// reachable; any other configuration directory
+/// gets `gevcard-<16 hex>` where the suffix is
+/// the FNV-1a-64 hash of the directory's path
+/// string — deterministic across runs and
+/// processes, distinct per directory, and
+/// computable by every host from the same
+/// `ai.toml` location.
+pub fn service_name_for_config_dir(
+    dir: &std::path::Path,
+    default_dir: Option<&std::path::Path>,
+) -> String {
+    if Some(dir) == default_dir {
+        return SERVICE.to_string();
+    }
+    let text = dir.to_string_lossy();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{SERVICE}-{hash:016x}")
+}
+
 /// The envelope encoding version. A stored
 /// value carrying any other version is an
 /// integrity failure, not a guess.
@@ -375,6 +409,12 @@ pub struct KeyringCredentialStore {
     /// platform): every operation then reports
     /// `Unavailable`, the store-level fact.
     store: Option<Arc<keyring_core::CredentialStore>>,
+    /// The service namespace entries are built
+    /// under: [`SERVICE`] for the default
+    /// configuration directory, a derived
+    /// namespace for any other (see
+    /// [`service_name_for_config_dir`]).
+    service: String,
     /// Test-only fault injection: pretend the
     /// verification read disagrees, to pin the
     /// committed-but-unconfirmed outcome (the
@@ -402,9 +442,29 @@ impl KeyringCredentialStore {
         };
         KeyringCredentialStore {
             store,
+            service: SERVICE.to_string(),
             #[cfg(test)]
             inject_verification_failure: false,
         }
+    }
+
+    /// A backend over the platform store, with
+    /// the service namespace derived from the
+    /// configuration directory that owns the
+    /// `ai.toml` at `ai_path` (A9.1a): the
+    /// construction hosts use, so a development
+    /// installation's native credentials live in
+    /// their own namespace and the default
+    /// installation keeps the historical one.
+    /// The default directory is resolved through
+    /// the shared paths chain under the real
+    /// environment.
+    pub fn for_ai_path(ai_path: &std::path::Path) -> KeyringCredentialStore {
+        let mut store = Self::new();
+        let dir = ai_path.parent().unwrap_or_else(|| std::path::Path::new(""));
+        let default = crate::paths::config_dir_with(&|name| std::env::var_os(name));
+        store.service = service_name_for_config_dir(dir, default.as_deref());
+        store
     }
 
     /// A backend over an explicit keyring-core
@@ -416,9 +476,33 @@ impl KeyringCredentialStore {
     pub fn with_store(store: Arc<keyring_core::CredentialStore>) -> KeyringCredentialStore {
         KeyringCredentialStore {
             store: Some(store),
+            service: SERVICE.to_string(),
             #[cfg(test)]
             inject_verification_failure: false,
         }
+    }
+
+    /// A backend over an explicit store with an
+    /// explicit service namespace — the
+    /// construction the isolation tests use to
+    /// prove two configuration directories do not
+    /// share native credentials.
+    pub fn with_store_and_service(
+        store: Arc<keyring_core::CredentialStore>,
+        service: String,
+    ) -> KeyringCredentialStore {
+        KeyringCredentialStore {
+            store: Some(store),
+            service,
+            #[cfg(test)]
+            inject_verification_failure: false,
+        }
+    }
+
+    /// The service namespace this backend builds
+    /// its entries under.
+    pub fn service_name(&self) -> &str {
+        &self.service
     }
 
     /// The backing store's persistence property
@@ -436,7 +520,8 @@ impl KeyringCredentialStore {
     /// identifier in the backing store.
     fn entry(&self, credential: &str) -> Result<keyring_core::Entry, CredentialError> {
         let store = self.store.as_ref().ok_or(CredentialError::Unavailable)?;
-        keyring_core::Entry::new_in_store(store, SERVICE, credential).map_err(map_keyring_error)
+        keyring_core::Entry::new_in_store(store, &self.service, credential)
+            .map_err(map_keyring_error)
     }
 }
 
@@ -688,6 +773,7 @@ mod tests {
         assert_eq!(store.persistence(), KeyringPersistence::ProcessOnly);
         let storeless = KeyringCredentialStore {
             store: None,
+            service: SERVICE.to_string(),
             inject_verification_failure: false,
         };
         assert_eq!(storeless.persistence(), KeyringPersistence::Unspecified);
@@ -911,6 +997,75 @@ mod tests {
             store.get_credential(&id),
             Err(CredentialError::Absent),
             "the smoke credential must not leak"
+        );
+    }
+
+    /// A9.1a: the service namespace derivation —
+    /// the default configuration directory keeps
+    /// the historical namespace (existing stored
+    /// credentials stay reachable), any other
+    /// directory gets its own stable namespace.
+    #[test]
+    fn service_name_derivation() {
+        use std::path::Path;
+        let default = Path::new("/home/tester/.config/gev");
+        assert_eq!(
+            service_name_for_config_dir(default, Some(default)),
+            "gevcard"
+        );
+        let dev = Path::new("/home/tester/.config/gev-dev");
+        let dev_name = service_name_for_config_dir(dev, Some(default));
+        assert!(dev_name.starts_with("gevcard-"), "{dev_name}");
+        assert_eq!(dev_name.len(), "gevcard-".len() + 16);
+        // Deterministic and distinct per directory.
+        assert_eq!(dev_name, service_name_for_config_dir(dev, Some(default)));
+        assert_ne!(
+            dev_name,
+            service_name_for_config_dir(
+                Path::new("/home/tester/.config/gev-other"),
+                Some(default)
+            )
+        );
+    }
+
+    /// A9.1a: two namespaces over ONE physical
+    /// mock store are fully isolated — the native
+    /// credential store is global, so the
+    /// namespace is the isolation boundary, and
+    /// this is the proof it holds.
+    #[test]
+    fn namespaces_isolate_credentials_in_one_store() {
+        use std::path::Path;
+        let mock: Arc<keyring_core::CredentialStore> =
+            keyring_core::mock::Store::new().unwrap();
+        let default = Path::new("/home/tester/.config/gev");
+        let stable = KeyringCredentialStore::with_store_and_service(
+            mock.clone(),
+            service_name_for_config_dir(default, Some(default)),
+        );
+        let dev = KeyringCredentialStore::with_store_and_service(
+            mock,
+            service_name_for_config_dir(
+                Path::new("/home/tester/.config/gev-dev"),
+                Some(default),
+            ),
+        );
+        let env = envelope("https://example.test", "dev-secret");
+        dev.put_credential("cred-1", &env).unwrap();
+        // The dev credential is absent from the
+        // stable namespace, and vice versa.
+        assert_eq!(
+            stable.resolve_credential("cred-1"),
+            Err(StoreError::Absent)
+        );
+        assert_eq!(dev.resolve_credential("cred-1").unwrap(), "dev-secret");
+        stable
+            .put_credential("cred-1", &envelope("https://example.test", "stable-secret"))
+            .unwrap();
+        assert_eq!(dev.resolve_credential("cred-1").unwrap(), "dev-secret");
+        assert_eq!(
+            stable.resolve_credential("cred-1").unwrap(),
+            "stable-secret"
         );
     }
 }

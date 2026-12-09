@@ -6,11 +6,12 @@ Jojo, 2026-12-09); amended the same day with Jojo's six A9.0
 decisions (modular artifacts, explicit compatibility, separated
 stable/dev installations, gev-managed-only updater with journal
 recovery, GitHub Releases primary with crates.io deferred, license
-and notices in packaging). **A9.0 is complete** (rename sweep +
-license verification + these amendments), staged for acceptance.
-Nothing else is implemented: no crates published, no public
-releases, no updater. Later slices start only on assignment, each
-staged and verified like the A8 checkpoints.
+and notices in packaging). **A9.0 is complete and accepted** (rename sweep +
+license verification + these amendments). **A9.1a is complete**
+(local installation and development workflow), staged for
+acceptance. Nothing else is implemented: no crates published, no
+public releases, no updater. Later slices (A9.1b next) start only
+on assignment, each staged and verified like the A8 checkpoints.
 
 ## Resolved decisions
 
@@ -19,8 +20,13 @@ staged and verified like the A8 checkpoints.
   No `gev update` subcommand.
 - **Distribution infrastructure stays minimal**: GitHub Releases +
   one tag-driven workflow. No separate update server, no package
-  registry accounts beyond crates.io, no new dependencies for the
-  updater (the CLI's existing HTTP stack in `gev-ai` is reused).
+  registry accounts beyond crates.io. Existing dependencies are
+  preferred — the CLI's existing HTTP stack in `gev-ai` is the
+  default for the updater — but justified, established
+  dependencies for security-sensitive packaging and updater
+  operations (checksum/signature verification, archive handling)
+  are permitted when the standard library or the current tree
+  cannot do the job safely (amended 2026-12-09).
 - **Contracts frozen**: the A8j extension contract, the registry
   layout and the config/state/credential identity do not change.
   `gev` stays lightweight; update logic lives in `gev-cli` and
@@ -122,7 +128,51 @@ this plan carries the 2026-12-09 amendments, and CURRENT.md is
 refreshed. No behaviour change; the full four-platform gate must
 stay green. Exit: Jojo accepts.
 
-### A9.1 — Tag-driven release pipeline
+### A9.1a — Local installation and development workflow (COMPLETE, staged for acceptance)
+Implemented 2026-12-09:
+
+- **Explicit configuration root**: `GEV_CONFIG_DIR` is honoured at
+  the head of the shared `gev-ai` paths chain, so the `gev` CLI
+  and the editor resolve the same root — configuration, extension
+  registry and the file credential store all follow it.
+- **Credential isolation, verified not assumed**: the native
+  credential store is per-user-account, not per-directory, so the
+  keyring backend now derives its service namespace from the
+  configuration directory (`gevcard` for the default root —
+  existing credentials stay reachable — and `gevcard-<hash>` for
+  any other). A unit test proves two namespaces over one physical
+  store are fully isolated; the derivation is used by both the
+  resolver (`installed_store`) and the setup flow.
+- **Installers**: `scripts/install/install.sh` (Linux/macOS) and
+  `scripts/install/install.ps1` (Windows) install a local build
+  into the channel directory (stable `~/.local/gev/bin` /
+  `%LOCALAPPDATA%\gev\bin`; dev `~/.local/gev-dev/bin` /
+  `%LOCALAPPDATA%\gev-dev\bin`), write **`gev-install.toml`** —
+  the managed-installation contract the A9.2 updater will key on
+  (channel, version, target, config root, managed files, editor
+  package) — and register the editor through the extension
+  mechanism with a correct single-target manifest. The dev
+  channel adds a **`gev-dev` launcher script** (`.cmd` on
+  Windows) that sets `GEV_CONFIG_DIR` and runs the dev `gev`:
+  no second compiled core exists.
+- **Refresh preserves**: re-running an installer replaces
+  binaries and re-registers the editor (remove + install, which
+  preserves extension data under `<config-root>/extension-data/`);
+  configuration, credentials and extension data are untouched.
+- **Verified** from outside the repository under a sandboxed
+  HOME: both channels installed and invoked from PATH, separate
+  registries proven (removing the dev editor left the stable
+  registration intact), registered-editor dump byte-identical to
+  the direct editor binary, refresh preservation proven with
+  planted markers in the dev config, credential-store file and
+  editor data directory. Docs: `docs/INSTALL.md`. Windows script
+  verification is Jojo's hands-on gate, as with prior checkpoints.
+- One non-reproducing failure was observed in `cli_delegate`
+  during a combined four-suite local run (26/27); the suite
+  passed cleanly in three subsequent runs. Recorded here rather
+  than silently dropped.
+
+### A9.1b — Tag-driven release pipeline
 One new workflow, `release.yml`, triggered by pushing a version tag
 `vX.Y.Z` (prerelease suffix `-dev.N` allowed). It reuses the
 existing four-platform matrix (windows-latest, ubuntu-latest,
@@ -197,7 +247,16 @@ automatic updates):
    invocation) finds a journal at startup, it reports the
    interrupted update and offers recovery: complete the swap if
    staging is intact and verified, otherwise restore the backup —
-   never a silent half-updated state.
+   never a silent half-updated state. **Recovery must remain
+   possible even when the normal executable path is unavailable**
+   (amended 2026-12-09): an interrupted update can leave the
+   installed `gev` itself renamed, half-swapped or otherwise
+   unrunnable, so recovery may not depend on running the very
+   binary it repairs. Candidate mechanisms — running the backup
+   copy, a restore step in the installer scripts, or a small
+   standalone recovery entry — are deliberately **not** chosen
+   here; A9.2 must specify and implement one before the updater
+   ships.
 5. **Windows replacement**: a running executable cannot be
    overwritten on Windows, but it can be renamed. The swap renames
    the running `gev.exe` to a temporary name in the same directory,

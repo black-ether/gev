@@ -230,8 +230,8 @@ mod policy;
 pub mod test_support;
 
 pub use keyring::{
-    exceeds_windows_blob_limit, KeyringCredentialStore, KeyringPersistence,
-    WINDOWS_CREDENTIAL_BLOB_LIMIT,
+    exceeds_windows_blob_limit, service_name_for_config_dir, KeyringCredentialStore,
+    KeyringPersistence, WINDOWS_CREDENTIAL_BLOB_LIMIT,
 };
 pub use policy::{
     installed_store, load_policy_from, parse_policy, persist_backend, setup_store_credential,

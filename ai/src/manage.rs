@@ -1141,7 +1141,7 @@ pub fn setup_credential(
         FileCredentialStore, KeyringCandidate, SetupStores,
     };
     let _lock = acquire_management_lock(ai_path)?;
-    let keyring = crate::gevcard::KeyringCredentialStore::new();
+    let keyring = crate::gevcard::KeyringCredentialStore::for_ai_path(ai_path);
     let persistence = keyring.persistence();
     let dir = ai_path.parent().unwrap_or_else(|| Path::new(""));
     let file = FileCredentialStore::new(dir.join("gevcard.toml"));
