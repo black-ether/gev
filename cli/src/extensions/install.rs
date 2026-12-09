@@ -85,6 +85,8 @@ pub(super) fn remove(id: &str) -> Result<i32, String> {
 
 fn unregister(registry: &Path, id: &str) -> Result<PathBuf, String> {
     let _lock = registry_lock(registry)?;
+    #[cfg(target_os = "macos")]
+    super::require_exact_registration(registry, id)?;
     let registration = registration_path(registry, id)?;
     let mut stage = Staging::new(registry, "remove")
         .map_err(|e| format!("cannot create removal staging directory: {e}"))?;
@@ -163,6 +165,8 @@ fn copy_new(source: &platform::Source, package: &Path, relative: &str) -> io::Re
     fs::create_dir_all(path.parent().expect("package path has a parent"))?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
     io::copy(&mut input, &mut output)?;
+    #[cfg(target_os = "macos")]
+    platform::copy_attributes(&input, &output)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -247,7 +251,7 @@ fn extension_remove_reports_cleanup_failure_after_unregistration() {
     fs::remove_dir_all(registry).unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
     use super::*;
     use std::ffi::CString;
@@ -309,10 +313,31 @@ mod platform {
         fs::DirBuilder::new().mode(0o700).create(path)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn copy_attributes(input: &File, output: &File) -> io::Result<()> {
+        // Keep quarantine and other xattrs on the staged file. Copy through
+        // the open descriptors without importing source ACLs or file modes.
+        let result = unsafe {
+            libc::fcopyfile(
+                input.as_raw_fd(),
+                output.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_XATTR,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     pub(super) fn publish(from: &Path, to: &Path) -> io::Result<()> {
         let from = CString::new(from.as_os_str().as_bytes())?;
         let to = CString::new(to.as_os_str().as_bytes())?;
-        // Both absolute paths are NUL-terminated. NOREPLACE makes the vacancy check atomic.
+        // Both absolute paths are NUL-terminated. The exclusive rename makes the
+        // vacancy check atomic even against a caller outside the advisory lock.
+        #[cfg(target_os = "linux")]
         let result = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
@@ -321,6 +346,16 @@ mod platform {
                 libc::AT_FDCWD,
                 to.as_ptr(),
                 libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_EXCL,
             )
         };
         if result == 0 {

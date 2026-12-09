@@ -525,6 +525,25 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   `exit_codes_propagate_exactly`,
   `the_cli_source_never_invokes_a_shell` (a source-level pin).
 
+### Darwin extension staging and launch
+
+- Darwin shares Linux's descriptor-relative source walk, private directories
+  and close-on-exec registry lock. `renameatx_np(RENAME_EXCL)` makes publication
+  atomic even against a writer outside the advisory lock. The macOS 15
+  runners also refused a case-folded destination collision. Registry lookup,
+  removal and alias routing require the exact directory-entry spelling on
+  macOS, where a lowercase path can otherwise resolve an uppercase entry.
+- System aliases such as `/var` and `/tmp` are symlinks. The production checks
+  reject linked ancestors. Native tests resolve the system temp directory
+  before creating isolated homes and sources.
+- Absolute `posix_spawn` rejects malformed Mach-O but honors a shebang.
+  Preflight requires a thin 64-bit Mach-O executable or a universal binary
+  with a matching executable slice. The OS loader checks the rest at spawn.
+  Staging copies xattrs through open descriptors to preserve quarantine.
+- [The native probe](../scripts/probe-extension-macos.py) covers the Darwin
+  APIs. The CLI lifecycle tests cover the managed paths and removal while
+  a child runs.
+
 ### Piped stdin is document/context — never prompt or credential input
 
 - **Invariant** · The AI route uses piped stdin for question or

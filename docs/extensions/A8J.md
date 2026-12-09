@@ -27,6 +27,8 @@ version = "0.1.0"
 [executables]
 x86_64-pc-windows-msvc = "gev-editor.exe"
 x86_64-unknown-linux-gnu = "gev-editor"
+aarch64-apple-darwin = "gev-editor-macos"
+x86_64-apple-darwin = "gev-editor-macos"
 
 [commands]
 open = []
@@ -82,7 +84,7 @@ Malformed host syntax or an invalid identifier returns 2. An absent installation
 
 Resolve top-level routing once over `OsString`. On the AI branch, reuse the text parsers and resolve ask versus generation and the path guard before applying the existing stdin rules. Launch the canonical absolute managed executable with an argv array and inherited cwd and stdio. Wait in the same process group or console. Return the full child status through the outer process exit path, preserving Windows 32-bit status values, and keep `128 + signal` when a Unix wait observes signal termination. Keep core status and output conventions for the AI branch. Extension stdout and stderr belong to the child.
 
-Windows uses `std::process::Command`. Linux uses `posix_spawn` by absolute path through the `libc` crate already in the resolved graph. This keeps a malformed executable from falling through to an interpreter via `execvp`.
+Windows uses `std::process::Command`. Linux and macOS use `posix_spawn` by absolute path through the `libc` crate already in the resolved graph. This keeps a malformed executable from falling through to an interpreter via `execvp`. macOS preflight accepts 64-bit Mach-O executables and universal binaries containing an executable slice for the build target. Darwin validates the image at spawn.
 
 ## A8j.2 · Editor and structural retrieval
 
@@ -110,7 +112,7 @@ A package is a local directory holding the manifest, declared native executables
 
 - **Install and register** · Acquire the advisory lock on `extensions/.registry.lock`, then check that the ID is vacant. Copy the validated manifest and all declared files into a private `.install-…` directory on the registry filesystem. Reject links and Windows reparse points, create new destination files, and validate the staged native executable for the current target. Publish the complete installation directory with a no-replace rename. Only a valid ID directory represents a registration. Interrupted staging can leave an ignored staging directory. An install performs no package code execution and uses an explicit filesystem source.
 - **Registry lock** · The sidecar remains in place across operations. Installation holds it from the vacancy check through publication or error cleanup. Launch holds it from registration lookup through successful spawn and releases it before waiting for the child. The registry lives under the user's own configuration hierarchy.
-- **Remove** · Resolve `<id>` under the managed root independently of the manifest, so a damaged package is removable. Rename the directory under the registry lock to private `.remove-…` staging. Release the lock, then delete the staged contents without following links. A failed rename leaves registration intact. If cleanup fails after rename, the command reports the leftover location and the registration stays removed. Preserve `extension-data/<id>`, aliases, shared gev configuration, the source package and OS credentials. A running child can continue on Linux after unregistration. Windows file locks may require a removal retry after the child exits. Reinstall uses a fresh explicit install and keeps the previous data.
+- **Remove** · Resolve `<id>` under the managed root independently of the manifest, so a damaged package is removable. Rename the directory under the registry lock to private `.remove-…` staging. Release the lock, then delete the staged contents without following links. A failed rename leaves registration intact. If cleanup fails after rename, the command reports the leftover location and the registration stays removed. Preserve `extension-data/<id>`, aliases, shared gev configuration, the source package and OS credentials. A running child can continue on Linux and macOS after unregistration. Windows file locks may require a removal retry after the child exits. Reinstall uses a fresh explicit install and keeps the previous data.
 - **Environment** · Restricted is the default. Start with an empty environment and supply the host-computed data path. Use normal ambient inheritance only with a user-approved `.inherit-environment` file containing `inherit` followed by a newline. A8j.1 supports user-managed approval in the pre-staged registry. Stage publisher files inside `<id>/package/`. Create any approval as a sibling of `package/`, which keeps a marker shipped inside the payload from granting inheritance. A8j.3 writes approval only for the user's `--inherit-env` option. Removal deletes approval with the installation. An ID conveys no publisher authenticity. Users must establish trust in the package source before granting inheritance. This policy allows the editor to use its existing provider environment variables, proxy, config and logging. The launcher never resolves keys, provider objects or credential-store handles for a child. Inherited ambient values can contain secrets. Environment filtering is not a security sandbox. Extensions run with the user's privileges and can access user-readable files and other account resources. Selective inheritance is outside V1.
 
 ## Checkpoints and acceptance
@@ -123,6 +125,9 @@ A package is a local directory holding the manifest, declared native executables
 | **A8j.3b Removal and launch synchronization** | Use the registry lock for removal and launch resolution through spawn. Check failed and concurrent removals, running children, broken registrations, and retained data and aliases. |
 | **A8j.3c Listing, help, diagnostics and documentation** | List healthy and broken registrations in ID order. Complete public help, lifecycle diagnostics and user-facing migration instructions. |
 | **A8j.3d Independent lifecycle acceptance** | Install, list, invoke and remove an independently built package using the same `gev` binary under an isolated home with no AI provider. Verify AI and standalone `rrg` after removal and run the full cross-platform regression gate. |
+
+| **A8j.4a Darwin investigation** | Verify exclusive rename, descriptor-relative access, process behavior and executable formats with focused native experiments. |
+| **A8j.4b Darwin integration** | Extend the lifecycle and editor bindings to Apple Silicon and Intel macOS. Preserve V1 validation and lock boundaries and run branch-scoped native checks before independent verification. |
 
 Use isolated test registries for the first two checkpoints. Ship the editor cutover with the public installer in A8j.3 so users can migrate at release. Run `cargo test --all` per package on Windows and Linux, keep both dependency checks green, and measure the release CLI footprint against the baseline. Pull and rebuild for manual terminal checks. Use the existing blocking fixture discipline for HTTP tests.
 

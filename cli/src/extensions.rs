@@ -6,8 +6,10 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod install;
+#[cfg(target_os = "macos")]
+mod macho;
 
 const MANIFEST: &str = "extension.toml";
 const INHERIT_ENV: &str = ".inherit-environment";
@@ -20,12 +22,12 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
             0
         }
         [verb] if verb == "list" => {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             return report(list());
 
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             report(Err(
-                "extension listing is supported on Windows and Linux".into(),
+                "extension listing is supported on Windows, Linux and macOS".into(),
             ))
         }
         [verb, source, options @ ..]
@@ -34,12 +36,12 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
                 && !source.as_encoded_bytes().starts_with(b"-")
                 && (options.is_empty() || matches!(options, [flag] if flag == "--inherit-env")) =>
         {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             return report(install::run(Path::new(source), !options.is_empty()));
 
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             report(Err(
-                "extension installation is supported on Windows and Linux".into(),
+                "extension installation is supported on Windows, Linux and macOS".into(),
             ))
         }
         [verb, id, command, tail @ ..] if verb == "run" => {
@@ -60,14 +62,14 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
                 eprintln!("gev: invalid extension ID");
                 return 2;
             };
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             return report(install::remove(id));
 
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             {
                 let _ = id;
                 report(Err(
-                    "extension removal is supported on Windows and Linux".into()
+                    "extension removal is supported on Windows, Linux and macOS".into(),
                 ))
             }
         }
@@ -98,6 +100,14 @@ pub(crate) fn run_alias(alias: &str, tail: &[OsString]) -> Option<i32> {
         }
         Err(e) => return Some(report(Err(format!("cannot read alias '{alias}': {e}")))),
         Ok(_) => {}
+    }
+    #[cfg(target_os = "macos")]
+    match checked_path(&root, "extension-aliases", true)
+        .and_then(|dir| has_exact_name(&dir, &format!("{alias}.toml")))
+    {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => return Some(report(Err(format!("cannot read alias '{alias}': {e}")))),
     }
     let result = (|| {
         let record = checked_path(&root, &alias_path, false).map_err(|e| e.to_string())?;
@@ -135,12 +145,37 @@ pub(crate) fn run_registered(id: &str, command: &str, tail: &[OsString]) -> i32 
     report(result)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn registration_path(registry: &Path, id: &str) -> Result<PathBuf, String> {
     checked_path(registry, id, true).map_err(|e| registration_error(registry, id, e))
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+// APFS can resolve a lowercase path to an entry that the contract excludes.
+// List already gets the exact spelling from its directory enumeration.
+#[cfg(target_os = "macos")]
+fn require_exact_registration(registry: &Path, id: &str) -> Result<(), String> {
+    match has_exact_name(registry, id) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(registration_error(
+            registry,
+            id,
+            io::ErrorKind::NotFound.into(),
+        )),
+        Err(error) => Err(registration_error(registry, id, error)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_exact_name(dir: &Path, name: &str) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn registration_error(registry: &Path, id: &str, error: io::Error) -> String {
     if error.kind() == io::ErrorKind::NotFound {
         let expected = registry.join(id).join("package").join(MANIFEST);
@@ -153,7 +188,7 @@ fn registration_error(registry: &Path, id: &str, error: io::Error) -> String {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn resolve_registry(root: &Path, id: &str) -> Result<PathBuf, String> {
     install::registry_path(root, false).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -166,7 +201,7 @@ fn resolve_registry(root: &Path, id: &str) -> Result<PathBuf, String> {
 
 /// Load and validate the manifest of one registered installation.
 /// Shared by dispatch and `list`, so both report the same package.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn load_manifest(
     registry: &Path,
     id: &str,
@@ -185,7 +220,7 @@ fn load_manifest(
 /// a native executable, every declared resource, and a valid
 /// environment-inheritance approval. Returns the canonical executable
 /// and whether ambient inheritance was approved. Creates nothing.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn launch_check(
     installation: &Path,
     package: &Path,
@@ -227,7 +262,7 @@ fn launch_check(
 
 /// Collapse a diagnostic to one line, so a multi-line cause (a TOML
 /// parse error, say) cannot break the one-line-per-entry list shape.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -240,7 +275,7 @@ fn one_line(text: &str) -> String {
 /// all fails (exit 1, through `report`). An absent registry is an
 /// empty list. Listing never creates a data directory, never spawns
 /// a child, and holds the registry lock only while enumerating.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn list() -> Result<i32, String> {
     let root =
         config_root().ok_or("extensions require an absolute gev configuration directory")?;
@@ -285,10 +320,12 @@ fn list() -> Result<i32, String> {
     Ok(0)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
     let registry = resolve_registry(root, id)?;
     let lock = install::registry_lock(&registry)?;
+    #[cfg(target_os = "macos")]
+    require_exact_registration(&registry, id)?;
     let (installation, package, manifest) = load_manifest(&registry, id)?;
     let prefix = manifest
         .commands
@@ -313,9 +350,9 @@ fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Resul
         .unwrap_or_else(|| status_without_code(&status)))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn dispatch_at(_root: &Path, _id: &str, _command: &str, _tail: &[OsString]) -> Result<i32, String> {
-    Err("extension launch is supported on Windows and Linux".into())
+    Err("extension launch is supported on Windows, Linux and macOS".into())
 }
 
 #[cfg(unix)]
@@ -568,6 +605,7 @@ fn check_native_executable(path: &Path) -> io::Result<()> {
             ));
         }
     }
+    #[cfg(not(target_os = "macos"))]
     let native = if cfg!(windows) {
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
@@ -575,6 +613,8 @@ fn check_native_executable(path: &Path) -> io::Result<()> {
     } else {
         header == *b"\x7fELF"
     };
+    #[cfg(target_os = "macos")]
+    let native = macho::is_executable(&file, header)?;
     if !native {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -605,13 +645,13 @@ fn spawn(
         .spawn()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn spawn(
     executable: &Path,
     args: &[OsString],
     data: &Path,
     inherit: bool,
-) -> io::Result<LinuxChild> {
+) -> io::Result<UnixChild> {
     use std::ffi::{c_char, CString};
     use std::os::unix::ffi::OsStrExt;
 
@@ -662,14 +702,14 @@ fn spawn(
     if error != 0 {
         return Err(io::Error::from_raw_os_error(error));
     }
-    Ok(LinuxChild(pid))
+    Ok(UnixChild(pid))
 }
 
-#[cfg(target_os = "linux")]
-struct LinuxChild(libc::pid_t);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct UnixChild(libc::pid_t);
 
-#[cfg(target_os = "linux")]
-impl LinuxChild {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl UnixChild {
     fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
         let mut status = 0;

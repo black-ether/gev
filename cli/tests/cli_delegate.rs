@@ -50,7 +50,7 @@ fn main() {
             assert_eq!(input, [b'x']);
             std::process::exit(42);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("extension-signal") => {
             unsafe extern "C" { fn raise(sig: i32) -> i32; }
             unsafe { raise(15); }
@@ -133,10 +133,11 @@ impl Layout {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gev-a8c-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let temp = std::env::temp_dir();
+        // Darwin's /var and /tmp aliases would fail the registry's link checks.
+        #[cfg(target_os = "macos")]
+        let temp = temp.canonicalize().unwrap();
+        let root = temp.join(format!("gev-a8c-{tag}-{}-{nanos}", std::process::id()));
         let bin = root.join("bin");
         let path_dir = root.join("on-path");
         let empty_dir = root.join("empty");
@@ -165,12 +166,14 @@ impl Layout {
         let installation = self.home().join(".config/gev/extensions/gev-editor");
         let package = installation.join("package");
         std::fs::create_dir_all(&package).unwrap();
-        std::fs::write(
-            package.join("extension.toml"),
-            include_str!("../../tui/extension.toml"),
-        )
-        .unwrap();
-        let binary = package.join(exe_name("gev-editor"));
+        let manifest = include_str!("../../tui/extension.toml");
+        std::fs::write(package.join("extension.toml"), manifest).unwrap();
+        let table = manifest.parse::<toml::Table>().unwrap();
+        let binary = package.join(
+            table["executables"][env!("GEV_BUILD_TARGET")]
+                .as_str()
+                .unwrap(),
+        );
         std::fs::copy(fake_editor_master(), &binary).unwrap();
         if inherit {
             std::fs::write(installation.join(".inherit-environment"), "inherit\n").unwrap();
@@ -324,7 +327,7 @@ fn canonical(path: &Path) -> String {
 
 // ---- A8j.1: independently compiled executable in a pre-staged registry ----
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod extension_tests {
     use super::*;
 
@@ -599,7 +602,7 @@ mod extension_tests {
         assert_registry_entries(&layout, &[".registry.lock", "example"]);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn extension_install_refuses_linked_directories_and_uses_private_permissions() {
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -979,7 +982,7 @@ mod extension_tests {
             probe_result.is_ok(),
             "the registry was still locked during child wait"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             assert_eq!(
                 during_child.status.code(),
@@ -1224,9 +1227,9 @@ mod extension_tests {
         assert!(stderr(&result).contains("secret=Some(\"ambient-value\")"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_extension_maps_signals_and_rejects_links_and_malformed_executables() {
+    fn unix_extension_maps_signals_and_rejects_links_and_malformed_executables() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let layout = Layout::new("extension-unix");
         let package = stage_extension(&layout, "example");
@@ -1247,11 +1250,136 @@ mod extension_tests {
         std::fs::write(resource, "fixture-data").unwrap();
 
         let executable = package.join("bin/fixture");
-        std::fs::write(&executable, b"\x7fELF\nprintf ran > interpreter-ran\n").unwrap();
+        #[cfg(target_os = "linux")]
+        let malformed = b"\x7fELF\nprintf ran > interpreter-ran\n";
+        #[cfg(target_os = "macos")]
+        let malformed = b"\xcf\xfa\xed\xfe\nprintf ran > interpreter-ran\n";
+        std::fs::write(&executable, malformed).unwrap();
         std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let result = run("probe");
         assert_eq!(result.status.code(), Some(1));
         assert!(!layout.root.join("interpreter-ran").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_extension_preflight_checks_macho_type_and_target_slice() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let layout = Layout::new("extension-macho");
+        let source = layout.root.join("source");
+        write_extension_package(&source, "example");
+        let executable = source.join("bin/fixture");
+        let fixture = layout.root.join("fixture.c");
+        std::fs::write(&fixture, "int main(void) { return 41; }").unwrap();
+        let compile = |options: &[&str]| {
+            std::fs::remove_file(&executable).unwrap();
+            let result = Command::new("clang")
+                .args(options)
+                .arg(&fixture)
+                .arg("-o")
+                .arg(&executable)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", stderr(&result));
+        };
+        let reject = || {
+            let result = install(&layout, &source, false).output().unwrap();
+            assert_eq!(result.status.code(), Some(1), "{}", stderr(&result));
+            assert!(stderr(&result).contains("expected a native executable"));
+            assert_registry_entries(&layout, &[".registry.lock"]);
+        };
+
+        std::fs::write(&executable, "#!/bin/sh\nexit 19\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        reject();
+        compile(&["-dynamiclib"]);
+        reject();
+        let foreign = if cfg!(target_arch = "aarch64") {
+            "x86_64"
+        } else {
+            "arm64"
+        };
+        compile(&["-arch", foreign]);
+        reject();
+        compile(&["-arch", "x86_64", "-arch", "arm64"]);
+        let universal = std::fs::read(&executable).unwrap();
+        std::fs::write(&executable, &universal[..8]).unwrap();
+        reject();
+        std::fs::remove_file(&executable).unwrap();
+        std::fs::write(&executable, universal).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Quarantine a resource to keep launch independent of Gatekeeper policy.
+        let resource = source.join("data/defaults.txt");
+        let attribute = "com.apple.quarantine";
+        let value = "0081;60000000;gev-native-test;";
+        assert!(Command::new("xattr")
+            .args(["-w", attribute, value])
+            .arg(resource)
+            .status()
+            .unwrap()
+            .success());
+        let installed = install(&layout, &source, false).output().unwrap();
+        assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
+        let resource = layout
+            .root
+            .join(".config/gev/extensions/example/package/data/defaults.txt");
+        let copied = Command::new("xattr")
+            .args(["-p", attribute])
+            .arg(resource)
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
+        assert_eq!(String::from_utf8_lossy(&copied.stdout).trim(), value);
+        let output = extension_command(&layout)
+            .args(["ext", "run", "example", "probe"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(41), "{}", stderr(&output));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_case_folded_paths_do_not_register_ids_or_aliases() {
+        let layout = Layout::new("extension-case");
+        let config = layout.root.join(".config/gev");
+        let foreign = config.join("extensions/Example/package");
+        write_extension_package(&foreign, "example");
+        let list = extension_command(&layout)
+            .args(["ext", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+        assert!(list.stdout.is_empty());
+        for args in [
+            &["ext", "run", "example", "probe"][..],
+            &["ext", "remove", "example"][..],
+        ] {
+            let result = extension_command(&layout).args(args).output().unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(stderr(&result).contains("extension 'example' is not installed"));
+        }
+        assert!(foreign.join("extension.toml").is_file());
+
+        stage_extension(&layout, "other");
+        let aliases = config.join("extension-aliases");
+        std::fs::create_dir(&aliases).unwrap();
+        let definition = "id = 'other'\ncommand = 'probe'\n";
+        std::fs::write(aliases.join("Shortcut.toml"), definition).unwrap();
+        let shortcut = || {
+            extension_command(&layout)
+                .args(["shortcut", "--unexpected-option"])
+                .output()
+                .unwrap()
+        };
+        let ignored = shortcut();
+        assert_eq!(ignored.status.code(), Some(2), "{}", stderr(&ignored));
+        std::fs::remove_file(aliases.join("Shortcut.toml")).unwrap();
+        std::fs::write(aliases.join("shortcut.toml"), definition).unwrap();
+        let invoked = shortcut();
+        assert_eq!(invoked.status.code(), Some(0), "{}", stderr(&invoked));
+        assert_eq!(invoked.stdout, b"ran without reading stdin\n");
     }
 }
 

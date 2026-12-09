@@ -62,8 +62,10 @@ target triple to the package-relative native executable for that
 target, and each entry in `commands` is a command name mapped to
 the fixed argv prefix prepended to your arguments. A multi-target
 package ships every listed file; installing and running validate
-the executable for *your* target (a native Windows `.exe` or Linux
-ELF, with execute permission on Linux) and every declared resource.
+the executable for *your* target and every declared resource. Supported
+formats are Windows `.exe`, Linux ELF, and 64-bit macOS Mach-O.
+A universal Mach-O may serve both `aarch64-apple-darwin` and
+`x86_64-apple-darwin`. Linux and macOS executables require execute permission.
 There is no interpreter fallback: a script or a malformed binary is
 rejected, never handed to a shell.
 
@@ -83,6 +85,10 @@ copied — undeclared files in the source directory stay behind, and
 an `.inherit-environment` file shipped inside a package is ignored:
 inheritance can only be granted by you, at install time or by hand
 (see below), never by the package itself.
+
+On macOS, use physical paths for the source and home directory. For
+example, use `/private/tmp` for a package under `/tmp`. Installation
+preserves extended attributes such as quarantine on declared files.
 
 ## List and diagnose
 
@@ -106,7 +112,9 @@ One line per registration, in ID order, on stdout:
   a guarantee of successful execution: listing does not start the
   extension, so it cannot observe spawn failures (a missing shared
   library, for example), and the child can still fail or exit
-  non-zero once running. Listing also does not create the
+  non-zero once running. On macOS the host preflight checks the
+  Mach-O image's slices, and the OS validates the image fully when
+  the extension starts. Listing also does not create the
   extension's data directory.
 
 A damaged registration still appears, with the diagnostic a launch
@@ -241,16 +249,18 @@ To migrate an existing setup:
    `target/release/`.
 2. Assemble the editor package directory for your platform. The
    repository manifest, [`tui/extension.toml`](../../tui/extension.toml),
-   is a **multi-target** manifest: it declares both the Windows
-   (`x86_64-pc-windows-msvc = "gev-editor.exe"`) and Linux
-   (`x86_64-unknown-linux-gnu = "gev-editor"`) executables, and
-   install copies and validates every declared file — so that
-   manifest only installs from a folder containing *both*
-   binaries. If you have just your platform's binary, make a
-   **single-target** copy instead: copy `tui/extension.toml` into
-   the package folder, delete the `[executables]` line for the
-   other platform, and place your binary beside it under the exact
-   name the remaining line declares. On Linux the manifest is:
+   is a **multi-target** manifest: it declares the Windows
+   (`x86_64-pc-windows-msvc = "gev-editor.exe"`), Linux
+   (`x86_64-unknown-linux-gnu = "gev-editor"`) and both macOS
+   (`aarch64-apple-darwin` and `x86_64-apple-darwin`, both named
+   `gev-editor-macos`) executables, and install copies and
+   validates every declared file — so that manifest only installs
+   from a folder containing *every* declared binary. If you have
+   just your platform's binary, make a **single-target** copy
+   instead: copy `tui/extension.toml` into the package folder,
+   delete the `[executables]` lines for the other platforms, and
+   place your binary beside it under the exact name the remaining
+   line declares. On Linux the manifest is:
 
    ```toml
    contract = 1
@@ -267,6 +277,11 @@ To migrate an existing setup:
 
    On Windows, keep the `x86_64-pc-windows-msvc = "gev-editor.exe"`
    line instead and place `gev-editor.exe` beside the manifest.
+   On macOS, keep one of the two `*-apple-darwin` lines (both name
+   the binary `gev-editor-macos`; a universal binary can serve
+   either) and place `gev-editor-macos` beside the manifest. Use
+   physical paths on macOS — for example, assemble under
+   `/private/tmp`, not the `/tmp` symlink.
 3. Register it, granting the ambient environment the editor needs
    for provider variables and proxy settings:
 
