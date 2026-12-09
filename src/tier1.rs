@@ -125,7 +125,7 @@ pub fn language_for(lang: &str) -> Option<Language> {
     // TypeScript uses LANGUAGE_TYPESCRIPT (.ts); `.tsx` is its own
     // language id and uses LANGUAGE_TSX from the same crate, so JSX
     // parses cleanly instead of producing ERROR nodes that tripped
-    // the health check (see ASSUMPTIONS.md #35).
+    // the health check (see docs/archive/early-development/ASSUMPTIONS.md #35).
     let lang_fn = match lang {
         "rust" => tree_sitter_rust::LANGUAGE,
         "python" => tree_sitter_python::LANGUAGE,
@@ -1382,7 +1382,7 @@ fn attach_comment(
     // crate-level) are excluded — they belong to the enclosing
     // module, not the item below. Multi-line attributes (one whose
     // `]` is not on the `#[` line) are not skipped: limitation,
-    // see ASSUMPTIONS.md.
+    // see docs/archive/early-development/ASSUMPTIONS.md.
     //
     // Generalised (Round C): in C/C++ only, qualifier-only /
     // declaration-continuation lines are skipped the same way
@@ -4089,7 +4089,7 @@ mod tests {
         // through tier 2 — needs profile control-flow declarations
         // or tier-2 wrapper support, which is out of Round D scope;
         // it is recorded as a remaining limitation (see
-        // ASSUMPTIONS.md). The tier-1 languages below cover the
+        // docs/archive/early-development/ASSUMPTIONS.md). The tier-1 languages below cover the
         // mechanism.
         // PHP: if/foreach.
         let php = "<?php\nfunction quickSort(array $input): array\n{\n    if ($input === []) {\n        return [];\n    }\n    foreach ($input as $value) {\n        $value <= 1 ? $a[] = $value : $b[] = $value;\n    }\n    return $input;\n}\n";

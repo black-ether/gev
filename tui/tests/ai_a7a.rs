@@ -30,7 +30,7 @@
 //!    name no editor or rendering crate. (The
 //!    closure-level check lands with the crate
 //!    itself, per the corrected R3 form recorded
-//!    in A7A-RECOVERY.md.)
+//!    in docs/archive/checkpoints/A7A-RECOVERY.md.)
 
 use gev::ai::{AiProviders, AuthMethod};
 use gev_ai::aistate::{AddedProvider, AiSlice, BlockedSelection};

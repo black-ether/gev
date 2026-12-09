@@ -797,7 +797,7 @@ impl AiProviders {
     /// The snapshot is the caller's to keep fresh:
     /// the builder reads the slice it is handed and
     /// nothing else (see the A7e freshness finding
-    /// in A7E-RECOVERY.md — a host that holds a
+    /// in docs/archive/checkpoints/A7E-RECOVERY.md — a host that holds a
     /// slice across another process's management
     /// writes holds those writes' blocks neither).
     pub fn merged_with_state(&self, slice: &crate::aistate::AiSlice) -> AiProviders {
@@ -3103,7 +3103,7 @@ pub enum AiEvent {
 /// is dropped for every provider. The standard
 /// `stream_options.include_usage` ask is unrelated
 /// and goes to every provider. See the GROQ-USAGE-FIX
-/// record in A8E-RECOVERY.md.
+/// record in docs/archive/checkpoints/A8E-RECOVERY.md.
 pub fn build_request_body(cfg: &AiConfig, messages: &[ChatMessage]) -> serde_json::Value {
     let msgs: Vec<serde_json::Value> = messages
         .iter()

@@ -32,7 +32,7 @@
 //!
 //! The provider stub (for the Lite test) follows
 //! the standing blocking-socket discipline
-//! (A7B-WINDOWS-FAILURE-RECORD.md), as in
+//! (docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md), as in
 //! cli_ask.rs / cli_setup.rs.
 
 use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
@@ -679,7 +679,7 @@ fn lite_ask_works_with_no_companion_anywhere() {
 // ---- A8g: the clean-home end-to-end sequence --------
 //
 // The whole product surface in one home, in order —
-// the scripted form of A8-MANUAL-VERIFICATION.md:
+// the scripted form of docs/archive/checkpoints/A8-MANUAL-VERIFICATION.md:
 // a clean home refuses; configuration staged
 // through the shared management layer (the layer
 // the editor writes through) answers; the model

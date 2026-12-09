@@ -10,7 +10,7 @@
 //! stub provider.
 //!
 //! The stub follows the standing blocking-socket
-//! discipline (A7B-WINDOWS-FAILURE-RECORD.md): a
+//! discipline (docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md): a
 //! BLOCKING listener and blocking reads, and a
 //! connection that dies before a complete request
 //! is read is COUNTED, never silently swallowed.

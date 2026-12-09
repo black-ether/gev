@@ -5,7 +5,7 @@
 //! fixture shape.
 //!
 //! The stub follows the standing blocking-socket
-//! discipline (A7B-WINDOWS-FAILURE-RECORD.md): a
+//! discipline (docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md): a
 //! BLOCKING listener and blocking reads, exactly
 //! as in the ai_client / ai_session / ai_stored /
 //! ai_host_proof fixtures, and a connection that

@@ -23,7 +23,7 @@ path = "src/lib.rs"
 test-support = []
 
 [dependencies]
-# Pinned exactly (=x.y.z), following the repo's DECISION.md
+# Pinned exactly (=x.y.z), following the repo's docs/archive/early-development/DECISION.md
 # convention. Every pin and feature set below is inherited
 # unchanged from gev's manifest at the A7c extraction: the
 # versions the moved modules were built and verified

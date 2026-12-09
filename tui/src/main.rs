@@ -1,5 +1,5 @@
 //! `gev` — inline, clickable outline viewer for `rrg`
-//! (TUI Step 0 prototype; see `docs/tui/STEP-0-PLAN.md`).
+//! (TUI Step 0 prototype; see `docs/archive/early-development/STEP-0-PLAN.md`).
 //!
 //! Usage:
 //!   gev-editor <file>         open the file's outline in the viewer

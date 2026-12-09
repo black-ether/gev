@@ -90,7 +90,7 @@ const CHAT_REPLY: &str = "Alpha answers from the second host.";
 // never make.
 //
 // Connection discipline (see
-// A7B-WINDOWS-FAILURE-RECORD.md): the listener is
+// docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md): the listener is
 // BLOCKING and accepted streams are read with
 // blocking reads, exactly as in the ai_client /
 // ai_session / ai_stored fixtures. The earlier

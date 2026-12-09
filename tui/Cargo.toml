@@ -29,7 +29,7 @@ path = "src/lib.rs"
 test-support = ["gev-ai/test-support"]
 
 [dependencies]
-# Pinned exactly (=x.y.z), following the repo's DECISION.md convention.
+# Pinned exactly (=x.y.z), following the repo's docs/archive/early-development/DECISION.md convention.
 rrg = { version = "0.1.0", path = ".." }
 # A7c: the AI engine, extracted to the standalone
 # gev-ai package (../ai). gev reaches it through the

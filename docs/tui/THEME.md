@@ -297,7 +297,7 @@ and re-resolves it into the Custom slot when it changes:
   applies. (The badge's wording is the startup one; in
   this live case what is kept is the last good look, not
   the defaults — see the addendum in
-  `docs/tui/STEP-0-PLAN.md`.)
+  `docs/archive/early-development/STEP-0-PLAN.md`.)
 - **Deleting** the file keeps the last good look and
   clears the badge; Custom stays in the cycle.
 - A file **appearing** where none existed at startup

@@ -15,7 +15,7 @@
 //! cannot answer a masked prompt, by design.
 //!
 //! The stub follows the standing blocking-socket
-//! discipline (A7B-WINDOWS-FAILURE-RECORD.md).
+//! discipline (docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md).
 
 use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
 use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};

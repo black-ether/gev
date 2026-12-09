@@ -21,7 +21,7 @@ then generic. All tiers produce the same section tree.
 rust, python, javascript, typescript, tsx, go, c, cpp, css, java,
 csharp, ruby, php, swift, scala, haskell, lua, r, shell (bash),
 zig, dart, elixir, erlang, html — 24 language ids over 23 grammar
-crates, all pinned exactly (versions in `DECISION.md`). Dropped per
+crates, all pinned exactly (versions in `docs/archive/early-development/DECISION.md`). Dropped per
 the 15-minute rule (core never downgraded): clojure, kotlin, perl —
 those now have Tier 2 profiles. Languages with no grammar at all
 (markdown, yaml, toml, json, text, …) always use generic.
@@ -251,7 +251,7 @@ per-profile fixtures for all 19 profiles, tier selection
 Golden snapshots (`tests/snapshots.rs`) compare the binary's
 `-d 3` output on 19 fixtures against committed
 `fixtures/<lang>/expected.txt` files (plain expected files, not
-`insta` — see ASSUMPTIONS.md).
+`insta` — see docs/archive/early-development/ASSUMPTIONS.md).
 
 Fixtures live under `fixtures/` (38 directories): all 24 tier-1
 language ids, the 9 tier-2-only languages (perl, kotlin, clojure,
@@ -271,7 +271,7 @@ Hardware: 1.5-core shared cell, 6 GiB cap, `nproc` reports 4 shared
 CPUs, no GPU — the 20 ms cold-start target is judged on that box,
 with the spread reported, not hidden. See `fuzz/README.md` for the
 fuzz setup (nightly 1.102.0, cargo-fuzz). Final evaluation numbers
-are in `REPORT.md` §5.
+are in `docs/archive/early-development/REPORT.md` §5.
 
 ## Layout
 
@@ -299,8 +299,8 @@ fixtures/     sample files per language (38 dirs: the 24 tier-1
               markdown, yaml, toml, json, text)
 profiles/     tier-2 TOML profiles (19), embedded at build time;
               profiles/README.md documents the format
-DECISION.md   crate choices, versions, grammar strategy
-ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
+docs/archive/early-development/DECISION.md   crate choices, versions, grammar strategy
+docs/archive/early-development/ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
 ```
 
 The viewer lives in `tui/` as its own crate (`gev`), depending on
@@ -323,9 +323,9 @@ the library above; its theme system is documented in
   `Drop` drains a section's children onto a heap stack (the derived
   recursive destructor overflowed a 1 MiB thread on Windows at
   destruction time, after every other stage had completed; fixed
-  2026-12-03, see ASSUMPTIONS.md 124). A 10,000-level file outlines
+  2026-12-03, see docs/archive/early-development/ASSUMPTIONS.md 124). A 10,000-level file outlines
   cleanly through every tier. Heading nesting is bounded by levels
-  1–6 and `wrapper_child` by depth 16 (see ASSUMPTIONS.md 55).
+  1–6 and `wrapper_child` by depth 16 (see docs/archive/early-development/ASSUMPTIONS.md 55).
 - Every non-empty text file produces at least one section. Lines
   longer than 2,000 chars make their paragraph one opaque `minified`
   section (threshold measured on the eval corpus: longest legitimate
@@ -422,6 +422,6 @@ plus a coverage-guided fuzz target (`fuzz/`, cargo-fuzz on nightly).
 P5 evaluated the tool end to end (E1–E7; see `results/` and
 `bench/bench-p5.md`). P6 fixed the one real tier-1 error evaluation
 found (a Rust doc comment orphaned by a `#[derive]` attribute) and
-wrote the final report (`REPORT.md`). Benchmarks live in `bench/`
+wrote the final report (`docs/archive/early-development/REPORT.md`). Benchmarks live in `bench/`
 with results in `results/` (see `bench/bench-p5.md` and
 `results/benchmark.csv`).

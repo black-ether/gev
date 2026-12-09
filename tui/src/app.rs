@@ -263,7 +263,7 @@ pub struct Model {
 /// pause (~250 ms over a 3,000-line file vs the live path's
 /// 125 ms debounce), so their buffers render the at-open
 /// spans for the whole session. This is a deliberate v1
-/// decision, recorded in `docs/tui/STEP-0-PLAN.md`.
+/// decision, recorded in `docs/archive/early-development/STEP-0-PLAN.md`.
 fn make_live(
     lang: &str,
     file_lines: Vec<String>,

@@ -20,12 +20,12 @@ name = "rrg"
 path = "src/lib.rs"
 
 [dependencies]
-# Pinned exactly (=x.y.z) so builds are reproducible; see DECISION.md.
+# Pinned exactly (=x.y.z) so builds are reproducible; see docs/archive/early-development/DECISION.md.
 # Tree-sitter core + one grammar to start (Rust). Grammar/core compatibility
 # was verified by building, not assumed.
 tree-sitter = "=0.27.2"
 tree-sitter-rust = "=0.24.2"
-# P2 grammars, all pinned exactly (see DECISION.md for the drop list).
+# P2 grammars, all pinned exactly (see docs/archive/early-development/DECISION.md for the drop list).
 # tree-sitter-typescript covers both .ts (LANGUAGE_TYPESCRIPT) and
 # .tsx (LANGUAGE_TSX); tree-sitter-bash is the "shell" language.
 tree-sitter-python = "=0.25.0"
@@ -63,7 +63,7 @@ regex = "=1.12.4"
 
 [dev-dependencies]
 # P4: property-based tests (tests/property.rs). Pinned exactly like
-# every other dependency; see DECISION.md.
+# every other dependency; see docs/archive/early-development/DECISION.md.
 proptest = "=1.12.0"
 
 [profile.release]

@@ -98,7 +98,7 @@
 //! SUBPROCESS (sibling-first discovery, one
 //! `--json` invocation, hash-verified against
 //! the snapshot — the contract is written down
-//! in A8F-RECOVERY.md before the code); gev
+//! in docs/archive/checkpoints/A8F-RECOVERY.md before the code); gev
 //! never links rrg. Without rrg the turn degrades
 //! to the plain document, announced on stderr.
 //!
@@ -3324,12 +3324,13 @@ impl HostDocument for EmptyDoc {
 // the same function rrg reports in its JSON
 // outline — never mtime+length. Structure for a
 // source file comes from the rrg SUBPROCESS under
-// the contract written in A8F-RECOVERY.md (C1–C8):
+// the contract written in docs/archive/checkpoints/A8F-RECOVERY.md (C1–C8):
 // one `rrg --json -d 32 <path>` invocation whose
-// reported hash must equal the snapshot's before
-// its sections are trusted; one re-read + retry on
-// a mismatch, then a named refusal. After that
-// check the original path is never read again —
+// reported hash and total lines must equal the
+// snapshot's before its sections are trusted; a
+// mismatch is the malformed class and degrades to
+// the plain document (no retry, no refusal).
+// After that check the original path is never read again —
 // every NEED fetch (lines, section, find) is
 // served from the snapshot in-process, so a file
 // changing on disk mid-turn cannot leak into the
@@ -6548,7 +6549,7 @@ auth = \"none\"
     // a local stub provider under the standing
     // BLOCKING-socket discipline (blocking listener,
     // blocking reads, dropped connections counted —
-    // A7B-WINDOWS-FAILURE-RECORD.md). No real TTY,
+    // docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md). No real TTY,
     // no real network, no mocking framework.
 
     use std::collections::VecDeque;

@@ -47,7 +47,7 @@
 //!   same-name adds aimed at *different* homes
 //!   could both pass validation and land a
 //!   cross-home duplicate. The A6f-3 assessment
-//!   (recorded in `A6F3-RECOVERY.md`) adopted a
+//!   (recorded in `docs/archive/checkpoints/A6F3-RECOVERY.md`) adopted a
 //!   single advisory lock that closes it: every
 //!   public operation in this module acquires
 //!   the management lock — a dedicated target in

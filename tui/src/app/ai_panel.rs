@@ -2834,7 +2834,7 @@ impl Model {
     /// credential: it never opens the key prompt.
     ///
     /// Two residual windows are accepted and named
-    /// (A8D-RECOVERY): a change landing between this
+    /// (docs/archive/checkpoints/A8D-RECOVERY.md): a change landing between this
     /// check and the request reaching the wire, and
     /// a change landing mid-turn (NEED rounds reuse
     /// the turn-start-verified config; the next turn

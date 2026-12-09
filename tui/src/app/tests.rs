@@ -13578,7 +13578,7 @@ fn a8i_file_without_a_final_newline_stays_without_one() {
 // A8i.1 offer fix: real model reply shapes. Jojo's
 // first live use (2026-12-09) got no offer on
 // either target kind — the diagnosis (in
-// A8I1-RECOVERY.md) is that the only defect was
+// docs/archive/checkpoints/A8I1-RECOVERY.md) is that the only defect was
 // extraction's whitespace-only-outside rule: the
 // protocol note goes out for both target kinds,
 // field-delivered reasoning never reaches the
