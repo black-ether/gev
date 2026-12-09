@@ -345,6 +345,11 @@ mod extension_tests {
 
     fn stage_extension(layout: &Layout, id: &str) -> PathBuf {
         let package = layout.root.join(format!(".config/gev/extensions/{id}/package"));
+        write_extension_package(&package, id);
+        package
+    }
+
+    fn write_extension_package(package: &Path, id: &str) {
         std::fs::create_dir_all(package.join("bin")).unwrap();
         std::fs::create_dir_all(package.join("data")).unwrap();
         std::fs::copy(
@@ -354,7 +359,282 @@ mod extension_tests {
         .unwrap();
         std::fs::write(package.join("data/defaults.txt"), "fixture-data").unwrap();
         std::fs::write(package.join("extension.toml"), extension_manifest(id)).unwrap();
-        package
+    }
+
+    fn install(layout: &Layout, source: &Path, inherit: bool) -> Command {
+        let mut command = extension_command(layout);
+        command.args(["ext", "install"]).arg(source);
+        if inherit {
+            command.arg("--inherit-env");
+        }
+        command
+    }
+
+    fn assert_registry_entries(layout: &Layout, expected: &[&str]) {
+        let registry = layout.root.join(".config/gev/extensions");
+        let mut entries: Vec<_> = std::fs::read_dir(registry)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, expected);
+    }
+
+    #[test]
+    fn extension_install_copies_declared_files_and_requires_an_explicit_grant() {
+        let layout = Layout::new("extension-install");
+        let relative = Path::new("source with spaces");
+        let source = layout.root.join(relative);
+        write_extension_package(&source, "example");
+        std::fs::write(source.join(".inherit-environment"), "inherit\n").unwrap();
+        std::fs::write(source.join("undeclared.txt"), "do not copy").unwrap();
+        let record = layout.record_path("must-not-run-during-install.txt");
+        let result = install(&layout, relative, false)
+            .env("FAKE_EDITOR_RECORD", &record)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert!(result.stdout.is_empty());
+        assert!(!record.exists());
+        assert_registry_entries(&layout, &[".registry.lock", "example"]);
+        let installed = layout.root.join(".config/gev/extensions/example");
+        assert!(!installed.join(".inherit-environment").exists());
+        assert!(!installed.join("package/.inherit-environment").exists());
+        assert!(!installed.join("package/undeclared.txt").exists());
+        assert!(!layout.root.join(".config/gev/extension-data").exists());
+        assert_eq!(
+            std::fs::read(installed.join("package/data/defaults.txt")).unwrap(),
+            b"fixture-data"
+        );
+
+        std::fs::write(source.join("data/defaults.txt"), "changed").unwrap();
+        let result = install(&layout, relative, true).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("already installed"));
+        assert!(!installed.join(".inherit-environment").exists());
+        assert_eq!(
+            std::fs::read(installed.join("package/data/defaults.txt")).unwrap(),
+            b"fixture-data"
+        );
+        let restricted = extension_command(&layout)
+            .args(["ext", "run", "example", "read"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            restricted.status.code(),
+            Some(if cfg!(windows) { 513 } else { 37 }),
+            "{}",
+            stderr(&restricted)
+        );
+        assert!(stderr(&restricted).contains("secret=None"));
+
+        std::fs::write(
+            source.join("extension.toml"),
+            extension_manifest("approved"),
+        )
+        .unwrap();
+        let result = install(&layout, relative, true).output().unwrap();
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        let approved = layout.root.join(".config/gev/extensions/approved");
+        assert_eq!(
+            std::fs::read(approved.join(".inherit-environment")).unwrap(),
+            b"inherit\n"
+        );
+        assert!(!approved.join("package/.inherit-environment").exists());
+        let inherited = extension_command(&layout)
+            .args(["ext", "run", "approved", "read"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            inherited.status.code(),
+            Some(if cfg!(windows) { 513 } else { 37 }),
+            "{}",
+            stderr(&inherited)
+        );
+        assert!(stderr(&inherited).contains("secret=Some(\"ambient-value\")"));
+    }
+
+    #[test]
+    fn extension_install_rejects_bad_paths_files_and_targets_without_registering() {
+        let layout = Layout::new("extension-install-invalid");
+        let source = layout.root.join("source");
+        write_extension_package(&source, "example");
+        let path = source.join("extension.toml");
+        let manifest = extension_manifest("example");
+        for (bad, diagnostic) in [
+            (
+                manifest.replace("contract = 1", "contract = 7"),
+                "unsupported contract",
+            ),
+            (
+                manifest.replace("'example'", "'nul'"),
+                "invalid manifest ID",
+            ),
+            (
+                manifest.replace("data/defaults.txt", "../outside"),
+                "invalid package path",
+            ),
+            (
+                manifest.replace(env!("GEV_BUILD_TARGET"), "other-target"),
+                "does not support target",
+            ),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let result = install(&layout, &source, false).output().unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(stderr(&result).contains(diagnostic), "{}", stderr(&result));
+            assert!(!layout.root.join(".config/gev/extensions").exists());
+        }
+        std::fs::write(&path, &manifest).unwrap();
+        let resource = source.join("data/defaults.txt");
+        std::fs::remove_file(&resource).unwrap();
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("data/defaults.txt"));
+        assert_registry_entries(&layout, &[".registry.lock"]);
+
+        let outside = layout.root.join("outside.txt");
+        std::fs::write(&outside, "outside package").unwrap();
+        std::fs::hard_link(&outside, &resource).unwrap();
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("hard-linked file"));
+        assert_registry_entries(&layout, &[".registry.lock"]);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside package");
+
+        std::fs::remove_file(&resource).unwrap();
+        std::fs::write(&resource, "fixture-data").unwrap();
+        let multi_target =
+            manifest.replace("[commands]", "foreign-target = 'bin/foreign'\n\n[commands]");
+        std::fs::write(&path, multi_target).unwrap();
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("bin/foreign"));
+        assert_registry_entries(&layout, &[".registry.lock"]);
+        std::fs::write(&path, manifest).unwrap();
+        let executable = source.join("bin").join(exe_name("fixture"));
+        std::fs::write(&executable, "not a native executable").unwrap();
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("executable is invalid"));
+        assert_registry_entries(&layout, &[".registry.lock"]);
+    }
+
+    #[test]
+    fn extension_install_serializes_competing_publishers() {
+        use std::process::Stdio;
+        let layout = Layout::new("extension-install-race");
+        let source = layout.root.join("source");
+        write_extension_package(&source, "example");
+        let start = |inherit| {
+            install(&layout, &source, inherit)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let restricted = start(false);
+        let approved = start(true);
+        let restricted = restricted.wait_with_output().unwrap();
+        let approved = approved.wait_with_output().unwrap();
+        assert_ne!(restricted.status.success(), approved.status.success());
+        let loser = if restricted.status.success() {
+            &approved
+        } else {
+            &restricted
+        };
+        assert!(
+            stderr(loser).contains("already installed"),
+            "{}",
+            stderr(loser)
+        );
+        assert_registry_entries(&layout, &[".registry.lock", "example"]);
+        let registered = layout.root.join(".config/gev/extensions/example");
+        assert_eq!(
+            registered.join(".inherit-environment").is_file(),
+            approved.status.success()
+        );
+        assert_eq!(
+            std::fs::read(registered.join("package/data/defaults.txt")).unwrap(),
+            b"fixture-data"
+        );
+    }
+
+    #[test]
+    fn extension_install_refuses_a_held_registry_lock() {
+        let layout = Layout::new("extension-install-lock");
+        let source = layout.root.join("source");
+        write_extension_package(&source, "example");
+        let registry = layout.root.join(".config/gev/extensions");
+        std::fs::create_dir_all(&registry).unwrap();
+        let sidecar = registry.join(".registry.lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&sidecar)
+            .unwrap();
+        lock.lock().unwrap();
+        let blocked = install(&layout, &source, false).output().unwrap();
+        assert_eq!(blocked.status.code(), Some(1));
+        assert!(
+            stderr(&blocked).contains("another gev process"),
+            "{}",
+            stderr(&blocked)
+        );
+        assert_registry_entries(&layout, &[".registry.lock"]);
+        drop(lock);
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert_registry_entries(&layout, &[".registry.lock", "example"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extension_install_refuses_linked_directories_and_uses_private_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let layout = Layout::new("extension-install-links");
+        let source = layout.root.join("source");
+        write_extension_package(&source, "example");
+        let data = source.join("data");
+        let outside = layout.root.join("outside");
+        std::fs::rename(&data, &outside).unwrap();
+        symlink(&outside, &data).unwrap();
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("data/defaults.txt"));
+        assert_registry_entries(&layout, &[".registry.lock"]);
+        std::fs::remove_file(&data).unwrap();
+        std::fs::rename(&outside, &data).unwrap();
+
+        let registry = layout.root.join(".config/gev/extensions");
+        std::fs::remove_file(registry.join(".registry.lock")).unwrap();
+        let outside_lock = layout.root.join("outside.lock");
+        std::fs::write(&outside_lock, "unchanged").unwrap();
+        symlink(&outside_lock, registry.join(".registry.lock")).unwrap();
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("extension registry lock"));
+        assert_eq!(std::fs::read(&outside_lock).unwrap(), b"unchanged");
+        std::fs::remove_file(registry.join(".registry.lock")).unwrap();
+        let result = install(&layout, &source, false).output().unwrap();
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert_eq!(
+            std::fs::metadata(registry.join("example"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(
+            std::fs::metadata(registry.join("example/package/bin/fixture"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o100
+                != 0
+        );
     }
 
     fn write_alias(layout: &Layout, name: &str, body: &str) {

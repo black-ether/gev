@@ -454,6 +454,15 @@ pub fn acquire_lock_guard(
         .truncate(false)
         .open(lock_path_for(path))
         .map_err(PersistError::LockUnavailable)?;
+    acquire_open_lock_guard(lock_file, deadline)
+}
+
+/// Take the same bounded advisory lock on a sidecar already opened and
+/// validated by a caller with its own path and file-type checks.
+pub fn acquire_open_lock_guard(
+    lock_file: File,
+    deadline: Duration,
+) -> Result<LockGuard, PersistError<std::convert::Infallible>> {
     acquire_lock(&lock_file, deadline)?;
     Ok(LockGuard { _file: lock_file })
 }

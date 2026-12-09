@@ -7,6 +7,10 @@ are the way they are, but they are not implementation instructions;
 where an archived record and the current code disagree, the code and
 the active docs (`docs/ARCHITECTURE.md`, `docs/ENGINEERING.md`) win.
 
+Before starting work, read `docs/CURRENT.md` and the active specification
+it names. Update `CURRENT.md` in each coherent implementation commit,
+replacing obsolete status. Use Git history for earlier checkpoints.
+
 ## What this project is
 
 Three executables from four standalone Cargo packages (no workspace):

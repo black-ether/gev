@@ -65,7 +65,9 @@ libc = "=0.2.191"
 # enabled. Non-Windows builds never see it;
 # Linux detection is std-only /proc, and macOS
 # takes the env layer alone for now.
-windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory"] }
+# The installer uses existing Win32 security and filesystem APIs to create
+# private staging directories and publish without replacement.
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # Test builds only: the same gev-ai dependency with

@@ -6,15 +6,32 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(windows, target_os = "linux"))]
+mod install;
+
 const MANIFEST: &str = "extension.toml";
 const INHERIT_ENV: &str = ".inherit-environment";
-const HELP: &str = "Usage: gev ext run <id> <command> [<arg> ...]\n";
+const HELP: &str = "Usage: gev ext run <id> <command> [<arg> ...]\n       gev ext install <directory> [--inherit-env]\n";
 
 pub(crate) fn run(args: &[OsString]) -> i32 {
     match args {
         [help] if help == "-h" || help == "--help" => {
             print!("{HELP}");
             0
+        }
+        [verb, source, options @ ..]
+            if verb == "install"
+                && !source.is_empty()
+                && !source.as_encoded_bytes().starts_with(b"-")
+                && (options.is_empty() || matches!(options, [flag] if flag == "--inherit-env")) =>
+        {
+            #[cfg(any(windows, target_os = "linux"))]
+            return report(install::run(Path::new(source), !options.is_empty()));
+
+            #[cfg(not(any(windows, target_os = "linux")))]
+            report(Err(
+                "extension installation is supported on Windows and Linux".into(),
+            ))
         }
         [verb, id, command, tail @ ..] if verb == "run" => {
             let target = id
@@ -171,6 +188,7 @@ fn status_without_code(_status: &std::process::ExitStatus) -> i32 {
 }
 
 struct Manifest {
+    id: String,
     executables: BTreeMap<String, String>,
     commands: BTreeMap<String, Vec<String>>,
     resources: Vec<String>,
@@ -178,13 +196,21 @@ struct Manifest {
 
 impl Manifest {
     fn read(path: &Path, id: &str) -> Result<Self, String> {
-        let mut table = read_table(path)?;
+        let manifest = Self::parse(read_table(path)?)?;
+        if manifest.id != id {
+            return Err("manifest ID does not match its installation directory".into());
+        }
+        Ok(manifest)
+    }
+
+    fn parse(mut table: toml::Table) -> Result<Self, String> {
         let contract: i64 = take(&mut table, "contract")?;
         if contract != 1 {
             return Err(format!("unsupported contract version {contract}"));
         }
-        if take::<String>(&mut table, "id")? != id {
-            return Err("manifest ID does not match its installation directory".into());
+        let id: String = take(&mut table, "id")?;
+        if !valid_id(&id) {
+            return Err("invalid manifest ID".into());
         }
         let version: String = take(&mut table, "version")?;
         if version.is_empty()
@@ -224,6 +250,7 @@ impl Manifest {
         }
         validate_package_paths(&executables, &resources)?;
         Ok(Self {
+            id,
             executables,
             commands,
             resources,
@@ -314,18 +341,23 @@ fn validate_package_paths(
 
 fn checked_metadata(path: &Path, directory: bool) -> io::Result<Metadata> {
     let meta = fs::symlink_metadata(path)?;
+    check_file_type(path, &meta, directory)?;
+    Ok(meta)
+}
+
+fn check_file_type(path: &Path, meta: &Metadata, directory: bool) -> io::Result<()> {
     let expected_type = if directory {
         meta.is_dir()
     } else {
         meta.is_file()
     };
-    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !expected_type {
+    if meta.file_type().is_symlink() || is_reparse_point(meta) || !expected_type {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsafe or unexpected file type at {}", path.display()),
         ));
     }
-    Ok(meta)
+    Ok(())
 }
 
 #[cfg(windows)]
