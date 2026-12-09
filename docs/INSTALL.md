@@ -151,6 +151,15 @@ this manifest are gev-managed. Anything else — a `cargo install`
 copy, a manually placed binary — is externally managed and will
 never be touched by the updater.
 
+## Preview an update
+
+Run `gev --update` for stable or `gev-dev --update` for development.
+The preview checks GitHub for a newer release in the installed
+channel, verifies and stages the bundle, then discards the stage.
+It reports the verified version and leaves the running installation
+in place. The preview uses the lock file `.gev-update.lock` beside
+`gev-install.toml` to serialize update attempts.
+
 ## Smoke tests
 
 `scripts/install/smoke-test.sh` and `scripts/install/smoke-test.ps1`

@@ -59,6 +59,11 @@ jobs:
           set -euo pipefail
           python scripts/release/verify.py release-out --tag="$RELEASE_TAG" \
             --snapshot-channel "$SNAPSHOT_CHANNEL"
+      - name: Verify updater staging with the stable bundle and a local release fixture
+        if: github.event_name == 'workflow_dispatch' && inputs.channel == 'stable'
+        env:
+          GEV_TEST_RELEASE_DIR: ${{ github.workspace }}/release-out
+        run: cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::tests::release_artifact -- --ignored --exact
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.target }}

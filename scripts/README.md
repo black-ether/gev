@@ -30,6 +30,11 @@
   `gh run download <run-id> -n gev-release-set` to retrieve it.
   The manual workflow can also verify the stable layout with
   `-f channel=stable`.
+- The stable artifact run serves its native archive and `SHA256SUMS`
+  from a local HTTP fixture to the updater's staging test. To reuse
+  an extracted stable artifact locally, set `GEV_TEST_RELEASE_DIR` to
+  its absolute directory and run
+  `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::tests::release_artifact -- --ignored --exact`.
 
 ## Verification scripts
 

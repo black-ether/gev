@@ -129,6 +129,8 @@
 //! 2 usage error, 130 interrupted.
 
 mod extensions;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod update;
 
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
@@ -160,6 +162,7 @@ USAGE:
     gev ext                    extensions (see gev ext --help)
     gev --help                 this help
     gev --version              print the version
+    gev --update               check and verify an available release
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 ";
@@ -209,6 +212,19 @@ fn run_invocation(
         Some("--version") if args.len() == 1 => {
             println!("gev {VERSION}");
             return 0;
+        }
+        Some("--update") => {
+            if args.len() != 1 {
+                eprintln!("Usage: gev --update");
+                return 2;
+            }
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            return update::run();
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            {
+                eprintln!("gev: no update packages for this platform");
+                return 1;
+            }
         }
         Some(command @ ("open" | "new")) => {
             return extensions::run_registered("gev-editor", command, &args[1..]);
@@ -6324,6 +6340,7 @@ auth = \"none\"
         assert!(HELP.contains("gev --model <id>"), "model flag is listed since A8f: {HELP}");
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
+        assert!(HELP.contains("gev --update"), "the update preview is listed: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
         assert!(
             HELP.contains("gev ext"),
@@ -6337,7 +6354,7 @@ auth = \"none\"
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
-            HELP.lines().count() <= 19,
+            HELP.lines().count() <= 20,
             "the help stays a conventional usage block: {HELP}"
         );
     }

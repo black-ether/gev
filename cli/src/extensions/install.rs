@@ -120,12 +120,18 @@ pub(super) fn registry_path(root: &Path, create: bool) -> io::Result<PathBuf> {
 /// All registry operations lock this stable sidecar. Leave the file in place
 /// when releasing the guard so a waiter and a new opener lock the same inode.
 pub(super) fn registry_lock(registry: &Path) -> Result<LockGuard, String> {
-    let path = registry.join(REGISTRY_LOCK);
-    let file = platform::open_lock(&path)
-        .and_then(|file| validate_open_file(file, &path))
-        .map_err(|e| format!("extension registry lock: {e}"))?;
-    acquire_open_lock_guard(file, Duration::from_secs(2))
+    sidecar_lock(&registry.join(REGISTRY_LOCK), Duration::from_secs(2))
         .map_err(|e| format!("extension registry lock: {e}"))
+}
+
+pub(crate) fn sidecar_lock(path: &Path, timeout: Duration) -> io::Result<LockGuard> {
+    let file = validate_open_file(platform::open_lock(path)?, path)?;
+    acquire_open_lock_guard(file, timeout).map_err(io::Error::other)
+}
+
+/// Open a caller-selected, validated relative name without following links.
+pub(crate) fn open_managed_file(root: &Path, name: &str) -> io::Result<File> {
+    platform::Source::open(root.to_owned())?.file(name)
 }
 
 fn ensure_registry_dir(path: &Path) -> io::Result<()> {
@@ -176,20 +182,20 @@ fn copy_new(source: &platform::Source, package: &Path, relative: &str) -> io::Re
     output.sync_all()
 }
 
-struct Staging(Option<PathBuf>);
+pub(crate) struct Staging(Option<PathBuf>);
 
 impl Staging {
-    fn new(registry: &Path, operation: &str) -> io::Result<Self> {
+    pub(crate) fn new(root: &Path, operation: &str) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = registry.join(format!(".{operation}-{}-{nonce}", std::process::id()));
+        let path = root.join(format!(".{operation}-{}-{nonce}", std::process::id()));
         platform::private_dir(&path)?;
         Ok(Self(Some(path)))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.0.as_deref().expect("stage is still private")
     }
 

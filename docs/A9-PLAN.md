@@ -287,8 +287,61 @@ changing the installation. Updater-side parsing, validation,
 transactions and recovery are part of A9.2.
 
 ### A9.2 — `gev --update` (safe self-update, gev-managed installs only)
-Behaviour, all explicit and user-invoked (no background checks, no
-automatic updates):
+
+#### A9.2a — discovery and verified staging
+
+`gev --update` is an explicit preview in this slice. It verifies
+`gev-install.toml` beside the running executable, including its
+version, target, inventory, and channel configuration root. The
+configuration root is bound to the recorded channel under the
+physical home directory. The preview acquires the install's
+`.gev-update.lock` and creates a private scratch directory under
+the install directory to establish writability before contacting
+GitHub. It holds the lock through staging and cleanup.
+
+A separate public GitHub Releases client uses system-configured
+HTTP proxies and HTTPS. It takes no provider inputs and sends no
+provider authentication. It selects the greatest supported SemVer
+in the recorded channel across the paginated published release
+list. Stable tags are `vX.Y.Z`, and dev tags are `vX.Y.Z-dev.N`.
+A candidate must be strictly newer than the running version.
+Downloads use the repository's canonical release asset URLs and
+allow only HTTPS redirects to GitHub's release-asset hosts.
+
+The preview requires the exact native bundle and `SHA256SUMS`,
+checks the advertised sizes and SHA-256, and only then extracts
+into the private directory. It accepts schema-defined relative
+regular files and the generated Rust license files, rejects
+duplicates, special file types and incompatible executables, and
+compares `release.toml` and the editor manifest to the selected
+version and target. It discards the stage on exit. It neither
+invokes the bundled installer nor touches existing executables,
+the managed marker, or the channel registry.
+
+Rust archive readers are platform-specific: Windows uses
+dependency-free `rawzip`; Linux and macOS use `tar` with default
+features disabled. They parse entries while the CLI controls the
+paths and permissions written. The pinned HTTPS, DEFLATE,
+SHA-256 and SemVer crates were already in the CLI lockfile.
+
+#### A9.2b — installation, rollback and recovery
+
+Begin after A9.2a acceptance. Hold the installation sidecar lock
+from discovery through apply and acquire the existing registry
+lock second, before changing the selected channel's official
+editor registration. The A9.2a stage belongs to the lock-holding
+invocation. An apply path must revalidate if it cannot prove
+that the checked stage is still the one it will install.
+
+Choose a recovery entry that can run with the normal executable
+missing before introducing the first destructive operation.
+Exercise interruption and recovery at every executable move,
+registry replacement, journal transition, and managed-marker
+publication boundary, including replacement of a running
+Windows executable. Preserve third-party extensions and all
+configuration, credentials, and extension data.
+
+The full update behaviour remains explicit and user-invoked:
 
 1. **Eligibility is by explicit marker, never by path guessing.**
    The installer (and the updater itself) writes an install

@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod install;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) use install::{open_managed_file, sidecar_lock, Staging};
 #[cfg(target_os = "macos")]
 mod macho;
 
 const MANIFEST: &str = "extension.toml";
+pub(crate) const EXTENSION_CONTRACT: i64 = 1;
 const INHERIT_ENV: &str = ".inherit-environment";
 const HELP: &str = "Usage: gev ext list\n       gev ext install <directory> [--inherit-env]\n       gev ext run <id> <command> [<arg> ...]\n       gev ext remove <id>\n";
 
@@ -366,13 +369,13 @@ fn status_without_code(_status: &std::process::ExitStatus) -> i32 {
     1
 }
 
-struct Manifest {
-    contract: i64,
-    id: String,
-    version: String,
-    executables: BTreeMap<String, String>,
-    commands: BTreeMap<String, Vec<String>>,
-    resources: Vec<String>,
+pub(crate) struct Manifest {
+    pub(crate) contract: i64,
+    pub(crate) id: String,
+    pub(crate) version: String,
+    pub(crate) executables: BTreeMap<String, String>,
+    pub(crate) commands: BTreeMap<String, Vec<String>>,
+    pub(crate) resources: Vec<String>,
 }
 
 impl Manifest {
@@ -384,9 +387,9 @@ impl Manifest {
         Ok(manifest)
     }
 
-    fn parse(mut table: toml::Table) -> Result<Self, String> {
+    pub(crate) fn parse(mut table: toml::Table) -> Result<Self, String> {
         let contract: i64 = take(&mut table, "contract")?;
-        if contract != 1 {
+        if contract != EXTENSION_CONTRACT {
             return Err(format!("unsupported contract version {contract}"));
         }
         let id: String = take(&mut table, "id")?;
@@ -481,7 +484,7 @@ fn windows_device(component: &str) -> bool {
         )
 }
 
-fn valid_component(component: &str) -> bool {
+pub(crate) fn valid_component(component: &str) -> bool {
     component
         .as_bytes()
         .first()
@@ -522,7 +525,7 @@ fn validate_package_paths(
     Ok(())
 }
 
-fn checked_metadata(path: &Path, directory: bool) -> io::Result<Metadata> {
+pub(crate) fn checked_metadata(path: &Path, directory: bool) -> io::Result<Metadata> {
     let meta = fs::symlink_metadata(path)?;
     check_file_type(path, &meta, directory)?;
     Ok(meta)
@@ -591,7 +594,7 @@ fn data_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
     data.canonicalize()
 }
 
-fn check_native_executable(path: &Path) -> io::Result<()> {
+pub(crate) fn check_native_executable(path: &Path) -> io::Result<()> {
     let mut file = File::open(path)?;
     let mut header = [0; 4];
     file.read_exact(&mut header)?;

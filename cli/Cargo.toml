@@ -42,11 +42,18 @@ serde_json = "=1.0.154"
 # Extension manifests use the TOML parser and Serde already linked by gev-ai.
 toml = "=1.2.3"
 serde = "=1.0.229"
+# Release HTTPS, SHA-256, version precedence, and DEFLATE reuse existing
+# locked crates. Archive readers are platform-specific and only parse entries.
+ureq = { version = "=3.1.4", features = ["rustls", "json"] }
+ring = "=0.17.14"
+semver = "=1.0.28"
+flate2 = "=1.1.11"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Spawn by absolute path without execvp's interpreter fallback.
 # Already in the Linux and macOS dependency closures.
 libc = "=0.2.191"
+tar = { version = "=0.4.46", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Windows-only (A8h follow-up): the parent-process
@@ -68,6 +75,7 @@ libc = "=0.2.191"
 # The installer uses existing Win32 security and filesystem APIs to create
 # private staging directories and publish without replacement.
 windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+rawzip = "=0.5.3"
 
 [dev-dependencies]
 # Test builds only: the same gev-ai dependency with
