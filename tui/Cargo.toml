@@ -2,20 +2,40 @@
 name = "gev"
 version = "0.1.0"
 edition = "2021"
-description = "Inline, clickable outline viewer for rrg (TUI Step 0 prototype)"
+description = "Inline terminal viewer and section editor for rrg code outlines — Glance, Edit, View"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/black-ether/rrg"
+keywords = ["tui", "terminal", "editor", "outline", "viewer"]
+categories = ["command-line-utilities", "text-editors"]
 
 [[bin]]
-name = "gev"
+name = "gev-editor"
 path = "src/main.rs"
 
 [lib]
 name = "gev"
 path = "src/lib.rs"
 
+[features]
+# Test support (A6e-E4 follow-up): compiles
+# gevcard's doc-hidden test-support module so
+# integration tests can stage fixture
+# directories under controlled descriptors.
+# Non-default — a release build never enables
+# it; the dev-dependency self-reference below
+# turns it on for test builds only. Since A7c
+# gevcard lives in gev-ai, so this feature now
+# forwards to gev-ai's own `test-support`.
+test-support = ["gev-ai/test-support"]
+
 [dependencies]
-# Pinned exactly (=x.y.z), following the repo's DECISION.md convention.
-rrg = { path = ".." }
+# Pinned exactly (=x.y.z), following the repo's docs/archive/early-development/DECISION.md convention.
+rrg = { version = "0.1.0", path = ".." }
+# A7c: the AI engine, extracted to the standalone
+# gev-ai package (../ai). gev reaches it through the
+# `pub use gev_ai as ai_engine;` re-export shim in
+# src/lib.rs at this checkpoint.
+gev-ai = { version = "0.1.0", path = "../ai" }
 ratatui = { version = "=0.30.2", features = ["crossterm_0_29"] }
 crossterm = "=0.29.0"
 # Display-width measurement for the view-mode clip marker:
@@ -26,6 +46,45 @@ unicode-width = "=0.2.3"
 # crate pins them (see ../Cargo.toml).
 serde = { version = "=1.0.229", features = ["derive"] }
 toml = "=1.2.3"
+# AI feature (Phase 1, see docs/tui/AI.md): the HTTP
+# client for the OpenAI-compatible chat-completions call.
+# ureq is the smallest sane HTTPS route (blocking, no
+# async runtime — requests run on a worker thread); the
+# rustls feature keeps the TLS stack in Rust (ring
+# provider). Stage 0 measured the cost before this was
+# committed: +20 crates in the tree (207 → 227 unique)
+# and +2,990,800 bytes on the release binary
+# (44,895,400 → 47,886,200, ~+2.9 MB) — inside the
+# ~3 MB budget the trial set.
+# serde_json builds the request bodies and parses the
+# SSE chunks; it is pinned to the same version the `rrg`
+# crate pins.
+ureq = { version = "=3.1.4", features = ["rustls", "json"] }
+serde_json = "=1.0.154"
+# gevcard keyring backend (A6e-E2): native OS credential
+# storage — Windows Credential Manager, macOS Keychain,
+# Linux Secret Service — behind the engine's
+# CredentialStore contract. keyring 4.2.0 is the D1
+# record's provisional candidate (Hana's standalone
+# measurement: ~3.072 MiB marginal Linux footprint,
+# accepted subject to this checkpoint's integrated
+# measurement). keyring-core is the same release's core
+# library, linked directly because the mock store the
+# shared contract suite runs against and the store API
+# the backend builds entries through live there — the
+# keyring facade's own docs direct applications that
+# need store control to keyring-core, and its `v1`
+# facade cannot run the mock (its one-time global store
+# initialization owns the process default store).
+# Integrated measurement (this machine, release build,
+# E2): the dependency tree grows 227 → 328 unique
+# crates; the gev binary grows 48,408,536 →
+# 49,076,272 bytes as committed (+667,736) and to
+# 49,112,480 (+703,944, ~0.67 MiB) with the backend
+# forcibly linker-retained — the honest compiled-in
+# marginal cost, well inside the accepted figure.
+keyring = "=4.2.0"
+keyring-core = "=1.1.0"
 # Fallback highlighting for the languages with no tree-sitter
 # grammar (PowerShell / Julia / HCL): syntect, trimmed — no
 # bundled syntaxes, no bundled themes (the grammars are
@@ -65,6 +124,23 @@ tree-sitter-swift = "=0.7.4"
 tree-sitter-typescript = "=0.23.2"
 tree-sitter-zig = "=1.1.2"
 
+[target.'cfg(windows)'.dependencies]
+# gevcard file backend (A6e-E1 follow-up): Windows ACL
+# enforcement/verification for credential files — the
+# protected DACL is applied at temp creation
+# (CreateFileW + SECURITY_ATTRIBUTES) and verified on
+# reads (Get/SetNamedSecurityInfoW). The std library
+# exposes no ACL API, so this is the one sanctioned
+# platform dependency; Jojo approved it after the E1
+# report named the requirement. The version is the
+# one the existing tree already carries transitively
+# (errno / mio / rustix / stacker / winapi-util), so
+# no new package enters the lockfile — only gev's
+# edge to it, target-gated to Windows: non-Windows
+# builds never compile it. Features are the minimum
+# the ACL code uses.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [build-dependencies]
 # build.rs compiles the vendored grammars into a syntect dump
 # (OUT_DIR/fallback-syntaxes.bin) so startup loads a binary
@@ -72,3 +148,12 @@ tree-sitter-zig = "=1.1.2"
 # switch as the runtime line above: `regex-onig` here must
 # match it.
 syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "yaml-load", "dump-create", "regex-onig"] }
+
+[dev-dependencies]
+# Self-reference (the standard pattern, not a
+# new crate): test builds compile the lib with
+# the `test-support` feature on, so the
+# integration tests can reach gevcard's
+# doc-hidden fixture surface. Dev-only — it
+# enters no default or release build.
+gev = { path = ".", features = ["test-support"] }

@@ -112,13 +112,16 @@ impl BorderStyle {
 
 /// The footer hints' ids, the names a `[ui.hint_labels]`
 /// table renames labels by. View mode shows `fold`,
-/// `edit`, `save`, `compact`, `theme`, `quit`; edit mode
-/// shows `save`, `discard`, `copy`, `cut` (`save` is the
-/// same hint in both). The footer builds its badges from
-/// these ids (see `app`); an id not in this list is not a
-/// hint, and a `hint_labels` entry naming one is ignored.
-pub const HINT_IDS: [&str; 9] = [
-    "fold", "edit", "save", "compact", "theme", "quit", "discard", "copy", "cut",
+/// `edit`, `save`, `compact`, `comments`, `theme`,
+/// `find`, `ask`, `quit`; edit mode shows `save`,
+/// `undo`, `discard`, `copy`, `cut` (`save` is the same
+/// hint in both). The footer builds its badges from
+/// these ids (see `app`); an id not in this list is not
+/// a hint, and a `hint_labels` entry naming one is
+/// ignored.
+pub const HINT_IDS: [&str; 13] = [
+    "fold", "edit", "save", "compact", "comments", "theme", "find", "ask", "quit", "discard",
+    "copy", "cut", "undo",
 ];
 
 /// The resolved `[ui]` chrome settings.
@@ -151,6 +154,28 @@ pub struct UiTheme {
     /// still shows). No pairs = every hint keeps its
     /// built-in label.
     pub hint_labels: Vec<(String, String)>,
+    /// Style for a find match's cells (see `crate::find`),
+    /// patched over the cell's own style — the same
+    /// composition as `hint_key`. The built-in default is
+    /// black on yellow, the conventional find highlight,
+    /// legible on every preset's background.
+    pub search_match: Style,
+    /// Style for the CURRENT find match's cells: the
+    /// stronger partner of `search_match` (black on
+    /// orange by default), so the match the viewer last
+    /// jumped to stands out from the rest.
+    pub search_current: Style,
+    /// Style for the AI panel's thinking text (the
+    /// model's reasoning, under its `▸ thinking`
+    /// header): the same wholesale-entry rule as the
+    /// find styles. The built-in default is a readable
+    /// mid gray (`#9a9a9a`) with italic — deliberately
+    /// NOT the deepest dim (the first cut painted it
+    /// dark gray with the DIM modifier and it was too
+    /// dark to read on a real terminal). It stays
+    /// distinct from answer text, which is unstyled,
+    /// by colour and italic both.
+    pub thinking: Style,
 }
 
 impl UiTheme {
@@ -177,6 +202,15 @@ impl Default for UiTheme {
             hint_key: Style::default(),
             hint_label: Style::default(),
             hint_labels: Vec::new(),
+            search_match: Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow),
+            search_current: Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(0xff, 0xa5, 0x00)),
+            thinking: Style::default()
+                .fg(Color::Rgb(0x9a, 0x9a, 0x9a))
+                .add_modifier(Modifier::ITALIC),
         }
     }
 }
@@ -604,37 +638,27 @@ impl ThemeSet {
     }
 }
 
-/// The user's home directory, resolved from an environment
-/// lookup (a parameter, so the tests can drive the whole
-/// chain without touching the real environment). The first
-/// variable that is set and non-empty wins: `HOME`, then
-/// `USERPROFILE`, then `HOMEDRIVE` + `HOMEPATH` combined.
-/// The fallbacks exist for Windows, which does not define
-/// `HOME` as an environment variable; on Unix the extra
-/// variables are simply never set, so the chain still ends
-/// at `HOME` there.
+/// The user's home directory under a given environment
+/// lookup. The chain itself lives engine-side
+/// (`gev_ai::paths`, A6c-3 / D-A6c-3); this
+/// wrapper — like the other `*_with` wrappers below —
+/// delegates, so every existing call site and the A2
+/// characterization pins resolve exactly as before.
+/// Production resolves whole file paths through the
+/// wrappers below; the home-only step is driven
+/// directly by the pins, so it is test-facing.
+#[cfg(test)]
 fn home_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let var = |name: &str| get(name).filter(|v| !v.is_empty());
-    if let Some(home) = var("HOME") {
-        return Some(PathBuf::from(home));
-    }
-    if let Some(profile) = var("USERPROFILE") {
-        return Some(PathBuf::from(profile));
-    }
-    if let (Some(drive), Some(path)) = (var("HOMEDRIVE"), var("HOMEPATH")) {
-        let mut joined = drive;
-        joined.push(&path);
-        return Some(PathBuf::from(joined));
-    }
-    None
+    gev_ai::paths::home_dir_with(get)
 }
 
 /// The theme file's path under a given environment lookup:
 /// `<home>/.config/gev/theme.toml`, or `None` when no home
 /// directory resolves (then there is nowhere to look, and
-/// the defaults apply).
+/// the defaults apply). Delegates to
+/// `gev_ai::paths`.
 fn theme_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    home_dir_with(get).map(|home| home.join(".config").join("gev").join("theme.toml"))
+    gev_ai::paths::theme_path_with(get)
 }
 
 /// The theme file's path: `<home>/.config/gev/theme.toml`
@@ -651,8 +675,9 @@ pub fn theme_path() -> Option<PathBuf> {
 /// The persisted viewer-state file's path under a given
 /// environment lookup: `<home>/.config/gev/state.toml` —
 /// beside the theme file, under the same home resolution.
+/// Delegates to `gev_ai::paths`.
 fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    home_dir_with(get).map(|home| home.join(".config").join("gev").join("state.toml"))
+    gev_ai::paths::state_path_with(get)
 }
 
 /// The persisted viewer-state file's path (see
@@ -662,6 +687,24 @@ fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// rules).
 pub fn state_path() -> Option<PathBuf> {
     state_path_with(&|name| std::env::var_os(name))
+}
+
+/// The path of a named file in gev's config directory
+/// (`<home>/.config/gev/<name>`) under a given
+/// environment lookup — the shared resolution the AI
+/// config (`crate::ai`) uses for `ai.toml`, so every
+/// config file follows the same home chain. Delegates
+/// to `gev_ai::paths`.
+fn config_file_path_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Option<PathBuf> {
+    gev_ai::paths::config_file_path_with(get, name)
+}
+
+/// `config_file_path_with` under the real environment.
+pub fn config_file_path(name: &str) -> Option<PathBuf> {
+    config_file_path_with(&|n| std::env::var_os(n), name)
 }
 
 /// Load the theme from its default location. A missing
@@ -707,22 +750,22 @@ fn load_startup(path: &Path) -> LoadedTheme {
 /// Write the template theme file (and its directory) at
 /// `path`. Best-effort by construction: every step's
 /// failure is swallowed, because a theme file must never
-/// block or crash startup. `create_new` guarantees an
-/// existing file is never overwritten, even if one
-/// appears concurrently — creation happens only into
-/// absence.
+/// block or crash startup. Creation goes through the
+/// persistence mechanism's `create_new_file` primitive
+/// (A6c-3): an existing file is never overwritten, even
+/// if one appears concurrently — creation happens only
+/// into absence — and a write that fails partway
+/// removes the partial file, so a later start retries
+/// the creation instead of treating a truncated
+/// template as the user's file (A6c-1's hardening,
+/// observable from this adoption; the hand-rolled
+/// `create_new` sequence it replaces left the partial
+/// in place).
 fn create_template_file(path: &Path) {
-    use std::io::Write as _;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        let _ = file.write_all(TEMPLATE.as_bytes());
-    }
+    let _ = gev_ai::persist::create_new_file(path, TEMPLATE.as_bytes());
 }
 
 /// The template written when no theme file exists: the
@@ -765,6 +808,9 @@ accent = "light-blue"
 background = "default"
 chrome_background = "default"
 footer_hints = true
+search_match = { color = "black", background = "yellow" }
+search_current = { color = "black", background = "#ffa500" }
+thinking = { color = "#9a9a9a", italic = true }
 # hint_key = { color = "black", bold = true }
 # hint_label = "black"
 # [ui.hint_labels]
@@ -799,6 +845,22 @@ footer_hints = true
 #     "default" for the terminal's own background
 #   footer_hints = true | false — show the hint badges
 #     in the footer row
+#   search_match, search_current = styles for the find
+#     feature's matches: an ordinary match, and the
+#     current one (the match the viewer last jumped
+#     to). Each takes the same forms as a [highlight]
+#     entry — a colour on its own, or a { color, bold,
+#     italic, background } table — and is painted over
+#     the matched cells' own style, overriding only
+#     the fields it sets. Examples:
+#       search_match = { color = "black", background = "yellow" }
+#       search_current = { color = "black", background = "#ffa500" }
+#   thinking = a style for the AI panel's thinking
+#     text (the model's reasoning): the same entry
+#     forms, painted over the panel's plain text. The
+#     default is a readable mid gray with italic —
+#     restyle it like any other entry:
+#       thinking = { color = "#9a9a9a", italic = true }
 #   hint_key, hint_label = a style for the two segments
 #     of every footer hint badge: the key segment
 #     (e.g. "Ctrl+S") and the label segment (e.g.
@@ -814,9 +876,10 @@ footer_hints = true
 #     label text, one entry per hint:
 #       [ui.hint_labels]
 #       quit = "exit"
-#     Hint ids: fold, edit, save, compact, theme, quit
-#     (view mode); save, discard, copy, cut (edit
-#     mode). An empty string ("") hides that hint's
+#     Hint ids: fold, edit, save, compact, comments,
+#     theme, find, quit (view mode); save, discard,
+#     copy, cut (edit mode). An empty string ("")
+#     hides that hint's
 #     label — the key still shows. The keys themselves
 #     always name the real bindings; only the label
 #     text changes.
@@ -959,6 +1022,29 @@ fn parse_ui(table: &toml::value::Table) -> UiTheme {
             "hint_label" => {
                 if let Some(style) = parse_entry(value) {
                     ui.hint_label = style;
+                }
+            }
+            // The find styles take the same entry grammar;
+            // unlike the badge segments they REPLACE the
+            // default wholesale (there is no "no override"
+            // state — a search always renders somehow), so
+            // a parsed entry becomes the style, and a
+            // malformed one keeps the built-in default.
+            "search_match" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.search_match = style;
+                }
+            }
+            "search_current" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.search_current = style;
+                }
+            }
+            // The AI thinking style takes the same entry
+            // grammar and the same wholesale rule.
+            "thinking" => {
+                if let Some(style) = parse_entry(value) {
+                    ui.thinking = style;
                 }
             }
             // The label renames: a table of hint id ->
@@ -1590,6 +1676,87 @@ mod tests {
     }
 
     #[test]
+    fn config_file_path_resolves_ai_toml_beside_theme_and_state() {
+        // A2 characterization: the AI config's path is
+        // the same home chain and the same directory as
+        // theme.toml / state.toml — only the file name
+        // differs. This composition is what
+        // `crate::ai::ai_path` resolves, pinned here on
+        // every branch of the chain, Windows shapes
+        // included (through the fake environment — the
+        // chain logic, not a live Windows machine).
+        let env = fake_env(&[("HOME", "/home/jo")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("/home/jo/.config/gev/ai.toml"))
+        );
+        // Windows branch: no HOME, USERPROFILE set.
+        let env = fake_env(&[("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/ai.toml"))
+        );
+        // Windows last resort: HOMEDRIVE + HOMEPATH.
+        let env = fake_env(&[("HOMEDRIVE", "C:"), ("HOMEPATH", "\\Users\\ncode")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/ai.toml"))
+        );
+        // An empty HOME falls through to USERPROFILE.
+        let env = fake_env(&[("HOME", ""), ("USERPROFILE", "C:\\Users\\ncode")]);
+        assert_eq!(
+            config_file_path_with(&env, "ai.toml"),
+            Some(PathBuf::from("C:\\Users\\ncode/.config/gev/ai.toml"))
+        );
+        // Nothing resolves: no path (the AI config then
+        // loads as the built-in defaults).
+        let env = fake_env(&[]);
+        assert_eq!(config_file_path_with(&env, "ai.toml"), None);
+    }
+
+    #[test]
+    fn engine_paths_agree_with_the_theme_wrappers_across_the_matrix() {
+        // A6c-3 consolidation pin: the chain lives
+        // engine-side now (`ai_engine::paths`) and
+        // the theme wrappers above delegate to it.
+        // The A2 pins pin the values; this pins
+        // that the two surfaces cannot drift apart,
+        // across the same fake-environment matrix —
+        // including the future gevcard.toml, which
+        // will resolve through the same chain.
+        let matrix: Vec<Vec<(&str, &str)>> = vec![
+            vec![("HOME", "/home/jo")],
+            vec![("HOME", "/home/jo"), ("USERPROFILE", "C:\\Users\\ncode")],
+            vec![("USERPROFILE", "C:\\Users\\ncode")],
+            vec![("HOME", ""), ("USERPROFILE", "C:\\Users\\ncode")],
+            vec![("HOMEDRIVE", "C:"), ("HOMEPATH", "\\Users\\ncode")],
+            vec![("HOMEDRIVE", "C:")],
+            vec![],
+        ];
+        for pairs in &matrix {
+            let env = fake_env(pairs);
+            assert_eq!(
+                home_dir_with(&env),
+                gev_ai::paths::home_dir_with(&env)
+            );
+            assert_eq!(
+                theme_path_with(&env),
+                gev_ai::paths::theme_path_with(&env)
+            );
+            assert_eq!(
+                state_path_with(&env),
+                gev_ai::paths::state_path_with(&env)
+            );
+            for name in ["ai.toml", "gevcard.toml"] {
+                assert_eq!(
+                    config_file_path_with(&env, name),
+                    gev_ai::paths::config_file_path_with(&env, name)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn preset_from_name_round_trips_every_preset() {
         for preset in PresetId::ORDER {
             assert_eq!(PresetId::from_name(preset.name()), Some(preset));
@@ -1922,6 +2089,69 @@ mod tests {
             ]
         );
         assert_eq!(set.active_theme(), Theme::built_in());
+    }
+
+    #[test]
+    fn ui_search_styles_default_parse_and_fall_back() {
+        // The built-in defaults: black on yellow for a
+        // match, black on orange for the current one.
+        let ui = UiTheme::default();
+        assert_eq!(
+            ui.search_match,
+            Style::default().fg(Color::Black).bg(Color::Yellow)
+        );
+        assert_eq!(
+            ui.search_current,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Rgb(0xff, 0xa5, 0x00))
+        );
+        // Both entry forms parse (a bare colour, a table);
+        // a malformed sibling keeps its default.
+        let loaded = load(
+            "[ui]\nsearch_match = \"red\"\nsearch_current = { color = \"white\", background = \"blue\", bold = true }\n",
+        );
+        let ui = loaded.theme.ui();
+        assert_eq!(ui.search_match, Style::default().fg(Color::Red));
+        assert_eq!(
+            ui.search_current,
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        );
+        let loaded = load("[ui]\nsearch_match = \"not-a-colour\"\n");
+        assert_eq!(
+            loaded.theme.ui().search_match,
+            Style::default().fg(Color::Black).bg(Color::Yellow)
+        );
+        // `find` is a renameable hint id now.
+        let loaded = load("[ui.hint_labels]\nfind = \"search\"\n");
+        assert_eq!(loaded.theme.ui().hint_label_text("find"), Some("search"));
+    }
+
+    #[test]
+    fn thinking_style_default_is_a_readable_mid_gray() {
+        // The shipped default: #9a9a9a + italic — NOT
+        // the dark-gray + DIM painting that proved too
+        // dark to read (Jojo's hands-on report).
+        let ui = UiTheme::default();
+        assert_eq!(
+            ui.thinking,
+            Style::default()
+                .fg(Color::Rgb(0x9a, 0x9a, 0x9a))
+                .add_modifier(Modifier::ITALIC)
+        );
+        assert!(!ui.thinking.add_modifier.contains(Modifier::DIM));
+        // The entry parses like the find styles (both
+        // forms; a malformed one keeps the default).
+        let loaded = load("[ui]\nthinking = \"gray\"\n");
+        assert_eq!(
+            loaded.theme.ui().thinking,
+            Style::default().fg(Color::Gray)
+        );
+        let loaded = load("[ui]\nthinking = \"not-a-colour\"\n");
+        assert_eq!(loaded.theme.ui().thinking, UiTheme::default().thinking);
     }
 
     #[test]

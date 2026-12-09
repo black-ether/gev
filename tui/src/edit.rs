@@ -53,6 +53,16 @@
 //! the text a range covers, joining covered lines with
 //! each line's own ending, and `cut_selection` returns
 //! that payload while deleting the range as one mutation.
+//!
+//! The undo checkpoint (2026-12-08, pre-A8i) adds a real
+//! undo/redo history: every text mutation records the
+//! buffer state before it (snapshot-based; typing and
+//! deletion runs coalesce, a paste is one grouped unit),
+//! and the history is anchored to the buffer's on-disk
+//! content so undo/redo can tell when a step crosses the
+//! save boundary — the session layer (`app::edit_session`)
+//! persists a crossing step through the same hash-guarded
+//! save path as Ctrl+S. See the undo section below.
 
 use std::time::{Duration, Instant};
 
@@ -79,7 +89,53 @@ pub enum Pending {
 }
 
 /// The status line shown while editing.
-pub const EDIT_HINT: &str = "EDIT — Ctrl+S save · Esc exit";
+pub const EDIT_HINT: &str = "EDIT — Ctrl+S save · Ctrl+Z undo · Esc exit";
+
+/// The deepest the undo and redo stacks grow, in units.
+/// A snapshot is one section's line set (plus cursor and
+/// anchor): even a 2,000-line section at ~50 bytes a line
+/// is ~100 KB, so the worst case is ~10 MB and a typical
+/// section (a few hundred lines) keeps the whole history
+/// near 1 MB. Depth is not a correctness concern, only a
+/// memory bound.
+pub const UNDO_DEPTH: usize = 100;
+
+/// One undoable buffer state: the full line set plus the
+/// cursor and the selection anchor, captured BEFORE a
+/// mutation unit applies. Restoring one reproduces the
+/// buffer exactly — text, per-line endings (Policy B
+/// rides in the `BufLine`s), cursor and selection.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    lines: Vec<BufLine>,
+    cursor_line: usize,
+    cursor_col: usize,
+    anchor: Option<(usize, usize)>,
+}
+
+/// The kind of a text mutation, for undo coalescing:
+/// consecutive mutations of one run kind, with the
+/// cursor exactly where the previous one left it and no
+/// selection in play, merge into a single undo unit —
+/// a typing burst is one undo, not one per keystroke.
+/// `Other` (split, selection delete, word delete, cut)
+/// never coalesces and breaks any run around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoKind {
+    Insert,
+    Backspace,
+    DeleteForward,
+    Other,
+}
+
+impl UndoKind {
+    fn is_run(self) -> bool {
+        matches!(
+            self,
+            UndoKind::Insert | UndoKind::Backspace | UndoKind::DeleteForward
+        )
+    }
+}
 
 /// The edit-mode state for one section.
 #[derive(Debug, Clone)]
@@ -130,6 +186,46 @@ pub struct EditState {
     /// cursor always share one segmentation.
     layout_gutter: usize,
     layout_term: usize,
+    /// Undo history, oldest first: one snapshot per undo
+    /// unit, each captured before its unit's first
+    /// mutation. Survives Ctrl+S via `absorb_history`
+    /// (save-and-stay replaces this state wholesale).
+    undo: Vec<Snapshot>,
+    /// Redo history, oldest first: the states `undo`
+    /// stepped back from, in the order `redo` replays
+    /// them (the top is the next state to re-apply).
+    redo: Vec<Snapshot>,
+    /// The buffer's content as of entry / the last
+    /// successful save — the on-disk content of this
+    /// buffer's range, in buffer coordinates. `dirty`
+    /// after an undo/redo is recomputed against this, and
+    /// a step whose restore moves the buffer AWAY from
+    /// this content while it started equal to it is a
+    /// save-boundary crossing (see `undo`) — but only
+    /// when `on_disk_saved` says this content was put
+    /// there by a save, not merely read at entry.
+    on_disk: Vec<BufLine>,
+    /// Whether `on_disk` was established by a save in
+    /// this session (set by `absorb_history` on the fresh
+    /// post-save buffer) rather than by opening the file.
+    /// Undoing a save is a guarded write; stepping away
+    /// from the as-opened content is just editing, and
+    /// must never write on its own.
+    on_disk_saved: bool,
+    /// Coalescing state: the kind of the last recorded
+    /// mutation and where its cursor landed. A run-kind
+    /// mutation starting exactly there merges into the
+    /// same unit; anything else (a different kind, a
+    /// moved cursor, a selection, an undo/redo, a save)
+    /// starts a fresh unit.
+    undo_kind: Option<UndoKind>,
+    undo_cursor: (usize, usize),
+    /// Paste grouping: while a group is open, every
+    /// mutation records against the single snapshot taken
+    /// at the group's first mutation, so one paste is one
+    /// undo unit however many chars and splits it holds.
+    group_open: bool,
+    group_recorded: bool,
 }
 
 impl EditState {
@@ -149,6 +245,8 @@ impl EditState {
             path,
             start_line,
             orig_range,
+            on_disk: lines.clone(),
+            on_disk_saved: false,
             lines,
             cursor_line,
             cursor_col,
@@ -161,6 +259,12 @@ impl EditState {
             above_ending,
             layout_gutter: 0,
             layout_term: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_kind: None,
+            undo_cursor: (cursor_line, cursor_col),
+            group_open: false,
+            group_recorded: false,
         }
     }
 
@@ -171,6 +275,166 @@ impl EditState {
     pub fn set_layout(&mut self, gutter: usize, term_cols: usize) {
         self.layout_gutter = gutter;
         self.layout_term = term_cols;
+    }
+
+    // ----- Undo / redo (the undo checkpoint) -----
+
+    /// Capture the buffer's full undoable state.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            lines: self.lines.clone(),
+            cursor_line: self.cursor_line,
+            cursor_col: self.cursor_col,
+            anchor: self.anchor,
+        }
+    }
+
+    /// Restore a captured state — lines, cursor and
+    /// anchor. Dirty/version bookkeeping is the caller's:
+    /// a mutation makes its own bump, and `undo`/`redo`
+    /// recompute dirty against `on_disk`.
+    fn restore(&mut self, snap: Snapshot) {
+        self.lines = snap.lines;
+        self.cursor_line = snap.cursor_line;
+        self.cursor_col = snap.cursor_col;
+        self.anchor = snap.anchor;
+    }
+
+    fn push_bounded(stack: &mut Vec<Snapshot>, snap: Snapshot) {
+        stack.push(snap);
+        if stack.len() > UNDO_DEPTH {
+            stack.remove(0);
+        }
+    }
+
+    /// Record the pre-mutation state for a mutation of
+    /// `kind`, called BEFORE the mutation applies, and
+    /// only when the mutation is certain to change text
+    /// (a no-op keystroke records nothing). Applies the
+    /// coalescing rules on `UndoKind`: a run-kind
+    /// mutation that starts exactly where the previous
+    /// one sealed, with no selection in play, joins that
+    /// unit instead of pushing a new snapshot. Any real
+    /// mutation clears the redo stack — the future it
+    /// described no longer follows from this present.
+    fn record(&mut self, kind: UndoKind) {
+        if self.group_open {
+            if !self.group_recorded {
+                let snap = self.snapshot();
+                Self::push_bounded(&mut self.undo, snap);
+                self.group_recorded = true;
+            }
+            self.redo.clear();
+            self.undo_kind = None;
+            return;
+        }
+        let coalesce = self.undo_kind == Some(kind)
+            && kind.is_run()
+            && self.anchor.is_none()
+            && self.cursor_pos() == self.undo_cursor;
+        if !coalesce {
+            let snap = self.snapshot();
+            Self::push_bounded(&mut self.undo, snap);
+        }
+        self.redo.clear();
+        self.undo_kind = Some(kind);
+    }
+
+    /// Seal a recorded mutation: remember where the
+    /// cursor landed, so the next run-kind mutation can
+    /// tell whether it continues this unit.
+    fn seal_undo(&mut self) {
+        self.undo_cursor = self.cursor_pos();
+    }
+
+    /// Open a mutation group: every mutation until
+    /// `end_undo_group` records as ONE undo unit (the
+    /// snapshot taken at the group's first mutation).
+    /// Used by bracketed paste, whose text arrives as
+    /// many insert/split calls but is one user gesture.
+    pub fn begin_undo_group(&mut self) {
+        self.group_open = true;
+        self.group_recorded = false;
+        self.undo_kind = None;
+    }
+
+    /// Close a mutation group (see `begin_undo_group`).
+    pub fn end_undo_group(&mut self) {
+        self.group_open = false;
+        self.group_recorded = false;
+        self.undo_kind = None;
+        self.undo_cursor = self.cursor_pos();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Undo one unit. `None` when there is nothing to
+    /// undo. Otherwise restores the unit's pre-state,
+    /// recomputes `dirty` against the on-disk content,
+    /// and returns whether the step CROSSED the save
+    /// boundary: the buffer started equal to the disk,
+    /// the disk content was put there by a save in this
+    /// session (`on_disk_saved`), and the restore now
+    /// differs from it — the disk no longer holds what
+    /// the buffer shows, and the session layer persists
+    /// a crossing step through the hash-guarded save
+    /// path (an undo of a save is itself a guarded
+    /// write). Stepping away from the as-opened content
+    /// is NOT a crossing: nothing was saved, so there is
+    /// nothing to un-save. A non-crossing step touches
+    /// only the buffer.
+    pub fn undo(&mut self) -> Option<bool> {
+        let snap = self.undo.pop()?;
+        let was_clean = self.lines == self.on_disk;
+        let current = self.snapshot();
+        Self::push_bounded(&mut self.redo, current);
+        self.restore(snap);
+        self.dirty = self.lines != self.on_disk;
+        self.version += 1;
+        self.undo_kind = None;
+        Some(was_clean && self.dirty && self.on_disk_saved)
+    }
+
+    /// Redo one unit: the mirror of `undo`, including
+    /// the save-boundary crossing report (re-applying a
+    /// saved state the disk no longer holds is a guarded
+    /// write too).
+    pub fn redo(&mut self) -> Option<bool> {
+        let snap = self.redo.pop()?;
+        let was_clean = self.lines == self.on_disk;
+        let current = self.snapshot();
+        Self::push_bounded(&mut self.undo, current);
+        self.restore(snap);
+        self.dirty = self.lines != self.on_disk;
+        self.version += 1;
+        self.undo_kind = None;
+        Some(was_clean && self.dirty && self.on_disk_saved)
+    }
+
+    /// Adopt the undo history of the buffer this state
+    /// replaces. Save-and-stay builds a FRESH `EditState`
+    /// over the saved section's new range; without this
+    /// transfer the history would die at every Ctrl+S,
+    /// and post-save undo — the point of the checkpoint —
+    /// with it. The fresh state's `on_disk` is its own
+    /// entry content (the bytes just written), set in
+    /// `new`; only the two stacks move. Coalescing resets:
+    /// a typing run never merges across a save.
+    pub fn absorb_history(&mut self, old: &mut EditState) {
+        self.undo = std::mem::take(&mut old.undo);
+        self.redo = std::mem::take(&mut old.redo);
+        self.undo_kind = None;
+        // This state's entry content is the bytes the
+        // save just wrote: the disk state is now a saved
+        // state, and undo steps away from it cross the
+        // save boundary.
+        self.on_disk_saved = true;
     }
 
     /// The buffer's line count at entry (its original
@@ -380,10 +644,12 @@ impl EditState {
         let Some((start, end)) = self.selection_range() else {
             return false;
         };
+        self.record(UndoKind::Other);
         self.anchor = None;
         self.delete_range(start, end);
         self.dirty = true;
         self.version += 1;
+        self.seal_undo();
         true
     }
 
@@ -434,6 +700,77 @@ impl EditState {
         Some(text)
     }
 
+    /// Replace buffer lines `start_idx..=end_idx`
+    /// (buffer coordinates) with `texts`, one `BufLine`
+    /// per text — the bulk splice an AI draft lands
+    /// through (A8i): the proposal takes the place of the
+    /// selected lines inside the section's buffer, and
+    /// from there the ordinary machinery (review, Ctrl+S,
+    /// Esc, undo) owns it. The whole replace is ONE undo
+    /// unit (`UndoKind::Other`): Ctrl+Z in the draft
+    /// restores the pre-draft buffer, and after a save
+    /// the absorbed history carries the unit across the
+    /// save boundary like any other edit.
+    ///
+    /// Endings (Policy B, as pinned by the A8i plan):
+    /// each inserted line takes the ending a line created
+    /// at that point would take (`new_ending_at`'s rule —
+    /// the file's dominant ending, else the ending of the
+    /// line above, else LF) — EXCEPT the last inserted
+    /// line, which inherits the last replaced line's
+    /// ending exactly: that ending is the boundary
+    /// between the range and what follows it (or, at the
+    /// file's end, the final-newline state itself), so it
+    /// is preserved, never re-derived. A `None` there
+    /// stays `None`: a file without a trailing newline
+    /// keeps not having one, byte-exactly.
+    ///
+    /// The cursor lands on the first replaced line, any
+    /// in-buffer selection clears, and dirty/version move
+    /// as for any single mutation. An empty `texts` or an
+    /// out-of-range span is a no-op (the host checks the
+    /// shape before calling; the engine stays total).
+    pub fn replace_lines(&mut self, start_idx: usize, end_idx: usize, texts: &[String]) {
+        if texts.is_empty() || start_idx > end_idx || end_idx >= self.lines.len() {
+            return;
+        }
+        self.record(UndoKind::Other);
+        self.anchor = None;
+        let last_ending = self.lines[end_idx].ending;
+        // The ending context above the range: the buffer
+        // line above it, else the file line above the
+        // buffer (`above_ending`), as in `new_ending_at`.
+        let mut above: Option<Ending> = if start_idx > 0 {
+            Some(self.lines[start_idx - 1].ending)
+        } else {
+            self.above_ending
+        };
+        let mut fresh: Vec<BufLine> = Vec::with_capacity(texts.len());
+        for (i, text) in texts.iter().enumerate() {
+            let ending = if i + 1 == texts.len() {
+                last_ending
+            } else if let Some(dominant) = self.dominant {
+                dominant
+            } else {
+                match above {
+                    Some(e) if e.is_real() => e,
+                    _ => Ending::Lf,
+                }
+            };
+            above = Some(ending);
+            fresh.push(BufLine {
+                text: text.clone(),
+                ending,
+            });
+        }
+        self.lines.splice(start_idx..=end_idx, fresh);
+        self.cursor_line = start_idx;
+        self.cursor_col = 0;
+        self.dirty = true;
+        self.version += 1;
+        self.seal_undo();
+    }
+
     /// Consume the active selection ahead of a text
     /// mutation (typing, Enter): the range is deleted and
     /// the anchor cleared, WITHOUT dirty/version
@@ -470,6 +807,7 @@ impl EditState {
     }
 
     pub fn insert_char(&mut self, c: char) {
+        self.record(UndoKind::Insert);
         // Typing replaces the selection, if any.
         self.consume_selection();
         let line = &mut self.lines[self.cursor_line];
@@ -483,6 +821,7 @@ impl EditState {
         self.cursor_col += 1;
         self.dirty = true;
         self.version += 1;
+        self.seal_undo();
     }
 
     /// Enter inside the buffer: split the cursor line at the
@@ -491,6 +830,7 @@ impl EditState {
     /// `new_ending()`; the tail part gets `None` if E was
     /// `None`, otherwise `new_ending()`.
     pub fn split(&mut self) {
+        self.record(UndoKind::Other);
         // Enter replaces the selection, if any, then splits.
         self.consume_selection();
         let at = self.cursor_line;
@@ -522,6 +862,7 @@ impl EditState {
         self.cursor_col = 0;
         self.dirty = true;
         self.version += 1;
+        self.seal_undo();
     }
 
     pub fn backspace(&mut self) {
@@ -530,6 +871,12 @@ impl EditState {
         if self.delete_selection() {
             return;
         }
+        // At the buffer start nothing can change: no
+        // mutation, and no undo record either.
+        if self.cursor_col == 0 && self.cursor_line == 0 {
+            return;
+        }
+        self.record(UndoKind::Backspace);
         if self.cursor_col > 0 {
             let line = &mut self.lines[self.cursor_line];
             let byte = line
@@ -554,6 +901,7 @@ impl EditState {
             self.dirty = true;
             self.version += 1;
         }
+        self.seal_undo();
     }
 
     pub fn delete_forward(&mut self) {
@@ -562,6 +910,14 @@ impl EditState {
         if self.delete_selection() {
             return;
         }
+        // At the buffer end nothing can change: no
+        // mutation, and no undo record either.
+        if self.cursor_col >= self.char_len(self.cursor_line)
+            && self.cursor_line + 1 >= self.lines.len()
+        {
+            return;
+        }
+        self.record(UndoKind::DeleteForward);
         if self.cursor_col < self.char_len(self.cursor_line) {
             let line = &mut self.lines[self.cursor_line];
             let byte = line
@@ -583,6 +939,7 @@ impl EditState {
             self.dirty = true;
             self.version += 1;
         }
+        self.seal_undo();
     }
 
     /// ←: with an active selection, collapse it to its
@@ -918,9 +1275,11 @@ impl EditState {
         if target == self.cursor_pos() {
             return;
         }
+        self.record(UndoKind::Other);
         self.delete_range(target, self.cursor_pos());
         self.dirty = true;
         self.version += 1;
+        self.seal_undo();
     }
 
     /// Shift+Home / Shift+End: extend the selection to
@@ -1045,8 +1404,17 @@ impl EditState {
     /// segment row also carries the text selection's
     /// overlay range for its slice of the line
     /// (`Row::reversed`), so a selection renders across
-    /// wrapped segments and multiple lines.
-    pub fn render_block(&self, width: usize, provider: &SpanProvider) -> Vec<Row> {
+    /// wrapped segments and multiple lines. `search` is
+    /// the find overlay (see `crate::find`): one entry
+    /// per buffer line, raw char ranges with their
+    /// current flags, sliced per segment exactly like
+    /// the selection; an empty slice means no search.
+    pub fn render_block(
+        &self,
+        width: usize,
+        provider: &SpanProvider,
+        search: &[Vec<(usize, usize, bool)>],
+    ) -> Vec<Row> {
         let mut rows = Vec::with_capacity(self.lines.len());
         for (index, line) in self.lines.iter().enumerate() {
             let segments = model::render_text_row_segments(
@@ -1056,14 +1424,20 @@ impl EditState {
                 &line.text,
                 provider.spans_for(index),
                 self.line_selection(index),
+                search.get(index).map(Vec::as_slice).unwrap_or(&[]),
                 self.layout_term,
             );
-            rows.extend(segments.into_iter().map(|(text, spans, reversed)| Row {
-                text,
-                kind: RowKind::Edit { index },
-                spans,
-                reversed,
-            }));
+            rows.extend(
+                segments
+                    .into_iter()
+                    .map(|(text, spans, reversed, search)| Row {
+                        text,
+                        kind: RowKind::Edit { index },
+                        spans,
+                        reversed,
+                        search,
+                    }),
+            );
         }
         rows
     }
@@ -1620,7 +1994,7 @@ mod tests {
         e.start_line = 10;
         e.depth = 2;
         let provider = SpanProvider::new(None, 10, 2);
-        let rows = e.render_block(2, &provider);
+        let rows = e.render_block(2, &provider, &[]);
         assert_eq!(rows.len(), 2);
         // Index 0 sits at the header's indent (depth - 1),
         // the rest at the body indent (depth).
@@ -1665,7 +2039,7 @@ mod tests {
 
     fn wrap_rows(e: &EditState) -> Vec<Row> {
         let provider = SpanProvider::new(None, 1, e.lines.len());
-        e.render_block(1, &provider)
+        e.render_block(1, &provider, &[])
     }
 
     #[test]
@@ -1815,7 +2189,7 @@ mod tests {
         let hl = highlight::highlight("rust", &[line.to_string()])
             .expect("rust highlights");
         let provider = SpanProvider::new(Some(&hl), 1, 1);
-        let rows = e.render_block(1, &provider);
+        let rows = e.render_block(1, &provider, &[]);
         assert_eq!(rows.len(), 3);
         for row in &rows {
             assert!(
@@ -2110,7 +2484,7 @@ mod tests {
         );
         let provider = SpanProvider::new(None, 1, 2);
         // Nothing selected: no overlay anywhere.
-        let rows = e.render_block(1, &provider);
+        let rows = e.render_block(1, &provider, &[]);
         assert!(rows.iter().all(|r| r.reversed.is_none()));
         // Select (0,2)..(1,3): line 0 is marked from char
         // 2 to its end, line 1 from its start to char 3 —
@@ -2124,7 +2498,7 @@ mod tests {
         e.move_right_extend();
         e.move_right_extend(); // (1,3)
         assert_eq!(e.selection_range(), Some(((0, 2), (1, 3))));
-        let rows = e.render_block(1, &provider);
+        let rows = e.render_block(1, &provider, &[]);
         // Line 0's prefix is 6 ("1   | ", header indent);
         // line 1's is 8 (the body indent adds two spaces).
         assert_eq!(rows[0].reversed, Some((6 + 2, 6 + 5)));
@@ -2655,6 +3029,293 @@ mod tests {
         for i in 0..4 {
             assert!(live.spans_for(i).is_empty(), "line {i} unspanned");
         }
+    }
+
+    // ----- Undo / redo (the undo checkpoint) -----
+
+    #[test]
+    fn undo_restores_pre_mutation_text_cursor_and_endings() {
+        let mut e = buf(
+            &[("fn a() {", Ending::CrLf), ("}", Ending::CrLf)],
+            Some(Ending::CrLf),
+        );
+        e.insert_char('x');
+        e.split();
+        assert_eq!(texts(&e), vec!["x", "fn a() {", "}"]);
+        // The split is its own unit; the insert is another.
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["xfn a() {", "}"]);
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["fn a() {", "}"]);
+        assert_eq!(
+            endings(&e),
+            vec![Ending::CrLf, Ending::CrLf],
+            "Policy B endings ride in the snapshots"
+        );
+        assert_eq!((e.cursor_line, e.cursor_col), (0, 0));
+        assert!(!e.dirty, "back at the on-disk content: clean");
+        assert_eq!(e.undo(), None);
+        // Redo replays both units, in order.
+        assert_eq!(e.redo(), Some(false));
+        assert_eq!(texts(&e), vec!["xfn a() {", "}"]);
+        assert!(e.dirty);
+        assert_eq!(e.redo(), Some(false));
+        assert_eq!(texts(&e), vec!["x", "fn a() {", "}"]);
+        assert_eq!(e.redo(), None);
+    }
+
+    #[test]
+    fn typing_and_backspace_runs_coalesce_but_a_move_breaks_the_run() {
+        let mut e = buf(&[("ab", Ending::Lf)], None);
+        e.cursor_col = 2;
+        for c in "cde".chars() {
+            e.insert_char(c);
+        }
+        assert_eq!(texts(&e), vec!["abcde"]);
+        // One undo for the whole three-char burst.
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["ab"]);
+        assert_eq!(e.undo(), None);
+        assert_eq!(e.redo(), Some(false));
+        // A cursor move breaks the run: the next burst is
+        // a separate unit.
+        e.move_left();
+        e.insert_char('X');
+        e.insert_char('Y');
+        assert_eq!(texts(&e), vec!["abcdXYe"]);
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["abcde"]);
+        // Backspace runs coalesce the same way.
+        e.end();
+        e.backspace();
+        e.backspace();
+        assert_eq!(texts(&e), vec!["abc"]);
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["abcde"]);
+    }
+
+    #[test]
+    fn a_new_mutation_clears_the_redo_stack() {
+        let mut e = buf(&[("ab", Ending::Lf)], None);
+        e.cursor_col = 2;
+        e.insert_char('c');
+        assert_eq!(e.undo(), Some(false));
+        assert!(e.can_redo());
+        e.insert_char('z');
+        assert!(!e.can_redo());
+        assert_eq!(e.redo(), None);
+        assert_eq!(texts(&e), vec!["abz"]);
+    }
+
+    #[test]
+    fn no_op_keystrokes_record_no_undo_unit() {
+        let mut e = buf(&[("ab", Ending::Lf)], None);
+        // Backspace at the buffer start, Delete at the
+        // buffer end, Ctrl+Backspace at the start: all
+        // no-ops, none may push an undo snapshot.
+        e.backspace();
+        e.cursor_col = 2;
+        e.delete_forward();
+        e.cursor_col = 0;
+        e.delete_word_left();
+        assert!(!e.can_undo());
+        assert!(!e.dirty);
+    }
+
+    #[test]
+    fn undo_stack_is_bounded_at_undo_depth() {
+        let mut e = buf(&[("x", Ending::Lf)], None);
+        // Distinct units: insert at column 0, then Home
+        // moves the cursor off the seal position, so the
+        // next insert cannot coalesce with the previous.
+        for _ in 0..(UNDO_DEPTH + 10) {
+            e.insert_char('a');
+            e.home();
+        }
+        let mut undos = 0;
+        while e.undo().is_some() {
+            undos += 1;
+        }
+        assert_eq!(undos, UNDO_DEPTH);
+    }
+
+    #[test]
+    fn crossing_is_reported_only_away_from_a_saved_state() {
+        // Before any save, stepping away from the
+        // as-opened content is plain editing: no crossing.
+        let mut e = buf(&[("ab", Ending::Lf)], None);
+        e.cursor_col = 2;
+        e.insert_char('c');
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(e.redo(), Some(false));
+        // Simulate save-and-stay: a fresh state over the
+        // saved content absorbs the history, and its
+        // on-disk anchor becomes a SAVED state.
+        let mut e1 = buf(&[("ab", Ending::Lf)], None);
+        e1.cursor_col = 2;
+        e1.insert_char('c');
+        let mut e2 = buf(&[("abc", Ending::Lf)], None);
+        e2.absorb_history(&mut e1);
+        assert!(e2.can_undo(), "the history crossed the save");
+        // Undoing the save reports the crossing...
+        assert_eq!(e2.undo(), Some(true));
+        assert_eq!(texts(&e2), vec!["ab"]);
+        assert!(e2.dirty);
+        // The session layer now writes the restored
+        // content through the save path; simulate that
+        // write as another fresh state absorbing the
+        // history, anchored on "ab" as a saved state.
+        // Redoing the save from THERE crosses too.
+        let mut e3 = buf(&[("ab", Ending::Lf)], None);
+        e3.absorb_history(&mut e2);
+        assert_eq!(e3.redo(), Some(true));
+        assert_eq!(texts(&e3), vec!["abc"]);
+        assert!(e3.dirty);
+    }
+
+    #[test]
+    fn grouped_mutations_are_one_undo_unit() {
+        let mut e = buf(&[("ab", Ending::Lf)], None);
+        e.cursor_col = 2;
+        e.begin_undo_group();
+        e.insert_char('c');
+        e.split();
+        e.insert_char('d');
+        e.end_undo_group();
+        assert_eq!(texts(&e), vec!["abc", "d"]);
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["ab"]);
+        assert_eq!(e.undo(), None);
+    }
+
+    #[test]
+    fn replace_lines_splices_and_inherits_the_ranges_final_ending() {
+        // CRLF-dominant buffer; the replaced range's
+        // last line carries Lf. Non-final inserted
+        // lines take the dominant ending; the final
+        // inserted line inherits the replaced range's
+        // own final ending (Lf) — the boundary to
+        // what follows is preserved, not re-derived.
+        let mut e = buf(
+            &[
+                ("fn a() {", Ending::CrLf),
+                ("    x();", Ending::CrLf),
+                ("}", Ending::Lf),
+                ("tail", Ending::CrLf),
+            ],
+            Some(Ending::CrLf),
+        );
+        let version = e.version;
+        e.replace_lines(
+            1,
+            2,
+            &["    y();".to_string(), "    z();".to_string(), "}".to_string()],
+        );
+        assert_eq!(
+            texts(&e),
+            vec!["fn a() {", "    y();", "    z();", "}", "tail"]
+        );
+        assert_eq!(
+            endings(&e),
+            vec![
+                Ending::CrLf,
+                Ending::CrLf,
+                Ending::CrLf,
+                Ending::Lf,
+                Ending::CrLf
+            ]
+        );
+        assert_eq!((e.cursor_line, e.cursor_col), (1, 0));
+        assert!(e.dirty);
+        assert_eq!(e.version, version + 1, "one mutation, one bump");
+    }
+
+    #[test]
+    fn replace_lines_at_the_buffer_end_preserves_a_none_ending() {
+        // The range ends at the file's unterminated
+        // last line: the last inserted line inherits
+        // `None`, so the file keeps having no final
+        // newline — byte-exactly.
+        let mut e = buf(
+            &[("fn a() {", Ending::Lf), ("}", Ending::None)],
+            Some(Ending::Lf),
+        );
+        e.replace_lines(1, 1, &["    y();".to_string(), "}".to_string()]);
+        assert_eq!(texts(&e), vec!["fn a() {", "    y();", "}"]);
+        assert_eq!(
+            endings(&e),
+            vec![Ending::Lf, Ending::Lf, Ending::None]
+        );
+    }
+
+    #[test]
+    fn replace_lines_without_a_dominant_reads_the_line_above_then_the_inserted() {
+        // No dominant ending: the first inserted line
+        // takes the ending of the line above the
+        // range (Cr); the next takes the first
+        // inserted line's (Cr again) — each new line
+        // reads the line above its own position.
+        let mut e = buf(
+            &[
+                ("head", Ending::Cr),
+                ("old", Ending::Lf),
+                ("tail", Ending::Lf),
+            ],
+            None,
+        );
+        e.replace_lines(
+            1,
+            1,
+            &["one".to_string(), "two".to_string(), "three".to_string()],
+        );
+        assert_eq!(texts(&e), vec!["head", "one", "two", "three", "tail"]);
+        assert_eq!(
+            endings(&e),
+            vec![
+                Ending::Cr,
+                Ending::Cr,
+                Ending::Cr,
+                Ending::Lf,
+                Ending::Lf
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_lines_is_one_undo_unit() {
+        let mut e = buf(
+            &[
+                ("fn a() {", Ending::Lf),
+                ("    x();", Ending::Lf),
+                ("}", Ending::Lf),
+            ],
+            None,
+        );
+        e.replace_lines(1, 2, &["    y();".to_string()]);
+        assert_eq!(texts(&e), vec!["fn a() {", "    y();"]);
+        assert!(e.can_undo());
+        // One undo restores the pre-replace buffer
+        // whole — text and the clean flag alike.
+        assert_eq!(e.undo(), Some(false));
+        assert_eq!(texts(&e), vec!["fn a() {", "    x();", "}"]);
+        assert!(!e.dirty, "back at the on-disk content: clean");
+        assert_eq!(e.undo(), None, "the replace was a single unit");
+        // And redo replays it as one step too.
+        assert_eq!(e.redo(), Some(false));
+        assert_eq!(texts(&e), vec!["fn a() {", "    y();"]);
+    }
+
+    #[test]
+    fn replace_lines_noops_on_empty_texts_or_a_bad_span() {
+        let mut e = buf(&[("ab", Ending::Lf), ("cd", Ending::Lf)], None);
+        let version = e.version;
+        e.replace_lines(0, 1, &[]);
+        e.replace_lines(1, 0, &["x".to_string()]);
+        e.replace_lines(0, 5, &["x".to_string()]);
+        assert_eq!(texts(&e), vec!["ab", "cd"]);
+        assert!(!e.dirty);
+        assert_eq!(e.version, version);
+        assert!(!e.can_undo(), "a no-op records no undo unit");
     }
 
     #[test]

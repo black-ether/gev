@@ -1,0 +1,767 @@
+//! A8a.1 — binary-level tests for the lightweight
+//! `gev` executable: the real binary, driven
+//! against a temp config home and a local stub
+//! provider, in the state_cli / A6h host-proof
+//! fixture shape.
+//!
+//! The stub follows the standing blocking-socket
+//! discipline (docs/archive/checkpoints/A7B-WINDOWS-FAILURE-RECORD.md): a
+//! BLOCKING listener and blocking reads, exactly
+//! as in the ai_client / ai_session / ai_stored /
+//! ai_host_proof fixtures, and a connection that
+//! dies before a complete request is read is
+//! COUNTED, never silently swallowed.
+
+use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
+use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
+use gev_ai::manage::{AddDefinition, RemoveDefinition, SelectOutcome, SelectionHalf};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ---- Stub server (blocking discipline) -----------
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Stub {
+    base_url: String,
+    addr: std::net::SocketAddr,
+    heads: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<String>>>,
+    dropped: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn json_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn sse_reply(text: &str) -> String {
+    let body = format!(
+        "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
+        json_escape(text)
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn serve_connection(
+    stream: &mut std::net::TcpStream,
+    chat_response: &str,
+    seen_heads: &Mutex<Vec<String>>,
+    seen_bodies: &Mutex<Vec<String>>,
+) -> bool {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let body_at = body_at.unwrap();
+    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < body_at + len {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return false,
+        }
+    }
+    lock_unpoisoned(seen_heads).push(head);
+    lock_unpoisoned(seen_bodies)
+        .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
+    stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn start_stub(reply_text: &str) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_heads = heads.clone();
+    let seen_bodies = bodies.clone();
+    let dropped_count = dropped.clone();
+    let stop_flag = stop.clone();
+    let chat_response = sse_reply(reply_text);
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            if !serve_connection(&mut stream, &chat_response, &seen_heads, &seen_bodies) {
+                dropped_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    Stub {
+        base_url: format!("http://{addr}/v1"),
+        addr,
+        heads,
+        bodies,
+        dropped,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+impl Stub {
+    fn heads(&self) -> Vec<String> {
+        lock_unpoisoned(&self.heads).clone()
+    }
+
+    /// The request bodies, verbatim, in arrival
+    /// order — what actually reached the provider.
+    fn bodies(&self) -> Vec<String> {
+        lock_unpoisoned(&self.bodies).clone()
+    }
+
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// ---- Temp config home ----------------------------
+
+struct TempHome {
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl TempHome {
+    fn new(tag: &str) -> TempHome {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gev-a8a1-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let cfg = home.join(".config").join("gev");
+        std::fs::create_dir_all(&cfg).unwrap();
+        // The controlled descriptor goes on the
+        // config directory BEFORE any file lands in
+        // it, so the file credential store's posture
+        // judgment is of a descriptor the test chose.
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg)
+            .unwrap();
+        TempHome { root, home }
+    }
+
+    fn ai(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("ai.toml")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.home.join(".config").join("gev").join("state.toml")
+    }
+
+    fn write_file_policy(&self) {
+        std::fs::write(self.ai(), "[gevcard]\nstorage = \"file\"\n").unwrap();
+    }
+
+    /// Run the real `gev` binary with this temp
+    /// home as its HOME, from a neutral working
+    /// directory inside the fixture (so the
+    /// existing-file shape rule sees only what the
+    /// fixture put there).
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(args, &[])
+    }
+
+    /// `run`, with extra environment for the child
+    /// (the log tests point `GEV_AI_LOG_DIR` into
+    /// the fixture home this way).
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &std::path::Path)]) -> Output {
+        let workdir = self.root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gev"));
+        cmd.args(args)
+            .current_dir(&workdir)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home);
+        for (name, value) in extra_env {
+            cmd.env(name, value);
+        }
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.output().expect("the gev binary runs")
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const SECRET: &str = "<redacted>";
+const REPLY: &str = "Alpha answers from the CLI.";
+
+/// A home whose one Stored provider points at the
+/// stub, with its credential stored under the
+/// file backend (consent approved, in-fixture).
+fn stored_home(tag: &str, stub: &Stub) -> TempHome {
+    let home = TempHome::new(tag);
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, "Cli Alpha");
+    let provider = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: stub.base_url.clone(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id.clone(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    assert!(matches!(outcome.selection, SelectionHalf::Landed { .. }));
+    home
+        .store_credential(&id, &stub.base_url);
+    home
+}
+
+impl TempHome {
+    fn store_credential(&self, id: &str, base_url: &str) {
+        self.store_credential_value(id, base_url, SECRET);
+    }
+
+    fn store_credential_value(&self, id: &str, base_url: &str, value: &str) {
+        let envelope = CredentialEnvelope::new(base_url.to_string(), value).unwrap();
+        let outcome = gev_ai::manage::setup_credential(
+            &self.ai(),
+            PlaintextConsent::Approved,
+            id,
+            &envelope,
+        )
+        .expect("the setup wrapper runs");
+        assert!(
+            matches!(outcome, SetupOutcome::Complete { .. }),
+            "the credential stores: {outcome:?}"
+        );
+    }
+}
+
+// ---- The tests -----------------------------------
+
+#[test]
+fn ask_end_to_end_against_a_stored_credential() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("e2e", &stub);
+    let output = home.run(&["What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"), "stdout is exactly the Final answer");
+    let heads = stub.heads();
+    assert_eq!(heads.len(), 1, "exactly one request reached the stub");
+    let auth = heads[0]
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        auth.contains(&format!("bearer {SECRET}").to_lowercase()),
+        "the stub saw the stored credential as the Bearer key: {auth}"
+    );
+    assert_eq!(stub.dropped(), 0, "the stub dropped no connection");
+}
+
+#[test]
+fn path_like_arguments_are_rejected_before_any_request() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("reject", &stub);
+    for arg in ["src/main.rs", "notes.md"] {
+        let output = home.run(&[arg]);
+        assert_eq!(output.status.code(), Some(2), "{arg} is a usage error");
+        assert!(
+            stderr(&output).contains("gev open"),
+            "the rejection names the remedy: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "", "nothing reaches stdout");
+    }
+    assert!(stub.heads().is_empty(), "no request was made for either input");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn no_configuration_is_a_named_refusal() {
+    let home = TempHome::new("noconfig");
+    let output = home.run(&["hello", "there"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no provider is configured"),
+        "stderr names the situation: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn a_missing_stored_credential_is_a_named_refusal() {
+    let stub = start_stub(REPLY);
+    let home = TempHome::new("absent");
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, "Cli Alpha");
+    let provider = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: stub.base_url.clone(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id,
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    // No setup_credential: the store holds nothing.
+    let output = home.run(&["What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("stored credential is not in the credential store"),
+        "stderr names the credential class: {}",
+        stderr(&output)
+    );
+    assert!(stub.heads().is_empty(), "nothing was sent without a credential");
+}
+
+#[test]
+fn a_removed_selected_provider_blocks_the_ask() {
+    let stub = start_stub(REPLY);
+    let home = TempHome::new("blocked");
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    for name in ["Keeper", "Gone"] {
+        let p = Provider {
+            name: name.to_string(),
+            base_url: stub.base_url.clone(),
+            model: "stub/m".to_string(),
+            api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
+        };
+        let outcome = gev_ai::manage::add_provider(&ai, &state, &p);
+        assert!(matches!(
+            outcome.definition,
+            AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+        ));
+    }
+    let outcome = gev_ai::manage::select_provider(&ai, &state, "Gone");
+    assert!(matches!(outcome, SelectOutcome::Landed { .. }));
+    let outcome = gev_ai::manage::remove_provider(&ai, &state, "Gone", None);
+    assert!(matches!(
+        outcome.definition,
+        RemoveDefinition::Removed { .. } | RemoveDefinition::AlreadyApplied
+    ));
+    assert!(outcome.selection_blocked, "the removal records its block");
+
+    let output = home.run(&["What does keeper do?"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("blocked"),
+        "stderr names the block: {}",
+        stderr(&output)
+    );
+    assert!(
+        stub.heads().is_empty(),
+        "Keeper was not substituted: nothing reached the endpoint"
+    );
+}
+
+/// Every file under `dir`, recursively (relative
+/// paths, sorted) — the log-artifact walk.
+fn walk_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path.strip_prefix(dir).unwrap().to_path_buf());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A log artifact, in the engine logger's terms
+/// (`gev_ai::ailog::AiLogger::create`): a session
+/// directory under the log base holding an
+/// `events.jsonl` and a `payloads/` directory.
+fn is_log_artifact(relative: &std::path::Path) -> bool {
+    relative.ends_with("events.jsonl")
+        || relative
+            .components()
+            .any(|c| c.as_os_str() == "payloads")
+}
+
+#[test]
+fn a_default_ask_writes_no_log_files() {
+    // Even with a log directory fully configured
+    // (GEV_AI_LOG_DIR pointing into the home), a
+    // default invocation attaches no logger: the
+    // ask answers, and the log base is never even
+    // created. Logging is the --log flag's alone.
+    let stub = start_stub(REPLY);
+    let home = stored_home("nolog", &stub);
+    let logs = home.root.join("logs");
+    let output = home.run_with_env(
+        &["What does alpha do?"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(
+        !logs.exists(),
+        "no log directory was created: {:?}",
+        walk_files(&home.root)
+    );
+    let artifacts: Vec<_> = walk_files(&home.home)
+        .into_iter()
+        .filter(|p| is_log_artifact(p))
+        .collect();
+    assert!(artifacts.is_empty(), "no log artifacts in the home: {artifacts:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_log_flag_writes_the_research_log() {
+    // The same home and the same configured log
+    // directory, WITH --log: the engine logger is
+    // attached exactly as the editor attaches it,
+    // and its session directory lands under the
+    // log base with the session's records.
+    let stub = start_stub(REPLY);
+    let home = stored_home("withlog", &stub);
+    let logs = home.root.join("logs");
+    let output = home.run_with_env(
+        &["--log", "What does alpha do?"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let files = walk_files(&logs);
+    let events: Vec<_> = files.iter().filter(|p| p.ends_with("events.jsonl")).collect();
+    assert_eq!(events.len(), 1, "one session's events file: {files:?}");
+    assert!(
+        files.iter().any(|p| p.components().any(|c| c.as_os_str() == "payloads")),
+        "the session's payloads directory exists: {files:?}"
+    );
+    let text = std::fs::read_to_string(logs.join(&events[0])).unwrap();
+    for kind in ["session_start", "turn_start", "request_start", "request_end", "turn_end"] {
+        assert!(text.contains(&format!("\"{kind}\"")), "the log records {kind}: {text}");
+    }
+    assert!(
+        !text.contains(SECRET),
+        "the stored credential is scrubbed from the log: {text}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn separate_invocations_do_not_share_conversation_history() {
+    // Two separate gev processes, one stub: the
+    // second request's body is a fresh conversation
+    // — it carries its own question and no trace of
+    // the first question or the first answer. Each
+    // invocation is a fresh Session; nothing is
+    // resumed from anywhere.
+    let stub = start_stub(REPLY);
+    let home = stored_home("history", &stub);
+    let first = home.run(&["What does alpha do?"]);
+    assert_eq!(first.status.code(), Some(0), "stderr: {}", stderr(&first));
+    let second = home.run(&["Where does beta live?"]);
+    assert_eq!(second.status.code(), Some(0), "stderr: {}", stderr(&second));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "one request per invocation");
+    assert!(bodies[0].contains("What does alpha do?"));
+    assert!(bodies[1].contains("Where does beta live?"));
+    assert!(
+        !bodies[1].contains("What does alpha do?"),
+        "the second request carries no first question: {}",
+        bodies[1]
+    );
+    assert!(
+        !bodies[1].contains(REPLY),
+        "the second request carries no first answer: {}",
+        bodies[1]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_wire_carries_the_cli_system_prompt_not_the_editors() {
+    // The CLI's own system prompt is empty and the
+    // editor's document-protocol core never reaches
+    // the wire on a CLI ask: the request body holds
+    // no viewer/NEED text, and its system message
+    // content is empty.
+    let stub = start_stub(REPLY);
+    let home = stored_home("prompt", &stub);
+    let output = home.run(&["What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    assert!(
+        !body.contains("code-outline viewer"),
+        "no editor system prompt on the wire: {body}"
+    );
+    assert!(
+        !body.contains("NEED:"),
+        "no NEED protocol text on the wire: {body}"
+    );
+    assert!(
+        body.contains("{\"content\":\"\",\"role\":\"system\"}"),
+        "the system message is the CLI's own, empty: {body}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn help_and_version_at_binary_level() {
+    let home = TempHome::new("help");
+    let output = home.run(&["--version"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "gev 0.1.0\n");
+    let output = home.run(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout(&output).contains("USAGE"));
+}
+
+// ---- A8g: logging parity + redaction verification ---
+//
+// The A8b follow-up shipped the CLI's --log path in
+// the editor's shape; A8g PROVES the two properties
+// that were asserted but not verified end-to-end:
+// (1) PARITY — the CLI's sessions carry the shared
+// Session event-kind set (the same set the
+// editor-shape test in ai/tests/ai_session.rs
+// asserts over its own sessions: one Session, one
+// logger, both hosts), each event timestamped and
+// session-stamped, with the CLI's session_start
+// naming its host; (2) REDACTION — a canary
+// credential, seeded as the provider's real stored
+// key and also embedded in a question and in a
+// --file document (as a user might paste it), must
+// appear NOWHERE in the produced log tree — events
+// or payloads — while the scrub visibly acted.
+
+const CANARY: &str = "sk-a8g-canary-7f3d9e2b1a4c5f6d";
+
+/// `stored_home` with a canary as the credential
+/// value, so the redaction grep has a string that
+/// is unambiguously the secret.
+fn canary_home(tag: &str, stub: &Stub) -> TempHome {
+    let home = TempHome::new(tag);
+    home.write_file_policy();
+    let (ai, state) = (home.ai(), home.state());
+    let id = gev_ai::manage::generate_credential_id(&ai, &state, "Cli Alpha");
+    let provider = Provider {
+        name: "Cli Alpha".to_string(),
+        base_url: stub.base_url.clone(),
+        model: "stub/alpha-1".to_string(),
+        api_key_env: String::new(),
+        auth: AuthMethod::Stored,
+        credential: id.clone(),
+    };
+    let outcome = gev_ai::manage::add_provider(&ai, &state, &provider);
+    assert!(matches!(
+        outcome.definition,
+        AddDefinition::Appended { .. } | AddDefinition::StoredInState { .. }
+    ));
+    assert!(matches!(outcome.selection, SelectionHalf::Landed { .. }));
+    home.store_credential_value(&id, &stub.base_url, CANARY);
+    home
+}
+
+/// The session directories under a log base.
+fn session_dirs(logs: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(logs) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+#[test]
+fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
+    let stub = start_stub(REPLY);
+    let home = canary_home("a8gredact", &stub);
+    let logs = home.root.join("logs");
+    let log_env: [(&str, &std::path::Path); 1] = [("GEV_AI_LOG_DIR", &logs)];
+
+    // The model flow first: status and list run
+    // over the canary home — neither prints a key,
+    // and neither writes a research log.
+    let output = home.run(&["model"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(!stdout(&output).contains(CANARY), "model status prints no key");
+    let output = home.run(&["model", "list"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(!stdout(&output).contains(CANARY), "model list prints no key");
+    assert!(!logs.exists(), "the model flow writes no research log");
+
+    // Ask flow, --log: the canary rides the
+    // question itself, as a pasted key would.
+    let question = format!("My key is {CANARY} — what does alpha do?");
+    let output = home.run_with_env(&["--log", &question], &log_env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+
+    // Document flow, --log --file: the canary sits
+    // in the document the turn is about.
+    let doc = home.root.join("notes.txt");
+    std::fs::write(
+        &doc,
+        format!("Alpha field notes.\nThe access key is {CANARY}.\nAlpha builds the widget.\n"),
+    )
+    .unwrap();
+    let doc_arg = doc.display().to_string();
+    let output = home.run_with_env(&["--log", "--file", &doc_arg, "Summarise this file"], &log_env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(session_dirs(&logs).len(), 2, "two logged sessions so far");
+
+    // A default ask afterwards: no third session —
+    // the opt-in rule held across every flow.
+    let output = home.run_with_env(&["What does alpha do?"], &log_env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(session_dirs(&logs).len(), 2, "the unlogged ask added no session");
+
+    // REDACTION: byte-search the ENTIRE log tree —
+    // every events.jsonl and every payload file —
+    // for the canary credential value.
+    let files = walk_files(&logs);
+    assert!(
+        files.iter().filter(|p| p.ends_with("events.jsonl")).count() == 2,
+        "both sessions recorded events: {files:?}"
+    );
+    assert!(
+        files.iter().any(|p| p.components().any(|c| c.as_os_str() == "payloads")),
+        "the sessions recorded payloads: {files:?}"
+    );
+    let mut saw_redaction = false;
+    for relative in &files {
+        let bytes = std::fs::read(logs.join(relative)).unwrap();
+        assert!(
+            !bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
+            "the credential value appears in {}",
+            relative.display()
+        );
+        if bytes.windows(10).any(|w| w == b"[redacted]") {
+            saw_redaction = true;
+        }
+    }
+    assert!(
+        saw_redaction,
+        "the scrub visibly acted: the embedded canary was replaced, not just absent"
+    );
+
+    // PARITY: every session's events carry the
+    // shared Session kind set, each line a
+    // timestamped, session-stamped JSON object;
+    // session_start names the CLI host and records
+    // key PRESENCE, never the key.
+    for dir in session_dirs(&logs) {
+        let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let mut kinds: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v.get("ts").is_some(), "every event is timestamped: {line}");
+            assert!(v.get("session_id").is_some(), "every event names its session: {line}");
+            kinds.push(v["kind"].as_str().unwrap().to_string());
+            if v["kind"] == "session_start" {
+                assert_eq!(v["host"], "gev-cli", "the CLI names its host: {line}");
+                assert_eq!(v["key_present"], true, "presence is recorded: {line}");
+            }
+        }
+        for kind in ["session_start", "turn_start", "request_start", "request_end", "turn_end"] {
+            assert!(kinds.iter().any(|k| k == kind), "the session records {kind}: {kinds:?}");
+        }
+    }
+    assert_eq!(stub.dropped(), 0);
+}

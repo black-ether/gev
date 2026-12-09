@@ -8,7 +8,7 @@
 //!   extraction, license-header recognition.
 //! * Tree post-processing: oversized-leaf splitting, tiny-run merging.
 //! * Tree verification: range invariants + the partition guarantee
-//!   (see ASSUMPTIONS.md for the header/trailer refinement).
+//!   (see docs/archive/early-development/ASSUMPTIONS.md for the header/trailer refinement).
 //! * Folding: hidden-descendant counts for a depth limit.
 
 use crate::model::Section;

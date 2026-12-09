@@ -1,12 +1,35 @@
 # Cross-platform test matrix: the 2026-12-03 Windows validation round
 # caught a stack overflow (recursive `Section` drop), a Unix-only
 # path assertion, and CRLF golden-snapshot mismatches that Linux
-# never showed. Run the full suite on both platforms on every push
-# and pull request so the next platform difference fails here first.
+# never showed. Run the full suite on every supported platform on
+# every push and pull request so the next platform difference fails
+# here first. Since A8j.4c the matrix covers all four supported
+# platforms: Windows, Linux, Apple Silicon macOS and Intel macOS.
 #
 # Windows runners include the MSVC C++ build tools, which the
 # tree-sitter grammars need at compile time. The suite is the same
 # command validated locally on Windows: `cargo test --all`.
+#
+# The repo holds standalone packages, not a workspace (A7 plan R3):
+# the root package (rrg), tui/ (gev-editor), ai/ (gev-ai) and cli/
+# (gev-cli, the lightweight gev binary) are built and tested
+# independently below, and the resolved dependency closures of
+# gev-ai and gev-cli are checked against the forbidden set — the
+# AI crate and the lightweight executable must never depend on
+# rrg, gev (the editor package), ratatui, syntect or any
+# tree-sitter crate, directly or transitively. gev-ai's set
+# also forbids crossterm; gev-cli's does NOT, since A8b:
+# crossterm (=0.29.0, the editor's pin) is gev-cli's one
+# approved terminal dependency, for masked key entry only
+# (plan B3) — it is the allowlist's single named exception,
+# and every other forbidden name still fails the step.
+#
+# The lifecycle job is the A8j.4c integrated extension gate: it
+# builds the release binaries on each platform, records their
+# sizes, and runs the retained verification scripts
+# (scripts/README.md): Hana's independent lifecycle driver
+# scripts/extensions/a8j3d_verify.py on every platform, plus
+# Codex's Darwin probe and native editor verification on macOS.
 name: test
 
 on:
@@ -16,10 +39,93 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all
+      - name: rrg (root package)
+        run: cargo test --all
+      - name: gev-editor (tui package)
+        working-directory: tui
+        run: cargo test --all
+      - name: gev-ai (ai package)
+        working-directory: ai
+        run: cargo test --all
+      - name: gev-ai dependency boundary (resolved closure)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p gev-ai --prefix none --edges normal --manifest-path ai/Cargo.toml)"
+          if grep -E '^(rrg|gev|ratatui|crossterm|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
+            echo "forbidden crate in gev-ai's resolved dependency closure" >&2
+            exit 1
+          fi
+      - name: gev (cli package)
+        working-directory: cli
+        run: cargo test --all
+      - name: gev dependency boundary (resolved closure)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p gev-cli --prefix none --edges normal --manifest-path cli/Cargo.toml)"
+          if grep -E '^(rrg|gev|ratatui|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
+            echo "forbidden crate in gev-cli's resolved dependency closure" >&2
+            exit 1
+          fi
+
+  lifecycle:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build release binaries (rrg, gev, gev-editor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path cli/Cargo.toml
+          cargo build --release --locked --manifest-path tui/Cargo.toml
+      - name: Record release binary sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in gev gev-editor rrg gev.exe gev-editor.exe rrg.exe; do
+            if [ -f "target/release/$bin" ]; then
+              size="$(wc -c < "target/release/$bin" | tr -d ' ')"
+              echo "release-size $bin $size bytes"
+            fi
+          done
+      - name: Darwin extension probes (macOS only)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/probe-extension-macos.py "$(uname -m)"
+          python3 scripts/verify-extension-editor-macos.py target/release/gev target/release/gev-editor
+      - name: Independent extension lifecycle (a8j3d_verify.py)
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=""
+          py="python3"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            exe=".exe"
+            py="python"
+          fi
+          "$py" scripts/extensions/a8j3d_verify.py \
+            --gev "target/release/gev$exe" \
+            --rrg "target/release/rrg$exe" \
+            --editor "target/release/gev-editor$exe" \
+            --editor-manifest tui/extension.toml

@@ -8,6 +8,12 @@
 fixtures/**/expected.txt text eol=lf
 fixtures/**/expected-tree.txt text eol=lf
 #
+# The TUI's golden dump files are the same kind of artifact
+# (generated LF output, compared in tui/tests/golden.rs, whose
+# comparator likewise normalizes the fixture side). The patterns
+# above only cover the root crate's fixtures, so pin these too.
+tui/tests/golden/** text eol=lf
+#
 # Input fixture files are intentionally NOT pinned here: rrg
 # normalizes line endings on input, so their checkout bytes do not
 # affect golden output, and CRLF input coverage lives in inline

@@ -12,52 +12,32 @@
 //! scrollback above the shell prompt). The visible behaviour is
 //! the plan's inline viewport; only the mechanism differs.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
-use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::cursor::MoveTo;
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use crossterm::terminal::{self, ClearType};
-use crossterm::ExecutableCommand;
-use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
-use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use rrg::model::FileOutline;
 
 use rrg::tier2::LazyProfiles;
 
 use crate::clipboard;
-use crate::edit::{BufLine, EditState, LiveHighlights, Pending, SpanProvider, EDIT_HINT};
-use crate::highlight::{self, FileHighlights, Group};
+use crate::comments::CommentsData;
+use crate::edit::{BufLine, EditState, LiveHighlights, SpanProvider, EDIT_HINT};
+use crate::find::SearchState;
+use crate::highlight::{self, FileHighlights};
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
-use crate::state::PersistedState;
 use crate::theme::{BorderStyle, LoadedTheme, PresetId, Theme, ThemeSet};
 
-/// An in-progress edit-mode mouse drag (item 3): the
-/// press position is the selection's fixed end, and the
-/// active end follows the pointer. When the gesture began
-/// as a double-click, `word` holds the run it selected:
-/// dragging then extends word-wise from that run (the
-/// fixed end flips to whichever edge of the run the
-/// pointer is extending away from).
-#[derive(Debug, Clone, Copy)]
-struct EditDrag {
-    anchor: (usize, usize),
-    word: Option<((usize, usize), (usize, usize))>,
-}
 
 /// The interactive state (the Elm "model").
 pub struct Model {
@@ -110,15 +90,56 @@ pub struct Model {
     theme_sig: Option<(SystemTime, u64)>,
     /// Persisted viewer state (see `crate::state`): the
     /// state file's path when this run persists its
-    /// choices, and the `(preset, compact)` pair the file
-    /// is known to hold, so a write happens only when the
-    /// effective pair actually moves. `main` attaches
-    /// both for interactive runs only — `--dump` runs and
-    /// tests never attach, so they neither read nor write
-    /// state. The watcher above is unaffected: it keys on
-    /// the theme file alone, never this one.
+    /// choices, and the `(preset, compact, comments)`
+    /// reconciliation basis for the viewer triple —
+    /// per field, the value this process last
+    /// reconciled (A7f.1; see `state_ops` in
+    /// `app::prefs`), *not* a snapshot of the file's
+    /// current contents — so a write happens only
+    /// when the effective triple actually moves
+    /// against it. `main` attaches both for
+    /// interactive runs only — `--dump` runs and
+    /// tests never attach, so they neither read nor
+    /// write state. The watcher above is unaffected:
+    /// it keys on the theme file alone, never this
+    /// one.
     state_path: Option<PathBuf>,
-    state_known: Option<(PresetId, bool)>,
+    state_known: Option<(PresetId, bool, bool)>,
+    /// The AI slice of the persisted state: the panel's
+    /// remembered provider/model choices, in the same
+    /// write-through discipline as the triple above (a
+    /// write happens when either moves). Names only —
+    /// never a key. `state_ai_known` is its per-field
+    /// reconciliation basis (A7f.1), not a disk
+    /// snapshot: see `state_ops` in `app::prefs`.
+    state_ai: gev_ai::aistate::AiSlice,
+    state_ai_known: Option<gev_ai::aistate::AiSlice>,
+    /// The pending-write bookkeeping for the state
+    /// transactions (A6c-2): how many poll-driven
+    /// retries the outstanding preference diff has
+    /// had, and whether retries have stopped (a
+    /// permanent failure, or the budget spent) until
+    /// the next explicit change. The pending set
+    /// itself is not stored — it is the diff between
+    /// the effective state and the known pair above,
+    /// recomputed whenever a write is attempted.
+    state_pending_attempts: u32,
+    state_pending_stuck: bool,
+    /// Which outline is on screen (see `ViewKind`).
+    pub view: ViewKind,
+    /// The comments view's data for the loaded file,
+    /// computed lazily on the first `m` press (or by a
+    /// state restore) and cached for the rest of the
+    /// load; a reload / save-adopt invalidates it.
+    comments: Option<CommentsData>,
+    /// The inactive view's fold state, swapped with
+    /// `expanded` on every view switch, so each view
+    /// remembers its own folds while the other is shown.
+    parked_expanded: HashSet<Path>,
+    /// A low-comment-count refusal is armed: the next
+    /// `m` press forces the comments view anyway. Any
+    /// other keypress (or a file change) disarms it.
+    comments_force: bool,
     /// Expanded sections, keyed by chain-head path.
     pub expanded: HashSet<Path>,
     /// Compact mode: the root line rows (source lines that
@@ -144,6 +165,43 @@ pub struct Model {
     /// A status line rendered below the rows (the edit-mode
     /// hint, a discard prompt, an entry refusal notice).
     pub status: Option<String>,
+    /// The find feature's state (see `crate::find`): the
+    /// query, the search bar, and each scope's matches.
+    /// Per-session only — it is never written to the
+    /// state file (see `attach_state` for what is).
+    pub search: SearchState,
+    /// The AI ask panel's state (see `crate::ai`):
+    /// config, conversation, transcript, in-flight
+    /// request. Per-file, in-memory only.
+    pub ai: ai_panel::AiPanel,
+    /// The rendered-text selection (see
+    /// `crate::textsel`): a mouse drag in view mode or
+    /// in the AI panel, copied with Ctrl+C. Never set
+    /// in edit mode (the buffer has its own selection).
+    pub selection: Option<crate::textsel::TextSelection>,
+    /// The section a title-text click selected (see
+    /// `mouse::PendingPress`): the head path of the
+    /// section whose header text was clicked. A
+    /// selection in its own right — painted over the
+    /// section's visible span in the text selection's
+    /// REVERSED language, and read by
+    /// `selection_target` as the section's full
+    /// range — but row-addressed rather than
+    /// cell-addressed, so it names the section
+    /// however tall its rendered span is. Never set
+    /// alongside a text selection (every gesture
+    /// that creates one clears the other first), and
+    /// cleared wherever `clear_selection` clears.
+    pub selection_section: Option<Path>,
+    /// The selection's text, re-extracted from the
+    /// frame buffer at every draw while a selection
+    /// exists — the buffer is the ground truth of what
+    /// is on screen, so the copy can never drift from
+    /// the highlight.
+    selection_text: String,
+    /// An in-progress left-press whose click is
+    /// deferred to the release (see `PendingPress`).
+    press: Option<mouse::PendingPress>,
     /// The file was found non-writable at edit entry: the
     /// header carries the `[read-only]` badge and edit mode
     /// is refused.
@@ -195,7 +253,7 @@ pub struct Model {
     /// by anything that ends or refreshes the edit session
     /// (exit, reload, save), so a stale drag can never act
     /// on a buffer it did not start in.
-    edit_drag: Option<EditDrag>,
+    edit_drag: Option<mouse::EditDrag>,
 }
 
 /// Construct the live highlight provider for an edit
@@ -205,7 +263,7 @@ pub struct Model {
 /// pause (~250 ms over a 3,000-line file vs the live path's
 /// 125 ms debounce), so their buffers render the at-open
 /// spans for the whole session. This is a deliberate v1
-/// decision, recorded in `docs/tui/STEP-0-PLAN.md`.
+/// decision, recorded in `docs/archive/early-development/STEP-0-PLAN.md`.
 fn make_live(
     lang: &str,
     file_lines: Vec<String>,
@@ -236,15 +294,33 @@ fn make_live(
 const VIEW_HINTS: &[(&str, &str, &str)] = &[
     ("fold", "←/→", "fold"),
     ("edit", "Enter", "edit"),
+    ("find", "/", "find"),
+    ("ask", "a", "ask"),
     ("save", "Ctrl+S", "save"),
     ("compact", "c", "compact"),
+    ("comments", "m", "comments"),
     ("theme", "t", "theme"),
     ("quit", "q", "quit"),
 ];
 
+/// Which outline the viewer is showing: the physical
+/// structure (the library's section tree) or the comments
+/// view (Module B's section candidates, built by
+/// `crate::comments`). The two views keep separate fold
+/// state — switching swaps the active `expanded` set with
+/// the parked one — and separate display trees (the
+/// structure tree in `Model::nodes`, the comments tree in
+/// the cached `CommentsData`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewKind {
+    Structure,
+    Comments,
+}
+
 /// The edit-mode footer hints, same shape as `VIEW_HINTS`.
 const EDIT_HINTS: &[(&str, &str, &str)] = &[
     ("save", "Ctrl+S", "save"),
+    ("undo", "Ctrl+Z", "undo"),
     ("discard", "Esc", "discard"),
     ("copy", "Ctrl+C", "copy"),
     ("cut", "Ctrl+X", "cut"),
@@ -330,10 +406,24 @@ impl Model {
             theme_sig,
             state_path: None,
             state_known: None,
+            state_ai: gev_ai::aistate::AiSlice::default(),
+            state_ai_known: None,
+            state_pending_attempts: 0,
+            state_pending_stuck: false,
+            view: ViewKind::Structure,
+            comments: None,
+            parked_expanded: HashSet::new(),
+            comments_force: false,
             edit: None,
             clipboard_payload: None,
             live: None,
             status: None,
+            search: SearchState::default(),
+            ai: ai_panel::AiPanel::default(),
+            selection: None,
+            selection_section: None,
+            selection_text: String::new(),
+            press: None,
             read_only: false,
             create: false,
             tree_warning: stored_tree_warning,
@@ -498,7 +588,10 @@ impl Model {
         let inset = if self.framed() { 1 } else { 0 };
         (
             self.area.x.saturating_add(inset),
-            self.area.y.saturating_add(inset),
+            self.area
+                .y
+                .saturating_add(inset)
+                .saturating_add(if self.search.bar_open { 1 } else { 0 }),
         )
     }
 
@@ -541,7 +634,9 @@ impl Model {
             .saturating_sub(if self.framed() { 1 } else { 0 });
         let total = content_rows
             + if self.framed() { 2 } else { 0 }
-            + if self.has_footer_row() { 1 } else { 0 };
+            + if self.has_footer_row() { 1 } else { 0 }
+            + if self.search.bar_open { 1 } else { 0 }
+            + if self.ai.open { self.panel_rows() } else { 0 };
         (total.min(self.cap() as usize) as u16).max(1)
     }
 
@@ -556,13 +651,45 @@ impl Model {
         if self.read_only {
             header.push_str("  [read-only]");
         }
+        if self.view == ViewKind::Comments {
+            header.push_str("  [comments]");
+        }
         if self.create {
             header.push_str("  [new file]");
         }
         self.header = header;
     }
 
+    /// The section roots of the view on screen: the
+    /// outline's own sections in structure view, the
+    /// cached synthetic sections in comments view (the
+    /// cache is always populated before the view can be
+    /// entered; the fallback is defensive only).
+    fn active_sections(&self) -> &[rrg::model::Section] {
+        match self.view {
+            ViewKind::Structure => &self.outline.sections,
+            ViewKind::Comments => match &self.comments {
+                Some(data) => &data.sections,
+                None => &self.outline.sections,
+            },
+        }
+    }
+
+    /// The display tree of the view on screen (the
+    /// companion to `active_sections`).
+    fn active_nodes(&self) -> &[Node] {
+        match self.view {
+            ViewKind::Structure => &self.nodes,
+            ViewKind::Comments => match &self.comments {
+                Some(data) => &data.nodes,
+                None => &self.nodes,
+            },
+        }
+    }
+
     fn rebuild(&mut self) {
+        self.note_find_staleness();
+        let edit_search = self.edit_search_lines();
         // Create session (Step 2): there is no outline to
         // splice the buffer into — the rows are the header
         // plus the whole-file buffer's rows, rendered by the
@@ -591,6 +718,7 @@ impl Model {
                 kind: RowKind::FileHeader,
                 spans: Vec::new(),
                 reversed: None,
+                search: Vec::new(),
             }];
             match &self.edit {
                 Some(edit) => {
@@ -598,7 +726,7 @@ impl Model {
                         Some(live) => SpanProvider::live(live),
                         None => SpanProvider::new(None, edit.start_line, edit.orig_line_count()),
                     };
-                    rows.extend(edit.render_block(width, &provider));
+                    rows.extend(edit.render_block(width, &provider, &edit_search));
                     // Selection and the terminal cursor follow
                     // the buffer cursor's DISPLAY row (row 0 is
                     // the header, the buffer's display rows —
@@ -651,20 +779,42 @@ impl Model {
             EditRows {
                 path: edit.path.clone(),
                 range: edit.orig_range,
-                rows: edit.render_block(width, &provider),
+                rows: edit.render_block(width, &provider, &edit_search),
                 delta: edit.delta(),
             }
         });
-        self.rows = model::visible_rows_full(
-            &self.header,
-            &self.outline.sections,
-            &self.nodes,
-            &self.lines,
-            &self.expanded,
-            self.compact,
-            self.highlights.as_ref(),
-            edit_rows.as_ref(),
-        );
+        // The find overlay (view mode only: while editing,
+        // matches render inside the buffer rows instead).
+        // No overlay — the common, searchless case — keeps
+        // the plain full build, byte-identical to before.
+        let overlay_map = self.view_search_map();
+        let overlay = overlay_map.as_ref().map(|map| model::SearchOverlay {
+            by_line: map,
+            reveal_line: self.compact_reveal_line(),
+        });
+        self.rows = match &overlay {
+            Some(overlay) => model::visible_rows_search(
+                &self.header,
+                self.active_sections(),
+                self.active_nodes(),
+                &self.lines,
+                &self.expanded,
+                self.compact,
+                self.highlights.as_ref(),
+                edit_rows.as_ref(),
+                Some(overlay),
+            ),
+            None => model::visible_rows_full(
+                &self.header,
+                self.active_sections(),
+                self.active_nodes(),
+                &self.lines,
+                &self.expanded,
+                self.compact,
+                self.highlights.as_ref(),
+                edit_rows.as_ref(),
+            ),
+        };
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
@@ -695,7 +845,17 @@ impl Model {
     /// editing with unrefreshed edits — view mode and clean
     /// buffers never pay a poll timeout.
     pub fn rehighlight_wait(&self) -> Option<Duration> {
-        self.live.as_ref().and_then(|live| live.wait(Instant::now()))
+        let live_wait = self.live.as_ref().and_then(|live| live.wait(Instant::now()));
+        // The find refresh rides the same debounce: while
+        // edit matches are stale, the loop wakes for them
+        // too (whichever wait is shorter wins).
+        let find_wait = self.search.edit_stale_since.map(|since| {
+            crate::edit::REHIGHLIGHT_DEBOUNCE.saturating_sub(since.elapsed())
+        });
+        match (live_wait, find_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Run the debounced re-highlight, if one is due: the
@@ -724,6 +884,22 @@ impl Model {
             live.refresh(&texts, version);
         }
         self.rebuild();
+        self.refresh_find_if_due();
+    }
+
+    /// The 1-based source line the current selection sits
+    /// on (the view-mode anchor when the bar opens).
+    fn selected_line(&self) -> usize {
+        match &self.rows[self.selected].kind {
+            RowKind::Body { line_no, .. } | RowKind::RootLine { line_no } => *line_no,
+            RowKind::Section { head, .. } => {
+                model::section_at(self.active_sections(), head).start_line
+            }
+            RowKind::Edit { index } => {
+                self.edit.as_ref().map_or(1, |e| e.start_line + index)
+            }
+            RowKind::FileHeader => 1,
+        }
     }
 
     fn max_scroll(&self) -> usize {
@@ -812,116 +988,6 @@ impl Model {
         self.rebuild();
     }
 
-    /// `c`: flip compact mode (root line rows shown or
-    /// omitted). The selection stays on the same logical row
-    /// where possible — the same anchor-and-relocate the
-    /// fold rebuilds use; when the selected row itself is a
-    /// root line row that compact mode removes, the selection
-    /// stays at its (clamped) index. The toggle names itself
-    /// in the status line (`compact: on` / `compact: off`),
-    /// through the ordinary status mechanism: without it, on
-    /// a file with no root line rows the keypress changes
-    /// nothing visible and reads as a dead key.
-    /// Adopt the theme set's active preset as the rendered
-    /// theme: `theme`, `theme_invalid` and the header badge
-    /// move together. Called after the active preset or
-    /// the Custom slot changes (a `t` cycle, a live
-    /// reload); the caller rebuilds.
-    fn sync_theme_from_set(&mut self) {
-        self.theme = self.theme_set.active_theme();
-        self.theme_invalid = self.theme_set.active_invalid();
-        self.refresh_header();
-    }
-
-    /// Attach the persisted viewer state (see
-    /// `crate::state`): apply the stored choices over the
-    /// startup ones and arm write-through persistence to
-    /// `path`. `main` calls this for interactive runs
-    /// only, after construction — `--dump` runs never
-    /// reach it, so their output stays purely a function
-    /// of their flags.
-    ///
-    /// Precedence: a stored preset wins when it is
-    /// usable (a stored `Custom` with no theme file this
-    /// run falls back to the startup selection — see
-    /// `ThemeSet::try_set_active`); the stored compact
-    /// value applies unless `compact_flag` (an explicit
-    /// `--compact`) was passed, which overrides it for
-    /// this run — and a flag that displaces a stored
-    /// `false` persists the effective pair at once, like
-    /// any other change. Attaching alone writes nothing:
-    /// a run that changes nothing leaves no state file.
-    pub fn attach_state(
-        &mut self,
-        path: Option<PathBuf>,
-        stored: PersistedState,
-        compact_flag: bool,
-    ) {
-        self.state_path = path;
-        // The pair the file is known to hold — only a
-        // fully-stated file pins it; a partial file means
-        // the next change writes the whole effective pair.
-        self.state_known = match (stored.preset, stored.compact) {
-            (Some(preset), Some(compact)) => Some((preset, compact)),
-            _ => None,
-        };
-        if let Some(preset) = stored.preset {
-            let before = self.theme_set.active();
-            if self.theme_set.try_set_active(preset) && self.theme_set.active() != before {
-                self.sync_theme_from_set();
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-        }
-        if !compact_flag {
-            if let Some(stored_compact) = stored.compact {
-                if stored_compact != self.compact {
-                    self.compact = stored_compact;
-                    self.rebuild();
-                    self.ensure_selected_visible();
-                }
-            }
-        }
-        if compact_flag && stored.compact == Some(false) {
-            self.persist_state();
-        }
-    }
-
-    /// Write the effective `(preset, compact)` pair to
-    /// the state file — when this run persists (see
-    /// `attach_state`) and the pair actually moved since
-    /// the file's known contents. Best-effort by
-    /// construction (see `crate::state`): a failed write
-    /// is swallowed and the pair still counts as known,
-    /// so a broken state path costs at most one attempt
-    /// per change, never a retry loop or a message.
-    fn persist_state(&mut self) {
-        let Some(path) = self.state_path.clone() else {
-            return;
-        };
-        let pair = (self.theme_set.active(), self.compact);
-        if self.state_known == Some(pair) {
-            return;
-        }
-        crate::state::save_to_path(&path, pair.0, pair.1);
-        self.state_known = Some(pair);
-    }
-
-    /// The `t` key (view mode): cycle the theme preset —
-    /// the look swaps and redraws immediately — and name
-    /// the preset landed on in the status line, through
-    /// the ordinary status mechanism (the next real status
-    /// message replaces it). In edit mode `t` never
-    /// reaches here: it types the letter (see
-    /// `handle_edit_key`).
-    fn cycle_theme(&mut self) {
-        let preset = self.theme_set.cycle_next();
-        self.status = Some(format!("theme: {}", preset.name()));
-        self.sync_theme_from_set();
-        self.rebuild();
-        self.ensure_selected_visible();
-        self.persist_state();
-    }
 
     /// How long the event loop may block before it must
     /// wake anyway: the sooner of the re-highlight
@@ -931,42 +997,117 @@ impl Model {
     /// stat per tick plus a no-diff redraw.
     pub fn poll_wait(&self) -> Duration {
         const THEME_POLL_TICK: Duration = Duration::from_millis(500);
+        // While an AI request streams, wake often enough
+        // that tokens render as they land.
+        if self.ai.streaming() {
+            return Duration::from_millis(50);
+        }
         match self.rehighlight_wait() {
             Some(wait) => wait.min(THEME_POLL_TICK),
             None => THEME_POLL_TICK,
         }
     }
 
-    /// One live-reload poll of the theme file (called by
-    /// the event loop on each poll timeout): stat the
-    /// file, and when its signature moved, re-resolve it
-    /// into the Custom slot. On `Custom` a change applies
-    /// immediately (an invalid edit keeps the last good
-    /// look and raises the badge; a deletion keeps the
-    /// look and clears the badge); on a built-in preset
-    /// the slot updates silently, so cycling to `Custom`
-    /// lands on the fresh file. A file appearing where
-    /// none existed joins the cycle from then on.
-    pub fn poll_theme_file(&mut self) {
-        let Some(path) = self.theme_path.clone() else {
-            return;
-        };
-        let sig = file_signature(&path);
-        if sig == self.theme_sig {
+
+    /// Compute (once per file load) and cache the
+    /// comments view's data: Module B's extraction over
+    /// the model's normalized lines — joining them
+    /// reproduces the file's line coordinates exactly,
+    /// since the extractor normalizes with the same
+    /// splitter — plus Module C's statistics over it.
+    fn ensure_comments(&mut self) {
+        if self.comments.is_some() {
             return;
         }
-        self.theme_sig = sig;
-        let changed = match sig {
-            None => self.theme_set.note_custom_deleted(),
-            Some(_) => {
-                let loaded = crate::theme::load_from_path(&path);
-                self.theme_set.note_custom_reloaded(&loaded)
+        let content = self.lines.join("\n");
+        let input = rrg::extract::SourceInput::new(&content)
+            .with_language(&self.outline.lang)
+            .with_path(std::path::Path::new(&self.path));
+        let extraction = rrg::extract::extract_comments(input);
+        self.comments = Some(crate::comments::build(&extraction, &self.outline.sections));
+    }
+
+    /// Switch the on-screen view, swapping the fold state
+    /// with the parked set so each view keeps its own
+    /// folds. The header gains/loses its `[comments]`
+    /// badge via `refresh_header`.
+    fn set_view(&mut self, view: ViewKind) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        std::mem::swap(&mut self.expanded, &mut self.parked_expanded);
+        self.refresh_header();
+        self.rebuild();
+        self.ensure_selected_visible();
+        // Find: the query survives a view switch — the
+        // matches are line-based and unchanged, but their
+        // section mapping belongs to the new tree, so the
+        // current match is re-landed (expanded into view)
+        // there.
+        if self.edit.is_none() {
+            if let Some(cur) = self.search.current {
+                self.goto_match(cur);
             }
-        };
-        if changed && self.theme_set.active() == PresetId::Custom {
-            self.sync_theme_from_set();
-            self.rebuild();
         }
+    }
+
+    /// The `m` key (view mode): toggle the comments view,
+    /// gated by Module C's statistics — the gate Jojo
+    /// settled: the section *count* decides (it is the
+    /// number of rows the view would show), the comment
+    /// *percentage* only explains, in the status line.
+    ///
+    /// * no comment profile for the file's language →
+    ///   a notice, no switch;
+    /// * fewer than 3 candidate sections → a notice
+    ///   naming the counts, no switch — but the refusal
+    ///   arms a force flag, and a second `m` press (with
+    ///   no other key in between) switches anyway: an
+    ///   explicit second press outranks the heuristic;
+    /// * otherwise the view switches, and the status
+    ///   reports the counts it switched on.
+    ///
+    /// In comments view, `m` switches back (`comments:
+    /// off`). Every effective switch persists (see
+    /// `persist_state`); a refusal does not.
+    fn toggle_comments(&mut self) {
+        if self.view == ViewKind::Comments {
+            self.comments_force = false;
+            self.set_view(ViewKind::Structure);
+            self.status = Some("comments: off".to_string());
+            self.persist_state();
+            return;
+        }
+        self.ensure_comments();
+        let (supported, count, percentage) = match &self.comments {
+            Some(data) => (
+                data.stats.supported,
+                data.stats.section_candidate_count,
+                data.stats.comment_percentage,
+            ),
+            None => (false, 0, 0.0),
+        };
+        if !supported {
+            self.status = Some(format!(
+                "comments: no comment profile for {}",
+                self.outline.lang
+            ));
+            return;
+        }
+        let percent = (percentage * 100.0).round() as i64;
+        let noun = if count == 1 { "section" } else { "sections" };
+        if count < 3 && !self.comments_force {
+            self.comments_force = true;
+            self.status = Some(format!(
+                "comments: only {count} {noun} ({percent}% of lines) — not much to show · press m again to show anyway"
+            ));
+            return;
+        }
+        self.comments_force = false;
+        self.set_view(ViewKind::Comments);
+        self.status = Some(format!("comments: {count} {noun} · {percent}% of lines"));
+        self.persist_state();
     }
 
     fn toggle_compact(&mut self) {
@@ -1025,7 +1166,7 @@ impl Model {
             // fold keys never reach here.
             RowKind::Edit { .. } => return,
         };
-        let Some(node) = find_node(&self.nodes, &target) else {
+        let Some(node) = find_node(self.active_nodes(), &target) else {
             return;
         };
         let child_heads: Vec<Path> = node.children.iter().map(|c| c.head.clone()).collect();
@@ -1104,199 +1245,6 @@ impl Model {
         self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
     }
 
-    /// The edit buffer's 1-based inclusive range for a
-    /// section: its own range plus its trailing blank gap —
-    /// blank lines after `end_line`, up to (not including)
-    /// the next section's start anywhere in the tree. The
-    /// gap before the first section stays unowned. Shared
-    /// by edit entry and the save path, so a section's
-    /// buffer range is computed exactly one way.
-    fn edit_range(&self, section: &rrg::model::Section) -> (usize, usize) {
-        let mut start_lines = std::collections::HashSet::new();
-        let mut stack: Vec<&rrg::model::Section> = self.outline.sections.iter().collect();
-        while let Some(s) = stack.pop() {
-            start_lines.insert(s.start_line);
-            stack.extend(s.children.iter());
-        }
-        let mut gap_end = section.end_line;
-        while gap_end < self.lines.len()
-            && rrg::rules::is_blank(&self.lines[gap_end])
-            && !start_lines.contains(&(gap_end + 1))
-        {
-            gap_end += 1;
-        }
-        (section.start_line, gap_end)
-    }
-
-    /// Build a fresh edit state over `section` (range from
-    /// `edit_range`, lines and endings from the raw facts,
-    /// cursor on buffer line `cursor_line`). `None` when
-    /// the view has no file backing.
-    fn make_edit_state(
-        &self,
-        path: Path,
-        section: &rrg::model::Section,
-        depth: usize,
-        cursor_line: usize,
-    ) -> Option<EditState> {
-        let raw = self.raw.as_ref()?;
-        let (start_line, gap_end) = self.edit_range(section);
-        let lines: Vec<BufLine> = raw.lines[start_line - 1..gap_end]
-            .iter()
-            .map(|l| BufLine {
-                text: l.text.clone(),
-                ending: l.ending,
-            })
-            .collect();
-        let dominant = raw.dominant_ending();
-        let above_ending = if start_line > 1 {
-            Some(raw.lines[start_line - 2].ending)
-        } else {
-            None
-        };
-        Some(EditState::new(
-            path,
-            start_line,
-            (start_line, gap_end),
-            lines,
-            cursor_line,
-            0,
-            depth,
-            dominant,
-            above_ending,
-        ))
-    }
-
-    /// Drop expanded paths that no longer resolve in the
-    /// current tree (after a save / reload re-parse).
-    fn prune_expanded(&mut self) {
-        let nodes = &self.nodes;
-        self.expanded.retain(|p| find_node(nodes, p).is_some());
-    }
-
-    /// Enter (view mode): open the selected row's section
-    /// for editing in place. Resolution: a section title →
-    /// that section (cursor at its start); a body line → its
-    /// owner section, cursor on that line; a root gap line →
-    /// the top-level section above the gap (trailing
-    /// ownership), cursor on the gap line; the file-start
-    /// gap and the file header do nothing.
-    fn enter_edit(&mut self) {
-        let (path, entry_line): (Path, Option<usize>) = match &self.rows[self.selected].kind {
-            RowKind::Section { head, .. } => (head.clone(), None),
-            RowKind::Body { owner, line_no } => (owner.clone(), Some(*line_no)),
-            RowKind::RootLine { line_no } => {
-                let line_no = *line_no;
-                let mut best: Option<(usize, Path)> = None;
-                for node in &self.nodes {
-                    let s = model::section_at(&self.outline.sections, &node.head);
-                    if s.end_line < line_no
-                        && best.as_ref().is_none_or(|(end, _)| s.end_line > *end)
-                    {
-                        best = Some((s.end_line, node.head.clone()));
-                    }
-                }
-                match best {
-                    Some((_, p)) => (p, Some(line_no)),
-                    None => return,
-                }
-            }
-            RowKind::FileHeader | RowKind::Edit { .. } => return,
-        };
-        let Some(node) = find_node(&self.nodes, &path) else {
-            return;
-        };
-        let (target, depth) = (node.target.clone(), node.depth);
-        let section = model::section_at(&self.outline.sections, &target);
-        let start_line = section.start_line;
-
-        // Gates, in order: file backing, then writability.
-        if self.raw.is_none() {
-            self.status =
-                Some("editing unavailable: this view has no file backing".to_string());
-            return;
-        }
-        let writable = match std::fs::metadata(&self.path) {
-            Ok(meta) if !meta.permissions().readonly() => {
-                // A probe only: open for writing and drop the
-                // handle immediately — never truncate.
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&self.path)
-                    .is_ok()
-            }
-            _ => false,
-        };
-        if !writable {
-            self.read_only = true;
-            self.refresh_header();
-            self.status = Some("editing unavailable: file is read-only".to_string());
-            self.rebuild();
-            return;
-        }
-
-        self.expanded.insert(path.clone());
-        let cursor_line = entry_line.map(|n| n - start_line).unwrap_or(0);
-        let section = model::section_at(&self.outline.sections, &target);
-        let Some(state) = self.make_edit_state(path, section, depth, cursor_line) else {
-            return;
-        };
-        self.live = make_live(
-            &self.outline.lang,
-            self.lines.clone(),
-            self.highlights.as_ref(),
-            state.start_line,
-            state.orig_range,
-        );
-        self.edit = Some(state);
-        self.status = Some(EDIT_HINT.to_string());
-        self.rebuild();
-        self.ensure_selected_visible();
-    }
-
-    /// Leave edit mode, dropping the buffer; the selection
-    /// lands on the edited section's header row if present.
-    /// Returns true when the whole session should end:
-    /// a create session has no view to return to, so
-    /// leaving its buffer quits the viewer (nothing was
-    /// ever written to disk for it).
-    fn exit_edit(&mut self) -> bool {
-        let Some(edit) = self.edit.take() else {
-            return self.create;
-        };
-        self.edit_drag = None;
-        self.last_edit_click = None;
-        self.live = None;
-        let path = edit.path.clone();
-        self.status = None;
-        self.cursor_pos = None;
-        self.rebuild();
-        if let Some(i) = self.rows.iter().position(
-            |r| matches!(&r.kind, RowKind::Section { head, .. } if *head == path),
-        ) {
-            self.selected = i;
-        }
-        self.ensure_selected_visible();
-        self.create
-    }
-
-    /// Esc inside edit mode: ask before discarding a
-    /// dirty buffer; a clean buffer exits at once. Returns
-    /// true when the session should end (see `exit_edit`).
-    fn esc_edit(&mut self) -> bool {
-        let dirty = self.edit.as_ref().is_some_and(|e| e.dirty);
-        if dirty {
-            if let Some(edit) = &mut self.edit {
-                edit.pending = Some(Pending::Discard);
-            }
-            self.status =
-                Some("Discard unsaved changes? y = discard · n/Esc = keep editing".to_string());
-            false
-        } else {
-            self.exit_edit()
-        }
-    }
-
     /// Take the pending clipboard payload as an OSC 52
     /// sequence, if a copy/cut has produced one. The event
     /// loop calls this only after `Terminal::draw` has
@@ -1306,38 +1254,6 @@ impl Model {
         self.clipboard_payload
             .take()
             .map(|text| clipboard::osc52_sequence(&text))
-    }
-
-    /// Ctrl+C / Ctrl+X in edit mode (item 4): copy or cut
-    /// the active selection to the terminal clipboard via
-    /// OSC 52. Copy is pure selection state — the buffer,
-    /// its dirty flag/version, and the selection itself are
-    /// all preserved. Cut first records the exact payload,
-    /// then deletes the selection through `EditState`'s
-    /// ordinary one-mutation path. With no selection both
-    /// are explicit no-ops: a status note, no payload, and
-    /// no guessed line copy.
-    fn copy_or_cut_selection(&mut self, cut: bool) {
-        let text = if cut {
-            self.edit.as_mut().and_then(|edit| edit.cut_selection())
-        } else {
-            self.edit.as_ref().and_then(|edit| edit.selected_text())
-        };
-        let Some(text) = text else {
-            self.clipboard_payload = None;
-            self.status = Some("nothing selected".to_string());
-            return;
-        };
-        let count = text.chars().count();
-        self.clipboard_payload = Some(text);
-        self.status = Some(format!(
-            "{} {count} chars",
-            if cut { "cut" } else { "copied" }
-        ));
-        if cut {
-            self.rebuild();
-            self.ensure_selected_visible();
-        }
     }
 
     /// A bracketed-paste event, when the terminal/crossterm
@@ -1350,8 +1266,40 @@ impl Model {
     /// does. Paste is ignored outside edit mode and while
     /// a confirmation is pending, mirroring key handling.
     pub fn handle_paste(&mut self, text: &str) {
+        // With the AI panel open, the paste goes to its
+        // input (newlines become spaces — the input is
+        // one logical line).
+        if self.ai.open {
+            for c in text.chars() {
+                self.ai_insert(if c == '\r' || c == '\n' { ' ' } else { c });
+            }
+            return;
+        }
+        // With the find bar open, the paste goes to the
+        // query instead (newlines stripped — the query is
+        // one line).
+        if self.search.bar_open {
+            let mut changed = false;
+            for c in text.chars() {
+                if c == '\r' || c == '\n' {
+                    continue;
+                }
+                self.bar_insert(c);
+                changed = true;
+            }
+            if changed {
+                self.search_query_changed();
+            }
+            return;
+        }
         if self.edit.as_ref().is_none_or(|edit| edit.pending.is_some()) {
             return;
+        }
+        // The whole paste is ONE undo unit, however many
+        // insert/split calls it decomposes into (the undo
+        // checkpoint's grouping; see `EditState::record`).
+        if let Some(edit) = &mut self.edit {
+            edit.begin_undo_group();
         }
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
@@ -1377,535 +1325,77 @@ impl Model {
                 }
             }
         }
+        if let Some(edit) = &mut self.edit {
+            edit.end_undo_group();
+        }
         if self.edit.is_some() {
             self.rebuild();
             self.ensure_selected_visible();
         }
     }
 
-    /// Reload the file from disk, discarding the edit
-    /// buffer (the `y` answer to a refused save's reload
-    /// offer). On success the loaded file is adopted
-    /// wholesale and edit mode closes; on failure the
-    /// buffer stays exactly as it was.
-    ///
-    /// In a create session this is the abandon path of the
-    /// first save's absent-baseline guard: there is no
-    /// on-disk outline of *this* session's to reload, so
-    /// "reload" means opening the now-existing file as an
-    /// ordinary view session — the create state (and its
-    /// `[new file]` badge) is dropped along with the
-    /// unsaved buffer.
-    fn reload_from_disk(&mut self) {
-        match outline::process_file(&self.path, &LazyProfiles::new(None)) {
-            Ok(loaded) => {
-                let was_create = self.create;
-                let outline::Loaded {
-                    outline,
-                    lines,
-                    tree_warning,
-                    raw,
-                } = loaded;
-                self.outline = outline;
-                self.lines = lines;
-                self.tree_warning = tree_warning;
-                self.raw = raw;
-                self.create = false;
-                self.nodes = model::build_tree(&self.outline.sections);
-                self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
-                self.refresh_header();
-                self.prune_expanded();
-                self.edit = None;
-                self.edit_drag = None;
-                self.last_edit_click = None;
-                self.live = None;
-                self.cursor_pos = None;
-                self.status = Some(if was_create {
-                    "opened the existing file — create buffer discarded".to_string()
-                } else {
-                    "reloaded from disk — edits discarded".to_string()
-                });
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            Err(e) => {
-                let reason = match e {
-                    outline::LoadError::Failed(reason) => reason,
-                    outline::LoadError::Skipped(notice) => notice,
-                };
-                if let Some(edit) = &mut self.edit {
-                    edit.pending = None;
-                }
-                self.status = Some(format!("reload failed: {reason}"));
-            }
-        }
-    }
-
-    /// Ctrl+S in edit mode: save-and-stay.
-    ///
-    /// Hash guard first: the file is re-read and its hash
-    /// compared with the hash captured at open / last save.
-    /// A mismatch refuses the write and offers a reload
-    /// (`Pending::Reload`) — the buffer is never written
-    /// over someone else's change. When the guard passes,
-    /// the buffer is spliced into a CLONE of the raw facts
-    /// (so a failed write leaves the in-memory facts
-    /// untouched), reconstructed, and written in place
-    /// (truncate + write, never temp-file + rename). The
-    /// written bytes are then re-parsed and adopted, and —
-    /// the save-and-stay heart — if the edited section's
-    /// index-path still resolves, edit mode continues on a
-    /// fresh buffer over its new range; if it no longer
-    /// resolves, the file is still saved and edit mode
-    /// closes with a notice.
-    /// Ctrl+S in a create session: the first save
-    /// (Step 2 Stage 2).
-    ///
-    /// The create session's baseline is "file absent", so
-    /// the guard is the mirror of `save_edit`'s hash guard:
-    /// if the target exists on disk at save time, the save
-    /// REFUSES — nothing is written — and offers the same
-    /// `Pending::Reload` choice. Here "reload" (`y`) means
-    /// abandoning the create buffer and opening the
-    /// now-existing file as an ordinary view session (see
-    /// `reload_from_disk`); any other key dismisses the
-    /// refusal and keeps editing the unsaved buffer.
-    ///
-    /// The parent directory must exist: a missing parent
-    /// fails the save with a status naming the directory
-    /// (no directories are ever created), buffer intact.
-    ///
-    /// On success the buffer's bytes (each line's text
-    /// joined with its own ending — a new line carries the
-    /// OS-conventional default ending from Stage 1, no BOM,
-    /// final newline exactly as typed) are written in place
-    /// with the same `fs::write` as Step 1's save, and the
-    /// session transitions to an ordinary view session by
-    /// re-loading the just-written file through the normal
-    /// load path (`outline::process_file` — the same path a
-    /// normal open uses, raw facts and all), landing in
-    /// VIEW mode with status `created`. If that re-load
-    /// somehow fails on a file that was just written, the
-    /// written bytes are adopted in memory instead (parsed
-    /// via the published `outline_text` wrapper and
-    /// `RawFile::parse`), so the session never stays a
-    /// create session pointing at a file it just created.
-    fn save_create(&mut self) {
-        let Some(edit) = self.edit.as_ref() else {
-            return;
-        };
-        let buffer_lines: Vec<RawLine> = edit
-            .lines
-            .iter()
-            .map(|l| RawLine {
-                text: l.text.clone(),
-                ending: l.ending,
-            })
-            .collect();
-
-        // Absent-baseline guard: the target must still be
-        // absent. (`symlink_metadata`, so even a dangling
-        // symlink counts as existing — never overwrite
-        // anything the session did not create.)
-        if std::path::Path::new(&self.path).symlink_metadata().is_ok() {
-            if let Some(edit) = &mut self.edit {
-                edit.pending = Some(Pending::Reload);
-            }
-            self.status = Some(
-                "file now exists on disk — save refused · y = open existing file & discard buffer · n/Esc = keep editing"
-                    .to_string(),
-            );
-            return;
-        }
-
-        // Parent check: the directory must already exist.
-        if let Some(parent) = std::path::Path::new(&self.path).parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                self.status = Some(format!(
-                    "save failed: parent directory does not exist: {}",
-                    parent.display()
-                ));
-                return;
-            }
-        }
-
-        // Write the buffer bytes in place.
-        let new_raw = RawFile {
-            bom: false,
-            lines: buffer_lines,
-            hash: String::new(),
-        };
-        let bytes = new_raw.reconstruct();
-        if let Err(e) = std::fs::write(&self.path, &bytes) {
-            self.status = Some(format!("save failed: {e}"));
-            return;
-        }
-
-        // Transition: adopt the just-written file exactly
-        // as a normal open would load it.
-        let loaded = match outline::process_file(&self.path, &LazyProfiles::new(None)) {
-            Ok(loaded) => loaded,
-            Err(_) => {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                let (outline, lines) =
-                    outline::outline_loaded(&self.path, &bytes, &text, &LazyProfiles::new(None));
-                let mut loaded = outline::finish(outline, lines);
-                loaded.raw = Some(RawFile::parse(&bytes));
-                loaded
-            }
-        };
-        let outline::Loaded {
-            outline,
-            lines,
-            tree_warning,
-            raw,
-        } = loaded;
-        self.outline = outline;
-        self.lines = lines;
-        self.tree_warning = tree_warning;
-        self.raw = raw;
-        self.create = false;
-        self.nodes = model::build_tree(&self.outline.sections);
-        self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
-        self.refresh_header();
-        self.expanded.clear();
-        self.edit = None;
-        self.edit_drag = None;
-        self.last_edit_click = None;
-        self.live = None;
-        self.cursor_pos = None;
-        self.status = Some("created".to_string());
-        self.rebuild();
-        // Land where a normal open lands: the first row
-        // below the header.
-        self.selected = if self.rows.len() > 1 { 1 } else { 0 };
-        self.ensure_selected_visible();
-    }
-
-    fn save_edit(&mut self) {
-        // A create session's Ctrl+S is the first save.
-        if self.create {
-            self.save_create();
-            return;
-        }
-        let Some(edit) = self.edit.as_ref() else {
-            return;
-        };
-        let (orig_range, path) = (edit.orig_range, edit.path.clone());
-        let buffer_lines: Vec<RawLine> = edit
-            .lines
-            .iter()
-            .map(|l| RawLine {
-                text: l.text.clone(),
-                ending: l.ending,
-            })
-            .collect();
-
-        // Hash guard first.
-        let disk_bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.status = Some(format!("save failed: {e}"));
-                return;
-            }
-        };
-        let Some(raw) = self.raw.as_ref() else {
-            self.status = Some("save failed: this view has no file backing".to_string());
-            return;
-        };
-        if rrg::rules::fnv1a_hex(&disk_bytes) != raw.hash {
-            if let Some(edit) = &mut self.edit {
-                edit.pending = Some(Pending::Reload);
-            }
-            self.status = Some(
-                "file changed on disk — save refused · y = reload & discard edits · n/Esc = keep editing"
-                    .to_string(),
-            );
-            return;
-        }
-
-        // Splice on a clone, reconstruct, write in place.
-        let mut new_raw = raw.clone();
-        new_raw.splice(orig_range.0, orig_range.1, buffer_lines);
-        let bytes = new_raw.reconstruct();
-        if let Err(e) = std::fs::write(&self.path, &bytes) {
-            self.status = Some(format!("save failed: {e}"));
-            return;
-        }
-        self.raw = Some(new_raw);
-
-        // Re-parse the written bytes and adopt the result.
-        let text = match String::from_utf8(bytes.clone()) {
-            Ok(text) => text,
-            Err(_) => {
-                // The splice only ever carries text the
-                // pipeline already validated, so this is
-                // unreachable in practice; fall back to a
-                // full reload rather than guessing.
-                self.reload_from_disk();
-                return;
-            }
-        };
-        let (outline, lines) =
-            outline::outline_loaded(&self.path, &bytes, &text, &LazyProfiles::new(None));
-        let loaded = outline::finish(outline, lines);
-        self.outline = loaded.outline;
-        self.lines = loaded.lines;
-        self.tree_warning = loaded.tree_warning;
-        self.nodes = model::build_tree(&self.outline.sections);
-        self.highlights = highlight::highlight_with_fallback(&self.outline.lang, &self.lines);
-        self.refresh_header();
-        self.prune_expanded();
-
-        // Save-and-stay: re-enter the same section on a
-        // fresh buffer over its new range, if it survives.
-        let target_depth = find_node(&self.nodes, &path).map(|n| (n.target.clone(), n.depth));
-        match target_depth {
-            Some((target, depth)) => {
-                let section = model::section_at(&self.outline.sections, &target);
-                match self.make_edit_state(path.clone(), section, depth, 0) {
-                    Some(state) => {
-                        self.expanded.insert(path);
-                        // The live provider's baseline is
-                        // the new file state from here on.
-                        let (start_line, orig_range) = (state.start_line, state.orig_range);
-                        let lang = self.outline.lang.clone();
-                        let file_lines = self.lines.clone();
-                        if highlight::is_fallback_lang(&lang) {
-                            // Static spans (see `make_live`):
-                            // no live provider after a save
-                            // either — the re-read above has
-                            // already refreshed the at-open
-                            // spans for the new file state.
-                            self.live = None;
-                        } else {
-                            match &mut self.live {
-                                Some(live) => live.rebaseline(
-                                    lang,
-                                    file_lines,
-                                    self.highlights.as_ref(),
-                                    start_line,
-                                    orig_range,
-                                ),
-                                None => {
-                                    self.live = Some(LiveHighlights::new(
-                                        lang,
-                                        file_lines,
-                                        self.highlights.as_ref(),
-                                        start_line,
-                                        orig_range,
-                                    ))
-                                }
-                            }
-                        }
-                        self.edit = Some(state);
-                        self.status = Some("saved".to_string());
-                    }
-                    None => {
-                        self.edit = None;
-                        self.live = None;
-                        self.status = Some("saved".to_string());
-                    }
-                }
-            }
-            None => {
-                self.edit = None;
-                self.live = None;
-                self.cursor_pos = None;
-                self.status = Some(
-                    "saved — that section no longer exists in the new outline; edit closed"
-                        .to_string(),
-                );
-            }
-        }
-        // The save refreshed (or closed) the buffer: no
-        // mouse gesture survives into it.
-        self.edit_drag = None;
-        self.last_edit_click = None;
-        self.rebuild();
-        self.ensure_selected_visible();
-    }
-
-    fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
-        // A pending reload offer (a refused save) swallows
-        // all keys: `y` reloads and discards the buffer —
-        // in a create session, it opens the now-existing
-        // file and discards the create buffer (see
-        // `reload_from_disk`); any other key keeps editing
-        // with the buffer intact.
-        if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Reload)) {
-            // Clipboard keys are inert while a confirmation
-            // is pending: they must not accidentally count
-            // as the generic "any other key" dismissal below.
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('c' | 'C' | 'x' | 'X'))
-            {
-                return false;
-            }
-            match key.code {
-                KeyCode::Char('y') => self.reload_from_disk(),
-                _ => {
-                    if let Some(edit) = &mut self.edit {
-                        edit.pending = None;
-                    }
-                    self.status = Some(EDIT_HINT.to_string());
-                }
-            }
-            return false;
-        }
-        // A pending discard confirmation swallows all keys.
-        if self.edit.as_ref().is_some_and(|e| e.pending == Some(Pending::Discard)) {
-            match key.code {
-                KeyCode::Char('y') => return self.exit_edit(),
-                KeyCode::Char('n') | KeyCode::Esc => {
-                    if let Some(edit) = &mut self.edit {
-                        edit.pending = None;
-                    }
-                    self.status = Some(EDIT_HINT.to_string());
-                }
-                _ => {}
-            }
-            return false;
-        }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Esc => return self.esc_edit(),
-            // Clipboard (item 4): Ctrl+C copies and
-            // Ctrl+X cuts the selection via OSC 52.
-            // Neither discards or exits; Esc remains the
-            // discard path. The payload is emitted by the
-            // event loop after the next frame (see
-            // `take_clipboard_osc52`).
-            KeyCode::Char('c' | 'C') if ctrl => self.copy_or_cut_selection(false),
-            KeyCode::Char('x' | 'X') if ctrl => self.copy_or_cut_selection(true),
-            KeyCode::Char('s') if ctrl => self.save_edit(),
-            KeyCode::Enter => {
-                if let Some(edit) = &mut self.edit {
-                    edit.split();
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            // Backspace: with Ctrl it deletes back to the
-            // word-left target (or the selection, when one
-            // is active) — editing fine-tuning item 2.
-            // Crossterm reports a modified Backspace as
-            // KeyCode::Backspace with the CONTROL modifier,
-            // which is the form handled here.
-            KeyCode::Backspace => {
-                if let Some(edit) = &mut self.edit {
-                    if ctrl {
-                        edit.delete_word_left();
-                    } else {
-                        edit.backspace();
-                    }
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            KeyCode::Delete => {
-                if let Some(edit) = &mut self.edit {
-                    edit.delete_forward();
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            // Arrows / Home / End: with Shift they EXTEND
-            // the text selection (anchor + active cursor);
-            // without, they move and collapse it. The
-            // collapse rules live on `EditState`'s moves.
-            // With Ctrl the arrows move by WORDS (item 2):
-            // Ctrl+Shift extends the selection word-wise,
-            // plain Ctrl moves and collapses it.
-            KeyCode::Left => {
-                if let Some(edit) = &mut self.edit {
-                    if ctrl && shift {
-                        edit.move_word_left_extend();
-                    } else if ctrl {
-                        edit.move_word_left();
-                    } else if shift {
-                        edit.move_left_extend();
-                    } else {
-                        edit.move_left();
-                    }
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            KeyCode::Right => {
-                if let Some(edit) = &mut self.edit {
-                    if ctrl && shift {
-                        edit.move_word_right_extend();
-                    } else if ctrl {
-                        edit.move_word_right();
-                    } else if shift {
-                        edit.move_right_extend();
-                    } else {
-                        edit.move_right();
-                    }
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            KeyCode::Up => {
-                if let Some(edit) = &mut self.edit {
-                    if shift {
-                        edit.move_up_extend();
-                    } else {
-                        edit.move_up();
-                    }
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            KeyCode::Down => {
-                if let Some(edit) = &mut self.edit {
-                    if shift {
-                        edit.move_down_extend();
-                    } else {
-                        edit.move_down();
-                    }
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            KeyCode::Home => {
-                if let Some(edit) = &mut self.edit {
-                    if shift {
-                        edit.home_extend();
-                    } else {
-                        edit.home();
-                    }
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            KeyCode::End => {
-                if let Some(edit) = &mut self.edit {
-                    if shift {
-                        edit.end_extend();
-                    } else {
-                        edit.end();
-                    }
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                if let Some(edit) = &mut self.edit {
-                    edit.insert_char(c);
-                }
-                self.rebuild();
-                self.ensure_selected_visible();
-            }
-            _ => {}
-        }
-        false
-    }
-
     fn handle_key(&mut self, key: KeyEvent) -> bool {
+        // Any key other than `m` itself disarms an armed
+        // comments force press (see `toggle_comments`):
+        // the "press m again" offer only survives until
+        // the next keypress.
+        if key.code != KeyCode::Char('m') {
+            self.comments_force = false;
+        }
+        // A rendered-text selection (view mode / AI
+        // panel) intercepts two keys before anything
+        // else: Esc clears it — instead of quitting the
+        // viewer or closing the panel — and Ctrl+C
+        // copies it (in view mode Ctrl+C is otherwise
+        // the established no-op; in the panel it was
+        // inert). Any other key clears the selection as
+        // a side effect of acting, so no stale highlight
+        // survives the action it precedes. Two exceptions:
+        // `a` with an outline selection (panel closed)
+        // does NOT clear — the ask snapshots the
+        // selection as its target instead (see
+        // `selection_target`); and while the panel is
+        // open, an outline selection is the marker of
+        // what was sent, so panel keys leave it entirely
+        // alone (Esc closes the panel, Ctrl+C is the
+        // panel's own business then). A title click's
+        // section selection counts as an outline
+        // selection for every one of these rules.
+        if self.edit.is_none()
+            && (self.selection.is_some() || self.selection_section.is_some())
+        {
+            let outline_sel = self.selection_section.is_some()
+                || matches!(
+                    self.selection,
+                    Some(s) if s.region == crate::textsel::SelRegion::Outline
+                );
+            let ask_trigger =
+                key.code == KeyCode::Char('a') && !self.ai.open && outline_sel;
+            let sent_marker = self.ai.open && outline_sel;
+            if !ask_trigger && !sent_marker {
+                if key.code == KeyCode::Esc {
+                    self.clear_selection();
+                    return false;
+                }
+                if matches!(key.code, KeyCode::Char('c' | 'C'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    self.copy_rendered_selection();
+                    return false;
+                }
+                self.clear_selection();
+            }
+        }
+        // The find bar owns the keys while it is open, in
+        // either mode.
+        if self.search.bar_open {
+            return self.handle_bar_key(key);
+        }
+        // The AI panel owns the keys while it is open
+        // (it only opens in view mode).
+        if self.ai.open {
+            return self.handle_ai_key(key);
+        }
         if self.edit.is_some() {
             return self.handle_edit_key(key);
         }
@@ -1920,7 +1410,26 @@ impl Model {
             // must precede plain `c` (compact toggle).
             KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Char('c') => self.toggle_compact(),
+            KeyCode::Char('m') => self.toggle_comments(),
             KeyCode::Char('t') => self.cycle_theme(),
+            // AI ask (Phase 1, explain only): opens the
+            // conversation panel — or the setup notice
+            // when no key is configured.
+            KeyCode::Char('a') => self.open_ai_panel(),
+            // Find: `/` or Ctrl+F opens the bar; with a
+            // live search and the bar closed, `n` / `N`
+            // cycle (wrapping) and announce on the status
+            // line.
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_find_bar()
+            }
+            KeyCode::Char('/') => self.open_find_bar(),
+            KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cycle_match(1)
+            }
+            KeyCode::Char('N') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cycle_match(-1)
+            }
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.page(-1),
@@ -1945,7 +1454,21 @@ impl Model {
         (self.area.height as usize)
             .saturating_sub(if self.framed() { 2 } else { 0 })
             .saturating_sub(if self.has_footer_row() { 1 } else { 0 })
+            .saturating_sub(if self.search.bar_open { 1 } else { 0 })
+            .saturating_sub(if self.ai.open { self.panel_rows() } else { 0 })
             .max(1)
+    }
+
+    /// The AI panel's height in rows: ~40% of the
+    /// terminal height, floored so the transcript,
+    /// preview and input always fit, and capped so a
+    /// tall terminal does not give the panel the run of
+    /// the frame. One definition shared by
+    /// `desired_height`, `content_height` and the draw,
+    /// so they cannot drift.
+    fn panel_rows(&self) -> usize {
+        ((self.term_size.1 as usize * 2 / 5).clamp(5, 16))
+            .min(self.term_size.1.saturating_sub(4).max(5) as usize)
     }
 
     /// The footer's position indicator: `line X / Y`,
@@ -2010,7 +1533,7 @@ impl Model {
             };
             let indicator = self.position_indicator();
             let mut spans = vec![Span::styled(status.to_string(), style)];
-            if let Some(pad) = right_align_pad(status, &indicator, width) {
+            if let Some(pad) = render::right_align_pad(status, &indicator, width) {
                 spans.push(Span::raw(" ".repeat(pad)));
                 spans.push(Span::raw(indicator));
             }
@@ -2061,7 +1584,7 @@ impl Model {
                 }
             }
             let indicator = self.position_indicator();
-            if let Some(pad) = right_align_pad_width(used, &indicator, width) {
+            if let Some(pad) = render::right_align_pad_width(used, &indicator, width) {
                 spans.push(Span::raw(" ".repeat(pad)));
                 spans.push(Span::raw(indicator));
             }
@@ -2078,173 +1601,90 @@ impl Model {
     /// The edit block's first and last row indices in
     /// `rows` (the buffer's display rows are contiguous),
     /// when an edit session is rendering.
-    fn edit_block_bounds(&self) -> Option<(usize, usize)> {
-        let first = self
-            .rows
-            .iter()
-            .position(|r| matches!(r.kind, RowKind::Edit { .. }))?;
-        let last = self
-            .rows
-            .iter()
-            .rposition(|r| matches!(r.kind, RowKind::Edit { .. }))?;
-        Some((first, last))
-    }
-
-    /// Map a model row index + a column within that row to
-    /// a buffer position (item 3), or `None` when the row
-    /// is not the edit block's. A row index past the last
-    /// model row (blank viewport space below the content)
-    /// maps to the buffer's end position. With
-    /// `clamp_to_block` (drags), a row outside the block
-    /// clamps to the nearest block row instead of being
-    /// ignored — a drag that strays over the surrounding
-    /// outline rows still extends to the block's edge.
-    fn edit_position_at(
-        &self,
-        row_idx: usize,
-        col: usize,
-        clamp_to_block: bool,
-    ) -> Option<(usize, usize)> {
-        let edit = self.edit.as_ref()?;
-        let (first, last) = self.edit_block_bounds()?;
-        if row_idx >= self.rows.len() {
-            return Some(edit.buffer_end());
-        }
-        let idx = if matches!(self.rows[row_idx].kind, RowKind::Edit { .. }) {
-            row_idx
-        } else if clamp_to_block {
-            if row_idx < first {
-                first
-            } else {
-                last
-            }
-        } else {
-            return None;
-        };
-        let width = model::gutter_width(self.lines.len(), edit.delta());
-        Some(edit.position_at_display(width, idx - first, col))
-    }
-
-    /// Edit-mode left press (item 3): place the cursor in
-    /// the buffer — or, on a second press on the same cell
-    /// within ~350 ms, select the run under the pointer.
-    /// Presses on the file header, the status line, rows
-    /// outside the edit block, or anywhere outside the
-    /// viewport are ignored; a press in blank space below
-    /// the last model row lands on the buffer's end. While
-    /// a confirmation is pending (discard / reload), the
-    /// mouse is ignored entirely, exactly as the keyboard
-    /// is swallowed by the prompt.
-    fn handle_edit_mouse_down(&mut self, m: MouseEvent) {
-        if self.edit.as_ref().is_some_and(|e| e.pending.is_some()) {
-            self.edit_drag = None;
-            return;
-        }
-        let (content_x, content_y) = self.content_origin();
-        if m.column < content_x || m.column >= content_x + self.content_width() {
-            return;
-        }
-        let content_h = self.content_height();
-        if m.row < content_y || m.row >= content_y + content_h as u16 {
-            return; // above the content, or on the footer/border rows
-        }
-        let row_idx = self.first_rendered_index() + (m.row - content_y) as usize;
-        let col = (m.column - content_x) as usize;
-        let Some(pos) = self.edit_position_at(row_idx, col, false) else {
-            self.edit_drag = None;
-            return;
-        };
-        // Double-click: a second press on the same cell
-        // within the window selects the run there.
-        let now = Instant::now();
-        if let Some((t, c, r)) = self.last_edit_click {
-            if c == m.column && r == m.row && now.duration_since(t) < Duration::from_millis(350) {
-                self.last_edit_click = None;
-                let range = self.edit.as_mut().and_then(|e| e.select_run_at(pos));
-                self.edit_drag = Some(EditDrag {
-                    anchor: range.map_or(pos, |(start, _)| start),
-                    word: range,
-                });
-                self.rebuild();
-                return;
-            }
-        }
-        self.last_edit_click = Some((now, m.column, m.row));
-        if let Some(edit) = &mut self.edit {
-            edit.mouse_place(pos);
-        }
-        self.edit_drag = Some(EditDrag {
-            anchor: pos,
-            word: None,
-        });
-        self.rebuild();
-    }
-
-    /// Edit-mode drag (item 3): the selection's active end
-    /// follows the pointer, anchored at the press position
-    /// (or extending word-wise from a double-click's run).
-    /// Edge auto-scroll is event-driven and deliberately
-    /// simple: a drag event reported above the viewport
-    /// scrolls up one display row and targets the first
-    /// visible row; one reported below the viewport
-    /// (including over the status line) scrolls down one
-    /// row and targets the last visible row. There is no
-    /// timer — a pointer held still at the edge does not
-    /// keep scrolling.
-    fn handle_edit_mouse_drag(&mut self, m: MouseEvent) {
-        let Some(drag) = self.edit_drag else {
-            return;
-        };
-        if self.edit.as_ref().is_some_and(|e| e.pending.is_some()) {
-            return;
-        }
-        let (content_x, content_y) = self.content_origin();
-        let content_h = self.content_height();
-        let col = m.column.saturating_sub(content_x) as usize;
-        let row_idx = if m.row < content_y {
-            self.scroll_by(-1);
-            self.first_rendered_index()
-        } else if m.row >= content_y + content_h as u16 {
-            self.scroll_by(1);
-            self.first_rendered_index() + content_h - 1
-        } else {
-            self.first_rendered_index() + (m.row - content_y) as usize
-        };
-        let Some(pos) = self.edit_position_at(row_idx, col, true) else {
-            return;
-        };
-        match drag.word {
-            // Extending a double-click's run: word-wise —
-            // the active end jumps to the run boundary on
-            // the pointer's side, the run's other edge
-            // becomes the fixed end; back inside the run,
-            // the original selection is restored.
-            Some((start, end)) => {
-                let target = self.edit.as_ref().and_then(|e| e.run_range_at(pos));
-                if pos < start {
-                    let to = target.map_or(pos, |(s, _)| s);
-                    if let Some(edit) = &mut self.edit {
-                        edit.mouse_extend(end, to);
-                    }
-                } else if pos > end {
-                    let to = target.map_or(pos, |(_, e)| e);
-                    if let Some(edit) = &mut self.edit {
-                        edit.mouse_extend(start, to);
-                    }
-                } else if let Some(edit) = &mut self.edit {
-                    edit.mouse_extend(start, end);
-                }
-            }
-            None => {
-                if let Some(edit) = &mut self.edit {
-                    edit.mouse_extend(drag.anchor, pos);
-                }
-            }
-        }
-        self.rebuild();
-    }
 
     fn handle_mouse(&mut self, m: MouseEvent) {
+        // Rendered-text selection (view mode and the AI
+        // panel; edit mode keeps its own mouse path
+        // untouched below): a press is recorded, a drag
+        // past the threshold selects, a release either
+        // finalises the selection or performs the
+        // deferred click. Scrolling clears a selection.
+        if self.edit.is_none() {
+            match m.kind {
+                // Right-click inside an active outline
+                // selection (panel closed) asks about the
+                // selection — the mouse twin of pressing
+                // `a` with one. Anywhere else, or with no
+                // selection, a right-click does nothing.
+                MouseEventKind::Down(MouseButton::Right) => {
+                    if self.ai_ask_from_selection_at(m.column, m.row) {
+                        return;
+                    }
+                }
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                    self.clear_selection();
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if self.press_begin(m.column, m.row) {
+                        return;
+                    }
+                    self.clear_selection();
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if self.press_drag(m.column, m.row) {
+                        return;
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if self.press_end(m.column, m.row) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The AI panel owns the mouse while it is open:
+        // the wheel scrolls the transcript, a click on a
+        // thinking header toggles it, and nothing reaches
+        // the rows behind it.
+        if self.ai.open {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.ai_scroll(3),
+                MouseEventKind::ScrollUp => self.ai_scroll(-3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(_, entry)) = self
+                        .ai
+                        .thinking_hits
+                        .iter()
+                        .find(|(row, _)| *row == m.row)
+                    {
+                        self.ai_toggle_thinking(entry);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        // The find bar owns the mouse while it is open:
+        // its buttons act, the wheel still scrolls, and
+        // nothing else reaches the rows or the buffer.
+        if self.search.bar_open {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.scroll_by(3),
+                MouseEventKind::ScrollUp => self.scroll_by(-3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(button) = self.bar_button_at(m.column, m.row) {
+                        match button {
+                            find_bar::BarButton::Prev => self.cycle_match(-1),
+                            find_bar::BarButton::Next => self.cycle_match(1),
+                            find_bar::BarButton::Close => self.close_find_bar(true),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match m.kind {
             // The wheel scrolls the viewport by display
             // rows in both modes (in edit mode it has always
@@ -2348,3365 +1788,15 @@ fn file_signature(path: &std::path::Path) -> Option<(SystemTime, u64)> {
     Some((md.modified().ok()?, md.len()))
 }
 
-fn right_align_pad(left: &str, indicator: &str, width: usize) -> Option<usize> {
-    right_align_pad_width(UnicodeWidthStr::width(left), indicator, width)
-}
 
-fn right_align_pad_width(left_width: usize, indicator: &str, width: usize) -> Option<usize> {
-    let iw = UnicodeWidthStr::width(indicator);
-    if left_width + 1 + iw > width {
-        None
-    } else {
-        Some(width - left_width - iw)
-    }
-}
-
-/// Truncate `text` in the MIDDLE with `…` when its display
-/// width exceeds `width`: the head and tail are kept, the
-/// middle is cut. Used for the border title (the file
-/// header), whose ends — the path's start and its badges —
-/// are both informative.
-fn truncate_middle(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= width {
-        return text.to_string();
-    }
-    if width == 1 {
-        return "…".to_string();
-    }
-    let budget = width - 1; // the ellipsis takes one cell
-    let left_budget = budget / 2;
-    let right_budget = budget - left_budget;
-    let mut left = String::new();
-    let mut used = 0usize;
-    for c in text.chars() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > left_budget {
-            break;
-        }
-        used += w;
-        left.push(c);
-    }
-    let mut right = String::new();
-    let mut used = 0usize;
-    for c in text.chars().rev() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > right_budget {
-            break;
-        }
-        used += w;
-        right.insert(0, c);
-    }
-    format!("{left}…{right}")
-}
-
-/// The view-mode clip marker (long-line handling, Feature
-/// 2): when a row's display width exceeds the frame width,
-/// the row would be hard-clipped at the right edge with no
-/// sign anything was cut — so the LAST visible cell shows
-/// `…` (the same glyph `--dump` uses for truncated
-/// descriptions), replacing the final visible glyph.
-///
-/// Purely a frame-render behaviour, applied in `draw` to
-/// view-mode rows only (section headers, body rows,
-/// root-line rows and the file header alike): the model's
-/// row text never changes, `--dump` output and the goldens
-/// are untouched, and edit mode is not affected (its buffer
-/// soft-wraps instead — Feature 1). A row that fits, or
-/// fills the width exactly, is returned unchanged: the
-/// marker appears if and only if the row is clipped.
-///
-/// Widths are terminal display widths (`unicode_width`,
-/// the same measure ratatui clips by), never byte or char
-/// counts, so a multi-byte glyph is never split: glyphs are
-/// kept whole while they fit in the cells before the
-/// marker's cell; a wide glyph that would straddle the
-/// boundary is dropped and the gap padded with spaces, so
-/// the marker always lands exactly in the last cell.
-fn with_clip_marker(row: &Row, width: usize) -> Cow<'_, Row> {
-    if width == 0 {
-        return Cow::Borrowed(row);
-    }
-    let total: usize = row
-        .text
-        .chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum();
-    if total <= width {
-        return Cow::Borrowed(row);
-    }
-    // Reserve the last cell for the marker; keep whole
-    // glyphs while they fit before it.
-    let limit = width - 1;
-    let mut used = 0usize;
-    let mut keep = 0usize; // glyphs kept, in characters
-    for ch in row.text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > limit {
-            break;
-        }
-        used += w;
-        keep += 1;
-    }
-    let mut text: String = row.text.chars().take(keep).collect();
-    // A wide glyph dropped at the boundary leaves a gap:
-    // pad it so the marker sits in the last cell exactly.
-    text.extend(std::iter::repeat_n(' ', limit - used));
-    text.push('…');
-    // Styled spans are character offsets over the row text:
-    // clamp them to the kept prefix (a span crossing the
-    // boundary is cut at it, one past it is dropped), so
-    // `row_line`'s slicing stays in bounds. The marker
-    // itself is unstyled, like the gutter prefix.
-    let spans = row
-        .spans
-        .iter()
-        .filter_map(|&(s, e, group)| {
-            if s >= keep {
-                None
-            } else {
-                Some((s, e.min(keep), group))
-            }
-        })
-        .collect();
-    Cow::Owned(Row {
-        text,
-        kind: row.kind.clone(),
-        spans,
-        reversed: row.reversed,
-    })
-}
-
-/// One row as a ratatui line: the text is cut into runs of
-/// equal (highlight group, reversed) cells — unstyled gaps
-/// (the gutter prefix included) in the default style,
-/// styled runs in their group's style. REVERSED is added
-/// over a run when the whole row is the viewer's selection
-/// (`selected`), or when the run lies inside the row's
-/// text-selection overlay (`Row::reversed`, edit mode) —
-/// in both cases over whatever style the cells already
-/// carry, coloured or not.
-fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
-    let n = row.text.chars().count();
-    if n == 0 {
-        let base = if selected {
-            Style::default().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        return Line::from(Span::styled(row.text.clone(), base));
-    }
-    // Per-cell highlight group (spans are the only source;
-    // later spans win, as in `expand_tabs_styled`).
-    let mut groups: Vec<Option<Group>> = vec![None; n];
-    for &(s, e, g) in &row.spans {
-        for cell in groups.iter_mut().take(e.min(n)).skip(s) {
-            *cell = Some(g);
-        }
-    }
-    // Per-cell reversed flag: the whole-row selection, or
-    // the text-selection overlay range.
-    let mut reversed = vec![selected; n];
-    if let Some((s, e)) = row.reversed {
-        for cell in reversed.iter_mut().take(e.min(n)).skip(s) {
-            *cell = true;
-        }
-    }
-    // Per-cell fold-marker flag (chrome pass): a `▶`/`▼`
-    // before the row's first `|` is the fold marker in the
-    // gutter; it takes the theme's accent foreground.
-    let chars: Vec<char> = row.text.chars().collect();
-    let bar = chars.iter().position(|&c| c == '|').unwrap_or(n);
-    let marker: Vec<bool> = chars
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| i < bar && (c == '▶' || c == '▼'))
-        .collect();
-    // Character index → byte index into `row.text`.
-    let mut byte_idx: Vec<usize> = row.text.char_indices().map(|(b, _)| b).collect();
-    byte_idx.push(row.text.len());
-    let text = &row.text;
-    let mut spans: Vec<Span> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let (g, r, mk) = (groups[i], reversed[i], marker[i]);
-        let mut j = i + 1;
-        while j < n && groups[j] == g && reversed[j] == r && marker[j] == mk {
-            j += 1;
-        }
-        let mut style = match g {
-            Some(g) => theme.style(g),
-            None => Style::default(),
-        };
-        if mk {
-            // Accent foreground only: the run's background
-            // and other style aspects are preserved.
-            style = style.fg(theme.ui().accent);
-        }
-        if r {
-            style = style.add_modifier(Modifier::REVERSED);
-        }
-        spans.push(Span::styled(
-            text[byte_idx[i]..byte_idx[j]].to_string(),
-            style,
-        ));
-        i = j;
-    }
-    Line::from(spans)
-}
-
-fn draw(frame: &mut Frame, model: &mut Model) {
-    let area = frame.area();
-    model.area = area;
-    model.clamp_scroll();
-    let ui = model.theme.ui().clone();
-    let framed = model.framed();
-    // The outer area gets the border when framed; the
-    // content and footer live in the block's inner area.
-    // Unframed, the inner area is the whole area.
-    let inner = if framed {
-        let mut border_style = Style::default().fg(ui.accent);
-        if let Some(bg) = ui.chrome_background {
-            border_style = border_style.bg(bg);
-        }
-        let mut block_style = Style::default();
-        if let Some(bg) = ui.chrome_background {
-            block_style = block_style.bg(bg);
-        }
-        let title = truncate_middle(
-            &model.header,
-            area.width.saturating_sub(2) as usize,
-        );
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(match ui.border {
-                BorderStyle::Rounded => BorderType::Rounded,
-                _ => BorderType::Plain,
-            })
-            .border_style(border_style)
-            .style(block_style)
-            .title(title);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        inner
-    } else {
-        area
-    };
-    // Split the inner area: the footer row is its last row
-    // when a footer renders; the content gets the rest.
-    let has_footer = model.has_footer_row();
-    let (content_rect, footer_rect) = if has_footer && inner.height > 0 {
-        let footer = Rect::new(
-            inner.x,
-            inner.y + inner.height - 1,
-            inner.width,
-            1,
-        );
-        let content = Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
-        (content, Some(footer))
-    } else {
-        (inner, None)
-    };
-    let first = model.first_rendered_index();
-    let end = (first + content_rect.height as usize).min(model.rows.len());
-    let mut lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(first));
-    // View mode only: a row wider than the content gets the
-    // clip marker (see `with_clip_marker`). An edit session
-    // renders its buffer soft-wrapped (Feature 1) and its
-    // other rows as before — no marker while editing.
-    let view_mode = model.edit.is_none();
-    // While a text selection is active in the edit buffer,
-    // the whole-row selection reversal steps aside: the
-    // reversed cells are exactly the selected ones (each
-    // edit row's `Row::reversed` overlay), with the
-    // terminal cursor marking the active end.
-    let text_selection = model
-        .edit
-        .as_ref()
-        .is_some_and(|e| e.has_selection());
-    for (i, row) in model.rows[first..end].iter().enumerate() {
-        let row = if view_mode {
-            with_clip_marker(row, content_rect.width as usize)
-        } else {
-            Cow::Borrowed(row)
-        };
-        lines.push(row_line(
-            &row,
-            first + i == model.selected && !text_selection,
-            &model.theme,
-        ));
-    }
-    // The content's base style carries the theme's overall
-    // background, so padded / empty cells are tinted too.
-    let mut content_style = Style::default();
-    if let Some(bg) = ui.background {
-        content_style = content_style.bg(bg);
-    }
-    frame.render_widget(Paragraph::new(lines).style(content_style), content_rect);
-    if let Some(footer) = footer_rect {
-        let mut footer_style = Style::default();
-        if let Some(bg) = ui.chrome_background {
-            footer_style = footer_style.bg(bg);
-        }
-        let line = model.footer_line(footer.width as usize);
-        frame.render_widget(Paragraph::new(line).style(footer_style), footer);
-    }
-    // While editing, show the terminal cursor at the buffer
-    // cursor when it is inside the content rect.
-    if let Some((row, col)) = model.cursor_pos {
-        if row >= first && row < end && col < content_rect.width {
-            frame.set_cursor_position((
-                content_rect.x.saturating_add(col),
-                content_rect.y + (row - first) as u16,
-            ));
-        }
-    }
-}
-
-/// Scroll the whole terminal up by `n` lines (content moves into
-/// the scrollback), to make room for a taller region.
-fn scroll_terminal_up(out: &mut impl Write, n: u16) -> io::Result<()> {
-    if n > 0 {
-        out.execute(terminal::ScrollUp(n))?;
-    }
-    Ok(())
-}
-
-/// Adapt the viewport rectangle to the height the content wants:
-/// grow (scrolling the terminal up when the region would run past
-/// the bottom) or shrink (clearing the stale tail rows below the
-/// new, shorter region).
-fn adapt_height(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    model: &mut Model,
-) -> io::Result<()> {
-    let desired = model.desired_height();
-    let cur = model.area;
-    if desired == cur.height {
-        return Ok(());
-    }
-    let (tw, th) = model.term_size;
-    let mut out = io::stdout();
-    if desired < cur.height {
-        let area = Rect::new(cur.x, cur.y, tw, desired);
-        terminal.resize(area)?;
-        // The rows the taller region used to occupy, below the
-        // new region, still hold the old frame's tail: clear them.
-        out.execute(MoveTo(0, cur.y + desired))?;
-        out.execute(terminal::Clear(ClearType::FromCursorDown))?;
-        model.area = area;
-    } else {
-        let mut top = cur.y;
-        if top + desired > th {
-            let n = top + desired - th;
-            // Scroll from the bottom row so the whole screen
-            // (including our region) moves up by n.
-            out.execute(MoveTo(0, th - 1))?;
-            scroll_terminal_up(&mut out, n)?;
-            top -= n;
-        }
-        let area = Rect::new(cur.x, top, tw, desired);
-        terminal.resize(area)?;
-        model.area = area;
-    }
-    Ok(())
-}
-
-/// Restores the terminal on drop: mouse capture off, raw mode
-/// off, cursor visible. Idempotent — safe to run after an explicit
-/// restore as well.
-struct RestoreGuard;
-
-impl Drop for RestoreGuard {
-    fn drop(&mut self) {
-        let mut out = io::stdout();
-        let _ = out.execute(event::DisableMouseCapture);
-        let _ = out.execute(crossterm::cursor::Show);
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-/// Run the viewer until the user quits. The terminal is restored
-/// on every exit path (quit, error, panic — the panic hook is
-/// installed by `main`).
-pub fn run(mut model: Model) -> io::Result<()> {
-    terminal::enable_raw_mode()?;
-    let _guard = RestoreGuard;
-    let mut out = io::stdout();
-    out.execute(event::EnableMouseCapture)?;
-
-    let (tw, th) = terminal::size()?;
-    model.term_size = (tw, th);
-    // Rebuild with the real terminal width known: an edit
-    // session (a create session opens in one) soft-wraps
-    // its buffer against it.
-    model.rebuild();
-    // Anchor the region at the cursor row (where the shell prompt
-    // line is), as an inline viewport would.
-    let (_, cy) = crossterm::cursor::position().unwrap_or((0, th.saturating_sub(1)));
-    let h0 = model.desired_height();
-    let mut top = cy;
-    if top + h0 > th {
-        let n = top + h0 - th;
-        out.execute(MoveTo(0, th - 1))?;
-        scroll_terminal_up(&mut out, n)?;
-        top -= n;
-    }
-    let area = Rect::new(0, top, tw, h0);
-    model.area = area;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::with_options(
-        backend,
-        TerminalOptions {
-            viewport: Viewport::Fixed(area),
-        },
-    )?;
-    terminal.hide_cursor()?;
-
-    let result = event_loop(&mut terminal, &mut model);
-
-    // Leave the final frame in place and put the cursor on the
-    // first row below it, so the shell prompt returns underneath
-    // the outline.
-    let bottom = model.area.bottom();
-    let mut out = io::stdout();
-    if bottom >= model.term_size.1 && model.term_size.1 > 0 {
-        let _ = out.execute(MoveTo(0, model.term_size.1 - 1));
-        let _ = write!(out, "\r\n");
-        let _ = out.flush();
-    } else {
-        let _ = out.execute(MoveTo(0, bottom));
-    }
-    result
-}
-
-fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    model: &mut Model,
-) -> io::Result<()> {
-    loop {
-        adapt_height(terminal, model)?;
-        terminal.draw(|f| draw(f, model))?;
-        // OSC 52 clipboard output (item 4) is emitted only
-        // here: after `draw` has completed (ratatui flushes
-        // the frame before returning), on the same stdout,
-        // and flushed before any further event handling.
-        // A key handler therefore can never interleave the
-        // sequence with frame output.
-        if let Some(sequence) = model.take_clipboard_osc52() {
-            let mut out = io::stdout();
-            out.write_all(sequence.as_bytes())?;
-            out.flush()?;
-        }
-        // Debounced live re-highlighting (Step 1.5) and
-        // theme live reload (theme switcher stage 2) share
-        // one poll: block on `poll` with `poll_wait` — the
-        // sooner of the re-highlight deadline and the
-        // theme poll tick — instead of the indefinite
-        // `read`. A timeout runs whichever work is due and
-        // redraws; an event that arrives first is handled
-        // normally and the waits are recomputed at the top
-        // of the loop. No busy-waiting: the timeout exists
-        // only as this single bounded wait.
-        if !event::poll(model.poll_wait())? {
-            model.refresh_rehighlight_if_due();
-            model.poll_theme_file();
-            continue;
-        }
-        match event::read()? {
-            Event::Key(key) => {
-                if key.kind == KeyEventKind::Release {
-                    continue;
-                }
-                if model.handle_key(key) {
-                    return Ok(());
-                }
-            }
-            Event::Paste(text) => model.handle_paste(&text),
-            Event::Mouse(m) => model.handle_mouse(m),
-            Event::Resize(w, h) => {
-                model.term_size = (w, h);
-                // The wrap segmentation depends on the
-                // terminal width: rebuild (edit mode
-                // re-wraps; view rows are width-independent
-                // and come back identical), then keep the
-                // selection — in edit mode, the cursor's
-                // display row — on screen.
-                model.rebuild();
-                model.ensure_selected_visible();
-                // Clamp the region into the new terminal size; the
-                // height re-adapts at the top of the loop.
-                let mut area = model.area;
-                area.width = w;
-                if area.height > h {
-                    area.height = h.max(1);
-                }
-                if area.bottom() > h {
-                    area.y = h.saturating_sub(area.height);
-                }
-                if area != model.area {
-                    terminal.resize(area)?;
-                    model.area = area;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
+mod ai_panel;
+mod edit_session;
+mod find_bar;
+mod mouse;
+mod prefs;
+mod render;
+mod terminal;
+pub use terminal::run;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::RowKind;
-    use crate::outline::{finish, outline_loaded};
-    use rrg::model::{Section, Stats, Tier};
-
-    fn loaded_for(display: &str, source: &str) -> outline::Loaded {
-        let profiles = rrg::tier2::LazyProfiles::new(None);
-        let (outline, lines) = outline_loaded(display, source.as_bytes(), source, &profiles);
-        finish(outline, lines)
-    }
-
-    #[test]
-    fn unknown_language_file_shows_badge() {
-        let model = Model::new(loaded_for("probe.zzz", "hello\nworld\n"));
-        assert_eq!(
-            model.rows[0].text,
-            "probe.zzz  [unknown language: generic outline]"
-        );
-    }
-
-    #[test]
-    fn invalid_theme_file_badges_header_and_keeps_defaults() {
-        let loaded_theme = crate::theme::load_from_str(
-            "not [valid toml",
-            Some(std::path::PathBuf::from("/tmp/theme.toml")),
-        );
-        let model = Model::with_theme(loaded_for("sample.rs", "fn main() {\n}\n"), loaded_theme);
-        assert!(model.theme_invalid);
-        assert_eq!(model.theme, crate::theme::Theme::built_in());
-        assert_eq!(
-            model.rows[0].text,
-            "sample.rs  [theme: invalid, using defaults]"
-        );
-    }
-
-    #[test]
-    fn t_key_cycles_presets_and_names_each_in_the_status() {
-        use crate::theme::PresetId;
-        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        assert_eq!(m.theme, crate::theme::Theme::built_in());
-        // No theme file: Custom is skipped, the cycle is
-        // Default -> Midnight -> Contrast -> Bare -> Matrix
-        // -> Default.
-        for (name, preset) in [
-            ("Midnight", PresetId::Midnight),
-            ("Contrast", PresetId::Contrast),
-            ("Bare", PresetId::Bare),
-            ("Matrix", PresetId::Matrix),
-            ("Default", PresetId::Default),
-        ] {
-            press(&mut m, KeyCode::Char('t'));
-            assert_eq!(m.theme_set.active(), preset);
-            assert_eq!(m.status.as_deref(), Some(format!("theme: {name}").as_str()));
-            assert_eq!(m.theme, preset.builtin_theme().unwrap());
-            assert!(!m.theme_invalid);
-        }
-        // Bare is the pre-chrome look: no frame.
-        press(&mut m, KeyCode::Char('t'));
-        press(&mut m, KeyCode::Char('t'));
-        press(&mut m, KeyCode::Char('t'));
-        assert_eq!(m.theme_set.active(), PresetId::Bare);
-        assert!(!m.framed());
-    }
-
-    #[test]
-    fn t_key_from_a_file_backed_custom_wraps_to_default() {
-        use crate::theme::PresetId;
-        let loaded_theme = crate::theme::load_from_str(
-            "[highlight]\nkeyword = \"green\"\n",
-            Some(std::path::PathBuf::from("/tmp/theme.toml")),
-        );
-        let file_theme = loaded_theme.theme.clone();
-        let mut m = Model::with_theme(loaded_for("sample.rs", "fn main() {\n}\n"), loaded_theme);
-        // Startup: the file makes Custom the active preset.
-        assert_eq!(m.theme_set.active(), PresetId::Custom);
-        assert_eq!(m.theme, file_theme);
-        // Custom is last in the order, so `t` wraps to
-        // Default — and the file's green keyword goes away.
-        press(&mut m, KeyCode::Char('t'));
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        assert_eq!(m.theme, crate::theme::Theme::built_in());
-        assert_eq!(m.status.as_deref(), Some("theme: Default"));
-        // All the way around, Custom lands on the file again.
-        for _ in 0..5 {
-            press(&mut m, KeyCode::Char('t'));
-        }
-        assert_eq!(m.theme_set.active(), PresetId::Custom);
-        assert_eq!(m.theme, file_theme);
-    }
-
-    #[test]
-    fn t_in_edit_mode_types_the_letter_instead_of_switching() {
-        use crate::theme::PresetId;
-        let (mut m, _target, dir) = create_model("theme-t", "draft.rs");
-        assert!(m.edit.is_some(), "a create session opens in edit mode");
-        press(&mut m, KeyCode::Char('t'));
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "t");
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        assert_ne!(m.status.as_deref(), Some("theme: Midnight"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A temp dir holding (once written) a theme file for
-    /// the live-reload tests; returns (dir, theme path).
-    fn theme_watch_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-theme-watch-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("theme.toml");
-        (dir, path)
-    }
-
-    fn model_on_theme_file(path: &std::path::Path) -> Model {
-        let loaded_theme = crate::theme::load_from_path(path);
-        Model::with_theme(loaded_for("sample.rs", "fn main() {\n}\n"), loaded_theme)
-    }
-
-    #[test]
-    fn poll_wait_is_the_theme_tick_when_idle() {
-        let m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        assert_eq!(m.poll_wait(), std::time::Duration::from_millis(500));
-    }
-
-    #[test]
-    fn live_reload_applies_a_valid_edit_while_on_custom() {
-        use crate::theme::PresetId;
-        let (dir, path) = theme_watch_home("valid-edit");
-        std::fs::write(&path, "[highlight]\nkeyword = \"green\"\n").unwrap();
-        let mut m = model_on_theme_file(&path);
-        assert_eq!(m.theme_set.active(), PresetId::Custom);
-        // A no-change poll is a no-op.
-        m.poll_theme_file();
-        assert_eq!(m.status, None);
-        // Rewrite with different content (and length, so
-        // the signature moves even on a coarse-mtime fs).
-        std::fs::write(
-            &path,
-            "[highlight]\nkeyword = \"light-magenta\"\nstring = \"gray\"\n",
-        )
-        .unwrap();
-        m.poll_theme_file();
-        assert!(!m.theme_invalid);
-        assert_eq!(
-            m.theme.style(crate::highlight::Group::Keyword),
-            ratatui::style::Style::default().fg(ratatui::style::Color::LightMagenta)
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn live_reload_invalid_edit_keeps_last_good_then_recovers() {
-        let (dir, path) = theme_watch_home("invalid-edit");
-        std::fs::write(&path, "[ui]\naccent = \"red\"\n").unwrap();
-        let mut m = model_on_theme_file(&path);
-        let good_theme = m.theme.clone();
-        assert!(!m.theme_invalid);
-        // Break the file: the last good look stays, the
-        // badge appears.
-        std::fs::write(&path, "not [valid toml at all, nope").unwrap();
-        m.poll_theme_file();
-        assert!(m.theme_invalid);
-        assert_eq!(m.theme, good_theme);
-        assert!(m.header.contains("[theme: invalid, using defaults]"));
-        // Fix it with a different look: the badge clears
-        // and the new look applies.
-        std::fs::write(&path, "[ui]\naccent = \"green\"\nborder = \"plain\"\n").unwrap();
-        m.poll_theme_file();
-        assert!(!m.theme_invalid);
-        assert!(!m.header.contains("[theme: invalid"));
-        assert_eq!(m.theme.ui().accent, ratatui::style::Color::Green);
-        assert_eq!(m.theme.ui().border, crate::theme::BorderStyle::Plain);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn live_reload_deletion_keeps_the_look() {
-        use crate::theme::PresetId;
-        let (dir, path) = theme_watch_home("deletion");
-        std::fs::write(&path, "[ui]\naccent = \"red\"\n").unwrap();
-        let mut m = model_on_theme_file(&path);
-        let good_theme = m.theme.clone();
-        std::fs::remove_file(&path).unwrap();
-        m.poll_theme_file();
-        assert_eq!(m.theme, good_theme);
-        assert!(!m.theme_invalid);
-        assert_eq!(m.theme_set.active(), PresetId::Custom);
-        assert!(m.theme_set.custom_available());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn live_reload_is_silent_on_a_builtin_preset() {
-        use crate::theme::PresetId;
-        let (dir, path) = theme_watch_home("silent");
-        std::fs::write(&path, "[highlight]\nkeyword = \"green\"\n").unwrap();
-        let mut m = model_on_theme_file(&path);
-        press(&mut m, KeyCode::Char('t')); // Custom -> Default
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        std::fs::write(&path, "[highlight]\nkeyword = \"red\"\nstring = \"gray\"\n").unwrap();
-        m.poll_theme_file();
-        // Nothing visible moved…
-        assert_eq!(m.theme, crate::theme::Theme::built_in());
-        // …but cycling around to Custom lands on the
-        // fresh file.
-        for _ in 0..5 {
-            press(&mut m, KeyCode::Char('t'));
-        }
-        assert_eq!(m.theme_set.active(), PresetId::Custom);
-        assert_eq!(
-            m.theme.style(crate::highlight::Group::Keyword),
-            ratatui::style::Style::default().fg(ratatui::style::Color::Red)
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn live_reload_file_appearing_joins_the_cycle() {
-        use crate::theme::PresetId;
-        let (dir, path) = theme_watch_home("appearing");
-        // No file at startup: Default, Custom unavailable.
-        let mut m = model_on_theme_file(&path);
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        assert!(!m.theme_set.custom_available());
-        std::fs::write(&path, "[highlight]\nkeyword = \"green\"\n").unwrap();
-        m.poll_theme_file();
-        assert!(m.theme_set.custom_available());
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        assert_eq!(m.theme, crate::theme::Theme::built_in());
-        for _ in 0..5 {
-            press(&mut m, KeyCode::Char('t'));
-        }
-        assert_eq!(m.theme_set.active(), PresetId::Custom);
-        assert_eq!(
-            m.theme.style(crate::highlight::Group::Keyword),
-            ratatui::style::Style::default().fg(ratatui::style::Color::Green)
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A temp dir holding (once written) a state file
-    /// for the persistence tests; returns (dir, state
-    /// path).
-    fn state_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-state-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.toml");
-        (dir, path)
-    }
-
-    #[test]
-    fn attach_with_no_stored_state_changes_and_writes_nothing() {
-        let (dir, path) = state_home("fresh");
-        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        m.attach_state(Some(path.clone()), PersistedState::default(), false);
-        // The startup rules stand, and a no-change run
-        // leaves no state file behind.
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        assert!(!m.compact);
-        assert!(!path.exists());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn compact_toggle_persists_and_the_next_run_restores_it() {
-        let (dir, path) = state_home("compact");
-        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        m.attach_state(Some(path.clone()), PersistedState::default(), false);
-        assert!(!path.exists(), "attaching alone writes nothing");
-        press(&mut m, KeyCode::Char('c'));
-        assert!(m.compact);
-        // Write-through: the file already holds the new
-        // pair, before any exit.
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "preset = \"Default\"\ncompact = true\n"
-        );
-        // The next startup restores the stored choice.
-        let stored = crate::state::load_from_path(&path);
-        let mut m2 = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        m2.attach_state(Some(path.clone()), stored, false);
-        assert!(m2.compact);
-        assert_eq!(m2.theme_set.active(), PresetId::Default);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn cycling_to_a_preset_persists_and_the_next_run_restores_it() {
-        use crate::theme::PresetId;
-        let (dir, path) = state_home("preset");
-        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        m.attach_state(Some(path.clone()), PersistedState::default(), false);
-        // Default -> Midnight -> Contrast -> Bare -> Matrix.
-        for _ in 0..4 {
-            press(&mut m, KeyCode::Char('t'));
-        }
-        assert_eq!(m.theme_set.active(), PresetId::Matrix);
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "preset = \"Matrix\"\ncompact = false\n"
-        );
-        let stored = crate::state::load_from_path(&path);
-        let mut m2 = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        m2.attach_state(Some(path.clone()), stored, false);
-        assert_eq!(m2.theme_set.active(), PresetId::Matrix);
-        assert_eq!(m2.theme, PresetId::Matrix.builtin_theme().unwrap());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn stored_custom_without_a_theme_file_falls_back_to_default() {
-        let (dir, path) = state_home("custom-gone");
-        // Model::new has no theme file, so Custom is not
-        // available this run: the stored Custom cannot
-        // apply and the startup selection stands. The
-        // stored compact still applies — the fields are
-        // independent.
-        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        m.attach_state(
-            Some(path.clone()),
-            PersistedState {
-                preset: Some(PresetId::Custom),
-                compact: Some(true),
-            },
-            false,
-        );
-        assert_eq!(m.theme_set.active(), PresetId::Default);
-        assert!(m.compact);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn compact_flag_overrides_a_stored_false_and_persists_the_true() {
-        let (dir, path) = state_home("flag");
-        std::fs::write(&path, "preset = \"Bare\"\ncompact = false\n").unwrap();
-        // Startup as main builds it for `--compact`: the
-        // flag value is the model's initial compact.
-        let mut m = Model::with_options(
-            loaded_for("sample.rs", "fn main() {\n}\n"),
-            LoadedTheme::built_in(),
-            true,
-        );
-        let stored = crate::state::load_from_path(&path);
-        m.attach_state(Some(path.clone()), stored, true);
-        assert!(m.compact, "the flag wins over the stored false");
-        assert_eq!(m.theme_set.active(), PresetId::Bare);
-        // The effective pair was persisted at once.
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "preset = \"Bare\"\ncompact = true\n"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_run_without_attach_never_writes_state() {
-        // Models main never attaches (dumps, tests) hold
-        // no state path: the same key presses write
-        // nothing anywhere.
-        let mut m = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        press(&mut m, KeyCode::Char('c'));
-        press(&mut m, KeyCode::Char('t'));
-        assert!(m.compact);
-        assert_eq!(m.theme_set.active(), PresetId::Midnight);
-        assert!(m.state_path.is_none());
-    }
-
-    #[test]
-    fn known_language_file_has_no_badge() {
-        let model = Model::new(loaded_for("sample.rs", "fn main() {\n}\n"));
-        // The header is exactly the path, as the CLI prints it.
-        assert_eq!(model.rows[0].text, "sample.rs");
-    }
-
-    #[test]
-    fn invalid_outline_renders_tree_with_badge() {
-        // Two overlapping sibling sections violate the partition
-        // guarantee; no producer emits this exact shape, so build
-        // it by hand. (Real producers do emit milder violations —
-        // pp.ps1's overlapping chain-merge siblings — which is
-        // why the policy is advisory.) Verification must still
-        // run and surface the violation in the header, but the
-        // tree renders: both sections appear as section rows,
-        // not as a flat line list.
-        let lines: Vec<String> = vec!["fn a() {".into(), "}".into()];
-        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
-        let outline = FileOutline {
-            path: "hand.rs".to_string(),
-            lang: "rust".to_string(),
-            total_lines: lines.len(),
-            tier: Tier::Generic,
-            hash: String::new(),
-            sections: vec![
-                Section::new("fn", "fn a() {", 1, 2),
-                Section::new("fn", "fn a() {", 1, 2),
-            ],
-            stats,
-            fallback_reason: None,
-            lang_unknown: false,
-        };
-        let model = Model::new(finish(outline, lines));
-        assert_eq!(model.nodes.len(), 2);
-        // Header + one section row per sibling — a tree, not the
-        // old flat fallback (which showed one body row per line).
-        assert_eq!(model.rows.len(), 3);
-        assert_eq!(
-            model.rows[0].text,
-            "hand.rs  [outline: sibling sections overlap near L1]"
-        );
-        assert!(model.rows[1..]
-            .iter()
-            .all(|r| matches!(r.kind, RowKind::Section { .. })));
-        assert_eq!(model.rows[1].text, "1 ▶ | fn a() {");
-        assert_eq!(model.rows[2].text, "1 ▶ | fn a() {");
-    }
-
-    // ----- arrow-key folding: ← / → from any row -----
-
-    /// A three-level nest, each section with body lines of
-    /// its own: a (1–9) owns lines 2 and 9, b (3–8) owns 4
-    /// and 8, c (5–7) owns 6 and 7.
-    fn nested_model() -> Model {
-        let src = "fn a() {\n    stmt_a;\n    fn b() {\n        stmt_b;\n        fn c() {\n            stmt_c;\n        }\n    }\n}\n";
-        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
-        let c = Section::new("fn", "fn c() {", 5, 7);
-        let mut b = Section::new("fn", "fn b() {", 3, 8);
-        b.children = vec![c];
-        let mut a = Section::new("fn", "fn a() {", 1, 9);
-        a.children = vec![b];
-        let sections = vec![a];
-        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
-        let outline = FileOutline {
-            path: "nested.rs".to_string(),
-            lang: "rust".to_string(),
-            total_lines: lines.len(),
-            tier: Tier::Generic,
-            hash: String::new(),
-            sections,
-            stats,
-            fallback_reason: None,
-            lang_unknown: false,
-        };
-        Model::new(finish(outline, lines))
-    }
-
-    fn press(m: &mut Model, code: KeyCode) {
-        let quit = m.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-        assert!(!quit, "{code:?} must not quit");
-    }
-
-    fn expand(m: &mut Model, head: &[usize]) {
-        m.expanded.insert(head.to_vec());
-        m.rebuild();
-    }
-
-    fn select_section(m: &mut Model, head: &[usize]) {
-        m.selected = m
-            .rows
-            .iter()
-            .position(|r| matches!(&r.kind, RowKind::Section { head: h, .. } if h.as_slice() == head))
-            .expect("section row is visible");
-    }
-
-    fn select_body(m: &mut Model, line_no: usize) {
-        m.selected = m
-            .rows
-            .iter()
-            .position(|r| matches!(&r.kind, RowKind::Body { line_no: n, .. } if *n == line_no))
-            .expect("body row is visible");
-    }
-
-    fn selected_section_head(m: &Model) -> Option<Path> {
-        match &m.rows[m.selected].kind {
-            RowKind::Section { head, .. } => Some(head.clone()),
-            _ => None,
-        }
-    }
-
-    fn expanded_set(m: &Model) -> Vec<Path> {
-        let mut v: Vec<Path> = m.expanded.iter().cloned().collect();
-        v.sort();
-        v
-    }
-
-    #[test]
-    fn left_on_deep_body_line_collapses_innermost_section() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        expand(&mut m, &[0, 0]);
-        expand(&mut m, &[0, 0, 0]);
-        select_body(&mut m, 6); // stmt_c; — owned by c, two levels down
-        press(&mut m, KeyCode::Left);
-        // Only c collapsed, and the selection lands on its title.
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
-        assert_eq!(selected_section_head(&m), Some(vec![0, 0, 0]));
-    }
-
-    #[test]
-    fn left_on_expanded_title_collapses_that_section() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        expand(&mut m, &[0, 0]);
-        select_section(&mut m, &[0, 0]);
-        press(&mut m, KeyCode::Left);
-        assert_eq!(expanded_set(&m), vec![vec![0]]);
-        assert_eq!(selected_section_head(&m), Some(vec![0, 0]));
-    }
-
-    #[test]
-    fn left_on_collapsed_title_collapses_its_parent() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        select_section(&mut m, &[0, 0]); // b, collapsed
-        press(&mut m, KeyCode::Left);
-        assert_eq!(expanded_set(&m), Vec::<Path>::new());
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-    }
-
-    #[test]
-    fn left_at_top_level_with_nothing_expanded_is_noop() {
-        let mut m = nested_model();
-        select_section(&mut m, &[0]);
-        let rows_before = m.rows.len();
-        press(&mut m, KeyCode::Left);
-        assert!(m.expanded.is_empty());
-        assert_eq!(m.rows.len(), rows_before);
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-    }
-
-    #[test]
-    fn right_on_collapsed_title_expands_it() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        select_section(&mut m, &[0, 0]);
-        press(&mut m, KeyCode::Right);
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
-        assert_eq!(selected_section_head(&m), Some(vec![0, 0]));
-    }
-
-    #[test]
-    fn right_on_body_line_expands_owning_sections_children() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        // Line 9 is a's own body line *below* b's whole range:
-        // expanding b inserts rows above it, so this also pins
-        // that the selection stays on the same row, not the
-        // same index.
-        select_body(&mut m, 9);
-        press(&mut m, KeyCode::Right);
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
-        match &m.rows[m.selected].kind {
-            RowKind::Body { line_no, owner } => {
-                assert_eq!(*line_no, 9);
-                assert_eq!(owner, &vec![0]);
-            }
-            other => panic!("selection must stay on the line-9 body row, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn right_on_nested_body_line_expands_that_sections_children() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        expand(&mut m, &[0, 0]);
-        select_body(&mut m, 4); // stmt_b; — owned by b, not by a
-        press(&mut m, KeyCode::Right);
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0], vec![0, 0, 0]]);
-        match &m.rows[m.selected].kind {
-            RowKind::Body { line_no, owner } => {
-                assert_eq!(*line_no, 4);
-                assert_eq!(owner, &vec![0, 0]);
-            }
-            other => panic!("selection must stay on the line-4 body row, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn right_pressed_twice_reveals_the_second_level() {
-        let mut m = nested_model();
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Right); // a itself expands
-        assert_eq!(expanded_set(&m), vec![vec![0]]);
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-        press(&mut m, KeyCode::Right); // a's children expand: b
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
-        // The second level (c's title) is now visible, and the
-        // selection never moved off a's title.
-        assert!(m
-            .rows
-            .iter()
-            .any(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![0, 0, 0])));
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-        // A third press is a no-op: a's *direct* children are
-        // all expanded (c is b's child, not a's).
-        press(&mut m, KeyCode::Right);
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
-    }
-
-    #[test]
-    fn right_on_expanded_title_expands_its_children() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Right);
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0]]);
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-    }
-
-    #[test]
-    fn right_on_leaf_body_line_is_noop() {
-        let mut m = nested_model();
-        expand(&mut m, &[0]);
-        expand(&mut m, &[0, 0]);
-        expand(&mut m, &[0, 0, 0]);
-        select_body(&mut m, 6); // owned by the leaf c
-        let rows_before = m.rows.len();
-        press(&mut m, KeyCode::Right);
-        assert_eq!(expanded_set(&m), vec![vec![0], vec![0, 0], vec![0, 0, 0]]);
-        assert_eq!(m.rows.len(), rows_before);
-        match &m.rows[m.selected].kind {
-            RowKind::Body { line_no, .. } => assert_eq!(*line_no, 6),
-            other => panic!("selection must stay on the line-6 body row, got {other:?}"),
-        }
-    }
-
-    /// Two top-level sections with a one-blank-line gap
-    /// (line 4) between them: the truthful root view is
-    /// header, a's title, the numbered line-4 root row, b's
-    /// title.
-    fn two_root_model() -> Model {
-        let src = "fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n";
-        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
-        let sections = vec![
-            Section::new("fn", "fn a() {", 1, 3),
-            Section::new("fn", "fn b() {", 5, 7),
-        ];
-        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
-        let outline = FileOutline {
-            path: "two.rs".to_string(),
-            lang: "rust".to_string(),
-            total_lines: lines.len(),
-            tier: Tier::Generic,
-            hash: String::new(),
-            sections,
-            stats,
-            fallback_reason: None,
-            lang_unknown: false,
-        };
-        Model::new(finish(outline, lines))
-    }
-
-    /// A model over a REAL temp file (Step 1 entry needs a
-    /// file backing: `raw` facts plus a writable path).
-    /// Returns the model and the file's path (the caller
-    /// cleans it up).
-    fn temp_model(name: &str, source: &str) -> (Model, std::path::PathBuf) {
-        temp_model_ext(name, "rs", source)
-    }
-
-    fn temp_model_ext(name: &str, ext: &str, source: &str) -> (Model, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "gev-step1-{name}-{}.{ext}",
-            std::process::id()
-        ));
-        std::fs::write(&path, source).expect("temp file writes");
-        let display = path.to_string_lossy().into_owned();
-        let profiles = rrg::tier2::LazyProfiles::new(None);
-        let loaded = match outline::process_file(&display, &profiles) {
-            Ok(loaded) => loaded,
-            Err(_) => panic!("temp file must outline"),
-        };
-        (Model::new(loaded), path)
-    }
-
-    const TWO_ROOT_SRC: &str = "fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n";
-
-    #[test]
-    fn root_line_row_is_navigable_and_fold_keys_are_noops_on_it() {
-        let (mut m, path) = temp_model("rootgap", TWO_ROOT_SRC);
-        let gap = m
-            .rows
-            .iter()
-            .position(|r| r.kind == (RowKind::RootLine { line_no: 4 }))
-            .expect("root gap renders a numbered root line row");
-        assert_eq!(m.rows[gap].text, "4   | ");
-        // ↑/↓ land on it like any other row.
-        m.selected = gap - 1;
-        press(&mut m, KeyCode::Down);
-        assert_eq!(m.selected, gap);
-        press(&mut m, KeyCode::Down);
-        assert_eq!(m.selected, gap + 1);
-        press(&mut m, KeyCode::Up);
-        assert_eq!(m.selected, gap);
-        // → / ← on the owner-less row: no panic, no fold
-        // change, selection stays put.
-        let rows_before = m.rows.len();
-        for code in [KeyCode::Right, KeyCode::Left] {
-            press(&mut m, code);
-            assert!(m.expanded.is_empty(), "{code:?} must not fold anything");
-            assert_eq!(m.rows.len(), rows_before);
-            assert_eq!(m.selected, gap);
-            assert_eq!(m.rows[m.selected].kind, RowKind::RootLine { line_no: 4 });
-        }
-        // Enter on the gap row (Step 1): enters edit mode
-        // on the section above the gap (a), with the buffer
-        // covering a's range plus the trailing blank line
-        // (lines 1..=4) and the cursor on the gap line.
-        press(&mut m, KeyCode::Enter);
-        let edit = m.edit.as_ref().expect("Enter on the gap enters edit mode");
-        assert_eq!(edit.path, vec![0]);
-        assert_eq!(edit.orig_range, (1, 4));
-        assert_eq!(edit.lines.len(), 4);
-        assert_eq!(edit.cursor_line, 3);
-        assert!(!edit.dirty);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn edit_typing_stales_live_provider_and_refresh_recolours() {
-        use crate::highlight::Group;
-        let (mut m, path) = temp_model("livehl", TWO_ROOT_SRC);
-        // Selection starts on a's title: Enter opens the
-        // buffer, with a live provider attached and nothing
-        // pending.
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_some());
-        assert!(m.live.as_ref().is_some_and(|l| !l.is_stale()));
-        assert_eq!(m.rehighlight_wait(), None);
-        let edit_row = |m: &Model, index: usize| {
-            m.rows
-                .iter()
-                .find(|r| r.kind == (RowKind::Edit { index }))
-                .expect("edit row exists")
-                .clone()
-        };
-        // At open, `fn` on buffer line 0 is a keyword.
-        assert!(edit_row(&m, 0)
-            .spans
-            .iter()
-            .any(|&(_, _, g)| g == Group::Keyword));
-        // Typing `x` (making `xfn`) marks the provider
-        // stale and starts the debounce — but the rendered
-        // spans are still the at-open ones: keystrokes
-        // never block on a highlight pass.
-        press(&mut m, KeyCode::Char('x'));
-        assert!(m.live.as_ref().is_some_and(|l| l.is_stale()));
-        assert!(m.rehighlight_wait().is_some());
-        assert!(edit_row(&m, 0)
-            .spans
-            .iter()
-            .any(|&(_, _, g)| g == Group::Keyword));
-        // After the debounce interval, the refresh runs the
-        // whole-file engine: `xfn` is no longer a keyword,
-        // and the pending wait clears.
-        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
-        m.refresh_rehighlight_if_due();
-        assert_eq!(m.rehighlight_wait(), None);
-        assert!(!edit_row(&m, 0)
-            .spans
-            .iter()
-            .any(|&(_, _, g)| g == Group::Keyword));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn powershell_edit_uses_static_spans_and_no_live_provider() {
-        use crate::highlight::Group;
-        let src = "function Get-Thing {\n    # a comment\n    Write-Output \"hello\"\n}\n";
-        let (mut m, path) = temp_model_ext("psstatic", "ps1", src);
-        assert_eq!(m.outline.lang, "powershell");
-        // The syntect fallback coloured the file at open:
-        // the comment line carries a Comment span.
-        let open = m.highlights.clone().expect("fallback highlights at open");
-        assert!(
-            open.line(2).iter().any(|&(_, _, g)| g == Group::Comment),
-            "comment line coloured at open: {:?}",
-            open.line(2)
-        );
-        // Enter opens the buffer with NO live provider —
-        // fallback languages stay on the Static provider, so
-        // no re-highlight is ever pending.
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_some());
-        assert!(m.live.is_none());
-        assert_eq!(m.rehighlight_wait(), None);
-        let edit_row = |m: &Model, index: usize| {
-            m.rows
-                .iter()
-                .find(|r| r.kind == (RowKind::Edit { index }))
-                .expect("edit row exists")
-                .clone()
-        };
-        let before = edit_row(&m, 0).spans.clone();
-        assert!(!before.is_empty(), "buffer line 0 carries the at-open spans");
-        // Type a character and run out the debounce: the
-        // rendered spans are still exactly the at-open ones
-        // (with the live engine, `xfunction` would have lost
-        // its styling on refresh).
-        press(&mut m, KeyCode::Char('x'));
-        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
-        m.refresh_rehighlight_if_due();
-        assert!(m.live.is_none());
-        assert_eq!(edit_row(&m, 0).spans, before);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn c_toggles_compact_mode_and_keeps_selection_on_its_row() {
-        let mut m = two_root_model();
-        assert!(!m.compact);
-        // Rows: header, a, root line 4, b.
-        assert_eq!(m.rows.len(), 4);
-        // Select b's title, then toggle: the root line row
-        // vanishes and the selection follows b's row.
-        select_section(&mut m, &[1]);
-        press(&mut m, KeyCode::Char('c'));
-        assert!(m.compact);
-        assert_eq!(m.status.as_deref(), Some("compact: on"));
-        assert_eq!(m.rows.len(), 3);
-        assert!(
-            m.rows
-                .iter()
-                .all(|r| !matches!(r.kind, RowKind::RootLine { .. }))
-        );
-        assert_eq!(selected_section_head(&m), Some(vec![1]));
-        // Toggling back restores the truthful root, selection
-        // still on b.
-        press(&mut m, KeyCode::Char('c'));
-        assert!(!m.compact);
-        assert_eq!(m.status.as_deref(), Some("compact: off"));
-        assert_eq!(m.rows.len(), 4);
-        assert_eq!(selected_section_head(&m), Some(vec![1]));
-    }
-
-    #[test]
-    fn c_on_a_root_line_row_that_compact_removes_does_not_panic() {
-        let mut m = two_root_model();
-        m.selected = m
-            .rows
-            .iter()
-            .position(|r| matches!(r.kind, RowKind::RootLine { .. }))
-            .expect("root line row exists");
-        press(&mut m, KeyCode::Char('c'));
-        assert!(m.compact);
-        // The anchored row is gone; the selection stays in
-        // bounds on some other row.
-        assert!(m.selected < m.rows.len());
-        assert!(!matches!(m.rows[m.selected].kind, RowKind::RootLine { .. }));
-    }
-
-    #[test]
-    fn c_on_a_file_with_no_root_lines_still_reports_the_toggle() {
-        // Two adjacent sections with no gap lines between
-        // or around them: compact mode removes nothing, so
-        // the toggle's only visible effect is its status
-        // line — the case that read as a dead key.
-        let src = "fn a() {\n    x();\n}\nfn b() {\n    y();\n}\n";
-        let lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
-        let sections = vec![
-            Section::new("fn", "fn a() {", 1, 3),
-            Section::new("fn", "fn b() {", 4, 6),
-        ];
-        let stats = Stats::compute(&[], &lines, 0, 0, Tier::Generic, 0, 0.0);
-        let outline = FileOutline {
-            path: "nogap.rs".to_string(),
-            lang: "rust".to_string(),
-            total_lines: lines.len(),
-            tier: Tier::Generic,
-            hash: String::new(),
-            sections,
-            stats,
-            fallback_reason: None,
-            lang_unknown: false,
-        };
-        let mut m = Model::new(finish(outline, lines));
-        let rows_before = m.rows.len();
-        press(&mut m, KeyCode::Char('c'));
-        assert!(m.compact);
-        assert_eq!(m.rows.len(), rows_before);
-        assert_eq!(m.status.as_deref(), Some("compact: on"));
-    }
-
-    // ----- Step 1: Enter entry, edit mode, Esc flows -----
-
-    const NESTED_SRC: &str = "fn a() {\n    stmt_a;\n    fn b() {\n        stmt_b;\n        fn c() {\n            stmt_c;\n        }\n    }\n}\n";
-
-    #[test]
-    fn enter_on_title_enters_edit_and_auto_expands() {
-        let (mut m, path) = temp_model("title", NESTED_SRC);
-        expand(&mut m, &[0]);
-        select_section(&mut m, &[0, 0]); // b, collapsed
-        press(&mut m, KeyCode::Enter);
-        let edit = m.edit.as_ref().expect("Enter on a title enters edit mode");
-        assert_eq!(edit.path, vec![0, 0]);
-        assert_eq!(edit.orig_range, (3, 8));
-        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 0));
-        assert!(!edit.dirty);
-        // Entry auto-expands the edited section.
-        assert!(m.expanded.contains(&vec![0, 0]));
-        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn enter_on_body_line_enters_on_owner_with_cursor_on_that_line() {
-        let (mut m, path) = temp_model("body", NESTED_SRC);
-        expand(&mut m, &[0]);
-        expand(&mut m, &[0, 0]);
-        select_body(&mut m, 4); // stmt_b; — owned by b (3..=8)
-        press(&mut m, KeyCode::Enter);
-        let edit = m.edit.as_ref().expect("Enter on a body line enters edit mode");
-        assert_eq!(edit.path, vec![0, 0]);
-        assert_eq!(edit.cursor_line, 4 - 3);
-        assert_eq!(edit.cursor_col, 0);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn enter_on_file_start_gap_is_noop() {
-        let (mut m, path) = temp_model("startgap", "\n\nfn a() {\n    x();\n}\n");
-        m.selected = m
-            .rows
-            .iter()
-            .position(|r| r.kind == (RowKind::RootLine { line_no: 1 }))
-            .expect("the file-start gap renders root line rows");
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_none());
-        assert!(m.status.is_none());
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn enter_without_file_backing_refuses_with_status() {
-        // Hand-built models have `raw: None`.
-        let mut m = nested_model();
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_none());
-        assert_eq!(
-            m.status.as_deref(),
-            Some("editing unavailable: this view has no file backing")
-        );
-    }
-
-    #[test]
-    fn enter_on_read_only_file_is_refused_and_badges_header() {
-        let (mut m, path) = temp_model("readonly", TWO_ROOT_SRC);
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&path, perms).expect("make the temp file read-only");
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_none());
-        assert!(m.read_only);
-        assert!(
-            m.rows[0].text.ends_with("  [read-only]"),
-            "header gains the badge: {:?}",
-            m.rows[0].text
-        );
-        assert!(m.status.is_some());
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_readonly(false);
-        let _ = std::fs::set_permissions(&path, perms);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn editing_replaces_section_rows_and_suppresses_gap_root_lines() {
-        let (mut m, path) = temp_model("render", TWO_ROOT_SRC);
-        let (fresh, fresh_path) = temp_model("render-fresh", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_some());
-        // The buffer's four rows (a's range + trailing gap)
-        // replace a's own rows, in place, right under the
-        // header; no RootLine for line 4 remains.
-        let edit_rows: Vec<usize> = m
-            .rows
-            .iter()
-            .filter_map(|r| match r.kind {
-                RowKind::Edit { index } => Some(index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(edit_rows, vec![0, 1, 2, 3]);
-        assert_eq!(m.rows[1].kind, RowKind::Edit { index: 0 });
-        assert!(
-            m.rows
-                .iter()
-                .all(|r| !matches!(r.kind, RowKind::RootLine { .. })),
-            "root lines inside the buffer range are suppressed"
-        );
-        // Rows outside the section are unchanged: b's header
-        // row reads exactly as in the fresh view model.
-        let b_text = |rows: &[Row]| {
-            rows.iter()
-                .find(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![1]))
-                .expect("b's header row exists")
-                .text
-                .clone()
-        };
-        assert_eq!(b_text(&m.rows), b_text(&fresh.rows));
-        // The selection sits on the cursor's buffer line.
-        assert_eq!(m.rows[m.selected].kind, RowKind::Edit { index: 0 });
-        assert_eq!(m.cursor_pos.map(|(_, c)| c), Some(6));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-        std::fs::remove_file(&fresh_path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn live_renumbering_shifts_section_below_buffer_and_discard_snaps_back() {
-        // Step 1.5 Feature 2: TWO_ROOT_SRC — a's buffer is
-        // lines 1-4 (range + trailing gap), b starts at 5.
-        let (mut m, path) = temp_model("renumber", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        let b_text = |m: &Model| {
-            m.rows
-                .iter()
-                .find(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![1]))
-                .expect("b's header row exists")
-                .text
-                .clone()
-        };
-        assert_eq!(b_text(&m), "5 ▶ | fn b() {");
-        // Split a buffer line: delta +1, b displays 6 —
-        // while its stored start stays 5 pre-save.
-        press(&mut m, KeyCode::Enter);
-        assert_eq!(m.edit.as_ref().unwrap().delta(), 1);
-        assert_eq!(b_text(&m), "6 ▶ | fn b() {");
-        assert_eq!(m.outline.sections[1].start_line, 5);
-        // Join buffer lines back (Backspace at a line
-        // start undoes the split; a second join on the
-        // next line takes the delta to −1): b displays 4.
-        press(&mut m, KeyCode::Backspace);
-        assert_eq!(m.edit.as_ref().unwrap().delta(), 0);
-        press(&mut m, KeyCode::Down);
-        press(&mut m, KeyCode::Backspace);
-        assert_eq!(m.edit.as_ref().unwrap().delta(), -1);
-        assert_eq!(b_text(&m), "4 ▶ | fn b() {");
-        // Esc + y discards: numbers snap back to the
-        // originals and nothing reached disk.
-        press(&mut m, KeyCode::Esc);
-        press(&mut m, KeyCode::Char('y'));
-        assert!(m.edit.is_none());
-        assert_eq!(b_text(&m), "5 ▶ | fn b() {");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn clean_esc_exits_edit_immediately() {
-        let (mut m, path) = temp_model("cleanesc", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_some());
-        press(&mut m, KeyCode::Esc);
-        assert!(m.edit.is_none());
-        assert!(m.status.is_none());
-        assert!(m.cursor_pos.is_none());
-        // The selection lands on the edited section's header.
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn dirty_esc_asks_n_keeps_editing_y_discards() {
-        let (mut m, path) = temp_model("dirtyesc", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press(&mut m, KeyCode::Char('x'));
-        let edit = m.edit.as_ref().unwrap();
-        assert!(edit.dirty);
-        assert!(edit.lines[0].text.starts_with('x'));
-        // Esc on a dirty buffer asks instead of exiting.
-        press(&mut m, KeyCode::Esc);
-        assert!(m.edit.is_some());
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Discard)
-        );
-        assert!(m.status.as_deref().is_some_and(|s| s.contains("Discard")));
-        // `n` returns to editing with the buffer intact.
-        press(&mut m, KeyCode::Char('n'));
-        let edit = m.edit.as_ref().expect("n keeps editing");
-        assert_eq!(edit.pending, None);
-        assert!(edit.lines[0].text.starts_with('x'));
-        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
-        // Esc again, then `y` discards and exits.
-        press(&mut m, KeyCode::Esc);
-        press(&mut m, KeyCode::Char('y'));
-        assert!(m.edit.is_none());
-        assert!(m.status.is_none());
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-        // Nothing is ever written in this stage.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    // ----- Step 1 Stage 3: Ctrl+S save path -----
-
-    fn press_ctrl_s(m: &mut Model) {
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
-        assert!(!quit, "Ctrl+S must not quit");
-    }
-
-    #[test]
-    fn ctrl_s_with_no_edits_round_trips_crlf_bytes_exactly() {
-        let src = "fn a() {\r\n    x();\r\n}\r\n\r\nfn b() {\r\n    y();\r\n}\r\n";
-        let (mut m, path) = temp_model("roundtrip", src);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_some());
-        press_ctrl_s(&mut m);
-        assert_eq!(std::fs::read(&path).unwrap(), src.as_bytes());
-        assert!(m.edit.is_some(), "save-and-stay: still editing");
-        assert_eq!(m.status.as_deref(), Some("saved"));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn ctrl_s_preserves_each_lines_own_ending_policy_b() {
-        // CRLF file with one LF line (line 2) inside the
-        // edited section. Editing that line keeps its LF;
-        // a line created by splitting it takes the file's
-        // dominant ending (CRLF).
-        let src = "fn a() {\r\n    x();\n}\r\n";
-        let (mut m, path) = temp_model("policyb", src);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press(&mut m, KeyCode::Down); // onto the LF line
-        press(&mut m, KeyCode::Char('Z')); // edit its text
-        press(&mut m, KeyCode::Enter); // split it: tail is a new line
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"fn a() {\r\nZ\n    x();\r\n}\r\n"
-        );
-        assert!(m.edit.is_some());
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn save_and_stay_clears_dirty_and_a_second_save_lands() {
-        let (mut m, path) = temp_model("stay", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press(&mut m, KeyCode::Char('x'));
-        press_ctrl_s(&mut m);
-        let edit = m.edit.as_ref().expect("still editing after save");
-        assert_eq!(edit.path, vec![0]);
-        assert!(!edit.dirty, "dirty cleared by the fresh buffer");
-        assert_eq!(m.status.as_deref(), Some("saved"));
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .starts_with("xfn a() {"));
-        // The guard baseline moved to the saved hash: a
-        // second immediate save succeeds (it does not
-        // refuse), and its edits land too. The fresh
-        // buffer's cursor is at (0,0), so `y` lands first.
-        press(&mut m, KeyCode::Char('y'));
-        press_ctrl_s(&mut m);
-        assert!(m.edit.is_some());
-        assert_eq!(m.status.as_deref(), Some("saved"));
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .starts_with("yxfn a() {"));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn save_with_more_lines_shifts_following_sections() {
-        let (mut m, path) = temp_model("grow", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // Split the first line at its start: the buffer
-        // gains a line above everything in the section.
-        press(&mut m, KeyCode::Enter);
-        press_ctrl_s(&mut m);
-        assert!(m.edit.is_some(), "still editing the same section");
-        assert_eq!(m.edit.as_ref().unwrap().path, vec![0]);
-        // b moved from line 5 to line 6, on disk and in
-        // the re-parsed outline.
-        let disk = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(disk.lines().count(), 8);
-        assert_eq!(m.outline.sections[1].start_line, 6);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn hash_guard_refuses_then_n_keeps_editing_y_reloads() {
-        let (mut m, path) = temp_model("guard", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press(&mut m, KeyCode::Char('x'));
-        // The file changes on disk mid-edit.
-        let external = "fn ext() {\n    z();\n}\n";
-        std::fs::write(&path, external).expect("external rewrite");
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Reload)
-        );
-        assert!(m.status.as_deref().is_some_and(|s| s.contains("changed on disk")));
-        // The buffer was NOT written over the external change.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
-        // `n` keeps editing, buffer intact.
-        press(&mut m, KeyCode::Char('n'));
-        let edit = m.edit.as_ref().expect("n keeps editing");
-        assert_eq!(edit.pending, None);
-        assert!(edit.lines[0].text.starts_with('x'));
-        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
-        // Saving again prompts again (the guard baseline
-        // did not move).
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Reload)
-        );
-        // `y` reloads: edit closed, model shows the
-        // external content.
-        press(&mut m, KeyCode::Char('y'));
-        assert!(m.edit.is_none());
-        assert_eq!(
-            m.status.as_deref(),
-            Some("reloaded from disk — edits discarded")
-        );
-        assert!(m.lines.iter().any(|l| l == "fn ext() {"));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn save_of_a_vanishing_section_saves_but_closes_edit() {
-        let src = "fn only() {\n    x();\n}\n";
-        let (mut m, path) = temp_model("vanish", src);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // Delete every line's text. (Deleting only the
-        // declaration is NOT enough: the fallback producer
-        // turns the orphaned body lines into `code`
-        // sections, and path [0] would resolve to one of
-        // them — verified against the real producer.) A
-        // blank file has no sections at all, so the edited
-        // section's index-path cannot resolve.
-        for (i, len) in ["fn only() {".len(), "    x();".len(), "}".len()]
-            .into_iter()
-            .enumerate()
-        {
-            if i > 0 {
-                press(&mut m, KeyCode::Down);
-            }
-            for _ in 0..len {
-                press(&mut m, KeyCode::Delete);
-            }
-        }
-        press_ctrl_s(&mut m);
-        // The file IS saved with the new content…
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\n\n\n");
-        // …but edit mode closed, with the notice.
-        assert!(m.edit.is_none());
-        assert!(m
-            .status
-            .as_deref()
-            .is_some_and(|s| s.starts_with("saved") && s.contains("no longer exists")));
-        assert!(m.selected < m.rows.len());
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    // ----- Step 2 Stage 1: create sessions -----
-
-    /// A create-session model for a path in a fresh temp
-    /// sub-directory that does not exist. Returns the model,
-    /// the target path (as given on the "command line"), and
-    /// the directory (the caller cleans it up).
-    fn create_model(name: &str, file_name: &str) -> (Model, std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-step2-{}-{}",
-            name,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir creates");
-        let target = dir.join(file_name);
-        assert!(!target.exists(), "create target must start absent");
-        let display = target.to_string_lossy().into_owned();
-        (
-            Model::create_session(display, LoadedTheme::built_in(), false),
-            target,
-            dir,
-        )
-    }
-
-    fn type_str(m: &mut Model, s: &str) {
-        for c in s.chars() {
-            press(m, KeyCode::Char(c));
-        }
-    }
-
-    /// Type a string with `\n` as the Enter key (a line
-    /// split), so the buffer's per-line endings are the
-    /// editor's own — exactly what a user's typing produces.
-    fn type_text(m: &mut Model, s: &str) {
-        for c in s.chars() {
-            if c == '\n' {
-                press(m, KeyCode::Enter);
-            } else {
-                press(m, KeyCode::Char(c));
-            }
-        }
-    }
-
-    #[test]
-    fn create_session_opens_in_edit_mode_on_an_empty_buffer_with_badge() {
-        let (m, target, dir) = create_model("initial", "draft.rs");
-        assert!(m.create);
-        assert_eq!(m.path, target.to_string_lossy());
-        // Header: the target path as given, plus the badge.
-        assert_eq!(
-            m.rows[0].text,
-            format!("{}  [new file]", target.to_string_lossy())
-        );
-        assert_eq!(m.rows[0].kind, RowKind::FileHeader);
-        // No outline: no sections, no nodes — the whole
-        // future file is the buffer.
-        assert!(m.outline.sections.is_empty());
-        assert!(m.nodes.is_empty());
-        // Edit mode is active from the start, on one empty
-        // line, cursor at the top, not dirty.
-        let edit = m.edit.as_ref().expect("create session opens in edit mode");
-        assert_eq!(edit.lines.len(), 1);
-        assert_eq!(edit.lines[0].text, "");
-        assert_eq!(edit.lines[0].ending, crate::rawfile::Ending::None);
-        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 0));
-        assert!(!edit.dirty);
-        // Synthesised byte defaults: no BOM, and new lines
-        // take the OS-conventional ending.
-        assert_eq!(edit.dominant, Some(crate::rawfile::default_new_file_ending()));
-        let raw = m.raw.as_ref().expect("synthesised raw facts");
-        assert!(!raw.bom);
-        // Rows: header + the one buffer line; the selection
-        // and terminal cursor sit on the buffer line.
-        assert_eq!(m.rows.len(), 2);
-        assert_eq!(m.rows[1].kind, RowKind::Edit { index: 0 });
-        assert_eq!(m.rows[1].text, "1   | ");
-        assert_eq!(m.selected, 1);
-        assert_eq!(m.cursor_pos.map(|(r, _)| r), Some(1));
-        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
-        // Merely opening the session wrote nothing.
-        assert!(!target.exists());
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn create_session_editing_mechanics() {
-        let (mut m, target, dir) = create_model("mechanics", "notes.txt");
-        // Typing, Enter split, Backspace join: the ordinary
-        // Step 1 mechanics, over the whole-file buffer.
-        type_str(&mut m, "ab");
-        press(&mut m, KeyCode::Enter);
-        type_str(&mut m, "cd");
-        let edit = m.edit.as_ref().unwrap();
-        assert!(edit.dirty);
-        assert_eq!(
-            edit.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
-            vec!["ab", "cd"]
-        );
-        // The split line took the synthesised dominant
-        // (OS-conventional) ending; the last line is still
-        // unterminated.
-        assert_eq!(
-            edit.lines[0].ending,
-            crate::rawfile::default_new_file_ending()
-        );
-        assert_eq!(edit.lines[1].ending, crate::rawfile::Ending::None);
-        assert_eq!(m.rows.len(), 3, "header + two buffer rows");
-        assert!(!target.exists(), "nothing is written before the first save");
-        // Backspace at a line start joins back to one line.
-        press(&mut m, KeyCode::Home);
-        press(&mut m, KeyCode::Backspace);
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.lines.len(), 1);
-        assert_eq!(edit.lines[0].text, "abcd");
-        assert!(!target.exists());
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn create_session_rs_buffer_highlights_live_but_txt_stays_plain() {
-        use crate::highlight::Group;
-        // `.rs`: detection (the loader pipeline's, from the
-        // path) yields rust, and the live provider colours
-        // the buffer from the first edits.
-        let (mut m, _target, dir) = create_model("hl-rs", "code.rs");
-        assert_eq!(m.outline.lang, "rust");
-        type_str(&mut m, "fn a() {}");
-        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
-        m.refresh_rehighlight_if_due();
-        let row = m
-            .rows
-            .iter()
-            .find(|r| r.kind == (RowKind::Edit { index: 0 }))
-            .expect("buffer row exists");
-        assert!(
-            row.spans.iter().any(|&(_, _, g)| g == Group::Keyword),
-            "rust buffer is highlighted live: {:?}",
-            row.spans
-        );
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-        // `.txt`: detection yields text — no grammar, so the
-        // buffer stays plain but fully editable.
-        let (mut m, _target, dir) = create_model("hl-txt", "notes.txt");
-        assert_eq!(m.outline.lang, "text");
-        type_str(&mut m, "fn a() {}");
-        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
-        m.refresh_rehighlight_if_due();
-        let row = m
-            .rows
-            .iter()
-            .find(|r| r.kind == (RowKind::Edit { index: 0 }))
-            .expect("buffer row exists");
-        assert!(row.spans.is_empty(), "text buffer renders plain");
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn a() {}");
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn create_session_ps1_buffer_has_no_live_provider() {
-        // A `.ps1` create session: detection yields
-        // powershell, a fallback language — no live provider
-        // is constructed, and the typed buffer renders its
-        // at-open spans (none: the file does not exist yet)
-        // until the first save re-reads it as a real file.
-        let (mut m, _target, dir) = create_model("hl-ps1", "script.ps1");
-        assert_eq!(m.outline.lang, "powershell");
-        assert!(m.live.is_none());
-        type_str(&mut m, "Write-Output \"hi\"");
-        std::thread::sleep(crate::edit::REHIGHLIGHT_DEBOUNCE + Duration::from_millis(25));
-        m.refresh_rehighlight_if_due();
-        assert!(m.live.is_none());
-        let row = m
-            .rows
-            .iter()
-            .find(|r| r.kind == (RowKind::Edit { index: 0 }))
-            .expect("buffer row exists");
-        assert!(row.spans.is_empty(), "ps1 create buffer renders plain until save");
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "Write-Output \"hi\"");
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn create_session_extensionless_path_is_plain_and_editable() {
-        let (mut m, target, dir) = create_model("noext", "notes");
-        assert_eq!(m.outline.lang, "unknown");
-        type_str(&mut m, "hello");
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "hello");
-        assert!(!target.exists());
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn create_session_discard_leaves_no_file_on_disk() {
-        let (mut m, target, dir) = create_model("discard", "gone.rs");
-        type_str(&mut m, "fn never_saved() {}");
-        assert!(m.edit.as_ref().unwrap().dirty);
-        // Esc asks first (and does not quit); `n` keeps
-        // editing; Esc + `y` discards — which ends the
-        // session (there is no view to return to).
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!quit);
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Discard)
-        );
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-        assert!(!quit);
-        assert!(m.edit.is_some(), "`n` keeps editing");
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!quit);
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(quit, "discarding a create session ends it");
-        assert!(m.edit.is_none());
-        assert!(!target.exists(), "discard leaves no file on disk");
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn create_session_clean_esc_ends_it_and_leaves_no_file() {
-        let (mut m, target, dir) = create_model("cleanesc", "empty.md");
-        assert!(!m.edit.as_ref().unwrap().dirty);
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(quit, "a clean create buffer's Esc ends the session");
-        assert!(m.edit.is_none());
-        assert!(!target.exists());
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    // ----- Step 2 Stage 2: the first save -----
-
-    #[test]
-    fn first_save_writes_exact_bytes_and_lands_in_view_mode_on_the_outline() {
-        let (mut m, target, dir) = create_model("firstsave", "draft.rs");
-        // Typed with Enter splits: the final Enter is the
-        // file's final newline, as typed.
-        type_text(&mut m, "fn a() {\n    x();\n}\n");
-        assert!(m.edit.as_ref().unwrap().dirty);
-        press_ctrl_s(&mut m);
-        // The file exists with exactly the typed bytes
-        // (LF endings on this platform, no BOM).
-        assert_eq!(std::fs::read(&target).unwrap(), b"fn a() {\n    x();\n}\n");
-        // The session transitioned to an ordinary view
-        // session: no create state, no edit buffer, no
-        // `[new file]` badge, `created` status.
-        assert!(!m.create);
-        assert!(m.edit.is_none());
-        assert!(m.live.is_none());
-        assert!(m.cursor_pos.is_none());
-        assert_eq!(m.status.as_deref(), Some("created"));
-        assert!(
-            !m.rows[0].text.contains("[new file]"),
-            "badge is gone after the first save: {:?}",
-            m.rows[0].text
-        );
-        // Landed on the parsed outline of the new file,
-        // selection where a normal open puts it.
-        assert_eq!(m.outline.sections.len(), 1);
-        assert_eq!(m.lines, vec!["fn a() {", "    x();", "}"]);
-        assert_eq!(m.selected, 1);
-        assert_eq!(selected_section_head(&m), Some(vec![0]));
-        // The raw baseline is real now: its hash is the
-        // written bytes' hash.
-        let raw = m.raw.as_ref().expect("real raw facts after first save");
-        assert_eq!(raw.hash, rrg::rules::fnv1a_hex(b"fn a() {\n    x();\n}\n"));
-        assert!(!raw.bom);
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn first_save_guard_refuses_when_the_target_appeared_then_dismiss_or_abandon() {
-        let (mut m, target, dir) = create_model("guard2", "draft.rs");
-        type_str(&mut m, "fn mine() {}");
-        // Another process creates the target meanwhile.
-        let external = "fn ext() {\n    z();\n}\n";
-        std::fs::write(&target, external).expect("external creation");
-        press_ctrl_s(&mut m);
-        // Refused: nothing written, buffer intact, the
-        // reload-style offer is pending.
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Reload)
-        );
-        assert!(m
-            .status
-            .as_deref()
-            .is_some_and(|s| s.contains("now exists on disk")));
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
-        assert!(m.create);
-        // Dismiss (`n`): keeps editing the unsaved buffer.
-        press(&mut m, KeyCode::Char('n'));
-        let edit = m.edit.as_ref().expect("dismiss keeps editing");
-        assert_eq!(edit.pending, None);
-        assert_eq!(edit.lines[0].text, "fn mine() {}");
-        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
-        assert!(m.create);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
-        // Saving again refuses again; `y` abandons the
-        // create buffer and opens the existing file as an
-        // ordinary view session.
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Reload)
-        );
-        press(&mut m, KeyCode::Char('y'));
-        assert!(m.edit.is_none());
-        assert!(!m.create, "abandon lands in a normal view session");
-        assert_eq!(
-            m.status.as_deref(),
-            Some("opened the existing file — create buffer discarded")
-        );
-        assert!(m.lines.iter().any(|l| l == "fn ext() {"));
-        assert!(!m.rows[0].text.contains("[new file]"));
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), external);
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn first_save_with_a_missing_parent_fails_naming_the_directory() {
-        // `new nope/x.rs`: the parent `nope` never exists.
-        let dir = std::env::temp_dir().join(format!(
-            "gev-step2-missingparent-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir creates");
-        let target = dir.join("nope").join("x.rs");
-        let display = target.to_string_lossy().into_owned();
-        let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
-        type_str(&mut m, "hello");
-        press_ctrl_s(&mut m);
-        // Failure status names the missing directory; no
-        // file, no auto-mkdir, buffer intact, still a
-        // create session in edit mode.
-        let status = m.status.clone().expect("a failure status is shown");
-        assert!(
-            status.contains("parent directory does not exist") && status.contains("nope"),
-            "status names the missing directory: {status}"
-        );
-        assert!(!target.exists());
-        assert!(!dir.join("nope").exists(), "no directory is created");
-        assert!(m.create);
-        let edit = m.edit.as_ref().expect("still editing after the failure");
-        assert_eq!(edit.lines[0].text, "hello");
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn after_the_first_save_the_session_is_an_ordinary_edit_session() {
-        let (mut m, target, dir) = create_model("ordinary", "code.rs");
-        type_text(&mut m, "fn a() {\n    x();\n}\n");
-        press_ctrl_s(&mut m);
-        assert_eq!(m.status.as_deref(), Some("created"));
-        assert!(m.edit.is_none());
-        // Enter the section, edit, Ctrl+S: Step 1's
-        // save-and-stay, byte for byte.
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert!(m.edit.is_some(), "Enter enters the new file's section");
-        press(&mut m, KeyCode::Char('y'));
-        press_ctrl_s(&mut m);
-        assert!(m.edit.is_some(), "save-and-stay after the transition");
-        assert_eq!(m.status.as_deref(), Some("saved"));
-        assert_eq!(std::fs::read(&target).unwrap(), b"yfn a() {\n    x();\n}\n");
-        // And the hash guard guards it like any opened
-        // file: an external change refuses the next save.
-        std::fs::write(&target, "fn ext() {}\n").expect("external rewrite");
-        press(&mut m, KeyCode::Char('z'));
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Reload)
-        );
-        assert!(m
-            .status
-            .as_deref()
-            .is_some_and(|s| s.contains("changed on disk")));
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "fn ext() {}\n");
-        press(&mut m, KeyCode::Char('n'));
-        assert!(m.edit.is_some());
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn first_save_of_an_untouched_empty_buffer_creates_an_empty_file() {
-        let (mut m, target, dir) = create_model("empty", "empty.rs");
-        assert!(!m.edit.as_ref().unwrap().dirty, "the buffer is untouched");
-        // A non-dirty buffer still saves: the file is created.
-        press_ctrl_s(&mut m);
-        assert!(target.exists());
-        assert_eq!(std::fs::read(&target).unwrap(), b"");
-        assert!(!m.create);
-        assert!(m.edit.is_none());
-        assert_eq!(m.status.as_deref(), Some("created"));
-        assert!(m.selected < m.rows.len());
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn first_save_write_failure_keeps_the_buffer_and_create_state() {
-        // The target's parent exists but is a regular
-        // file, so the write itself fails (ENOTDIR) even
-        // though the parent check passes.
-        let dir =
-            std::env::temp_dir().join(format!("gev-step2-writefail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir creates");
-        let blocker = dir.join("blocker");
-        std::fs::write(&blocker, "not a directory").expect("blocker file writes");
-        let target = blocker.join("x.rs");
-        let display = target.to_string_lossy().into_owned();
-        let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
-        type_str(&mut m, "hi");
-        press_ctrl_s(&mut m);
-        assert!(
-            m.status
-                .as_deref()
-                .is_some_and(|s| s.starts_with("save failed:")),
-            "the write failure surfaces as a status: {:?}",
-            m.status
-        );
-        assert!(m.create);
-        let edit = m.edit.as_ref().expect("still editing after the failure");
-        assert_eq!(edit.lines[0].text, "hi");
-        assert_eq!(
-            std::fs::read_to_string(&blocker).unwrap(),
-            "not a directory"
-        );
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    // ----- view-mode clip marker (long-line Feature 2) -----
-
-    fn plain_row(text: &str, kind: RowKind) -> Row {
-        Row {
-            text: text.to_string(),
-            kind,
-            spans: Vec::new(),
-            reversed: None,
-        }
-    }
-
-    #[test]
-    fn clip_marker_absent_when_the_line_fits() {
-        let row = plain_row("abc", RowKind::RootLine { line_no: 1 });
-        let marked = with_clip_marker(&row, 10);
-        assert!(matches!(marked, Cow::Borrowed(_)), "no copy, no marker");
-        assert_eq!(marked.text, "abc");
-    }
-
-    #[test]
-    fn clip_marker_absent_when_the_line_exactly_fills_the_width() {
-        // Exactly at the width is NOT clipped: the boundary
-        // case — every glyph is visible, so no marker.
-        let row = plain_row(
-            "abcde",
-            RowKind::Body {
-                line_no: 1,
-                owner: vec![0],
-            },
-        );
-        let marked = with_clip_marker(&row, 5);
-        assert!(matches!(marked, Cow::Borrowed(_)));
-        assert_eq!(marked.text, "abcde");
-    }
-
-    #[test]
-    fn clip_marker_replaces_the_last_visible_cell_when_one_over() {
-        // One cell over the width IS clipped: the marker
-        // takes the last visible cell, the row's display
-        // width is exactly the frame width, and the model
-        // row itself is untouched.
-        let row = plain_row(
-            "abcdef",
-            RowKind::Body {
-                line_no: 1,
-                owner: vec![0],
-            },
-        );
-        let marked = with_clip_marker(&row, 5);
-        assert_eq!(marked.text, "abcd…");
-        assert_eq!(row.text, "abcdef", "the model row never changes");
-    }
-
-    #[test]
-    fn clip_marker_on_a_section_header_row() {
-        let row = plain_row(
-            "1 ▶ | a very long section description here",
-            RowKind::Section {
-                head: vec![0],
-                depth: 1,
-            },
-        );
-        let marked = with_clip_marker(&row, 20);
-        assert_eq!(marked.text, "1 ▶ | a very long s…");
-        assert_eq!(marked.text.chars().count(), 20);
-    }
-
-    #[test]
-    fn clip_marker_on_a_root_line_row() {
-        let row = plain_row(
-            "7   | a root line that runs well past the frame edge",
-            RowKind::RootLine { line_no: 7 },
-        );
-        let marked = with_clip_marker(&row, 16);
-        assert_eq!(marked.text, "7   | a root li…");
-        assert_eq!(marked.text.chars().count(), 16);
-    }
-
-    #[test]
-    fn clip_marker_never_splits_a_wide_glyph_at_the_boundary() {
-        // 文 is two cells wide. At width 5 the first 文 fits
-        // whole before the marker's cell; the second would
-        // straddle the boundary and is dropped whole.
-        let row = plain_row("ab文文x", RowKind::RootLine { line_no: 1 });
-        let marked = with_clip_marker(&row, 5);
-        assert_eq!(marked.text, "ab文…");
-        // A wide glyph starting in the last kept cell leaves
-        // a one-cell gap: it is padded, so the marker still
-        // lands exactly in the last visible cell.
-        let row = plain_row("abc文x", RowKind::RootLine { line_no: 1 });
-        let marked = with_clip_marker(&row, 5);
-        assert_eq!(marked.text, "abc …");
-    }
-
-    #[test]
-    fn clip_marker_clamps_highlight_spans_to_the_kept_prefix() {
-        use crate::highlight::Group;
-        let mut row = plain_row(
-            "abcdefghij",
-            RowKind::Body {
-                line_no: 1,
-                owner: vec![0],
-            },
-        );
-        row.spans = vec![
-            (1, 3, Group::Keyword),  // fully kept
-            (3, 9, Group::String),   // crosses the boundary: clamped
-            (8, 10, Group::Comment), // past the boundary: dropped
-        ];
-        let marked = with_clip_marker(&row, 6);
-        assert_eq!(marked.text, "abcde…");
-        assert_eq!(
-            marked.spans,
-            vec![(1, 3, Group::Keyword), (3, 5, Group::String)]
-        );
-        // The marked row still renders through `row_line`
-        // without panicking on its span slicing.
-        let line = row_line(&marked, false, &Theme::built_in());
-        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(rendered, "abcde…");
-    }
-
-    // ----- Editing fine-tuning: Shift+arrow selection -----
-
-    fn press_shift(m: &mut Model, code: KeyCode) {
-        let quit = m.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT));
-        assert!(!quit, "shift+{code:?} must not quit");
-    }
-
-    #[test]
-    fn row_line_reverses_exactly_the_rows_selection_range() {
-        use ratatui::style::Modifier;
-
-        use crate::highlight::Group;
-
-        let mut row = plain_row("hello world", RowKind::Edit { index: 0 });
-        row.spans = vec![(0, 5, Group::Keyword)];
-        row.reversed = Some((3, 8));
-        let line = row_line(&row, false, &Theme::built_in());
-        // The keyword run is cut at the overlay boundary,
-        // and REVERSED covers exactly chars 3..8 — over
-        // the styled run and the plain run alike.
-        let runs: Vec<(&str, bool)> = line
-            .spans
-            .iter()
-            .map(|s| {
-                (
-                    s.content.as_ref(),
-                    s.style.add_modifier.contains(Modifier::REVERSED),
-                )
-            })
-            .collect();
-        assert_eq!(
-            runs,
-            vec![
-                ("hel", false),
-                ("lo", true),
-                (" wo", true),
-                ("rld", false),
-            ]
-        );
-    }
-
-    #[test]
-    fn row_line_selection_reversal_keeps_a_backgrounded_spans_background() {
-        use ratatui::style::{Color, Modifier};
-
-        use crate::highlight::Group;
-
-        // A theme whose keyword style carries a background.
-        let loaded_theme = crate::theme::load_from_str(
-            "[highlight]\nkeyword = { color = \"dark-gray\", background = \"#1a1a2e\" }\n",
-            None,
-        );
-        let mut row = plain_row(
-            "hello world",
-            RowKind::Body {
-                line_no: 1,
-                owner: vec![0],
-            },
-        );
-        row.spans = vec![(0, 5, Group::Keyword)];
-        let line = row_line(&row, true, &loaded_theme.theme);
-        // The selected keyword run keeps its fg and bg, with
-        // REVERSED added over them.
-        let keyword = &line.spans[0];
-        assert_eq!(keyword.content.as_ref(), "hello");
-        assert_eq!(keyword.style.fg, Some(Color::DarkGray));
-        assert_eq!(keyword.style.bg, Some(Color::Rgb(0x1a, 0x1a, 0x2e)));
-        assert!(keyword.style.add_modifier.contains(Modifier::REVERSED));
-    }
-
-    #[test]
-    fn shift_arrows_extend_typing_replaces_and_save_is_byte_exact() {
-        let (mut m, path) = temp_model("seltype", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // Select "fn" (the buffer cursor starts at (0,0)).
-        press_shift(&mut m, KeyCode::Right);
-        press_shift(&mut m, KeyCode::Right);
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.selection_range(), Some(((0, 0), (0, 2))));
-        assert!(!edit.dirty, "selecting is not a mutation");
-        // The rendered edit row carries the overlay on
-        // exactly those cells (prefix is 6 chars here).
-        let edit_row = m
-            .rows
-            .iter()
-            .find(|r| matches!(r.kind, RowKind::Edit { index: 0 }))
-            .expect("the buffer's first row renders");
-        assert_eq!(edit_row.reversed, Some((6, 8)));
-        // Typing replaces the selection.
-        press(&mut m, KeyCode::Char('F'));
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.lines[0].text, "F a() {");
-        assert!(!edit.has_selection());
-        // And the save lands byte-exact.
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"F a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
-        );
-        // Save-and-stay continues on a FRESH buffer: the
-        // selection does not survive the refresh.
-        let edit = m.edit.as_ref().expect("still editing after save");
-        assert!(!edit.has_selection());
-        assert_eq!(m.status.as_deref(), Some("saved"));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn shift_down_selects_across_lines_and_backspace_deletes_the_range() {
-        let (mut m, path) = temp_model("seldel", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // Shift+Down extends by a display row (no wrap in
-        // this harness: a display row is a line) — the
-        // selection covers line 0 and its line break.
-        press_shift(&mut m, KeyCode::Down);
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.selection_range(), Some(((0, 0), (1, 0))));
-        // Backspace removes the whole range, not one char:
-        // line 1's text becomes the buffer's first line.
-        press(&mut m, KeyCode::Backspace);
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.lines[0].text, "    x();");
-        assert!(!edit.has_selection());
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"    x();\n}\n\nfn b() {\n    y();\n}\n"
-        );
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    fn press_ctrl(m: &mut Model, code: KeyCode) {
-        let quit = m.handle_key(KeyEvent::new(code, KeyModifiers::CONTROL));
-        assert!(!quit, "ctrl+{code:?} must not quit");
-    }
-
-    fn press_ctrl_shift(m: &mut Model, code: KeyCode) {
-        let quit = m.handle_key(KeyEvent::new(
-            code,
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        ));
-        assert!(!quit, "ctrl+shift+{code:?} must not quit");
-    }
-
-    #[test]
-    fn ctrl_shift_arrows_select_words_ctrl_backspace_deletes_and_save_is_byte_exact() {
-        let (mut m, path) = temp_model("wordops", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // Buffer line 0 is "fn a() {": Ctrl+Shift+Right
-        // from its start selects exactly "fn".
-        press_ctrl_shift(&mut m, KeyCode::Right);
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.selection_range(), Some(((0, 0), (0, 2))));
-        assert!(!edit.dirty, "word-selecting is not a mutation");
-        // Plain Ctrl+Right collapses the selection and
-        // moves by words: "a" ends at col 4.
-        press_ctrl(&mut m, KeyCode::Right);
-        let edit = m.edit.as_ref().unwrap();
-        assert!(!edit.has_selection());
-        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 4));
-        // Ctrl+Backspace (crossterm form: Backspace with
-        // CONTROL) deletes back to the word-left target:
-        // from just after "a" that is the word's start, so
-        // exactly "a" goes.
-        press_ctrl(&mut m, KeyCode::Backspace);
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.lines[0].text, "fn () {");
-        assert_eq!((edit.cursor_line, edit.cursor_col), (0, 3));
-        assert!(edit.dirty);
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"fn () {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
-        );
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    // ----- Editing fine-tuning, item 3: mouse support -----
-
-    fn mouse(m: &mut Model, kind: MouseEventKind, column: u16, row: u16) {
-        m.handle_mouse(MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        });
-    }
-
-    fn mouse_down(m: &mut Model, column: u16, row: u16) {
-        mouse(m, MouseEventKind::Down(MouseButton::Left), column, row);
-    }
-
-    fn mouse_drag(m: &mut Model, column: u16, row: u16) {
-        mouse(m, MouseEventKind::Drag(MouseButton::Left), column, row);
-    }
-
-    fn mouse_up(m: &mut Model, column: u16, row: u16) {
-        mouse(m, MouseEventKind::Up(MouseButton::Left), column, row);
-    }
-
-    /// A chrome-off theme (border `none`, footer hints
-    /// off, no backgrounds): the pre-chrome-pass layout.
-    /// Tests that assert the old geometry run under it;
-    /// framed geometry has its own tests.
-    fn chrome_off_theme() -> LoadedTheme {
-        crate::theme::load_from_str("[ui]\nborder = \"none\"\nfooter_hints = false\n", None)
-    }
-
-    /// Give the model a real viewport (the mouse handlers
-    /// read `area` / `term_size`): `w` columns at (0, `y`),
-    /// `h` rows tall. The pre-existing mouse tests were
-    /// written for the unframed layout, so this helper pins
-    /// the model to the chrome-off theme before rebuilding;
-    /// framed mouse tests set their viewport up themselves.
-    fn set_viewport(m: &mut Model, w: u16, h: u16, y: u16) {
-        m.theme = chrome_off_theme().theme;
-        m.term_size = (w, 42);
-        m.area = Rect::new(0, y, w, h);
-        m.rebuild();
-    }
-
-    /// `set_viewport` for the framed (default) theme: the
-    /// model keeps its built-in chrome.
-    fn set_viewport_framed(m: &mut Model, w: u16, h: u16, y: u16) {
-        m.term_size = (w, 42);
-        m.area = Rect::new(0, y, w, h);
-        m.rebuild();
-    }
-
-    fn edit_cursor(m: &Model) -> (usize, usize) {
-        let e = m.edit.as_ref().expect("in edit mode");
-        (e.cursor_line, e.cursor_col)
-    }
-
-    #[test]
-    fn mouse_click_places_the_cursor_collapses_and_typing_lands_there() {
-        let (mut m, path) = temp_model("mousetype", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        set_viewport(&mut m, 80, 24, 0);
-        // A keyboard selection first: the click must collapse it.
-        press_shift(&mut m, KeyCode::Right);
-        press_shift(&mut m, KeyCode::Right);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 0), (0, 2)))
-        );
-        // Buffer line 1 ("    x();") renders on row 2; its
-        // 'x' sits at display col 12 (prefix 8 + 4 spaces).
-        mouse_down(&mut m, 12, 2);
-        mouse_up(&mut m, 12, 2);
-        assert_eq!(edit_cursor(&m), (1, 4));
-        assert!(!m.edit.as_ref().unwrap().has_selection());
-        assert!(!m.edit.as_ref().unwrap().dirty, "a click is not a mutation");
-        // Typing lands at the clicked position, and the
-        // save is byte-exact.
-        press(&mut m, KeyCode::Char('y'));
-        assert_eq!(m.edit.as_ref().unwrap().lines[1].text, "    yx();");
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"fn a() {\n    yx();\n}\n\nfn b() {\n    y();\n}\n"
-        );
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn mouse_presses_off_the_block_are_ignored_and_below_the_content_clamps_to_the_end() {
-        let (mut m, path) = temp_model("mouseignore", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        set_viewport(&mut m, 80, 24, 0);
-        mouse_down(&mut m, 12, 2);
-        mouse_up(&mut m, 12, 2);
-        assert_eq!(edit_cursor(&m), (1, 4));
-        // The file header (row 0): ignored.
-        mouse_down(&mut m, 6, 0);
-        mouse_up(&mut m, 6, 0);
-        assert_eq!(edit_cursor(&m), (1, 4));
-        // The next section's title row: ignored — no fold
-        // toggle, no cursor move (edit mode never folds).
-        let b_row = m
-            .rows
-            .iter()
-            .position(|r| matches!(&r.kind, RowKind::Section { head, .. } if *head == vec![1]))
-            .expect("section b's title row is visible below the buffer");
-        let rows_before = m.rows.len();
-        mouse_down(&mut m, 6, b_row as u16);
-        mouse_up(&mut m, 6, b_row as u16);
-        assert_eq!(edit_cursor(&m), (1, 4));
-        assert_eq!(m.rows.len(), rows_before);
-        // The status line (the viewport's last row): ignored.
-        mouse_down(&mut m, 6, 23);
-        mouse_up(&mut m, 6, 23);
-        assert_eq!(edit_cursor(&m), (1, 4));
-        // Blank space below the last model row, inside the
-        // viewport: clamps to the buffer's end (the
-        // trailing blank line, index 3).
-        mouse_down(&mut m, 6, 10);
-        mouse_up(&mut m, 6, 10);
-        assert_eq!(edit_cursor(&m), (3, 0));
-        assert!(!m.edit.as_ref().unwrap().dirty);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn mouse_drag_selects_across_lines_and_release_ends_the_drag() {
-        let (mut m, path) = temp_model("mousedrag", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        set_viewport(&mut m, 80, 24, 0);
-        // Press at line 0's first cell (row 1, col 6), drag
-        // into line 1 (row 2; col 10 is char 2 of it).
-        mouse_down(&mut m, 6, 1);
-        mouse_drag(&mut m, 10, 2);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 0), (1, 2)))
-        );
-        // Dragging back shrinks the selection to the pointer.
-        mouse_drag(&mut m, 7, 1);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 0), (0, 1)))
-        );
-        mouse_up(&mut m, 7, 1);
-        // A drag event with no press behind it does nothing.
-        mouse_drag(&mut m, 12, 2);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 0), (0, 1)))
-        );
-        let edit = m.edit.as_ref().unwrap();
-        assert!(!edit.dirty, "dragging is selection state");
-        assert_eq!(edit.version, 0);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn mouse_drag_across_a_wrap_boundary_selects_into_the_same_line() {
-        let src = "fn abcdefghij() {\n    x();\n}\n";
-        let (mut m, path) = temp_model("mousewrap", src);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // 16 columns: line 0 (18 chars, prefix 6) wraps
-        // into segments [0,10) and [10,18) on two rows.
-        set_viewport(&mut m, 16, 12, 0);
-        let block = m
-            .rows
-            .iter()
-            .position(|r| matches!(r.kind, RowKind::Edit { .. }))
-            .expect("the edit block renders");
-        mouse_down(&mut m, 6, block as u16);
-        // The continuation row, 5 cells into the segment:
-        // char 10 + 5 = 15 of the same logical line.
-        mouse_drag(&mut m, 11, (block + 1) as u16);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 0), (0, 15)))
-        );
-        mouse_up(&mut m, 11, (block + 1) as u16);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn mouse_double_click_selects_the_word_then_the_punct_run() {
-        let (mut m, path) = temp_model("mousedbl", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        set_viewport(&mut m, 80, 24, 0);
-        // "fn a() {": 'a' is char 3 -> display col 9, row 1.
-        // Two presses on the same cell, back to back.
-        mouse_down(&mut m, 9, 1);
-        mouse_up(&mut m, 9, 1);
-        mouse_down(&mut m, 9, 1);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 3), (0, 4))),
-            "double-click selects exactly the word"
-        );
-        mouse_up(&mut m, 9, 1);
-        // Typing replaces the mouse-made selection.
-        press(&mut m, KeyCode::Char('z'));
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn z() {");
-        // The Punct run "()" (chars 4..6): double-click on
-        // its first cell (display col 10).
-        mouse_down(&mut m, 10, 1);
-        mouse_up(&mut m, 10, 1);
-        mouse_down(&mut m, 10, 1);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 4), (0, 6)))
-        );
-        mouse_up(&mut m, 10, 1);
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"fn z() {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
-        );
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn mouse_wheel_scrolls_the_edit_viewport_without_moving_the_cursor() {
-        let src = format!("fn a() {{\n{}}}", "    x();\n".repeat(20));
-        let (mut m, path) = temp_model("mousewheel", &src);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        set_viewport(&mut m, 80, 5, 0);
-        m.scroll = 0; // edit entry left it at 1 (unit-height viewport then)
-        mouse(&mut m, MouseEventKind::ScrollDown, 10, 2);
-        assert_eq!(m.scroll, 3, "the wheel scrolls by display rows");
-        assert_eq!(
-            edit_cursor(&m),
-            (0, 0),
-            "the cursor does not follow the wheel"
-        );
-        assert!(!m.edit.as_ref().unwrap().has_selection());
-        mouse(&mut m, MouseEventKind::ScrollUp, 10, 2);
-        assert_eq!(m.scroll, 0);
-        assert!(!m.edit.as_ref().unwrap().dirty);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn mouse_drag_past_the_viewport_edge_auto_scrolls_one_row_per_event() {
-        let src = format!("fn a() {{\n{}}}", "    x();\n".repeat(20));
-        let (mut m, path) = temp_model("mouseedge", &src);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // A 5-row viewport at y=5; the status line takes
-        // its last row, so 4 content rows are visible.
-        set_viewport(&mut m, 80, 5, 5);
-        // (Edit entry left the scroll at 1: its viewport
-        // was unit-height at that point.)
-        m.scroll = 0;
-        // Press on the first buffer row (row index 1,
-        // screen row 5 + 1).
-        mouse_down(&mut m, 6, 6);
-        assert_eq!(edit_cursor(&m), (0, 0));
-        // Drag below the viewport: one row of scroll, and
-        // the active end lands on the last visible buffer
-        // row (row index 4 = buffer line 3).
-        mouse_drag(&mut m, 6, 10);
-        assert_eq!(m.scroll, 1);
-        assert_eq!(
-            m.edit.as_ref().unwrap().selection_range(),
-            Some(((0, 0), (3, 0)))
-        );
-        // Drag above the viewport: scrolls back, and the
-        // active end returns to the first visible buffer
-        // row — the selection empties onto the anchor.
-        mouse_drag(&mut m, 6, 4);
-        assert_eq!(m.scroll, 0);
-        assert_eq!(edit_cursor(&m), (0, 0));
-        assert!(!m.edit.as_ref().unwrap().has_selection());
-        mouse_up(&mut m, 6, 4);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn mouse_click_works_in_a_create_session() {
-        let path =
-            std::env::temp_dir().join(format!("gev-mouse-create-{}.rs", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let display = path.to_string_lossy().into_owned();
-        let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
-        set_viewport(&mut m, 80, 24, 0);
-        type_str(&mut m, "fn x() {}");
-        // Click before 'x' (char 3 -> display col 9, row 1)
-        // and type: the insertion lands at the click.
-        mouse_down(&mut m, 9, 1);
-        mouse_up(&mut m, 9, 1);
-        assert_eq!(edit_cursor(&m), (0, 3));
-        press(&mut m, KeyCode::Char('y'));
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn yx() {}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    // ----- Editing fine-tuning, item 4: clipboard -----
-
-    #[test]
-    fn ctrl_c_copies_without_touching_the_buffer_dirty_state_or_selection() {
-        let (mut m, path) = temp_model("clipcopy", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press_shift(&mut m, KeyCode::Right);
-        press_shift(&mut m, KeyCode::Right);
-        let before = m.edit.as_ref().unwrap();
-        assert_eq!(before.selection_range(), Some(((0, 0), (0, 2))));
-        assert!(!before.dirty);
-        assert_eq!(before.version, 0);
-
-        press_ctrl(&mut m, KeyCode::Char('c'));
-
-        let edit = m.edit.as_ref().expect("Ctrl+C stays in edit mode");
-        assert_eq!(edit.pending, None, "Ctrl+C must not start the discard flow");
-        assert_eq!(edit.lines[0].text, "fn a() {");
-        assert!(!edit.dirty);
-        assert_eq!(edit.version, 0);
-        assert_eq!(edit.selection_range(), Some(((0, 0), (0, 2))));
-        assert_eq!(m.status.as_deref(), Some("copied 2 chars"));
-        assert_eq!(
-            m.take_clipboard_osc52().as_deref(),
-            Some("\x1b]52;c;Zm4=\x07")
-        );
-        assert_eq!(m.take_clipboard_osc52(), None, "the payload is taken once");
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn copy_and_cut_with_no_selection_are_status_noops() {
-        let (mut m, path) = temp_model("clipnone", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        for code in [KeyCode::Char('c'), KeyCode::Char('x')] {
-            press_ctrl(&mut m, code);
-            let edit = m.edit.as_ref().unwrap();
-            assert_eq!(edit.lines[0].text, "fn a() {");
-            assert!(!edit.dirty);
-            assert_eq!(edit.version, 0);
-            assert_eq!(edit.pending, None);
-            assert_eq!(m.status.as_deref(), Some("nothing selected"));
-            assert_eq!(m.take_clipboard_osc52(), None);
-        }
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn ctrl_x_cuts_with_one_bump_and_the_save_is_byte_exact() {
-        let (mut m, path) = temp_model("clipcut", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press_shift(&mut m, KeyCode::Right);
-        press_shift(&mut m, KeyCode::Right);
-
-        press_ctrl(&mut m, KeyCode::Char('x'));
-
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.lines[0].text, " a() {");
-        assert!(edit.dirty);
-        assert_eq!(edit.version, 1, "the cut is one mutation");
-        assert!(!edit.has_selection());
-        assert_eq!(m.status.as_deref(), Some("cut 2 chars"));
-        assert_eq!(
-            m.take_clipboard_osc52().as_deref(),
-            Some("\x1b]52;c;Zm4=\x07")
-        );
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b" a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
-        );
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn view_mode_esc_quits_and_ctrl_c_is_a_noop() {
-        let mut m = two_root_model();
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(!quit, "view-mode Ctrl+C no longer quits");
-        assert!(
-            !m.compact,
-            "view-mode Ctrl+C must not reach the plain-c arm"
-        );
-        assert!(m.edit.is_none());
-        let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(quit, "view-mode Esc quits like q");
-    }
-
-    #[test]
-    fn clipboard_keys_are_inert_while_a_reload_confirmation_is_pending() {
-        let (mut m, path) = temp_model("clipreloadpending", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press_shift(&mut m, KeyCode::Right);
-        press(&mut m, KeyCode::Char('x'));
-        std::fs::write(&path, "fn ext() {\n    z();\n}\n").expect("external rewrite");
-        press_ctrl_s(&mut m);
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Reload)
-        );
-        let status = m.status.clone();
-        for code in [KeyCode::Char('c'), KeyCode::Char('x')] {
-            press_ctrl(&mut m, code);
-            let edit = m.edit.as_ref().unwrap();
-            assert_eq!(edit.pending, Some(crate::edit::Pending::Reload));
-            assert_eq!(m.status, status, "an inert key must not dismiss the offer");
-            assert!(edit.lines[0].text.starts_with('x'));
-            assert_eq!(m.take_clipboard_osc52(), None);
-        }
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn clipboard_keys_are_inert_while_a_discard_confirmation_is_pending() {
-        let (mut m, path) = temp_model("clipdiscardpending", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        press(&mut m, KeyCode::Char('x'));
-        press(&mut m, KeyCode::Esc);
-        assert_eq!(
-            m.edit.as_ref().unwrap().pending,
-            Some(crate::edit::Pending::Discard)
-        );
-        for code in [KeyCode::Char('c'), KeyCode::Char('x')] {
-            press_ctrl(&mut m, code);
-            let edit = m.edit.as_ref().unwrap();
-            assert_eq!(edit.pending, Some(crate::edit::Pending::Discard));
-            assert!(edit.lines[0].text.starts_with('x'));
-            assert_eq!(m.take_clipboard_osc52(), None);
-        }
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn clipboard_works_the_same_in_a_create_session() {
-        let (mut m, target, dir) = create_model("clipboard", "notes.txt");
-        type_str(&mut m, "abc");
-        press(&mut m, KeyCode::Home);
-        press_shift(&mut m, KeyCode::Right);
-        press_shift(&mut m, KeyCode::Right);
-        press_ctrl(&mut m, KeyCode::Char('c'));
-        assert_eq!(m.status.as_deref(), Some("copied 2 chars"));
-        assert_eq!(
-            m.take_clipboard_osc52().as_deref(),
-            Some("\x1b]52;c;YWI=\x07")
-        );
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "abc");
-        press_ctrl(&mut m, KeyCode::Char('x'));
-        assert_eq!(m.status.as_deref(), Some("cut 2 chars"));
-        assert_eq!(
-            m.take_clipboard_osc52().as_deref(),
-            Some("\x1b]52;c;YWI=\x07")
-        );
-        assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "c");
-        assert!(m.create);
-        assert!(
-            !target.exists(),
-            "clipboard operations never write the file"
-        );
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn bracketed_paste_event_text_is_inserted_as_text() {
-        let (mut m, path) = temp_model("clippaste", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        m.handle_paste("X\r\nY");
-        let edit = m.edit.as_ref().unwrap();
-        assert_eq!(edit.lines[0].text, "X");
-        assert_eq!(edit.lines[1].text, "Yfn a() {");
-        assert!(edit.dirty);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-
-        // Outside edit mode a paste event changes nothing.
-        let mut view = two_root_model();
-        let rows_before = view.rows.clone();
-        view.handle_paste("ignored");
-        assert_eq!(view.rows, rows_before);
-        assert!(view.status.is_none());
-    }
-
-    // ----- Chrome pass stage 2: framed rendering + footer -----
-
-    fn line_text(line: &Line) -> String {
-        line.spans.iter().map(|s| s.content.as_ref()).collect()
-    }
-
-    #[test]
-    fn desired_height_chrome_off_matches_the_old_formula_and_framed_adds_chrome() {
-        let mut m = two_root_model(); // 4 rows, no status
-        m.term_size = (80, 42);
-        // Framed default: (4 - 1 header) + 2 border + 1 footer (hints on).
-        assert_eq!(m.desired_height(), 6);
-        // A status message reuses the footer row: no extra height.
-        m.status = Some("saved".to_string());
-        assert_eq!(m.desired_height(), 6);
-        // Chrome-off: exactly the old formula.
-        m.theme = chrome_off_theme().theme;
-        assert_eq!(m.desired_height(), 5, "rows + 1 for the status");
-        m.status = None;
-        assert_eq!(m.desired_height(), 4, "rows, no status, no footer");
-        // Chrome-off edit mode: EDIT_HINT still occupies its row.
-        let (mut m, path) = temp_model("chromeheight", TWO_ROOT_SRC);
-        m.theme = chrome_off_theme().theme;
-        m.term_size = (80, 42);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert_eq!(m.status.as_deref(), Some(crate::edit::EDIT_HINT));
-        let expected = (m.rows.len() as u16 + 1).min(m.cap());
-        assert_eq!(m.desired_height(), expected);
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn first_rendered_index_skips_the_header_only_when_framed_at_the_top() {
-        let mut m = two_root_model();
-        assert!(m.framed());
-        m.scroll = 0;
-        assert_eq!(m.first_rendered_index(), 1);
-        m.scroll = 3;
-        assert_eq!(m.first_rendered_index(), 3);
-        m.theme = chrome_off_theme().theme;
-        m.scroll = 0;
-        assert_eq!(m.first_rendered_index(), 0);
-        m.scroll = 3;
-        assert_eq!(m.first_rendered_index(), 3);
-    }
-
-    #[test]
-    fn footer_view_badges_carry_the_position_indicator_right_aligned() {
-        use ratatui::style::Color;
-        let mut m = two_root_model();
-        let line = m.footer_line(80);
-        let text = line_text(&line);
-        assert!(text.starts_with(" ←/→ fold "), "badges first: {text:?}");
-        for badge in [" Enter edit ", " Ctrl+S save ", " c compact ", " q quit "] {
-            assert!(text.contains(badge), "badge {badge:?} in {text:?}");
-        }
-        assert!(text.ends_with("line 1 / 7"), "indicator last: {text:?}");
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
-        // Badge styling: black on the accent colour. The
-        // badge is three spans now (pad, key, label); with
-        // no segment overrides all three carry that style.
-        for (i, segment) in [" ", "←/→", " fold "].iter().enumerate() {
-            let span = &line.spans[i];
-            assert_eq!(span.content.as_ref(), *segment);
-            assert_eq!(span.style.fg, Some(Color::Black));
-            assert_eq!(span.style.bg, Some(Color::LightBlue));
-        }
-        // After navigating to b's title (source line 5) the
-        // indicator follows the selection.
-        select_section(&mut m, &[1]);
-        let text = line_text(&m.footer_line(80));
-        assert!(text.ends_with("line 5 / 7"), "indicator follows: {text:?}");
-    }
-
-    #[test]
-    fn footer_status_message_takes_the_footer_over_badges() {
-        let mut m = two_root_model();
-        m.status = Some("saved".to_string());
-        let text = line_text(&m.footer_line(80));
-        assert!(text.starts_with("saved"), "status first: {text:?}");
-        assert!(!text.contains("fold"), "no badges under a message: {text:?}");
-        assert!(text.ends_with("line 1 / 7"));
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
-        // A narrow footer drops the indicator, not the status.
-        let text = line_text(&m.footer_line(10));
-        assert_eq!(text, "saved");
-    }
-
-    #[test]
-    fn footer_edit_badges_and_position_follow_the_buffer_cursor() {
-        let (mut m, path) = temp_model("chromefooter", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        // Status is EDIT_HINT, which is the hint state, not
-        // a message: the edit-mode badges show instead.
-        let text = line_text(&m.footer_line(80));
-        for badge in [" Ctrl+S save ", " Esc discard ", " Ctrl+C copy ", " Ctrl+X cut "] {
-            assert!(text.contains(badge), "badge {badge:?} in {text:?}");
-        }
-        assert!(!text.contains("fold"));
-        assert!(text.ends_with("line 1 / 7"), "cursor on line 1: {text:?}");
-        press(&mut m, KeyCode::Down);
-        let text = line_text(&m.footer_line(80));
-        assert!(text.ends_with("line 2 / 7"), "cursor on line 2: {text:?}");
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-        // Create session: the total is the buffer's line count.
-        let (mut m, target, dir) = create_model("chromepos", "draft.rs");
-        type_text(&mut m, "ab\ncd");
-        let text = line_text(&m.footer_line(80));
-        assert!(text.ends_with("line 2 / 2"), "create total: {text:?}");
-        assert!(!target.exists());
-        std::fs::remove_dir_all(&dir).expect("temp dir is cleaned up");
-    }
-
-    #[test]
-    fn footer_badges_with_no_hint_overrides_render_exactly_as_before() {
-        // The chrome-pass equivalence, one level down:
-        // with no hint_key / hint_label / hint_labels in
-        // the theme, the segmented badges produce the same
-        // text as the old single-string badges, and every
-        // badge cell carries the one badge style.
-        let mut m = two_root_model();
-        let line = m.footer_line(80);
-        let text = line_text(&line);
-        let old_badges = " ←/→ fold  Enter edit  Ctrl+S save  c compact  t theme  q quit ";
-        assert!(text.starts_with(old_badges), "badge text: {text:?}");
-        assert!(text.ends_with("line 1 / 7"));
-        assert_eq!(UnicodeWidthStr::width(text.as_str()), 80);
-        let badge_style = ratatui::style::Style::default()
-            .fg(ratatui::style::Color::Black)
-            .bg(ratatui::style::Color::LightBlue);
-        // Six badges × three spans (pad, key, label), all
-        // in the badge style; only the alignment pad and
-        // the indicator are unstyled.
-        let styled: Vec<_> = line
-            .spans
-            .iter()
-            .filter(|s| s.style.bg == Some(ratatui::style::Color::LightBlue))
-            .collect();
-        assert_eq!(styled.len(), 18);
-        assert!(styled.iter().all(|s| s.style == badge_style));
-        // A model whose theme came from an empty file
-        // (no overrides anywhere) renders the identical
-        // line, spans included.
-        let mut m2 = two_root_model();
-        m2.theme = crate::theme::load_from_str("", None).theme;
-        assert_eq!(m2.footer_line(80), line);
-    }
-
-    #[test]
-    fn footer_hint_segments_take_theme_styles_and_renamed_labels() {
-        use ratatui::style::{Color, Modifier};
-        let mut m = two_root_model();
-        m.theme = crate::theme::load_from_str(
-            "[ui]\nhint_key = { color = \"white\", bold = true }\nhint_label = \"red\"\n[ui.hint_labels]\nquit = \"exit\"\nfold = \"\"\n",
-            None,
-        )
-        .theme;
-        let line = m.footer_line(80);
-        let text = line_text(&line);
-        // The renamed label shows; the hidden one is gone
-        // (its key and padding remain).
-        assert!(text.contains(" q exit "), "renamed quit: {text:?}");
-        assert!(!text.contains("fold"), "fold label hidden: {text:?}");
-        assert!(text.contains(" ←/→ "), "fold key stays: {text:?}");
-        assert!(text.ends_with("line 1 / 7"));
-        // The key segment: white + bold over the badge's
-        // black-on-accent base (the bg survives the patch).
-        let key = line
-            .spans
-            .iter()
-            .find(|s| s.content.as_ref() == "Ctrl+S")
-            .expect("the save key is its own span");
-        assert_eq!(key.style.fg, Some(Color::White));
-        assert_eq!(key.style.bg, Some(Color::LightBlue));
-        assert!(key.style.add_modifier.contains(Modifier::BOLD));
-        // The label segment: red, no bold.
-        let label = line
-            .spans
-            .iter()
-            .find(|s| s.content.as_ref() == " save ")
-            .expect("the save label is its own span");
-        assert_eq!(label.style.fg, Some(Color::Red));
-        assert_eq!(label.style.bg, Some(Color::LightBlue));
-        assert!(!label.style.add_modifier.contains(Modifier::BOLD));
-        // The padding keeps the unpatched badge style.
-        let pad = &line.spans[0];
-        assert_eq!(pad.content.as_ref(), " ");
-        assert_eq!(pad.style.fg, Some(Color::Black));
-    }
-
-    #[test]
-    fn footer_edit_hints_rename_by_the_same_ids() {
-        let (mut m, path) = temp_model("hintrename", TWO_ROOT_SRC);
-        m.theme = crate::theme::load_from_str(
-            "[ui.hint_labels]\ndiscard = \"drop\"\n",
-            None,
-        )
-        .theme;
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        let text = line_text(&m.footer_line(80));
-        assert!(text.contains(" Esc drop "), "renamed discard: {text:?}");
-        assert!(!text.contains("discard"));
-        // Untouched hints keep their built-in labels.
-        assert!(text.contains(" Ctrl+C copy "));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn footer_hint_ids_are_the_themes_known_ids() {
-        // Every id the footer can render is one the theme
-        // parser accepts in [ui.hint_labels] — the two
-        // lists cannot drift apart silently.
-        for &(id, _, _) in VIEW_HINTS.iter().chain(EDIT_HINTS.iter()) {
-            assert!(crate::theme::HINT_IDS.contains(&id), "hint id {id}");
-        }
-    }
-
-    #[test]
-    fn footer_hints_off_in_edit_mode_is_the_plain_edit_hint_line() {
-        let (mut m, path) = temp_model("chromeplain", TWO_ROOT_SRC);
-        m.theme = chrome_off_theme().theme;
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        assert!(m.has_footer_row(), "the plain hint still occupies a row");
-        assert!(!m.footer_active(), "no message and hints off");
-        assert_eq!(
-            line_text(&m.footer_line(80)),
-            crate::edit::EDIT_HINT,
-            "exactly the pre-chrome status line, no indicator"
-        );
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn framed_mouse_click_toggles_the_section_under_the_inset_and_ignores_chrome() {
-        let mut m = two_root_model();
-        set_viewport_framed(&mut m, 80, 24, 0);
-        // Rows on screen: border/title row 0, a at 1, the
-        // root line at 2, b at 3, footer at 22, bottom
-        // border at 23.
-        let rows_before = m.rows.len();
-        for row in [0u16, 22, 23] {
-            mouse_down(&mut m, 2, row);
-            mouse_up(&mut m, 2, row);
-            assert_eq!(m.rows.len(), rows_before, "click on chrome row {row} does nothing");
-            assert!(m.expanded.is_empty());
-        }
-        // Clicking b's title (screen row 3) selects and expands it.
-        mouse_down(&mut m, 2, 3);
-        mouse_up(&mut m, 2, 3);
-        assert_eq!(selected_section_head(&m), Some(vec![1]));
-        assert!(m.expanded.contains(&vec![1]));
-        assert!(m.rows.len() > rows_before, "b's body lines appear");
-    }
-
-    #[test]
-    fn framed_edit_mouse_click_maps_through_the_border_inset() {
-        let (mut m, path) = temp_model("chromemouse", TWO_ROOT_SRC);
-        select_section(&mut m, &[0]);
-        press(&mut m, KeyCode::Enter);
-        set_viewport_framed(&mut m, 80, 24, 0);
-        // The top border row is not content.
-        mouse_down(&mut m, 13, 0);
-        mouse_up(&mut m, 13, 0);
-        assert_eq!(edit_cursor(&m), (0, 0));
-        // Buffer line 1 renders on screen row 2 (content
-        // starts at y=1 with row index 1); its 'x' is at
-        // content col 12, i.e. screen col 13 with the inset.
-        mouse_down(&mut m, 13, 2);
-        mouse_up(&mut m, 13, 2);
-        assert_eq!(edit_cursor(&m), (1, 4));
-        std::fs::remove_file(&path).expect("temp file is cleaned up");
-    }
-
-    #[test]
-    fn row_line_accents_only_the_fold_marker_before_the_bar() {
-        use ratatui::style::Color;
-        let row = plain_row("1 ▶ | fn a() {", RowKind::Section { head: vec![0], depth: 1 });
-        let line = row_line(&row, false, &Theme::built_in());
-        let marker = line
-            .spans
-            .iter()
-            .find(|s| s.content.as_ref() == "▶")
-            .expect("the marker is its own run");
-        assert_eq!(marker.style.fg, Some(Color::LightBlue));
-        // A ▶ after the `|` is content, not a marker: no accent.
-        let row = plain_row("1   | x ▶ y", RowKind::RootLine { line_no: 1 });
-        let line = row_line(&row, false, &Theme::built_in());
-        assert!(line
-            .spans
-            .iter()
-            .all(|s| s.style.fg != Some(Color::LightBlue)));
-    }
-
-    #[test]
-    fn truncate_middle_keeps_both_ends() {
-        assert_eq!(truncate_middle("short", 10), "short");
-        assert_eq!(truncate_middle("abcdefghij", 5), "ab…ij");
-        assert_eq!(truncate_middle("abcdefghij", 1), "…");
-        assert_eq!(truncate_middle("abcdefghij", 0), "");
-    }
-
-    fn draw_text(m: &mut Model, w: u16, h: u16) -> Vec<String> {
-        use ratatui::backend::TestBackend;
-        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
-        terminal.draw(|f| draw(f, m)).expect("draw succeeds");
-        let buffer = terminal.backend().buffer().clone();
-        (0..h)
-            .map(|y| {
-                (0..w)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn chrome_off_draw_is_the_legacy_frame() {
-        let mut m = two_root_model();
-        m.theme = chrome_off_theme().theme;
-        let lines = draw_text(&mut m, 20, 4);
-        assert_eq!(
-            lines,
-            vec!["two.rs", "1 ▶ | fn a() {", "4   |", "5 ▶ | fn b() {"]
-        );
-    }
-
-    #[test]
-    fn framed_draw_puts_the_header_in_the_title_and_badges_in_the_footer() {
-        let mut m = two_root_model();
-        let lines = draw_text(&mut m, 80, 6);
-        assert!(lines[0].starts_with('╭'), "rounded top border: {:?}", lines[0]);
-        assert!(lines[0].contains("two.rs"), "header is the title: {:?}", lines[0]);
-        assert!(lines[1].contains("1 ▶ | fn a() {"), "first content row: {:?}", lines[1]);
-        assert!(
-            !lines[1..4].iter().any(|l| l.contains("two.rs")),
-            "the header is not also a content row"
-        );
-        assert!(lines[4].contains("←/→ fold"), "footer badges: {:?}", lines[4]);
-        assert!(lines[4].contains("line 1 / 7"), "footer position: {:?}", lines[4]);
-        assert!(lines[5].starts_with('╰'), "bottom border: {:?}", lines[5]);
-    }
-}
+mod tests;

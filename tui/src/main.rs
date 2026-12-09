@@ -1,30 +1,31 @@
 //! `gev` — inline, clickable outline viewer for `rrg`
-//! (TUI Step 0 prototype; see `docs/tui/STEP-0-PLAN.md`).
+//! (TUI Step 0 prototype; see `docs/archive/early-development/STEP-0-PLAN.md`).
 //!
 //! Usage:
-//!   gev <file>         open the file's outline in the viewer
-//!   gev new <path>     create a new file at <path>: opens
-//!                           directly in edit mode on an empty
-//!                           buffer (Step 2). If <path> already
-//!                           exists, it opens as a completely
-//!                           normal view session instead —
-//!                           `new` never overwrites. A bare
-//!                           path that does not exist is still
-//!                           an error, exactly as before: the
-//!                           `new` verb is what carries the
-//!                           creation intent.
-//!   gev --dump <file>  print the collapsed view's rows as
-//!                           plain text and exit (the first frame,
-//!                           for parity checks against `rrg`)
-//!   gev --compact <file>
-//!                           open (or dump, with `--dump`) in
-//!                           compact mode: the root line rows
-//!                           (lines belonging to no top-level
-//!                           section) are omitted; the `c` key
-//!                           toggles the mode live in the viewer
-//!   gev --help         print the full help page (usage,
-//!                           key bindings, config files,
-//!                           supported languages) and exit
+//!   gev-editor <file>         open the file's outline in the viewer
+//!   gev-editor new <path>     create a new file at <path>: opens
+//!                                directly in edit mode on an empty
+//!                                buffer (Step 2). If <path> already
+//!                                exists, it opens as a completely
+//!                                normal view session instead —
+//!                                `new` never overwrites. A bare
+//!                                path that does not exist is still
+//!                                an error, exactly as before: the
+//!                                `new` verb is what carries the
+//!                                creation intent.
+//!   gev-editor --dump <file>  print the collapsed view's rows as
+//!                                plain text and exit (the first
+//!                                frame, for parity checks
+//!                                against `rrg`)
+//!   gev-editor --compact <file>
+//!                                open (or dump, with `--dump`) in
+//!                                compact mode: the root line rows
+//!                                (lines belonging to no top-level
+//!                                section) are omitted; the `c` key
+//!                                toggles the mode live in the viewer
+//!   gev-editor --help         print the full help page (usage,
+//!                                key bindings, config files,
+//!                                supported languages) and exit
 
 use std::io;
 use std::process::ExitCode;
@@ -131,7 +132,7 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(()) => {
             eprintln!(
-                "{}\ntry gev --help for the full help page",
+                "{}\ntry gev-editor --help for the full help page",
                 help::USAGE
             );
             return ExitCode::from(2);
@@ -187,12 +188,18 @@ fn main() -> ExitCode {
     // and persist changes to them as they happen (see
     // `gev::state`). Dump output stays purely a function
     // of its flags: it neither reads nor writes state.
+    // The AI config template joins the theme file as a
+    // startup creation: interactive runs only (this
+    // point is past both early returns), best-effort,
+    // never overwriting an existing ai.toml. The config
+    // itself is only read when the `a` key is pressed.
+    let _ = gev::ai::ensure_template();
     let stored = state::load();
     model.attach_state(state::path(), stored, compact);
     match app::run(model) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("gev: {e}");
+            eprintln!("gev-editor: {e}");
             ExitCode::from(1)
         }
     }

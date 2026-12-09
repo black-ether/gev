@@ -1,0 +1,79 @@
+[package]
+name = "gev-cli"
+version = "0.1.0"
+edition = "2021"
+description = "gev — the lightweight AI command line: questions, configuration and routing over the shared gev-ai engine"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/black-ether/rrg"
+
+[[bin]]
+name = "gev"
+path = "src/main.rs"
+
+[dependencies]
+# The entire dependency surface of the lightweight
+# executable (A8 plan R1/R2): the shared engine
+# library, and nothing else. No editor, no rrg
+# library, no tree-sitter, no ratatui/crossterm/
+# syntect — the boundary is the manifest, checked
+# in CI over the resolved closure.
+gev-ai = { path = "../ai" }
+# Terminal raw mode (A8b, plan B3 — the
+# dependency decision deferred from A8a.1 and
+# exercised here): std has no terminal echo
+# control on either platform, so the secret
+# prompt's raw-mode guard is crossterm, at the
+# editor's existing pin (=0.29.0, the version the
+# tui package already builds against). The A8e
+# follow-up's `gev model` picker is the second
+# user of the same surface: raw mode, key events
+# and plain line rendering over stderr — no
+# widget library, no new dependency.
+crossterm = "=0.29.0"
+# The research logger's session_start record takes
+# a serde_json::Value (A8b follow-up, the --log
+# flag): the editor builds that value with the
+# json! macro, and the CLI records its own
+# session_start the same way. serde_json is
+# already in gev-ai's resolved closure at this
+# exact pin — naming it here adds no crate to the
+# tree, only the CLI's right to name the type.
+serde_json = "=1.0.154"
+# Extension manifests use the TOML parser and Serde already linked by gev-ai.
+toml = "=1.2.3"
+serde = "=1.0.229"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Spawn by absolute path without execvp's interpreter fallback.
+# Already in the Linux and macOS dependency closures.
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+# Windows-only (A8h follow-up): the parent-process
+# shell detection reads the immediate parent's exe
+# name from ONE ToolHelp snapshot. Follow-up 3
+# adds the clipboard pair (Win32_System_
+# DataExchange + Win32_System_Memory): the `-c`
+# copy sets the clipboard through the Win32
+# clipboard API rather than an OSC 52 sequence,
+# so the copy's success is real, not assumed.
+# windows-sys is already in the resolved closure
+# at this version (via gev-ai and keyring's
+# native store); naming it here adds NO crate —
+# it enables the extra features on the locked
+# 0.61.2, the rest of the surface being already
+# enabled. Non-Windows builds never see it;
+# Linux detection is std-only /proc, and macOS
+# takes the env layer alone for now.
+# The installer uses existing Win32 security and filesystem APIs to create
+# private staging directories and publish without replacement.
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+# Test builds only: the same gev-ai dependency with
+# gevcard's doc-hidden test-support surface on, so
+# the integration tests can stage credential-home
+# fixtures under controlled directory descriptors
+# (the ai package's own pattern). It enters no
+# release build.
+gev-ai = { path = "../ai", features = ["test-support"] }

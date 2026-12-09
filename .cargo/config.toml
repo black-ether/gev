@@ -1,0 +1,17 @@
+# Shared build output for every package in this repo (root rrg,
+# ai/ gev-ai, cli/ gev-cli, tui/ gev-editor). The packages stay
+# standalone — no workspace — but Jojo's A8c follow-up decision
+# (2026-12-08) puts all build artifacts in ONE target dir at the
+# repo root, so a release build drops gev, gev-editor and rrg
+# side by side in <repo>/target/release/ and the A8c sibling
+# discovery finds gev-editor with no copying.
+#
+# A relative target-dir in a config file resolves against the
+# parent of the .cargo directory holding the config (Cargo's
+# documented rule), NOT against the caller's working directory —
+# so "target" here means <repo>/target no matter which package
+# directory the build is invoked from. Verified empirically at
+# the A8c follow-up commit (cargo metadata from each package
+# dir + a clean release build of all three binaries).
+[build]
+target-dir = "target"

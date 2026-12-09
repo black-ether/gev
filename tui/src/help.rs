@@ -1,4 +1,4 @@
-//! The `gev --help` page: usage, key bindings, config
+//! The `gev-editor --help` page: usage, key bindings, config
 //! files, and the supported-language lists.
 //!
 //! The language lists are the one part of the page that
@@ -25,7 +25,7 @@ use crate::{fallback, highlight};
 /// pointer at `--help`) on a usage error, and embedded
 /// verbatim at the top of the help page.
 pub const USAGE: &str =
-    "usage: gev [--dump] [--compact] <file>\n       gev new [--compact] <path>";
+    "usage: gev-editor [--dump] [--compact] <file>\n       gev-editor new [--compact] <path>";
 
 /// Every canonical language id `rrg::detect` knows, in
 /// display order: the tree-sitter ids first (in
@@ -125,26 +125,33 @@ pub fn help_text() -> String {
     out.push_str("gev — inline, clickable outline viewer for rrg\n\n");
     out.push_str(USAGE);
     out.push_str(
-        "\n\n  gev <file>         open the file's outline in the viewer
-  gev new <path>     create a new file and open it in edit mode
-                     (an existing path opens as a normal view)
-  gev --dump <file>  print the collapsed outline as text, then exit
-  --compact          hide root lines — lines in no top-level
-                     section; the c key toggles it live
+        "\n\n  gev-editor <file>       open the file's outline in the viewer
+  gev-editor new <path>   create a new file and open it in edit mode
+                            (an existing path opens as a normal view)
+  gev-editor --dump <file>  print the collapsed outline as text, then exit
+  --compact                 hide root lines — lines in no top-level
+                            section; the c key toggles it live
 
 keys — view:
   ↑/↓ move    ←/→ fold / unfold one level    mouse click / wheel
-  Enter edit section    c compact    t theme preset    q / Esc quit
+  Enter edit section    c compact    m comments    t theme preset
+  / find    n / N next / previous match    a ask AI    q / Esc quit
+  mouse drag selects rendered text; Ctrl+C copies the selection
+
+keys — AI panel:  Enter ask    Ctrl+P switch provider / model    Esc close
 
 keys — edit:
-  Ctrl+S save and stay    Esc discard (asks first when dirty)
+  Ctrl+S save and stay    Ctrl+Z undo    Ctrl+Shift+Z / Ctrl+Y redo
+  Esc discard (asks first when dirty)    Ctrl+F find in this section
   Ctrl+C copy    Ctrl+X cut    Shift+arrows extend the selection
 
 config:
   ~/.config/gev/theme.toml  the Custom theme preset — created
       on first run; see docs/tui/THEME.md
-  ~/.config/gev/state.toml  remembered preset + compact choice
-      (written by gev; delete it to reset)
+  ~/.config/gev/state.toml  remembered preset, compact, comments
+      + AI provider/model choices (written by gev)
+  ~/.config/gev/ai.toml  AI provider for the a key — created
+      on first run; see docs/tui/AI.md
 
 languages:
   tree-sitter outline + colour:
@@ -268,7 +275,7 @@ mod tests {
         for &id in CANDIDATES {
             assert!(page.contains(id), "help page omits {id}");
         }
-        assert!(page.contains("usage: gev"));
+        assert!(page.contains("usage: gev-editor"));
         assert!(page.contains("~/.config/gev/theme.toml"));
         assert!(page.contains("~/.config/gev/state.toml"));
         assert!(

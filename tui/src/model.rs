@@ -50,7 +50,7 @@
 //! tests (`tui/tests/golden.rs`), not CLI parity, pin the
 //! format.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rrg::model::{FileOutline, Section};
 use rrg::rules::truncate;
@@ -280,14 +280,22 @@ fn header_text_at(
 ///   when the description was truncated, the fragment's extra
 ///   char is the `'…'` ellipsis, which is not source text and
 ///   stays unspanned.
-fn fragment_spans(
+/// The alignment of a section's description with its
+/// declaration line — the walk `fragment_spans`
+/// documents, factored out so the find overlay
+/// (`header_search_spans`) maps its ranges through
+/// exactly the same correspondence. Returns the
+/// declaration line (1-based), the char offset the
+/// description aligns from, the source-char →
+/// description-char map (indexed from that offset), and
+/// how many source chars the description covers.
+/// `None` when the description cannot be tied to a line.
+fn decl_alignment(
     section: &Section,
-    fragment: &str,
     source_lines: &[String],
-    hl: &FileHighlights,
-) -> Vec<LineSpan> {
+) -> Option<(usize, usize, Vec<usize>, usize)> {
     if section.description.is_empty() {
-        return Vec::new();
+        return None;
     }
     // Resolve the declaration line and the char offset the
     // description aligns from: normally the line's first
@@ -300,19 +308,12 @@ fn fragment_spans(
             (d, lead)
         }
         None => {
-            let Some(d) = atx_decl_line(section, source_lines) else {
-                return Vec::new();
-            };
+            let d = atx_decl_line(section, source_lines)?;
             let lc: Vec<char> = source_lines[d - 1].chars().collect();
-            let Some(off) = atx_text_offset(&lc) else {
-                return Vec::new();
-            };
-            (d, off)
+            (d, atx_text_offset(&lc)?)
         }
     };
-    let Some(line) = source_lines.get(decl - 1) else {
-        return Vec::new();
-    };
+    let line = source_lines.get(decl - 1)?;
     let line_chars: Vec<char> = line.chars().collect();
     // Align the description with the line from `start`,
     // building the source-char → description-char map
@@ -328,19 +329,31 @@ fn fragment_spans(
                 si += 1;
             }
             if si == run_start {
-                return Vec::new();
+                return None;
             }
             di += 1;
         } else {
             if si >= line_chars.len() || line_chars[si] != desc_chars[di] {
-                return Vec::new();
+                return None;
             }
             src_to_desc.push(di);
             si += 1;
             di += 1;
         }
     }
-    let covered_src = si - start;
+    Some((decl, start, src_to_desc, si - start))
+}
+
+fn fragment_spans(
+    section: &Section,
+    fragment: &str,
+    source_lines: &[String],
+    hl: &FileHighlights,
+) -> Vec<LineSpan> {
+    let Some((decl, start, src_to_desc, covered_src)) = decl_alignment(section, source_lines)
+    else {
+        return Vec::new();
+    };
     let covered = fragment.chars().count().min(SIG_LEN);
     hl.line(decl)
         .iter()
@@ -354,6 +367,46 @@ fn fragment_spans(
             (ds < de).then_some((ds, de, g))
         })
         .collect()
+}
+
+/// The find overlay of a section header row: the matches
+/// on each fragment's declaration line, mapped through
+/// the same alignment `fragment_spans` uses and laid out
+/// at the same cursor positions as `header_spans`. A
+/// fragment that cannot be aligned contributes nothing —
+/// its matches still count toward the section's hidden
+/// tally (the folded marker) and its expansion.
+fn header_search_spans(
+    roots: &[Section],
+    node: &Node,
+    width: usize,
+    source_lines: &[String],
+    by_line: &HashMap<usize, Vec<(usize, usize, bool)>>,
+) -> Vec<SearchSpan> {
+    let mut out: Vec<SearchSpan> = Vec::new();
+    let mut cursor = width + 1 + 1 + 3 + 2 * (node.depth - 1);
+    for (section, fragment) in header_fragments(roots, node) {
+        if let Some((decl, start, src_to_desc, covered_src)) =
+            decl_alignment(section, source_lines)
+        {
+            let covered = fragment.chars().count().min(SIG_LEN);
+            if let Some(ranges) = by_line.get(&decl) {
+                for &(s, e, current) in ranges {
+                    let (s, e) = (s.max(start), e.min(start + covered_src));
+                    if s >= e {
+                        continue;
+                    }
+                    let (ds, de) = (src_to_desc[s - start], src_to_desc[e - start - 1] + 1);
+                    let (ds, de) = (ds.min(covered), de.min(covered));
+                    if ds < de {
+                        out.push((ds + cursor, de + cursor, current));
+                    }
+                }
+            }
+        }
+        cursor += fragment.chars().count() + 3; // fragment + " › "
+    }
+    out
 }
 
 /// The char offset where an ATX heading's text starts:
@@ -537,6 +590,28 @@ fn expand_tabs_styled(
     (out, out_spans)
 }
 
+/// One find match's overlay range over a row's text, in
+/// character offsets (the `Row::search` convention): the
+/// range, and whether it is the current match (rendered
+/// in the stronger of the two `[ui]` search styles).
+pub type SearchSpan = (usize, usize, bool);
+
+/// The find overlay `build_rows` renders from (see
+/// `crate::find`): the file's matches grouped by 1-based
+/// line number — raw char ranges over each line's text,
+/// flagged when the match is the current one — plus the
+/// compact-mode reveal line. A search with no query never
+/// builds one of these, so a searchless render is
+/// byte-identical to before find existed.
+pub struct SearchOverlay<'a> {
+    pub by_line: &'a HashMap<usize, Vec<(usize, usize, bool)>>,
+    /// Compact mode omits root line rows — except this
+    /// one: the current match's line, when it is a root
+    /// gap line, renders anyway (the reveal exception),
+    /// so a jump to it can land visibly.
+    pub reveal_line: Option<usize>,
+}
+
 /// One visible row of the viewer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -562,6 +637,14 @@ pub struct Row {
     /// highlight spans are untouched by it. `None` on every
     /// view-mode row.
     pub reversed: Option<(usize, usize)>,
+    /// The find overlay: match ranges over `text` (see
+    /// `SearchSpan`), in the same character-offset
+    /// convention as `spans`. Empty on every row when no
+    /// search is active; `app::row_line` paints these
+    /// cells with the `[ui]` search styles. Like `spans`,
+    /// it never alters `text` — `--dump` and the goldens
+    /// are untouched by it.
+    pub search: Vec<SearchSpan>,
 }
 
 /// What a row is, for interaction.
@@ -657,7 +740,8 @@ fn render_line_row(
     indent: &str,
     source_lines: &[String],
     highlights: Option<&FileHighlights>,
-) -> (String, Vec<LineSpan>) {
+    search: &[(usize, usize, bool)],
+) -> (String, Vec<LineSpan>, Vec<SearchSpan>) {
     let raw = source_lines
         .get(line_no - 1)
         .map(String::as_str)
@@ -666,8 +750,9 @@ fn render_line_row(
         Some(hl) => hl.line(line_no),
         None => &[],
     };
-    let (text, spans, _) = render_text_row(display_no, width, indent, raw, spans, None);
-    (text, spans)
+    let (text, spans, _, search) =
+        render_text_row(display_no, width, indent, raw, spans, None, search);
+    (text, spans, search)
 }
 
 /// The tab-expanded character positions of a raw character
@@ -709,7 +794,8 @@ pub fn render_text_row(
     text: &str,
     spans: &[LineSpan],
     reversed: Option<(usize, usize)>,
-) -> (String, Vec<LineSpan>, Option<(usize, usize)>) {
+    search: &[(usize, usize, bool)],
+) -> (String, Vec<LineSpan>, Option<(usize, usize)>, Vec<SearchSpan>) {
     let prefix = format!("{:>width$}   | {indent}", line_no, width = width);
     let prefix_chars = prefix.chars().count();
     let (body, spans) = expand_tabs_styled(text, spans, prefix_chars);
@@ -723,7 +809,17 @@ pub fn render_text_row(
         let (ea, eb) = expanded_range(text, range, prefix_chars);
         (ea < eb).then_some((ea + prefix_chars, eb + prefix_chars))
     });
-    (format!("{prefix}{body}"), spans, reversed)
+    // The find overlay follows `reversed`'s path: raw
+    // ranges over `text`, re-expressed over the expanded,
+    // prefix-rebased row text.
+    let search: Vec<SearchSpan> = search
+        .iter()
+        .filter_map(|&(s, e, current)| {
+            let (ea, eb) = expanded_range(text, (s, e), prefix_chars);
+            (ea < eb).then_some((ea + prefix_chars, eb + prefix_chars, current))
+        })
+        .collect();
+    (format!("{prefix}{body}"), spans, reversed, search)
 }
 
 /// The soft-wrap segmentation of a tab-expanded line of
@@ -771,6 +867,8 @@ pub(crate) fn wrap_ranges(len: usize, avail: usize) -> Vec<(usize, usize)> {
 /// selection: like a span, it is sliced at the segment
 /// boundaries and carried on each row it touches, in that
 /// row's coordinates — the overlay survives the wrap.
+/// The find overlay (`search`, raw ranges over `text`)
+/// is sliced exactly like the selection.
 pub fn render_text_row_segments(
     line_no: usize,
     width: usize,
@@ -778,19 +876,30 @@ pub fn render_text_row_segments(
     text: &str,
     spans: &[LineSpan],
     reversed: Option<(usize, usize)>,
+    search: &[(usize, usize, bool)],
     term_width: usize,
-) -> Vec<(String, Vec<LineSpan>, Option<(usize, usize)>)> {
+) -> Vec<(String, Vec<LineSpan>, Option<(usize, usize)>, Vec<SearchSpan>)> {
     let prefix = format!("{:>width$}   | {indent}", line_no, width = width);
     let prefix_chars = prefix.chars().count();
     let avail = term_width.saturating_sub(prefix_chars);
     if term_width == 0 || avail == 0 {
-        return vec![render_text_row(line_no, width, indent, text, spans, reversed)];
+        return vec![render_text_row(
+            line_no, width, indent, text, spans, reversed, search,
+        )];
     }
     let (body, body_spans) = expand_tabs_styled(text, spans, prefix_chars);
     let body_chars: Vec<char> = body.chars().collect();
     // The selection in expanded body coordinates, sliced
     // per segment below.
     let expanded_sel = reversed.map(|range| expanded_range(text, range, prefix_chars));
+    // The find overlay in the same coordinates.
+    let expanded_search: Vec<(usize, usize, bool)> = search
+        .iter()
+        .filter_map(|&(s, e, current)| {
+            let (ea, eb) = expanded_range(text, (s, e), prefix_chars);
+            (ea < eb).then_some((ea, eb, current))
+        })
+        .collect();
     let ranges = wrap_ranges(body_chars.len(), avail);
     if ranges.len() == 1 {
         let spans = body_spans
@@ -800,7 +909,11 @@ pub fn render_text_row_segments(
         let reversed = expanded_sel.and_then(|(ea, eb)| {
             (ea < eb).then_some((ea + prefix_chars, eb + prefix_chars))
         });
-        return vec![(format!("{prefix}{body}"), spans, reversed)];
+        let search = expanded_search
+            .into_iter()
+            .map(|(ea, eb, current)| (ea + prefix_chars, eb + prefix_chars, current))
+            .collect();
+        return vec![(format!("{prefix}{body}"), spans, reversed, search)];
     }
     let blank = " ".repeat(prefix_chars);
     ranges
@@ -826,7 +939,14 @@ pub fn render_text_row_segments(
                 let (s, e) = (ea.max(start), eb.min(end));
                 (s < e).then(|| (s - start + prefix_chars, e - start + prefix_chars))
             });
-            (format!("{row_prefix}{segment}"), spans, reversed)
+            let search = expanded_search
+                .iter()
+                .filter_map(|&(ea, eb, current)| {
+                    let (s, e) = (ea.max(start), eb.min(end));
+                    (s < e).then_some((s - start + prefix_chars, e - start + prefix_chars, current))
+                })
+                .collect();
+            (format!("{row_prefix}{segment}"), spans, reversed, search)
         })
         .collect()
 }
@@ -850,7 +970,7 @@ pub fn visible_rows(
     source_lines: &[String],
     expanded: &HashSet<Path>,
 ) -> Vec<Row> {
-    build_rows(header, roots, nodes, source_lines, expanded, false, None, None)
+    build_rows(header, roots, nodes, source_lines, expanded, false, None, None, None)
 }
 
 /// `visible_rows` with Step 0.5 highlighting: when
@@ -875,6 +995,7 @@ pub fn visible_rows_hl(
         false,
         highlights,
         None,
+        None,
     )
 }
 
@@ -898,6 +1019,7 @@ pub fn visible_rows_mode(
         expanded,
         compact,
         highlights,
+        None,
         None,
     )
 }
@@ -926,9 +1048,43 @@ pub fn visible_rows_full(
         compact,
         highlights,
         edit,
+        None,
     )
 }
 
+/// `visible_rows_full` with the find overlay (see
+/// `SearchOverlay`): rows carry their matches, collapsed
+/// sections tally their hidden matches on their header
+/// row, and compact mode reveals the current match's
+/// root line. The app's rebuild is the only caller; a
+/// searchless build passes through `visible_rows_full`
+/// and is byte-identical to before.
+#[allow(clippy::too_many_arguments)]
+pub fn visible_rows_search(
+    header: &str,
+    roots: &[Section],
+    nodes: &[Node],
+    source_lines: &[String],
+    expanded: &HashSet<Path>,
+    compact: bool,
+    highlights: Option<&FileHighlights>,
+    edit: Option<&EditRows>,
+    search: Option<&SearchOverlay>,
+) -> Vec<Row> {
+    build_rows(
+        header,
+        roots,
+        nodes,
+        source_lines,
+        expanded,
+        compact,
+        highlights,
+        edit,
+        search,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_rows(
     header: &str,
     roots: &[Section],
@@ -938,6 +1094,7 @@ fn build_rows(
     compact: bool,
     highlights: Option<&FileHighlights>,
     edit: Option<&EditRows>,
+    search: Option<&SearchOverlay>,
 ) -> Vec<Row> {
     // Line-number column width: the digit count of the file's
     // total line count — one stable column for the whole file,
@@ -958,6 +1115,7 @@ fn build_rows(
         kind: RowKind::FileHeader,
         spans: Vec::new(),
         reversed: None,
+        search: Vec::new(),
     }];
     enum Task<'a> {
         Node(&'a Node),
@@ -976,7 +1134,12 @@ fn build_rows(
     // expanded) subtree therefore lands before the root lines
     // that follow its range.
     let mut top: Vec<Task> = Vec::new();
-    if compact {
+    // Compact mode's one exception: the find overlay's
+    // reveal line (the current match's root gap line)
+    // joins the root level even in compact mode, so the
+    // events path below runs for it alone.
+    let reveal = search.and_then(|s| s.reveal_line);
+    if compact && reveal.is_none() {
         top.extend(nodes.iter().map(Task::Node));
     } else {
         let mut covered = vec![false; source_lines.len() + 1];
@@ -991,6 +1154,12 @@ fn build_rows(
         let mut events: Vec<(usize, Task)> = Vec::new();
         for (n, &cov) in covered.iter().enumerate().skip(1) {
             if !cov {
+                // In compact mode only the reveal line is
+                // a root line task; every other gap line
+                // stays omitted, as compact means.
+                if compact && reveal != Some(n) {
+                    continue;
+                }
                 // Root lines inside the edit buffer's range
                 // are the edited section's trailing gap,
                 // already shown as buffer rows.
@@ -1013,13 +1182,29 @@ fn build_rows(
     while let Some(task) = stack.pop() {
         match task {
             Task::RootLine(n) => {
-                let (text, spans) =
-                    render_line_row(n, displayed(n), width, "", source_lines, highlights);
+                let ranges: &[(usize, usize, bool)] = match search {
+                    Some(overlay) => overlay
+                        .by_line
+                        .get(&n)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    None => &[],
+                };
+                let (text, spans, search_spans) = render_line_row(
+                    n,
+                    displayed(n),
+                    width,
+                    "",
+                    source_lines,
+                    highlights,
+                    ranges,
+                );
                 rows.push(Row {
                     text,
                     kind: RowKind::RootLine { line_no: n },
                     spans,
                     reversed: None,
+                    search: search_spans,
                 });
             }
             Task::Node(node) => {
@@ -1049,9 +1234,43 @@ fn build_rows(
                 } else {
                     "▶"
                 };
-                let head_start = section_at(roots, &node.head).start_line;
+                let head_section = section_at(roots, &node.head);
+                let head_start = head_section.start_line;
+                let mut text =
+                    header_text_at(roots, node, width, marker, Some(displayed(head_start)));
+                let search_spans = match search {
+                    Some(overlay) => header_search_spans(
+                        roots,
+                        node,
+                        width,
+                        source_lines,
+                        overlay.by_line,
+                    ),
+                    None => Vec::new(),
+                };
+                // The folded marker: a collapsed section
+                // whose subtree hides matches tallies them
+                // on its header row (` ·3`). Every line of
+                // the section's range except its declaration
+                // line is hidden while it is collapsed —
+                // the declaration line's own matches are
+                // the overlay above, already visible, and
+                // never count toward the tally.
+                if !is_expanded {
+                    if let Some(overlay) = search {
+                        let decl =
+                            rrg::output::own_start_line_opt(head_section, source_lines);
+                        let hidden: usize = (head_section.start_line..=head_section.end_line)
+                            .filter(|&n| decl != Some(n))
+                            .map(|n| overlay.by_line.get(&n).map_or(0, Vec::len))
+                            .sum();
+                        if hidden > 0 {
+                            text.push_str(&format!(" ·{hidden}"));
+                        }
+                    }
+                }
                 rows.push(Row {
-                    text: header_text_at(roots, node, width, marker, Some(displayed(head_start))),
+                    text,
                     kind: RowKind::Section {
                         head: node.head.clone(),
                         depth: node.depth,
@@ -1061,6 +1280,7 @@ fn build_rows(
                         None => Vec::new(),
                     },
                     reversed: None,
+                    search: search_spans,
                 });
                 if !is_expanded {
                     continue;
@@ -1099,8 +1319,23 @@ fn build_rows(
                 // column, blank marker slot, ` | `, indent —
                 // is where tab expansion starts counting).
                 let indent = "  ".repeat(owner.depth);
-                let (text, spans) =
-                    render_line_row(n, displayed(n), width, &indent, source_lines, highlights);
+                let ranges: &[(usize, usize, bool)] = match search {
+                    Some(overlay) => overlay
+                        .by_line
+                        .get(&n)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    None => &[],
+                };
+                let (text, spans, search_spans) = render_line_row(
+                    n,
+                    displayed(n),
+                    width,
+                    &indent,
+                    source_lines,
+                    highlights,
+                    ranges,
+                );
                 rows.push(Row {
                     text,
                     kind: RowKind::Body {
@@ -1109,6 +1344,7 @@ fn build_rows(
                     },
                     spans,
                     reversed: None,
+                    search: search_spans,
                 });
             }
         }
@@ -1386,6 +1622,7 @@ mod tests {
                     kind: RowKind::Edit { index: i as usize },
                     spans: Vec::new(),
                     reversed: None,
+                    search: Vec::new(),
                 })
                 .collect(),
             delta,

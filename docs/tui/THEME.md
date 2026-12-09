@@ -160,14 +160,17 @@ viewer's frame and footer (the "chrome pass"):
 | `accent` | any colour except `"default"` | `"light-blue"` | Colour of the border, and of the footer hint badges (badge text is black on the accent). Must name an actual colour: `"default"` is invalid here and falls back. |
 | `background` | any colour, or `"default"` | unset | Background painted over the whole content area, including padded/empty cells past a line's text. `"default"` (or omitting it) leaves the terminal's own background. |
 | `chrome_background` | any colour, or `"default"` | unset | Background for the chrome itself: the border block and the footer row. Independent of `background`. |
-| `footer_hints` | `true` / `false` | `true` | Show the hint badges in the footer row (view mode: fold / edit / save / compact / theme / quit; edit mode: save / discard / copy / cut), with the `line X / Y` position indicator right-aligned on the same row. A status message (e.g. `saved`, a discard prompt, or a toggle report such as `theme: Midnight` / `compact: on`) takes the footer's left side, with the indicator still right-aligned when it fits. The toggles always report themselves this way — `c` included, whose only other visible effect is root line rows appearing or disappearing, so on a file with no root lines the status is the only sign the keypress landed. |
+| `footer_hints` | `true` / `false` | `true` | Show the hint badges in the footer row (view mode: fold / edit / find / save / compact / comments / theme / quit; edit mode: save / discard / copy / cut), with the `line X / Y` position indicator right-aligned on the same row. A status message (e.g. `saved`, a discard prompt, or a toggle report such as `theme: Midnight` / `compact: on`) takes the footer's left side, with the indicator still right-aligned when it fits. The toggles always report themselves this way — `c` included, whose only other visible effect is root line rows appearing or disappearing, so on a file with no root lines the status is the only sign the keypress landed. |
 | `hint_key` | a style (see below) | no override | Style of the badges' key segment (the `Ctrl+S` part), painted over the badge style. |
 | `hint_label` | a style (see below) | no override | Style of the badges' label segment (the `save` part), painted over the badge style. |
+| `search_match` | a style (see below) | black on yellow | Style of find matches (the `/` search) painted over a row's syntax colours. A present entry *replaces* the default entry wholesale rather than merging with it; painted over a row, the fields it sets win and the rest of the row's style shows through. |
+| `search_current` | a style (see below) | black on orange (`#ffa500`) | Style of the *current* find match — the one the selection sits on — deliberately stronger than `search_match`. Same wholesale-entry rule. |
+| `thinking` | a style (see below) | `#9a9a9a` + italic | Style of the AI panel's thinking text (the model's reasoning, under its `▸ thinking` header). A readable mid gray by default — deliberately not the deepest dim, which proved too dark to read on real terminals; italic keeps it distinct from answer text. Same wholesale-entry rule. |
 | `hint_labels` | a `[ui.hint_labels]` table | no overrides | Replacement label text per hint id — see "Styling and renaming the footer hints" below. |
 
 With `footer_hints = false` and no status message there
 is no footer row at all — except in edit mode, where the
-plain `EDIT — Ctrl+S save · Esc exit` line still renders
+plain `EDIT — Ctrl+S save · Ctrl+Z undo · Esc exit` line still renders
 exactly as it did before the chrome pass.
 
 **Chrome-off equivalence.** `border = "none"` together
@@ -213,9 +216,9 @@ fold = ""
   accent). A malformed entry keeps the no-override
   default, per the usual per-entry fallback.
 - `[ui.hint_labels]` maps a hint id to its replacement
-  label text. The ids are `fold`, `edit`, `save`,
-  `compact`, `theme`, `quit` (view mode) and `save`,
-  `discard`, `copy`, `cut` (edit mode). An empty string
+  label text. The ids are `fold`, `edit`, `find`, `ask`, `save`,
+  `compact`, `theme`, `comments`, `quit` (view mode) and
+  `save`, `discard`, `copy`, `cut` (edit mode). An empty string
   hides that hint's label — the key still shows.
   Unknown ids and non-string values are ignored.
 - Only the label is adjustable. The key segment always
@@ -294,7 +297,7 @@ and re-resolves it into the Custom slot when it changes:
   applies. (The badge's wording is the startup one; in
   this live case what is kept is the last good look, not
   the defaults — see the addendum in
-  `docs/tui/STEP-0-PLAN.md`.)
+  `docs/archive/early-development/STEP-0-PLAN.md`.)
 - **Deleting** the file keeps the last good look and
   clears the badge; Custom stays in the cycle.
 - A file **appearing** where none existed at startup
@@ -311,11 +314,12 @@ and editing it is harmless):
 ```toml
 preset = "Matrix"
 compact = true
+comments = true
 ```
 
-It records the two choices you make while viewing:
-the active theme preset (the `t` key) and compact mode
-(the `c` key). The write is immediate — every change
+It records the three choices you make while viewing:
+the active theme preset (the `t` key), compact mode
+(the `c` key) and the comments view (the `m` key). The write is immediate — every change
 is saved as it happens, so even a killed terminal
 leaves the file current — and best-effort: a state
 file that cannot be written never interrupts viewing,
@@ -329,16 +333,22 @@ stored values win where they can:
   counts only when a theme file exists. Otherwise the
   ordinary startup rule above applies (file → Custom,
   no file → Default). An unknown name in the file is
-  ignored, and a file stating only one of the two
-  fields applies that field and defaults the other.
+  ignored, and a file stating only some of the fields
+  applies those fields and defaults the others.
 - *Compact:* the stored value applies, except that an
   explicit `--compact` flag overrides it for that run
   — and the run then persists the value it actually
   used.
+- *Comments:* the stored value applies only when the
+  opened file can actually show a comments view — its
+  language has a comment profile and it has at least
+  three comment sections. Otherwise the run starts in
+  the structure view and the stored value is left as it
+  is, so it can still apply to the next file.
 
 `--dump` runs neither read nor write
-the state file. Deleting `state.toml` resets both
-choices to the defaults; a corrupt one is ignored
+the state file. Deleting `state.toml` resets every
+choice to the defaults; a corrupt one is ignored
 entirely, with no badge and no fuss.
 
 ## Fallback rules

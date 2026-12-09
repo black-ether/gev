@@ -2,7 +2,7 @@
 //! fallback) produces this one tree.
 //!
 //! Rules the producers must satisfy (spec + P1 refinements in
-//! ASSUMPTIONS.md):
+//! docs/archive/early-development/ASSUMPTIONS.md):
 //! * Partition guarantee: every non-blank line is covered exactly once —
 //!   by a leaf section, or as a header/trailer line of the nearest
 //!   ancestor section (a section's own declaration/closing lines).
@@ -207,7 +207,7 @@ impl Section {
     /// declaration (`fn`, `class`, …) never collapses, however
     /// few children it has: it always keeps its own line, so a
     /// function body gaining wrapper children does not change
-    /// `-d1` output. See ASSUMPTIONS.md (Round D).
+    /// `-d1` output. See docs/archive/early-development/ASSUMPTIONS.md (Round D).
     pub fn is_wrapper_link(&self) -> bool {
         if self.children.len() != 1 {
             return false;
