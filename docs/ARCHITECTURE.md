@@ -723,7 +723,7 @@ registered `gev-editor`. They use the same generic lookup and execution
 as `gev ext run`. The editor manifest in `tui/extension.toml` defines
 the argv prefixes. The launcher inherits cwd and stdio, waits in the
 same process group, and propagates the child's status. Windows uses
-`std::process::Command` and Linux uses `posix_spawn` by absolute path.
+`std::process::Command`. Linux and macOS use `posix_spawn` by absolute path.
 A missing or broken registration fails before stdin collection or AI
 dispatch. A user grant enables ambient environment inheritance for
 the registered editor. Direct `gev-editor` remains a standalone entry

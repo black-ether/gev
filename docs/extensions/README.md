@@ -62,8 +62,10 @@ target triple to the package-relative native executable for that
 target, and each entry in `commands` is a command name mapped to
 the fixed argv prefix prepended to your arguments. A multi-target
 package ships every listed file; installing and running validate
-the executable for *your* target (a native Windows `.exe` or Linux
-ELF, with execute permission on Linux) and every declared resource.
+the executable for *your* target and every declared resource. Supported
+formats are Windows `.exe`, Linux ELF, and 64-bit macOS Mach-O.
+A universal Mach-O may serve both `aarch64-apple-darwin` and
+`x86_64-apple-darwin`. Linux and macOS executables require execute permission.
 There is no interpreter fallback: a script or a malformed binary is
 rejected, never handed to a shell.
 
@@ -83,6 +85,10 @@ copied — undeclared files in the source directory stay behind, and
 an `.inherit-environment` file shipped inside a package is ignored:
 inheritance can only be granted by you, at install time or by hand
 (see below), never by the package itself.
+
+On macOS, use physical paths for the source and home directory. For
+example, use `/private/tmp` for a package under `/tmp`. Installation
+preserves extended attributes such as quarantine on declared files.
 
 ## List and diagnose
 
@@ -232,7 +238,9 @@ To migrate an existing setup:
    editor manifest — [`tui/extension.toml`](../../tui/extension.toml)
    in this repository — and the `gev-editor` binary for your
    platform beside it, under the exact name the manifest declares
-   (`gev-editor` on Linux, `gev-editor.exe` on Windows).
+   (`gev-editor` on Linux, `gev-editor.exe` on Windows, and
+   `gev-editor-macos` on macOS). When assembling a package for one target,
+   keep only that target's entry in the manifest copy.
 3. Register it, granting the ambient environment the editor needs
    for provider variables and proxy settings:
 

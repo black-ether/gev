@@ -23,3 +23,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Probe Darwin filesystem and process APIs
         run: python3 scripts/probe-extension-macos.py ${{ matrix.arch }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test extension lifecycle and editor routing
+        run: cargo test --locked --manifest-path cli/Cargo.toml --test cli_delegate
+
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test extension lifecycle and editor routing
+        run: cargo test --locked --manifest-path cli/Cargo.toml --test cli_delegate
