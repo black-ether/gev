@@ -1,0 +1,25 @@
+name: A8j macOS verification
+
+on:
+  push:
+    branches: [development/a8j-macos]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe Darwin filesystem and process APIs
+        run: python3 scripts/probe-extension-macos.py ${{ matrix.arch }}
