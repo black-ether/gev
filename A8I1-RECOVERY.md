@@ -17,6 +17,18 @@ the follow-up section at the end of this document (plan
 Amendment 3). The follow-up is staged on `wip/a8i1-offer-fix`
 and `windows-w5-verify`, awaiting Jojo's retest.
 
+**Follow-up 2 (2026-12-09): auto-land** — on Jojo's retest
+the offer appeared, and he expected the draft to have landed
+already: the Enter-to-apply keypress is REMOVED, and a
+proposal now lands at the completion itself (plan Amendment
+4), with a span warning for blocks wider than the selection.
+Recorded in the second follow-up section at the end of this
+document. Staged on `wip/a8i1-autoland` and
+`windows-w5-verify`, awaiting Jojo's retest. (The manual
+gate below is superseded by the follow-up's retest where
+they differ: there is no longer a `draft ready` step or an
+Enter to press.)
+
 ## What was built
 
 The modeless selection-edit flow, end to end, in `tui/` only.
@@ -441,3 +453,230 @@ lands the draft. If a reply's block is ever cut off
 mid-fence, the panel now says so (`no draft — the
 reply's code block was cut off…`) instead of leaving
 the answer sitting in the chat unexplained.
+
+## Follow-up 2 (2026-12-09): auto-land
+
+Jojo's retest of the offer fix: title-click, `add a
+short comment at top this function` — the offer now
+appeared, and his response was that he had expected
+the draft to land AUTOMATICALLY: "i thought it would
+add automatically but not expecting me to hit enter".
+He is right about where the safety boundary sits. The
+Enter keypress was an approval gate in front of a step
+that commits nothing: a draft is an unsaved buffer,
+the file on disk changes only at Ctrl+S (hash guard
+and all), Esc discards the draft untouched, and
+Ctrl+Z (the undo checkpoint) reverses an A8i edit even
+after the save. **Ruling (Jojo, 2026-12-09): a
+proposal lands at the completion itself; the Enter
+gate is removed** (plan Amendment 4).
+
+His screenshot carried a second finding: he had
+selected 2 lines and the model's block covered ~8,
+repeating the file lines that follow the selection —
+landed as-is, the draft would hold those lines twice.
+The landing therefore also gains the span warning
+below.
+
+### What changed
+
+- **Auto-land** (`ai_note_proposal`): after the
+  proposal is assembled, an EMPTY panel input (the
+  same trim test the Enter gate used) calls the
+  existing `ai_apply_draft` immediately — the same
+  snapshot-equality check, the same
+  identical-proposal short-circuit with its notice,
+  the same comments-view landing refusal, the same
+  `replace_lines` splice and AI-draft status. No
+  `draft ready` notice is announced on this path:
+  the landing speaks for itself — the draft status
+  on success, the refusal's own notice in the panel
+  otherwise (the panel stays open on every refusal,
+  exactly as when Enter drove the landing).
+- **The one guard**: a NON-EMPTY input at the
+  completion — the user is already typing a
+  follow-up — does not land. The proposal stays in
+  `ai.proposal` behind the Enter-to-apply offer,
+  byte-for-byte the pre-auto-land behaviour (the
+  notice, the preview line, Enter on an emptied
+  input, supersede-at-dispatch, Esc-close discard).
+  Both branches are pinned.
+- **The span warning** (`proposal_overlaps_neighbours`,
+  run inside `ai_apply_draft` after the splice,
+  so it covers both the auto-land and the held-
+  proposal landings): the exact rule as built —
+  - an ALIGNED overlap: the largest k such that
+    the block's last k lines equal, in order, the
+    file lines immediately FOLLOWING the replaced
+    range — or the block's first k lines equal the
+    file lines immediately PRECEDING it;
+  - the overlap warns when its lines contain a
+    run of at least TWO consecutive NON-TRIVIAL
+    lines, where a line is trivial when, trimmed,
+    it is empty or consists only of closing
+    punctuation (`}`, `)`, `]`, `;`, `,`) —
+    braces and blank lines repeat legitimately at
+    every seam and never warn on their own;
+  - a single matched line, however real, never
+    warns (the conservative bar; a one-line
+    overrun is the rule's known blind spot, pinned
+    as such).
+  The check never blocks or alters the landing.
+  When it fires, the draft status gains the
+  suffix, verbatim: `AI draft — review · Ctrl+S
+  keeps it · Esc discards · the reply looks wider
+  than the selection — check for duplicated lines`.
+  The wording follows the codebase's status
+  vocabulary (plain text, `·` separators — no
+  symbol glyphs, as the codebase uses none).
+
+### Changed pins, named
+
+The offer/Enter flow's pins were reworked to the
+auto-land flow. Renamed (the name asserted the old
+offer step):
+
+- `a8i_fenced_reply_offers_a_draft_and_landing_splices_the_selection`
+  → `a8i_fenced_reply_auto_lands_the_draft_and_splices_the_selection`
+- `a8i_need_fetch_then_code_block_still_offers_the_draft`
+  → `a8i_need_fetch_then_code_block_still_auto_lands_the_draft`
+- `a8i_title_click_think_tags_plus_block_offers_the_draft`
+  → `a8i_title_click_think_tags_plus_block_auto_lands_the_draft`
+- `a8i_prose_around_one_block_offers_and_lands_only_the_block`
+  → `a8i_prose_around_one_block_auto_lands_only_the_block`
+- `a8i_title_click_prose_around_block_offers_the_draft`
+  → `a8i_title_click_prose_around_block_auto_lands_the_draft`
+- `a8i_reasoning_field_reply_offers_the_draft`
+  → `a8i_reasoning_field_reply_auto_lands_the_draft`
+- `a8i_title_click_reasoning_field_reply_offers_the_draft`
+  → `a8i_title_click_reasoning_field_reply_auto_lands_the_draft`
+- `a8i_reasoning_content_field_reply_offers_the_draft`
+  → `a8i_reasoning_content_field_reply_auto_lands_the_draft`
+- `a8i_reasoning_field_and_prose_around_block_offers_the_draft`
+  → `a8i_reasoning_field_and_prose_around_block_auto_lands_the_draft`
+
+Reworked in place (same name, the Enter press or
+the offer assertion removed — the draft is asserted
+landed at the completion):
+
+- `a8i_draft_save_writes_only_the_section_and_ctrl_z_reverses_it`
+- `a8i_draft_discard_leaves_the_file_byte_identical`
+- `a8i_think_block_before_the_fence_still_extracts`
+- `a8i_title_click_selects_the_section_and_the_draft_lands_on_it`
+- `a8i_crlf_file_draft_keeps_policy_b_endings`
+- `a8i_file_without_a_final_newline_stays_without_one`
+- `a8i_identical_proposal_short_circuits_without_a_draft`
+  — the short-circuit now fires at the completion;
+  the pin asserts no offer, no session, the notice.
+- `a8i_comments_view_selection_asks_but_a_draft_cannot_land_there`
+  — the landing is attempted at the completion and
+  refused there; the pin asserts the refusal notice
+  with no Enter involved.
+
+Reworked through the guard branch (the pending
+state is now reachable only while typing):
+
+- `a8i_landing_refuses_when_the_lines_moved_under_the_proposal`
+  — holds the proposal pending via a non-empty
+  input, mutates the model's lines, empties the
+  input, and Enter's landing refuses on the
+  snapshot comparison, as before.
+- `a8i_new_send_supersedes_a_pending_proposal` —
+  holds the proposal pending the same way, then
+  the follow-up send's dispatch clears it, as
+  before.
+
+Unchanged: the extraction matrix (prose-only and
+multi-block replies extract nothing — and now also
+land nothing), the named cut-off/empty failures,
+the send-time refusal set, and every non-A8i pin.
+
+### New tests (5, all gev-editor, all platform-independent)
+
+- `a8i_typing_a_follow_up_holds_the_proposal_for_enter`
+  — the guard end to end: text typed during the
+  flight → at the completion the panel stays open,
+  the offer is announced and carried by the
+  preview, nothing landed; clear the input, Enter
+  → the held proposal lands (buffer contents, the
+  plain AI-draft status, the file untouched).
+- `a8i_span_warning_when_the_block_repeats_the_following_lines`
+  — Jojo's shape: lines 2–3 selected, the block
+  runs on through the blank gap and fn b's first
+  two lines (tail alignment: blank + two code
+  lines; the code pair is the non-trivial run) →
+  the warning status, verbatim.
+- `a8i_span_warning_when_the_block_repeats_the_preceding_lines`
+  — the head twin (Python): lines 3–4 selected,
+  the block opens by repeating the def line and
+  the first body line → the warning status.
+- `a8i_span_no_warning_for_a_same_span_replacement`
+  — the standard clean replacement → the plain
+  AI-draft status, no suffix.
+- `a8i_span_no_warning_for_a_single_line_overlap`
+  — the block runs exactly one line past the
+  selection and that line also stands first after
+  the range (one aligned non-trivial line, below
+  the bar) → the plain status; the blind spot is
+  pinned as deliberate.
+
+Auto-land end to end for both target kinds is the
+reworked set itself: drag (`a8i_fenced_reply_
+auto_lands_…`, buffer asserted, file on disk
+untouched until Ctrl+S) and title-click
+(`a8i_title_click_selects_the_section_and_the_
+draft_lands_on_it`, `a8i_title_click_prose_around_
+block_auto_lands_the_draft`).
+
+### Counts (Linux, decomposed; all suites green)
+
+| Package | Lib/bin unit | Integration | Total | Δ vs `fd04278` |
+|---|---:|---:|---:|---:|
+| rrg (root) | 195 | 64 | 259 | — |
+| gev-editor (tui) | 594 | 18 | **612** | **+5** |
+| gev-ai (ai) | 285 | 22 | 307 | — |
+| gev-cli (cli) | 88 | 57 | 145 | — |
+| **Grand total** | | | **1323** | **+5** |
+
+Expected Windows grand total **1317** (1312 + 5;
+every new test is platform-independent — loopback
+stubs, temp files, byte assertions; no
+platform-gated code added).
+
+One honest note on the verification run: the first
+full-suite pass showed ONE failure in gev-cli's
+`cli_pipes` (a package this follow-up does not
+touch — the diff is `tui/` only); the file passed
+17/17 on re-run. Recorded as the sandbox's known
+transient process-spawn flake rather than silently
+absorbed.
+
+**Goldens: unchanged** (2/2; no golden file is in
+the diff). **PTY smoke: 67/67** against the rebuilt
+release gev-editor — no smoke scenario asserted
+the Enter offer (the A8i PTY additions are A8i.3
+scope), so no scenario needed reworking.
+
+**Footprint:** gev-editor release **53,703,008 B**
+(+5,480 B vs the offer fix's 53,697,528 — the
+auto-land branch, the span check, the warning
+status). gev and rrg untouched (this follow-up
+changes `tui/` only: `tui/src/app/ai_panel.rs`,
+`tui/src/app/tests.rs`, and this record).
+
+### Jojo's retest (Windows)
+
+Pull, rebuild, then repeat the live attempt:
+title-click the function, ask `add a short comment
+at top this function`. Expected now: when the reply
+carries one fenced block, the panel closes into the
+draft BY ITSELF — no `draft ready`, no Enter. The
+status reads `AI draft — review · Ctrl+S keeps it ·
+Esc discards`; if the model's block ran wider than
+your selection (as in your screenshot), it gains
+`· the reply looks wider than the selection — check
+for duplicated lines`. Ctrl+S / Esc / Ctrl+Z behave
+as before. And the guard: start typing a follow-up
+while a reply is still streaming — that draft waits
+in the panel with the Enter offer instead of
+yanking you into the editor.
