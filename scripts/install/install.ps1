@@ -101,10 +101,21 @@ new = ["new"]
             & $GevBin @args
             return $LASTEXITCODE
         }
-        function Test-EditorRegistered {
+        # Probe `ext list` for a given gev binary. stderr is
+        # redirected to capture nothing but the listing; under
+        # $ErrorActionPreference='Stop' a native command's stderr
+        # would otherwise surface as a terminating
+        # NativeCommandError in Windows PowerShell 5.1, so the
+        # probe runs with preference lowered and restores it.
+        function Get-ExtList([string]$Binary) {
             $env:GEV_CONFIG_DIR = $ConfigRoot
-            $list = & $GevBin ext list 2>$null
-            return [bool]($list -match '(?m)^gev-editor ')
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { return (& $Binary ext list 2>$null) }
+            finally { $ErrorActionPreference = $prev }
+        }
+        function Test-EditorRegistered {
+            return [bool]((Get-ExtList $GevBin) -match '(?m)^gev-editor ')
         }
 
         # Back up the previous usable installation: binaries are
@@ -124,8 +135,7 @@ new = ["new"]
                 Move-Item (Join-Path $BinDir 'rrg.exe') (Join-Path $PrevBin 'rrg.exe')
             }
             # Ask the OLD binary (now in .previous) about the registry.
-            $env:GEV_CONFIG_DIR = $ConfigRoot
-            $oldList = & (Join-Path $PrevBin 'gev.exe') ext list 2>$null
+            $oldList = Get-ExtList (Join-Path $PrevBin 'gev.exe')
             if ($oldList -match '(?m)^gev-editor ') {
                 New-Item -ItemType Directory -Force $BackupDir | Out-Null
                 Copy-Item -Recurse (Join-Path $ConfigRoot 'extensions\gev-editor\package') $PkgBackup
@@ -141,8 +151,12 @@ new = ["new"]
                     Move-Item (Join-Path $PrevBin 'rrg.exe') (Join-Path $BinDir 'rrg.exe')
                 }
                 if ($HadPkgBackup) {
-                    Invoke-ChannelGev ext remove gev-editor 2>$null | Out-Null
-                    Invoke-ChannelGev ext install $PkgBackup --inherit-env 2>$null | Out-Null
+                    # No stderr redirection here: under
+                    # $ErrorActionPreference='Stop' a redirected
+                    # native stderr can terminate the script
+                    # (NativeCommandError) on this failure path.
+                    Invoke-ChannelGev ext remove gev-editor | Out-Null
+                    Invoke-ChannelGev ext install $PkgBackup --inherit-env | Out-Null
                 }
             }
             Remove-Item -Recurse -Force $PrevBin, $BackupDir -ErrorAction SilentlyContinue
