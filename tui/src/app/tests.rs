@@ -13041,32 +13041,27 @@ fn a8i_selection_send_carries_the_protocol_note_and_an_ask_does_not() {
 }
 
 #[test]
-fn a8i_fenced_reply_offers_a_draft_and_landing_splices_the_selection() {
+fn a8i_fenced_reply_auto_lands_the_draft_and_splices_the_selection() {
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-land",
         vec![ai_sse(&["```rust\n    x();\n    z();\n}\n```"])],
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    // The offer: the notice, and the preview line
-    // owned by it.
-    assert!(
-        ai_notices(&m)
-            .iter()
-            .any(|n| n.starts_with("draft ready — Enter")),
-        "{:?}",
-        ai_notices(&m)
-    );
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    // Enter on the empty input lands the draft: the
-    // panel closes into section a's edit buffer, the
+    // Auto-land (Amendment 4): the input was empty
+    // at the completion, so there is no offer to
+    // accept — no "draft ready" notice, no Enter.
+    // The draft has ALREADY landed: the panel
+    // closed into section a's edit buffer, the
     // proposal spliced over lines 2–3, dirty, with
     // the AI-draft status.
-    press(&mut m, KeyCode::Enter);
+    assert!(
+        !ai_notices(&m)
+            .iter()
+            .any(|n| n.starts_with("draft ready")),
+        "auto-land announces no offer: {:?}",
+        ai_notices(&m)
+    );
     assert!(!m.ai.open, "the panel closed into the draft");
     assert_eq!(
         m.status.as_deref(),
@@ -13092,8 +13087,7 @@ fn a8i_draft_save_writes_only_the_section_and_ctrl_z_reverses_it() {
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    press(&mut m, KeyCode::Enter);
-    assert!(m.edit.is_some(), "the draft landed");
+    assert!(m.edit.is_some(), "the draft auto-landed at the completion");
     // Ctrl+S keeps it: the file's bytes change only
     // inside section a — asserted as whole-file
     // equality against the hand-computed result.
@@ -13119,8 +13113,7 @@ fn a8i_draft_discard_leaves_the_file_byte_identical() {
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    press(&mut m, KeyCode::Enter);
-    assert!(m.edit.is_some(), "the draft landed");
+    assert!(m.edit.is_some(), "the draft auto-landed at the completion");
     // Esc on the dirty draft asks; `y` discards. The
     // file was never written.
     press(&mut m, KeyCode::Esc);
@@ -13200,20 +13193,14 @@ fn a8i_think_block_before_the_fence_still_extracts() {
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    let edit = m.edit.as_ref().expect("the draft landed");
+    let edit = m.edit.as_ref().expect("the draft auto-landed");
     let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(texts, vec!["fn a() {", "    y();", "}", ""]);
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
 #[test]
-fn a8i_need_fetch_then_code_block_still_offers_the_draft() {
+fn a8i_need_fetch_then_code_block_still_auto_lands_the_draft() {
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-need",
         vec![
@@ -13230,9 +13217,10 @@ fn a8i_need_fetch_then_code_block_still_offers_the_draft() {
         "{:?}",
         ai_notices(&m)
     );
-    assert!(m.ai_preview().starts_with("draft ready — Enter"));
-    press(&mut m, KeyCode::Enter);
-    assert!(m.edit.is_some(), "the draft landed after the fetch round");
+    assert!(
+        m.edit.is_some(),
+        "the draft auto-landed after the fetch round"
+    );
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
@@ -13240,15 +13228,16 @@ fn a8i_need_fetch_then_code_block_still_offers_the_draft() {
 fn a8i_identical_proposal_short_circuits_without_a_draft() {
     // The reply's block IS the selected lines,
     // verbatim: the landing compares and refuses to
-    // open a pointless dirty session.
+    // open a pointless dirty session. Under
+    // auto-land the comparison runs at the
+    // completion itself — no Enter is involved.
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-identical",
         vec![ai_sse(&["```rust\n    x();\n}\n```"])],
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    assert!(m.ai_preview().starts_with("draft ready — Enter"));
-    press(&mut m, KeyCode::Enter);
+    assert!(!m.ai_preview().contains("draft ready"));
     assert!(m.edit.is_none(), "no edit session opened");
     assert!(m.ai.open, "the panel stayed open");
     assert!(
@@ -13269,14 +13258,29 @@ fn a8i_landing_refuses_when_the_lines_moved_under_the_proposal() {
     // unreachable interactively — the test mutates
     // the model's lines directly, as a future
     // non-modal panel or background reload would.
+    // Under auto-land the proposal must be HELD
+    // pending for the mutation to precede the
+    // landing: a follow-up typed into the input
+    // before the completion does exactly that (the
+    // Amendment 4 guard), and Enter on the emptied
+    // input then attempts the landing.
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-stale",
         vec![ai_sse(&["```rust\n    y();\n}\n```"])],
     );
     ai_ask(&mut m, "Rewrite these lines.");
+    m.ai.input = "one more thing".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
     ai_wait_idle(&mut m);
-    assert!(m.ai_preview().starts_with("draft ready — Enter"));
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "the proposal was held pending: {}",
+        m.ai_preview()
+    );
+    assert!(m.edit.is_none(), "nothing landed while typing");
     m.lines[1] = "    changed();".to_string();
+    m.ai.input.clear();
+    m.ai.input_cursor = 0;
     press(&mut m, KeyCode::Enter);
     assert!(m.edit.is_none(), "nothing was drafted");
     assert!(m.ai.open, "the panel stayed open");
@@ -13310,9 +13314,7 @@ fn a8i_title_click_selects_the_section_and_the_draft_lands_on_it() {
     assert!(m.ai.open);
     ai_ask(&mut m, "Rewrite this function.");
     ai_wait_idle(&mut m);
-    assert!(m.ai_preview().starts_with("draft ready — Enter"));
-    press(&mut m, KeyCode::Enter);
-    let edit = m.edit.as_ref().expect("the draft landed");
+    let edit = m.edit.as_ref().expect("the draft auto-landed");
     assert_eq!(edit.path, vec![1]);
     let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(texts, vec!["fn b() {", "    y2();", "}"]);
@@ -13333,8 +13335,16 @@ fn a8i_new_send_supersedes_a_pending_proposal() {
         ],
     );
     ai_ask(&mut m, "Rewrite these lines.");
+    // Hold the proposal pending (the Amendment 4
+    // guard: text in the input at the completion),
+    // so there IS an offer for the next send to
+    // supersede — with an empty input the draft
+    // would have auto-landed instead.
+    m.ai.input = "wait".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
     ai_wait_idle(&mut m);
     assert!(m.ai_preview().starts_with("draft ready — Enter"));
+    assert!(m.edit.is_none(), "the proposal was held, not landed");
     // Ask something else instead of applying: the
     // dispatch clears the offer, and the prose
     // reply brings no new one.
@@ -13412,10 +13422,11 @@ fn a8i_comments_view_selection_asks_but_a_draft_cannot_land_there() {
     // (the PTY smoke pins a comments-view selection
     // ask going out), so the send dispatches as an
     // ordinary ask. The edit refusal lives at the
-    // landing: a qualifying reply offers the draft,
-    // and applying it refuses with edit entry's own
-    // wording — comment sections are synthetic and
-    // have no edit range to land in.
+    // landing: a qualifying reply's landing is
+    // attempted at the completion (auto-land) and
+    // refuses with edit entry's own wording —
+    // comment sections are synthetic and have no
+    // edit range to land in.
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&[
         "```python\n# Alpha section, rewritten\nx = 1\n```",
     ])]);
@@ -13433,8 +13444,7 @@ fn a8i_comments_view_selection_asks_but_a_draft_cannot_land_there() {
         1,
         "the comments-view ask went out as asks always have"
     );
-    assert!(m.ai_preview().starts_with("draft ready — Enter"));
-    press(&mut m, KeyCode::Enter);
+    assert!(!m.ai_preview().contains("draft ready"));
     assert!(m.edit.is_none(), "no draft can land in comments view");
     assert!(m.ai.open, "the panel stayed open");
     assert!(
@@ -13511,8 +13521,7 @@ fn a8i_crlf_file_draft_keeps_policy_b_endings() {
     open_ai_on_selection(&mut m, &url);
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    press(&mut m, KeyCode::Enter);
-    let edit = m.edit.as_ref().expect("the draft landed");
+    let edit = m.edit.as_ref().expect("the draft auto-landed");
     let endings: Vec<crate::rawfile::Ending> =
         edit.lines.iter().map(|l| l.ending).collect();
     assert_eq!(
@@ -13555,8 +13564,7 @@ fn a8i_file_without_a_final_newline_stays_without_one() {
     open_ai_on_selection(&mut m, &url);
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    press(&mut m, KeyCode::Enter);
-    assert!(m.edit.is_some(), "the draft landed");
+    assert!(m.edit.is_some(), "the draft auto-landed");
     press_ctrl_s(&mut m);
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -13639,13 +13647,12 @@ fn ai_sse_reasoning_content_field(reasoning: &str, contents: &[&str]) -> String 
 }
 
 #[test]
-fn a8i_title_click_think_tags_plus_block_offers_the_draft() {
+fn a8i_title_click_think_tags_plus_block_auto_lands_the_draft() {
     // Shape (a) on a title-click target: think
     // content inline in the reply (tags in the
     // content stream), then exactly one block —
-    // the think strip leaves the block, the offer
-    // appears, Enter lands it on the clicked
-    // section.
+    // the think strip leaves the block, and the
+    // draft auto-lands on the clicked section.
     let (mut m, path, _bodies) = a8i_title_setup(
         "a8i-fix-a-title",
         vec![ai_sse(&[
@@ -13654,13 +13661,7 @@ fn a8i_title_click_think_tags_plus_block_offers_the_draft() {
     );
     ai_ask(&mut m, "Add a short comment at the top of this function.");
     ai_wait_idle(&mut m);
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    let edit = m.edit.as_ref().expect("the draft landed");
+    let edit = m.edit.as_ref().expect("the draft auto-landed");
     assert_eq!(edit.path, vec![1]);
     let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(texts, vec!["fn b() {", "    // Does y.", "    y();", "}"]);
@@ -13668,13 +13669,14 @@ fn a8i_title_click_think_tags_plus_block_offers_the_draft() {
 }
 
 #[test]
-fn a8i_prose_around_one_block_offers_and_lands_only_the_block() {
+fn a8i_prose_around_one_block_auto_lands_only_the_block() {
     // Shape (b), the offer fix's core: prose
     // BEFORE the block (a chat-style lead-in) —
-    // the offer appears, and the landing splices
-    // the block's lines only: the prose is in the
-    // buffer nowhere, because the landing consumes
-    // the block, never the reply around it.
+    // the draft auto-lands, and the landing
+    // splices the block's lines only: the prose
+    // is in the buffer nowhere, because the
+    // landing consumes the block, never the
+    // reply around it.
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-fix-b-before",
         vec![ai_sse(&[
@@ -13683,13 +13685,7 @@ fn a8i_prose_around_one_block_offers_and_lands_only_the_block() {
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    let edit = m.edit.as_ref().expect("the draft landed");
+    let edit = m.edit.as_ref().expect("the draft auto-landed");
     let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(texts, vec!["fn a() {", "    x();", "    z();", "}", ""]);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
@@ -13705,24 +13701,18 @@ fn a8i_prose_around_one_block_offers_and_lands_only_the_block() {
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    assert!(m.edit.is_some(), "the draft landed");
+    assert!(m.edit.is_some(), "the draft auto-landed");
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
 #[test]
-fn a8i_title_click_prose_around_block_offers_the_draft() {
+fn a8i_title_click_prose_around_block_auto_lands_the_draft() {
     // Shape (b) on a title-click target — Jojo's
     // exact first attempt ("add a short comment at
     // top this function" on a clicked function):
     // the protocol note went out (asserted on the
     // recorded request), the reply is chat-shaped,
-    // and the offer now appears and lands.
+    // and the draft now auto-lands on it.
     let (mut m, path, bodies) = a8i_title_setup(
         "a8i-fix-b-title",
         vec![ai_sse(&[
@@ -13737,24 +13727,18 @@ fn a8i_title_click_prose_around_block_offers_the_draft() {
         let text = String::from_utf8_lossy(&seen[0]).into_owned();
         assert!(text.contains("[gev note:"), "note missing: {text}");
     }
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    let edit = m.edit.as_ref().expect("the draft landed");
+    let edit = m.edit.as_ref().expect("the draft auto-landed");
     assert_eq!(edit.path, vec![1]);
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
 #[test]
-fn a8i_reasoning_field_reply_offers_the_draft() {
+fn a8i_reasoning_field_reply_auto_lands_the_draft() {
     // Shape (c), drag target: reasoning delivered
     // in the provider's `reasoning` field — it
     // lands in its own Thinking entry, the answer
     // entry holds content only, and the block-only
-    // content offers and lands.
+    // content auto-lands as the draft.
     let (mut m, path, bodies) = a8i_setup(
         "a8i-fix-c-drag",
         vec![ai_sse_reasoning_field(
@@ -13774,18 +13758,12 @@ fn a8i_reasoning_field_reply_offers_the_draft() {
         m.ai.entries.iter().any(|e| matches!(e, AiEntry::Thinking { .. })),
         "the reasoning arrived as a thinking entry"
     );
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    assert!(m.edit.is_some(), "the draft landed");
+    assert!(m.edit.is_some(), "the draft auto-landed");
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
 #[test]
-fn a8i_title_click_reasoning_field_reply_offers_the_draft() {
+fn a8i_title_click_reasoning_field_reply_auto_lands_the_draft() {
     // Shape (c) on a title-click target.
     let (mut m, path, _bodies) = a8i_title_setup(
         "a8i-fix-c-title",
@@ -13796,21 +13774,15 @@ fn a8i_title_click_reasoning_field_reply_offers_the_draft() {
     );
     ai_ask(&mut m, "Add a short comment at the top of this function.");
     ai_wait_idle(&mut m);
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    assert!(m.edit.is_some(), "the draft landed");
+    assert!(m.edit.is_some(), "the draft auto-landed");
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
 #[test]
-fn a8i_reasoning_content_field_reply_offers_the_draft() {
+fn a8i_reasoning_content_field_reply_auto_lands_the_draft() {
     // Shape (c) via the DeepSeek-style
     // `reasoning_content` field: same routing,
-    // same offer.
+    // same auto-land.
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-fix-c-rc",
         vec![ai_sse_reasoning_content_field(
@@ -13820,22 +13792,18 @@ fn a8i_reasoning_content_field_reply_offers_the_draft() {
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
+    assert!(m.edit.is_some(), "the draft auto-landed");
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
 #[test]
-fn a8i_reasoning_field_and_prose_around_block_offers_the_draft() {
+fn a8i_reasoning_field_and_prose_around_block_auto_lands_the_draft() {
     // Jojo's composite live shape: reasoning in
     // its own field (the panel showed `▸ thinking`)
     // AND chat prose around the block in the
-    // content. Before the fix this died on the
-    // prose; now the offer appears and Enter lands
-    // the block.
+    // content. Before the offer fix this died on
+    // the prose; now the block auto-lands as the
+    // draft at the completion.
     let (mut m, path, _bodies) = a8i_setup(
         "a8i-fix-c-composite",
         vec![ai_sse_reasoning_field(
@@ -13845,13 +13813,7 @@ fn a8i_reasoning_field_and_prose_around_block_offers_the_draft() {
     );
     ai_ask(&mut m, "Rewrite these lines.");
     ai_wait_idle(&mut m);
-    assert!(
-        m.ai_preview().starts_with("draft ready — Enter"),
-        "{}",
-        m.ai_preview()
-    );
-    press(&mut m, KeyCode::Enter);
-    let edit = m.edit.as_ref().expect("the draft landed");
+    let edit = m.edit.as_ref().expect("the draft auto-landed");
     let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(texts, vec!["fn a() {", "    x();", "    z();", "}", ""]);
     std::fs::remove_file(&path).expect("temp file is cleaned up");
@@ -13925,5 +13887,180 @@ fn a8i_empty_block_names_the_failure_and_offers_nothing() {
         ai_notices(&m)
     );
     assert!(m.edit.is_none());
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+// ------------------------------------------------
+// A8i.1 auto-land follow-up (Amendment 4): the
+// draft lands at the completion — the Enter
+// approval gate is gone, the draft/save
+// distinction is the safety boundary. The one
+// guard: a non-empty input at the completion
+// holds the proposal pending behind the old
+// Enter offer. And a landed block wider than
+// the selection (it repeats the lines beside
+// the range) words its draft status with a
+// duplication warning — advisory only.
+// ------------------------------------------------
+
+#[test]
+fn a8i_typing_a_follow_up_holds_the_proposal_for_enter() {
+    // The guard branch, pinned end to end: the
+    // user starts typing a follow-up while the
+    // turn is in flight, so at the completion the
+    // input is non-empty and auto-land must NOT
+    // yank them into the editor. The proposal
+    // stays pending with the Enter-to-apply offer
+    // exactly as before auto-land; clearing the
+    // input and pressing Enter then lands it.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-autoland-hold",
+        vec![ai_sse(&["```rust\n    x();\n    z();\n}\n```"])],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    m.ai.input = "hold on".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    ai_wait_idle(&mut m);
+    assert!(m.ai.open, "the panel stayed open");
+    assert!(m.edit.is_none(), "nothing landed while typing");
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.starts_with("draft ready — Enter")),
+        "{:?}",
+        ai_notices(&m)
+    );
+    assert!(
+        m.ai_preview().starts_with("draft ready — Enter"),
+        "{}",
+        m.ai_preview()
+    );
+    // Clear the input, Enter: the held proposal
+    // lands through the same path.
+    m.ai.input.clear();
+    m.ai.input_cursor = 0;
+    press(&mut m, KeyCode::Enter);
+    assert!(!m.ai.open, "the panel closed into the draft");
+    let edit = m.edit.as_ref().expect("the held draft landed");
+    let texts: Vec<&str> = edit.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, vec!["fn a() {", "    x();", "    z();", "}", ""]);
+    assert_eq!(
+        m.status.as_deref(),
+        Some("AI draft — review · Ctrl+S keeps it · Esc discards")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), TWO_ROOT_SRC);
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_span_warning_when_the_block_repeats_the_following_lines() {
+    // Jojo's live shape: a small selection, a
+    // block that runs past it and repeats the
+    // file lines standing after the range — the
+    // draft now holds those lines twice, and its
+    // status says so. (The block's tail — blank,
+    // `fn b() {`, `y();` — aligns with the three
+    // following lines; the blank is trivial, the
+    // two code lines are the non-trivial run.)
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-span-tail",
+        vec![ai_sse(&[
+            "```rust\n    x();\n    z();\n}\n\nfn b() {\n    y();\n```",
+        ])],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(m.edit.is_some(), "the wide draft still landed");
+    assert_eq!(
+        m.status.as_deref(),
+        Some(
+            "AI draft — review · Ctrl+S keeps it · Esc discards · the reply looks wider than the selection — check for duplicated lines"
+        )
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_span_warning_when_the_block_repeats_the_preceding_lines() {
+    // The head twin: the block opens by repeating
+    // the two lines standing immediately before
+    // the selection (the def line and the first
+    // body line), then carries the replacement —
+    // the draft holds the repeated pair twice.
+    const PY_SRC: &str = "def a():\n    x = 1\n    y = 2\n    z = 3\n";
+    let (url, _bodies) = ai_stub_recording(vec![ai_sse(&[
+        "```python\ndef a():\n    x = 1\n    y = 22\n    z = 3\n```",
+    ])]);
+    let (mut m, path) = temp_model_ext("a8i-span-head", "py", PY_SRC);
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    // Rows: 0 header, 1 a header, 2 body line 2,
+    // 3 body line 3, 4 body line 4 — select lines
+    // 3–4.
+    drag_rows(&mut m, 3, 4);
+    open_ai_on_selection(&mut m, &url);
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(m.edit.is_some(), "the wide draft still landed");
+    assert_eq!(
+        m.status.as_deref(),
+        Some(
+            "AI draft — review · Ctrl+S keeps it · Esc discards · the reply looks wider than the selection — check for duplicated lines"
+        )
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_span_no_warning_for_a_same_span_replacement() {
+    // The clean case the rule must never trip: a
+    // block that replaces exactly the selected
+    // lines, its tail and head matching nothing
+    // beside the range — the status is the plain
+    // AI-draft line, no warning suffix.
+    let (mut m, path, _bodies) = a8i_setup(
+        "a8i-span-clean",
+        vec![ai_sse(&["```rust\n    x();\n    z();\n}\n```"])],
+    );
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(m.edit.is_some(), "the draft auto-landed");
+    assert_eq!(
+        m.status.as_deref(),
+        Some("AI draft — review · Ctrl+S keeps it · Esc discards")
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn a8i_span_no_warning_for_a_single_line_overlap() {
+    // One line in common is not a warning: the
+    // block runs one line past the selection and
+    // that line (`fn b() {`) also stands first
+    // after the range — a single aligned
+    // non-trivial line, below the two-line bar.
+    // The draft lands unwarned (the conservative
+    // rule's known blind spot, pinned as such).
+    const ADJACENT_SRC: &str = "fn a() {\n    x();\n}\nfn b() {\n    y();\n}\n";
+    let (url, _bodies) = ai_stub_recording(vec![ai_sse(&[
+        "```rust\n    z();\n}\nfn b() {\n```",
+    ])]);
+    let (mut m, path) = temp_model_ext("a8i-span-one", "rs", ADJACENT_SRC);
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    // Rows: 0 header, 1 a header, 2 body line 2,
+    // 3 body line 3, 4 b header — select lines
+    // 2–3 of fn a.
+    drag_rows(&mut m, 2, 3);
+    open_ai_on_selection(&mut m, &url);
+    ai_ask(&mut m, "Rewrite these lines.");
+    ai_wait_idle(&mut m);
+    assert!(m.edit.is_some(), "the draft auto-landed");
+    assert_eq!(
+        m.status.as_deref(),
+        Some("AI draft — review · Ctrl+S keeps it · Esc discards")
+    );
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }

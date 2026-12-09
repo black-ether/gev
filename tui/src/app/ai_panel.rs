@@ -64,13 +64,16 @@ pub(super) enum AiEntry {
 /// `extract_proposal`), held as panel state tied to
 /// that turn — the selection target it answers, the
 /// containing section it would land in, and the
-/// replacement lines. It exists only between the
-/// turn's completion and its consumption: Enter
-/// (apply-as-draft) lands it, a new send supersedes
-/// it, and closing the panel or resetting the
-/// conversation discards it. It is never written
-/// anywhere else — no file, no state key, no log
-/// beyond the research log's ordinary turn record.
+/// replacement lines. Its life is short: on the
+/// turn's completion it LANDS immediately as a draft
+/// (auto-land, Amendment 4) unless the user is
+/// already typing a follow-up in the input — then
+/// it stays pending, and Enter on an emptied input
+/// lands it instead. A new send supersedes it, and
+/// closing the panel or resetting the conversation
+/// discards it. It is never written anywhere else —
+/// no file, no state key, no log beyond the research
+/// log's ordinary turn record.
 #[derive(Debug, Clone)]
 pub(super) struct AiProposal {
     /// The selection target snapshot the turn was
@@ -129,8 +132,10 @@ pub struct AiPanel {
     /// The pending A8i proposal from the last
     /// completed turn, when its reply extracted to
     /// one complete fenced block against a selection
-    /// target (see `AiProposal`). Enter on an empty
-    /// input applies it as a draft.
+    /// target (see `AiProposal`). A proposal only
+    /// stays pending while the user is typing a
+    /// follow-up (auto-land, Amendment 4); Enter on
+    /// an emptied input then applies it as a draft.
     proposal: Option<AiProposal>,
     /// Transcript entry indices of the in-flight turn's
     /// thinking / answer, while streaming.
@@ -926,6 +931,92 @@ fn extract_proposal(reply: &str) -> ProposalExtraction {
         return ProposalExtraction::EmptyBlock;
     }
     ProposalExtraction::Lines(lines)
+}
+
+/// Whether a line is trivial for the span check
+/// below: trimmed, it is empty or only closing
+/// punctuation (`}`, `)`, `]`, `;`, `,`). Braces
+/// and blank lines repeat legitimately at every
+/// code seam, so they never carry a warning on
+/// their own.
+fn span_line_is_trivial(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty() || t.chars().all(|c| matches!(c, '}' | ')' | ']' | ';' | ','))
+}
+
+/// The longest run of consecutive non-trivial
+/// lines in `lines`.
+fn longest_nontrivial_run(lines: &[String]) -> usize {
+    let mut best = 0;
+    let mut run = 0;
+    for line in lines {
+        if span_line_is_trivial(line) {
+            run = 0;
+        } else {
+            run += 1;
+            best = best.max(run);
+        }
+    }
+    best
+}
+
+/// The A8i span check (auto-land follow-up): does
+/// a landed proposal look WIDER than the range it
+/// replaced — the model answered for more lines
+/// than were selected, so the block repeats lines
+/// that already stand immediately outside the
+/// range and the draft now holds them twice?
+/// (Jojo's live shape: 2 lines selected, the
+/// block covered ~8, its tail repeating the file
+/// lines that follow the selection.) The rule is
+/// deliberately conservative, so a same-span
+/// replacement never trips it:
+///
+/// - an ALIGNED overlap: the block's tail equals
+///   the file lines immediately FOLLOWING the
+///   replaced range, in order, or the block's
+///   head equals the file lines immediately
+///   PRECEDING it — the largest such alignment
+///   is the overlap; and
+/// - the overlap contains a run of at least TWO
+///   consecutive non-trivial lines (see
+///   `span_line_is_trivial`): a single matched
+///   line, or matched braces/blanks alone, is
+///   not a warning.
+///
+/// The check never blocks or alters a landing —
+/// it only words the draft's status, so a wide
+/// reply is visible before Ctrl+S, not after.
+fn proposal_overlaps_neighbours(
+    block_lines: &[String],
+    file_lines: &[String],
+    start_line: usize,
+    end_line: usize,
+) -> bool {
+    // The replaced range is 1-based inclusive;
+    // the neighbours are the file lines just
+    // outside it (clamped — the ranges are
+    // validated before the landing, the clamps
+    // are belt-and-braces).
+    let following = &file_lines[end_line.min(file_lines.len())..];
+    let preceding =
+        &file_lines[..start_line.saturating_sub(1).min(file_lines.len())];
+    // Tail: the block's last k lines against the
+    // first k following lines, largest k first.
+    let mut k = block_lines.len().min(following.len());
+    while k > 0 && block_lines[block_lines.len() - k..] != following[..k] {
+        k -= 1;
+    }
+    if k > 0 && longest_nontrivial_run(&block_lines[block_lines.len() - k..]) >= 2 {
+        return true;
+    }
+    // Head: the block's first k lines against the
+    // last k preceding lines, largest k first.
+    let mut k = block_lines.len().min(preceding.len());
+    while k > 0 && block_lines[..k] != preceding[preceding.len() - k..] {
+        k -= 1;
+    }
+    k > 0 && longest_nontrivial_run(&block_lines[..k]) >= 2
 }
 
 impl Model {
@@ -2451,7 +2542,10 @@ impl Model {
         // A8i: a pending proposal owns the line —
         // the next Enter does not send, it lands
         // the draft, and the line says so before
-        // the key is pressed.
+        // the key is pressed. (A proposal is only
+        // pending when the input was non-empty at
+        // the reply's completion — otherwise it
+        // auto-landed, Amendment 4.)
         if self.ai.proposal.is_some() {
             return "draft ready — Enter to review it in the editor · Esc discards the proposal"
                 .to_string();
@@ -5798,19 +5892,33 @@ impl Model {
     }
 
     /// A8i: a Final reply against a selection target
-    /// is offered as a draft when it extracts to
-    /// exactly one complete fenced block (see
-    /// `extract_proposal`). The proposal is held as
-    /// panel state tied to the turn — the target
+    /// becomes a draft when it extracts to exactly
+    /// one complete fenced block (see
+    /// `extract_proposal`). The proposal is assembled
+    /// as panel state tied to the turn — the target
     /// snapshot, its containing section, the lines —
-    /// and the offer is announced once, here; the
-    /// preview line carries it from then on. A reply
-    /// with no block (or several) is just an answer
-    /// (Amendment 2): no offer, nothing held. The
-    /// two retained extraction failures — a block
-    /// cut off mid-fence, an empty block — ARE
-    /// named here (the A8i.1 offer fix): the user
-    /// asked for an edit and the reply visibly
+    /// and then, per Amendment 4 (auto-land), it
+    /// LANDS immediately through `ai_apply_draft`
+    /// when the panel input is empty: Jojo's live
+    /// use showed the Enter-to-apply keypress read
+    /// as the feature not working — he asked for a
+    /// modification and expected it to happen. The
+    /// safety boundary was never the keypress: a
+    /// draft is an unsaved buffer, the disk changes
+    /// only at Ctrl+S, Esc discards, Ctrl+Z
+    /// reverses. The one guard: a NON-EMPTY input
+    /// means the user is already typing a follow-up,
+    /// and landing would yank them into the editor
+    /// mid-thought — then the proposal stays pending
+    /// behind the Enter-to-apply offer (announced
+    /// once, here; the preview line carries it from
+    /// then on), exactly as before auto-land. A
+    /// reply with no block (or several) is just an
+    /// answer (Amendment 2): nothing held, nothing
+    /// landed. The two retained extraction failures
+    /// — a block cut off mid-fence, an empty block —
+    /// ARE named here (the A8i.1 offer fix): the
+    /// user asked for an edit and the reply visibly
     /// tried to carry one, so silence would read
     /// as the request being ignored.
     fn ai_note_proposal(&mut self, entry: Option<usize>) {
@@ -5852,16 +5960,35 @@ impl Model {
             container_path,
             lines,
         });
-        self.ai_notice(
-            "draft ready — Enter to review it in the editor · Esc closes and discards the proposal"
-                .to_string(),
-        );
         self.ai.follow = true;
+        if self.ai.input.trim().is_empty() {
+            // Auto-land (Amendment 4): the draft
+            // lands NOW, on the completion. The
+            // landing speaks for itself — the
+            // AI-draft status on success, its named
+            // refusal notice here in the panel
+            // otherwise — so no offer is announced.
+            self.ai_apply_draft();
+        } else {
+            // The one guard: the user is already
+            // typing a follow-up — landing would
+            // yank them out of the panel mid-thought.
+            // The proposal stays pending behind the
+            // Enter-to-apply offer, exactly as
+            // before auto-land.
+            self.ai_notice(
+                "draft ready — Enter to review it in the editor · Esc closes and discards the proposal"
+                    .to_string(),
+            );
+        }
     }
 
     /// A8i: land the pending proposal as a draft edit
-    /// session (Enter on an empty input while a
-    /// proposal is pending). The panel closes and the
+    /// session. Two callers: the turn's completion
+    /// itself (auto-land, Amendment 4 — the ordinary
+    /// path), and Enter on an empty input for a
+    /// proposal held pending because the user was
+    /// typing at completion. The panel closes and the
     /// editor opens the containing section's edit
     /// buffer — built through the same `make_edit_state`
     /// as a hand-opened session — with the proposal
@@ -5953,6 +6080,21 @@ impl Model {
         let start_idx = block.start_line - state.start_line;
         let end_idx = block.end_line - state.start_line;
         state.replace_lines(start_idx, end_idx, &proposal.lines);
+        // The span check (auto-land follow-up): a
+        // block wider than the selection repeats
+        // the lines standing beside the range, and
+        // the draft now holds them twice — the
+        // status below says so before Ctrl+S,
+        // never after. Advisory only (see
+        // `proposal_overlaps_neighbours` for the
+        // exact rule); the landing stands either
+        // way.
+        let wider = proposal_overlaps_neighbours(
+            &proposal.lines,
+            &self.lines,
+            block.start_line,
+            block.end_line,
+        );
         // Install the session exactly as edit entry
         // does — the live provider over the new
         // buffer, a fresh edit-scope search — with
@@ -5974,9 +6116,12 @@ impl Model {
         self.search.edit_version = 0;
         self.clear_selection();
         self.ai.open = false;
-        self.status = Some(
-            "AI draft — review · Ctrl+S keeps it · Esc discards".to_string(),
-        );
+        self.status = Some(if wider {
+            "AI draft — review · Ctrl+S keeps it · Esc discards · the reply looks wider than the selection — check for duplicated lines"
+                .to_string()
+        } else {
+            "AI draft — review · Ctrl+S keeps it · Esc discards".to_string()
+        });
         self.rebuild();
         self.ensure_selected_visible();
     }
