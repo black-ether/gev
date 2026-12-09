@@ -1,6 +1,6 @@
 # A8j executable extensions
 
-**Status** · A8j.1 through A8j.3c are accepted. A8j.3d (independent lifecycle acceptance, Hana) and A8j.4a/4b (macOS support, Codex) are integrated on `development/a8j`; A8j.4c completes the integrated cross-platform verification for acceptance. Packaging has not begun. See [CURRENT.md](../CURRENT.md) for the active checkpoint and its verification, and the [extension user guide](README.md) for the public lifecycle and migration instructions.
+**Status** · COMPLETE. A8j.1 through A8j.4c are accepted; A8j.4c was accepted at `3ac7b10` on `development/a8j` (2026-12-09) and the branch was merged into `main` the same day (merge `72ff072`), whose tree is identical to the accepted tree. The milestone is tagged `a8j-complete`. Packaging (A9) has not begun. See [CURRENT.md](../CURRENT.md) for the accepted-baseline record, and the [extension user guide](README.md) for the public lifecycle and migration instructions. The verification paragraphs at the end of this document are the preserved evidence for the whole programme.
 
 ## Validated baseline
 
