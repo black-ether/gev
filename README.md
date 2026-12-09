@@ -77,7 +77,9 @@ lifecycle — `gev ext install <directory> [--inherit-env]`,
 `gev ext list`, `gev ext run <id> <command>` and
 `gev ext remove <id>`. `gev ext list` shows every registration in
 ID order with its package version, contract, commands and whether
-it can launch, including a diagnostic for a damaged registration.
+package validation passed (`launchable: yes` — validation, not a
+guarantee the child will run), including a diagnostic for a
+damaged registration.
 An extension runs with an empty environment unless you explicitly
 grant your ambient environment with `--inherit-env`. Migrating an
 existing editor setup means registering it once with

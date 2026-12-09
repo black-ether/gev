@@ -98,12 +98,16 @@ One line per registration, in ID order, on stdout:
 - `contract …` is the host contract version it declares;
 - `commands: …` lists every command the package declares, in
   alphabetical order;
-- `launchable: yes` means every check a launch performs has already
-  passed: the manifest is valid and matches the directory ID, this
-  target is supported, the executable is present and native, every
-  declared resource is present, and any environment approval is
-  well-formed. Listing does not start the extension, and it does not
-  create its data directory.
+- `launchable: yes` means package validation passed — the same
+  pre-spawn checks a launch performs: the manifest is valid and
+  matches the directory ID, this target is supported, the
+  executable is present and native, every declared resource is
+  present, and any environment approval is well-formed. It is not
+  a guarantee of successful execution: listing does not start the
+  extension, so it cannot observe spawn failures (a missing shared
+  library, for example), and the child can still fail or exit
+  non-zero once running. Listing also does not create the
+  extension's data directory.
 
 A damaged registration still appears, with the diagnostic a launch
 would report, and is marked not launchable:
@@ -157,10 +161,17 @@ command = "lines"
 ```
 
 With that file, `gev count notes.txt` runs the extension's `lines`
-command on `notes.txt`. Built-in routes (`open`, `new`, `model`,
-`ext`, a question) always win over an alias file of the same name.
-A stale or broken alias fails with a diagnostic and exit 1 — it
-never falls through to the AI ask route.
+command on `notes.txt`. A registered alias takes precedence over
+ordinary question routing: once `count.toml` exists, `gev count …`
+dispatches to the extension instead of starting an AI question
+with the word "count", and every following argument belongs to
+the child. Only the built-in routes (`open`, `new`, `model`,
+`ext`, sole `-h`/`--help`/`--version`) win over an alias file of
+the same name, and leading ask/generation flags (`--log`,
+`--file`, `--provider`, `--model`, `-c`) select the AI grammar
+without an alias lookup. A stale or broken alias fails with a
+diagnostic and exit 1 — it never falls through to the AI ask
+route.
 
 ## Environment and trust
 
@@ -228,11 +239,34 @@ To migrate an existing setup:
 1. Build (or obtain) all three binaries as usual; a full build
    places `gev`, `gev-editor` and `rrg` side by side in
    `target/release/`.
-2. Assemble the editor package directory: a folder containing the
-   editor manifest — [`tui/extension.toml`](../../tui/extension.toml)
-   in this repository — and the `gev-editor` binary for your
-   platform beside it, under the exact name the manifest declares
-   (`gev-editor` on Linux, `gev-editor.exe` on Windows).
+2. Assemble the editor package directory for your platform. The
+   repository manifest, [`tui/extension.toml`](../../tui/extension.toml),
+   is a **multi-target** manifest: it declares both the Windows
+   (`x86_64-pc-windows-msvc = "gev-editor.exe"`) and Linux
+   (`x86_64-unknown-linux-gnu = "gev-editor"`) executables, and
+   install copies and validates every declared file — so that
+   manifest only installs from a folder containing *both*
+   binaries. If you have just your platform's binary, make a
+   **single-target** copy instead: copy `tui/extension.toml` into
+   the package folder, delete the `[executables]` line for the
+   other platform, and place your binary beside it under the exact
+   name the remaining line declares. On Linux the manifest is:
+
+   ```toml
+   contract = 1
+   id = "gev-editor"
+   version = "0.1.0"
+
+   [executables]
+   x86_64-unknown-linux-gnu = "gev-editor"
+
+   [commands]
+   new = ["new"]
+   open = []
+   ```
+
+   On Windows, keep the `x86_64-pc-windows-msvc = "gev-editor.exe"`
+   line instead and place `gev-editor.exe` beside the manifest.
 3. Register it, granting the ambient environment the editor needs
    for provider variables and proxy settings:
 

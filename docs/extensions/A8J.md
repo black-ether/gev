@@ -1,6 +1,6 @@
 # A8j executable extensions
 
-**Status** · A8j.1 through A8j.3b are accepted. A8j.3c implements listing, help, diagnostics and migration documentation. See [CURRENT.md](../CURRENT.md) for the active checkpoint and its verification, and the [extension user guide](README.md) for the public lifecycle and migration instructions.
+**Status** · A8j.1 through A8j.3c are accepted. A8j.3d completes independent lifecycle acceptance for acceptance; macOS support is a separate later checkpoint and packaging has not begun. See [CURRENT.md](../CURRENT.md) for the active checkpoint and its verification, and the [extension user guide](README.md) for the public lifecycle and migration instructions.
 
 ## Validated baseline
 
@@ -133,3 +133,7 @@ Use isolated test registries for the first two checkpoints. Ship the editor cuto
 **A8j.3a local verification** · `cli_delegate` passed 16 tests on Windows and 18 in Debian WSL. A Windows smoke test rejected source and registry junctions and confirmed the published directory retained its protected DACL. Full regression verification belongs to A8j.3d.
 
 **A8j.3b local verification** · `cli_delegate` passed 20 tests on Windows and 22 in Debian WSL. A targeted Windows unit test confirmed that a file held open after unregistration leaves cleanup staging and produces the post-unregistration diagnostic. The child stdin/stdout handshake exercises removal without a timing-dependent sleep.
+
+**A8j.3c verification** · `gev-cli` passed 163 tests on Linux (88 unit + 75 integration, `cli_delegate` 27) and the dependency-boundary check; CI run 48256295805 passed the full four-package suite and both boundary checks on Windows and Ubuntu. Manual Windows verification remained the acceptance gate.
+
+**A8j.3d verification** · An independently built package (`scripts/extensions/probe.rs`, bare `rustc`, no gev code) was installed, listed, invoked directly and through an alias, run under restricted and inherited environments, and removed and reinstalled against one unchanged `gev` binary under an isolated home, driven by the retained `scripts/extensions/a8j3d_verify.py` (53/53 checks on Linux, including AI-core and standalone-`rrg` verification after removal and the official editor migration in a second home). The multi-target editor manifest with a single platform binary was confirmed not to install, and the migration guide now documents single-target assembly; `launchable: yes` is documented as validation, not guaranteed execution, and alias precedence over question routing is documented explicitly. Full Linux regression: `rrg` 259, `gev-ai` 307, `gev-cli` 163, `gev-editor` 612, both dependency boundaries green. Windows evidence is CI (runs 48256295805 and 48265643346), not an independently executed local pass; the manual Windows gate is still outstanding.

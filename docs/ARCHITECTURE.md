@@ -388,7 +388,7 @@ their native argv tail through `cli/src/extensions.rs`.
 | `--help` / `-h`, `--version` (sole argument) | print and exit 0 |
 | `open`, `new` | dispatch the matching command of the registered `gev-editor` (§9) |
 | `ext` | run an explicitly named extension command |
-| configured alias | dispatch its registered extension command after built-ins |
+| configured alias | dispatch its registered extension command after built-ins, **before** ordinary question routing — an alias shadows a question starting with that word |
 | `model` | the `gev model` surface (§6.3) |
 | `config` | **removed, not aliased**: usage error (exit 2) pointing at `gev model` |
 | anything else | the ask route (§6.2) — including bare `gev` |
