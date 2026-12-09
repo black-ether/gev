@@ -192,8 +192,16 @@ Automated smoke tests (`scripts/install/smoke-test.sh` /
 preservation, refresh preservation, and failed registration with
 rollback, and run natively in a new four-platform CI `installer`
 job — including native Windows execution of the PowerShell
-installer. The A9.2 updater and its transaction infrastructure
-remain out of scope.
+installer. That job caught three real defects on its first runs,
+each fixed in the installers: symlinked `/var` paths rejected by
+the extension installer's checked walk on macOS (physical paths
+now resolved), the PowerShell config root taken from the
+automatic `$HOME` variable instead of the `HOME` environment
+variable gev itself honours, and PowerShell 5.1
+`NativeCommandError` termination from redirected-stderr probes
+under `$ErrorActionPreference='Stop'`. Final gate: CI run
+48312233537, all twelve jobs green. The A9.2 updater and its
+transaction infrastructure remain out of scope.
 
 ### A9.1b — Tag-driven release pipeline
 One new workflow, `release.yml`, triggered by pushing a version tag
