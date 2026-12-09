@@ -49,8 +49,37 @@ use std::time::Duration;
 // ---- The fake companion --------------------------
 
 const FAKE_SOURCE: &str = r#"
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 fn main() {
+    let mut native = std::env::args_os().skip(1);
+    match native.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("extension-read") => {
+            let mut body = Vec::new();
+            std::io::stdin().read_to_end(&mut body).unwrap();
+            for arg in native {
+                writeln!(std::io::stdout(), "arg={:?}", arg.as_encoded_bytes()).unwrap();
+            }
+            writeln!(std::io::stdout(), "stdin={body:?}").unwrap();
+            let package = std::env::current_exe().unwrap();
+            let resource = package.parent().unwrap().parent().unwrap().join("data/defaults.txt");
+            writeln!(std::io::stdout(), "resource={}", std::fs::read_to_string(resource).unwrap()).unwrap();
+            eprintln!("cwd={}", std::env::current_dir().unwrap().display());
+            eprintln!("secret={:?}", std::env::var_os("GEV_FIXTURE_SECRET"));
+            eprintln!("data={}", std::env::var_os("GEV_EXTENSION_DATA_DIR").unwrap().to_string_lossy());
+            std::process::exit(if cfg!(windows) { 513 } else { 37 });
+        }
+        Some("extension-no-read") => {
+            writeln!(std::io::stdout(), "ran without reading stdin").unwrap();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        Some("extension-signal") => {
+            unsafe extern "C" { fn raise(sig: i32) -> i32; }
+            unsafe { raise(15); }
+            unreachable!();
+        }
+        _ => {}
+    }
     let mut out = String::new();
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -290,6 +319,306 @@ fn canonical(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .display()
         .to_string()
+}
+
+// ---- A8j.1: independently compiled executable in a pre-staged registry ----
+
+#[cfg(any(windows, target_os = "linux"))]
+mod extension_tests {
+    use super::*;
+
+    fn extension_command(layout: &Layout) -> Command {
+        let mut command = Command::new(layout.gev());
+        command
+            .current_dir(&layout.root)
+            .env("HOME", &layout.root)
+            .env("GEV_FIXTURE_SECRET", "ambient-value")
+            .env(
+                "GEV_EXTENSION_DATA_DIR",
+                "caller-cannot-replace-managed-path",
+            );
+        command
+    }
+
+    fn extension_manifest(id: &str) -> String {
+        format!(
+            "contract = 1\nid = '{id}'\nversion = '1.0'\nresources = ['data/defaults.txt']\n\
+             [executables]\n'{}' = 'bin/{}'\n\
+             [commands]\nread = ['extension-read']\nprobe = ['extension-no-read']\n\
+             stop = ['extension-signal']\n",
+            env!("GEV_BUILD_TARGET"),
+            exe_name("fixture"),
+        )
+    }
+
+    fn stage_extension(layout: &Layout, id: &str) -> PathBuf {
+        let package = layout.root.join(format!(".config/gev/extensions/{id}/package"));
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::create_dir_all(package.join("data")).unwrap();
+        std::fs::copy(
+            fake_editor_master(),
+            package.join("bin").join(exe_name("fixture")),
+        )
+        .unwrap();
+        std::fs::write(package.join("data/defaults.txt"), "fixture-data").unwrap();
+        std::fs::write(package.join("extension.toml"), extension_manifest(id)).unwrap();
+        package
+    }
+
+    fn write_alias(layout: &Layout, name: &str, body: &str) {
+        let directory = layout.root.join(".config/gev/extension-aliases");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{name}.toml")), body).unwrap();
+    }
+
+    fn output_with_open_input(mut command: Command) -> Output {
+        use std::process::Stdio;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("gev did not exit with a live input pipe");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(input);
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn extension_preserves_arguments_stdio_cwd_data_and_status() {
+        use std::ffi::OsString;
+        use std::process::Stdio;
+        let layout = Layout::new("extension-launch");
+        let package = stage_extension(&layout, "example");
+        // A package-supplied marker cannot authorize the parent environment.
+        std::fs::write(package.join(".inherit-environment"), "inherit\n").unwrap();
+        let unusual = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(vec![0xff, b'x'])
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStringExt;
+                OsString::from_wide(&[0xd800, b'x' as u16])
+            }
+        };
+        let mut child = extension_command(&layout)
+            .args(["ext", "run", "example", "read", "a b", "--", ""])
+            .arg(&unusual)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&[0, 255, b'\n'])
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if cfg!(windows) { 513 } else { 37 }),
+            "{}",
+            stderr(&result)
+        );
+        for arg in ["a b".as_bytes(), b"--", b"", unusual.as_encoded_bytes()] {
+            assert!(
+                stdout(&result).contains(&format!("arg={arg:?}\n")),
+                "{}",
+                stdout(&result)
+            );
+        }
+        assert!(stdout(&result).contains("stdin=[0, 255, 10]"));
+        assert!(stdout(&result).contains("resource=fixture-data"));
+        let stderr = stderr(&result);
+        assert!(stderr.contains("secret=None"), "{stderr}");
+        let cwd = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("cwd="))
+            .unwrap();
+        let data = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("data="))
+            .unwrap();
+        assert_eq!(canonical(Path::new(cwd)), canonical(&layout.root));
+        assert_eq!(
+            canonical(Path::new(data)),
+            canonical(&layout.root.join(".config/gev/extension-data/example"))
+        );
+    }
+
+    #[test]
+    fn alias_registration_is_explicit_and_stale_aliases_fail_before_stdin() {
+        let layout = Layout::new("extension-alias");
+        stage_extension(&layout, "example");
+        let binding = "id = 'example'\ncommand = 'probe'\n";
+        write_alias(&layout, "ocr", binding);
+        write_alias(&layout, "model", binding);
+        write_alias(
+            &layout,
+            "broken",
+            "id = 'example'\nid = 'other'\ncommand = 'probe'\n",
+        );
+        write_alias(&layout, "stale", "id = 'absent'\ncommand = 'probe'\n");
+
+        for (args, code, expected) in [
+            (
+                &["ocr", "screen shot.png"][..],
+                0,
+                "ran without reading stdin",
+            ),
+            (&["model", "--help"], 0, "provider and model settings"),
+            (&["probe", "--help"], 2, "flags must lead the question"),
+            (&["stale"], 1, "extension 'absent' is not installed"),
+            (&["broken"], 1, "alias 'broken'"),
+            (
+                &["ext", "run", "example", "absent"],
+                1,
+                "does not declare command",
+            ),
+            (&["ext", "run", "con", "probe"], 2, "invalid extension ID"),
+            (&["sample.rs"], 2, "looks like a file path"),
+            (
+                &[
+                    "--file",
+                    "sample.rs",
+                    "--provider",
+                    "test",
+                    "-c",
+                    "list files",
+                ],
+                2,
+                "--file does not apply",
+            ),
+            (&["--file", "-c", "list files"], 2, "--file does not apply"),
+            (
+                &["-c", "list files", "--file", "sample.rs"],
+                2,
+                "--file does not apply",
+            ),
+        ] {
+            let mut command = extension_command(&layout);
+            command.args(args);
+            let result = output_with_open_input(command);
+            assert_eq!(
+                result.status.code(),
+                Some(code),
+                "{args:?}: {}",
+                stderr(&result)
+            );
+            assert!(
+                stdout(&result).contains(expected) || stderr(&result).contains(expected),
+                "{args:?}: {}",
+                stderr(&result)
+            );
+        }
+    }
+
+    #[test]
+    fn extension_validates_manifest_resources_and_environment_approval() {
+        let layout = Layout::new("extension-validation");
+        let package = stage_extension(&layout, "example");
+        let manifest = extension_manifest("example");
+        for (content, expected) in [
+            (
+                manifest.replace("contract = 1", "contract = 42"),
+                "unsupported contract version 42",
+            ),
+            (
+                manifest.replace(env!("GEV_BUILD_TARGET"), "other-target"),
+                "does not support target",
+            ),
+            (
+                manifest.replace("data/defaults.txt", "../outside"),
+                "invalid package path",
+            ),
+            (
+                manifest.replace("data/defaults.txt", "data/aux.txt"),
+                "invalid package path",
+            ),
+            (
+                manifest.replace("data/defaults.txt", "Bin/defaults.txt"),
+                "conflicting package path",
+            ),
+            (
+                manifest.replace("bin/fixture", "bin/missing"),
+                "executable is unavailable",
+            ),
+            (
+                manifest.replace("data/defaults.txt", "data/missing"),
+                "resource 'data/missing' is unavailable",
+            ),
+            (
+                manifest.replace("version =", "inherit_env = true\nversion ="),
+                "unknown field",
+            ),
+        ] {
+            std::fs::write(package.join("extension.toml"), content).unwrap();
+            let result = extension_command(&layout)
+                .args(["ext", "run", "example", "probe"])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(stderr(&result).contains(expected), "{}", stderr(&result));
+        }
+        std::fs::write(package.join("extension.toml"), manifest).unwrap();
+        std::fs::write(
+            package.parent().unwrap().join(".inherit-environment"),
+            "inherit\n",
+        ).unwrap();
+        let result = extension_command(&layout)
+            .args(["ext", "run", "example", "read"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if cfg!(windows) { 513 } else { 37 })
+        );
+        assert!(stderr(&result).contains("secret=Some(\"ambient-value\")"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_extension_maps_signals_and_rejects_links_and_malformed_executables() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let layout = Layout::new("extension-unix");
+        let package = stage_extension(&layout, "example");
+        let run = |name| {
+            extension_command(&layout)
+                .args(["ext", "run", "example", name])
+                .output()
+                .unwrap()
+        };
+        assert_eq!(run("stop").status.code(), Some(143));
+        let resource = package.join("data/defaults.txt");
+        std::fs::remove_file(&resource).unwrap();
+        symlink("/dev/null", &resource).unwrap();
+        let result = run("probe");
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr(&result).contains("unsafe or unexpected file type"));
+        std::fs::remove_file(&resource).unwrap();
+        std::fs::write(resource, "fixture-data").unwrap();
+
+        let executable = package.join("bin/fixture");
+        std::fs::write(&executable, b"\x7fELF\nprintf ran > interpreter-ran\n").unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = run("probe");
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!layout.root.join("interpreter-ran").exists());
+    }
 }
 
 // ---- Delegation: argv integrity ------------------

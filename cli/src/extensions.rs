@@ -1,0 +1,494 @@
+//! Local executable manifests, user aliases, and process dispatch.
+
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+const MANIFEST: &str = "extension.toml";
+const INHERIT_ENV: &str = ".inherit-environment";
+const HELP: &str = "Usage: gev ext run <id> <command> [<arg> ...]\n";
+
+pub(crate) fn run(args: &[OsString]) -> i32 {
+    match args {
+        [help] if help == "-h" || help == "--help" => {
+            print!("{HELP}");
+            0
+        }
+        [verb, id, command, tail @ ..] if verb == "run" => {
+            let target = id
+                .to_str()
+                .zip(command.to_str())
+                .filter(|(id, command)| valid_id(id) && valid_name(command));
+            match target {
+                Some((id, command)) => report(dispatch(id, command, tail)),
+                None => {
+                    eprintln!("gev: invalid extension ID or command name");
+                    2
+                }
+            }
+        }
+        _ => {
+            eprint!("{HELP}");
+            2
+        }
+    }
+}
+
+/// `None` means this token has no alias record. Once a record exists, every
+/// failure belongs to extension dispatch and must stay out of the AI route.
+pub(crate) fn run_alias(alias: &str, tail: &[OsString]) -> Option<i32> {
+    if !valid_id(alias) {
+        return None;
+    }
+    let root = config_root()?;
+    let alias_path = format!("extension-aliases/{alias}.toml");
+    let record = root.join(&alias_path);
+    match fs::symlink_metadata(&record) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return None;
+        }
+        Err(e) => return Some(report(Err(format!("cannot read alias '{alias}': {e}")))),
+        Ok(_) => {}
+    }
+    let result = (|| {
+        let record = checked_path(&root, &alias_path, false).map_err(|e| e.to_string())?;
+        let mut table = read_table(&record)?;
+        let id: String = take(&mut table, "id")?;
+        let command: String = take(&mut table, "command")?;
+        if !table.is_empty() || !valid_id(&id) || !valid_name(&command) {
+            return Err("expected a valid extension ID and command".into());
+        }
+        dispatch_at(&root, &id, &command, tail)
+    })();
+    Some(report(
+        result.map_err(|error| format!("alias '{alias}': {error}")),
+    ))
+}
+
+fn report(result: Result<i32, String>) -> i32 {
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("gev: {error}");
+            1
+        }
+    }
+}
+
+fn config_root() -> Option<PathBuf> {
+    gev_ai::paths::config_dir_with(&crate::env_get).filter(|path| path.is_absolute())
+}
+
+fn dispatch(id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
+    let root = config_root().ok_or("extensions require an absolute gev configuration directory")?;
+    dispatch_at(&root, id, command, tail)
+}
+
+fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Result<i32, String> {
+    let installation = checked_path(root, &format!("extensions/{id}"), true).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!("extension '{id}' is not installed")
+        } else {
+            format!("cannot access extension '{id}': {e}")
+        }
+    })?;
+    let package = checked_path(&installation, "package", true)
+        .map_err(|e| format!("extension '{id}' package is unavailable: {e}"))?;
+    let manifest = checked_path(&package, MANIFEST, false)
+        .map_err(|e| format!("extension '{id}' manifest is unavailable: {e}"))?;
+    let manifest =
+        Manifest::read(&manifest, id).map_err(|e| format!("extension '{id}' manifest: {e}"))?;
+    let prefix = manifest
+        .commands
+        .get(command)
+        .ok_or_else(|| format!("extension '{id}' does not declare command '{command}'"))?;
+    let target = env!("GEV_BUILD_TARGET");
+    let executable = manifest
+        .executables
+        .get(target)
+        .ok_or_else(|| format!("extension '{id}' does not support target '{target}'"))?;
+    let executable = checked_path(&package, executable, false)
+        .and_then(|path| path.canonicalize())
+        .map_err(|e| format!("extension '{id}' executable is unavailable: {e}"))?;
+    check_native_executable(&executable)
+        .map_err(|e| format!("extension '{id}' executable is invalid: {e}"))?;
+    for resource in &manifest.resources {
+        checked_path(&package, resource, false)
+            .map_err(|e| format!("extension '{id}' resource '{resource}' is unavailable: {e}"))?;
+    }
+    let inherit = match checked_path(&installation, INHERIT_ENV, false) {
+        Ok(path) => {
+            let approved =
+                fs::read(path).map_err(|e| format!("cannot read environment approval: {e}"))?;
+            if approved != b"inherit\n" && approved != b"inherit\r\n" {
+                return Err(format!("invalid environment approval for extension '{id}'"));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "cannot read environment approval for extension '{id}': {e}"
+            ))
+        }
+    };
+    let data = data_dir(root, id)
+        .map_err(|e| format!("cannot open extension '{id}' data directory: {e}"))?;
+    let args: Vec<_> = prefix
+        .iter()
+        .map(OsString::from)
+        .chain(tail.iter().cloned())
+        .collect();
+    let status = launch(&executable, &args, &data, inherit)
+        .map_err(|e| format!("extension '{id}' could not be started or waited for: {e}"))?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| crate::status_without_code(&status)))
+}
+
+struct Manifest {
+    executables: BTreeMap<String, String>,
+    commands: BTreeMap<String, Vec<String>>,
+    resources: Vec<String>,
+}
+
+impl Manifest {
+    fn read(path: &Path, id: &str) -> Result<Self, String> {
+        let mut table = read_table(path)?;
+        let contract: i64 = take(&mut table, "contract")?;
+        if contract != 1 {
+            return Err(format!("unsupported contract version {contract}"));
+        }
+        if take::<String>(&mut table, "id")? != id {
+            return Err("manifest ID does not match its installation directory".into());
+        }
+        let version: String = take(&mut table, "version")?;
+        if version.is_empty()
+            || version.len() > 64
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+        {
+            return Err("invalid package version label".into());
+        }
+        let executables: BTreeMap<String, String> = take(&mut table, "executables")?;
+        let commands: BTreeMap<String, Vec<String>> = take(&mut table, "commands")?;
+        let resources: Vec<String> = if table.contains_key("resources") {
+            take(&mut table, "resources")?
+        } else {
+            Vec::new()
+        };
+        if let Some(field) = table.keys().next() {
+            return Err(format!("unknown field {field:?}"));
+        }
+        if executables.is_empty()
+            || executables.keys().any(|target| {
+                target.is_empty()
+                    || !target.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    })
+            })
+        {
+            return Err("expected executable paths keyed by target triple".into());
+        }
+        if commands.is_empty()
+            || commands.iter().any(|(name, prefix)| {
+                !valid_name(name) || prefix.iter().any(|arg| arg.contains('\0'))
+            })
+        {
+            return Err("expected valid command names and argument prefixes without NUL".into());
+        }
+        validate_package_paths(&executables, &resources)?;
+        Ok(Self {
+            executables,
+            commands,
+            resources,
+        })
+    }
+}
+
+fn read_table(path: &Path) -> Result<toml::Table, String> {
+    fs::read_to_string(path)
+        .map_err(|e| e.to_string())?
+        .parse()
+        .map_err(|e: toml::de::Error| e.to_string())
+}
+
+fn take<T: serde::de::DeserializeOwned>(table: &mut toml::Table, key: &str) -> Result<T, String> {
+    table
+        .remove(key)
+        .ok_or_else(|| format!("missing field '{key}'"))?
+        .try_into()
+        .map_err(|e| format!("invalid field '{key}': {e}"))
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_id(id: &str) -> bool {
+    valid_name(id) && !windows_device(id)
+}
+
+fn windows_device(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || matches!(
+            stem.as_bytes(),
+            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
+        )
+}
+
+fn valid_component(component: &str) -> bool {
+    component
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && component
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !component.ends_with('.')
+        && !windows_device(component)
+}
+
+fn validate_package_paths(
+    executables: &BTreeMap<String, String>,
+    resources: &[String],
+) -> Result<(), String> {
+    let executables: BTreeSet<_> = executables.values().map(String::as_str).collect();
+    let mut entries = BTreeMap::from([(MANIFEST.to_owned(), (MANIFEST, false))]);
+    for path in executables
+        .into_iter()
+        .chain(resources.iter().map(String::as_str))
+    {
+        if !path.split('/').all(valid_component) {
+            return Err(format!("invalid package path {path:?}"));
+        }
+        let prefixes = path
+            .match_indices('/')
+            .map(|(index, _)| (&path[..index], true));
+        for (name, is_dir) in prefixes.chain([(path, false)]) {
+            match entries.entry(name.to_ascii_lowercase()) {
+                Entry::Vacant(entry) => {
+                    entry.insert((name, is_dir));
+                }
+                Entry::Occupied(entry) if is_dir && *entry.get() == (name, true) => {}
+                Entry::Occupied(_) => return Err(format!("conflicting package path {path:?}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_metadata(path: &Path, directory: bool) -> io::Result<Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    let expected_type = if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !expected_type {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsafe or unexpected file type at {}", path.display()),
+        ));
+    }
+    Ok(meta)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &Metadata) -> bool {
+    false
+}
+
+/// The root is the account's config directory or a package already checked
+/// under it. Inspect every managed component before using the next one.
+fn checked_path(root: &Path, relative: &str, directory: bool) -> io::Result<PathBuf> {
+    checked_metadata(root, true)?;
+    let mut path = root.to_owned();
+    let mut components = relative.split('/').peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        checked_metadata(&path, directory || components.peek().is_some())?;
+    }
+    Ok(path)
+}
+
+fn data_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
+    let parent = root.join("extension-data");
+    let data = parent.join(id);
+    for dir in [&parent, &data] {
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        checked_metadata(dir, true)?;
+    }
+    data.canonicalize()
+}
+
+fn check_native_executable(path: &Path) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut header = [0; 4];
+    file.read_exact(&mut header)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file has no execute permission",
+            ));
+        }
+    }
+    let native = if cfg!(windows) {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && header.starts_with(b"MZ")
+    } else {
+        header == *b"\x7fELF"
+    };
+    if !native {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a native executable",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn launch(
+    executable: &Path,
+    args: &[OsString],
+    data: &Path,
+    inherit: bool,
+) -> io::Result<std::process::ExitStatus> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(executable);
+    if !inherit {
+        child.env_clear();
+    }
+    child
+        .args(args)
+        .env("GEV_EXTENSION_DATA_DIR", data)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+}
+
+#[cfg(target_os = "linux")]
+fn launch(
+    executable: &Path,
+    args: &[OsString],
+    data: &Path,
+    inherit: bool,
+) -> io::Result<std::process::ExitStatus> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
+
+    let executable = CString::new(executable.as_os_str().as_bytes())?;
+    let args: Vec<_> = std::iter::once(Ok(executable.clone()))
+        .chain(args.iter().map(|arg| CString::new(arg.as_bytes())))
+        .collect::<Result<_, _>>()?;
+    let mut vars = if inherit {
+        std::env::vars_os().collect()
+    } else {
+        BTreeMap::new()
+    };
+    vars.insert(
+        OsString::from("GEV_EXTENSION_DATA_DIR"),
+        data.as_os_str().to_owned(),
+    );
+    let env: Vec<_> = vars
+        .into_iter()
+        .map(|(mut name, value)| {
+            name.push("=");
+            name.push(value);
+            CString::new(name.as_bytes())
+        })
+        .collect::<Result<_, _>>()?;
+    let pointers = |strings: &[CString]| -> Vec<*mut c_char> {
+        strings
+            .iter()
+            .map(|s| s.as_ptr().cast_mut())
+            .chain([std::ptr::null_mut()])
+            .collect()
+    };
+    let argv = pointers(&args);
+    let envp = pointers(&env);
+    let mut pid = 0;
+    // The path, argv and envp are NUL-terminated and live throughout spawn.
+    // Inherited descriptors and cwd need no file actions. Unlike execvp,
+    // posix_spawn by path returns ENOEXEC without invoking a shell.
+    let error = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            executable.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    let mut status = 0;
+    loop {
+        // Spawn succeeded, so pid is the child's PID and status is writable.
+        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+            return Ok(std::process::ExitStatus::from_raw(status));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn launch(
+    _executable: &Path,
+    _args: &[OsString],
+    _data: &Path,
+    _inherit: bool,
+) -> io::Result<std::process::ExitStatus> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "extension launch is supported on Windows and Linux",
+    ))
+}

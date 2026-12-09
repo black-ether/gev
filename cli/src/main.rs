@@ -137,9 +137,12 @@
 //! 0 success, 1 runtime failure (refusals, network),
 //! 2 usage error, 130 interrupted.
 
+mod extensions;
+
+use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gev_ai::client::{AiConfig, AiProviders, ChatMessage, ModelInfo};
@@ -163,47 +166,22 @@ USAGE:
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
     gev model                  provider and model settings
+    gev ext run <id> <command>  run a registered extension
     gev --help                 this help
     gev --version              print the version
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 ";
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    // Only the ask route reads stdin (for a piped
-    // question or document), and only when stdin
-    // is not a terminal. The read happens HERE, in
-    // main, so `run` itself stays free of stdin
-    // acquisition — the routing tests drive it
-    // in-process with no pipe and must never block
-    // on one.
-    let piped = match collect_piped_stdin(&args) {
-        Ok(piped) => piped,
-        Err(code) => return ExitCode::from(code as u8),
-    };
-    ExitCode::from(run_with_stdin(&args, piped.as_deref()) as u8)
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    std::process::exit(run_invocation(&args, collect_piped_stdin));
 }
 
-/// Read stdin's full contents when this
-/// invocation could be an ask and stdin is piped;
-/// `Ok(None)` when stdin is a terminal, or when
-/// the route is a verb route (delegation inherits
-/// the terminal untouched; `model` never reads
-/// stdin). A read failure names itself and is the
-/// invocation's exit code.
-fn collect_piped_stdin(args: &[String]) -> Result<Option<String>, i32> {
+// Called only after the AI route and its arguments have been validated.
+fn collect_piped_stdin() -> Result<Option<String>, i32> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
-        return Ok(None);
-    }
-    let first = args.first().map(|a| a.as_str());
-    let verb_route = matches!(first, Some("open" | "new" | "model" | "config"))
-        || (args.len() == 1 && matches!(first, Some("--help" | "-h" | "--version")));
-    if verb_route {
         return Ok(None);
     }
     let mut buf = String::new();
@@ -216,81 +194,54 @@ fn collect_piped_stdin(args: &[String]) -> Result<Option<String>, i32> {
     }
 }
 
-/// The whole routing decision, returning the
-/// process exit code. Split from `main` so the
-/// shape rules are unit-testable without a process.
-/// `run` itself never reads stdin: the piped text
-/// (when `main` collected any) arrives as data.
-/// Only the routing tests call this form; `main`
-/// calls `run_with_stdin` with what it collected.
 #[cfg(test)]
 fn run(args: &[String]) -> i32 {
     run_with_stdin(args, None)
 }
 
+#[cfg(test)]
 fn run_with_stdin(args: &[String], piped: Option<&str>) -> i32 {
-    // (1) --help / --version as sole arguments.
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        print!("{HELP}");
-        return 0;
-    }
-    if args.len() == 1 && args[0] == "--version" {
-        println!("gev {VERSION}");
-        return 0;
-    }
-    // Bare `gev` is NOT decided here: with piped
-    // stdin it is a question from the pipe (A8f),
-    // and only the ask route — which reads the
-    // pipe — can tell the two apart. It falls
-    // through to the ask route like any non-verb
-    // invocation; the ask route renders the usage
-    // error itself when there is nothing to ask.
-    let first = if args.is_empty() {
-        ""
-    } else {
-        args[0].as_str()
-    };
+    let args: Vec<_> = args.iter().map(OsString::from).collect();
+    run_invocation(&args, || Ok(piped.map(str::to_owned)))
+}
+
+fn run_invocation(
+    args: &[OsString],
+    read_stdin: impl FnOnce() -> Result<Option<String>, i32>,
+) -> i32 {
+    let first = args.first().and_then(|arg| arg.to_str());
     match first {
-        // (2) The exact first-token verbs. There is
-        // no `ask` verb (Jojo's correction, A8a.1):
-        // `gev "question"` is the only direct AI
-        // invocation form. `open` and `new` are the
-        // editor's, reached by delegation (A8c):
-        // `open` forwards everything after it to
-        // gev-editor verbatim (the editor's own
-        // grammar takes over from there), and `new`
-        // forwards the whole argv, which is exactly
-        // gev-editor's `new <path>` route.
-        "open" => delegate(&args[1..]),
-        "new" => delegate(args),
-        // (2b) `gev model` — the configuration
-        // surface (A8e, Jojo's minimal set). And
-        // `config` is GONE (A8e): the word was
-        // removed, not aliased — everything it
-        // would have held is provider/model
-        // configuration, and one name for it is
-        // the simpler product. The route stays a
-        // usage error that points at the
-        // replacement, so a stale script learns
-        // the new word instead of asking a
-        // one-word question by accident.
-        "model" => model(&args[1..]),
-        "config" => {
+        Some("--help" | "-h") if args.len() == 1 => {
+            print!("{HELP}");
+            return 0;
+        }
+        Some("--version") if args.len() == 1 => {
+            println!("gev {VERSION}");
+            return 0;
+        }
+        Some("open") => return delegate(&args[1..]),
+        Some("new") => return delegate(args),
+        Some("model") => return model(&text_args(&args[1..])),
+        Some("config") => {
             eprintln!(
                 "gev: `gev config` is not a command — provider and model \
                  settings live under `gev model` (see `gev model --help`)"
             );
-            2
+            return 2;
         }
-        // (3) Everything else is the ask route:
-        // the ask flags (`--log`, and A8f's
-        // `--file` / `--provider` / `--model`)
-        // lead, the question follows, and piped
-        // stdin is resolved there (question source
-        // or document). See `parse_ask_args` and
-        // `ask_route`.
-        _ => ask_route(args, piped),
+        Some("ext") => return extensions::run(&args[1..]),
+        _ => {}
     }
+    if let Some(alias) = first {
+        if let Some(code) = extensions::run_alias(alias, &args[1..]) {
+            return code;
+        }
+    }
+    ai_route(&text_args(args), read_stdin)
+}
+
+fn text_args(args: &[OsString]) -> Vec<String> {
+    args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
 }
 
 // ---- The ask route's grammar (A8f) ---------------
@@ -1145,18 +1096,30 @@ struct CommandArgs {
 /// the usage error it failed with.
 fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseError>> {
     let mut log = false;
+    let mut has_file = false;
     let mut shell: Option<String> = None;
     let mut selection = Selection::default();
-    // Phase 1: scan the leading flags for `-c`.
-    // A question token (or an ask-only flag, or an
-    // unknown flag) ends the scan — the argv is
-    // the ask route's, and its own parse rules on
-    // it.
+    // A question token or unknown flag ends the leading -c scan. Scan
+    // past --file to reject a later -c before falling back to the ask parser.
     let mut i = 0;
     loop {
         let arg = args.get(i)?.as_str();
         match arg {
-            "-c" => break,
+            "-c" => {
+                if has_file {
+                    return Some(Err(AskParseError::NotWithCommand("--file")));
+                }
+                break;
+            }
+            "--file" => {
+                match args.get(i + 1).map(String::as_str) {
+                    Some("-c") => return Some(Err(AskParseError::NotWithCommand("--file"))),
+                    Some(value) if !value.starts_with("--") => {}
+                    _ => return None,
+                }
+                has_file = true;
+                i += 2;
+            }
             "--log" => {
                 log = true;
                 i += 1;
@@ -1419,17 +1382,17 @@ fn dispatch_command_after_prepare(
 /// `--file` and a content-bearing pipe are two
 /// document sources for one turn — refused as
 /// ambiguous, a usage error, before anything is
-/// read or sent. `piped` is the text `main`
-/// collected from stdin (`None` — a terminal, or
-/// nothing piped — in every in-process test).
-fn ask_route(args: &[String], piped: Option<&str>) -> i32 {
-    // The `-c` form (A8h) is recognised first,
-    // while its flag region is being scanned; an
-    // argv with no `-c` there falls through to
-    // the ask parse untouched.
+/// read or sent. Read piped text only after validating the argv grammar.
+fn ai_route(
+    args: &[String],
+    read_stdin: impl FnOnce() -> Result<Option<String>, i32>,
+) -> i32 {
     if let Some(command) = parse_command_args(args) {
         return match command {
-            Ok(parsed) => command_route(parsed, piped),
+            Ok(parsed) => match read_stdin() {
+                Ok(piped) => command_route(parsed, piped.as_deref()),
+                Err(code) => code,
+            },
             Err(err) => {
                 eprint!("{}", err.render());
                 2
@@ -1452,6 +1415,11 @@ fn ask_route(args: &[String], piped: Option<&str>) -> i32 {
             return 2;
         }
     }
+    let piped = match read_stdin() {
+        Ok(piped) => piped,
+        Err(code) => return code,
+    };
+    let piped = piped.as_deref();
     let piped_text = piped.filter(|text| !text.trim().is_empty());
     if parsed.file.is_some() && piped_text.is_some() {
         eprintln!(
@@ -1649,7 +1617,7 @@ fn locate_editor() -> Result<PathBuf, Vec<PathBuf>> {
 /// itself should exit with: the companion's own
 /// code, propagated exactly, or 1 with a named
 /// error when there is no companion to run.
-fn delegate(forward: &[String]) -> i32 {
+fn delegate(forward: &[OsString]) -> i32 {
     match locate_editor() {
         Ok(editor) => run_editor(&editor, forward),
         Err(looked) => {
@@ -1670,7 +1638,7 @@ fn delegate(forward: &[String]) -> i32 {
     }
 }
 
-fn run_editor(editor: &Path, forward: &[String]) -> i32 {
+fn run_editor(editor: &Path, forward: &[OsString]) -> i32 {
     let status = Command::new(editor)
         .args(forward)
         .stdin(Stdio::inherit())
@@ -6526,6 +6494,7 @@ auth = \"none\"
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
+        assert!(HELP.contains("gev ext run <id> <command>"));
         assert!(
             HELP.contains("… | gev \"question\""),
             "the stdin behaviour is listed since A8g: {HELP}"
@@ -6534,11 +6503,8 @@ auth = \"none\"
         assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
         assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
         assert!(
-            HELP.lines().count() <= 18,
-            "the help stays a conventional usage block (bound re-based \
-             12 -> 15 at A8f for the three ask-flag lines, 15 -> 16 at \
-             A8g for the stdin line, 16 -> 18 at A8h for the -c and \
-             --shell lines): {HELP}"
+            HELP.lines().count() <= 19,
+            "the help stays a conventional usage block: {HELP}"
         );
     }
     // ---- A8b setup-flow tests ---------------------
@@ -6572,6 +6538,7 @@ auth = \"none\"
         lines: VecDeque<Option<String>>,
         secrets: VecDeque<Option<String>>,
         confirms: VecDeque<bool>,
+        file_store_on_key_entry: Option<PathBuf>,
         notes: Vec<String>,
         /// The texts the clipboard seam was asked
         /// to copy, verbatim — the clipboard pins
@@ -6610,6 +6577,10 @@ auth = \"none\"
             self.confirms.push_back(yes);
             self
         }
+        fn with_file_store_on_key_entry(mut self, ai_path: PathBuf) -> ScriptedPrompt {
+            self.file_store_on_key_entry = Some(ai_path);
+            self
+        }
         fn with_terminal(mut self) -> ScriptedPrompt {
             self.terminal = true;
             self
@@ -6643,6 +6614,14 @@ auth = \"none\"
         }
         fn secret(&mut self, label: &str) -> Option<String> {
             self.calls.push(format!("secret:{label}"));
+            if let Some(path) = self.file_store_on_key_entry.take() {
+                // First-run creates the config before it prompts for the key.
+                // Use the fixture's own store to avoid the account-wide keyring.
+                let text = std::fs::read_to_string(&path).unwrap();
+                let auto = "\nstorage = \"auto\"\n";
+                assert!(text.contains(auto), "first-run wrote the default storage policy");
+                std::fs::write(path, text.replacen(auto, "\nstorage = \"file\"\n", 1)).unwrap();
+            }
             self.secrets.pop_front().flatten()
         }
         fn confirm(&mut self, label: &str) -> bool {
@@ -6903,15 +6882,13 @@ auth = \"none\"
     fn a8b_first_run_custom_provider_completes_and_answers() {
         let stub = start_flow_stub(true);
         let home = FlowHome::new("firstrun-custom");
-        // Enter is not the choice here: custom, then
-        // name, then the stub's base URL; the key;
-        // (consent only if the file backend is what
-        // auto resolves to — scripted yes either
-        // way); then the discovery pick.
+        // Choose Custom, enter the stub endpoint and key, approve fixture
+        // file storage, then pick the discovered model.
         let mut prompt = ScriptedPrompt::new()
             .with_line("custom")
             .with_line("Stub Custom")
             .with_line(&stub.base_url)
+            .with_file_store_on_key_entry(home.ai())
             .with_secret(FLOW_SECRET)
             .with_confirm(true)
             .with_line("2");
@@ -8739,6 +8716,7 @@ auth = \"none\"
             .with_line("custom")
             .with_line("Stub Custom")
             .with_line(&stub.base_url)
+            .with_file_store_on_key_entry(home.ai())
             .with_secret(FLOW_SECRET)
             .with_confirm(true)
             .with_line("2");
