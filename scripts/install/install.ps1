@@ -186,12 +186,25 @@ new = ["new"]
         $Resolved = 'core'
         if ($WantRrg) { $Resolved += ',rrg' }
         if ($WantEditor) { $Resolved += ',editor' }
-        if ($TakeOver) {
-            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved takeover
-        } else {
-            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved
+        # A successful managed install may still write notes to
+        # stderr (a membership change reports the discarded
+        # rollback generation there). Under ErrorActionPreference
+        # Stop, PowerShell would turn that note into a terminating
+        # NativeCommandError, so relax it for the call and judge
+        # the result by the exit code alone.
+        $prevPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            if ($TakeOver) {
+                & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved takeover
+            } else {
+                & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved
+            }
+            $installCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPreference
         }
-        if ($LASTEXITCODE -ne 0) { throw 'managed installation failed' }
+        if ($installCode -ne 0) { throw 'managed installation failed' }
     } finally {
         if ($Work) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
     }
