@@ -1076,7 +1076,16 @@ fn transition_artifacts() {
     fs::write(&old_marker, [bytes.as_slice(), b"\n# tampered backup\n"].concat()).unwrap();
     let refused = rollback.output().unwrap();
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("snapshots changed"));
+    // The tamper appends a TOML comment to the retained marker:
+    // the refusal names the snapshotted marker's disagreement
+    // with the journal (the A9.3b rollback check), not the live
+    // image-seal wording this assertion carried in the A9.2 era.
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("snapshotted install marker disagrees with the journal"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
     check_version(&exe, "gev", &updated);
     fs::write(old_marker, bytes).unwrap();
     run(&mut rollback);
