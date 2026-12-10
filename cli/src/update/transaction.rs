@@ -29,6 +29,7 @@ const INSTALL_LOCK: &str = ".gev-update.lock";
 pub(super) use live::activate;
 pub(crate) use live::install_command;
 pub(super) use live::rollback;
+pub(super) use editor::managed_registered;
 
 pub(crate) struct InstallLock {
     root: PathBuf,

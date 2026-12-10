@@ -130,8 +130,12 @@ fn apply(
             };
             (binaries.to_path_buf(), intent)
         }
-        Source::Release(bundle, _) => {
-            let intent = if next.has_editor() {
+        Source::Release(bundle, seal) => {
+            // Stage the editor only when the prepared set actually
+            // carries its payload: `prepare` leaves it out when no
+            // managed editor is registered to update, and staging
+            // from an absent payload would fail the transaction.
+            let intent = if next.has_editor() && seal.has_editor() {
                 EditorIntent::Install(bundle.join(archive::EDITOR_DIR), false)
             } else {
                 EditorIntent::None
@@ -223,6 +227,20 @@ fn apply(
                 &next.version,
                 *installing,
             )?;
+            if plan.is_none() && *installing {
+                // Staging declined because a registration already
+                // sits under the editor's name and is not the
+                // managed package for this installation (an
+                // alternative or a user's own copy). Writing the
+                // manifest anyway would silently claim managed
+                // membership over it (Hana's B3); refuse instead.
+                return Err(
+                    "a different editor package is already registered as gev-editor; \
+                     the managed editor was not installed over it — remove that \
+                     registration, or install without the editor component"
+                        .into(),
+                );
+            }
             editor_stage = Some(stage);
             plan
         }
@@ -595,36 +613,25 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
                 String::new()
             },
         };
-        // Explicit takeover: adding the companion over a file no
-        // managed record owns moves that file aside — never deletes
-        // it — and only under the installer's --take-over flag.
+        // Adding the companion over a file no managed record owns
+        // is refused, naming the file: the installer never moves,
+        // renames or deletes a file it does not own — displacement
+        // before transaction intent is published would strand the
+        // user's file outside any journal if the install then
+        // failed or was killed (Hana's B2). Moving the file away
+        // is the user's explicit act. `--take-over` does not apply
+        // here; it only adopts a replaced *managed* file (below,
+        // in `apply`).
         if want_companion && !before.as_ref().is_some_and(|b| b.has_companion(target)) {
             let stray = lock.root.join(target.companion);
             if fs::symlink_metadata(&stray).is_ok() {
-                if !takeover {
-                    return Err(format!(
-                        "an unmanaged {} already exists in the install directory; \
-                         re-run the installer with --take-over to move it aside \
-                         and install the managed component",
-                        target.companion
-                    ));
-                }
-                let aside = lock.root.join(format!("{}.unmanaged", target.companion));
-                if fs::symlink_metadata(&aside).is_ok() {
-                    return Err(format!(
-                        "{} already exists; move it away before taking over {}",
-                        aside.display(),
-                        target.companion
-                    ));
-                }
-                fs::rename(&stray, &aside).map_err(|e| {
-                    format!("cannot move the unmanaged {} aside: {e}", target.companion)
-                })?;
-                eprintln!(
-                    "gev: note: moved the unmanaged {} aside to {}",
+                return Err(format!(
+                    "an unmanaged {} already exists at {}; the installer never \
+                     moves files it does not own — move it away yourself, \
+                     then re-run the installer",
                     target.companion,
-                    aside.display()
-                );
+                    stray.display()
+                ));
             }
         }
         apply(

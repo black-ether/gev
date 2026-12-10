@@ -5,7 +5,7 @@ use crate::extensions::{
     checked_metadata, open_managed_file, sidecar_lock, sync_managed_directory,
 };
 use crate::update::{
-    parse_toml, read_limited, version_channel, InstallManifest, Target, MANIFEST, MAX_METADATA,
+    parse_toml, read_limited, version_channel, Target, MAX_METADATA,
 };
 use gev_ai::persist::{create_new_file, transact, TransactOpts};
 use semver::Version;
@@ -103,17 +103,38 @@ pub(super) fn finalize(
     let work = workspace(root, journal);
     if journal.phase == Phase::Committed && journal.before_version.is_some() {
         directory(root)?;
-        // A committed membership change is never retained, and it
-        // invalidates the generation retained before it: rollback
-        // must not silently undo a component-selection decision.
-        // Membership is derived from the transaction's own marker
-        // manifests — no new persisted fields.
-        let membership_change = sets_differ(&work)?;
+        // Classification comes from the journal's own image plan —
+        // durable data that survives every interruption of this
+        // finalization — never from files inside the workspace
+        // being pruned, whose loss mid-cleanup would misclassify
+        // the transaction on the recovery re-run (Hana's B1). Only
+        // binary membership counts: the editor is an overlay on
+        // the binary set, not a member of it (Hana's B3).
+        let membership_change = binary_membership_changed(journal);
         let old = load(root)?;
+        // An editor-only transaction — same version, identical
+        // binary images — changes no binary state, so it must not
+        // displace the retained core generation with a same-version
+        // one: the existing index and its workspace stay exactly
+        // as they are. (An index already naming this journal was
+        // written by an older build's finalization and is left to
+        // the ordinary retained path below.)
+        let editor_only = !membership_change
+            && old.as_ref() != Some(journal)
+            && binaries_unchanged(journal);
         let mut invalidated = false;
         if old.as_ref() != Some(journal) {
-            if old.as_ref().and_then(reference) != journal.previous {
-                return Err("previous generation index changed outside the transaction".into());
+            // A missing index under a membership change is this
+            // transaction's own earlier invalidation, re-entered by
+            // recovery: `journal.previous` records the generation
+            // that was there. Any other disagreement between the
+            // index and the journal is an outside change.
+            if old.is_some() || !membership_change {
+                if old.as_ref().and_then(reference) != journal.previous {
+                    return Err(
+                        "previous generation index changed outside the transaction".into(),
+                    );
+                }
             }
             if membership_change {
                 if old.is_some() {
@@ -121,9 +142,12 @@ pub(super) fn finalize(
                     // interruption never leaves the index naming a
                     // generation whose files are gone.
                     remove_index(root)?;
-                    invalidated = true;
                 }
-            } else {
+                // A generation was retained before this change
+                // (the journal records it) and is now discarded —
+                // by this run or by the interrupted one it resumes.
+                invalidated = journal.previous.is_some();
+            } else if !editor_only {
                 let data = toml::to_string(journal).map_err(|e| e.to_string())?;
                 transact(&root.join(INDEX), &TransactOpts::default(), |_| {
                     Ok::<_, std::convert::Infallible>(Some(data))
@@ -141,7 +165,7 @@ pub(super) fn finalize(
         remove_workspace(&work.join("after"))?;
         if let Some(registry) = registry.filter(|_| journal.editor.is_some()) {
             remove_workspace(&editor::workspace(registry, &journal.id).join("after"))?;
-            if membership_change {
+            if membership_change || editor_only {
                 // Not retained: the whole editor workspace goes,
                 // including its before snapshot and retired copies.
                 if let Err(e) = remove_workspace(&editor::workspace(registry, &journal.id)) {
@@ -154,9 +178,11 @@ pub(super) fn finalize(
                 editor::remove_redundant_retired(registry, journal, Target::for_installation()?);
             }
         }
-        if membership_change {
+        if membership_change || editor_only {
             // This generation is not retained either: its before
-            // image is pruned with the rest of the workspace.
+            // image is pruned with the rest of the workspace. For
+            // an editor-only change the retained generation is a
+            // different journal's workspace and is untouched.
             remove_workspace(&work.join("before"))?;
             remove_workspace(&work)?;
             if invalidated {
@@ -167,13 +193,15 @@ pub(super) fn finalize(
                 );
             }
         }
-        if let Some(previous) = &journal.previous {
-            remove_workspace(&backup_path(root, &previous.version, &previous.id))?;
-            boundary("backup-pruned");
-            if let Some(registry) = registry {
-                // An externally open old editor can delay registry cleanup.
-                if let Err(e) = remove_workspace(&editor::workspace(registry, &previous.id)) {
-                    eprintln!("gev: previous editor backup cleanup deferred: {e}");
+        if !editor_only {
+            if let Some(previous) = &journal.previous {
+                remove_workspace(&backup_path(root, &previous.version, &previous.id))?;
+                boundary("backup-pruned");
+                if let Some(registry) = registry {
+                    // An externally open old editor can delay registry cleanup.
+                    if let Err(e) = remove_workspace(&editor::workspace(registry, &previous.id)) {
+                        eprintln!("gev: previous editor backup cleanup deferred: {e}");
+                    }
                 }
             }
         }
@@ -195,26 +223,26 @@ pub(super) fn finalize(
     Ok(())
 }
 
-/// The component set one transaction image declares, from its
-/// marker manifest: the binary list and the editor membership.
-fn marker_set(work: &Path, side: &str) -> Result<Option<(Vec<String>, String)>, String> {
-    let mut file = match open_managed_file(&work.join(side), MANIFEST) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot open transaction marker: {e}")),
-    };
-    let manifest: InstallManifest =
-        parse_toml(&read_limited(&mut file, MAX_METADATA, MANIFEST)?, MANIFEST)?;
-    Ok(Some((manifest.files, manifest.editor_package)))
+/// Whether a committed transaction changed the binary component
+/// set, from the journal's image plan: the companion seal is
+/// present in an image exactly when the companion is a member of
+/// that image's set. Editor registration is an overlay and never
+/// counts as binary membership.
+fn binary_membership_changed(journal: &Journal) -> bool {
+    journal.images.as_ref().is_some_and(|images| {
+        images.before_companion().is_some_and(|before| before != images.after_companion())
+    })
 }
 
-/// Whether a committed transaction changed the component set
-/// between its before and after images.
-fn sets_differ(work: &Path) -> Result<bool, String> {
-    match (marker_set(work, "before")?, marker_set(work, "after")?) {
-        (Some(before), Some(after)) => Ok(before != after),
-        _ => Ok(false),
-    }
+/// Whether a committed transaction left every binary byte-identical
+/// — same version, same core and companion seals — so only the
+/// marker or the editor overlay changed.
+fn binaries_unchanged(journal: &Journal) -> bool {
+    journal.before_version.as_deref() == Some(journal.after_version.as_str())
+        && journal
+            .images
+            .as_ref()
+            .is_some_and(|images| images.same_binaries())
 }
 
 fn remove_index(root: &Path) -> Result<(), String> {

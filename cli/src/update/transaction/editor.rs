@@ -111,6 +111,17 @@ pub(super) fn workspace(registry: &Path, id: &str) -> PathBuf {
     registry.join(format!(".gev-editor-transaction-{id}"))
 }
 
+/// Whether the live registration is the managed editor package for
+/// `version` — the one an update transaction would actually stage
+/// and replace. An absent registration, an alternative package and
+/// an incompatible one all answer false, mirroring the cases where
+/// `EditorPlan::stage` declines on the update path; the updater
+/// uses this to skip downloading an editor payload no managed
+/// editor will consume (Hana's B3).
+pub(in crate::update) fn managed_registered(registry: &Path, target: Target, version: &str) -> bool {
+    validate_editor(&registry.join(EDITOR).join(PACKAGE), target, version).is_ok()
+}
+
 impl EditorPlan {
     pub(super) fn backup_package(
         &self,

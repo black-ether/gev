@@ -7,7 +7,7 @@ mod seal;
 mod tests;
 pub(crate) mod transaction;
 
-use crate::extensions::{checked_metadata, open_managed_file, Staging};
+use crate::extensions::{checked_metadata, open_managed_file, registry_path, Staging};
 use ring::digest::{Context, SHA256};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -333,11 +333,32 @@ impl Prepared {
     }
 }
 
+/// Whether an update would actually replace a managed editor:
+/// the manifest claims the component and the live registration is
+/// the managed package for the installed version. When the user
+/// has removed the registration or registered an alternative, the
+/// transaction stages no editor, so the payload is not downloaded
+/// (Hana's B3). An unreadable registry falls back to the manifest
+/// claim — the transaction itself surfaces registry errors.
+fn editor_will_update(install: &ManagedInstall) -> bool {
+    if !install.manifest.has_editor() {
+        return false;
+    }
+    match registry_path(&install.manifest.config_root, false) {
+        Ok(registry) => transaction::managed_registered(
+            &registry,
+            install.target,
+            &install.manifest.version,
+        ),
+        Err(_) => true,
+    }
+}
+
 fn prepare(install: &ManagedInstall, client: &release::Client) -> Result<Option<Prepared>, String> {
     let channel = install.manifest.channel;
     let target = install.target;
     let companion = install.manifest.has_companion(target);
-    let editor = install.manifest.has_editor();
+    let editor = editor_will_update(install);
     // Creating the empty scratch directory proves the install root is writable
     // even when the sidecar already exists. No bundle files are extracted yet.
     let stage = Staging::new(&install.root, "update")

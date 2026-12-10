@@ -686,6 +686,31 @@ fn set_manifest(home: &Home, target: Target, companion: bool, editor: bool) {
     fs::write(manifest_path, text).unwrap();
 }
 
+/// A live registration the transaction machinery accepts as the
+/// managed editor for `version`: the exact package shape the
+/// installer writes, holding this test binary as the executable.
+fn register_managed_editor(home: &Home, target: Target, version: &str) {
+    let registration = home
+        .root()
+        .join(".config")
+        .join(Channel::Stable.config_name())
+        .join("extensions/gev-editor");
+    let package = registration.join("package");
+    fs::create_dir_all(&package).unwrap();
+    let manifest = format!(
+        "contract = 1\nid = \"gev-editor\"\nversion = \"{version}\"\n\n[executables]\n\
+         {} = \"{}\"\n\n[commands]\nopen = []\nnew = [\"new\"]\n",
+        target.triple, target.editor
+    );
+    fs::write(package.join("extension.toml"), manifest).unwrap();
+    fs::write(
+        package.join(target.editor),
+        fs::read(std::env::current_exe().unwrap()).unwrap(),
+    )
+    .unwrap();
+    fs::write(registration.join(".inherit-environment"), b"inherit\n").unwrap();
+}
+
 #[test]
 fn component_update_downloads_and_applies_only_the_installed_set() {
     let target = Target::native().unwrap();
@@ -694,6 +719,9 @@ fn component_update_downloads_and_applies_only_the_installed_set() {
         let home = Home::new();
         let exe = home.install(target, Channel::Stable, "0.1.0");
         set_manifest(&home, target, companion, editor);
+        if editor {
+            register_managed_editor(&home, target, "0.1.0");
+        }
         let managed = ManagedInstall::open(&exe, home.root(), "0.1.0", target).unwrap();
         let mut server = Server::start(|origin| {
             component_routes(origin, target, "1.0.0", Channel::Stable, &["gev", "rrg", "gev-editor"]).0
@@ -735,6 +763,38 @@ fn component_update_downloads_and_applies_only_the_installed_set() {
         assert_eq!(after.contains("\"gev-editor\""), editor, "{after}");
         assert_eq!(after.contains(target.companion), companion, "{after}");
     }
+}
+
+#[test]
+fn component_update_skips_the_editor_payload_when_none_is_managed() {
+    // Hana's B3: the manifest claims the editor, but no managed
+    // editor is registered (the user removed it, or registered an
+    // alternative), so no managed editor will be updated. The
+    // gev-editor archive is not downloaded, the transaction leaves
+    // the registry alone, and the manifest's declared set is
+    // unchanged.
+    let target = Target::native().unwrap();
+    let home = Home::new();
+    let exe = home.install(target, Channel::Stable, "0.1.0");
+    set_manifest(&home, target, true, true);
+    let managed = ManagedInstall::open(&exe, home.root(), "0.1.0", target).unwrap();
+    let mut server = Server::start(|origin| {
+        component_routes(origin, target, "1.0.0", Channel::Stable, &["gev", "rrg", "gev-editor"]).0
+    });
+    let ready = prepare(&managed, &server.client()).unwrap().unwrap();
+    let bundle = ready.stage.path().join("bundle");
+    assert!(bundle.join("bin").join(target.core).is_file());
+    assert!(bundle.join("bin").join(target.companion).is_file());
+    assert!(!bundle.join(archive::EDITOR_DIR).exists());
+    apply_prepared(&managed, &ready).unwrap();
+    // list + sums + gev-core + rrg: no gev-editor download.
+    let requests = server.finish();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    drop(managed);
+    let config = home.root().join(".config").join(Channel::Stable.config_name());
+    assert!(!config.join("extensions/gev-editor").exists());
+    let after = fs::read_to_string(exe.with_file_name(MANIFEST)).unwrap();
+    assert!(after.contains("\"gev-editor\""), "{after}");
 }
 
 #[test]

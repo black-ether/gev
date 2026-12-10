@@ -111,6 +111,12 @@ pub(super) struct BundleSeal {
 }
 
 impl BundleSeal {
+    /// Whether this seal covers an editor payload — exactly when
+    /// the prepared set included one.
+    pub(super) fn has_editor(&self) -> bool {
+        self.editor.is_some()
+    }
+
     pub(super) fn verify_copies(
         &self,
         binaries: &Path,

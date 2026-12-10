@@ -66,6 +66,27 @@ impl ImagePlan {
         self.before.is_some()
     }
 
+    /// Companion membership of the before image (`None` when the
+    /// transaction has no before image at all).
+    pub(super) fn before_companion(&self) -> Option<bool> {
+        self.before.as_ref().map(|before| before.companion.is_some())
+    }
+
+    /// Companion membership of the after image.
+    pub(super) fn after_companion(&self) -> bool {
+        self.after.companion.is_some()
+    }
+
+    /// Whether the two images hold identical binaries — same core
+    /// seal, same companion seal or absence. The marker may still
+    /// differ (an editor-only change rewrites it), so this is the
+    /// binary-identity test finalization classifies by.
+    pub(super) fn same_binaries(&self) -> bool {
+        self.before.as_ref().is_some_and(|before| {
+            before.core == self.after.core && before.companion == self.after.companion
+        })
+    }
+
     pub(super) fn matches_before(&self, root: &Path, target: Target) -> Result<bool, String> {
         if let Some(before) = &self.before {
             return Ok(&Inventory::read(root, target, before.companion.is_some())? == before);
@@ -511,7 +532,7 @@ mod tests {
         /// A core-only installation: no companion anywhere, no
         /// editor in the manifest set (A9.3b subset fixture).
         fn core_only() -> Self {
-            Self::make_with(None, false, (true, true))
+            Self::make_with(None, false, (true, true), false, None)
         }
 
         /// A production membership change: the before image is the
@@ -519,17 +540,36 @@ mod tests {
         /// A registry exists (production journals require one) but
         /// no editor registration is staged.
         fn membership() -> Self {
-            Self::make_with(Some(None), true, (false, true))
+            Self::make_with(Some(None), true, (false, true), true, None)
+        }
+
+        /// The same membership change with no generation retained
+        /// before it: finalization has nothing to invalidate, and
+        /// must still never retain the membership journal itself.
+        fn membership_no_prior() -> Self {
+            Self::make_with(Some(None), true, (false, true), false, None)
+        }
+
+        /// A production editor-only change: identical versions and
+        /// binary images on both sides; only the editor overlay
+        /// changes (`add` registers the managed editor, otherwise
+        /// the transaction unregisters it). The core rollback
+        /// target — the generation retained before it — must
+        /// survive untouched (Hana's B3).
+        fn editor_only(add: bool) -> Self {
+            Self::make_with(Some(Some(false)), true, (false, false), true, Some(add))
         }
 
         fn make(registration: Option<Option<bool>>, production: bool) -> Self {
-            Self::make_with(registration, production, (false, false))
+            Self::make_with(registration, production, (false, false), production, None)
         }
 
         fn make_with(
             registration: Option<Option<bool>>,
             production: bool,
             subsets: (bool, bool),
+            with_previous: bool,
+            editor_only: Option<bool>,
         ) -> Self {
             let (subset_before, subset_after) = subsets;
             let subset = subset_before;
@@ -549,6 +589,9 @@ mod tests {
                 ("before", "1.0.0", subset_before),
                 ("after", "1.1.0", subset_after),
             ] {
+                // An editor-only change keeps one version and one
+                // set of binary images on both sides.
+                let version = if editor_only.is_some() { "1.0.0" } else { version };
                 let image = work.join(side);
                 fs::create_dir_all(&image).unwrap();
                 fs::write(image.join(target.core), format!("{version} core")).unwrap();
@@ -559,17 +602,20 @@ mod tests {
                 if !side_subset {
                     files.push(target.companion.into());
                 }
+                let editor_package = match editor_only {
+                    Some(true) if side == "before" => String::new(),
+                    Some(false) if side == "after" => String::new(),
+                    Some(_) => "gev-editor".into(),
+                    None if side_subset => String::new(),
+                    None => "gev-editor".into(),
+                };
                 let manifest = InstallManifest {
                     channel: Channel::Stable,
                     version: version.into(),
                     target: target.triple.into(),
                     config_root: config.clone(),
                     files,
-                    editor_package: if side_subset {
-                        String::new()
-                    } else {
-                        "gev-editor".into()
-                    },
+                    editor_package,
                 };
                 fs::write(image.join(MANIFEST), toml::to_string(&manifest).unwrap()).unwrap();
             }
@@ -593,7 +639,30 @@ mod tests {
                 fs::write(config.join("extension-data/gev-editor/keep"), "editor data").unwrap();
                 fs::write(config.join("ai.toml"), "configuration").unwrap();
                 fs::write(config.join("gevcard.toml"), "credentials").unwrap();
-                if let Some(inherit) = registration.flatten() {
+                if let Some(add) = editor_only {
+                    // Stage exactly one side of the editor overlay:
+                    // an addition has only the after registration
+                    // (nothing is live), a removal only the before
+                    // registration (which is also the live one).
+                    let staged = editor::workspace(registry, &id);
+                    let write_registration = |path: PathBuf, text: &str| {
+                        fs::create_dir_all(path.join("package")).unwrap();
+                        fs::write(
+                            path.join("package/extension.toml"),
+                            format!("{text} manifest"),
+                        )
+                        .unwrap();
+                        fs::write(path.join("package").join(target.editor), text).unwrap();
+                        fs::write(path.join(".inherit-environment"), b"inherit\n").unwrap();
+                    };
+                    if add {
+                        write_registration(staged.join("after"), "new editor");
+                    } else {
+                        write_registration(staged.join("before"), "old editor");
+                        write_registration(registry.join("gev-editor"), "old editor");
+                    }
+                    editor = Some(editor::EditorPlan::capture(registry, &id, target).unwrap());
+                } else if let Some(inherit) = registration.flatten() {
                     let staged = editor::workspace(registry, &id);
                     for (path, text) in [
                         (staged.join("before"), "old editor"),
@@ -622,7 +691,11 @@ mod tests {
                 target: target.triple.into(),
                 config_root: config,
                 before_version: Some("1.0.0".into()),
-                after_version: "1.1.0".into(),
+                after_version: if editor_only.is_some() {
+                    "1.0.0".into()
+                } else {
+                    "1.1.0".into()
+                },
                 registry_change: registry.is_some(),
                 production,
                 previous: None,
@@ -635,7 +708,7 @@ mod tests {
                 editor,
             };
             let lock = InstallLock::acquire(&root).unwrap();
-            if production {
+            if production && with_previous {
                 let mut previous = journal.clone();
                 previous.id = "ed".repeat(16);
                 previous.before_version = Some("0.9.0".into());
@@ -790,6 +863,123 @@ mod tests {
                 .join(format!("0.9.0-{}", "ed".repeat(16)))
                 .exists()
         );
+    }
+
+    fn assert_membership_landed(fixture: &Fixture) {
+        assert_eq!(
+            fs::read(fixture.root.join(fixture.target.core)).unwrap(),
+            b"1.1.0 core"
+        );
+        assert!(!fixture.root.join(fixture.target.companion).exists());
+        let marker: InstallManifest = crate::update::parse_toml(
+            &fs::read(fixture.root.join(MANIFEST)).unwrap(),
+            MANIFEST,
+        )
+        .unwrap();
+        assert_eq!(marker.files, [fixture.target.core.to_string()]);
+        // No dangling retained index, no pending journal, and the
+        // membership workspace is fully pruned.
+        assert!(retained::load(&fixture.root).unwrap().is_none());
+        assert!(!fixture.root.join(JOURNAL).exists());
+        assert!(!fixture.work.exists());
+    }
+
+    #[test]
+    fn interrupted_membership_finalization_recovers_at_every_boundary() {
+        // Hana's B1: finalization of a membership change must be
+        // safely re-entrant at every boundary, with and without a
+        // generation retained before it. Classification comes from
+        // the journal, so pruning the workspace cannot lose it.
+        for with_prior in [true, false] {
+            let mut points = vec!["backup-index", "retired-marker", "retired-cleanup"];
+            if with_prior {
+                points.push("backup-pruned");
+            }
+            for point in points {
+                let fixture = if with_prior {
+                    Fixture::membership()
+                } else {
+                    Fixture::membership_no_prior()
+                };
+                fixture.kill_at(point);
+                assert!(
+                    recover_at(&fixture.root, fixture.home.path()).unwrap(),
+                    "recovery after kill at {point} (prior: {with_prior})"
+                );
+                assert!(!recover_at(&fixture.root, fixture.home.path()).unwrap());
+                assert_membership_landed(&fixture);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_membership_recovery_interruptions_still_land() {
+        // Kill the first recovery inside finalization too: the
+        // second recovery must classify the change exactly as the
+        // first did and finish the invalidation.
+        let fixture = Fixture::membership();
+        fixture.kill_at("backup-index");
+        fixture.kill_at("retired-cleanup");
+        assert!(recover_at(&fixture.root, fixture.home.path()).unwrap());
+        assert!(!recover_at(&fixture.root, fixture.home.path()).unwrap());
+        assert_membership_landed(&fixture);
+        assert!(
+            !fixture
+                .root
+                .join("backup")
+                .join(format!("0.9.0-{}", "ed".repeat(16)))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn editor_only_change_preserves_the_core_rollback_target() {
+        // Hana's B3: the editor is an overlay on the binary set.
+        // Adding or removing it — same version, identical binary
+        // images — must leave the retained core generation exactly
+        // where it was, while the registration follows the change.
+        for add in [true, false] {
+            let fixture = Fixture::editor_only(add);
+            assert!(recover_at(&fixture.root, fixture.home.path()).unwrap());
+            assert!(!recover_at(&fixture.root, fixture.home.path()).unwrap());
+            let index = retained::load(&fixture.root)
+                .unwrap()
+                .expect("editor-only change must preserve the retained generation");
+            assert_eq!(index.id, "ed".repeat(16), "add: {add}");
+            assert_eq!(index.after_version, "1.0.0");
+            assert!(
+                fixture
+                    .root
+                    .join("backup")
+                    .join(format!("0.9.0-{}", "ed".repeat(16)))
+                    .is_dir(),
+                "the retained generation's workspace survives (add: {add})"
+            );
+            let registry = fixture.registry.as_ref().unwrap();
+            assert_eq!(
+                registry.join("gev-editor").exists(),
+                add,
+                "registration follows the editor-only change (add: {add})"
+            );
+            if add {
+                assert_eq!(
+                    fs::read(
+                        registry
+                            .join("gev-editor/package")
+                            .join(fixture.target.editor)
+                    )
+                    .unwrap(),
+                    b"new editor"
+                );
+            }
+            let marker: InstallManifest = crate::update::parse_toml(
+                &fs::read(fixture.root.join(MANIFEST)).unwrap(),
+                MANIFEST,
+            )
+            .unwrap();
+            assert_eq!(marker.editor_package.is_empty(), !add);
+            assert!(!fixture.root.join(JOURNAL).exists());
+        }
     }
 
     #[test]
