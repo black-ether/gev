@@ -13,13 +13,28 @@ use std::path::Path;
 /// is never interchangeable.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct FileSeal {
+pub(in crate::update) struct FileSeal {
     bytes: u64,
     sha256: String,
 }
 
 impl FileSeal {
-    fn read(root: &Path, relative: &str, limit: u64) -> io::Result<Self> {
+    pub(in crate::update) fn of_bytes(bytes: &[u8]) -> Self {
+        Self::finish(
+            bytes.len() as u64,
+            ring::digest::digest(&SHA256, bytes).as_ref(),
+        )
+    }
+
+    fn finish(bytes: u64, digest: &[u8]) -> Self {
+        let mut sha256 = String::with_capacity(64);
+        for byte in digest {
+            write!(&mut sha256, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Self { bytes, sha256 }
+    }
+
+    pub(in crate::update) fn read(root: &Path, relative: &str, limit: u64) -> io::Result<Self> {
         let mut input = open_managed_file(root, relative)?.take(limit + 1);
         let mut hash = Context::new(&SHA256);
         let mut bytes = 0;
@@ -38,11 +53,7 @@ impl FileSeal {
             }
             hash.update(&buffer[..count]);
         }
-        let mut sha256 = String::with_capacity(64);
-        for byte in hash.finish().as_ref() {
-            write!(&mut sha256, "{byte:02x}").expect("writing to a String cannot fail");
-        }
-        Ok(Self { bytes, sha256 })
+        Ok(Self::finish(bytes, hash.finish().as_ref()))
     }
 }
 

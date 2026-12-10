@@ -24,6 +24,8 @@ Pushed at `75952eb`.
 
 ## A9.2b.2 — staged file identities and native rename verification
 
+Pushed at `9eee5e4`.
+
 - `cli/src/update/seal.rs` computes a serializable SHA-256 seal
   over the bundle payload and metadata. The preview revalidates it
   and the compatibility metadata immediately before disposing of
@@ -38,24 +40,44 @@ Pushed at `75952eb`.
   `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::seal::tests`
   and `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::tests::release_artifact -- --ignored --exact`.
 
+## A9.2b.3 — binary reconciliation
+
+- `cli/src/update/transaction/images.rs` reconciles the managed
+  executable pair under the install lock from verified before/after
+  snapshots. It recognizes a completed displacement when a live
+  path is missing, publishes the managed marker last, and falls
+  back to the validated prior image when forward staging is invalid.
+- The focused process tests terminate the transaction worker before
+  and after each binary move pair, after marker publication and
+  after terminal journal persistence. They exercise repeated
+  recovery and rollback when the target snapshot is changed after
+  the core was displaced. The preview and installer routes still
+  do not launch live transactions.
+- On Windows and Debian WSL, the six focused transaction tests and
+  independent recovery integration test passed. Windows also passed
+  the mapped-image rename with the durable move flag. The fixture
+  covers terminations in both directions and verifies that a corrupt
+  prior snapshot blocks replacement.
+
 ## Remaining A9.2b work
 
-1. Provision the independent recovery executable before writing an
-   update journal. Implement journal-bound, verified before/after
-   snapshots and a common installer backend under the installation
-   and registry locks. Route both installer scripts through it.
-2. Apply native executable and editor registration replacements.
-   Preserve removed editors and existing environment grants. Drive
-   restart and rollback from validated snapshots, publish the
-   managed marker last, and retain one previous generation. Prove
-   running and externally locked executable behavior on Windows.
-3. Add process-termination fixtures at every live replacement and
-   journal boundary. Verify packaged version transitions on all four
-   platforms, repeated recovery, rollback and concurrency. Record
-   final footprints, dependencies and the complete regression gate.
+1. Provision the independent recovery executable and generate the
+   binary inventories from verified production staging. Add the
+   first-install case and route both installers through a shared
+   backend under the existing installation and registry locks.
+2. Join registry replacement to binary reconciliation before
+   publishing the marker. Preserve deliberately absent editors
+   and existing environment grants. Index one recoverable previous
+   generation, implement explicit rollback and clean up displaced
+   executables after running Windows handles close.
+3. Extend process-termination testing to editor, registry, backup
+   and cleanup boundaries. Verify with actual packaged versions on
+   all four platforms, including registry failures and concurrent
+   installer refreshes. Record final footprints, dependencies and
+   the complete regression gate.
 
 Transaction ordering and recovery rules are in [A9-PLAN.md](A9-PLAN.md).
-A9.2b.1 and A9.2b.2 add no dependencies. The focused
+A9.2b.1 through A9.2b.3 add no dependencies. The focused
 `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction::tests`
 and `cargo test --locked --manifest-path cli/Cargo.toml --test cli_recovery`
 passed on Windows and Debian WSL in A9.2b.1. Intermediate commits

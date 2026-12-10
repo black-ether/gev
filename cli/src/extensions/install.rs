@@ -272,9 +272,15 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-#[cfg(test)]
 pub(crate) fn publish_managed(from: &Path, to: &Path) -> io::Result<()> {
-    platform::publish(from, to)
+    platform::publish(from, to)?;
+    let from_parent = from.parent().expect("managed path has a parent");
+    let to_parent = to.parent().expect("managed path has a parent");
+    sync_managed_directory(to_parent)?;
+    if from_parent != to_parent {
+        sync_managed_directory(from_parent)?;
+    }
+    Ok(())
 }
 
 fn copy_new(source: &platform::Source, package: &Path, relative: &str) -> io::Result<()> {
@@ -493,6 +499,7 @@ mod platform {
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
+        MOVEFILE_WRITE_THROUGH,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
     };
@@ -604,8 +611,8 @@ mod platform {
     pub(super) fn publish(from: &Path, to: &Path) -> io::Result<()> {
         let from = wide(from);
         let to = wide(to);
-        // Zero flags disallow overwriting and the cross-volume copy fallback.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        // Flush the move without enabling overwrite or cross-volume copying.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok(())

@@ -1,5 +1,7 @@
 //! Durable installation intent and recovery lock ordering.
 
+mod images;
+
 use super::{
     managed_config_root, parse_toml, read_limited, version_channel, Channel, Target, MAX_METADATA,
 };
@@ -117,6 +119,8 @@ struct Journal {
     before_version: Option<String>,
     after_version: String,
     registry_change: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    images: Option<images::ImagePlan>,
 }
 
 impl Journal {
@@ -140,6 +144,9 @@ impl Journal {
                 .as_deref()
                 .is_some_and(|version| !allowed_version(version))
             || !allowed_version(&self.after_version)
+            // Image reconciliation currently handles replacement of an
+            // already managed set. First install joins in activation.
+            || (self.images.is_some() && self.before_version.is_none())
         {
             return Err("invalid update journal identity, version, or target".into());
         }
@@ -196,11 +203,6 @@ fn recover_at(root: &Path, home: &Path) -> Result<bool, String> {
     let Some(journal) = install.load()? else {
         return Ok(false);
     };
-    if !matches!(journal.phase, Phase::Prepared | Phase::Restored) {
-        return Err(
-            "this checkpoint can only cancel a prepared update; journal kept for recovery".into(),
-        );
-    }
     let expected = managed_config_root(home, journal.channel)?;
     if journal.config_root.canonicalize().ok().as_ref() != Some(&expected) {
         return Err("update journal configuration root does not match its channel".into());
@@ -221,13 +223,22 @@ fn recover_at(root: &Path, home: &Path) -> Result<bool, String> {
         None
     };
     let mut terminal = journal.clone();
-    if journal.phase == Phase::Prepared {
-        if let Some(registry) = &registry {
-            registry.claim()?;
+    match journal.phase {
+        Phase::Prepared => {
+            if let Some(registry) = &registry {
+                registry.claim()?;
+            }
+            // No live move is permitted until Applying has been persisted.
+            terminal.phase = Phase::Restored;
+            install.save(Some(&journal), &terminal)?;
         }
-        // Prepared is the last state in which no live move is permitted.
-        terminal.phase = Phase::Restored;
-        install.save(Some(&journal), &terminal)?;
+        Phase::Applying | Phase::Restoring
+            if journal.images.is_some() && !journal.registry_change =>
+        {
+            terminal = images::recover_images(&install, &journal, |_| {})?;
+        }
+        Phase::Committed | Phase::Restored => {}
+        _ => return Err("journal kept for recovery; no supported replacement plan".into()),
     }
     if let Some(registry) = &registry {
         registry.release()?;
@@ -260,7 +271,7 @@ pub(crate) fn recover() -> i32 {
     })();
     match result {
         Ok(true) => {
-            println!("Cancelled the prepared update. Installed files were untouched.");
+            println!("Recovered the interrupted update.");
             0
         }
         Ok(false) => {
@@ -299,6 +310,7 @@ mod tests {
             before_version: Some("0.1.0".into()),
             after_version: "0.2.0".into(),
             registry_change: true,
+            images: None,
         };
         assert!(install.require_idle().is_ok());
         let mut invalid = journal.clone();

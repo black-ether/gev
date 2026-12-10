@@ -395,6 +395,22 @@ that the rename is refused while that handle is held, and retries
 after releasing it. This verifies the native primitive before
 wiring it into the live transaction.
 
+**A9.2b.3 — binary reconciliation.** The image engine lives in
+`cli/src/update/transaction/images.rs`. It derives a private workspace
+`.gev-transaction-<id>` beside the installation and accepts only the
+fixed `before` and `after` inventories for the core, companion and
+managed marker. It verifies both snapshots before forwarding,
+compares the active bytes before each move, publishes the marker
+atomically after both executables, and persists `restoring` before
+using the prior snapshot. Sibling retirements derive from the same
+transaction ID and role. A missing active path can be reconciled
+when one of those retirements matches the journal. The focused
+fixtures actually terminate the worker around the binary moves,
+marker publication and terminal state. The updater preview and
+installers still do not activate this engine. Editor transactions,
+the previous-generation index and cleanup of retired images will
+join it in the live-activation checkpoint.
+
 Refactor both installers to invoke the shared transaction code in
 their source `gev` binary. It must hold the same installation lock
 through refresh and take the existing registry lock in the same

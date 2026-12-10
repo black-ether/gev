@@ -73,7 +73,7 @@ fn independent_executable_recovers_a_prepared_journal_without_gev() {
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("interrupted managed update"));
 
     fs::remove_file(normal).unwrap();
-    for expected in ["Cancelled the prepared update", "No interrupted update"] {
+    for expected in ["Recovered the interrupted update", "No interrupted update"] {
         let recovered = Command::new(&recovery)
             .arg("--recover")
             .env("HOME", &home.0)

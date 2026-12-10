@@ -87,7 +87,7 @@ impl Target {
     }
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct InstallManifest {
     channel: Channel,
