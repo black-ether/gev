@@ -448,6 +448,87 @@ exercise rollback, tampering, registry failures, installer and
 updater contention, and Windows handles that prevent a rename.
 Measure the shipped core archives and run the final regression gate.
 
+#### A9.2c — hardening from the A9.4 independent verification
+
+The A9.4 black-box verification of A9.2b (Linux leg) confirmed three
+defects, fixed in this bounded checkpoint before A9.3:
+
+- **D1 — recovery helper integrity.** `gev-recover` is no longer
+  retained forever on a header-only check. Before a transaction
+  publishes its journal, `ensure_recovery` seal-compares the helper
+  against the running core (the transaction engine) and repairs a
+  missing, corrupted, substituted or outdated helper from a staged,
+  seal-verified copy of that exact executable, displacing the old
+  file under a retired name the pending-cleanup retry recognises.
+  Provisioning failure aborts the transaction before intent is
+  published, with the live installation untouched.
+- **D2 — redundant editor retention.** A committed transaction no
+  longer keeps a third editor copy: the directory displaced during
+  registry reconciliation is removed at finalize when it
+  seal-matches the recorded before/after registration. The verified
+  previous-generation backup (`before/`) is preserved as the
+  rollback source; a deletion failure (locked/mapped image on
+  Windows) is deferred to the next transaction's workspace pruning
+  and never invalidates rollback, and a displaced directory matching
+  neither recorded side is left alone.
+- **D3 — abandoned staging.** Private staging was `Drop`-only, so a
+  killed process stranded it permanently. A sweep now runs where
+  the serialising locks are already held (managed-install open,
+  transaction apply, recovery) and removes a directory only when
+  its name matches the exact `.{operation}-{pid}-{nonce}` shape for
+  a known operation of that root, it is a real directory, and the
+  embedded pid is neither the sweeping process nor alive. Journals,
+  workspaces, retained backups, retired images and unknown files
+  are never touched, so repeated interruptions cannot accumulate.
+
+**Recovery compatibility contract (C1).** The helper provisioned
+for a transaction is a byte copy of the executable that creates
+that transaction's journal, and it is replaced only while the
+installation lock is held and no journal is unresolved — a helper
+an interrupted transaction still depends on is never replaced, and
+ordinary startup refuses and names that helper while a journal is
+pending. It follows that a journal is only ever recovered by its
+creator's copy, or not at all. The formats that copy must parse are
+therefore frozen **per journal**, not per installation: journal
+schema 1 and its fields (`deny_unknown_fields` throughout), the
+phase set, the image and editor plan formats, the registry claim
+format, the retained-generation index format, the configuration-root
+derivation for a channel, the backup/workspace/retired-image naming,
+and the install-before-registry lock order. A future format change
+is safe under exactly one migration path, which D1 now provides:
+the new engine first resolves or refuses any pending old-format
+journal (recovery is performed by the retained old helper), and
+only then — idle, under the lock — replaces the helper with itself
+before publishing the first new-format journal. No release may
+write a journal format that the helper it leaves behind cannot
+read, and no release may replace the helper while a journal it
+cannot read is unresolved. The helper is journal recovery only:
+with no journal present it reports that there is nothing to
+recover, and a `gev` deleted outside an interrupted transaction is
+repaired by reinstalling, not by the helper.
+
+**D4 — black-box `--update` verification (retained procedure).**
+Production `run()` keeps its hardcoded HTTPS GitHub endpoint,
+`https_only(true)` and release-origin validation; there is no
+fixture endpoint in production code, and none was added. The
+accepted black-box procedure, as executed by the A9.4 verification,
+is: package genuine bundles with `scripts/release/package.py` and
+`scripts/release/build-transition-fixture.py`; install into an
+isolated sandbox HOME with the bundled installer; drive the
+installed `--update` with a throwaway-worktree build whose only
+changes are the release list/download constants pointed at a local
+loopback server speaking GitHub-release shape (plus
+`https_only(false)` for that build only) — discovery parsing,
+asset-URL validation, checksum, staging, journal and publication
+all remain the shipped code; run the genuine binary against the
+real GitHub endpoint as the negative leg; and run the kill leg by
+terminating the installed binary mid-displacement (journal at
+`applying`, live core missing) and completing it with the retained
+`gev-recover`. The residual is stated plainly: the starting core of
+the endpoint-patched leg is not byte-identical to the accepted
+build, which is unavoidable until a real release exists to test
+against.
+
 The full update behaviour remains explicit and user-invoked:
 
 1. **Eligibility is by explicit marker, never by path guessing.**

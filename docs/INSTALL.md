@@ -162,9 +162,20 @@ If an operation was interrupted, run `./gev-recover --recover`
 from the installation's binary directory (use
 `.\gev-recover.exe --recover` on Windows). That independent
 executable is provisioned before the journal is published and
-works when the normal binary is absent. For development installs,
+works when the normal binary is absent. It is a byte copy of the
+`gev` that started the interrupted operation, and every update,
+refresh and rollback first repairs it — if it is missing, damaged
+or from an older version — to match the `gev` about to run, so the
+helper that survives a failure is always the one that understands
+the operation's records. It is never replaced while an interrupted
+operation is still waiting for it. For development installs,
 the recovery executable is in `gev-dev/libexec` beside `gev`, with
 the launcher in `gev-dev/bin`.
+
+The helper recovers interrupted operations only. If `gev` itself
+was deleted outside an interrupted operation, the helper reports
+that there is nothing to recover — reinstall the bundle to repair
+the installation.
 
 `gev --rollback` restores the previous retained generation without
 network access. Run `gev-dev --rollback` for the dev installation.
