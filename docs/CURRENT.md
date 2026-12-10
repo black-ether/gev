@@ -205,7 +205,17 @@ existing transaction machinery is reused throughout.
   The re-run,
   [run 48527889575](https://github.com/black-ether/gev/actions/runs/48527889575),
   is green, 12/12 jobs. The amended implementation is complete
-  at `e758425`.
+  at `e758425`. The corrective pass's first gate run
+  (48551999025) failed the three Unix test jobs: a test-fixture
+  correction (the registered-editor fixture's executable needs
+  its execute bit for validation on Unix) was present in every
+  local run but had never been staged, so the pushed tree lacked
+  it; Windows, where executability is by extension, passed.
+  The fixture fix is committed at `abbb47a`, and the re-run,
+  [run 48553939527](https://github.com/black-ether/gev/actions/runs/48553939527),
+  is green, 12/12 jobs. The corrective pass is complete at
+  `abbb47a` (code tip `4e97ceb`) and awaits independent
+  acceptance.
 
 ## Still outstanding
 
