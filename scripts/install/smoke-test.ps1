@@ -77,10 +77,18 @@ function Run-Scenario([string]$Order) {
         if ($LASTEXITCODE -ne 0) { throw 'could not register the restricted fixture' }
         & $Install -NoPath -Channel dev -From $From | Out-Null
         Check "$Order`: refresh preserves restricted editor" (-not (Test-Path (Join-Path $DevRegistration '.inherit-environment')))
+        & $DevCommand --rollback
+        Check "$Order`: rollback restores retained images" ($LASTEXITCODE -eq 0)
+        Check "$Order`: rollback preserves restricted editor" (-not (Test-Path (Join-Path $DevRegistration '.inherit-environment')))
         & $DevCommand ext remove gev-editor
         if ($LASTEXITCODE -ne 0) { throw 'could not remove the editor for the absent fixture' }
         & $Install -NoPath -Channel dev -From $From | Out-Null
         Check "$Order`: refresh preserves removed editor" (-not (Test-Path $DevRegistration))
+        & $DevCommand --rollback
+        Check "$Order`: rollback succeeds with the editor removed" ($LASTEXITCODE -eq 0)
+        Check "$Order`: rollback preserves removed editor" (-not (Test-Path $DevRegistration))
+        $Previous = @(Get-ChildItem (Join-Path $DevRoot 'libexec\backup') -Directory)
+        Check "$Order`: only one previous native generation is retained" ($Previous.Count -eq 1 -and (Test-Path (Join-Path $Previous[0].FullName 'before\gev.exe')))
 
         # Failed registration: block the registry path with a file.
         $FailHome = Join-Path $SB 'fail-home'

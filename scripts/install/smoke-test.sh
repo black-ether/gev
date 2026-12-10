@@ -95,9 +95,16 @@ run_scenario() {
     "$DEV_BIN/gev-dev" ext install "$SB/editor-package" >/dev/null
     sh "$INSTALL" --dev --from "$FROM" >/dev/null
     check_not "$ORDER: refresh preserves restricted editor" test -e "$DEV_REGISTRATION/.inherit-environment"
+    check "$ORDER: rollback restores retained images" "$DEV_BIN/gev-dev" --rollback
+    check_not "$ORDER: rollback preserves restricted editor" test -e "$DEV_REGISTRATION/.inherit-environment"
     "$DEV_BIN/gev-dev" ext remove gev-editor >/dev/null
     sh "$INSTALL" --dev --from "$FROM" >/dev/null
     check_not "$ORDER: refresh preserves removed editor" test -e "$DEV_REGISTRATION"
+    check "$ORDER: rollback succeeds with the editor removed" "$DEV_BIN/gev-dev" --rollback
+    check_not "$ORDER: rollback preserves removed editor" test -e "$DEV_REGISTRATION"
+    set -- "$DEV_ROOT"/libexec/backup/*/before/gev
+    check "$ORDER: only one previous native generation is retained" test "$#" -eq 1
+    check "$ORDER: retained core exists" test -f "$1"
 
     # Failed registration: block the registry path with a file.
     SB2="$SB/fail-home"

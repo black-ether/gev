@@ -114,6 +114,25 @@ pub(super) fn workspace(registry: &Path, id: &str) -> PathBuf {
 }
 
 impl EditorPlan {
+    pub(super) fn backup_package(
+        &self,
+        registry: &Path,
+        id: &str,
+        target: Target,
+    ) -> Result<Option<PathBuf>, String> {
+        self.verify(registry, id, target, true)?;
+        Ok(self.before.as_ref().map(|_| workspace(registry, id).join("before/package")))
+    }
+
+    pub(super) fn verify_backup_copy(&self, next: &Self) -> Result<(), String> {
+        if self.before.as_ref().zip(next.after.as_ref()).is_some_and(|(before, after)| {
+            before.manifest == after.manifest && before.executable == after.executable
+        }) {
+            Ok(())
+        } else {
+            Err("replacement editor disagrees with the retained snapshot".into())
+        }
+    }
     pub(super) fn matches_before(&self, registry: &Path, target: Target) -> Result<bool, String> {
         Ok(Registration::read(&registry.join(EDITOR), target)? == self.before)
     }

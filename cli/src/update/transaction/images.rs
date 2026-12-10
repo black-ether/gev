@@ -69,7 +69,7 @@ impl ImagePlan {
         Ok(true)
     }
 
-    fn read_marker(
+    pub(super) fn read_marker(
         &self,
         image: &Path,
         target: Target,
@@ -112,6 +112,16 @@ impl ImagePlan {
         }
         Ok(Some(bytes))
     }
+
+    pub(super) fn verify_backup_copies(&self, after: &Self) -> Result<(), String> {
+        if self.before.as_ref().is_some_and(|before| {
+            before.core == after.after.core && before.companion == after.after.companion
+        }) {
+            Ok(())
+        } else {
+            Err("replacement binaries disagree with the retained snapshot".into())
+        }
+    }
 }
 
 pub(super) fn recover_images(
@@ -128,9 +138,7 @@ pub(super) fn recover_images(
         .as_ref()
         .ok_or("missing journal image plan")?;
     let target = Target::for_installation()?;
-    let work = install
-        .root
-        .join(format!(".gev-transaction-{}", journal.id));
+    let work = super::retained::workspace(&install.root, journal);
     checked_metadata(&work, true).map_err(|e| format!("private transaction workspace: {e}"))?;
     let mut current = journal.clone();
     let result = if current.phase == Phase::Applying {
@@ -514,6 +522,8 @@ mod tests {
                 before_version: Some("1.0.0".into()),
                 after_version: "1.1.0".into(),
                 registry_change: registry.is_some(),
+                production: false,
+                previous: None,
                 images: Some(ImagePlan {
                     before: Some(Inventory::read(&work.join("before"), target).unwrap()),
                     after: Inventory::read(&work.join("after"), target).unwrap(),

@@ -166,6 +166,12 @@ from the installation's binary directory (use
 executable is provisioned before the journal is published and
 works when the normal binary is absent.
 
+`gev --rollback` restores the previous retained generation without
+network access. Run `gev-dev --rollback` for the dev installation.
+The current generation then becomes the available rollback target.
+Rollback preserves the editor's current registration choice and
+environment permission, along with extension data and configuration.
+
 ## Smoke tests
 
 `scripts/install/smoke-test.sh` and `scripts/install/smoke-test.ps1`

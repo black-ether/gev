@@ -91,20 +91,31 @@ Pushed at `16ef50d`.
   transaction tests passed. The smoke scripts take `GEV_FROM` for a
   directory containing the three freshly built executables.
 
+## A9.2b.6 — previous generation and explicit rollback
+
+- `cli/src/update/transaction/retained.rs` atomically indexes one prior
+  generation in `backup/previous.toml` before cleaning the journal.
+  On Windows, startup retries displaced executable cleanup only
+  when the previous transaction left a cleanup marker.
+- `gev --rollback` and `gev-dev --rollback` revalidate the retained
+  inventory and use the same lock order and journal as `--update`.
+  A rollback retains the superseded version for a subsequent rollback.
+- The Windows installer smoke scripts passed rollback with restricted
+  and deliberately removed editors and asserted one retained native
+  generation after repeated refreshes. The nine focused transaction
+  tests passed on Windows. The current Windows fixtures use the same
+  version for refresh and rollback.
+
 ## Remaining A9.2b work
 
-1. Index one recoverable previous generation, implement explicit
-   rollback and clean up displaced executables after Windows handles
-   close. The production transaction entry point is `live::activate`
-   and terminal journal handling is `transaction::recover_locked`.
-2. Extend process-termination testing to backup and cleanup
+1. Extend process-termination testing to backup and cleanup
    boundaries. Verify with actual packaged versions on
    all four platforms, including registry failures and concurrent
    installer refreshes. Record final footprints, dependencies and
    the complete regression gate.
 
 Transaction ordering and recovery rules are in [A9-PLAN.md](A9-PLAN.md).
-A9.2b.1 through A9.2b.5 add no dependencies. The focused
+A9.2b.1 through A9.2b.6 add no dependencies. The focused
 `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction::tests`
 and `cargo test --locked --manifest-path cli/Cargo.toml --test cli_recovery`
 passed on Windows and Debian WSL in A9.2b.1. Intermediate commits

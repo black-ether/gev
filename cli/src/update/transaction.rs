@@ -3,6 +3,7 @@
 mod editor;
 mod images;
 mod live;
+mod retained;
 
 use super::{
     managed_config_root, parse_toml, read_limited, version_channel, Channel, Target, MAX_METADATA,
@@ -24,6 +25,7 @@ const INSTALL_LOCK: &str = ".gev-update.lock";
 
 pub(super) use live::activate;
 pub(crate) use live::install_command;
+pub(super) use live::rollback;
 
 pub(crate) struct InstallLock {
     root: PathBuf,
@@ -124,6 +126,10 @@ struct Journal {
     before_version: Option<String>,
     after_version: String,
     registry_change: bool,
+    #[serde(default)]
+    production: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<retained::Previous>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     images: Option<images::ImagePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +162,8 @@ impl Journal {
                 .as_ref()
                 .is_some_and(|images| images.has_before() != self.before_version.is_some())
             || (self.editor.is_some() && (!self.registry_change || self.images.is_none()))
+            || (self.production && (!self.registry_change || self.images.is_none()))
+            || self.previous.as_ref().is_some_and(|p| !self.production || !p.valid_for(self))
         {
             return Err("invalid update journal identity, version, or target".into());
         }
@@ -197,12 +205,12 @@ fn require_idle(root: &Path) -> Result<(), String> {
     }
 }
 
-/// Ordinary invocations only check for a journal. The network belongs to the
-/// explicit update command, and changing state belongs to explicit recovery.
+/// Ordinary invocations check for a journal and retry pending retirements.
 pub(crate) fn startup() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate gev: {e}"))?;
     if let Some(root) = exe.parent() {
         require_idle(root)?;
+        retained::cleanup_at_startup(root);
     }
     Ok(())
 }
@@ -267,6 +275,7 @@ fn recover_locked(
         Phase::Committed | Phase::Restored => {}
         _ => return Err("journal kept for recovery; no supported replacement plan".into()),
     }
+    retained::finalize(install, &terminal, path)?;
     if let Some(registry) = registry {
         registry.release()?;
     }
@@ -337,6 +346,8 @@ mod tests {
             before_version: Some("0.1.0".into()),
             after_version: "0.2.0".into(),
             registry_change: true,
+            production: false,
+            previous: None,
             images: None,
             editor: None,
         };

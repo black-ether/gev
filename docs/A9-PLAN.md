@@ -431,6 +431,15 @@ The installed `gev-recover` copy can run `--recover` independently
 of the normal executable. Registry snapshots stay on the registry
 filesystem. Extension data and unrelated packages stay in place.
 
+**A9.2b.6 — retained generation.** The journal ID identifies the
+private `backup/<version>-<id>` snapshot. The terminal phase is
+durable before the previous-generation index is published. Rollback
+revalidates the retained image and stages it through the same
+coordinator. It preserves the active editor's registration choice
+and grant. Superseded native images have transaction-owned names,
+and an on-disk marker allows a later invocation to retry cleanup
+after a Windows process releases its image.
+
 **Final verification checkpoint.** Use actual packaged builds of
 two versions with local release fixtures on all four native
 platforms. Terminate the updater at each destructive boundary,

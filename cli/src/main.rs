@@ -162,7 +162,7 @@ USAGE:
     gev ext                    extensions (see gev ext --help)
     gev --help                 this help
     gev --version              print the version
-    gev --update               install a verified release for this channel
+    gev --update | --rollback  install a verified release or restore the previous version
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 ";
@@ -220,13 +220,13 @@ fn run_invocation(
             println!("gev {VERSION}");
             return 0;
         }
-        Some("--update") => {
+        Some(action @ ("--update" | "--rollback")) => {
             if args.len() != 1 {
-                eprintln!("Usage: gev --update");
+                eprintln!("Usage: gev {action}");
                 return 2;
             }
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            return update::run();
+            return update::run(action == "--rollback");
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             {
                 eprintln!("gev: no update packages for this platform");

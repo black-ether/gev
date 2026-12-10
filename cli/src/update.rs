@@ -303,32 +303,40 @@ fn prepare(install: &ManagedInstall, client: &release::Client) -> Result<Option<
     }))
 }
 
-pub(crate) fn run() -> i32 {
+fn apply_prepared(install: &ManagedInstall, ready: &Prepared) -> Result<(), String> {
+    ready.revalidate(install)?;
+    let next = InstallManifest {
+        version: ready.version.to_string(),
+        channel: install.manifest.channel,
+        target: install.manifest.target.clone(),
+        config_root: install.manifest.config_root.clone(),
+        files: install.manifest.files.clone(),
+        editor_package: install.manifest.editor_package.clone(),
+    };
+    transaction::activate(
+        &install._lock,
+        &install.manifest,
+        &next,
+        &ready.stage.path().join("bundle"),
+        &ready.bundle_seal,
+    )
+}
+
+pub(crate) fn run(rollback: bool) -> i32 {
     let result = (|| {
         let exe =
             std::env::current_exe().map_err(|e| format!("cannot locate the running gev: {e}"))?;
         let home = gev_ai::paths::home_dir_with(&|key| std::env::var_os(key))
             .ok_or("cannot resolve the managed installation's home directory")?;
-        let install = ManagedInstall::open(&exe, &home, crate::VERSION, Target::native()?)?;
+        let target = if rollback { Target::for_installation()? } else { Target::native()? };
+        let install = ManagedInstall::open(&exe, &home, crate::VERSION, target)?;
+        if rollback {
+            let previous = transaction::rollback(&install)?;
+            println!("Rolled back gev from {} to {previous}.", install.version);
+            return Ok(());
+        }
         if let Some(ready) = prepare(&install, &release::Client::new())? {
-            ready.revalidate(&install)?;
-            let bundle = ready.stage.path().join("bundle");
-            let next = InstallManifest {
-                version: ready.version.to_string(),
-                channel: install.manifest.channel,
-                target: install.manifest.target.clone(),
-                config_root: install.manifest.config_root.clone(),
-                files: install.manifest.files.clone(),
-                editor_package: install.manifest.editor_package.clone(),
-            };
-            transaction::activate(
-                &install._lock,
-                Some(&install.manifest),
-                &next,
-                &bundle.join("bin"),
-                &bundle.join(archive::EDITOR_DIR),
-                Some(&ready.bundle_seal),
-            )?;
+            apply_prepared(&install, &ready)?;
             println!("Updated gev from {} to {}.", install.version, ready.version);
         } else {
             println!(
@@ -341,7 +349,8 @@ pub(crate) fn run() -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("gev: update: {error}");
+            let operation = if rollback { "rollback" } else { "update" };
+            eprintln!("gev: {operation}: {error}");
             1
         }
     }

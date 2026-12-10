@@ -1,13 +1,13 @@
 //! Activation for the downloaded bundle and the two first-install front ends.
 
-use super::{editor, images, recover_locked, recovery_name, InstallLock, Journal, Phase};
+use super::{editor, images, recover_locked, recovery_name, retained, InstallLock, Journal, Phase};
 use crate::extensions::{
     checked_metadata, copy_managed_file, publish_managed, registry_path, sync_managed_directory,
     update_registry_lock, RegistryClaim, Staging,
 };
 use crate::update::{
     archive, install_manifest, managed_config_root, seal::BundleSeal, version_channel, Channel,
-    InstallManifest, Target, MANIFEST,
+    InstallManifest, ManagedInstall, Target, MANIFEST,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use semver::Version;
@@ -23,11 +23,28 @@ fn home() -> Result<PathBuf, String> {
 
 pub(in crate::update) fn activate(
     lock: &InstallLock,
+    before: &InstallManifest,
+    next: &InstallManifest,
+    bundle: &Path,
+    seal: &BundleSeal,
+) -> Result<(), String> {
+    apply(lock, Some(before), next, Source::Release(bundle, seal))
+}
+
+enum Source<'a> {
+    Local {
+        binaries: &'a Path,
+        editor: &'a Path,
+    },
+    Release(&'a Path, &'a BundleSeal),
+    Backup(&'a Journal),
+}
+
+fn apply(
+    lock: &InstallLock,
     previous: Option<&InstallManifest>,
     next: &InstallManifest,
-    binaries: &Path,
-    editor_package: &Path,
-    seal: Option<&BundleSeal>,
+    source: Source<'_>,
 ) -> Result<(), String> {
     let target = Target::for_installation()?;
     lock.require_idle()?;
@@ -48,6 +65,23 @@ pub(in crate::update) fn activate(
             install_root: lock.root.clone(),
         },
     )?;
+    let retained = retained::load(&lock.root)?;
+    let (binaries, editor_package) = match &source {
+        Source::Local { binaries, editor } => (binaries.to_path_buf(), Some(editor.to_path_buf())),
+        Source::Release(bundle, _) => (bundle.join("bin"), Some(bundle.join(archive::EDITOR_DIR))),
+        Source::Backup(backup) => {
+            let editor = backup
+                .editor
+                .as_ref()
+                .map(|editor| editor.backup_package(&registry, &backup.id, target))
+                .transpose()?
+                .flatten();
+            (
+                retained::workspace(&lock.root, backup).join("before"),
+                editor,
+            )
+        }
+    };
 
     let stage = Staging::new(&lock.root, "prepare-transaction").map_err(|e| e.to_string())?;
     let before = stage.path().join("before");
@@ -62,10 +96,7 @@ pub(in crate::update) fn activate(
         }
     }
     for name in [target.core, target.companion] {
-        if seal.is_some() {
-            copy_managed_file(binaries, &after, name)
-                .map_err(|e| format!("cannot stage replacement {name}: {e}"))?;
-        } else {
+        if matches!(source, Source::Local { .. }) {
             // Cargo hard-links its local build outputs into target/release.
             // The installer reads those explicit inputs into private files.
             let source = binaries.join(name);
@@ -75,6 +106,9 @@ pub(in crate::update) fn activate(
                 .and_then(|_| fs::OpenOptions::new().write(true).open(&destination))
                 .and_then(|file| file.sync_all())
                 .map_err(|e| format!("cannot stage local build {name}: {e}"))?;
+        } else {
+            copy_managed_file(&binaries, &after, name)
+                .map_err(|e| format!("cannot stage replacement {name}: {e}"))?;
         }
         archive::validate_native(&after.join(name))?;
     }
@@ -92,37 +126,38 @@ pub(in crate::update) fn activate(
     }
 
     let editor_stage = Staging::new(&registry, "prepare-editor").map_err(|e| e.to_string())?;
-    let editor = editor::EditorPlan::stage(
-        editor_stage.path(),
-        &registry,
-        editor_package,
-        target,
-        previous.map(|manifest| manifest.version.as_str()),
-        &next.version,
-    )?;
-    if let Some(seal) = seal {
-        let editor_path = editor
-            .is_some()
-            .then(|| editor_stage.path().join("after/package"));
-        seal.verify_copies(&after, editor_path.as_deref(), target)?;
-    }
-    ensure_recovery(lock)?;
-    let workspace = lock.root.join(format!(".gev-transaction-{id}"));
-    stage
-        .publish(&workspace)
-        .map_err(|e| format!("cannot publish transaction workspace: {e}"))?;
-    if editor.is_some() {
-        for path in ["before/package", "before", "after/package", "after"] {
-            let dir = editor_stage.path().join(path);
-            if dir.is_dir() {
-                sync_managed_directory(&dir)
-                    .map_err(|e| format!("cannot sync editor snapshot: {e}"))?;
+    let editor = editor_package
+        .as_deref()
+        .map(|editor_package| {
+            editor::EditorPlan::stage(
+                editor_stage.path(),
+                &registry,
+                editor_package,
+                target,
+                previous.map(|manifest| manifest.version.as_str()),
+                &next.version,
+            )
+        })
+        .transpose()?
+        .flatten();
+    match &source {
+        Source::Release(_, seal) => {
+            let editor_path = editor
+                .is_some()
+                .then(|| editor_stage.path().join("after/package"));
+            seal.verify_copies(&after, editor_path.as_deref(), target)?;
+        }
+        Source::Backup(backup) => {
+            backup
+                .images
+                .as_ref()
+                .ok_or("missing backup image plan")?
+                .verify_backup_copies(&images)?;
+            if let Some((before, after)) = backup.editor.as_ref().zip(editor.as_ref()) {
+                before.verify_backup_copy(after)?;
             }
         }
-        sync_managed_directory(editor_stage.path()).map_err(|e| e.to_string())?;
-        editor_stage
-            .publish(&editor::workspace(&registry, &id))
-            .map_err(|e| format!("cannot publish editor transaction workspace: {e}"))?;
+        Source::Local { .. } => {}
     }
     let journal = Journal {
         schema: 1,
@@ -134,14 +169,65 @@ pub(in crate::update) fn activate(
         before_version: previous.map(|manifest| manifest.version.clone()),
         after_version: next.version.clone(),
         registry_change: true,
+        production: true,
+        previous: retained.as_ref().and_then(retained::reference),
         images: Some(images),
         editor,
     };
+    journal.validate()?;
+    ensure_recovery(lock)?;
+    retained::directory(&lock.root)?;
+    let workspace = retained::workspace(&lock.root, &journal);
+    stage
+        .publish(&workspace)
+        .map_err(|e| format!("cannot publish transaction workspace: {e}"))?;
+    if journal.editor.is_some() {
+        for path in ["before/package", "before", "after/package", "after"] {
+            let dir = editor_stage.path().join(path);
+            if dir.is_dir() {
+                sync_managed_directory(&dir)
+                    .map_err(|e| format!("cannot sync editor snapshot: {e}"))?;
+            }
+        }
+        sync_managed_directory(editor_stage.path()).map_err(|e| e.to_string())?;
+        editor_stage
+            .publish(&editor::workspace(&registry, &journal.id))
+            .map_err(|e| format!("cannot publish editor transaction workspace: {e}"))?;
+    }
     lock.save(None, &journal)?;
     match recover_locked(lock, &journal, Some(&registry_lock))? {
         Phase::Committed => Ok(()),
         _ => Err("installation transaction restored the prior state".into()),
     }
+}
+
+pub(in crate::update) fn rollback(install: &ManagedInstall) -> Result<String, String> {
+    let backup =
+        retained::load(&install.root)?.ok_or("no previous managed installation is retained")?;
+    if backup.channel != install.manifest.channel
+        || backup.after_version != install.manifest.version
+        || backup.config_root.canonicalize().ok()
+            != install.manifest.config_root.canonicalize().ok()
+    {
+        return Err(
+            "previous generation index does not match the installed channel and version".into(),
+        );
+    }
+    let image = retained::workspace(&install.root, &backup).join("before");
+    let marker = backup
+        .images
+        .as_ref()
+        .ok_or("missing backup image plan")?
+        .read_marker(&image, install.target, &backup, true)?
+        .ok_or("previous generation has no managed marker")?;
+    let prior: InstallManifest = crate::update::parse_toml(&marker, MANIFEST)?;
+    apply(
+        &install._lock,
+        Some(&install.manifest),
+        &prior,
+        Source::Backup(&backup),
+    )?;
+    Ok(prior.version)
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -270,13 +356,14 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
             files: vec![target.core.into(), target.companion.into()],
             editor_package: "gev-editor".into(),
         };
-        activate(
+        apply(
             &lock,
             before.as_ref(),
             &after,
-            &source,
-            Path::new(editor_package),
-            None,
+            Source::Local {
+                binaries: &source,
+                editor: Path::new(editor_package),
+            },
         )
     })();
     match result {
