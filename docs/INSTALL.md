@@ -56,7 +56,7 @@ on macOS. Extract into a new directory and run the bundled installer
 from that directory. On Linux/macOS run `sh ./install.sh`. On
 Windows run `.\install.ps1` with PowerShell 5.1 or 7.
 
-The installer takes its channel and target from the bundle's
+The installer takes its channel and target from the package's
 `release.toml`. CI development artifacts and tagged prereleases
 install into the development layout and are invoked as `gev-dev`.
 Stable releases install as `gev`. The bundle installs `gev` and
@@ -64,18 +64,41 @@ Stable releases install as `gev`. The bundle installs `gev` and
 `extensions/gev-editor/`. Re-run the bundled installer to refresh
 that channel. Follow the same PATH directions as for local builds.
 
-The modular archives are `gev-core-<version>-<target>`,
-`gev-editor-<version>-<target>` and `rrg-<version>-<target>`.
-The core and companion are in their respective `bin/` directories.
-Set `GEV_CONFIG_DIR` to your development root before running a
-standalone development core directly. The bundled `gev-dev`
-launcher sets it for you. To register the modular editor with an
-installed core, extract its archive and pass the
-`extensions/gev-editor/` directory to `gev ext install <directory> --inherit-env` (use
-`gev-dev ext install` for the development registry). Match the
-channel, target and coordinated versions in `release.toml` to your
-installation. The complete bundle supplies the managed-installation
-manifest.
+## Component sets
+
+A managed installation has a component set: `gev` is always
+installed; `rrg` and the editor are optional. The bundle installs
+the full set. The modular archives are
+`gev-core-<version>-<target>`, `gev-editor-<version>-<target>`
+and `rrg-<version>-<target>`; the `gev-core` archive carries the
+same installer and installs a managed core-only installation —
+a first-class path, not a partial one. The core and companion
+are in their respective `bin/` directories. Set `GEV_CONFIG_DIR`
+to your development root before running a standalone development
+core directly. The bundled `gev-dev` launcher sets it for you.
+
+Pass `--components core`, `--components core,rrg`,
+`--components core,editor` or `--components core,rrg,editor` to
+the installer (`-Components` in PowerShell) to choose the set
+explicitly. On an existing installation that is a membership
+change: it runs as the same kind of journaled transaction as a
+refresh, the previous generation — old set included — is
+retained, and `gev --rollback` restores it wholesale. Without
+`--components`, a refresh keeps the installed set. An update
+never adds or removes a component.
+
+To add `rrg` or the editor from their modular archives, extract
+the archive and merge its payload (`bin/rrg`, or the
+`extensions/gev-editor/` directory) into an extracted `gev-core`
+or bundle directory, then run that directory's installer with
+the matching `--components` list. The `rrg` and `gev-editor`
+archives carry no installer of their own; their normal consumer
+is `gev --update` (below). Registering the modular editor by
+hand with `gev ext install <directory> --inherit-env` also
+works, but that registers it as your own extension choice,
+outside the managed set: the updater will not refresh it.
+Match the channel, target and coordinated versions in
+`release.toml` to your installation in every case.
 
 ## Build locally
 
@@ -145,16 +168,25 @@ data under `<config root>/extension-data/`.
 
 `gev-install.toml` records the channel, version, target,
 configuration root, the managed files and the editor package.
-The updater uses this manifest to recognize managed installations.
-Continue using Cargo, a package manager or your manual installation
-method for copies installed outside this contract.
+The managed files and the editor package together are the
+installation's component set. The updater uses this manifest to
+recognize managed installations. A file the manifest does not
+list — your own `rrg` beside a core-only install, for example —
+is externally managed: updates, membership changes and rollback
+never modify or delete it. Continue using Cargo, a package
+manager or your manual installation method for copies installed
+outside this contract.
 
 ## Update a managed installation
 
 Run `gev --update` for stable or `gev-dev --update` for development.
 The command checks GitHub for a newer release in the installed
-channel, verifies the native bundle and applies it as one
-journaled transaction. Installer refreshes use the same
+channel, downloads and verifies only the components in the
+installed set (the per-component archives; releases that ship
+only the bundle are applied from the bundle whole), and applies
+the result as one journaled transaction — the set changes
+completely or not at all, and an update never adds or removes a
+component. Installer refreshes use the same
 `.gev-update.lock` and registry lock. Refresh and update preserve
 an absent editor and retain an existing editor's environment grant.
 
@@ -180,13 +212,18 @@ the installation.
 `gev --rollback` restores the previous retained generation without
 network access. Run `gev-dev --rollback` for the dev installation.
 The current generation then becomes the available rollback target.
-Rollback preserves the editor's current registration choice and
-environment permission, along with extension data and configuration.
+A generation is restored wholesale, including its component set:
+rolling back across a membership change brings back the set the
+retained generation had. Within one set, rollback preserves the
+editor's current registration choice and environment permission,
+along with extension data and configuration.
 
 ## Smoke tests
 
 `scripts/install/smoke-test.sh` and `scripts/install/smoke-test.ps1`
 exercise the installers under a sandboxed home: both channel
 installation orders, PATH layout, environment preservation,
-refresh preservation and failed-registration behaviour. They run
+refresh preservation, failed-registration behaviour, and the
+component-set lifecycle (core-only install, membership addition
+and removal, rollback across a membership change). They run
 in CI on all four platforms (the `installer` job).

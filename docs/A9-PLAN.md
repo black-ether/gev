@@ -598,7 +598,8 @@ A9.2c is accepted with the following deferred findings from Hana's
 independent source audit of the checkpoint. They are recorded here
 once, as the release residual list; A9.2c is not reopened for them.
 
-**Must be fixed before any public release:**
+**Must be fixed before any public release:** (all three addressed
+by A9.3b, whose gate carries them — see the A9.3b section)
 
 - Invalid PID range handling in the staging sweep (a recorded pid
   outside the valid process-id range must not be treated as a live
