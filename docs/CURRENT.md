@@ -91,5 +91,10 @@ this checkpoint.
   (`foreign_owner_and_denied_directory_as_nobody` fails
   identically on the unmodified tree because this VM runs tests
   as root, which directory permissions cannot deny; CI's
-  non-root runners are the evidence for that test). The
-  four-platform CI gate covers all packages on the final tree.
+  non-root runners are the evidence for that test).
+- Four-platform gate: the first A9.3 run (48505744382) failed on
+  all twelve jobs for the serde conflict above; the re-run on
+  the aligned tree,
+  [run 48508305443](https://github.com/black-ether/gev/actions/runs/48508305443),
+  is green, 12/12 jobs. A9.3's implementation is complete at
+  `d6c1127`; the checkpoint record and the A9.3b plan follow it.
