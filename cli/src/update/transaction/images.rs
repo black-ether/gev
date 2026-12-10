@@ -722,7 +722,48 @@ mod tests {
                 previous.after_version = "1.0.0".into();
                 previous.editor = None;
                 previous.phase = Phase::Committed;
-                fs::create_dir(retained::workspace(&root, &previous)).unwrap();
+                // A genuine retained generation, not a bare index
+                // entry: real before/after snapshots in its own
+                // workspace and an image plan captured from them.
+                // Its after image is the state the main transaction
+                // starts from — the main journal's before image.
+                let prior_work = retained::workspace(&root, &previous);
+                for side in ["before", "after"] {
+                    fs::create_dir_all(prior_work.join(side)).unwrap();
+                }
+                for name in [target.core, target.companion, MANIFEST] {
+                    let source = work.join("before").join(name);
+                    if source.is_file() {
+                        fs::copy(&source, prior_work.join("after").join(name)).unwrap();
+                    }
+                }
+                fs::write(prior_work.join("before").join(target.core), "0.9.0 core\n")
+                    .unwrap();
+                if prior_work.join("after").join(target.companion).is_file() {
+                    fs::write(
+                        prior_work.join("before").join(target.companion),
+                        "0.9.0 rrg\n",
+                    )
+                    .unwrap();
+                }
+                let after_marker =
+                    fs::read_to_string(prior_work.join("after").join(MANIFEST)).unwrap();
+                let before_marker =
+                    after_marker.replacen("version = \"1.0.0\"", "version = \"0.9.0\"", 1);
+                assert!(
+                    before_marker.contains("version = \"0.9.0\""),
+                    "prior before-marker must declare 0.9.0"
+                );
+                fs::write(prior_work.join("before").join(MANIFEST), &before_marker).unwrap();
+                previous.images = Some(
+                    ImagePlan::capture(
+                        &prior_work,
+                        target,
+                        Some(!subset_before),
+                        !subset_before,
+                    )
+                    .unwrap(),
+                );
                 retained::finalize(&lock, &previous, registry.as_deref(), &|_| {}).unwrap();
                 journal.previous = retained::reference(&previous);
             }
@@ -908,6 +949,35 @@ mod tests {
                 } else {
                     Fixture::membership_no_prior()
                 };
+                // Prerequisite, asserted before the interruption
+                // is triggered: the prior case starts from a
+                // genuine retained generation — an index whose
+                // journal carries an image plan matching real
+                // snapshots in its own workspace — and the
+                // no-prior case starts with no retained state.
+                match retained::load(&fixture.root).unwrap() {
+                    Some(prior) if with_prior => {
+                        assert_eq!(prior.before_version.as_deref(), Some("0.9.0"));
+                        let plan = prior
+                            .images
+                            .as_ref()
+                            .expect("the prior generation carries its image plan");
+                        assert!(plan.before.is_some());
+                        let prior_work = retained::workspace(&fixture.root, &prior);
+                        assert!(
+                            prior_work.join("before").join(fixture.target.core).is_file(),
+                            "the prior generation's before snapshot must exist"
+                        );
+                        assert!(
+                            prior_work
+                                .join("before")
+                                .join(fixture.target.companion)
+                                .is_file()
+                        );
+                    }
+                    None if !with_prior => {}
+                    _ => panic!("unexpected retained state before the kill"),
+                }
                 fixture.kill_at(point);
                 assert!(
                     recover_at(&fixture.root, fixture.home.path()).unwrap(),
@@ -925,6 +995,16 @@ mod tests {
         // second recovery must classify the change exactly as the
         // first did and finish the invalidation.
         let fixture = Fixture::membership();
+        let prior = retained::load(&fixture.root)
+            .unwrap()
+            .expect("the repeated-interruption fixture retains a prior generation");
+        assert!(
+            retained::workspace(&fixture.root, &prior)
+                .join("before")
+                .join(fixture.target.core)
+                .is_file(),
+            "the prior generation's before snapshot must exist before the kill"
+        );
         fixture.kill_at("backup-index");
         fixture.kill_at("retired-cleanup");
         assert!(recover_at(&fixture.root, fixture.home.path()).unwrap());

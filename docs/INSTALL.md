@@ -81,12 +81,18 @@ Pass `--components core`, `--components core,rrg`,
 `--components core,editor` or `--components core,rrg,editor` to
 the installer (`-Components` in PowerShell) to choose the set
 explicitly. On an existing installation that is a membership
-change: it runs as the same kind of journaled transaction as a
-refresh, but it is not rollback-able — a successful membership
-change discards the retained rollback generation, with a notice
-printed at the time, because rollback never undoes a component
-choice. A failed membership change restores the previous state
-and leaves the retained generation valid. Without
+change, and the two kinds behave differently. A change to the
+**binary set** — adding or removing `rrg` — runs as the same
+kind of journaled transaction as a refresh, but it is not
+rollback-able: a successful binary membership change discards
+the retained rollback generation, with a notice printed at the
+time, because rollback never undoes a component choice. A
+failed one restores the previous state and leaves the retained
+generation valid. An **editor-only** change — adding or
+removing only the editor, with the binaries and the version
+unchanged — preserves the retained generation: the previous
+core version remains the rollback target, and the current
+editor registration stands across a later rollback. Without
 `--components`, a refresh keeps the installed set. An update
 never adds or removes a component.
 
@@ -196,13 +202,15 @@ example — the next update, refresh or rollback refuses and
 names the file. Restore the original, or re-run the installer
 with `--take-over` to adopt the replacement as the current
 state. The record exists only while a generation is retained:
-after a first install, and after a membership change has
-discarded the retained generation, there is no record, and a
-replacement made in that window is **not** detected — it
+after a first install, and after a binary membership change
+has discarded the retained generation, there is no record,
+and a replacement made in that window is **not** detected — it
 becomes part of the state the next transaction snapshots.
 Detection resumes once a transaction completes and is
-retained. No other detection is claimed: a file outside the
-declared set is simply not the installation's business.
+retained. (An editor-only change keeps the generation
+retained, so detection continues across one.) No other
+detection is claimed: a file outside the declared set is
+simply not the installation's business.
 
 ## Update a managed installation
 
@@ -241,13 +249,14 @@ the installation.
 `gev --rollback` restores the previous retained generation without
 network access. Run `gev-dev --rollback` for the dev installation.
 The current generation then becomes the available rollback target.
-Rollback works within one component set: a membership change
-discards the retained generation (see Component sets), so there
-is nothing to roll back to across one. Within one set, rollback
-restores the retained binaries and the retained editor version,
-and preserves the editor's current registration choice — a
-registration you removed stays removed — along with its
-environment permission, extension data and configuration.
+Rollback works within one binary component set: a binary
+membership change discards the retained generation (see
+Component sets), so there is nothing to roll back to across
+one. An editor-only change does not discard it. Within one
+set, rollback restores the retained binaries and the retained
+editor version, and preserves the editor's current registration
+choice — a registration you removed stays removed — along with
+its environment permission, extension data and configuration.
 
 ## Smoke tests
 
