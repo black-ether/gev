@@ -592,6 +592,38 @@ archive, run the bundled install step that writes the manifest and
 registers the bundled editor package through the extension
 mechanism. Nothing about the A8j registration contract changes.
 
+#### Release residuals — Hana's A9.4 source audit (recorded 2026-12-10)
+
+A9.2c is accepted with the following deferred findings from Hana's
+independent source audit of the checkpoint. They are recorded here
+once, as the release residual list; A9.2c is not reopened for them.
+
+**Must be fixed before any public release:**
+
+- Invalid PID range handling in the staging sweep (a recorded pid
+  outside the valid process-id range must not be treated as a live
+  or dead process on a guess).
+- Windows process liveness must fail closed: when liveness cannot
+  be determined with certainty, the staging is treated as active
+  and left in place.
+- Documentation overclaims identified by the audit must be
+  corrected to match the implemented behaviour.
+
+**Deferred robustness (not release-blocking):**
+
+- Symlink handling for the recovery helper.
+- A persistent retry for editor cleanup after finalize.
+- A staging sweep for extension operations.
+- Cleanup of pre-journal workspace orphans.
+- The remaining test gaps named by the audit.
+
+**Future compatibility requirement:**
+
+- The retained index and the retained editor plan must remain
+  compatible across schema changes and rollback generations; a
+  format change must ship with the migration path the recovery
+  compatibility contract (A9.2c, C1) prescribes.
+
 ### A9.3 — crates.io (preparation now, publication decision-gated)
 Prepare `rrg` for eventual publication (metadata complete after
 A9.0, `cargo publish --dry-run` clean, clean-registry
