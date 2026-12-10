@@ -48,7 +48,17 @@ impl FileSeal {
     }
 
     pub(in crate::update) fn read_executable(root: &Path, relative: &str) -> io::Result<Self> {
-        let input = open_managed_file(root, relative)?;
+        Self::seal_file(open_managed_file(root, relative)?)
+    }
+
+    /// Seal an executable at an arbitrary path — the running core, whose
+    /// file may be a Cargo hard link into the build cache and so cannot
+    /// pass the managed-file link checks that guard managed directories.
+    pub(in crate::update) fn read_executable_path(path: &Path) -> io::Result<Self> {
+        Self::seal_file(std::fs::File::open(path)?)
+    }
+
+    fn seal_file(input: std::fs::File) -> io::Result<Self> {
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;

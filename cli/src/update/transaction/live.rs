@@ -264,12 +264,7 @@ fn ensure_recovery(lock: &InstallLock, id: &str) -> Result<(), String> {
     let target = lock.root.join(recovery_name());
     let source =
         std::env::current_exe().map_err(|e| format!("cannot locate the recovery image: {e}"))?;
-    let source_dir = source.parent().ok_or("recovery image has no directory")?;
-    let source_name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("recovery image has no usable file name")?;
-    let wanted = FileSeal::read_executable(source_dir, source_name)
+    let wanted = FileSeal::read_executable_path(&source)
         .map_err(|e| format!("cannot verify the recovery image: {e}"))?;
     let existing = match fs::symlink_metadata(&target) {
         Ok(_) => Some(
@@ -467,9 +462,7 @@ mod tests {
         }
 
         fn engine_seal(&self) -> FileSeal {
-            let exe = std::env::current_exe().unwrap();
-            FileSeal::read_executable(exe.parent().unwrap(), exe.file_name().unwrap().to_str().unwrap())
-                .unwrap()
+            FileSeal::read_executable_path(&std::env::current_exe().unwrap()).unwrap()
         }
 
         fn helper_seal(&self) -> FileSeal {
@@ -559,6 +552,22 @@ mod tests {
         assert!(error.contains("pending"), "{error}");
         // The helper the interrupted transaction depends on is untouched.
         assert_eq!(fs::read(fixture.helper()).unwrap(), outdated);
+    }
+
+    #[test]
+    fn engine_seal_reads_a_hard_linked_source_image() {
+        // The installer runs from a Cargo build directory, where the
+        // source gev is hard-linked into the build cache; the managed
+        // opener refuses such files, so the engine seal must not use it.
+        let fixture = Fixture::new();
+        let engine = std::env::current_exe().unwrap();
+        if fs::hard_link(&engine, fixture.root.join("linked-gev")).is_err() {
+            return; // Different filesystems: nothing to prove here.
+        }
+        assert!(FileSeal::read_executable(&fixture.root, "linked-gev").is_err());
+        assert!(FileSeal::read_executable_path(&fixture.root.join("linked-gev"))
+            .unwrap()
+            .same_bytes(&fixture.engine_seal()));
     }
 
     #[test]
