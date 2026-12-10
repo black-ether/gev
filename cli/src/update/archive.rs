@@ -24,22 +24,51 @@ struct Bundle<'a> {
 }
 
 impl<'a> Bundle<'a> {
-    fn new(root: &'a Path, target: Target) -> Self {
-        let required = vec![
+    /// The member schema of one release archive kind (A9.3b): every
+    /// kind carries the release metadata and the license set; the
+    /// payload members are exactly the component's own files.
+    fn new(root: &'a Path, target: Target, kind: &str) -> Self {
+        let mut required = vec![
             ("release.toml".into(), 0o644, MAX_METADATA),
             ("LICENSE-APACHE".into(), 0o644, MAX_NOTICES),
             ("THIRD-PARTY-NOTICES".into(), 0o644, MAX_NOTICES),
             ("RUST-STDLIB-COPYRIGHT.html".into(), 0o644, MAX_NOTICES),
+        ];
+        let editor_members = [
             (format!("{EDITOR_DIR}/extension.toml"), 0o644, MAX_METADATA),
             (
                 format!("{EDITOR_DIR}/{}", target.editor),
                 0o755,
                 MAX_EXECUTABLE,
             ),
-            (format!("bin/{}", target.core), 0o755, MAX_EXECUTABLE),
-            (format!("bin/{}", target.companion), 0o755, MAX_EXECUTABLE),
-            (target.installer.into(), 0o755, MAX_METADATA),
         ];
+        match kind {
+            "bundle" => {
+                required.extend(editor_members);
+                required.push((format!("bin/{}", target.core), 0o755, MAX_EXECUTABLE));
+                required.push((
+                    format!("bin/{}", target.companion),
+                    0o755,
+                    MAX_EXECUTABLE,
+                ));
+                required.push((target.installer.into(), 0o755, MAX_METADATA));
+            }
+            "gev" => {
+                required.push((format!("bin/{}", target.core), 0o755, MAX_EXECUTABLE));
+                required.push((target.installer.into(), 0o755, MAX_METADATA));
+            }
+            "rrg" => {
+                required.push((
+                    format!("bin/{}", target.companion),
+                    0o755,
+                    MAX_EXECUTABLE,
+                ));
+            }
+            "gev-editor" => {
+                required.extend(editor_members);
+            }
+            _ => {}
+        }
         Self {
             root,
             required,
@@ -118,8 +147,8 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-pub(super) fn extract(input: File, root: &Path, target: Target) -> io::Result<()> {
-    let mut bundle = Bundle::new(root, target);
+pub(super) fn extract(input: File, root: &Path, target: Target, kind: &str) -> io::Result<()> {
+    let mut bundle = Bundle::new(root, target, kind);
     extract_members(input, &mut bundle)?;
     bundle.complete()
 }
@@ -240,16 +269,17 @@ struct Compatibility {
     rrg: String,
 }
 
-pub(super) fn validate(
+fn check_metadata(
     root: &Path,
     target: Target,
     channel: Channel,
     version: &Version,
+    kind: &str,
 ) -> Result<(), String> {
     let release: Metadata = read_meta(&root.join("release.toml"), "release.toml")?;
     let version = version.to_string();
     if release.schema != 1
-        || release.kind != "bundle"
+        || release.kind != kind
         || release.version != version
         || release.channel != channel
         || release.target != target.triple
@@ -271,13 +301,61 @@ pub(super) fn validate(
             "release.toml is incompatible with the selected release, channel, or target".into(),
         );
     }
+    Ok(())
+}
 
+pub(super) fn validate(
+    root: &Path,
+    target: Target,
+    channel: Channel,
+    version: &Version,
+) -> Result<(), String> {
+    check_metadata(root, target, channel, version, "bundle")?;
+    let version = version.to_string();
     validate_editor(&root.join(EDITOR_DIR), target, &version)?;
     for path in [
         root.join("bin").join(target.core),
         root.join("bin").join(target.companion),
     ] {
         validate_native(&path)?;
+    }
+    Ok(())
+}
+
+/// Validate one extracted component archive: its own release.toml
+/// (kind included) and its own payload.
+pub(super) fn validate_component(
+    root: &Path,
+    target: Target,
+    channel: Channel,
+    version: &Version,
+    kind: &str,
+) -> Result<(), String> {
+    check_metadata(root, target, channel, version, kind)?;
+    let version = version.to_string();
+    match kind {
+        "gev" => validate_native(&root.join("bin").join(target.core)),
+        "rrg" => validate_native(&root.join("bin").join(target.companion)),
+        "gev-editor" => validate_editor(&root.join(EDITOR_DIR), target, &version),
+        _ => Err(format!("unknown release component {kind}")),
+    }
+}
+
+/// Validate the assembled component layout before it reaches the
+/// transaction: exactly the installed set's payloads, each native.
+pub(super) fn validate_merged(
+    root: &Path,
+    target: Target,
+    version: &Version,
+    companion: bool,
+    editor: bool,
+) -> Result<(), String> {
+    validate_native(&root.join("bin").join(target.core))?;
+    if companion {
+        validate_native(&root.join("bin").join(target.companion))?;
+    }
+    if editor {
+        validate_editor(&root.join(EDITOR_DIR), target, &version.to_string())?;
     }
     Ok(())
 }
@@ -422,7 +500,7 @@ mod tests {
             fs::create_dir(&stage).unwrap();
             let input = scratch.path().join("archive");
             fs::write(&input, fixture(names, mode)).unwrap();
-            let error = extract(File::open(input).unwrap(), &stage, target).unwrap_err();
+            let error = extract(File::open(input).unwrap(), &stage, target, "bundle").unwrap_err();
             assert!(error.to_string().contains(message), "{names:?}: {error}");
             assert!(!scratch.path().join("outside").exists());
         }

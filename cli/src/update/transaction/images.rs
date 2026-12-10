@@ -244,6 +244,12 @@ fn reconcile(
             alternative.and_then(|files| files.companion.as_ref()),
         ),
     ] {
+        // A component in neither image is not this transaction's to
+        // touch: a same-named file in the bin directory is externally
+        // managed and stays exactly as it is.
+        if wanted.is_none() && other.is_none() {
+            continue;
+        }
         replace_image(&install.root, image, journal, name, wanted, other, boundary)?;
     }
     if let Some((editor, registry)) = editor {

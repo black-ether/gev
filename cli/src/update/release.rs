@@ -38,8 +38,17 @@ pub(super) struct Asset {
 
 pub(super) struct Candidate {
     pub version: Version,
-    pub archive: Asset,
+    /// The archives to download, each tagged with its release.toml
+    /// kind. A bundle-only release yields the single `bundle` part;
+    /// a component release yields exactly the parts the installed
+    /// component set needs (A9.3b) — never more.
+    pub parts: Vec<Part>,
     pub sums: Asset,
+}
+
+pub(super) struct Part {
+    pub kind: &'static str,
+    pub asset: Asset,
 }
 
 impl Client {
@@ -76,6 +85,8 @@ impl Client {
         channel: Channel,
         current: &Version,
         target: Target,
+        companion: bool,
+        editor: bool,
     ) -> Result<Option<Candidate>, String> {
         let Some((version, release)) = self.newest(channel)? else {
             return Ok(None);
@@ -83,7 +94,6 @@ impl Client {
         if version <= *current {
             return Ok(None);
         }
-        let archive = target.archive_name(&version);
         let mut names = BTreeSet::new();
         let mut assets = BTreeMap::new();
         for asset in release.assets {
@@ -92,11 +102,39 @@ impl Client {
             }
             assets.insert(asset.name.clone(), asset);
         }
-        let archive = self.asset(&mut assets, &release.tag_name, &archive, MAX_ARCHIVE_BYTES)?;
+        // Component mode when the release ships the per-component
+        // archives: select exactly the installed set's components.
+        // Otherwise the bundle is the release's only form and is
+        // selected whole, as before A9.3b.
+        let core_name = target.component_archive_name("gev", &version);
+        let parts = if assets.contains_key(&core_name) {
+            let mut kinds = vec!["gev"];
+            if companion {
+                kinds.push("rrg");
+            }
+            if editor {
+                kinds.push("gev-editor");
+            }
+            let mut parts = Vec::new();
+            for kind in kinds {
+                let name = target.component_archive_name(kind, &version);
+                let asset =
+                    self.asset(&mut assets, &release.tag_name, &name, MAX_ARCHIVE_BYTES)?;
+                parts.push(Part { kind, asset });
+            }
+            parts
+        } else {
+            let name = target.archive_name(&version);
+            let asset = self.asset(&mut assets, &release.tag_name, &name, MAX_ARCHIVE_BYTES)?;
+            vec![Part {
+                kind: "bundle",
+                asset,
+            }]
+        };
         let sums = self.asset(&mut assets, &release.tag_name, "SHA256SUMS", MAX_SUMS_BYTES)?;
         Ok(Some(Candidate {
             version,
-            archive,
+            parts,
             sums,
         }))
     }

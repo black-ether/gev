@@ -99,9 +99,15 @@ impl FileSeal {
 pub(super) struct BundleSeal {
     release: FileSeal,
     core: FileSeal,
-    companion: FileSeal,
-    editor: FileSeal,
-    editor_manifest: FileSeal,
+    /// Component seals are present exactly when the component is in
+    /// the staged set (A9.3b); a full-set seal serializes exactly as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    companion: Option<FileSeal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editor: Option<FileSeal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editor_manifest: Option<FileSeal>,
 }
 
 impl BundleSeal {
@@ -118,23 +124,36 @@ impl BundleSeal {
             Ok(())
         };
         verify(FileSeal::read_executable(binaries, target.core), target.core, &self.core)?;
-        verify(
-            FileSeal::read_executable(binaries, target.companion),
-            target.companion,
-            &self.companion,
-        )?;
+        // The transaction's after image holds exactly the target set:
+        // a companion staged there must match its seal, and a set
+        // without the companion stages nothing to check.
+        if let Some(companion) = &self.companion {
+            verify(
+                FileSeal::read_executable(binaries, target.companion),
+                target.companion,
+                companion,
+            )?;
+        }
         if let Some(editor) = editor {
-            verify(FileSeal::read_executable(editor, target.editor), target.editor, &self.editor)?;
+            let (Some(sealed), Some(manifest)) = (&self.editor, &self.editor_manifest) else {
+                return Err("editor copy staged without an editor seal".into());
+            };
+            verify(FileSeal::read_executable(editor, target.editor), target.editor, sealed)?;
             verify(
                 FileSeal::read(editor, "extension.toml", MAX_METADATA),
                 "extension.toml",
-                &self.editor_manifest,
+                manifest,
             )?;
         }
         Ok(())
     }
 
-    pub(super) fn read(root: &Path, target: Target) -> Result<Self, String> {
+    pub(super) fn read(
+        root: &Path,
+        target: Target,
+        companion: bool,
+        editor: bool,
+    ) -> Result<Self, String> {
         let file = |name: &str, limit| {
             FileSeal::read(root, name, limit)
                 .map_err(|e| format!("cannot verify staged {name}: {e}"))
@@ -146,17 +165,31 @@ impl BundleSeal {
         Ok(Self {
             release: file("release.toml", MAX_METADATA)?,
             core: executable(&format!("bin/{}", target.core))?,
-            companion: executable(&format!("bin/{}", target.companion))?,
-            editor: executable(&format!("{}/{}", archive::EDITOR_DIR, target.editor))?,
-            editor_manifest: file(
-                &format!("{}/extension.toml", archive::EDITOR_DIR),
-                MAX_METADATA,
-            )?,
+            companion: companion
+                .then(|| executable(&format!("bin/{}", target.companion)))
+                .transpose()?,
+            editor: editor
+                .then(|| executable(&format!("{}/{}", archive::EDITOR_DIR, target.editor)))
+                .transpose()?,
+            editor_manifest: editor
+                .then(|| {
+                    file(
+                        &format!("{}/extension.toml", archive::EDITOR_DIR),
+                        MAX_METADATA,
+                    )
+                })
+                .transpose()?,
         })
     }
 
-    pub(super) fn verify(&self, root: &Path, target: Target) -> Result<(), String> {
-        let actual = Self::read(root, target)?;
+    pub(super) fn verify(
+        &self,
+        root: &Path,
+        target: Target,
+        companion: bool,
+        editor: bool,
+    ) -> Result<(), String> {
+        let actual = Self::read(root, target, companion, editor)?;
         if actual == *self {
             Ok(())
         } else {
@@ -198,13 +231,13 @@ mod tests {
         ] {
             fs::write(path, bytes).unwrap();
         }
-        let seal = BundleSeal::read(root, target).unwrap();
+        let seal = BundleSeal::read(root, target, true, true).unwrap();
         let recorded = toml::to_string(&seal).unwrap();
         let seal: BundleSeal = toml::from_str(&recorded).unwrap();
-        seal.verify(root, target).unwrap();
+        seal.verify(root, target, true, true).unwrap();
         fs::write(root.join("bin").join(target.core), b"Core").unwrap();
         assert!(seal
-            .verify(root, target)
+            .verify(root, target, true, true)
             .unwrap_err()
             .contains("staging changed"));
     }

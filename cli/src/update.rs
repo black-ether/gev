@@ -95,6 +95,13 @@ impl Target {
     fn archive_name(self, version: &Version) -> String {
         format!("gev-{version}-{}.{}", self.triple, self.format)
     }
+
+    /// The per-component archive for a release.toml kind: `gev`
+    /// ships as gev-core-…, the other kinds under their own names.
+    fn component_archive_name(self, kind: &str, version: &Version) -> String {
+        let stem = if kind == "gev" { "gev-core" } else { kind };
+        format!("{stem}-{version}-{}.{}", self.triple, self.format)
+    }
 }
 
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
@@ -240,29 +247,36 @@ fn read_limited(reader: &mut impl Read, limit: u64, label: &str) -> Result<Vec<u
     Ok(bytes)
 }
 
-fn download_archive(
+fn download_sums(
     client: &release::Client,
     candidate: &release::Candidate,
-    stage: &Staging,
-) -> Result<File, String> {
+) -> Result<Vec<u8>, String> {
     let mut sums = client.download(&candidate.sums)?;
     let sums = read_limited(&mut sums, release::MAX_SUMS_BYTES, "SHA256SUMS")?;
     if sums.len() as u64 != candidate.sums.size {
         return Err("SHA256SUMS length disagrees with release metadata".into());
     }
-    let expected = release::expected_digest(&sums, &candidate.archive.name)?;
-    let mut body = client
-        .download(&candidate.archive)?
-        .take(candidate.archive.size + 1);
+    Ok(sums)
+}
+
+fn download_archive(
+    client: &release::Client,
+    sums: &[u8],
+    asset: &release::Asset,
+    stage: &Staging,
+    name: &str,
+) -> Result<File, String> {
+    let expected = release::expected_digest(sums, &asset.name)?;
+    let mut body = client.download(asset)?.take(asset.size + 1);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(stage.path().join("bundle.download"))
+        .open(stage.path().join(name))
         .map_err(|e| format!("cannot create private download: {e}"))?;
     let length = io::copy(&mut body, &mut file)
         .map_err(|e| format!("cannot download release archive: {e}"))?;
-    if length != candidate.archive.size {
+    if length != asset.size {
         return Err("archive length disagrees with release metadata".into());
     }
     file.rewind()
@@ -290,43 +304,136 @@ struct Prepared {
     version: Version,
     stage: Staging,
     bundle_seal: seal::BundleSeal,
+    companion: bool,
+    editor: bool,
+    bundle_mode: bool,
 }
 
 impl Prepared {
     fn revalidate(&self, install: &ManagedInstall) -> Result<(), String> {
         let bundle = self.stage.path().join("bundle");
-        self.bundle_seal.verify(&bundle, install.target)?;
-        archive::validate(
-            &bundle,
-            install.target,
-            install.manifest.channel,
-            &self.version,
-        )
+        self.bundle_seal
+            .verify(&bundle, install.target, self.companion, self.editor)?;
+        if self.bundle_mode {
+            archive::validate(
+                &bundle,
+                install.target,
+                install.manifest.channel,
+                &self.version,
+            )
+        } else {
+            archive::validate_merged(
+                &bundle,
+                install.target,
+                &self.version,
+                self.companion,
+                self.editor,
+            )
+        }
     }
 }
 
 fn prepare(install: &ManagedInstall, client: &release::Client) -> Result<Option<Prepared>, String> {
     let channel = install.manifest.channel;
     let target = install.target;
+    let companion = install.manifest.has_companion(target);
+    let editor = install.manifest.has_editor();
     // Creating the empty scratch directory proves the install root is writable
     // even when the sidecar already exists. No bundle files are extracted yet.
     let stage = Staging::new(&install.root, "update")
         .map_err(|e| format!("cannot create private update staging: {e}"))?;
-    let Some(candidate) = client.select(channel, &install.version, target)? else {
+    let Some(candidate) = client.select(channel, &install.version, target, companion, editor)?
+    else {
         return Ok(None);
     };
-    let verified = download_archive(client, &candidate, &stage)?;
+    let sums = download_sums(client, &candidate)?;
     let bundle = stage.path().join("bundle");
     fs::create_dir(&bundle).map_err(|e| format!("cannot create bundle staging: {e}"))?;
-    archive::extract(verified, &bundle, target)
-        .map_err(|e| format!("cannot stage release archive: {e}"))?;
-    archive::validate(&bundle, target, channel, &candidate.version)?;
-    let bundle_seal = seal::BundleSeal::read(&bundle, target)?;
+    let bundle_mode = candidate.parts.len() == 1 && candidate.parts[0].kind == "bundle";
+    if bundle_mode {
+        let part = &candidate.parts[0];
+        let verified = download_archive(client, &sums, &part.asset, &stage, "bundle.download")?;
+        archive::extract(verified, &bundle, target, "bundle")
+            .map_err(|e| format!("cannot stage release archive: {e}"))?;
+        archive::validate(&bundle, target, channel, &candidate.version)?;
+    } else {
+        // Extract and validate each selected component on its own,
+        // then assemble the bundle layout the transaction machinery
+        // consumes. Only the installed set's components are present.
+        let mut core_release: Option<PathBuf> = None;
+        for part in &candidate.parts {
+            let verified = download_archive(
+                client,
+                &sums,
+                &part.asset,
+                &stage,
+                &format!("{}.download", part.kind),
+            )?;
+            let dir = stage.path().join(format!("pkg-{}", part.kind));
+            fs::create_dir(&dir).map_err(|e| format!("cannot create component staging: {e}"))?;
+            archive::extract(verified, &dir, target, part.kind)
+                .map_err(|e| format!("cannot stage release archive: {e}"))?;
+            archive::validate_component(&dir, target, channel, &candidate.version, part.kind)?;
+            assemble_component(&dir, &bundle, part.kind, target)?;
+            if part.kind == "gev" {
+                core_release = Some(dir.join("release.toml"));
+            }
+        }
+        let core_release = core_release.ok_or("release has no gev component")?;
+        fs::copy(&core_release, bundle.join("release.toml"))
+            .map_err(|e| format!("cannot assemble release metadata: {e}"))?;
+        archive::validate_merged(&bundle, target, &candidate.version, companion, editor)?;
+    }
+    let bundle_seal = seal::BundleSeal::read(&bundle, target, companion, editor)?;
     Ok(Some(Prepared {
         version: candidate.version,
         stage,
         bundle_seal,
+        companion,
+        editor,
+        bundle_mode,
     }))
+}
+
+/// Copy one validated component's payload into the assembled bundle
+/// layout: binaries under `bin/`, the editor package under
+/// `extensions/gev-editor/`. Metadata and licenses stay in the
+/// component directory; the transaction consumes only the payload.
+fn assemble_component(
+    dir: &Path,
+    bundle: &Path,
+    kind: &str,
+    target: Target,
+) -> Result<(), String> {
+    let copy = |from: PathBuf, to: PathBuf| -> Result<(), String> {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot assemble component payload: {e}"))?;
+        }
+        fs::copy(&from, &to).map_err(|e| format!("cannot assemble component payload: {e}"))?;
+        Ok(())
+    };
+    match kind {
+        "gev" => copy(
+            dir.join("bin").join(target.core),
+            bundle.join("bin").join(target.core),
+        ),
+        "rrg" => copy(
+            dir.join("bin").join(target.companion),
+            bundle.join("bin").join(target.companion),
+        ),
+        "gev-editor" => {
+            copy(
+                dir.join(archive::EDITOR_DIR).join("extension.toml"),
+                bundle.join(archive::EDITOR_DIR).join("extension.toml"),
+            )?;
+            copy(
+                dir.join(archive::EDITOR_DIR).join(target.editor),
+                bundle.join(archive::EDITOR_DIR).join(target.editor),
+            )
+        }
+        _ => Err(format!("unknown release component {kind}")),
+    }
 }
 
 fn apply_prepared(install: &ManagedInstall, ready: &Prepared) -> Result<(), String> {
