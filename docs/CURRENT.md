@@ -2,8 +2,10 @@
 
 **Branch** · `main`. A9.3b (modular managed installation and
 distribution) is implemented, amended per Hana's accepted
-design review (see the amendment in `docs/A9-PLAN.md`), and
-stops here for Jojo's independent acceptance. **Nothing has
+design review, and corrected in one bounded pass after Hana's
+final acceptance audit withheld acceptance of the amended
+implementation (see the corrective pass in `docs/A9-PLAN.md`).
+It stops here for independent acceptance. **Nothing has
 been published and no release created.** A9.3 (crates.io
 preparation) is complete and its gate is green; its family
 publication decisions remain Jojo's, untaken (see
@@ -49,15 +51,28 @@ existing transaction machinery is reused throughout.
   they are. Rollback stages the retained editor *version*
   through the ordinary path only — editor membership is the
   user's current registration state and is never restored from
-  a retained generation.
+  a retained generation. An editor-only change (same version,
+  identical binaries, only the registration or the marker's
+  editor package changes) preserves the retained core
+  generation rather than displacing it, the installer refuses
+  to claim managed membership over an existing non-managed
+  registration, and the updater downloads the editor payload
+  only when a managed editor is registered to update
+  (corrective pass).
 - **Membership changes are installer operations**
   (`--components` / `-Components`), taken through the same
   journaled transaction under the install lock. Per the design
   review amendment, a successful membership change is never
   retained and invalidates the generation retained before it:
   finalization removes the retained index before pruning any
-  workspace (interruption-safe, idempotent on re-runs) and
-  prints an explicit notice. A failed membership change leaves
+  workspace and prints an explicit notice. Membership is
+  classified from the journal's own image plan (companion seal
+  presence), which is what makes finalization idempotent at
+  every boundary — the amended build classified from marker
+  manifests inside the pruned workspace and was not idempotent;
+  the corrective pass fixed that and covers it with kill-point
+  fixtures (with and without a prior retained generation,
+  repeated recovery interruptions included). A failed membership change leaves
   the prior generation valid, an interrupted one recovers
   through the journal, and rollback refuses a retained
   generation whose set differs from the installed set. The
@@ -71,10 +86,16 @@ existing transaction machinery is reused throughout.
   own set's files. A managed binary's identity between
   transactions is the retained record (the retained journal's
   after image): a transaction refuses, naming the file, when a
-  live managed binary differs from it. Explicit takeover
-  (installer `--take-over` / `-TakeOver`) moves an unmanaged
-  `rrg` aside to `<name>.unmanaged` — never deletes it — and
-  adopts a replaced managed binary.
+  live managed binary differs from it; the one tolerated
+  divergence is the marker's editor package after an editor-only
+  change, reconstructed from the record itself. Adding a
+  component over an unmanaged file is refused, naming its path
+  — the installer never moves a file it does not own (the
+  amendment's move-aside flow was removed by the corrective
+  pass). `--take-over` / `-TakeOver` only adopts a replaced
+  managed binary. Detection exists only while a generation is
+  retained; `docs/INSTALL.md` states the no-record window
+  plainly.
 - **Updater selects by set.** When a release ships the
   per-component archives, `gev --update` downloads and validates
   exactly the installed set's parts (gev-core always; rrg and
@@ -111,7 +132,7 @@ existing transaction machinery is reused throughout.
 
 ## Local verification (Linux, this machine)
 
-- gev-cli: **211 passed** (bin 135 passed / 2 ignored,
+- gev-cli: **215 passed** (bin 139 passed / 2 ignored,
   integration 76 passed). Coverage: all four sets open as
   managed installs; per-set component updates download exactly
   the set's archives and land exactly its payloads;
@@ -122,16 +143,40 @@ existing transaction machinery is reused throughout.
   fixture lands the new set and leaves no retained index or
   workspace, the retained record names a replaced managed
   binary and makes no claim across sets, and a mirrored A9.2c
-  open predicate refuses every subset manifest.
-- Installer smoke tests (shell, local): **79 checks pass**,
+  open predicate refuses every subset manifest. The corrective
+  pass adds: membership-finalization kill points (backup-index,
+  backup-pruned, retired-marker, retired-cleanup) with and
+  without a prior retained generation plus repeated recovery
+  interruptions; editor-only fixtures proving the retained core
+  generation, its index and its workspace survive an editor
+  addition and an editor removal; and a component-update test
+  proving the editor payload is not downloaded when no managed
+  editor is registered.
+- Installer smoke tests (shell, local): **91 checks pass**,
   including the amended component lifecycle — core-only
   install, set-preserving refresh, same-set rollback, membership
   addition and removal with retained-generation invalidation
   (notice asserted), rollback unavailable across a set change —
-  and the takeover flow (unmanaged `rrg` refused, then moved
-  aside under `--take-over`; replaced managed binary refused,
-  then adopted). PowerShell mirrors are parse-checked locally
-  and run natively in CI.
+  the corrected ownership flow (an unmanaged `rrg` is refused
+  with and without `--take-over` and is never moved; after the
+  user moves it, the addition proceeds; a replaced managed
+  binary is refused, then adopted under `--take-over`), and
+  the editor-only lifecycle (addition and removal preserve the
+  retained generation and its index; rollback succeeds after
+  each and preserves the current registration decision).
+  PowerShell mirrors are parse-checked locally and run
+  natively in CI.
+- Compatibility by execution (corrective pass B4, Linux):
+  **23 checks pass** against real A9.2c binaries built from
+  `b054fa0` — old-engine full-set install/refresh/rollback;
+  forward migration to the corrected engine with rollback to
+  the A9.2c binary byte-for-byte; the A9.2c engine rolling back
+  a full-set generation the corrected engine wrote; a genuine
+  mid-transaction SIGKILL recovered by the A9.2c `gev-recover`;
+  and the A9.2c engine refusing a core-only subset installation
+  without modifying it (the recorded downgrade boundary:
+  older-engine operation is supported on full-set installations
+  only).
 - Release packaging: `package.py` + `verify.py` pass on the
   native target (4 archives verified) on the amended tree; a
   core-only install from the packaged gev-core archive was

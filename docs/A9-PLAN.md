@@ -820,6 +820,9 @@ design above; everything else in the design stands.
    unmanaged file is moved aside to `<name>.unmanaged`, never
    deleted, and a replaced managed binary is adopted only under
    the same flag. No detection is claimed beyond this mechanism.
+   (Superseded in part by the corrective pass below: automatic
+   displacement of an unmanaged file is removed — refusal only —
+   and `--take-over` covers managed replacement adoption only.)
 4. *Compatibility.* Component membership is derived from the
    existing persisted fields only (manifest `files` /
    `editor_package`; the journal's image seals) — no new
@@ -853,6 +856,66 @@ membership add and remove, and the compatibility fixtures of
 at the four-platform gate (test, lifecycle and installer jobs
 extended to the subsets; the full-set path must stay
 behaviour-identical) for independent acceptance.
+
+**Corrective pass — Hana's final acceptance audit (2026-12-10).**
+Acceptance of the amended implementation (`e758425`) was
+withheld; the audit's findings are accepted and corrected in
+one bounded pass. Where this record differs from the amendment
+above, this record governs.
+
+- *B1 — recovery idempotence.* The amendment's claim that
+  finalization was idempotent did not hold: membership was
+  classified from marker manifests inside the workspace being
+  pruned, so an interruption after index removal made recovery
+  fail outright ("previous generation index changed outside the
+  transaction"), and an interruption after workspace pruning
+  misclassified the change and could leave a dangling retained
+  index. Classification now comes from the journal's image plan
+  (companion seal presence — durable across every interruption),
+  index invalidation is re-entrant, and the invalidation notice
+  is derived from the journal's previous-generation reference
+  so recovery preserves it. Kill-point fixtures cover membership
+  changes with and without a prior retained generation,
+  including repeated recovery interruptions.
+- *B2 — takeover simplified.* The amendment's move-aside flow
+  displaced an unmanaged `rrg` *before* transaction intent was
+  published; a failed or killed install stranded it as
+  `<name>.unmanaged` outside any journal. Automatic displacement
+  is removed: adding a component over an unmanaged file is
+  refused, naming its path, and the file is left untouched —
+  moving it is the user's explicit act. Amendment point 3's
+  move-aside sentence is superseded. `--take-over` retains one
+  narrow meaning: adopting a replaced *managed* binary against
+  the retained record.
+- *B3 — editor overlay.* Binary membership comparison excludes
+  editor registration (the B1 classification above). An
+  editor-only change (same version, identical binary seals, and
+  a change confined to the marker's editor package or the
+  registration) preserves the retained core generation instead
+  of displacing it; a transaction that changes nothing at all
+  is an ordinary refresh and retains normally. Rollback refuses
+  on binary membership only and preserves the current editor
+  claim when the overlay diverged. The retained-record check
+  tolerates exactly an editor-package-only marker divergence,
+  reconstructed from the record journal's own fields; every
+  other divergence still refuses by name. The installer refuses
+  to claim managed editor membership over an existing
+  non-managed registration, and the updater no longer downloads
+  the editor payload when no managed editor is registered.
+  Deferred editor workspace cleanup remains a known
+  non-blocking limitation.
+- *B4 — compatibility by execution.* Verified with real A9.2c
+  binaries built from `b054fa0` on Linux (23 checks): the old
+  engine installs, refreshes and rolls back the full set; the
+  corrected engine migrates that installation forward and rolls
+  back to the A9.2c binary byte-for-byte; the A9.2c engine then
+  rolls back a full-set generation the corrected engine wrote;
+  a genuine mid-transaction SIGKILL is recovered by the A9.2c
+  `gev-recover`. **Downgrade boundary:** older-engine operation
+  is supported on full-set installations only; the A9.2c engine
+  refuses a subset installation (naming `gev-install.toml`) and
+  modifies nothing — there is no supported downgrade path for
+  subset installations.
 
 ### A9.4 — Clean-machine verification
 Repeat the A8j lifecycle pattern on clean machines (CI runners with

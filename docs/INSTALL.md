@@ -91,11 +91,13 @@ and leaves the retained generation valid. Without
 never adds or removes a component.
 
 Adding a component over a file the managed installation does
-not own requires explicit takeover: pass `--take-over`
-(`-TakeOver` in PowerShell) and the unmanaged file is moved
-aside to `<name>.unmanaged` — never deleted — before the
-managed component is installed. Without the flag the installer
-refuses and leaves the file exactly as it is.
+not own is refused, with or without `--take-over`: the
+installer names the file's path and leaves it exactly as it
+is — it never moves, renames or deletes a file it does not
+own. Move the file away yourself, then re-run the installer.
+`--take-over` (`-TakeOver` in PowerShell) has one narrow
+meaning, covered below: adopting a managed binary that was
+replaced outside the installer.
 
 To add `rrg` or the editor from their modular archives, extract
 the archive and merge its payload (`bin/rrg`, or the
@@ -193,7 +195,13 @@ is replaced outside the installer — copied over by hand, for
 example — the next update, refresh or rollback refuses and
 names the file. Restore the original, or re-run the installer
 with `--take-over` to adopt the replacement as the current
-state. No other detection is claimed: a file outside the
+state. The record exists only while a generation is retained:
+after a first install, and after a membership change has
+discarded the retained generation, there is no record, and a
+replacement made in that window is **not** detected — it
+becomes part of the state the next transaction snapshots.
+Detection resumes once a transaction completes and is
+retained. No other detection is claimed: a file outside the
 declared set is simply not the installation's business.
 
 ## Update a managed installation
@@ -249,5 +257,8 @@ installation orders, PATH layout, environment preservation,
 refresh preservation, failed-registration behaviour, the
 component-set lifecycle (core-only install, same-set rollback,
 membership addition and removal with retained-generation
-invalidation), and the takeover flow for unmanaged and replaced
-files. They run in CI on all four platforms (the `installer` job).
+invalidation), the ownership flows (an unmanaged companion is
+refused outright and never moved; a replaced managed binary is
+adopted only under `--take-over`), and the editor-only
+lifecycle (registration changes that preserve the core rollback
+target). They run in CI on all four platforms (the `installer` job).
