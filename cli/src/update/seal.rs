@@ -21,6 +21,13 @@ pub(in crate::update) struct FileSeal {
 }
 
 impl FileSeal {
+    /// Byte identity, ignoring the platform permission bits a copy may
+    /// legitimately carry. Two files with the same length and digest are
+    /// the same image; any other pairing is a different image.
+    pub(in crate::update) fn same_bytes(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.sha256 == other.sha256
+    }
+
     pub(in crate::update) fn of_bytes(bytes: &[u8]) -> Self {
         Self::finish(
             bytes.len() as u64,

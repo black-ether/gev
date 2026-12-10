@@ -139,8 +139,7 @@ pub(super) fn finalize(
             }
         }
     }
-    create_new_file(&root.join(CLEANUP), b"retired images\n")
-        .map_err(|e| format!("cannot record retired image cleanup: {e}"))?;
+    note_pending_cleanup(root)?;
     boundary("retired-marker");
     clean_retired(root, Target::for_installation()?)?;
     boundary("retired-cleanup");
@@ -159,7 +158,17 @@ fn remove_workspace(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Record that displaced images await deletion, so a later invocation
+/// retries after a Windows process releases its mapped image. An existing
+/// marker is the same fact, not an error.
+pub(super) fn note_pending_cleanup(root: &Path) -> Result<(), String> {
+    create_new_file(&root.join(CLEANUP), b"retired images\n")
+        .map(|_| ())
+        .map_err(|e| format!("cannot record retired image cleanup: {e}"))
+}
+
 fn clean_retired(root: &Path, target: Target) -> Result<(), String> {
+    let recovery = super::recovery_name();
     let mut pending = false;
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -172,8 +181,9 @@ fn clean_retired(root: &Path, target: Target) -> Result<(), String> {
                 id.len() == 32
                     && id.bytes().all(|byte| byte.is_ascii_hexdigit())
                     && ["apply-", "restore-"].into_iter().any(|direction| {
-                        role.strip_prefix(direction)
-                            .is_some_and(|name| name == target.core || name == target.companion)
+                        role.strip_prefix(direction).is_some_and(|name| {
+                            name == target.core || name == target.companion || name == recovery
+                        })
                     })
             });
         if valid {

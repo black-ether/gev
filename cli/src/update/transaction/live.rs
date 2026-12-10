@@ -6,8 +6,9 @@ use crate::extensions::{
     update_registry_lock, RegistryClaim, Staging,
 };
 use crate::update::{
-    archive, install_manifest, managed_config_root, seal::BundleSeal, version_channel, Channel,
-    InstallManifest, ManagedInstall, Target, MANIFEST,
+    archive, install_manifest, managed_config_root,
+    seal::{BundleSeal, FileSeal},
+    version_channel, Channel, InstallManifest, ManagedInstall, Target, MANIFEST,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use semver::Version;
@@ -161,7 +162,7 @@ fn apply(
     }
     let journal = Journal {
         schema: 1,
-        id,
+        id: id.clone(),
         phase: Phase::Prepared,
         channel: next.channel,
         target: next.target.clone(),
@@ -175,7 +176,7 @@ fn apply(
         editor,
     };
     journal.validate()?;
-    ensure_recovery(lock)?;
+    ensure_recovery(lock, &id)?;
     retained::directory(&lock.root)?;
     let workspace = retained::workspace(&lock.root, &journal);
     stage
@@ -242,29 +243,84 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot sync transaction file: {e}"))
 }
 
-fn ensure_recovery(lock: &InstallLock) -> Result<(), String> {
+/// The recovery helper is a byte copy of the one executable that may
+/// create a journal: the core running this transaction. Before any
+/// transaction intent is published, a missing, corrupted, substituted or
+/// outdated helper is repaired to that exact image, so the helper that
+/// survives a mid-swap failure is always the engine that wrote the
+/// journal it must recover (the A9.2c compatibility contract in
+/// docs/A9-PLAN.md). The install lock is held and no journal may be
+/// unresolved: a helper an interrupted transaction still depends on is
+/// never replaced. Any failure aborts the transaction before intent is
+/// published, with the live installation untouched.
+fn ensure_recovery(lock: &InstallLock, id: &str) -> Result<(), String> {
+    lock.require_idle()?;
     let target = lock.root.join(recovery_name());
-    match fs::symlink_metadata(&target) {
-        Ok(_) => {
-            checked_metadata(&target, false).map_err(|e| format!("invalid recovery entry: {e}"))?;
-            return archive::validate_native(&target);
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot inspect recovery entry: {e}")),
-    }
     let source =
         std::env::current_exe().map_err(|e| format!("cannot locate the recovery image: {e}"))?;
+    let source_dir = source.parent().ok_or("recovery image has no directory")?;
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("recovery image has no usable file name")?;
+    let wanted = FileSeal::read_executable(source_dir, source_name)
+        .map_err(|e| format!("cannot verify the recovery image: {e}"))?;
+    let existing = match fs::symlink_metadata(&target) {
+        Ok(_) => Some(
+            checked_metadata(&target, false)
+                .map_err(|e| format!("invalid recovery entry: {e}"))?,
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect recovery entry: {e}")),
+    };
+    if existing.is_some() {
+        if let Ok(seal) =
+            FileSeal::read_executable(&lock.root, recovery_name())
+        {
+            if seal.same_bytes(&wanted) && archive::validate_native(&target).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    // Stage and verify the replacement before displacing anything.
     let stage = Staging::new(&lock.root, "prepare-recovery").map_err(|e| e.to_string())?;
     let copy = stage.path().join(recovery_name());
-    fs::copy(source, &copy).map_err(|e| format!("cannot copy recovery image: {e}"))?;
+    fs::copy(&source, &copy).map_err(|e| format!("cannot copy recovery image: {e}"))?;
     archive::validate_native(&copy)?;
+    let staged = FileSeal::read_executable(stage.path(), recovery_name())
+        .map_err(|e| format!("cannot verify the staged recovery image: {e}"))?;
+    if !staged.same_bytes(&wanted) {
+        return Err("staged recovery image does not match the transaction engine".into());
+    }
     // sync_all is opened read/write for Windows FlushFileBuffers.
     fs::OpenOptions::new()
         .write(true)
         .open(&copy)
         .and_then(|file| file.sync_all())
         .map_err(|e| format!("cannot flush recovery image: {e}"))?;
-    publish_managed(&copy, &target).map_err(|e| format!("cannot publish independent recovery: {e}"))
+    if existing.is_none() {
+        return publish_managed(&copy, &target)
+            .map_err(|e| format!("cannot publish independent recovery: {e}"));
+    }
+    // Displace the unusable helper under a transaction-owned retired name,
+    // publish the verified copy, then delete the displaced file. A locked
+    // displaced file (Windows) is left for the pending-cleanup retry; it is
+    // not recovery data and its retention changes nothing.
+    let retired = lock
+        .root
+        .join(format!(".gev-retired-{id}-apply-{}", recovery_name()));
+    publish_managed(&target, &retired)
+        .map_err(|e| format!("cannot displace the unusable recovery helper: {e}"))?;
+    if let Err(e) = publish_managed(&copy, &target) {
+        // Restore the displaced helper so the installation keeps whatever
+        // recovery path it had; the transaction aborts either way.
+        let _ = publish_managed(&retired, &target);
+        return Err(format!("cannot publish independent recovery: {e}"));
+    }
+    if fs::remove_file(&retired).is_err() {
+        retained::note_pending_cleanup(&lock.root)?;
+    }
+    Ok(())
 }
 
 pub(super) fn prepared_is_unchanged(
@@ -372,5 +428,138 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
             eprintln!("gev: installation: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::transaction::JOURNAL;
+
+    const ID: &str = "ab0000000000000000000000000000cd";
+
+    struct Fixture {
+        _home: Staging,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = std::env::temp_dir().canonicalize().unwrap();
+            let home = Staging::new(&temp, "recovery-helper-test").unwrap();
+            let root = home.path().join("install");
+            fs::create_dir(&root).unwrap();
+            Self { _home: home, root }
+        }
+
+        fn helper(&self) -> PathBuf {
+            self.root.join(recovery_name())
+        }
+
+        fn lock(&self) -> InstallLock {
+            InstallLock::acquire(&self.root).unwrap()
+        }
+
+        fn engine_seal(&self) -> FileSeal {
+            let exe = std::env::current_exe().unwrap();
+            FileSeal::read_executable(exe.parent().unwrap(), exe.file_name().unwrap().to_str().unwrap())
+                .unwrap()
+        }
+
+        fn helper_seal(&self) -> FileSeal {
+            FileSeal::read_executable(&self.root, recovery_name()).unwrap()
+        }
+
+        fn retired_entries(&self) -> usize {
+            fs::read_dir(&self.root)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(".gev-retired-"))
+                })
+                .count()
+        }
+    }
+
+    #[test]
+    fn missing_helper_is_provisioned_from_the_transaction_engine() {
+        let fixture = Fixture::new();
+        ensure_recovery(&fixture.lock(), ID).unwrap();
+        assert!(fixture
+            .helper_seal()
+            .same_bytes(&fixture.engine_seal()));
+        archive::validate_native(&fixture.helper()).unwrap();
+    }
+
+    #[test]
+    fn truncated_and_substituted_helpers_are_repaired_before_intent() {
+        let fixture = Fixture::new();
+        let engine = std::env::current_exe().unwrap();
+        // Hana's D1 reproductions: a 128-byte truncated helper (valid
+        // header, unrunnable) and a different executable in its place.
+        let bytes = fs::read(&engine).unwrap();
+        fs::write(fixture.helper(), &bytes[..128]).unwrap();
+        ensure_recovery(&fixture.lock(), ID).unwrap();
+        assert!(fixture
+            .helper_seal()
+            .same_bytes(&fixture.engine_seal()));
+        assert_eq!(fixture.retired_entries(), 0);
+
+        let mut substituted = bytes.clone();
+        substituted.extend_from_slice(b"A9.2c-outdated");
+        fs::write(fixture.helper(), &substituted).unwrap();
+        assert!(!fixture
+            .helper_seal()
+            .same_bytes(&fixture.engine_seal()));
+        ensure_recovery(&fixture.lock(), ID).unwrap();
+        assert!(fixture
+            .helper_seal()
+            .same_bytes(&fixture.engine_seal()));
+        assert_eq!(fixture.retired_entries(), 0);
+    }
+
+    #[test]
+    fn identical_helper_is_kept_not_replaced() {
+        let fixture = Fixture::new();
+        ensure_recovery(&fixture.lock(), ID).unwrap();
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(fixture.helper()).unwrap().ino()
+        };
+        ensure_recovery(&fixture.lock(), ID).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(fixture.helper()).unwrap()),
+            inode
+        );
+        assert!(fixture
+            .helper_seal()
+            .same_bytes(&fixture.engine_seal()));
+    }
+
+    #[test]
+    fn helper_is_never_replaced_while_a_journal_is_unresolved() {
+        let fixture = Fixture::new();
+        let engine = std::env::current_exe().unwrap();
+        let mut outdated = fs::read(&engine).unwrap();
+        outdated.extend_from_slice(b"A9.2c-outdated");
+        fs::write(fixture.helper(), &outdated).unwrap();
+        fs::write(fixture.root.join(JOURNAL), b"unresolved").unwrap();
+        let error = ensure_recovery(&fixture.lock(), ID).unwrap_err();
+        assert!(error.contains("pending"), "{error}");
+        // The helper the interrupted transaction depends on is untouched.
+        assert_eq!(fs::read(fixture.helper()).unwrap(), outdated);
+    }
+
+    #[test]
+    fn unprovisionable_helper_aborts_without_touching_the_entry() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.helper()).unwrap();
+        assert!(ensure_recovery(&fixture.lock(), ID).is_err());
+        assert!(fixture.helper().is_dir());
     }
 }
