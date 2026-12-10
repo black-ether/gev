@@ -1,11 +1,13 @@
 # Current development checkpoint
 
 **Branch** · `main`. A9.3b (modular managed installation and
-distribution) is implemented and stops here for Jojo's
-independent acceptance. **Nothing has been published and no
-release created.** A9.3 (crates.io preparation) is complete and
-its gate is green; its family publication decisions remain
-Jojo's, untaken (see `docs/A9-PLAN.md` under A9.3).
+distribution) is implemented, amended per Hana's accepted
+design review (see the amendment in `docs/A9-PLAN.md`), and
+stops here for Jojo's independent acceptance. **Nothing has
+been published and no release created.** A9.3 (crates.io
+preparation) is complete and its gate is green; its family
+publication decisions remain Jojo's, untaken (see
+`docs/A9-PLAN.md` under A9.3).
 
 Accepted baseline: A9.2c at `b054fa0`, four-platform gate
 [run 48469222830](https://github.com/black-ether/gev/actions/runs/48469222830)
@@ -41,28 +43,49 @@ existing transaction machinery is reused throughout.
   preserved, not an error.
 - **Editor membership is explicit.** Updates stage the
   registered editor as before and never add or remove it. The
-  installer adds it through an explicit installing path (also
-  used by rollback to a generation that had it) and removes it
-  through a removal plan that unregisters only the managed
-  official editor; user packages are left exactly as they are.
+  installer adds it through an explicit installing path and
+  removes it through a removal plan that unregisters only the
+  managed official editor; user packages are left exactly as
+  they are. Rollback stages the retained editor *version*
+  through the ordinary path only — editor membership is the
+  user's current registration state and is never restored from
+  a retained generation.
 - **Membership changes are installer operations**
   (`--components` / `-Components`), taken through the same
-  journaled transaction under the install lock. Retained
-  generations are set-scoped by construction: the retained
-  journal and its before image record the pre-change set, and
-  rollback restores that generation wholesale — binaries, editor
-  state and manifest. The installers always pass their resolved
-  set explicitly (a gev-core package's core-only default is not
-  the raw command's legacy full-set default; caught by a
-  packaged-archive install, fixed, and covered by the smoke
-  tests).
+  journaled transaction under the install lock. Per the design
+  review amendment, a successful membership change is never
+  retained and invalidates the generation retained before it:
+  finalization removes the retained index before pruning any
+  workspace (interruption-safe, idempotent on re-runs) and
+  prints an explicit notice. A failed membership change leaves
+  the prior generation valid, an interrupted one recovers
+  through the journal, and rollback refuses a retained
+  generation whose set differs from the installed set. The
+  installers always pass their resolved set explicitly (a
+  gev-core package's core-only default is not the raw command's
+  legacy full-set default; caught by a packaged-archive install,
+  fixed, and covered by the smoke tests).
+- **Managed-file ownership.** The manifest's declared files are
+  the managed set; a file outside it is never touched merely
+  because its name matches, and a first install claims only its
+  own set's files. A managed binary's identity between
+  transactions is the retained record (the retained journal's
+  after image): a transaction refuses, naming the file, when a
+  live managed binary differs from it. Explicit takeover
+  (installer `--take-over` / `-TakeOver`) moves an unmanaged
+  `rrg` aside to `<name>.unmanaged` — never deletes it — and
+  adopts a replaced managed binary.
 - **Updater selects by set.** When a release ships the
   per-component archives, `gev --update` downloads and validates
   exactly the installed set's parts (gev-core always; rrg and
   gev-editor only when installed); a missing selected part
-  aborts before any payload download. Bundle-only releases keep
-  the whole-bundle path. SHA256SUMS is fetched once and verifies
-  every part; whole-set atomicity is unchanged.
+  aborts before any payload download. All selected archives are
+  verified against one release identity — version, channel and
+  target per archive, and one shared revision across parts —
+  before any transaction intent is published. Bundle-only
+  releases keep the whole-bundle path. SHA256SUMS is fetched
+  once and verifies every part; whole-set atomicity is
+  unchanged.
 - **Packaging.** The gev-core archive now carries the installer,
   so core-only installs run from it directly; `verify.py`
   expects it there. The rrg and gev-editor archives carry no
@@ -88,23 +111,32 @@ existing transaction machinery is reused throughout.
 
 ## Local verification (Linux, this machine)
 
-- gev-cli: **208 passed** (bin 132 passed / 2 ignored,
-  integration 76 passed). New coverage: all four sets
-  open as managed installs; per-set component updates download
-  exactly the set's archives and land exactly its payloads;
+- gev-cli: **211 passed** (bin 135 passed / 2 ignored,
+  integration 76 passed). Coverage: all four sets open as
+  managed installs; per-set component updates download exactly
+  the set's archives and land exactly its payloads;
   missing-component abort; A9.2 format fixtures (journal,
   retained index, manifest, image plan); core-only kill-point
-  matrix (applying, core moved/published, marker, terminal).
-- Installer smoke tests (shell, local): **67 checks pass**,
-  including the component lifecycle — core-only install,
-  set-preserving refresh, membership addition, membership
-  removal, rollback restoring the full set. PowerShell mirrors
-  are parse-checked locally and run natively in CI.
+  matrix (applying, core moved/published, marker, terminal);
+  and for the amendment — a production membership-change
+  fixture lands the new set and leaves no retained index or
+  workspace, the retained record names a replaced managed
+  binary and makes no claim across sets, and a mirrored A9.2c
+  open predicate refuses every subset manifest.
+- Installer smoke tests (shell, local): **79 checks pass**,
+  including the amended component lifecycle — core-only
+  install, set-preserving refresh, same-set rollback, membership
+  addition and removal with retained-generation invalidation
+  (notice asserted), rollback unavailable across a set change —
+  and the takeover flow (unmanaged `rrg` refused, then moved
+  aside under `--take-over`; replaced managed binary refused,
+  then adopted). PowerShell mirrors are parse-checked locally
+  and run natively in CI.
 - Release packaging: `package.py` + `verify.py` pass on the
-  native target (4 archives verified); a core-only install from
-  the packaged gev-core archive was exercised directly
-  (bin holds gev + gev-recover only; manifest `files = ["gev"]`,
-  `editor_package = ""`).
+  native target (4 archives verified) on the amended tree; a
+  core-only install from the packaged gev-core archive was
+  exercised directly (bin holds gev + gev-recover only; manifest
+  `files = ["gev"]`, `editor_package = ""`).
 - Installed footprints (release binaries, steady state after a
   same-version refresh, install root + editor registry):
   core **32,100,665 B**; core + editor **139,499,004 B**;
@@ -113,16 +145,14 @@ existing transaction machinery is reused throughout.
   difference is this slice's code growth in gev). A core-only
   installation is ~86% smaller than the full set at steady
   state.
-- Four-platform gate: the first A9.3b run (48517649274) failed
-  two jobs — the Windows installer (an unquoted
-  `-Components core,rrg,editor` argument binds space-joined in
-  PowerShell and was refused; the split now accepts commas and
-  whitespace) and macos-15 test (a runner network outage: DNS to
-  index.crates.io lost mid-fetch, no code cause). The re-run on
-  the fixed tree,
-  [run 48520300665](https://github.com/black-ether/gev/actions/runs/48520300665),
-  is green, 12/12 jobs. A9.3b's implementation is complete at
-  `5fd5a77`.
+- Four-platform gate: the pre-amendment A9.3b implementation
+  passed at
+  [run 48520300665](https://github.com/black-ether/gev/actions/runs/48520300665)
+  (12/12 jobs; its first run, 48517649274, failed the Windows
+  installer on PowerShell's unquoted-list binding — fixed — and
+  the macos-15 test job on a runner network outage). The
+  amended implementation re-runs the same gate; its run is
+  recorded here and in `docs/A9-PLAN.md` when green.
 
 ## Still outstanding
 

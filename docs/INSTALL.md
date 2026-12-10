@@ -82,10 +82,20 @@ Pass `--components core`, `--components core,rrg`,
 the installer (`-Components` in PowerShell) to choose the set
 explicitly. On an existing installation that is a membership
 change: it runs as the same kind of journaled transaction as a
-refresh, the previous generation — old set included — is
-retained, and `gev --rollback` restores it wholesale. Without
+refresh, but it is not rollback-able — a successful membership
+change discards the retained rollback generation, with a notice
+printed at the time, because rollback never undoes a component
+choice. A failed membership change restores the previous state
+and leaves the retained generation valid. Without
 `--components`, a refresh keeps the installed set. An update
 never adds or removes a component.
+
+Adding a component over a file the managed installation does
+not own requires explicit takeover: pass `--take-over`
+(`-TakeOver` in PowerShell) and the unmanaged file is moved
+aside to `<name>.unmanaged` — never deleted — before the
+managed component is installed. Without the flag the installer
+refuses and leaves the file exactly as it is.
 
 To add `rrg` or the editor from their modular archives, extract
 the archive and merge its payload (`bin/rrg`, or the
@@ -177,6 +187,15 @@ never modify or delete it. Continue using Cargo, a package
 manager or your manual installation method for copies installed
 outside this contract.
 
+A managed file's identity between operations is the retained
+record of the last completed transaction. If a managed binary
+is replaced outside the installer — copied over by hand, for
+example — the next update, refresh or rollback refuses and
+names the file. Restore the original, or re-run the installer
+with `--take-over` to adopt the replacement as the current
+state. No other detection is claimed: a file outside the
+declared set is simply not the installation's business.
+
 ## Update a managed installation
 
 Run `gev --update` for stable or `gev-dev --update` for development.
@@ -186,7 +205,9 @@ installed set (the per-component archives; releases that ship
 only the bundle are applied from the bundle whole), and applies
 the result as one journaled transaction — the set changes
 completely or not at all, and an update never adds or removes a
-component. Installer refreshes use the same
+component. All selected archives are verified against one
+release identity — version, channel, target, and a single
+shared revision — before any transaction begins. Installer refreshes use the same
 `.gev-update.lock` and registry lock. Refresh and update preserve
 an absent editor and retain an existing editor's environment grant.
 
@@ -212,18 +233,21 @@ the installation.
 `gev --rollback` restores the previous retained generation without
 network access. Run `gev-dev --rollback` for the dev installation.
 The current generation then becomes the available rollback target.
-A generation is restored wholesale, including its component set:
-rolling back across a membership change brings back the set the
-retained generation had. Within one set, rollback preserves the
-editor's current registration choice and environment permission,
-along with extension data and configuration.
+Rollback works within one component set: a membership change
+discards the retained generation (see Component sets), so there
+is nothing to roll back to across one. Within one set, rollback
+restores the retained binaries and the retained editor version,
+and preserves the editor's current registration choice — a
+registration you removed stays removed — along with its
+environment permission, extension data and configuration.
 
 ## Smoke tests
 
 `scripts/install/smoke-test.sh` and `scripts/install/smoke-test.ps1`
 exercise the installers under a sandboxed home: both channel
 installation orders, PATH layout, environment preservation,
-refresh preservation, failed-registration behaviour, and the
-component-set lifecycle (core-only install, membership addition
-and removal, rollback across a membership change). They run
-in CI on all four platforms (the `installer` job).
+refresh preservation, failed-registration behaviour, the
+component-set lifecycle (core-only install, same-set rollback,
+membership addition and removal with retained-generation
+invalidation), and the takeover flow for unmanaged and replaced
+files. They run in CI on all four platforms (the `installer` job).
