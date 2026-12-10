@@ -5,7 +5,7 @@ use crate::extensions::{
     checked_metadata, copy_managed_file, open_managed_file, publish_managed, Staging,
 };
 use crate::update::{
-    archive::{validate_editor, MAX_EXECUTABLE},
+    archive::validate_editor,
     read_limited,
     seal::FileSeal,
     Target, MAX_METADATA,
@@ -61,13 +61,11 @@ impl Registration {
         checked_metadata(&path.join(PACKAGE), true)
             .map_err(|e| format!("invalid editor package path: {e}"))?;
         check_names(&path.join(PACKAGE), &["extension.toml", target.editor])?;
-        let read = |relative, max| {
-            FileSeal::read(path, relative, max)
-                .map_err(|e| format!("cannot verify editor registration {relative}: {e}"))
-        };
         Ok(Some(Self {
-            manifest: read(MANIFEST, MAX_METADATA)?,
-            executable: read(&format!("{PACKAGE}/{}", target.editor), MAX_EXECUTABLE)?,
+            manifest: FileSeal::read(path, MANIFEST, MAX_METADATA)
+                .map_err(|e| format!("cannot verify editor manifest: {e}"))?,
+            executable: FileSeal::read_executable(path, &format!("{PACKAGE}/{}", target.editor))
+                .map_err(|e| format!("cannot verify editor executable: {e}"))?,
             inherit,
         }))
     }

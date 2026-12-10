@@ -554,3 +554,129 @@ fn release_artifact() {
     assert!(!stage.exists());
     assert_eq!(server.finish().len(), 3);
 }
+
+#[test]
+#[ignore = "requires two stable native CI bundles"]
+fn transition_artifacts() {
+    use std::process::Command;
+
+    let target = Target::native().unwrap();
+    let base = Version::parse(crate::VERSION).unwrap();
+    let mut updated = base.clone();
+    updated.patch += 1;
+    let archive_server = |key, version: &Version| {
+        let dir = PathBuf::from(std::env::var_os(key).expect(key));
+        let bytes = fs::read(dir.join(target.archive_name(version))).unwrap();
+        let sums = fs::read(dir.join("SHA256SUMS")).unwrap();
+        Server::start(|origin| {
+            bundle_routes(origin, target, &version.to_string(), Channel::Stable, bytes, sums)
+        })
+    };
+    let home = Home::new();
+    let scratch = home.install(target, Channel::Stable, "0.0.0");
+    let config = home.root().join(".config/gev");
+    let source = ManagedInstall::open(&scratch, home.root(), "0.0.0", target).unwrap();
+    let mut server = archive_server("GEV_TEST_RELEASE_DIR", &base);
+    let bundle = prepare(&source, &server.client()).unwrap().unwrap();
+    let bundle = bundle.stage.path().join("bundle");
+    let root = home.root().join("native-install");
+    fs::create_dir(&root).unwrap();
+    let packaged_core = bundle.join("bin").join(target.core);
+    let exe = root.join(target.core);
+    let companion = root.join(target.companion);
+    let invoke = |command: &Path| {
+        let mut cmd = Command::new(command);
+        cmd.env("HOME", home.root()).env("GEV_CONFIG_DIR", &config);
+        cmd
+    };
+    let run = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{cmd:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mut install = invoke(&packaged_core);
+    install.args(["--managed-install", "stable"])
+        .arg(&root).arg(bundle.join("bin")).arg(bundle.join(archive::EDITOR_DIR));
+    run(&mut install);
+    assert_eq!(server.finish().len(), 3);
+    let editor_registration = config.join("extensions/gev-editor");
+    let editor = editor_registration.join("package").join(target.editor);
+    fs::remove_file(editor_registration.join(".inherit-environment")).unwrap();
+    let markers = ["ai.toml", "gevcard.toml", "extensions/third-party/keep", "extension-data/gev-editor/keep"];
+    let data: Vec<_> = markers.iter().map(|name| fs::read(config.join(name)).unwrap()).collect();
+    let base_bytes = fs::read(&exe).unwrap();
+    let base_companion = fs::read(&companion).unwrap();
+    let base_editor = fs::read(&editor).unwrap();
+    let check_version = |path: &Path, tool: &str, version: &Version| {
+        let mut cmd = invoke(path);
+        cmd.arg("--version");
+        assert_eq!(run(&mut cmd).trim(), format!("{tool} {version}"));
+    };
+    check_version(&exe, "gev", &base);
+    check_version(&companion, "rrg", &base);
+    let managed = ManagedInstall::open(&exe, home.root(), &base.to_string(), target).unwrap();
+
+    // Both production mutation entry points refuse a held installation lock.
+    let mut concurrent = invoke(&exe);
+    concurrent.arg("--update");
+    let refused = concurrent.output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot lock the managed installation"));
+    let refused = install.output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot lock the managed installation"));
+
+    let mut server = archive_server("GEV_TEST_UPDATED_RELEASE_DIR", &updated);
+    let ready = prepare(&managed, &server.client()).unwrap().unwrap();
+    let stage = ready.stage.path().join("bundle");
+    let expected_core = fs::read(stage.join("bin").join(target.core)).unwrap();
+    let expected_companion = fs::read(stage.join("bin").join(target.companion)).unwrap();
+    let expected_editor = fs::read(stage.join(archive::EDITOR_DIR).join(target.editor)).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let handle = fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&companion).unwrap();
+        let failure = apply_prepared(&managed, &ready).unwrap_err();
+        assert!(failure.contains("restored the prior state"), "{failure}");
+        assert!(fs::read(&exe).unwrap() == base_bytes);
+        assert!(fs::read(&companion).unwrap() == base_companion);
+        assert!(fs::read(&editor).unwrap() == base_editor);
+        assert!(!root.join("update-in-progress.toml").exists());
+        drop(handle);
+    }
+    apply_prepared(&managed, &ready).unwrap();
+    assert_eq!(server.finish().len(), 3);
+    drop(managed);
+    check_version(&exe, "gev", &updated);
+    check_version(&companion, "rrg", &updated);
+    assert!(fs::read(&exe).unwrap() == expected_core);
+    assert!(fs::read(&companion).unwrap() == expected_companion);
+    assert!(fs::read(&editor).unwrap() == expected_editor);
+    assert!(!editor_registration.join(".inherit-environment").exists());
+    let mut rollback = invoke(&exe);
+    rollback.arg("--rollback");
+    let retained: Vec<_> = fs::read_dir(root.join("backup")).unwrap()
+        .map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect();
+    assert_eq!(retained.len(), 1);
+    let old_marker = retained[0].join("before").join(MANIFEST);
+    let bytes = fs::read(&old_marker).unwrap();
+    fs::write(&old_marker, [bytes.as_slice(), b"\n# tampered backup\n"].concat()).unwrap();
+    let refused = rollback.output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("snapshots changed"));
+    check_version(&exe, "gev", &updated);
+    fs::write(old_marker, bytes).unwrap();
+    run(&mut rollback);
+    check_version(&exe, "gev", &base);
+    check_version(&companion, "rrg", &base);
+    assert!(fs::read(&exe).unwrap() == base_bytes);
+    assert!(fs::read(&companion).unwrap() == base_companion);
+    assert!(fs::read(&editor).unwrap() == base_editor);
+    assert!(!editor_registration.join(".inherit-environment").exists());
+    for (marker, expected) in markers.into_iter().zip(data) {
+        assert_eq!(fs::read(config.join(marker)).unwrap(), expected);
+    }
+    assert!(!home.root().join(".config/gev-dev").exists());
+}

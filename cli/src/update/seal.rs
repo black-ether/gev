@@ -16,6 +16,8 @@ use std::path::Path;
 pub(in crate::update) struct FileSeal {
     bytes: u64,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
 }
 
 impl FileSeal {
@@ -31,11 +33,29 @@ impl FileSeal {
         for byte in digest {
             write!(&mut sha256, "{byte:02x}").expect("writing to a String cannot fail");
         }
-        Self { bytes, sha256 }
+        Self { bytes, sha256, mode: None }
     }
 
     pub(in crate::update) fn read(root: &Path, relative: &str, limit: u64) -> io::Result<Self> {
-        let mut input = open_managed_file(root, relative)?.take(limit + 1);
+        Self::read_file(open_managed_file(root, relative)?, limit)
+    }
+
+    pub(in crate::update) fn read_executable(root: &Path, relative: &str) -> io::Result<Self> {
+        let input = open_managed_file(root, relative)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(input.metadata()?.permissions().mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        let mut seal = Self::read_file(input, archive::MAX_EXECUTABLE)?;
+        seal.mode = mode;
+        Ok(seal)
+    }
+
+    fn read_file(input: std::fs::File, limit: u64) -> io::Result<Self> {
+        let mut input = input.take(limit + 1);
         let mut hash = Context::new(&SHA256);
         let mut bytes = 0;
         let mut buffer = [0; 64 * 1024];
@@ -74,25 +94,23 @@ impl BundleSeal {
         editor: Option<&Path>,
         target: Target,
     ) -> Result<(), String> {
-        let verify = |root, name, limit, expected: &FileSeal| {
-            if FileSeal::read(root, name, limit).map_err(|e| e.to_string())? != *expected {
+        let verify = |actual: io::Result<FileSeal>, name, expected: &FileSeal| {
+            if actual.map_err(|e| e.to_string())? != *expected {
                 return Err(format!("transaction copy no longer matches sealed {name}"));
             }
             Ok(())
         };
-        verify(binaries, target.core, archive::MAX_EXECUTABLE, &self.core)?;
+        verify(FileSeal::read_executable(binaries, target.core), target.core, &self.core)?;
         verify(
-            binaries,
+            FileSeal::read_executable(binaries, target.companion),
             target.companion,
-            archive::MAX_EXECUTABLE,
             &self.companion,
         )?;
         if let Some(editor) = editor {
-            verify(editor, target.editor, archive::MAX_EXECUTABLE, &self.editor)?;
+            verify(FileSeal::read_executable(editor, target.editor), target.editor, &self.editor)?;
             verify(
-                editor,
+                FileSeal::read(editor, "extension.toml", MAX_METADATA),
                 "extension.toml",
-                MAX_METADATA,
                 &self.editor_manifest,
             )?;
         }
@@ -104,17 +122,15 @@ impl BundleSeal {
             FileSeal::read(root, name, limit)
                 .map_err(|e| format!("cannot verify staged {name}: {e}"))
         };
+        let executable = |name: &str| {
+            FileSeal::read_executable(root, name)
+                .map_err(|e| format!("cannot verify staged {name}: {e}"))
+        };
         Ok(Self {
             release: file("release.toml", MAX_METADATA)?,
-            core: file(&format!("bin/{}", target.core), archive::MAX_EXECUTABLE)?,
-            companion: file(
-                &format!("bin/{}", target.companion),
-                archive::MAX_EXECUTABLE,
-            )?,
-            editor: file(
-                &format!("{}/{}", archive::EDITOR_DIR, target.editor),
-                archive::MAX_EXECUTABLE,
-            )?,
+            core: executable(&format!("bin/{}", target.core))?,
+            companion: executable(&format!("bin/{}", target.companion))?,
+            editor: executable(&format!("{}/{}", archive::EDITOR_DIR, target.editor))?,
             editor_manifest: file(
                 &format!("{}/extension.toml", archive::EDITOR_DIR),
                 MAX_METADATA,

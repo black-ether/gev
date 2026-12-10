@@ -102,22 +102,32 @@ Pushed at `16ef50d`.
   A rollback retains the superseded version for a subsequent rollback.
 - The Windows installer smoke scripts passed rollback with restricted
   and deliberately removed editors and asserted one retained native
-  generation after repeated refreshes. The nine focused transaction
-  tests passed on Windows. The current Windows fixtures use the same
-  version for refresh and rollback.
+  generation after repeated refreshes. The smoke also passed on Debian
+  WSL. These fixtures use the same version for refresh and rollback.
 
-## Remaining A9.2b work
+## A9.2b.7 — packaged transitions and final gate
 
-1. Extend process-termination testing to backup and cleanup
-   boundaries. Verify with actual packaged versions on
-   all four platforms, including registry failures and concurrent
-   installer refreshes. Record final footprints, dependencies and
-   the complete regression gate.
+- `cli/src/update/transaction/images.rs` terminates and recovers at
+  claim publication, applying, backup indexing and pruning, retired
+  image cleanup, claim release and journal removal. The Windows
+  focused updater run passed 22 tests. Two artifact tests are opt-in.
+- `cli/src/update/tests.rs::transition_artifacts` exercises activation
+  and rollback with two native bundles and loopback release discovery.
+  Windows passed with `0.1.0 → 0.1.1 → 0.1.0`, including a locked
+  companion, rejected backup tampering, and updater and installer
+  contention. `scripts/release/build-transition-fixture.py` builds the
+  second version in a disposable worktree for the manual stable
+  `release.yml` workflow. Both versions are CI artifacts.
+- Final verification pending. Run the manual stable artifact workflow
+  and the twelve-job regression gate for this checkpoint. Download the
+  verified core archives and record uncompressed executable sizes
+  against the accepted A9.2a baseline. Cargo manifests and lockfiles
+  are unchanged. This checkpoint adds no runtime dependencies.
 
 Transaction ordering and recovery rules are in [A9-PLAN.md](A9-PLAN.md).
 A9.2b.1 through A9.2b.6 add no dependencies. The focused
 `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction::tests`
 and `cargo test --locked --manifest-path cli/Cargo.toml --test cli_recovery`
 passed on Windows and Debian WSL in A9.2b.1. Intermediate commits
-skip the push-triggered full suite. The final integration gate
-remains pending.
+skip the push-triggered full suite. This final implementation checkpoint
+triggers it.

@@ -92,6 +92,7 @@ pub(super) fn finalize(
     lock: &InstallLock,
     journal: &Journal,
     registry: Option<&Path>,
+    boundary: &impl Fn(&str),
 ) -> Result<(), String> {
     if !journal.production {
         return Ok(());
@@ -112,12 +113,14 @@ pub(super) fn finalize(
             .map_err(|e| format!("cannot retain previous installation: {e}"))?;
             sync_managed_directory(&root.join("backup")).map_err(|e| e.to_string())?;
         }
+        boundary("backup-index");
         remove_workspace(&work.join("after"))?;
         if let Some(registry) = registry.filter(|_| journal.editor.is_some()) {
             remove_workspace(&editor::workspace(registry, &journal.id).join("after"))?;
         }
         if let Some(previous) = &journal.previous {
             remove_workspace(&backup_path(root, &previous.version, &previous.id))?;
+            boundary("backup-pruned");
             if let Some(registry) = registry {
                 // An externally open old editor can delay registry cleanup.
                 if let Err(e) = remove_workspace(&editor::workspace(registry, &previous.id)) {
@@ -138,7 +141,10 @@ pub(super) fn finalize(
     }
     create_new_file(&root.join(CLEANUP), b"retired images\n")
         .map_err(|e| format!("cannot record retired image cleanup: {e}"))?;
-    clean_retired(root, Target::for_installation()?)
+    boundary("retired-marker");
+    clean_retired(root, Target::for_installation()?)?;
+    boundary("retired-cleanup");
+    Ok(())
 }
 
 fn remove_workspace(path: &Path) -> Result<(), String> {

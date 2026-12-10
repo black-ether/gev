@@ -248,18 +248,29 @@ fn recover_locked(
     journal: &Journal,
     registry: Option<&UpdateRegistryLock>,
 ) -> Result<Phase, String> {
+    reconcile_locked(install, journal, registry, |_| {})
+}
+
+fn reconcile_locked(
+    install: &InstallLock,
+    journal: &Journal,
+    registry: Option<&UpdateRegistryLock>,
+    boundary: impl Fn(&str),
+) -> Result<Phase, String> {
     let mut terminal = journal.clone();
     let path = registry.map(UpdateRegistryLock::path);
     match journal.phase {
         Phase::Prepared => {
             if let Some(registry) = registry {
                 registry.claim()?;
+                boundary("claim-published");
             }
             if live::prepared_is_unchanged(install, journal, path)? {
                 let mut applying = journal.clone();
                 applying.phase = Phase::Applying;
                 install.save(Some(journal), &applying)?;
-                terminal = images::recover_images(install, &applying, path, |_| {})?;
+                boundary("applying");
+                terminal = images::recover_images(install, &applying, path, &boundary)?;
             } else {
                 // No live move is permitted until Applying has been persisted.
                 terminal.phase = Phase::Restored;
@@ -270,16 +281,18 @@ fn recover_locked(
             if let Some(registry) = registry {
                 registry.require_claim()?;
             }
-            terminal = images::recover_images(install, journal, path, |_| {})?;
+            terminal = images::recover_images(install, journal, path, &boundary)?;
         }
         Phase::Committed | Phase::Restored => {}
         _ => return Err("journal kept for recovery; no supported replacement plan".into()),
     }
-    retained::finalize(install, &terminal, path)?;
+    retained::finalize(install, &terminal, path, &boundary)?;
     if let Some(registry) = registry {
         registry.release()?;
+        boundary("claim-released");
     }
     install.finish(&terminal)?;
+    boundary("journal-removed");
     Ok(terminal.phase)
 }
 

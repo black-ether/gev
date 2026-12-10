@@ -64,6 +64,25 @@ jobs:
         env:
           GEV_TEST_RELEASE_DIR: ${{ github.workspace }}/release-out
         run: cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::tests::release_artifact -- --ignored --exact
+      - name: Build a second stable version for the local update fixture
+        if: github.event_name == 'workflow_dispatch' && inputs.channel == 'stable'
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: python scripts/release/build-transition-fixture.py --target "$RELEASE_TARGET" --out transition-out
+        shell: bash
+      - name: Verify activation and rollback of two packaged versions
+        if: github.event_name == 'workflow_dispatch' && inputs.channel == 'stable'
+        env:
+          GEV_TEST_RELEASE_DIR: ${{ github.workspace }}/release-out
+          GEV_TEST_UPDATED_RELEASE_DIR: ${{ github.workspace }}/transition-out
+        run: cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::tests::transition_artifacts -- --ignored --exact
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.channel == 'stable'
+        with:
+          name: transition-${{ matrix.target }}
+          path: transition-out/
+          if-no-files-found: error
+          compression-level: 0
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.target }}

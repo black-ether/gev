@@ -29,14 +29,15 @@ struct Inventory {
 
 impl Inventory {
     fn read(root: &Path, target: Target) -> Result<Self, String> {
-        let read = |name, limit| {
-            FileSeal::read(root, name, limit)
+        let read = |name| {
+            FileSeal::read_executable(root, name)
                 .map_err(|e| format!("cannot read transaction image {name}: {e}"))
         };
         Ok(Self {
-            core: read(target.core, MAX_EXECUTABLE)?,
-            companion: read(target.companion, MAX_EXECUTABLE)?,
-            marker: read(MANIFEST, MAX_METADATA)?,
+            core: read(target.core)?,
+            companion: read(target.companion)?,
+            marker: FileSeal::read(root, MANIFEST, MAX_METADATA)
+                .map_err(|e| format!("cannot read transaction image {MANIFEST}: {e}"))?,
         })
     }
 }
@@ -216,7 +217,7 @@ fn reconcile(
     };
     let wanted_marker = desired.map(|files| &files.marker);
     let prior_marker = alternative.map(|files| &files.marker);
-    let live_marker = active_seal(&install.root, MANIFEST, MAX_METADATA)?;
+    let live_marker = active_seal(FileSeal::read(&install.root, MANIFEST, MAX_METADATA), MANIFEST)?;
     if live_marker.as_ref() != wanted_marker && live_marker.as_ref() != prior_marker {
         return Err("managed install marker changed outside the journal".into());
     }
@@ -266,8 +267,8 @@ fn reconcile(
     Ok(())
 }
 
-fn active_seal(root: &Path, name: &str, limit: u64) -> Result<Option<FileSeal>, String> {
-    match FileSeal::read(root, name, limit) {
+fn active_seal(read: io::Result<FileSeal>, name: &str) -> Result<Option<FileSeal>, String> {
+    match read {
         Ok(seal) => Ok(Some(seal)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot inspect transaction image {name}: {e}")),
@@ -283,7 +284,7 @@ fn replace_image(
     alternative: Option<&FileSeal>,
     boundary: &impl Fn(&str),
 ) -> Result<(), String> {
-    let row = |name: &str| active_seal(root, name, MAX_EXECUTABLE);
+    let row = |name: &str| active_seal(FileSeal::read_executable(root, name), name);
     let current = row(name)?;
     if current.as_ref() == desired {
         return Ok(());
@@ -365,7 +366,7 @@ fn stage_image(
         .and_then(|()| output.sync_all())
         .map_err(|e| format!("cannot sync replacement image: {e}"))?;
     drop(output);
-    if FileSeal::read(scratch.path(), name, MAX_EXECUTABLE).map_err(|e| e.to_string())? != *desired
+    if FileSeal::read_executable(scratch.path(), name).map_err(|e| e.to_string())? != *desired
     {
         return Err(format!("replacement image {name} changed during staging"));
     }
@@ -376,7 +377,7 @@ fn stage_image(
 mod tests {
     use super::*;
     use crate::extensions::{registry_path, update_registry_lock, RegistryClaim};
-    use crate::update::transaction::{editor, recover_at, Channel, JOURNAL};
+    use crate::update::transaction::{editor, reconcile_locked, recover_at, retained, Channel, JOURNAL};
     use std::fs;
     use std::path::PathBuf;
     use std::process::{Child, Command};
@@ -411,7 +412,6 @@ mod tests {
                 panic!("parent did not terminate image transaction");
             }
         };
-        stop("applying");
         let registry = journal.registry_change.then(|| {
             let path = registry_path(&journal.config_root, false).unwrap();
             let guard = update_registry_lock(
@@ -422,9 +422,13 @@ mod tests {
                 },
             )
             .unwrap();
-            guard.require_claim().unwrap();
             guard
         });
+        if journal.production {
+            reconcile_locked(&lock, &journal, registry.as_ref(), stop).unwrap();
+            return;
+        }
+        stop("applying");
         recover_images(
             &lock,
             &journal,
@@ -444,20 +448,24 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            Self::make(None)
+            Self::make(None, false)
         }
 
         fn with_registry(inherit: Option<bool>) -> Self {
-            Self::make(Some(inherit))
+            Self::make(Some(inherit), false)
         }
 
-        fn make(registration: Option<Option<bool>>) -> Self {
+        fn make(registration: Option<Option<bool>>, production: bool) -> Self {
             let temp = std::env::temp_dir().canonicalize().unwrap();
             let home = Staging::new(&temp, "image-crash").unwrap();
             let root = home.path().join("install");
             let config = home.path().join(".config/gev");
             let id = "fa".repeat(16);
-            let work = root.join(format!(".gev-transaction-{id}"));
+            let work = if production {
+                root.join(format!("backup/1.0.0-{id}"))
+            } else {
+                root.join(format!(".gev-transaction-{id}"))
+            };
             let target = Target::for_installation().unwrap();
             fs::create_dir_all(&config).unwrap();
             for (side, version) in [("before", "1.0.0"), ("after", "1.1.0")] {
@@ -522,7 +530,7 @@ mod tests {
                 before_version: Some("1.0.0".into()),
                 after_version: "1.1.0".into(),
                 registry_change: registry.is_some(),
-                production: false,
+                production,
                 previous: None,
                 images: Some(ImagePlan {
                     before: Some(Inventory::read(&work.join("before"), target).unwrap()),
@@ -531,8 +539,19 @@ mod tests {
                 editor,
             };
             let lock = InstallLock::acquire(&root).unwrap();
+            if production {
+                let mut previous = journal.clone();
+                previous.id = "ed".repeat(16);
+                previous.before_version = Some("0.9.0".into());
+                previous.after_version = "1.0.0".into();
+                previous.editor = None;
+                previous.phase = Phase::Committed;
+                fs::create_dir(retained::workspace(&root, &previous)).unwrap();
+                retained::finalize(&lock, &previous, registry.as_deref(), &|_| {}).unwrap();
+                journal.previous = retained::reference(&previous);
+            }
             lock.save(None, &journal).unwrap();
-            if let Some(registry) = &registry {
+            if let Some(registry) = registry.as_ref().filter(|_| !production) {
                 let owner = RegistryClaim {
                     id: journal.id.clone(),
                     install_root: lock.root.clone(),
@@ -542,9 +561,11 @@ mod tests {
                     .claim()
                     .unwrap();
             }
-            let prepared = journal.clone();
-            journal.phase = Phase::Applying;
-            lock.save(Some(&prepared), &journal).unwrap();
+            if !production {
+                let prepared = journal.clone();
+                journal.phase = Phase::Applying;
+                lock.save(Some(&prepared), &journal).unwrap();
+            }
             Self {
                 home,
                 root,
@@ -586,7 +607,7 @@ mod tests {
             }
             child.0.kill().unwrap();
             child.0.wait().unwrap();
-            assert!(self.root.join(JOURNAL).exists());
+            assert_eq!(self.root.join(JOURNAL).exists(), point != "journal-removed");
         }
 
         fn assert_recovery(&self, outcome: &str) {
@@ -618,6 +639,26 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_retention_and_cleanup_resume() {
+        for point in ["claim-published", "applying", "backup-index", "backup-pruned",
+            "retired-marker", "retired-cleanup", "claim-released", "journal-removed"] {
+            let fixture = Fixture::make(Some(Some(false)), true);
+            let expected = Inventory::read(&fixture.work.join("after"), fixture.target).unwrap();
+            fixture.kill_at(point);
+            assert_eq!(recover_at(&fixture.root, fixture.home.path()).unwrap(), point != "journal-removed");
+            assert!(!recover_at(&fixture.root, fixture.home.path()).unwrap());
+            assert_eq!(Inventory::read(&fixture.root, fixture.target).unwrap(), expected);
+            let index = retained::load(&fixture.root).unwrap().unwrap();
+            assert_eq!(index.before_version.as_deref(), Some("1.0.0"));
+            assert_eq!(index.after_version, "1.1.0");
+            assert!(!fixture.work.join("after").exists());
+            assert!(fixture.work.join("before").is_dir());
+            assert!(!fixture.registry.unwrap().join(".gev-managed-update").exists());
+            assert!(!fixture.root.join("backup").join(format!("0.9.0-{}", "ed".repeat(16))).exists());
+        }
+    }
+
+    #[test]
     fn interrupted_image_transaction_resumes_after_each_publication_boundary() {
         let target = Target::for_installation().unwrap();
         for point in [
@@ -644,6 +685,18 @@ mod tests {
             "changed",
         )
         .unwrap();
+        fixture.assert_recovery("before");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_executable_permissions_restore_the_prior_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        fixture.kill_at(&format!("{}-moved", fixture.target.core));
+        let staged = fixture.work.join("after").join(fixture.target.core);
+        fs::set_permissions(staged, fs::Permissions::from_mode(0o777)).unwrap();
         fixture.assert_recovery("before");
     }
 
