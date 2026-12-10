@@ -14,11 +14,15 @@
 //! removed only when its name matches the exact private-staging shape
 //! for a known operation of that root, it is a real directory (never a
 //! link), and the process id embedded in its name is not this process
-//! and is no longer alive. Journals, transaction workspaces, retained
-//! backups, retired images and anything else — including names that
-//! merely resemble staging — are never touched. A removal that fails
-//! (a locked file on Windows) is left for the next sweep, not treated
-//! as an error.
+//! and is *provably* no longer alive. Liveness fails closed (Hana's
+//! A9.4 source audit): a pid outside the valid process-id range is
+//! never classified at all — the name did not come from a real
+//! transaction — and any liveness query whose answer is uncertain
+//! leaves the directory in place. Journals, transaction workspaces,
+//! retained backups, retired images and anything else — including
+//! names that merely resemble staging — are never touched. A removal
+//! that fails (a locked file on Windows) is left for the next sweep,
+//! not treated as an error.
 
 use crate::extensions::checked_metadata;
 use std::fs;
@@ -62,7 +66,7 @@ fn sweep_staging(root: &Path, operations: &[&str]) -> usize {
         else {
             continue;
         };
-        if pid == std::process::id() || process_alive(pid) {
+        if pid == std::process::id() || liveness(pid) != Liveness::Dead {
             continue;
         }
         let path = entry.path();
@@ -91,34 +95,70 @@ fn staging_pid(name: &str, operations: &[&str]) -> Option<u32> {
     {
         return None;
     }
-    pid.parse().ok().filter(|pid| *pid != 0)
+    // A real staging pid comes from a live process at creation time, so
+    // it is always within the platform's process-id range (a signed
+    // 32-bit pid on both Unix and Windows). Zero and out-of-range
+    // values are never classified: the name is not transaction
+    // staging, whatever it resembles.
+    pid.parse()
+        .ok()
+        .filter(|pid| *pid != 0 && *pid <= i32::MAX as u32)
+}
+
+/// Whether the process that owned a staging directory is gone. Only
+/// `Dead` authorises removal; `Unknown` fails closed and keeps the
+/// directory for a later sweep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Liveness {
+    Alive,
+    Dead,
+    Unknown,
 }
 
 #[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
+fn liveness(pid: u32) -> Liveness {
     if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
-        return true;
+        return Liveness::Alive;
     }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    match std::io::Error::last_os_error().raw_os_error() {
+        // Exists but owned by someone else.
+        Some(code) if code == libc::EPERM => Liveness::Alive,
+        // No such process: the only certain-death answer.
+        Some(code) if code == libc::ESRCH => Liveness::Dead,
+        _ => Liveness::Unknown,
+    }
 }
 
 #[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+fn liveness(pid: u32) -> Liveness {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     const STILL_ACTIVE: u32 = 259;
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        // A process we may not inspect still exists.
-        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        return match unsafe { GetLastError() } {
+            // A process we may not inspect still exists.
+            ERROR_ACCESS_DENIED => Liveness::Alive,
+            // No process carries this (in-range) pid.
+            ERROR_INVALID_PARAMETER => Liveness::Dead,
+            _ => Liveness::Unknown,
+        };
     }
     let mut code = 0;
-    let alive =
-        unsafe { GetExitCodeProcess(handle, &mut code) } != 0 && code == STILL_ACTIVE;
+    let result = if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+        // The one query that could prove death failed: fail closed.
+        Liveness::Unknown
+    } else if code == STILL_ACTIVE {
+        Liveness::Alive
+    } else {
+        Liveness::Dead
+    };
     unsafe { CloseHandle(handle) };
-    alive
+    result
 }
 
 #[cfg(test)]
@@ -200,6 +240,11 @@ mod tests {
         let live_stage = stage(&root, &format!(".publish-image-{}-12345", live.0.id()));
         stage(&root, &format!(".update-{dead}"));
         stage(&root, ".prepare-editor-12345-1");
+        // Out-of-range pids are never classified, however dead they
+        // look: the names did not come from a real transaction.
+        let out_of_range = stage(&root, ".update-4294967295-12345");
+        let above_pid_t = stage(&root, ".update-2147483648-12345");
+        let zero = stage(&root, ".update-0-12345");
         fs::write(root.join(format!(".update-{dead}-99999")), b"not a directory").unwrap();
         fs::write(root.join("keepme.txt"), b"user file").unwrap();
         fs::write(root.join("update-in-progress.toml"), b"journal").unwrap();
@@ -212,6 +257,9 @@ mod tests {
         }
         assert!(own.is_dir());
         assert!(live_stage.is_dir());
+        assert!(out_of_range.is_dir());
+        assert!(above_pid_t.is_dir());
+        assert!(zero.is_dir());
         assert!(root.join("keepme.txt").is_file());
         assert!(root.join("update-in-progress.toml").is_file());
         assert!(root.join("backup").is_dir());
