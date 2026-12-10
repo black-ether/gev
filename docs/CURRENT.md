@@ -2,8 +2,12 @@
 
 **Branch** · `main`. A9.2c is ready for acceptance at `4d1e62d`
 (hardening from the A9.4 independent verification; D1–D3 fixes and
-the D4 documentation). It stops here for acceptance before A9.3.
-Nothing is published.
+the D4 documentation). The
+[twelve-job four-platform gate](https://github.com/black-ether/gev/actions/runs/48469222830)
+for this checkpoint (run on `5b1ca5e`, the commit that added this
+record) is green: test, lifecycle and installer jobs all pass on
+Windows, Linux, Apple Silicon macOS and Intel macOS. It stops here
+for acceptance before A9.3. Nothing is published.
 
 Accepted baseline: A9.2b, implementation under verification at
 `223b6b0`, acceptance evidence recorded at `287fb54`. Verification
