@@ -142,6 +142,7 @@ impl EditorPlan {
         target: Target,
         current: Option<&str>,
         next: &str,
+        installing: bool,
     ) -> Result<Option<Self>, String> {
         let live = registry.join(EDITOR);
         let before = match checked_metadata(&live, true) {
@@ -156,7 +157,14 @@ impl EditorPlan {
                 }
                 Registration::read(&live, target)?
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && current.is_some() => return Ok(None),
+            // A managed install whose editor is not registered keeps it
+            // that way across updates — registration is user-controlled.
+            // An explicit installation (first install, a membership
+            // addition, or a rollback restoring a generation that had
+            // the editor) is the exception: it registers from source.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && current.is_some() && !installing => {
+                return Ok(None)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("cannot inspect the registered editor: {e}")),
         };
@@ -189,6 +197,36 @@ impl EditorPlan {
         Ok(Some(Self {
             before,
             after: Registration::read(&dest, target)?,
+        }))
+    }
+
+    /// Plan a membership removal: the after state is no registration.
+    /// Only the managed official editor is removed; an absent
+    /// registration needs no plan, and a user package or alternative
+    /// registration is left exactly as it is (it was never the
+    /// managed component).
+    pub(super) fn stage_removal(
+        staging: &Path,
+        registry: &Path,
+        target: Target,
+        current: &str,
+    ) -> Result<Option<Self>, String> {
+        let live = registry.join(EDITOR);
+        match checked_metadata(&live, true) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot inspect the registered editor: {e}")),
+        }
+        if validate_editor(&live.join(PACKAGE), target, current).is_err() {
+            return Ok(None);
+        }
+        let Some(before) = Registration::read(&live, target)? else {
+            return Ok(None);
+        };
+        before.copy_to(&live, &staging.join("before"), target)?;
+        Ok(Some(Self {
+            before: Some(before),
+            after: None,
         }))
     }
 

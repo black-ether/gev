@@ -283,6 +283,68 @@ fn eligibility_binds_running_location_channel_and_inventory() {
 }
 
 #[test]
+fn managed_install_opens_for_every_component_set() {
+    let target = Target::native().unwrap();
+    let home = Home::new();
+    let exe = home.install(target, Channel::Stable, "0.1.0");
+    let manifest_path = exe.with_file_name(MANIFEST);
+    let full = fs::read_to_string(&manifest_path).unwrap();
+    // Every A9.3b set opens: the full set, core + editor, core + rrg,
+    // and core only. Membership lives in files/editor_package alone.
+    let core_only_files = format!(
+        "files = [\"{}\"]",
+        target.core
+    );
+    let full_files = format!(
+        "files = [\"{}\", \"{}\"]",
+        target.core, target.companion
+    );
+    for (files, editor_package) in [
+        (full_files.as_str(), "gev-editor"),
+        (core_only_files.as_str(), "gev-editor"),
+        (full_files.as_str(), ""),
+        (core_only_files.as_str(), ""),
+    ] {
+        let mut text = full.replace(full_files.as_str(), files);
+        text = text.replace("editor_package = \"gev-editor\"", &format!("editor_package = \"{editor_package}\""));
+        fs::write(&manifest_path, text).unwrap();
+        let managed = ManagedInstall::open(&exe, home.root(), "0.1.0", target)
+            .unwrap_or_else(|e| panic!("set ({files}, {editor_package:?}) refused: {e}"));
+        assert_eq!(managed.manifest.has_companion(target), files == full_files);
+        assert_eq!(managed.manifest.has_editor(), editor_package == "gev-editor");
+        drop(managed);
+    }
+    // Sets that name no core, duplicate a member, reorder the pair or
+    // name an unknown editor package are not managed sets.
+    for (files, editor_package) in [
+        (
+            format!("files = [\"{}\"]", target.companion),
+            "gev-editor".to_string(),
+        ),
+        (
+            format!("files = [\"{}\", \"{}\"]", target.core, target.core),
+            "gev-editor".to_string(),
+        ),
+        (
+            format!("files = [\"{}\", \"{}\"]", target.companion, target.core),
+            "gev-editor".to_string(),
+        ),
+        (full_files.clone(), "someone-else".to_string()),
+    ] {
+        let mut text = full.replace(full_files.as_str(), &files);
+        text = text.replace(
+            "editor_package = \"gev-editor\"",
+            &format!("editor_package = \"{editor_package}\""),
+        );
+        fs::write(&manifest_path, text).unwrap();
+        assert!(
+            ManagedInstall::open(&exe, home.root(), "0.1.0", target).is_err(),
+            "invalid set ({files}, {editor_package}) opened"
+        );
+    }
+}
+
+#[test]
 fn ignores_other_channels_drafts_and_downgrades() {
     let target = Target::native().unwrap();
     let mut server = Server::start(|_| {

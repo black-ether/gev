@@ -35,10 +35,25 @@ pub(in crate::update) fn activate(
 enum Source<'a> {
     Local {
         binaries: &'a Path,
-        editor: &'a Path,
+        editor: Option<&'a Path>,
     },
     Release(&'a Path, &'a BundleSeal),
     Backup(&'a Journal),
+}
+
+/// What this transaction does to the editor component, derived from
+/// the before/after component sets and the source — never from the
+/// bundle or the source directory alone, so an update cannot add or
+/// remove the editor and a rollback restores the retained set.
+enum EditorIntent {
+    /// Stage the editor package from this path. `installing` is true
+    /// when the editor enters the set with this transaction (first
+    /// install, membership addition, rollback to a generation that
+    /// had it): registration then happens even though none is live.
+    Install(PathBuf, bool),
+    /// The editor leaves the set: plan its unregistration.
+    Remove,
+    None,
 }
 
 fn apply(
@@ -73,9 +88,26 @@ fn apply(
     super::sweep_install(&lock.root);
     super::sweep_registry(&registry);
     let retained = retained::load(&lock.root)?;
-    let (binaries, editor_package) = match &source {
-        Source::Local { binaries, editor } => (binaries.to_path_buf(), Some(editor.to_path_buf())),
-        Source::Release(bundle, _) => (bundle.join("bin"), Some(bundle.join(archive::EDITOR_DIR))),
+    let prev_editor = previous.is_some_and(|manifest| manifest.has_editor());
+    let (binaries, intent) = match &source {
+        Source::Local { binaries, editor } => {
+            let intent = match editor {
+                Some(path) if next.has_editor() => {
+                    EditorIntent::Install(path.to_path_buf(), !prev_editor)
+                }
+                None if prev_editor && !next.has_editor() => EditorIntent::Remove,
+                _ => EditorIntent::None,
+            };
+            (binaries.to_path_buf(), intent)
+        }
+        Source::Release(bundle, _) => {
+            let intent = if next.has_editor() {
+                EditorIntent::Install(bundle.join(archive::EDITOR_DIR), false)
+            } else {
+                EditorIntent::None
+            };
+            (bundle.join("bin"), intent)
+        }
         Source::Backup(backup) => {
             let editor = backup
                 .editor
@@ -83,9 +115,14 @@ fn apply(
                 .map(|editor| editor.backup_package(&registry, &backup.id, target))
                 .transpose()?
                 .flatten();
+            let intent = match editor {
+                Some(path) => EditorIntent::Install(path, true),
+                None if prev_editor && !next.has_editor() => EditorIntent::Remove,
+                _ => EditorIntent::None,
+            };
             (
                 retained::workspace(&lock.root, backup).join("before"),
-                editor,
+                intent,
             )
         }
     };
@@ -96,13 +133,13 @@ fn apply(
     for path in [&before, &after] {
         fs::create_dir(path).map_err(|e| format!("cannot create transaction image: {e}"))?;
     }
-    if previous.is_some() {
-        for name in [target.core, target.companion, MANIFEST] {
+    if let Some(previous) = previous {
+        for name in previous.files.iter().map(String::as_str).chain([MANIFEST]) {
             copy_managed_file(&lock.root, &before, name)
                 .map_err(|e| format!("cannot snapshot installed {name}: {e}"))?;
         }
     }
-    for name in [target.core, target.companion] {
+    for name in next.files.iter().map(String::as_str) {
         if matches!(source, Source::Local { .. }) {
             // Cargo hard-links its local build outputs into target/release.
             // The installer reads those explicit inputs into private files.
@@ -127,26 +164,37 @@ fn apply(
         sync_managed_directory(path)
             .map_err(|e| format!("cannot sync transaction snapshot: {e}"))?;
     }
-    let images = images::ImagePlan::capture(stage.path(), target, previous.is_some())?;
+    let images = images::ImagePlan::capture(
+        stage.path(),
+        target,
+        previous.map(|manifest| manifest.has_companion(target)),
+        next.has_companion(target),
+    )?;
     if !images.matches_before(&lock.root, target)? {
         return Err("installation changed while taking its transaction snapshot".into());
     }
 
     let editor_stage = Staging::new(&registry, "prepare-editor").map_err(|e| e.to_string())?;
-    let editor = editor_package
-        .as_deref()
-        .map(|editor_package| {
-            editor::EditorPlan::stage(
-                editor_stage.path(),
-                &registry,
-                editor_package,
-                target,
-                previous.map(|manifest| manifest.version.as_str()),
-                &next.version,
-            )
-        })
-        .transpose()?
-        .flatten();
+    let editor = match &intent {
+        EditorIntent::Install(package, installing) => editor::EditorPlan::stage(
+            editor_stage.path(),
+            &registry,
+            package,
+            target,
+            previous.map(|manifest| manifest.version.as_str()),
+            &next.version,
+            *installing,
+        )?,
+        EditorIntent::Remove => editor::EditorPlan::stage_removal(
+            editor_stage.path(),
+            &registry,
+            target,
+            &previous
+                .ok_or("editor removal without a previous installation")?
+                .version,
+        )?,
+        EditorIntent::None => None,
+    };
     match &source {
         Source::Release(_, seal) => {
             let editor_path = editor
@@ -342,12 +390,43 @@ pub(super) fn prepared_is_unchanged(
     Ok(true)
 }
 
+/// Parse the installer's component list (`core`, `core,rrg`,
+/// `core,editor`, `core,rrg,editor`) into (companion, editor)
+/// membership. gev is always a member; anything else is a usage
+/// error.
+fn parse_components(text: &str) -> Option<(bool, bool)> {
+    let mut core = false;
+    let mut companion = false;
+    let mut editor = false;
+    for part in text.split(',') {
+        match part {
+            "core" => core = true,
+            "rrg" => companion = true,
+            "editor" => editor = true,
+            _ => return None,
+        }
+    }
+    core.then_some((companion, editor))
+}
+
 pub(crate) fn install_command(args: &[OsString]) -> i32 {
-    let [channel, root, source, editor_package] = args else {
-        eprintln!(
-            "Usage: gev --managed-install <stable|dev> <bin-dir> <source-bin-dir> <editor-package>"
-        );
-        return 2;
+    let (channel, root, source, editor_package, components) = match args {
+        [channel, root, source, editor_package] => {
+            (channel, root, source, editor_package, None)
+        }
+        [channel, root, source, editor_package, components] => (
+            channel,
+            root,
+            source,
+            editor_package,
+            Some(components),
+        ),
+        _ => {
+            eprintln!(
+                "Usage: gev --managed-install <stable|dev> <bin-dir> <source-bin-dir> <editor-package|none> [components]"
+            );
+            return 2;
+        }
     };
     let channel = match channel.to_str() {
         Some("stable") => Channel::Stable,
@@ -395,8 +474,7 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
             }
             if before.channel != channel
                 || before.target != target.triple
-                || before.files != [target.core, target.companion]
-                || before.editor_package != "gev-editor"
+                || !before.set_is_valid(target)
                 || before.config_root.canonicalize().ok().as_ref()
                     != Some(&managed_config_root(&home, channel)?)
             {
@@ -405,13 +483,44 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
                 );
             }
         }
+        // The component set: the installer's explicit list when one is
+        // given (a membership change is an installer operation), the
+        // existing set on a plain refresh, and the full set on a
+        // first install through the legacy four-argument form.
+        let (want_companion, want_editor) = match components {
+            Some(text) => text
+                .to_str()
+                .and_then(parse_components)
+                .ok_or("invalid component list (expected e.g. core,rrg,editor)")?,
+            None => match &before {
+                Some(before) => (before.has_companion(target), before.has_editor()),
+                None => (true, true),
+            },
+        };
+        let editor_path = if want_editor {
+            let path = Path::new(editor_package);
+            if editor_package.to_str() == Some("none") {
+                return Err("the editor is in the component set but no editor package was given".into());
+            }
+            Some(path)
+        } else {
+            None
+        };
+        let mut files = vec![target.core.to_string()];
+        if want_companion {
+            files.push(target.companion.into());
+        }
         let after = InstallManifest {
             channel,
             version: next.to_string(),
             target: target.triple.into(),
             config_root: config,
-            files: vec![target.core.into(), target.companion.into()],
-            editor_package: "gev-editor".into(),
+            files,
+            editor_package: if want_editor {
+                "gev-editor".into()
+            } else {
+                String::new()
+            },
         };
         apply(
             &lock,
@@ -419,7 +528,7 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
             &after,
             Source::Local {
                 binaries: &source,
-                editor: Path::new(editor_package),
+                editor: editor_path,
             },
         )
     })();

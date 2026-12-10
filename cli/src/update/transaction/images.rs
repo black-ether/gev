@@ -23,19 +23,24 @@ pub(super) struct ImagePlan {
 #[serde(deny_unknown_fields)]
 struct Inventory {
     core: FileSeal,
-    companion: FileSeal,
+    /// The companion is in this image's component set exactly when a
+    /// seal is present (A9.3b). A9.2-era inventories always carry the
+    /// field, so they parse unchanged; a set without the companion
+    /// omits it, which only A9.3b readers produce or consume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    companion: Option<FileSeal>,
     marker: FileSeal,
 }
 
 impl Inventory {
-    fn read(root: &Path, target: Target) -> Result<Self, String> {
+    fn read(root: &Path, target: Target, companion: bool) -> Result<Self, String> {
         let read = |name| {
             FileSeal::read_executable(root, name)
                 .map_err(|e| format!("cannot read transaction image {name}: {e}"))
         };
         Ok(Self {
             core: read(target.core)?,
-            companion: read(target.companion)?,
+            companion: companion.then(|| read(target.companion)).transpose()?,
             marker: FileSeal::read(root, MANIFEST, MAX_METADATA)
                 .map_err(|e| format!("cannot read transaction image {MANIFEST}: {e}"))?,
         })
@@ -43,12 +48,17 @@ impl Inventory {
 }
 
 impl ImagePlan {
-    pub(super) fn capture(work: &Path, target: Target, has_before: bool) -> Result<Self, String> {
+    pub(super) fn capture(
+        work: &Path,
+        target: Target,
+        before_companion: Option<bool>,
+        after_companion: bool,
+    ) -> Result<Self, String> {
         Ok(Self {
-            before: has_before
-                .then(|| Inventory::read(&work.join("before"), target))
+            before: before_companion
+                .map(|companion| Inventory::read(&work.join("before"), target, companion))
                 .transpose()?,
-            after: Inventory::read(&work.join("after"), target)?,
+            after: Inventory::read(&work.join("after"), target, after_companion)?,
         })
     }
 
@@ -58,7 +68,7 @@ impl ImagePlan {
 
     pub(super) fn matches_before(&self, root: &Path, target: Target) -> Result<bool, String> {
         if let Some(before) = &self.before {
-            return Ok(&Inventory::read(root, target)? == before);
+            return Ok(&Inventory::read(root, target, before.companion.is_some())? == before);
         }
         for name in [target.core, target.companion, MANIFEST] {
             match fs::symlink_metadata(root.join(name)) {
@@ -94,9 +104,6 @@ impl ImagePlan {
             }
             return Ok(None);
         };
-        if Inventory::read(image, target)? != *expected {
-            return Err("transaction image snapshots changed".into());
-        }
         let mut file = open_managed_file(image, MANIFEST)
             .map_err(|e| format!("cannot open snapshotted install marker: {e}"))?;
         let bytes = read_limited(&mut file, MAX_METADATA, MANIFEST)?;
@@ -106,10 +113,14 @@ impl ImagePlan {
             || marker.target != target.triple
             || marker.channel != journal.channel
             || marker.config_root.canonicalize().ok() != journal.config_root.canonicalize().ok()
-            || marker.files != [target.core, target.companion]
-            || marker.editor_package != "gev-editor"
+            || !marker.set_is_valid(target)
         {
             return Err("snapshotted install marker disagrees with the journal".into());
+        }
+        // The marker's own component set decides which binaries its
+        // inventory must hold; the two must agree exactly.
+        if Inventory::read(image, target, marker.has_companion(target))? != *expected {
+            return Err("transaction image snapshots changed".into());
         }
         Ok(Some(bytes))
     }
@@ -229,8 +240,8 @@ fn reconcile(
         ),
         (
             target.companion,
-            desired.map(|files| &files.companion),
-            alternative.map(|files| &files.companion),
+            desired.and_then(|files| files.companion.as_ref()),
+            alternative.and_then(|files| files.companion.as_ref()),
         ),
     ] {
         replace_image(&install.root, image, journal, name, wanted, other, boundary)?;
@@ -533,8 +544,8 @@ mod tests {
                 production,
                 previous: None,
                 images: Some(ImagePlan {
-                    before: Some(Inventory::read(&work.join("before"), target).unwrap()),
-                    after: Inventory::read(&work.join("after"), target).unwrap(),
+                    before: Some(Inventory::read(&work.join("before"), target, true).unwrap()),
+                    after: Inventory::read(&work.join("after"), target, true).unwrap(),
                 }),
                 editor,
             };
@@ -614,8 +625,8 @@ mod tests {
             assert!(recover_at(&self.root, self.home.path()).unwrap());
             assert!(!recover_at(&self.root, self.home.path()).unwrap());
             assert_eq!(
-                Inventory::read(&self.root, self.target).unwrap(),
-                Inventory::read(&self.work.join(outcome), self.target).unwrap()
+                Inventory::read(&self.root, self.target, true).unwrap(),
+                Inventory::read(&self.work.join(outcome), self.target, true).unwrap()
             );
             assert!(!self.root.join(JOURNAL).exists());
             if let Some(registry) = &self.registry {
@@ -643,11 +654,11 @@ mod tests {
         for point in ["claim-published", "applying", "backup-index", "backup-pruned",
             "retired-marker", "retired-cleanup", "claim-released", "journal-removed"] {
             let fixture = Fixture::make(Some(Some(false)), true);
-            let expected = Inventory::read(&fixture.work.join("after"), fixture.target).unwrap();
+            let expected = Inventory::read(&fixture.work.join("after"), fixture.target, true).unwrap();
             fixture.kill_at(point);
             assert_eq!(recover_at(&fixture.root, fixture.home.path()).unwrap(), point != "journal-removed");
             assert!(!recover_at(&fixture.root, fixture.home.path()).unwrap());
-            assert_eq!(Inventory::read(&fixture.root, fixture.target).unwrap(), expected);
+            assert_eq!(Inventory::read(&fixture.root, fixture.target, true).unwrap(), expected);
             let index = retained::load(&fixture.root).unwrap().unwrap();
             assert_eq!(index.before_version.as_deref(), Some("1.0.0"));
             assert_eq!(index.after_version, "1.1.0");
@@ -763,7 +774,7 @@ mod tests {
     #[test]
     fn invalid_prior_snapshot_blocks_writes_before_recovery() {
         let fixture = Fixture::new();
-        let active = Inventory::read(&fixture.root, fixture.target).unwrap();
+        let active = Inventory::read(&fixture.root, fixture.target, true).unwrap();
         fs::write(
             fixture.work.join("before").join(fixture.target.core),
             "changed",
@@ -773,7 +784,7 @@ mod tests {
             .unwrap_err()
             .contains("snapshots changed"));
         assert_eq!(
-            Inventory::read(&fixture.root, fixture.target).unwrap(),
+            Inventory::read(&fixture.root, fixture.target, true).unwrap(),
             active
         );
         assert!(fixture.root.join(JOURNAL).exists());

@@ -108,6 +108,29 @@ struct InstallManifest {
     editor_package: String,
 }
 
+impl InstallManifest {
+    /// The managed component set (A9.3b): gev is always installed;
+    /// rrg is in the set exactly when the manifest lists it, and the
+    /// editor is in the set exactly when `editor_package` names the
+    /// official package (empty means no managed editor). The set is
+    /// encoded in these existing fields only — the manifest format
+    /// itself is unchanged from A9.2, so a manifest written by an
+    /// earlier release still parses; every pre-A9.3b manifest
+    /// describes the full set.
+    fn has_companion(&self, target: Target) -> bool {
+        self.files.iter().any(|file| file == target.companion)
+    }
+
+    fn has_editor(&self) -> bool {
+        self.editor_package == "gev-editor"
+    }
+
+    fn set_is_valid(&self, target: Target) -> bool {
+        (self.files == [target.core] || self.files == [target.core, target.companion])
+            && (self.has_editor() || self.editor_package.is_empty())
+    }
+}
+
 struct ManagedInstall {
     root: PathBuf,
     manifest: InstallManifest,
@@ -135,8 +158,7 @@ impl ManagedInstall {
         let current = Version::parse(version).map_err(|_| "running gev has an invalid version")?;
         if manifest.version != version
             || manifest.target != target.triple
-            || manifest.files != [target.core, target.companion]
-            || manifest.editor_package != "gev-editor"
+            || !manifest.set_is_valid(target)
             || version_channel(&current).is_none()
             || (manifest.channel == Channel::Stable && !current.pre.is_empty())
         {
