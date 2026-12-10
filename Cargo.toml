@@ -7,9 +7,20 @@ license = "Apache-2.0"
 repository = "https://github.com/black-ether/gev"
 keywords = ["cli", "tree-sitter", "outline", "code-navigation", "llm"]
 categories = ["command-line-utilities", "development-tools"]
-# Dev-only output trees (benchmark/eval results) stay in the repo,
-# out of the published crate.
-exclude = ["/results", "/eval"]
+# The package root is the repository root, so the published crate is
+# limited to rrg itself: sources, the build script, the embedded
+# language profiles, tests with their fixtures, the readme and the
+# license text. Repository infrastructure (docs, scripts, the other
+# packages, CI) never ships in the crate.
+include = [
+    "/src/**/*",
+    "/tests/**/*",
+    "/fixtures/**/*",
+    "/profiles/**/*",
+    "/build.rs",
+    "/README.md",
+    "/LICENSE-APACHE",
+]
 
 [[bin]]
 name = "rrg"
