@@ -44,7 +44,7 @@ crossterm = "=0.29.0"
 unicode-width = "=0.2.3"
 # Theme file (`theme.toml`): pinned exactly as the `rrg`
 # crate pins them (see ../Cargo.toml).
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 toml = "=1.2.3"
 # AI feature (Phase 1, see docs/tui/AI.md): the HTTP
 # client for the OpenAI-compatible chat-completions call.

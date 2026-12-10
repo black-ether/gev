@@ -28,7 +28,7 @@ test-support = []
 # unchanged from gev's manifest at the A7c extraction: the
 # versions the moved modules were built and verified
 # against in gev are the versions they build against here.
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.154"
 toml = "=1.2.3"
 # The HTTP client for the OpenAI-compatible

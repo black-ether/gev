@@ -41,7 +41,7 @@ crossterm = "=0.29.0"
 serde_json = "=1.0.154"
 # Extension manifests use the TOML parser and Serde already linked by gev-ai.
 toml = "=1.2.3"
-serde = "=1.0.229"
+serde = "=1.0.230"
 # Release HTTPS, SHA-256, version precedence, and DEFLATE reuse existing
 # locked crates. Archive readers are platform-specific and only parse entries.
 ureq = { version = "=3.1.4", features = ["rustls", "json"] }
