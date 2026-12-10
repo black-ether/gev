@@ -680,6 +680,18 @@ was done; each needs Jojo's explicit authorization:
 
 ### A9.3b — Modular managed installation and distribution
 
+**Outcome (2026-12-10).** Implemented as planned below and
+complete at `5fd5a77`; four-platform gate
+[run 48520300665](https://github.com/black-ether/gev/actions/runs/48520300665)
+green, 12/12 jobs (the first run, 48517649274, failed the
+Windows installer job on PowerShell's unquoted-list binding —
+fixed — and the macos-15 test job on a runner network outage).
+The set is encoded in the existing manifest fields, retained
+generations are set-scoped through the retained journal and its
+before image, and A9.2-format compatibility is fixture-verified.
+Steady-state footprints: core 32.1 MB, full set 228.7 MB.
+Detail in `docs/CURRENT.md`. Awaiting independent acceptance.
+
 Approved 2026-12-10 for the initial release, on the component-set
 approach. Product contract: **gev is the only mandatory
 component**; gev-editor remains an optional registered extension;

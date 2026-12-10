@@ -113,9 +113,16 @@ existing transaction machinery is reused throughout.
   difference is this slice's code growth in gev). A core-only
   installation is ~86% smaller than the full set at steady
   state.
-- The four-platform CI gate for this checkpoint is the
-  acceptance evidence; its run is recorded in the A9.3b section
-  of `docs/A9-PLAN.md` when green.
+- Four-platform gate: the first A9.3b run (48517649274) failed
+  two jobs — the Windows installer (an unquoted
+  `-Components core,rrg,editor` argument binds space-joined in
+  PowerShell and was refused; the split now accepts commas and
+  whitespace) and macos-15 test (a runner network outage: DNS to
+  index.crates.io lost mid-fetch, no code cause). The re-run on
+  the fixed tree,
+  [run 48520300665](https://github.com/black-ether/gev/actions/runs/48520300665),
+  is green, 12/12 jobs. A9.3b's implementation is complete at
+  `5fd5a77`.
 
 ## Still outstanding
 
