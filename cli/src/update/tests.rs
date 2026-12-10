@@ -345,6 +345,43 @@ fn managed_install_opens_for_every_component_set() {
 }
 
 #[test]
+fn subset_manifests_are_refused_by_the_a92_install_validation() {
+    // The A9.2c engine's ManagedInstall::open predicate, mirrored:
+    // it required the full set, so an older engine refuses every
+    // subset installation at open — read-only, before anything is
+    // modified — while the A9.3b validation accepts all four sets.
+    let target = Target::native().unwrap();
+    let legacy_accepts = |files: &[String], editor_package: &str| {
+        files == [target.core.to_string(), target.companion.to_string()]
+            && editor_package == "gev-editor"
+    };
+    for (companion, editor) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut files = vec![target.core.to_string()];
+        if companion {
+            files.push(target.companion.to_string());
+        }
+        let manifest = InstallManifest {
+            channel: Channel::Stable,
+            version: "0.1.0".into(),
+            target: target.triple.into(),
+            config_root: PathBuf::from("/config"),
+            files: files.clone(),
+            editor_package: if editor {
+                "gev-editor".into()
+            } else {
+                String::new()
+            },
+        };
+        assert!(manifest.set_is_valid(target));
+        assert_eq!(
+            legacy_accepts(&files, &manifest.editor_package),
+            companion && editor,
+            "legacy predicate for set ({companion}, {editor})"
+        );
+    }
+}
+
+#[test]
 fn ignores_other_channels_drafts_and_downgrades() {
     let target = Target::native().unwrap();
     let mut server = Server::start(|_| {

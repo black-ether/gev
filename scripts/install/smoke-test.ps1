@@ -126,9 +126,11 @@ function Run-Scenario([string]$Order) {
     }
 }
 
-# Component sets (A9.3b): a core-only install is first-class,
-# membership changes go through the installer, a plain refresh
-# keeps the set, and rollback restores the previous set.
+# Component sets (A9.3b, as amended by Hana's design review): a
+# core-only install is first-class, membership changes go through
+# the installer, a plain refresh keeps the set, same-set rollback
+# works, and a membership change invalidates the retained
+# generation — rollback never undoes a component choice.
 function Run-Components {
     $SB = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-smoke-" + [System.Guid]::NewGuid().ToString('N'))
     $FakeHome = Join-Path $SB 'home'
@@ -153,23 +155,84 @@ function Run-Components {
 
         & $Install -NoPath -Channel stable -From $From | Out-Null
         Check 'components: refresh keeps core-only set' (-not (Test-Path (Join-Path $Bin 'rrg.exe')))
+        & (Join-Path $Bin 'gev.exe') --rollback | Out-Null
+        Check 'components: same-set rollback succeeds' ($LASTEXITCODE -eq 0)
+        Check 'components: rollback keeps core-only set' (-not (Test-Path (Join-Path $Bin 'rrg.exe')))
 
-        & $Install -NoPath -Channel stable -From $From -Components core,rrg,editor | Out-Null
+        $errFile = Join-Path $SB 'addition.err'
+        & $Install -NoPath -Channel stable -From $From -Components core,rrg,editor 2>$errFile | Out-Null
         Check 'components: addition installs rrg' (Test-Path (Join-Path $Bin 'rrg.exe'))
         $env:GEV_CONFIG_DIR = Join-Path $FakeHome '.config\gev'
         $list = & (Join-Path $Bin 'gev.exe') ext list
         Check 'components: addition registers the editor' ([bool]($list -match '(?m)^gev-editor '))
         $env:GEV_CONFIG_DIR = Join-Path $SB 'ambient-junk'
+        Check 'components: membership change invalidates with notice' `
+            ((Get-Content -Raw $errFile) -match 'component set changed')
 
+        & (Join-Path $Bin 'gev.exe') --rollback | Out-Null
+        Check 'components: rollback across a set change is unavailable' ($LASTEXITCODE -ne 0)
+        Check 'components: refused rollback keeps rrg' (Test-Path (Join-Path $Bin 'rrg.exe'))
+        $env:GEV_CONFIG_DIR = Join-Path $FakeHome '.config\gev'
+        $list = & (Join-Path $Bin 'gev.exe') ext list
+        Check 'components: refused rollback keeps the editor' ([bool]($list -match '(?m)^gev-editor '))
+        $env:GEV_CONFIG_DIR = Join-Path $SB 'ambient-junk'
+
+        & $Install -NoPath -Channel stable -From $From | Out-Null
         & $Install -NoPath -Channel stable -From $From -Components core | Out-Null
         Check 'components: removal drops rrg' (-not (Test-Path (Join-Path $Bin 'rrg.exe')))
         Check 'components: removal unregisters the editor' (-not (Test-Path $Reg))
         & (Join-Path $Bin 'gev.exe') --rollback | Out-Null
-        Check 'components: rollback restores the full set' ($LASTEXITCODE -eq 0)
-        Check 'components: rolled-back rrg is back' (Test-Path (Join-Path $Bin 'rrg.exe'))
-        $env:GEV_CONFIG_DIR = Join-Path $FakeHome '.config\gev'
-        $list = & (Join-Path $Bin 'gev.exe') ext list
-        Check 'components: rolled-back editor is back' ([bool]($list -match '(?m)^gev-editor '))
+        Check 'components: rollback after removal is unavailable' ($LASTEXITCODE -ne 0)
+        Check 'components: set stays core-only after removal' (-not (Test-Path (Join-Path $Bin 'rrg.exe')))
+    } finally {
+        $env:HOME = $oldHome
+        $env:LOCALAPPDATA = $oldLocal
+        Remove-Item -Recurse -Force $SB -ErrorAction SilentlyContinue
+    }
+}
+
+# Managed-file ownership (A9.3b amendment): an unmanaged file is
+# never taken over silently, and a managed binary replaced
+# outside the installer is detected against the retained record.
+function Run-TakeOver {
+    $SB = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+    $FakeHome = Join-Path $SB 'home'
+    $FakeLocal = Join-Path $SB 'localappdata'
+    New-Item -ItemType Directory -Force $FakeHome, $FakeLocal | Out-Null
+    $oldHome = $env:HOME
+    $oldLocal = $env:LOCALAPPDATA
+    $env:GEV_CONFIG_DIR = Join-Path $SB 'ambient-junk'
+    try {
+        $env:HOME = $FakeHome
+        $env:LOCALAPPDATA = $FakeLocal
+        $Bin = Join-Path $FakeLocal 'gev\bin'
+        New-Item -ItemType Directory -Force $Bin | Out-Null
+        $rrg = Join-Path $Bin 'rrg.exe'
+        [System.IO.File]::WriteAllText($rrg, "unmanaged rrg`n")
+
+        $blocked = $false
+        try { & $Install -NoPath -Channel stable -From $From -Components core,rrg | Out-Null }
+        catch { $blocked = $true }
+        Check 'takeover: unmanaged rrg blocks the addition' $blocked
+        Check 'takeover: refused addition leaves the file' `
+            ([System.IO.File]::ReadAllText($rrg).Contains('unmanaged rrg'))
+        Check 'takeover: refused addition writes no manifest' `
+            (-not (Test-Path (Join-Path $Bin 'gev-install.toml')))
+
+        & $Install -NoPath -Channel stable -From $From -Components core,rrg -TakeOver | Out-Null
+        Check 'takeover: managed rrg runs' ((& $rrg --version) -match '^rrg ')
+        Check 'takeover: unmanaged file preserved aside' `
+            ([System.IO.File]::ReadAllText("$rrg.unmanaged").Contains('unmanaged rrg'))
+
+        & $Install -NoPath -Channel stable -From $From | Out-Null
+        $bytes = [System.IO.File]::ReadAllBytes($rrg)
+        [System.IO.File]::WriteAllBytes($rrg, $bytes + [byte[]](0x41))
+        $blocked = $false
+        try { & $Install -NoPath -Channel stable -From $From | Out-Null }
+        catch { $blocked = $true }
+        Check 'takeover: replaced managed binary blocks the refresh' $blocked
+        & $Install -NoPath -Channel stable -From $From -TakeOver | Out-Null
+        Check 'takeover: adopted refresh restores a working rrg' ((& $rrg --version) -match '^rrg ')
     } finally {
         $env:HOME = $oldHome
         $env:LOCALAPPDATA = $oldLocal
@@ -180,6 +243,7 @@ function Run-Components {
 Run-Scenario 'stable-first'
 Run-Scenario 'dev-first'
 Run-Components
+Run-TakeOver
 
 if ($script:Failures -gt 0) {
     Write-Host "smoke-test: $script:Failures failure(s)"

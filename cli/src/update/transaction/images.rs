@@ -511,18 +511,28 @@ mod tests {
         /// A core-only installation: no companion anywhere, no
         /// editor in the manifest set (A9.3b subset fixture).
         fn core_only() -> Self {
-            Self::make_with(None, false, true)
+            Self::make_with(None, false, (true, true))
+        }
+
+        /// A production membership change: the before image is the
+        /// full set, the after image is core-only (A9.3b amendment).
+        /// A registry exists (production journals require one) but
+        /// no editor registration is staged.
+        fn membership() -> Self {
+            Self::make_with(Some(None), true, (false, true))
         }
 
         fn make(registration: Option<Option<bool>>, production: bool) -> Self {
-            Self::make_with(registration, production, false)
+            Self::make_with(registration, production, (false, false))
         }
 
         fn make_with(
             registration: Option<Option<bool>>,
             production: bool,
-            subset: bool,
+            subsets: (bool, bool),
         ) -> Self {
+            let (subset_before, subset_after) = subsets;
+            let subset = subset_before;
             let temp = std::env::temp_dir().canonicalize().unwrap();
             let home = Staging::new(&temp, "image-crash").unwrap();
             let root = home.path().join("install");
@@ -535,15 +545,18 @@ mod tests {
             };
             let target = Target::for_installation().unwrap();
             fs::create_dir_all(&config).unwrap();
-            for (side, version) in [("before", "1.0.0"), ("after", "1.1.0")] {
+            for (side, version, side_subset) in [
+                ("before", "1.0.0", subset_before),
+                ("after", "1.1.0", subset_after),
+            ] {
                 let image = work.join(side);
                 fs::create_dir_all(&image).unwrap();
                 fs::write(image.join(target.core), format!("{version} core")).unwrap();
-                if !subset {
+                if !side_subset {
                     fs::write(image.join(target.companion), format!("{version} rrg")).unwrap();
                 }
                 let mut files = vec![target.core.to_string()];
-                if !subset {
+                if !side_subset {
                     files.push(target.companion.into());
                 }
                 let manifest = InstallManifest {
@@ -552,7 +565,7 @@ mod tests {
                     target: target.triple.into(),
                     config_root: config.clone(),
                     files,
-                    editor_package: if subset {
+                    editor_package: if side_subset {
                         String::new()
                     } else {
                         "gev-editor".into()
@@ -561,7 +574,7 @@ mod tests {
                 fs::write(image.join(MANIFEST), toml::to_string(&manifest).unwrap()).unwrap();
             }
             let mut names = vec![target.core, MANIFEST];
-            if !subset {
+            if !subset_before {
                 names.insert(1, target.companion);
             }
             for name in names {
@@ -615,9 +628,9 @@ mod tests {
                 previous: None,
                 images: Some(ImagePlan {
                     before: Some(
-                        Inventory::read(&work.join("before"), target, !subset).unwrap(),
+                        Inventory::read(&work.join("before"), target, !subset_before).unwrap(),
                     ),
-                    after: Inventory::read(&work.join("after"), target, !subset).unwrap(),
+                    after: Inventory::read(&work.join("after"), target, !subset_after).unwrap(),
                 }),
                 editor,
             };
@@ -740,6 +753,86 @@ mod tests {
             assert!(!fixture.registry.unwrap().join(".gev-managed-update").exists());
             assert!(!fixture.root.join("backup").join(format!("0.9.0-{}", "ed".repeat(16))).exists());
         }
+    }
+
+    #[test]
+    fn membership_change_invalidates_the_retained_generation() {
+        // Hana's membership policy, executed end to end: the
+        // transaction lands the core-only after state, but neither
+        // the generation retained before it nor the membership
+        // transaction itself survives as a rollback target.
+        let fixture = Fixture::membership();
+        assert!(recover_at(&fixture.root, fixture.home.path()).unwrap());
+        assert!(!recover_at(&fixture.root, fixture.home.path()).unwrap());
+        // Landed: the after image's core and manifest, no companion.
+        assert_eq!(
+            fs::read(fixture.root.join(fixture.target.core)).unwrap(),
+            b"1.1.0 core"
+        );
+        assert!(!fixture.root.join(fixture.target.companion).exists());
+        let marker: InstallManifest = crate::update::parse_toml(
+            &fs::read(fixture.root.join(MANIFEST)).unwrap(),
+            MANIFEST,
+        )
+        .unwrap();
+        assert_eq!(marker.files, [fixture.target.core.to_string()]);
+        assert!(marker.editor_package.is_empty());
+        // Invalidated: no retained index, and the membership
+        // workspace (including its before image) is pruned, while
+        // the pre-change generation's workspace is pruned by the
+        // ordinary previous-generation rule.
+        assert!(retained::load(&fixture.root).unwrap().is_none());
+        assert!(!fixture.work.exists());
+        assert!(
+            !fixture
+                .root
+                .join("backup")
+                .join(format!("0.9.0-{}", "ed".repeat(16)))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn retained_record_names_a_replaced_managed_binary() {
+        // The retained record is the after image of the last
+        // completed transaction. A live binary that differs from
+        // it is named; the record makes no claim for a caller
+        // whose component set differs from the record's.
+        let fixture = Fixture::new();
+        let plan = ImagePlan::capture(fixture.work.as_path(), fixture.target, Some(true), true)
+            .unwrap();
+        // The root still holds the before state: the core differs.
+        assert_eq!(
+            plan.record_mismatch(&fixture.root, fixture.target, true)
+                .unwrap(),
+            Some(fixture.target.core)
+        );
+        // Land the after state by hand: no mismatch.
+        for name in [fixture.target.core, fixture.target.companion, MANIFEST] {
+            fs::copy(fixture.work.join("after").join(name), fixture.root.join(name)).unwrap();
+        }
+        assert_eq!(
+            plan.record_mismatch(&fixture.root, fixture.target, true)
+                .unwrap(),
+            None
+        );
+        // Replace the companion outside any transaction: it is named.
+        fs::write(
+            fixture.root.join(fixture.target.companion),
+            b"user replacement",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.record_mismatch(&fixture.root, fixture.target, true)
+                .unwrap(),
+            Some(fixture.target.companion)
+        );
+        // A core-only caller is outside this record's set: no claim.
+        assert_eq!(
+            plan.record_mismatch(&fixture.root, fixture.target, false)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

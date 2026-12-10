@@ -142,9 +142,11 @@ run_scenario() {
     rm -rf "$SB"
 }
 
-# Component sets (A9.3b): a core-only install is first-class,
-# membership changes go through the installer, a plain refresh
-# keeps the set, and rollback restores the previous set.
+# Component sets (A9.3b, as amended by Hana's design review): a
+# core-only install is first-class, membership changes go through
+# the installer, a plain refresh keeps the set, same-set rollback
+# works, and a membership change invalidates the retained
+# generation — rollback never undoes a component choice.
 run_components() {
     SB=$(mktemp -d)
     export HOME="$SB/home"
@@ -164,25 +166,102 @@ run_components() {
     check "components: core-only manifest has no editor" \
         sh -c "grep -q 'editor_package = \"\"' '$BIN/gev-install.toml'"
 
-    # A plain refresh keeps the core-only set.
+    # A plain refresh keeps the core-only set, and the generation
+    # it retains rolls back within the same set.
     sh "$INSTALL" --stable --from "$FROM" >/dev/null
     check "components: refresh keeps core-only set" test ! -e "$BIN/rrg"
+    check "components: same-set rollback succeeds" "$BIN/gev" --rollback
+    check "components: rollback keeps core-only set" test ! -e "$BIN/rrg"
 
-    # Membership addition: rrg and the editor join the set.
-    sh "$INSTALL" --stable --from "$FROM" --components core,rrg,editor >/dev/null
+    # Membership addition: rrg and the editor join the set. The
+    # retained core-only generation is invalidated, with notice.
+    OUT=$(sh "$INSTALL" --stable --from "$FROM" --components core,rrg,editor 2>&1)
     check "components: addition installs rrg" test -x "$BIN/rrg"
     check "components: addition registers the editor" \
         sh -c "GEV_CONFIG_DIR='$HOME/.config/gev' '$BIN/gev' ext list | grep -q '^gev-editor '"
+    case "$OUT" in
+        *"component set changed"*)
+            echo "PASS components: membership change invalidates with notice" ;;
+        *)
+            echo "FAIL components: membership change invalidates with notice"
+            FAILURES=$((FAILURES + 1)) ;;
+    esac
 
-    # Membership removal: back to core only; the full set is the
-    # retained generation, and rollback restores it wholesale.
+    # Rollback must not undo the membership decision.
+    if "$BIN/gev" --rollback >/dev/null 2>&1; then
+        echo "FAIL components: rollback across a set change must be unavailable"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS components: rollback across a set change is unavailable"
+    fi
+    check "components: refused rollback keeps rrg" test -x "$BIN/rrg"
+    check "components: refused rollback keeps the editor" \
+        sh -c "GEV_CONFIG_DIR='$HOME/.config/gev' '$BIN/gev' ext list | grep -q '^gev-editor '"
+
+    # A refresh in the new set retains a same-set generation;
+    # membership removal invalidates it again.
+    sh "$INSTALL" --stable --from "$FROM" >/dev/null
     sh "$INSTALL" --stable --from "$FROM" --components core >/dev/null
     check "components: removal drops rrg" test ! -e "$BIN/rrg"
     check "components: removal unregisters the editor" test ! -e "$REG"
-    check "components: rollback restores the full set" "$BIN/gev" --rollback
-    check "components: rolled-back rrg is back" test -x "$BIN/rrg"
-    check "components: rolled-back editor is back" \
-        sh -c "GEV_CONFIG_DIR='$HOME/.config/gev' '$BIN/gev' ext list | grep -q '^gev-editor '"
+    if "$BIN/gev" --rollback >/dev/null 2>&1; then
+        echo "FAIL components: rollback after removal must be unavailable"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS components: rollback after removal is unavailable"
+    fi
+    check "components: set stays core-only after removal" test ! -e "$BIN/rrg"
+
+    unset GEV_CONFIG_DIR
+    rm -rf "$SB"
+}
+
+# Managed-file ownership (A9.3b amendment): an unmanaged file is
+# never taken over silently, and a managed binary replaced
+# outside the installer is detected against the retained record.
+run_takeover() {
+    SB=$(mktemp -d)
+    export HOME="$SB/home"
+    mkdir -p "$HOME"
+    HOME=$(CDPATH= cd -- "$HOME" && pwd -P)
+    SB=$(CDPATH= cd -- "$SB" && pwd -P)
+    export GEV_CONFIG_DIR="$SB/ambient-junk"
+    BIN="$HOME/.local/gev/bin"
+
+    # An unmanaged rrg already sits in the install directory.
+    mkdir -p "$BIN"
+    printf 'unmanaged rrg\n' > "$BIN/rrg"
+    if sh "$INSTALL" --stable --from "$FROM" --components core,rrg >/dev/null 2>&1; then
+        echo "FAIL takeover: unmanaged rrg must block the addition"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS takeover: unmanaged rrg blocks the addition"
+    fi
+    check "takeover: refused addition leaves the file" \
+        sh -c "grep -q 'unmanaged rrg' '$BIN/rrg'"
+    check "takeover: refused addition writes no manifest" \
+        test ! -e "$BIN/gev-install.toml"
+
+    # With --take-over the file is moved aside, never deleted.
+    sh "$INSTALL" --stable --from "$FROM" --components core,rrg --take-over >/dev/null
+    check "takeover: managed rrg runs" "$BIN/rrg" --version
+    check "takeover: unmanaged file preserved aside" \
+        sh -c "grep -q 'unmanaged rrg' '$BIN/rrg.unmanaged'"
+
+    # Retain a generation, then replace the managed binary
+    # outside the installer: the next refresh is refused.
+    sh "$INSTALL" --stable --from "$FROM" >/dev/null
+    printf 'replaced\n' >> "$BIN/rrg"
+    if sh "$INSTALL" --stable --from "$FROM" >/dev/null 2>&1; then
+        echo "FAIL takeover: replaced managed binary must block the refresh"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS takeover: replaced managed binary blocks the refresh"
+    fi
+    # --take-over adopts the replacement; the refresh installs
+    # the genuine build over it.
+    sh "$INSTALL" --stable --from "$FROM" --take-over >/dev/null
+    check "takeover: adopted refresh restores a working rrg" "$BIN/rrg" --version
 
     unset GEV_CONFIG_DIR
     rm -rf "$SB"
@@ -191,6 +270,7 @@ run_components() {
 run_scenario stable-first
 run_scenario dev-first
 run_components
+run_takeover
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "smoke-test: $FAILURES failure(s)"
