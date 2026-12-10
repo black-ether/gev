@@ -213,11 +213,13 @@ if [ "$WANT_EDITOR" = 1 ]; then
 else
     EDITOR_ARG=none
 fi
-if [ -n "$COMPONENTS" ]; then
-    "$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG" "$COMPONENTS"
-else
-    "$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG"
-fi
+# Always name the resolved set explicitly: the script's defaults
+# (a gev-core package installs core-only) are not the raw
+# command's legacy defaults.
+RESOLVED="core"
+[ "$WANT_RRG" = 1 ] && RESOLVED="$RESOLVED,rrg"
+[ "$WANT_EDITOR" = 1 ] && RESOLVED="$RESOLVED,editor"
+"$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG" "$RESOLVED"
 
 # The gev-dev launcher (development channel only): a generated
 # shell script with safely quoted paths — not a compiled core,

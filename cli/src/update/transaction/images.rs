@@ -461,6 +461,7 @@ mod tests {
         work: PathBuf,
         target: Target,
         registry: Option<PathBuf>,
+        subset: bool,
     }
 
     impl Fixture {
@@ -472,7 +473,21 @@ mod tests {
             Self::make(Some(inherit), false)
         }
 
+        /// A core-only installation: no companion anywhere, no
+        /// editor in the manifest set (A9.3b subset fixture).
+        fn core_only() -> Self {
+            Self::make_with(None, false, true)
+        }
+
         fn make(registration: Option<Option<bool>>, production: bool) -> Self {
+            Self::make_with(registration, production, false)
+        }
+
+        fn make_with(
+            registration: Option<Option<bool>>,
+            production: bool,
+            subset: bool,
+        ) -> Self {
             let temp = std::env::temp_dir().canonicalize().unwrap();
             let home = Staging::new(&temp, "image-crash").unwrap();
             let root = home.path().join("install");
@@ -489,18 +504,32 @@ mod tests {
                 let image = work.join(side);
                 fs::create_dir_all(&image).unwrap();
                 fs::write(image.join(target.core), format!("{version} core")).unwrap();
-                fs::write(image.join(target.companion), format!("{version} rrg")).unwrap();
+                if !subset {
+                    fs::write(image.join(target.companion), format!("{version} rrg")).unwrap();
+                }
+                let mut files = vec![target.core.to_string()];
+                if !subset {
+                    files.push(target.companion.into());
+                }
                 let manifest = InstallManifest {
                     channel: Channel::Stable,
                     version: version.into(),
                     target: target.triple.into(),
                     config_root: config.clone(),
-                    files: vec![target.core.into(), target.companion.into()],
-                    editor_package: "gev-editor".into(),
+                    files,
+                    editor_package: if subset {
+                        String::new()
+                    } else {
+                        "gev-editor".into()
+                    },
                 };
                 fs::write(image.join(MANIFEST), toml::to_string(&manifest).unwrap()).unwrap();
             }
-            for name in [target.core, target.companion, MANIFEST] {
+            let mut names = vec![target.core, MANIFEST];
+            if !subset {
+                names.insert(1, target.companion);
+            }
+            for name in names {
                 fs::copy(work.join("before").join(name), root.join(name)).unwrap();
             }
             let registry = registration.map(|_| registry_path(&config, true).unwrap());
@@ -550,8 +579,10 @@ mod tests {
                 production,
                 previous: None,
                 images: Some(ImagePlan {
-                    before: Some(Inventory::read(&work.join("before"), target, true).unwrap()),
-                    after: Inventory::read(&work.join("after"), target, true).unwrap(),
+                    before: Some(
+                        Inventory::read(&work.join("before"), target, !subset).unwrap(),
+                    ),
+                    after: Inventory::read(&work.join("after"), target, !subset).unwrap(),
                 }),
                 editor,
             };
@@ -589,6 +620,7 @@ mod tests {
                 work,
                 target,
                 registry,
+                subset,
             }
         }
 
@@ -631,8 +663,8 @@ mod tests {
             assert!(recover_at(&self.root, self.home.path()).unwrap());
             assert!(!recover_at(&self.root, self.home.path()).unwrap());
             assert_eq!(
-                Inventory::read(&self.root, self.target, true).unwrap(),
-                Inventory::read(&self.work.join(outcome), self.target, true).unwrap()
+                Inventory::read(&self.root, self.target, !self.subset).unwrap(),
+                Inventory::read(&self.work.join(outcome), self.target, !self.subset).unwrap()
             );
             assert!(!self.root.join(JOURNAL).exists());
             if let Some(registry) = &self.registry {
@@ -672,6 +704,26 @@ mod tests {
             assert!(fixture.work.join("before").is_dir());
             assert!(!fixture.registry.unwrap().join(".gev-managed-update").exists());
             assert!(!fixture.root.join("backup").join(format!("0.9.0-{}", "ed".repeat(16))).exists());
+        }
+    }
+
+    #[test]
+    fn interrupted_core_only_transaction_resumes_after_each_boundary() {
+        // The A9.3b subset case of the kill-point matrix: no
+        // companion exists in either image, and recovery must land
+        // the core (or restore it) without ever inventing one.
+        let target = Target::for_installation().unwrap();
+        for point in [
+            "applying".to_owned(),
+            format!("{}-moved", target.core),
+            format!("{}-published", target.core),
+            "marker".into(),
+            "terminal".into(),
+        ] {
+            let fixture = Fixture::core_only();
+            fixture.kill_at(&point);
+            fixture.assert_recovery("after");
+            assert!(!fixture.root.join(target.companion).exists());
         }
     }
 

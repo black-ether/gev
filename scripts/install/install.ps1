@@ -172,11 +172,13 @@ new = ["new"]
         }
 
         $EditorArg = if ($WantEditor) { $Pkg } else { 'none' }
-        if ($Components) {
-            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Components
-        } else {
-            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg
-        }
+        # Always name the resolved set explicitly: the script's
+        # defaults (a gev-core package installs core-only) are not
+        # the raw command's legacy defaults.
+        $Resolved = 'core'
+        if ($WantRrg) { $Resolved += ',rrg' }
+        if ($WantEditor) { $Resolved += ',editor' }
+        & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved
         if ($LASTEXITCODE -ne 0) { throw 'managed installation failed' }
     } finally {
         if ($Work) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
