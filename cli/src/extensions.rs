@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod install;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub(crate) use install::{open_managed_file, sidecar_lock, Staging};
+pub(crate) use install::{copy_managed_file, open_managed_file, sidecar_lock, Staging};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) use install::{registry_path, sync_managed_directory, update_registry_lock, RegistryClaim};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

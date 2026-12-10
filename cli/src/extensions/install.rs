@@ -192,6 +192,17 @@ pub(crate) fn update_registry_lock(
 }
 
 impl UpdateRegistryLock {
+    pub(crate) fn path(&self) -> &Path {
+        &self.registry
+    }
+
+    pub(crate) fn require_claim(&self) -> Result<(), String> {
+        if RegistryClaim::read(&self.registry)?.as_ref() != Some(&self.owner) {
+            return Err("applying update has no matching durable registry claim".into());
+        }
+        Ok(())
+    }
+
     /// Publish a complete claim while holding the same OS lock as ext install.
     pub(crate) fn claim(&self) -> Result<(), String> {
         if RegistryClaim::read(&self.registry)?.is_some() {
@@ -300,6 +311,10 @@ fn copy_new(source: &platform::Source, package: &Path, relative: &str) -> io::Re
     output.sync_all()
 }
 
+pub(crate) fn copy_managed_file(source: &Path, package: &Path, relative: &str) -> io::Result<()> {
+    copy_new(&platform::Source::open(source.to_owned())?, package, relative)
+}
+
 pub(crate) struct Staging(Option<PathBuf>);
 
 impl Staging {
@@ -317,8 +332,8 @@ impl Staging {
         self.0.as_deref().expect("stage is still private")
     }
 
-    fn publish(mut self, destination: &Path) -> io::Result<()> {
-        platform::publish(self.path(), destination)?;
+    pub(crate) fn publish(mut self, destination: &Path) -> io::Result<()> {
+        publish_managed(self.path(), destination)?;
         self.0 = None;
         Ok(())
     }

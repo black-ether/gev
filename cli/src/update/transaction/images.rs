@@ -85,10 +85,11 @@ impl ImagePlan {
 pub(super) fn recover_images(
     install: &InstallLock,
     journal: &Journal,
+    registry: Option<&Path>,
     boundary: impl Fn(&str),
 ) -> Result<Journal, String> {
-    if journal.registry_change {
-        return Err("image-only recovery cannot apply a registry transaction".into());
+    if journal.registry_change != registry.is_some() {
+        return Err("registry lock does not match the transaction plan".into());
     }
     let plan = journal
         .images
@@ -102,12 +103,16 @@ pub(super) fn recover_images(
     let mut current = journal.clone();
     let result = if current.phase == Phase::Applying {
         plan.read_marker(&work.join("before"), target, &current, true)?;
+        if let Some((editor, registry)) = current.editor.as_ref().zip(registry) {
+            editor.verify(registry, &current.id, target, true)?;
+        }
         let result = reconcile(
             install,
             &current,
             &work.join("after"),
             target,
             plan,
+            registry,
             &boundary,
         );
         if result.is_err() {
@@ -128,6 +133,7 @@ pub(super) fn recover_images(
             &work.join("before"),
             target,
             plan,
+            registry,
             &boundary,
         )
         .map_err(|rollback| match result {
@@ -154,10 +160,15 @@ fn reconcile(
     image: &Path,
     target: Target,
     plan: &ImagePlan,
+    registry: Option<&Path>,
     boundary: &impl Fn(&str),
 ) -> Result<(), String> {
     let restore = journal.phase == Phase::Restoring;
     let marker = plan.read_marker(image, target, journal, restore)?;
+    let editor = journal.editor.as_ref().zip(registry);
+    if let Some((editor, registry)) = editor {
+        editor.verify(registry, &journal.id, target, restore)?;
+    }
     let (desired, alternative) = if restore {
         (&plan.before, &plan.after)
     } else {
@@ -173,6 +184,9 @@ fn reconcile(
         (target.companion, &desired.companion, &alternative.companion),
     ] {
         replace_image(&install.root, image, journal, name, wanted, other, boundary)?;
+    }
+    if let Some((editor, registry)) = editor {
+        editor.reconcile(registry, journal, target, boundary)?;
     }
     // Compare inside the existing atomic persistence operation. There is no
     // gap with an absent managed marker while either executable is in flight.
@@ -286,7 +300,8 @@ fn replace_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::transaction::{recover_at, Channel, JOURNAL};
+    use crate::extensions::{registry_path, update_registry_lock, RegistryClaim};
+    use crate::update::transaction::{editor, recover_at, Channel, JOURNAL};
     use std::fs;
     use std::path::PathBuf;
     use std::process::{Child, Command};
@@ -322,7 +337,26 @@ mod tests {
             }
         };
         stop("applying");
-        recover_images(&lock, &journal, stop).unwrap();
+        let registry = journal.registry_change.then(|| {
+            let path = registry_path(&journal.config_root, false).unwrap();
+            let guard = update_registry_lock(
+                &path,
+                RegistryClaim {
+                    id: journal.id.clone(),
+                    install_root: lock.root.clone(),
+                },
+            )
+            .unwrap();
+            guard.require_claim().unwrap();
+            guard
+        });
+        recover_images(
+            &lock,
+            &journal,
+            registry.as_ref().map(|lock| lock.path()),
+            stop,
+        )
+        .unwrap();
     }
 
     struct Fixture {
@@ -330,10 +364,19 @@ mod tests {
         root: PathBuf,
         work: PathBuf,
         target: Target,
+        registry: Option<PathBuf>,
     }
 
     impl Fixture {
         fn new() -> Self {
+            Self::make(None)
+        }
+
+        fn with_registry(inherit: Option<bool>) -> Self {
+            Self::make(Some(inherit))
+        }
+
+        fn make(registration: Option<Option<bool>>) -> Self {
             let temp = std::env::temp_dir().canonicalize().unwrap();
             let home = Staging::new(&temp, "image-crash").unwrap();
             let root = home.path().join("install");
@@ -360,6 +403,40 @@ mod tests {
             for name in [target.core, target.companion, MANIFEST] {
                 fs::copy(work.join("before").join(name), root.join(name)).unwrap();
             }
+            let registry = registration.map(|_| registry_path(&config, true).unwrap());
+            let mut editor = None;
+            if let Some(registry) = &registry {
+                fs::create_dir(registry.join("third-party")).unwrap();
+                fs::write(
+                    registry.join("third-party/keep"),
+                    "third-party registration",
+                )
+                .unwrap();
+                fs::create_dir_all(config.join("extension-data/gev-editor")).unwrap();
+                fs::write(config.join("extension-data/gev-editor/keep"), "editor data").unwrap();
+                fs::write(config.join("ai.toml"), "configuration").unwrap();
+                fs::write(config.join("gevcard.toml"), "credentials").unwrap();
+                if let Some(inherit) = registration.flatten() {
+                    let staged = editor::workspace(registry, &id);
+                    for (path, text) in [
+                        (staged.join("before"), "old editor"),
+                        (staged.join("after"), "new editor"),
+                        (registry.join("gev-editor"), "old editor"),
+                    ] {
+                        fs::create_dir_all(path.join("package")).unwrap();
+                        fs::write(
+                            path.join("package/extension.toml"),
+                            format!("{text} manifest"),
+                        )
+                        .unwrap();
+                        fs::write(path.join("package").join(target.editor), text).unwrap();
+                        if inherit {
+                            fs::write(path.join(".inherit-environment"), b"inherit\r\n").unwrap();
+                        }
+                    }
+                    editor = Some(editor::EditorPlan::capture(registry, &id, target).unwrap());
+                }
+            }
             let mut journal = Journal {
                 schema: 1,
                 id,
@@ -369,14 +446,25 @@ mod tests {
                 config_root: config,
                 before_version: Some("1.0.0".into()),
                 after_version: "1.1.0".into(),
-                registry_change: false,
+                registry_change: registry.is_some(),
                 images: Some(ImagePlan {
                     before: Inventory::read(&work.join("before"), target).unwrap(),
                     after: Inventory::read(&work.join("after"), target).unwrap(),
                 }),
+                editor,
             };
             let lock = InstallLock::acquire(&root).unwrap();
             lock.save(None, &journal).unwrap();
+            if let Some(registry) = &registry {
+                let owner = RegistryClaim {
+                    id: journal.id.clone(),
+                    install_root: lock.root.clone(),
+                };
+                update_registry_lock(registry, owner)
+                    .unwrap()
+                    .claim()
+                    .unwrap();
+            }
             let prepared = journal.clone();
             journal.phase = Phase::Applying;
             lock.save(Some(&prepared), &journal).unwrap();
@@ -385,6 +473,7 @@ mod tests {
                 root,
                 work,
                 target,
+                registry,
             }
         }
 
@@ -431,6 +520,23 @@ mod tests {
                 Inventory::read(&self.work.join(outcome), self.target).unwrap()
             );
             assert!(!self.root.join(JOURNAL).exists());
+            if let Some(registry) = &self.registry {
+                assert!(!registry.join(".gev-managed-update").exists());
+                assert_eq!(
+                    fs::read(registry.join("third-party/keep")).unwrap(),
+                    b"third-party registration"
+                );
+                let config = registry.parent().unwrap();
+                assert_eq!(
+                    fs::read(config.join("extension-data/gev-editor/keep")).unwrap(),
+                    b"editor data"
+                );
+                assert_eq!(fs::read(config.join("ai.toml")).unwrap(), b"configuration");
+                assert_eq!(
+                    fs::read(config.join("gevcard.toml")).unwrap(),
+                    b"credentials"
+                );
+            }
         }
     }
 
@@ -502,6 +608,77 @@ mod tests {
             fs::write(fixture.work.join("after").join(target.companion), "changed").unwrap();
             fixture.kill_at(&point);
             fixture.assert_recovery("before");
+        }
+    }
+
+    #[test]
+    fn editor_termination_preserves_the_existing_permission_choice() {
+        for inherit in [false, true] {
+            for boundary in ["editor-moved", "editor-published"] {
+                let fixture = Fixture::with_registry(Some(inherit));
+                fixture.kill_at(boundary);
+                fixture.assert_recovery("after");
+                let editor = fixture.registry.as_ref().unwrap().join("gev-editor");
+                assert_eq!(
+                    fs::read(editor.join("package").join(fixture.target.editor)).unwrap(),
+                    b"new editor"
+                );
+                assert_eq!(editor.join(".inherit-environment").exists(), inherit);
+            }
+        }
+        let fixture = Fixture::with_registry(None);
+        fixture.kill_at("marker");
+        fixture.assert_recovery("after");
+        assert!(!fixture
+            .registry
+            .as_ref()
+            .unwrap()
+            .join("gev-editor")
+            .exists());
+    }
+
+    #[test]
+    fn failed_editor_move_restores_the_published_binaries() {
+        let fixture = Fixture::with_registry(Some(true));
+        let registry = fixture.registry.as_ref().unwrap();
+        let work = editor::workspace(registry, &"fa".repeat(16));
+        fs::create_dir(work.join("retired-apply")).unwrap();
+        fixture.kill_at("terminal");
+        fixture.assert_recovery("before");
+        let editor = registry.join("gev-editor");
+        assert_eq!(
+            fs::read(editor.join("package").join(fixture.target.editor)).unwrap(),
+            b"old editor"
+        );
+        assert_eq!(
+            fs::read(editor.join(".inherit-environment")).unwrap(),
+            b"inherit\r\n"
+        );
+    }
+
+    #[test]
+    fn interrupted_editor_rollback_restores_the_registration() {
+        for boundary in ["editor-moved", "editor-published"] {
+            let fixture = Fixture::with_registry(Some(true));
+            fixture.kill_at("editor-published");
+            let registry = fixture.registry.as_ref().unwrap();
+            let work = editor::workspace(registry, &"fa".repeat(16));
+            fs::write(
+                work.join("after/package").join(fixture.target.editor),
+                "changed",
+            )
+            .unwrap();
+            fixture.kill_at(boundary);
+            fixture.assert_recovery("before");
+            assert_eq!(
+                fs::read(
+                    registry
+                        .join("gev-editor/package")
+                        .join(fixture.target.editor)
+                )
+                .unwrap(),
+                b"old editor"
+            );
         }
     }
 }

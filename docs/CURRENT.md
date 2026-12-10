@@ -42,6 +42,8 @@ Pushed at `9eee5e4`.
 
 ## A9.2b.3 — binary reconciliation
 
+Pushed at `16ef50d`.
+
 - `cli/src/update/transaction/images.rs` reconciles the managed
   executable pair under the install lock from verified before/after
   snapshots. It recognizes a completed displacement when a live
@@ -59,25 +61,38 @@ Pushed at `9eee5e4`.
   covers terminations in both directions and verifies that a corrupt
   prior snapshot blocks replacement.
 
+## A9.2b.4 — coordinated editor reconciliation
+
+- `cli/src/update/transaction/editor.rs` seals the editor package,
+  executable and environment grant on the registry filesystem.
+  The transaction keeps its registry claim through executable and
+  editor reconciliation, then publishes the managed marker.
+- Process fixtures exercise editor displacement and publication in
+  both directions, a registry move failure after binaries were
+  published, a deliberately absent editor, and inherited and
+  restricted registrations. They compare unrelated extensions,
+  configuration, credential markers and extension data after recovery.
+- The nine transaction tests and independent recovery integration
+  test passed on Windows and Debian WSL. Run the transaction tests
+  with `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction`.
+
 ## Remaining A9.2b work
 
 1. Provision the independent recovery executable and generate the
-   binary inventories from verified production staging. Add the
-   first-install case and route both installers through a shared
-   backend under the existing installation and registry locks.
-2. Join registry replacement to binary reconciliation before
-   publishing the marker. Preserve deliberately absent editors
-   and existing environment grants. Index one recoverable previous
-   generation, implement explicit rollback and clean up displaced
-   executables after running Windows handles close.
-3. Extend process-termination testing to editor, registry, backup
-   and cleanup boundaries. Verify with actual packaged versions on
+   binary and editor inventories from verified production staging.
+   Wire the verified update to the coordinator. Add the first-install
+   case and route both installers through the same locked backend.
+2. Index one recoverable previous generation, implement explicit
+   rollback and clean up displaced executables after Windows handles
+   close.
+3. Extend process-termination testing to backup and cleanup
+   boundaries. Verify with actual packaged versions on
    all four platforms, including registry failures and concurrent
    installer refreshes. Record final footprints, dependencies and
    the complete regression gate.
 
 Transaction ordering and recovery rules are in [A9-PLAN.md](A9-PLAN.md).
-A9.2b.1 through A9.2b.3 add no dependencies. The focused
+A9.2b.1 through A9.2b.4 add no dependencies. The focused
 `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction::tests`
 and `cargo test --locked --manifest-path cli/Cargo.toml --test cli_recovery`
 passed on Windows and Debian WSL in A9.2b.1. Intermediate commits

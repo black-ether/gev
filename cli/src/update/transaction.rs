@@ -1,5 +1,6 @@
 //! Durable installation intent and recovery lock ordering.
 
+mod editor;
 mod images;
 
 use super::{
@@ -121,6 +122,8 @@ struct Journal {
     registry_change: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     images: Option<images::ImagePlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editor: Option<editor::EditorPlan>,
 }
 
 impl Journal {
@@ -147,6 +150,7 @@ impl Journal {
             // Image reconciliation currently handles replacement of an
             // already managed set. First install joins in activation.
             || (self.images.is_some() && self.before_version.is_none())
+            || (self.editor.is_some() && (!self.registry_change || self.images.is_none()))
         {
             return Err("invalid update journal identity, version, or target".into());
         }
@@ -232,10 +236,12 @@ fn recover_at(root: &Path, home: &Path) -> Result<bool, String> {
             terminal.phase = Phase::Restored;
             install.save(Some(&journal), &terminal)?;
         }
-        Phase::Applying | Phase::Restoring
-            if journal.images.is_some() && !journal.registry_change =>
-        {
-            terminal = images::recover_images(&install, &journal, |_| {})?;
+        Phase::Applying | Phase::Restoring if journal.images.is_some() => {
+            if let Some(registry) = &registry {
+                registry.require_claim()?;
+            }
+            let path = registry.as_ref().map(|lock| lock.path());
+            terminal = images::recover_images(&install, &journal, path, |_| {})?;
         }
         Phase::Committed | Phase::Restored => {}
         _ => return Err("journal kept for recovery; no supported replacement plan".into()),
@@ -311,6 +317,7 @@ mod tests {
             after_version: "0.2.0".into(),
             registry_change: true,
             images: None,
+            editor: None,
         };
         assert!(install.require_idle().is_ok());
         let mut invalid = journal.clone();

@@ -409,7 +409,18 @@ fixtures actually terminate the worker around the binary moves,
 marker publication and terminal state. The updater preview and
 installers still do not activate this engine. Editor transactions,
 the previous-generation index and cleanup of retired images will
-join it in the live-activation checkpoint.
+join it in subsequent checkpoints.
+
+**A9.2b.4 — coordinated editor reconciliation.** The registry-side
+image plan in `cli/src/update/transaction/editor.rs` keeps snapshots
+on the registry filesystem, validates their package files and exact
+environment permission, and moves the registered directory under
+the existing registry lock and durable claim. The coordinator
+publishes the managed marker after the editor is reconciled. Its
+fixtures terminate the worker at editor moves in both directions
+and exercise failed registry publication, absent editors, and
+preservation of unrelated state. Selecting and staging the editor
+for a production install or update remains part of live activation.
 
 Refactor both installers to invoke the shared transaction code in
 their source `gev` binary. It must hold the same installation lock
