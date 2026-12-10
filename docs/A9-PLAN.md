@@ -690,7 +690,11 @@ The set is encoded in the existing manifest fields, retained
 generations are set-scoped through the retained journal and its
 before image, and A9.2-format compatibility is fixture-verified.
 Steady-state footprints: core 32.1 MB, full set 228.7 MB.
-Detail in `docs/CURRENT.md`. Awaiting independent acceptance.
+Detail in `docs/CURRENT.md`. **Hana's independent design review
+was then accepted by Jojo (2026-12-10), with amendments that
+supersede parts of the design below — see the amendment
+subsection. The amended implementation follows it and re-runs
+the same four-platform gate.**
 
 Approved 2026-12-10 for the initial release, on the component-set
 approach. Product contract: **gev is the only mandatory
@@ -736,23 +740,12 @@ core + editor, core + rrg, and all three.
    gev, write the manifest to match what was installed, and
    register the editor only when it is in the set.
 5. *Membership changes are installer operations,* taken under
-   the install lock with no unresolved journal, and are defined
-   against retained generations as follows. Retained generations
-   are set-scoped: the retained index records each generation's
-   component set alongside its seals. A membership change
-   snapshots the pre-change state as the retained generation
-   before altering the set. Rollback restores a retained
-   generation wholesale — its binaries, its editor state and its
-   manifest — so the set reverts with the binaries; a managed
-   file that is not part of the restored generation is removed
-   only when its seal matches the seal recorded when a managed
-   operation installed it, and is otherwise left in place and
-   reported. Externally managed binaries (a file whose seal no
-   managed record matches, e.g. a user-replaced rrg) are never
-   modified or deleted by updates, membership changes or
-   rollback; such a file excludes its component from the managed
-   set until the installer manages it again. Editor registration
-   stays user-controlled: nothing in the updater registers or
+   the install lock with no unresolved journal. **[The
+   retained-generation and editor clauses of this point as first
+   written — wholesale set-restoring rollback, and seal-based
+   claims about externally managed binaries — are superseded by
+   the amendment below.]** Editor registration stays
+   user-controlled: nothing in the updater registers or
    unregisters an editor; adding the editor goes through the
    installer's normal extension registration, removing it
    unregisters through the same mechanism and preserves
@@ -777,6 +770,74 @@ core + editor, core + rrg, and all three.
    including a failed exit-code query, treats the staging as
    active). Documentation claims about update and recovery
    behaviour are checked against the code and corrected.
+
+**Amendment — Hana's A9.3b design review (accepted 2026-12-10).**
+The following decisions govern where they differ from the
+design above; everything else in the design stands.
+
+1. *Membership and rollback.* Version updates preserve the
+   managed binary set. A **successful** membership change
+   invalidates an incompatible retained rollback generation,
+   with explicit user notice: finalization removes the retained
+   index *before* pruning its workspace (interruption-safe, and
+   idempotent on recovery re-runs), and the membership
+   transaction itself is never retained — rollback must not
+   silently undo a component-selection decision. Interrupted
+   membership changes remain recoverable through the journal
+   like any other transaction. A failed (restored) membership
+   change leaves the prior retained generation valid. Combined
+   version + membership changes follow the membership policy.
+   Rollback additionally refuses, with a named reason, when the
+   retained generation's set differs from the installed set.
+2. *Editor ownership.* The existing extension-registration
+   semantics are preserved exactly: absent stays absent,
+   alternative (user) registrations are untouched, environment
+   grants and extension data survive. Editor registration
+   changes never invalidate core rollback. Rollback does **not**
+   restore historical editor membership: it stages the retained
+   editor *version* through the ordinary path (no installing
+   intent), so a registration the user removed stays removed
+   and one the user added stays. Version skew is permitted only
+   where the existing extension compatibility contract
+   (per-target executable seal agreement) supports it.
+3. *Managed file ownership.* The manifest's declared files are
+   the managed set; a file outside it is never touched merely
+   because its name matches, and a non-member file never blocks
+   or enters a transaction. A managed binary's identity between
+   transactions is established by the retained record: the
+   retained journal's after image holds the seals of the state
+   the last completed transaction produced, and a later
+   transaction refuses — naming the file — when a live managed
+   binary differs from that record. Adding a component over a
+   previously unmanaged file, or adopting a replaced managed
+   binary, requires explicit takeover (installer flag): an
+   unmanaged file is moved aside to `<name>.unmanaged`, never
+   deleted, and a replaced managed binary is adopted only under
+   the same flag. No detection is claimed beyond this mechanism.
+4. *Compatibility.* Component membership is derived from the
+   existing persisted fields only (manifest `files` /
+   `editor_package`; the journal's image seals) — no new
+   retained-index fields. Snapshot manifests and image seals
+   must agree (marker validation cross-checks them). Update,
+   recovery and rollback are verified by execution, not only by
+   golden-format parsing. An older engine refuses a subset
+   installation without modifying it (its manifest validation
+   requires the full set; the legacy invocation form cannot
+   express a set). Safe migration from A9.2c installations is
+   preserved; no indefinite compatibility is owed to unpublished
+   development revisions of A9.3b itself — a retained index left
+   by such a revision across a membership change is refused by
+   the rollback set check, not supported forever.
+5. *Distribution.* One release identity is pinned for all
+   selected component archives: version, channel and target are
+   cross-checked per archive, and all parts must share one
+   revision. All selected archives are verified before any
+   transaction intent is published. Archive schemas stay exact
+   per kind. Non-member components are skipped entirely —
+   no download, no staging, no image entry. The gev-core
+   archive remains the documented, functional core-only
+   installation entry point, and the complete bundle remains an
+   optional convenience.
 
 **Verification.** Parameterized over the four component sets:
 install, update, interrupted update at the destructive
