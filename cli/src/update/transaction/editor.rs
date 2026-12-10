@@ -278,3 +278,116 @@ impl EditorPlan {
         Ok(())
     }
 }
+
+/// Remove the editor directory displaced during reconciliation once the
+/// transaction is durable. That directory is a byte copy of a registration
+/// that survives elsewhere — `before` lives on in the retained transaction
+/// workspace (the verified rollback source) and `after` is the live
+/// registration — so keeping it makes the editor triplicated in steady
+/// state. A displaced directory matching neither recorded side is not
+/// provably redundant and is left alone. A deletion failure (a
+/// still-mapped editor image on Windows) is deferred to the next
+/// transaction's pruning of this workspace, never fatal, and never
+/// touches the retained `before` snapshot rollback depends on.
+pub(super) fn remove_redundant_retired(registry: &Path, journal: &Journal, target: Target) {
+    let Some(plan) = &journal.editor else {
+        return;
+    };
+    let work = workspace(registry, &journal.id);
+    for direction in ["apply", "restore"] {
+        let path = work.join(format!("retired-{direction}"));
+        match checked_metadata(&path, true) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("gev: displaced editor cleanup deferred: {e}");
+                continue;
+            }
+        }
+        let redundant = Registration::read(&path, target)
+            .ok()
+            .flatten()
+            .is_some_and(|seal| {
+                Some(&seal) == plan.before.as_ref() || Some(&seal) == plan.after.as_ref()
+            });
+        if !redundant {
+            eprintln!(
+                "gev: displaced editor at {} does not match the transaction record; leaving it in place",
+                path.display()
+            );
+            continue;
+        }
+        if let Err(e) = fs::remove_dir_all(&path) {
+            eprintln!("gev: displaced editor cleanup deferred: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::transaction::Phase;
+    use crate::update::Channel;
+
+    fn write_registration(path: &Path, text: &str, target: Target) {
+        fs::create_dir_all(path.join(PACKAGE)).unwrap();
+        fs::write(path.join(MANIFEST), format!("{text} manifest")).unwrap();
+        fs::write(path.join(PACKAGE).join(target.editor), text).unwrap();
+    }
+
+    fn fixture(retired_text: &str) -> (Staging, PathBuf, Journal) {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Staging::new(&temp, "editor-retired-test").unwrap();
+        let registry = home.path().join("extensions");
+        fs::create_dir(&registry).unwrap();
+        let target = Target::for_installation().unwrap();
+        let id = "cd".repeat(16);
+        let work = workspace(&registry, &id);
+        write_registration(&work.join("before"), "old editor", target);
+        write_registration(&work.join("after"), "new editor", target);
+        write_registration(&work.join("retired-apply"), retired_text, target);
+        let plan = EditorPlan::capture(&registry, &id, target).unwrap();
+        let journal = Journal {
+            schema: 1,
+            id,
+            phase: Phase::Committed,
+            channel: Channel::Stable,
+            target: target.triple.into(),
+            config_root: home.path().join(".config/gev"),
+            before_version: Some("0.1.0".into()),
+            after_version: "0.1.1".into(),
+            registry_change: true,
+            production: true,
+            previous: None,
+            images: None,
+            editor: Some(plan),
+        };
+        (home, registry, journal)
+    }
+
+    #[test]
+    fn displaced_copy_of_the_retained_editor_is_removed_before_is_kept() {
+        let (_home, registry, journal) = fixture("old editor");
+        let target = Target::for_installation().unwrap();
+        let work = workspace(&registry, &journal.id);
+        remove_redundant_retired(&registry, &journal, target);
+        assert!(!work.join("retired-apply").exists());
+        // The retained previous-generation backup is the rollback source.
+        assert_eq!(
+            fs::read(work.join("before/package").join(target.editor)).unwrap(),
+            b"old editor"
+        );
+    }
+
+    #[test]
+    fn displaced_editor_matching_neither_side_is_left_alone() {
+        let (_home, registry, journal) = fixture("mystery editor");
+        let target = Target::for_installation().unwrap();
+        let work = workspace(&registry, &journal.id);
+        remove_redundant_retired(&registry, &journal, target);
+        assert_eq!(
+            fs::read(work.join("retired-apply/package").join(target.editor)).unwrap(),
+            b"mystery editor"
+        );
+    }
+}

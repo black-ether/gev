@@ -677,6 +677,39 @@ mod tests {
     }
 
     #[test]
+    fn committed_transaction_removes_the_redundant_displaced_editor() {
+        let fixture = Fixture::make(Some(Some(true)), true);
+        assert!(recover_at(&fixture.root, fixture.home.path()).unwrap());
+        assert!(!recover_at(&fixture.root, fixture.home.path()).unwrap());
+        let registry = fixture.registry.as_ref().unwrap();
+        let work = editor::workspace(registry, &"fa".repeat(16));
+        // The live editor is the new registration.
+        assert_eq!(
+            fs::read(registry.join("gev-editor/package").join(fixture.target.editor)).unwrap(),
+            b"new editor"
+        );
+        // The retained previous generation survives as the rollback source,
+        // verified through the published index exactly as rollback reads it.
+        let index = retained::load(&fixture.root).unwrap().unwrap();
+        let backup = index
+            .editor
+            .as_ref()
+            .unwrap()
+            .backup_package(registry, &index.id, fixture.target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read(backup.join(fixture.target.editor)).unwrap(),
+            b"old editor"
+        );
+        // But the displaced duplicate and the spent after snapshot are gone:
+        // steady state holds two editor copies, not three.
+        assert!(!work.join("retired-apply").exists());
+        assert!(!work.join("after").exists());
+        assert!(work.join("before").is_dir());
+    }
+
+    #[test]
     fn invalid_forward_snapshot_restores_after_a_partial_native_move() {
         let fixture = Fixture::new();
         fixture.kill_at(&format!("{}-moved", fixture.target.core));

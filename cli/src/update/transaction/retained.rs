@@ -117,6 +117,10 @@ pub(super) fn finalize(
         remove_workspace(&work.join("after"))?;
         if let Some(registry) = registry.filter(|_| journal.editor.is_some()) {
             remove_workspace(&editor::workspace(registry, &journal.id).join("after"))?;
+            // The displaced editor is a third copy of a registration that
+            // survives as the retained `before` snapshot and the live
+            // registration; drop it now the transaction is durable.
+            editor::remove_redundant_retired(registry, journal, Target::for_installation()?);
         }
         if let Some(previous) = &journal.previous {
             remove_workspace(&backup_path(root, &previous.version, &previous.id))?;
