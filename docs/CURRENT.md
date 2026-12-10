@@ -3,7 +3,7 @@
 **Branch** · `main`. A9.2a was accepted at `69c4762`. Its
 [four-platform artifact run](https://github.com/black-ether/gev/actions/runs/48335350705)
 and [twelve-job regression gate](https://github.com/black-ether/gev/actions/runs/48335320874)
-passed. The updater still performs the verified staging preview.
+passed. A9.2b is in progress and the final integration gate is pending.
 
 ## A9.2b.1 — locking and journal foundation
 
@@ -76,23 +76,35 @@ Pushed at `16ef50d`.
   test passed on Windows and Debian WSL. Run the transaction tests
   with `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction`.
 
+## A9.2b.5 — live activation and installer refresh
+
+- `cli/src/update/transaction/live.rs` builds production inventories,
+  revalidates downloaded copies against the verified bundle and provisions
+  `gev-recover` beside the managed executable before persisting intent.
+  The first install uses an absent native before-image.
+- Both `scripts/install/install.*` enter the same transaction backend
+  as `gev --update`. The backend acquires the installation lock before
+  the registry lock and keeps the registry claim through publication.
+- `scripts/install/smoke-test.*` exercise fresh stable and dev installs,
+  refreshes, preserved restricted and absent editors, and blocked
+  registries. The Windows installer smoke and the nine focused
+  transaction tests passed. The smoke scripts take `GEV_FROM` for a
+  directory containing the three freshly built executables.
+
 ## Remaining A9.2b work
 
-1. Provision the independent recovery executable and generate the
-   binary and editor inventories from verified production staging.
-   Wire the verified update to the coordinator. Add the first-install
-   case and route both installers through the same locked backend.
-2. Index one recoverable previous generation, implement explicit
+1. Index one recoverable previous generation, implement explicit
    rollback and clean up displaced executables after Windows handles
-   close.
-3. Extend process-termination testing to backup and cleanup
+   close. The production transaction entry point is `live::activate`
+   and terminal journal handling is `transaction::recover_locked`.
+2. Extend process-termination testing to backup and cleanup
    boundaries. Verify with actual packaged versions on
    all four platforms, including registry failures and concurrent
    installer refreshes. Record final footprints, dependencies and
    the complete regression gate.
 
 Transaction ordering and recovery rules are in [A9-PLAN.md](A9-PLAN.md).
-A9.2b.1 through A9.2b.4 add no dependencies. The focused
+A9.2b.1 through A9.2b.5 add no dependencies. The focused
 `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction::tests`
 and `cargo test --locked --manifest-path cli/Cargo.toml --test cli_recovery`
 passed on Windows and Debian WSL in A9.2b.1. Intermediate commits

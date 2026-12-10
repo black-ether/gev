@@ -2,13 +2,14 @@
 
 mod editor;
 mod images;
+mod live;
 
 use super::{
     managed_config_root, parse_toml, read_limited, version_channel, Channel, Target, MAX_METADATA,
 };
 use crate::extensions::{
     checked_metadata, open_managed_file, registry_path, sidecar_lock, sync_managed_directory,
-    update_registry_lock, RegistryClaim,
+    update_registry_lock, RegistryClaim, UpdateRegistryLock,
 };
 use gev_ai::persist::{transact, LockGuard, TransactOpts};
 use semver::Version;
@@ -20,6 +21,9 @@ use std::time::Duration;
 
 const JOURNAL: &str = "update-in-progress.toml";
 const INSTALL_LOCK: &str = ".gev-update.lock";
+
+pub(super) use live::activate;
+pub(crate) use live::install_command;
 
 pub(crate) struct InstallLock {
     root: PathBuf,
@@ -140,16 +144,17 @@ impl Journal {
         if self.schema != 1
             || self.id.len() != 32
             || !self.id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || self.target != Target::native()?.triple
+            || self.target != Target::for_installation()?.triple
             || !self.config_root.is_absolute()
             || self
                 .before_version
                 .as_deref()
                 .is_some_and(|version| !allowed_version(version))
             || !allowed_version(&self.after_version)
-            // Image reconciliation currently handles replacement of an
-            // already managed set. First install joins in activation.
-            || (self.images.is_some() && self.before_version.is_none())
+            || self
+                .images
+                .as_ref()
+                .is_some_and(|images| images.has_before() != self.before_version.is_some())
             || (self.editor.is_some() && (!self.registry_change || self.images.is_none()))
         {
             return Err("invalid update journal identity, version, or target".into());
@@ -226,38 +231,54 @@ fn recover_at(root: &Path, home: &Path) -> Result<bool, String> {
     } else {
         None
     };
+    recover_locked(&install, &journal, registry.as_ref())?;
+    Ok(true)
+}
+
+fn recover_locked(
+    install: &InstallLock,
+    journal: &Journal,
+    registry: Option<&UpdateRegistryLock>,
+) -> Result<Phase, String> {
     let mut terminal = journal.clone();
+    let path = registry.map(UpdateRegistryLock::path);
     match journal.phase {
         Phase::Prepared => {
-            if let Some(registry) = &registry {
+            if let Some(registry) = registry {
                 registry.claim()?;
             }
-            // No live move is permitted until Applying has been persisted.
-            terminal.phase = Phase::Restored;
-            install.save(Some(&journal), &terminal)?;
+            if live::prepared_is_unchanged(install, journal, path)? {
+                let mut applying = journal.clone();
+                applying.phase = Phase::Applying;
+                install.save(Some(journal), &applying)?;
+                terminal = images::recover_images(install, &applying, path, |_| {})?;
+            } else {
+                // No live move is permitted until Applying has been persisted.
+                terminal.phase = Phase::Restored;
+                install.save(Some(journal), &terminal)?;
+            }
         }
         Phase::Applying | Phase::Restoring if journal.images.is_some() => {
-            if let Some(registry) = &registry {
+            if let Some(registry) = registry {
                 registry.require_claim()?;
             }
-            let path = registry.as_ref().map(|lock| lock.path());
-            terminal = images::recover_images(&install, &journal, path, |_| {})?;
+            terminal = images::recover_images(install, journal, path, |_| {})?;
         }
         Phase::Committed | Phase::Restored => {}
         _ => return Err("journal kept for recovery; no supported replacement plan".into()),
     }
-    if let Some(registry) = &registry {
+    if let Some(registry) = registry {
         registry.release()?;
     }
     install.finish(&terminal)?;
-    Ok(true)
+    Ok(terminal.phase)
 }
 
 pub(crate) fn recover() -> i32 {
     let result = (|| {
         let exe =
             std::env::current_exe().map_err(|e| format!("cannot locate gev recovery: {e}"))?;
-        let target = Target::native()?;
+        let target = Target::for_installation()?;
         if exe
             .file_name()
             .is_none_or(|name| name != target.core && name != recovery_name())
@@ -311,7 +332,7 @@ mod tests {
             id: "1".repeat(32),
             phase: Phase::Prepared,
             channel: Channel::Stable,
-            target: Target::native().unwrap().triple.to_owned(),
+            target: Target::for_installation().unwrap().triple.to_owned(),
             config_root: config,
             before_version: Some("0.1.0".into()),
             after_version: "0.2.0".into(),

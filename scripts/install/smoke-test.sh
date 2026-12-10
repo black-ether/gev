@@ -89,6 +89,16 @@ run_scenario() {
     check "$ORDER: refresh keeps the editor registered" \
         sh -c "'$DEV_BIN/gev-dev' ext list | grep -q '^gev-editor '"
 
+    DEV_REGISTRATION="$HOME/.config/gev-dev/extensions/gev-editor"
+    cp -R "$DEV_REGISTRATION/package" "$SB/editor-package"
+    "$DEV_BIN/gev-dev" ext remove gev-editor >/dev/null
+    "$DEV_BIN/gev-dev" ext install "$SB/editor-package" >/dev/null
+    sh "$INSTALL" --dev --from "$FROM" >/dev/null
+    check_not "$ORDER: refresh preserves restricted editor" test -e "$DEV_REGISTRATION/.inherit-environment"
+    "$DEV_BIN/gev-dev" ext remove gev-editor >/dev/null
+    sh "$INSTALL" --dev --from "$FROM" >/dev/null
+    check_not "$ORDER: refresh preserves removed editor" test -e "$DEV_REGISTRATION"
+
     # Failed registration: block the registry path with a file.
     SB2="$SB/fail-home"
     mkdir -p "$SB2/.config/gev"

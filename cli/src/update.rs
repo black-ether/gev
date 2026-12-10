@@ -3,9 +3,9 @@
 mod archive;
 mod release;
 mod seal;
-pub(crate) mod transaction;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transaction;
 
 use crate::extensions::{checked_metadata, open_managed_file, Staging};
 use ring::digest::{Context, SHA256};
@@ -61,12 +61,22 @@ struct Target {
 
 impl Target {
     fn native() -> Result<Self, String> {
+        let target = Self::for_installation()?;
+        if target.triple == "aarch64-unknown-linux-gnu" {
+            return Err(format!("no release packages for {}", target.triple));
+        }
+        Ok(target)
+    }
+
+    fn for_installation() -> Result<Self, String> {
         let triple = env!("GEV_BUILD_TARGET");
         let (core, companion, editor, installer, format) = match triple {
             "x86_64-pc-windows-msvc" => {
                 ("gev.exe", "rrg.exe", "gev-editor.exe", "install.ps1", "zip")
             }
-            "x86_64-unknown-linux-gnu" => ("gev", "rrg", "gev-editor", "install.sh", "tar.gz"),
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
+                ("gev", "rrg", "gev-editor", "install.sh", "tar.gz")
+            }
             "aarch64-apple-darwin" | "x86_64-apple-darwin" => {
                 ("gev", "rrg", "gev-editor-macos", "install.sh", "tar.gz")
             }
@@ -260,7 +270,12 @@ impl Prepared {
     fn revalidate(&self, install: &ManagedInstall) -> Result<(), String> {
         let bundle = self.stage.path().join("bundle");
         self.bundle_seal.verify(&bundle, install.target)?;
-        archive::validate(&bundle, install.target, install.manifest.channel, &self.version)
+        archive::validate(
+            &bundle,
+            install.target,
+            install.manifest.channel,
+            &self.version,
+        )
     }
 }
 
@@ -297,13 +312,24 @@ pub(crate) fn run() -> i32 {
         let install = ManagedInstall::open(&exe, &home, crate::VERSION, Target::native()?)?;
         if let Some(ready) = prepare(&install, &release::Client::new())? {
             ready.revalidate(&install)?;
-            // The preview owns the stage. A9.2b will consume it with the lock
-            // still held. Never discover or reuse a stage from another run.
-            drop(ready.stage);
-            println!(
-                "gev {} verified and staged for preview. Installed version remains {}.",
-                ready.version, install.version
-            );
+            let bundle = ready.stage.path().join("bundle");
+            let next = InstallManifest {
+                version: ready.version.to_string(),
+                channel: install.manifest.channel,
+                target: install.manifest.target.clone(),
+                config_root: install.manifest.config_root.clone(),
+                files: install.manifest.files.clone(),
+                editor_package: install.manifest.editor_package.clone(),
+            };
+            transaction::activate(
+                &install._lock,
+                Some(&install.manifest),
+                &next,
+                &bundle.join("bin"),
+                &bundle.join(archive::EDITOR_DIR),
+                Some(&ready.bundle_seal),
+            )?;
+            println!("Updated gev from {} to {}.", install.version, ready.version);
         } else {
             println!(
                 "No newer release for this channel. Installed version is {}.",

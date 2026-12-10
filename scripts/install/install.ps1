@@ -29,13 +29,6 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-# TOML basic-string serialization for path values (literal
-# string replace, backslash first; non-ASCII passes through as
-# UTF-8, which TOML permits).
-function ConvertTo-TomlString([string]$Value) {
-    '"' + $Value.Replace('\', '\\').Replace('"', '\"') + '"'
-}
-
 $HadConfigDir = Test-Path Env:GEV_CONFIG_DIR
 $SavedConfigDir = $env:GEV_CONFIG_DIR
 try {
@@ -128,90 +121,8 @@ new = ["new"]
             Set-Content -Path (Join-Path $Pkg 'extension.toml') -Value $pkgManifest -Encoding Ascii
         }
 
-        $GevBin = Join-Path $BinDir 'gev.exe'
-        # Run gev against the channel's configuration root,
-        # explicitly selected - never the ambient environment's.
-        function Invoke-ChannelGev {
-            $env:GEV_CONFIG_DIR = $ConfigRoot
-            & $GevBin @args
-            return $LASTEXITCODE
-        }
-        # Probe `ext list` for a given gev binary. stderr is
-        # redirected to capture nothing but the listing; under
-        # $ErrorActionPreference='Stop' a native command's stderr
-        # would otherwise surface as a terminating
-        # NativeCommandError in Windows PowerShell 5.1, so the
-        # probe runs with preference lowered and restores it.
-        function Get-ExtList([string]$Binary) {
-            $env:GEV_CONFIG_DIR = $ConfigRoot
-            $prev = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try { return (& $Binary ext list 2>$null) }
-            finally { $ErrorActionPreference = $prev }
-        }
-        function Test-EditorRegistered {
-            return [bool]((Get-ExtList $GevBin) -match '(?m)^gev-editor ')
-        }
-
-        # Back up the previous usable installation: binaries are
-        # set aside by rename (.previous, same directory); the
-        # registered editor package is copied into
-        # .install-backup under the configuration root.
-        $PrevBin = Join-Path $BinDir '.previous'
-        $BackupDir = Join-Path $ConfigRoot '.install-backup'
-        $PkgBackup = Join-Path $BackupDir 'editor-package'
-        Remove-Item -Recurse -Force $PrevBin, $BackupDir -ErrorAction SilentlyContinue
-        $HadPrevious = Test-Path $GevBin
-        $HadPkgBackup = $false
-        if ($HadPrevious) {
-            New-Item -ItemType Directory -Force $PrevBin | Out-Null
-            Move-Item $GevBin (Join-Path $PrevBin 'gev.exe')
-            if (Test-Path (Join-Path $BinDir 'rrg.exe')) {
-                Move-Item (Join-Path $BinDir 'rrg.exe') (Join-Path $PrevBin 'rrg.exe')
-            }
-            # Ask the OLD binary (now in .previous) about the registry.
-            $oldList = Get-ExtList (Join-Path $PrevBin 'gev.exe')
-            if ($oldList -match '(?m)^gev-editor ') {
-                New-Item -ItemType Directory -Force $BackupDir | Out-Null
-                Copy-Item -Recurse (Join-Path $ConfigRoot 'extensions\gev-editor\package') $PkgBackup
-                $HadPkgBackup = $true
-            }
-        }
-        function Restore-Previous {
-            Write-Warning 'registration failed - restoring the previous installation'
-            if ($HadPrevious) {
-                Remove-Item $GevBin, (Join-Path $BinDir 'rrg.exe') -Force -ErrorAction SilentlyContinue
-                Move-Item (Join-Path $PrevBin 'gev.exe') $GevBin
-                if (Test-Path (Join-Path $PrevBin 'rrg.exe')) {
-                    Move-Item (Join-Path $PrevBin 'rrg.exe') (Join-Path $BinDir 'rrg.exe')
-                }
-                if ($HadPkgBackup) {
-                    # No stderr redirection here: under
-                    # $ErrorActionPreference='Stop' a redirected
-                    # native stderr can terminate the script
-                    # (NativeCommandError) on this failure path.
-                    Invoke-ChannelGev ext remove gev-editor | Out-Null
-                    Invoke-ChannelGev ext install $PkgBackup --inherit-env | Out-Null
-                }
-            }
-            Remove-Item -Recurse -Force $PrevBin, $BackupDir -ErrorAction SilentlyContinue
-        }
-
-        Copy-Item (Join-Path $From 'gev.exe') $GevBin -Force
-        Copy-Item (Join-Path $From 'rrg.exe') (Join-Path $BinDir 'rrg.exe') -Force
-
-        if (Test-EditorRegistered) {
-            if ((Invoke-ChannelGev ext remove gev-editor) -ne 0) {
-                Restore-Previous
-                throw 'could not remove the previous editor registration; installation left as it was'
-            }
-        }
-        if ((Invoke-ChannelGev ext install $Pkg --inherit-env) -ne 0) {
-            Restore-Previous
-            throw 'editor registration failed; no managed-installation manifest was written'
-        }
-        # Registration succeeded: drop the previous backup.
-        Remove-Item -Recurse -Force $PrevBin, $BackupDir -ErrorAction SilentlyContinue
+        & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $Pkg
+        if ($LASTEXITCODE -ne 0) { throw 'managed installation failed' }
     } finally {
         if ($Work) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
     }
@@ -230,22 +141,6 @@ set "GEV_CONFIG_DIR=$cmdRoot"
 "@
         Set-Content -Path (Join-Path $LauncherDir 'gev-dev.cmd') -Value $launcher -Encoding Ascii
     }
-
-    # Managed-installation manifest - written LAST, only after
-    # registration succeeded (the A9.2 updater contract).
-    $installManifest = @"
-# gev managed installation (A9.1a). Written by the installer only
-# after a successful install; the A9.2 updater operates only on
-# installations carrying this manifest, and rewrites it as the
-# final step of an update.
-channel = "$Channel"
-version = "$Version"
-target = "$Triple"
-config_root = $(ConvertTo-TomlString $ConfigRoot)
-files = ["gev.exe", "rrg.exe"]
-editor_package = "gev-editor"
-"@
-    Set-Content -Path (Join-Path $BinDir 'gev-install.toml') -Value $installManifest -Encoding UTF8
 
     # PATH: stable adds its bin dir; dev adds only the launcher dir.
     $PathDir = if ($Channel -eq 'dev') { $LauncherDir } else { $BinDir }

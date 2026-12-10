@@ -1,5 +1,4 @@
-//! Journal-bound binary reconciliation. Registry replacement joins this
-//! transaction before the production updater or installers activate it.
+//! Journal-bound binary reconciliation.
 
 use super::{InstallLock, Journal, Phase};
 use crate::extensions::{checked_metadata, open_managed_file, publish_managed, Staging};
@@ -9,14 +8,14 @@ use crate::update::{
 };
 use gev_ai::persist::{transact_bytes, TransactOpts};
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImagePlan {
-    before: Inventory,
+    before: Option<Inventory>,
     after: Inventory,
 }
 
@@ -43,23 +42,56 @@ impl Inventory {
 }
 
 impl ImagePlan {
+    pub(super) fn capture(work: &Path, target: Target, has_before: bool) -> Result<Self, String> {
+        Ok(Self {
+            before: has_before
+                .then(|| Inventory::read(&work.join("before"), target))
+                .transpose()?,
+            after: Inventory::read(&work.join("after"), target)?,
+        })
+    }
+
+    pub(super) fn has_before(&self) -> bool {
+        self.before.is_some()
+    }
+
+    pub(super) fn matches_before(&self, root: &Path, target: Target) -> Result<bool, String> {
+        if let Some(before) = &self.before {
+            return Ok(&Inventory::read(root, target)? == before);
+        }
+        for name in [target.core, target.companion, MANIFEST] {
+            match fs::symlink_metadata(root.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => return Ok(false),
+                Err(e) => return Err(format!("cannot inspect first-install destination: {e}")),
+            }
+        }
+        Ok(true)
+    }
+
     fn read_marker(
         &self,
         image: &Path,
         target: Target,
         journal: &Journal,
         restore: bool,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Option<Vec<u8>>, String> {
         let (expected, version) = if restore {
-            (
-                &self.before,
-                journal
-                    .before_version
-                    .as_deref()
-                    .ok_or("missing before version")?,
-            )
+            (self.before.as_ref(), journal.before_version.as_deref())
         } else {
-            (&self.after, journal.after_version.as_str())
+            (Some(&self.after), Some(journal.after_version.as_str()))
+        };
+        let Some(expected) = expected else {
+            checked_metadata(image, true)
+                .map_err(|e| format!("cannot verify absent prior image: {e}"))?;
+            if fs::read_dir(image)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some()
+            {
+                return Err("unexpected files in the absent prior snapshot".into());
+            }
+            return Ok(None);
         };
         if Inventory::read(image, target)? != *expected {
             return Err("transaction image snapshots changed".into());
@@ -69,7 +101,7 @@ impl ImagePlan {
         let bytes = read_limited(&mut file, MAX_METADATA, MANIFEST)?;
         let marker: InstallManifest = parse_toml(&bytes, MANIFEST)?;
         if FileSeal::of_bytes(&bytes) != expected.marker
-            || marker.version != version
+            || Some(marker.version.as_str()) != version
             || marker.target != target.triple
             || marker.channel != journal.channel
             || marker.config_root.canonicalize().ok() != journal.config_root.canonicalize().ok()
@@ -78,7 +110,7 @@ impl ImagePlan {
         {
             return Err("snapshotted install marker disagrees with the journal".into());
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 }
 
@@ -95,7 +127,7 @@ pub(super) fn recover_images(
         .images
         .as_ref()
         .ok_or("missing journal image plan")?;
-    let target = Target::native()?;
+    let target = Target::for_installation()?;
     let work = install
         .root
         .join(format!(".gev-transaction-{}", journal.id));
@@ -170,18 +202,27 @@ fn reconcile(
         editor.verify(registry, &journal.id, target, restore)?;
     }
     let (desired, alternative) = if restore {
-        (&plan.before, &plan.after)
+        (plan.before.as_ref(), Some(&plan.after))
     } else {
-        (&plan.after, &plan.before)
+        (Some(&plan.after), plan.before.as_ref())
     };
-    let live_marker = FileSeal::read(&install.root, MANIFEST, MAX_METADATA)
-        .map_err(|e| format!("cannot inspect managed install marker: {e}"))?;
-    if live_marker != desired.marker && live_marker != alternative.marker {
+    let wanted_marker = desired.map(|files| &files.marker);
+    let prior_marker = alternative.map(|files| &files.marker);
+    let live_marker = active_seal(&install.root, MANIFEST, MAX_METADATA)?;
+    if live_marker.as_ref() != wanted_marker && live_marker.as_ref() != prior_marker {
         return Err("managed install marker changed outside the journal".into());
     }
     for (name, wanted, other) in [
-        (target.core, &desired.core, &alternative.core),
-        (target.companion, &desired.companion, &alternative.companion),
+        (
+            target.core,
+            desired.map(|files| &files.core),
+            alternative.map(|files| &files.core),
+        ),
+        (
+            target.companion,
+            desired.map(|files| &files.companion),
+            alternative.map(|files| &files.companion),
+        ),
     ] {
         replace_image(&install.root, image, journal, name, wanted, other, boundary)?;
     }
@@ -190,25 +231,39 @@ fn reconcile(
     }
     // Compare inside the existing atomic persistence operation. There is no
     // gap with an absent managed marker while either executable is in flight.
-    transact_bytes(
-        &install.root.join(MANIFEST),
-        &TransactOpts::default(),
-        |current| {
-            let found = current
-                .map(FileSeal::of_bytes)
-                .ok_or("managed install marker disappeared")?;
-            if found == desired.marker {
-                return Ok(None);
-            }
-            if found != alternative.marker {
-                return Err("managed install marker changed outside the journal");
-            }
-            Ok(Some(marker))
-        },
-    )
-    .map_err(|e| format!("cannot publish managed install marker: {e}"))?;
+    if marker.is_none() {
+        if live_marker.is_some() {
+            fs::remove_file(install.root.join(MANIFEST))
+                .and_then(|()| crate::extensions::sync_managed_directory(&install.root))
+                .map_err(|e| format!("cannot withdraw first-install marker: {e}"))?;
+        }
+    } else {
+        transact_bytes(
+            &install.root.join(MANIFEST),
+            &TransactOpts::default(),
+            |current| {
+                let found = current.map(FileSeal::of_bytes);
+                if found.as_ref() == wanted_marker {
+                    return Ok(None);
+                }
+                if found.as_ref() != prior_marker {
+                    return Err("managed install marker changed outside the journal");
+                }
+                Ok(marker)
+            },
+        )
+        .map_err(|e| format!("cannot publish managed install marker: {e}"))?;
+    }
     boundary("marker");
     Ok(())
+}
+
+fn active_seal(root: &Path, name: &str, limit: u64) -> Result<Option<FileSeal>, String> {
+    match FileSeal::read(root, name, limit) {
+        Ok(seal) => Ok(Some(seal)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot inspect transaction image {name}: {e}")),
+    }
 }
 
 fn replace_image(
@@ -216,20 +271,16 @@ fn replace_image(
     source: &Path,
     journal: &Journal,
     name: &str,
-    desired: &FileSeal,
-    alternative: &FileSeal,
+    desired: Option<&FileSeal>,
+    alternative: Option<&FileSeal>,
     boundary: &impl Fn(&str),
 ) -> Result<(), String> {
-    let row = |name: &str| match FileSeal::read(root, name, MAX_EXECUTABLE) {
-        Ok(seal) => Ok(Some(seal)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot inspect transaction image {name}: {e}")),
-    };
+    let row = |name: &str| active_seal(root, name, MAX_EXECUTABLE);
     let current = row(name)?;
-    if current.as_ref() == Some(desired) {
+    if current.as_ref() == desired {
         return Ok(());
     }
-    if current.as_ref().is_some_and(|seal| seal != alternative) {
+    if current.is_some() && current.as_ref() != alternative {
         return Err(format!(
             "live image {name} disagrees with the update journal"
         ));
@@ -238,15 +289,44 @@ fn replace_image(
     let forward = retired_name("apply");
     let reverse = retired_name("restore");
     if current.is_none()
+        && alternative.is_some()
         && ![row(&forward)?, row(&reverse)?].iter().any(|seal| {
             seal.as_ref()
-                .is_some_and(|seal| seal == desired || seal == alternative)
+                .is_some_and(|seal| Some(seal) == desired || Some(seal) == alternative)
         })
     {
         return Err(format!(
             "live image {name} is missing without a recorded displacement"
         ));
     }
+    let pending = desired
+        .map(|desired| stage_image(root, source, name, desired))
+        .transpose()?;
+    let live = root.join(name);
+    if current.is_some() {
+        let retired = if journal.phase == Phase::Restoring {
+            reverse
+        } else {
+            forward
+        };
+        publish_managed(&live, &root.join(retired))
+            .map_err(|e| format!("cannot move active {name} aside: {e}"))?;
+        boundary(&format!("{name}-moved"));
+    }
+    if let Some(scratch) = pending {
+        publish_managed(&scratch.path().join(name), &live)
+            .map_err(|e| format!("cannot publish {name}: {e}"))?;
+        boundary(&format!("{name}-published"));
+    }
+    Ok(())
+}
+
+fn stage_image(
+    root: &Path,
+    source: &Path,
+    name: &str,
+    desired: &FileSeal,
+) -> Result<Staging, String> {
     let scratch = Staging::new(root, "publish-image")
         .map_err(|e| format!("cannot stage replacement image: {e}"))?;
     let staged = scratch.path().join(name);
@@ -281,20 +361,7 @@ fn replace_image(
     {
         return Err(format!("replacement image {name} changed during staging"));
     }
-    let live = root.join(name);
-    if current.is_some() {
-        let retired = if journal.phase == Phase::Restoring {
-            reverse
-        } else {
-            forward
-        };
-        publish_managed(&live, &root.join(retired))
-            .map_err(|e| format!("cannot move active {name} aside: {e}"))?;
-        boundary(&format!("{name}-moved"));
-    }
-    publish_managed(&staged, &live).map_err(|e| format!("cannot publish {name}: {e}"))?;
-    boundary(&format!("{name}-published"));
-    Ok(())
+    Ok(scratch)
 }
 
 #[cfg(test)]
@@ -383,7 +450,7 @@ mod tests {
             let config = home.path().join(".config/gev");
             let id = "fa".repeat(16);
             let work = root.join(format!(".gev-transaction-{id}"));
-            let target = Target::native().unwrap();
+            let target = Target::for_installation().unwrap();
             fs::create_dir_all(&config).unwrap();
             for (side, version) in [("before", "1.0.0"), ("after", "1.1.0")] {
                 let image = work.join(side);
@@ -448,7 +515,7 @@ mod tests {
                 after_version: "1.1.0".into(),
                 registry_change: registry.is_some(),
                 images: Some(ImagePlan {
-                    before: Inventory::read(&work.join("before"), target).unwrap(),
+                    before: Some(Inventory::read(&work.join("before"), target).unwrap()),
                     after: Inventory::read(&work.join("after"), target).unwrap(),
                 }),
                 editor,
@@ -542,7 +609,7 @@ mod tests {
 
     #[test]
     fn interrupted_image_transaction_resumes_after_each_publication_boundary() {
-        let target = Target::native().unwrap();
+        let target = Target::for_installation().unwrap();
         for point in [
             "applying".to_owned(),
             format!("{}-moved", target.core),
@@ -591,7 +658,7 @@ mod tests {
 
     #[test]
     fn rollback_resumes_after_each_reverse_publication_boundary() {
-        let target = Target::native().unwrap();
+        let target = Target::for_installation().unwrap();
         for point in [
             "restoring".to_owned(),
             format!("{}-moved", target.core),

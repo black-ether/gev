@@ -48,12 +48,6 @@ else
 fi
 trap restore_env EXIT
 
-# TOML basic-string escaping for path values (backslash and
-# double quote; other bytes, including non-ASCII UTF-8, pass
-# through unchanged, which TOML permits).
-toml_escape() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
-}
 # POSIX shell single-quote escaping for generated scripts.
 sh_escape() {
     printf '%s' "$1" | sed -e "s/'/'\\\\''/g"
@@ -158,73 +152,7 @@ new = ["new"]
 EOF
 fi
 
-GEV_BIN="$BIN_DIR/gev"
-# Run a gev command against the channel's configuration root,
-# explicitly selected — never the ambient environment's.
-channel_gev() {
-    GEV_CONFIG_DIR="$CONFIG_ROOT" "$GEV_BIN" "$@"
-}
-
-# Back up the previous usable installation so a failed
-# registration can be rolled back to it. The binaries are set
-# aside by rename (`.previous/`, same directory); the registered
-# editor package is copied into `.install-backup/` under the
-# configuration root (same filesystem as the registry).
-PREV_BIN="$BIN_DIR/.previous"
-BACKUP_DIR="$CONFIG_ROOT/.install-backup"
-PKG_BACKUP="$BACKUP_DIR/editor-package"
-HAD_PREVIOUS=0
-HAD_PKG_BACKUP=0
-rm -rf "$PREV_BIN" "$BACKUP_DIR"
-if [ -x "$GEV_BIN" ]; then
-    HAD_PREVIOUS=1
-    mkdir -p "$PREV_BIN"
-    mv "$GEV_BIN" "$PREV_BIN/gev"
-    [ -f "$BIN_DIR/rrg" ] && mv "$BIN_DIR/rrg" "$PREV_BIN/rrg"
-    # Ask the OLD binary (now in .previous) about the registry.
-    if GEV_CONFIG_DIR="$CONFIG_ROOT" "$PREV_BIN/gev" ext list 2>/dev/null | grep -q '^gev-editor '; then
-        mkdir -p "$BACKUP_DIR"
-        cp -R "$CONFIG_ROOT/extensions/gev-editor/package" "$PKG_BACKUP"
-        HAD_PKG_BACKUP=1
-    fi
-fi
-
-rollback() {
-    echo "install.sh: registration failed — restoring the previous installation" >&2
-    if [ "$HAD_PREVIOUS" = 1 ]; then
-        rm -f "$GEV_BIN" "$BIN_DIR/rrg"
-        mv "$PREV_BIN/gev" "$GEV_BIN"
-        [ -f "$PREV_BIN/rrg" ] && mv "$PREV_BIN/rrg" "$BIN_DIR/rrg"
-        if [ "$HAD_PKG_BACKUP" = 1 ]; then
-            channel_gev ext remove gev-editor >/dev/null 2>&1 || true
-            channel_gev ext install "$PKG_BACKUP" --inherit-env >/dev/null 2>&1 || \
-                echo "install.sh: WARNING: previous editor could not be re-registered; re-run the installer" >&2
-        fi
-    fi
-    rm -rf "$PREV_BIN" "$BACKUP_DIR"
-}
-
-# Replace the binaries, then register the editor through the
-# extension mechanism. Removal is explicit: it happens only when
-# the editor is currently registered, and its failure aborts.
-install -m 0755 "$FROM/gev" "$BIN_DIR/gev"
-install -m 0755 "$FROM/rrg" "$BIN_DIR/rrg"
-
-if channel_gev ext list 2>/dev/null | grep -q '^gev-editor '; then
-    if ! channel_gev ext remove gev-editor; then
-        rollback
-        echo "install.sh: could not remove the previous editor registration; installation left as it was" >&2
-        exit 1
-    fi
-fi
-if ! channel_gev ext install "$PKG" --inherit-env; then
-    rollback
-    echo "install.sh: editor registration failed; no managed-installation manifest was written" >&2
-    exit 1
-fi
-# Registration succeeded: the previous installation's backup is
-# no longer needed.
-rm -rf "$PREV_BIN" "$BACKUP_DIR"
+"$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$PKG"
 
 # The gev-dev launcher (development channel only): a generated
 # shell script with safely quoted paths — not a compiled core,
@@ -242,22 +170,6 @@ exec '$(sh_escape "$BIN_DIR")/gev' "\$@"
 EOF
     chmod 0755 "$LAUNCHER_DIR/gev-dev"
 fi
-
-# Managed-installation manifest — written LAST, only after
-# registration succeeded, so it never claims a state that does
-# not exist. This is the contract the A9.2 updater keys on.
-cat > "$BIN_DIR/gev-install.toml" <<EOF
-# gev managed installation (A9.1a). Written by the installer only
-# after a successful install; the A9.2 updater operates only on
-# installations carrying this manifest, and rewrites it as the
-# final step of an update.
-channel = "$CHANNEL"
-version = "$VERSION"
-target = "$TRIPLE"
-config_root = "$(toml_escape "$CONFIG_ROOT")"
-files = ["gev", "rrg"]
-editor_package = "gev-editor"
-EOF
 
 echo "installed gev $VERSION ($CHANNEL)."
 if [ "$CHANNEL" = dev ]; then

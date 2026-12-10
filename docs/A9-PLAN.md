@@ -422,14 +422,14 @@ and exercise failed registry publication, absent editors, and
 preservation of unrelated state. Selecting and staging the editor
 for a production install or update remains part of live activation.
 
-Refactor both installers to invoke the shared transaction code in
-their source `gev` binary. It must hold the same installation lock
-through refresh and take the existing registry lock in the same
-order. Select the editor replacement while holding the registry
-lock. An absent editor on a refresh stays absent, and a restricted
-editor keeps its environment policy. Keep registry snapshots on
-the registry filesystem and leave extension data and unrelated
-extensions outside the transaction.
+**A9.2b.5 — live activation and installer refresh.** Both installers
+invoke `--managed-install` on their source `gev` binary. That route
+and `--update` use the same installation and registry lock order.
+The production coordinator stages the official editor if its current
+registration qualifies and retains the existing environment grant.
+The installed `gev-recover` copy can run `--recover` independently
+of the normal executable. Registry snapshots stay on the registry
+filesystem. Extension data and unrelated packages stay in place.
 
 **Final verification checkpoint.** Use actual packaged builds of
 two versions with local release fixtures on all four native

@@ -32,11 +32,11 @@ function Run-Scenario([string]$Order) {
         $env:HOME = $FakeHome
         $env:LOCALAPPDATA = $FakeLocal
         if ($Order -eq 'dev-first') {
-            & $Install -Channel dev -From $From | Out-Null
-            & $Install -Channel stable -From $From | Out-Null
+            & $Install -NoPath -Channel dev -From $From | Out-Null
+            & $Install -NoPath -Channel stable -From $From | Out-Null
         } else {
-            & $Install -Channel stable -From $From | Out-Null
-            & $Install -Channel dev -From $From | Out-Null
+            & $Install -NoPath -Channel stable -From $From | Out-Null
+            & $Install -NoPath -Channel dev -From $From | Out-Null
         }
         Check "$Order`: installer preserved ambient GEV_CONFIG_DIR" ($env:GEV_CONFIG_DIR -eq (Join-Path $SB 'ambient-junk'))
 
@@ -63,9 +63,24 @@ function Run-Scenario([string]$Order) {
         New-Item -ItemType Directory -Force $DataDir | Out-Null
         Set-Content (Join-Path $DataDir 'marker.txt') 'keep'
         Set-Content (Join-Path $FakeHome '.config\gev-dev\ai.toml') '# marker'
-        & $Install -Channel dev -From $From | Out-Null
+        & $Install -NoPath -Channel dev -From $From | Out-Null
         Check "$Order`: refresh preserves extension data" ((Get-Content (Join-Path $DataDir 'marker.txt')) -eq 'keep')
         Check "$Order`: refresh preserves configuration" ((Get-Content (Join-Path $FakeHome '.config\gev-dev\ai.toml')) -eq '# marker')
+
+        $DevRegistration = Join-Path $FakeHome '.config\gev-dev\extensions\gev-editor'
+        $EditorPackage = Join-Path $SB 'editor-package'
+        Copy-Item -Recurse (Join-Path $DevRegistration 'package') $EditorPackage
+        $DevCommand = Join-Path $DevBin 'gev-dev.cmd'
+        & $DevCommand ext remove gev-editor
+        if ($LASTEXITCODE -ne 0) { throw 'could not remove the editor for the restricted fixture' }
+        & $DevCommand ext install $EditorPackage
+        if ($LASTEXITCODE -ne 0) { throw 'could not register the restricted fixture' }
+        & $Install -NoPath -Channel dev -From $From | Out-Null
+        Check "$Order`: refresh preserves restricted editor" (-not (Test-Path (Join-Path $DevRegistration '.inherit-environment')))
+        & $DevCommand ext remove gev-editor
+        if ($LASTEXITCODE -ne 0) { throw 'could not remove the editor for the absent fixture' }
+        & $Install -NoPath -Channel dev -From $From | Out-Null
+        Check "$Order`: refresh preserves removed editor" (-not (Test-Path $DevRegistration))
 
         # Failed registration: block the registry path with a file.
         $FailHome = Join-Path $SB 'fail-home'
@@ -76,7 +91,7 @@ function Run-Scenario([string]$Order) {
         $env:HOME = $FailHome
         $env:LOCALAPPDATA = $FailLocal
         $failed = $false
-        try { & $Install -Channel stable -From $From | Out-Null } catch { $failed = $true }
+        try { & $Install -NoPath -Channel stable -From $From | Out-Null } catch { $failed = $true }
         Check "$Order`: blocked registration fails the install" $failed
         Check "$Order`: failed install writes no manifest" (-not (Test-Path (Join-Path $FailLocal 'gev\bin\gev-install.toml')))
         Check "$Order`: failed install left no partial registry" (-not (Test-Path (Join-Path $FailHome '.config\gev\extensions\gev-editor')))
@@ -91,7 +106,7 @@ function Run-Scenario([string]$Order) {
         Remove-Item -Recurse -Force (Join-Path $FakeHome '.config\gev\extensions')
         New-Item -ItemType File (Join-Path $FakeHome '.config\gev\extensions') | Out-Null
         $refreshFailed = $false
-        try { & $Install -Channel stable -From $From | Out-Null } catch { $refreshFailed = $true }
+        try { & $Install -NoPath -Channel stable -From $From | Out-Null } catch { $refreshFailed = $true }
         Check "$Order`: blocked refresh fails the install" $refreshFailed
         Check "$Order`: rollback keeps the previous manifest" ((Get-FileHash (Join-Path $StableBin 'gev-install.toml')).Hash -eq $ManifestHash)
         Check "$Order`: rollback keeps the previous binary" ((Get-FileHash (Join-Path $StableBin 'gev.exe')).Hash -eq $GevHash)

@@ -162,7 +162,7 @@ USAGE:
     gev ext                    extensions (see gev ext --help)
     gev --help                 this help
     gev --version              print the version
-    gev --update               check and verify an available release
+    gev --update               install a verified release for this channel
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 ";
@@ -241,6 +241,8 @@ fn run_invocation(
             }
             return update::transaction::recover();
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        Some("--managed-install") => return update::transaction::install_command(&args[1..]),
         Some(command @ ("open" | "new")) => {
             return extensions::run_registered("gev-editor", command, &args[1..]);
         }
@@ -6355,7 +6357,7 @@ auth = \"none\"
         assert!(HELP.contains("gev --model <id>"), "model flag is listed since A8f: {HELP}");
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
-        assert!(HELP.contains("gev --update"), "the update preview is listed: {HELP}");
+        assert!(HELP.contains("gev --update"), "the update command is listed: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
         assert!(
             HELP.contains("gev ext"),

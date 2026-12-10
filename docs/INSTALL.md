@@ -106,7 +106,7 @@ scripts\install\install.ps1 -Channel dev    # development
 Each install:
 
 1. copies `gev` and `rrg` into the channel's binary directory,
-2. registers `gev-editor` through gev's own extension mechanism
+2. registers `gev-editor` on first install through gev's extension mechanism
    with a single-target `extension.toml` generated for the host
    platform (release packaging uses the multi-target source
    `tui/extension.toml`),
@@ -151,14 +151,20 @@ this manifest are gev-managed. Anything else — a `cargo install`
 copy, a manually placed binary — is externally managed and will
 never be touched by the updater.
 
-## Preview an update
+## Update a managed installation
 
 Run `gev --update` for stable or `gev-dev --update` for development.
-The preview checks GitHub for a newer release in the installed
-channel, verifies and stages the bundle, then discards the stage.
-It reports the verified version and leaves the running installation
-in place. The preview uses the lock file `.gev-update.lock` beside
-`gev-install.toml` to serialize update attempts.
+The command checks GitHub for a newer release in the installed
+channel, verifies the native bundle and applies it as one
+journaled transaction. Installer refreshes use the same
+`.gev-update.lock` and registry lock. Refresh and update preserve
+an absent editor and retain an existing editor's environment grant.
+
+If an operation was interrupted, run `./gev-recover --recover`
+from the installation's binary directory (use
+`.\gev-recover.exe --recover` on Windows). That independent
+executable is provisioned before the journal is published and
+works when the normal binary is absent.
 
 ## Smoke tests
 

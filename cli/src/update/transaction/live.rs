@@ -1,0 +1,289 @@
+//! Activation for the downloaded bundle and the two first-install front ends.
+
+use super::{editor, images, recover_locked, recovery_name, InstallLock, Journal, Phase};
+use crate::extensions::{
+    checked_metadata, copy_managed_file, publish_managed, registry_path, sync_managed_directory,
+    update_registry_lock, RegistryClaim, Staging,
+};
+use crate::update::{
+    archive, install_manifest, managed_config_root, seal::BundleSeal, version_channel, Channel,
+    InstallManifest, Target, MANIFEST,
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use semver::Version;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+fn home() -> Result<PathBuf, String> {
+    gev_ai::paths::home_dir_with(&|key| std::env::var_os(key))
+        .ok_or_else(|| "cannot resolve the managed installation's home directory".to_owned())
+}
+
+pub(in crate::update) fn activate(
+    lock: &InstallLock,
+    previous: Option<&InstallManifest>,
+    next: &InstallManifest,
+    binaries: &Path,
+    editor_package: &Path,
+    seal: Option<&BundleSeal>,
+) -> Result<(), String> {
+    let target = Target::for_installation()?;
+    lock.require_idle()?;
+    let registry =
+        registry_path(&next.config_root, true).map_err(|e| format!("extension registry: {e}"))?;
+    let mut nonce = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "cannot allocate a transaction identity")?;
+    let id: String = nonce
+        .into_iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let registry_lock = update_registry_lock(
+        &registry,
+        RegistryClaim {
+            id: id.clone(),
+            install_root: lock.root.clone(),
+        },
+    )?;
+
+    let stage = Staging::new(&lock.root, "prepare-transaction").map_err(|e| e.to_string())?;
+    let before = stage.path().join("before");
+    let after = stage.path().join("after");
+    for path in [&before, &after] {
+        fs::create_dir(path).map_err(|e| format!("cannot create transaction image: {e}"))?;
+    }
+    if previous.is_some() {
+        for name in [target.core, target.companion, MANIFEST] {
+            copy_managed_file(&lock.root, &before, name)
+                .map_err(|e| format!("cannot snapshot installed {name}: {e}"))?;
+        }
+    }
+    for name in [target.core, target.companion] {
+        if seal.is_some() {
+            copy_managed_file(binaries, &after, name)
+                .map_err(|e| format!("cannot stage replacement {name}: {e}"))?;
+        } else {
+            // Cargo hard-links its local build outputs into target/release.
+            // The installer reads those explicit inputs into private files.
+            let source = binaries.join(name);
+            let destination = after.join(name);
+            checked_metadata(&source, false)
+                .and_then(|_| fs::copy(&source, &destination))
+                .and_then(|_| fs::OpenOptions::new().write(true).open(&destination))
+                .and_then(|file| file.sync_all())
+                .map_err(|e| format!("cannot stage local build {name}: {e}"))?;
+        }
+        archive::validate_native(&after.join(name))?;
+    }
+    write_synced(
+        &after.join(MANIFEST),
+        toml::to_string(next).map_err(|e| e.to_string())?.as_bytes(),
+    )?;
+    for path in [&before, &after, &stage.path().to_owned()] {
+        sync_managed_directory(path)
+            .map_err(|e| format!("cannot sync transaction snapshot: {e}"))?;
+    }
+    let images = images::ImagePlan::capture(stage.path(), target, previous.is_some())?;
+    if !images.matches_before(&lock.root, target)? {
+        return Err("installation changed while taking its transaction snapshot".into());
+    }
+
+    let editor_stage = Staging::new(&registry, "prepare-editor").map_err(|e| e.to_string())?;
+    let editor = editor::EditorPlan::stage(
+        editor_stage.path(),
+        &registry,
+        editor_package,
+        target,
+        previous.map(|manifest| manifest.version.as_str()),
+        &next.version,
+    )?;
+    if let Some(seal) = seal {
+        let editor_path = editor
+            .is_some()
+            .then(|| editor_stage.path().join("after/package"));
+        seal.verify_copies(&after, editor_path.as_deref(), target)?;
+    }
+    ensure_recovery(lock)?;
+    let workspace = lock.root.join(format!(".gev-transaction-{id}"));
+    stage
+        .publish(&workspace)
+        .map_err(|e| format!("cannot publish transaction workspace: {e}"))?;
+    if editor.is_some() {
+        for path in ["before/package", "before", "after/package", "after"] {
+            let dir = editor_stage.path().join(path);
+            if dir.is_dir() {
+                sync_managed_directory(&dir)
+                    .map_err(|e| format!("cannot sync editor snapshot: {e}"))?;
+            }
+        }
+        sync_managed_directory(editor_stage.path()).map_err(|e| e.to_string())?;
+        editor_stage
+            .publish(&editor::workspace(&registry, &id))
+            .map_err(|e| format!("cannot publish editor transaction workspace: {e}"))?;
+    }
+    let journal = Journal {
+        schema: 1,
+        id,
+        phase: Phase::Prepared,
+        channel: next.channel,
+        target: next.target.clone(),
+        config_root: next.config_root.clone(),
+        before_version: previous.map(|manifest| manifest.version.clone()),
+        after_version: next.version.clone(),
+        registry_change: true,
+        images: Some(images),
+        editor,
+    };
+    lock.save(None, &journal)?;
+    match recover_locked(lock, &journal, Some(&registry_lock))? {
+        Phase::Committed => Ok(()),
+        _ => Err("installation transaction restored the prior state".into()),
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("cannot create transaction file: {e}"))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("cannot sync transaction file: {e}"))
+}
+
+fn ensure_recovery(lock: &InstallLock) -> Result<(), String> {
+    let target = lock.root.join(recovery_name());
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            checked_metadata(&target, false).map_err(|e| format!("invalid recovery entry: {e}"))?;
+            return archive::validate_native(&target);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot inspect recovery entry: {e}")),
+    }
+    let source =
+        std::env::current_exe().map_err(|e| format!("cannot locate the recovery image: {e}"))?;
+    let stage = Staging::new(&lock.root, "prepare-recovery").map_err(|e| e.to_string())?;
+    let copy = stage.path().join(recovery_name());
+    fs::copy(source, &copy).map_err(|e| format!("cannot copy recovery image: {e}"))?;
+    archive::validate_native(&copy)?;
+    // sync_all is opened read/write for Windows FlushFileBuffers.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&copy)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| format!("cannot flush recovery image: {e}"))?;
+    publish_managed(&copy, &target).map_err(|e| format!("cannot publish independent recovery: {e}"))
+}
+
+pub(super) fn prepared_is_unchanged(
+    lock: &InstallLock,
+    journal: &Journal,
+    registry: Option<&Path>,
+) -> Result<bool, String> {
+    let Some(images) = &journal.images else {
+        return Ok(false);
+    };
+    let target = Target::for_installation()?;
+    if !images.matches_before(&lock.root, target)? {
+        return Ok(false);
+    }
+    if let Some((editor, registry)) = journal.editor.as_ref().zip(registry) {
+        return editor.matches_before(registry, target);
+    }
+    Ok(true)
+}
+
+pub(crate) fn install_command(args: &[OsString]) -> i32 {
+    let [channel, root, source, editor_package] = args else {
+        eprintln!(
+            "Usage: gev --managed-install <stable|dev> <bin-dir> <source-bin-dir> <editor-package>"
+        );
+        return 2;
+    };
+    let channel = match channel.to_str() {
+        Some("stable") => Channel::Stable,
+        Some("dev") => Channel::Dev,
+        _ => return 2,
+    };
+    let result = (|| {
+        let target = Target::for_installation()?;
+        let source = Path::new(source)
+            .canonicalize()
+            .map_err(|e| format!("local build source: {e}"))?;
+        let invoking = std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(|e| format!("cannot locate the installer source: {e}"))?;
+        if source.join(target.core).canonicalize().ok().as_ref() != Some(&invoking) {
+            return Err("run the managed installer from the supplied source gev binary".into());
+        }
+        let lock = InstallLock::acquire(Path::new(root))?;
+        lock.require_idle()?;
+        let home = home()?;
+        #[cfg(windows)]
+        let home = std::path::absolute(home).map_err(|e| format!("home directory: {e}"))?;
+        #[cfg(unix)]
+        let home = home
+            .canonicalize()
+            .map_err(|e| format!("home directory: {e}"))?;
+        let config = home.join(".config").join(channel.config_name());
+        let before = match fs::symlink_metadata(lock.root.join(MANIFEST)) {
+            Ok(_) => Some(install_manifest(&lock.root)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot inspect installation marker: {e}")),
+        };
+        let next =
+            Version::parse(crate::VERSION).map_err(|_| "invalid installer source version")?;
+        if version_channel(&next).is_none()
+            || (channel == Channel::Stable && version_channel(&next) != Some(Channel::Stable))
+        {
+            return Err("installer source does not match the requested channel".into());
+        }
+        if let Some(before) = &before {
+            let current =
+                Version::parse(&before.version).map_err(|_| "invalid current install version")?;
+            if current > next {
+                return Err("installer refresh would downgrade the managed installation".into());
+            }
+            if before.channel != channel
+                || before.target != target.triple
+                || before.files != [target.core, target.companion]
+                || before.editor_package != "gev-editor"
+                || before.config_root.canonicalize().ok().as_ref()
+                    != Some(&managed_config_root(&home, channel)?)
+            {
+                return Err(
+                    "install marker disagrees with the requested managed installation".into(),
+                );
+            }
+        }
+        let after = InstallManifest {
+            channel,
+            version: next.to_string(),
+            target: target.triple.into(),
+            config_root: config,
+            files: vec![target.core.into(), target.companion.into()],
+            editor_package: "gev-editor".into(),
+        };
+        activate(
+            &lock,
+            before.as_ref(),
+            &after,
+            &source,
+            Path::new(editor_package),
+            None,
+        )
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("gev: installation: {e}");
+            1
+        }
+    }
+}

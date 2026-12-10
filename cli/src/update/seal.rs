@@ -68,6 +68,37 @@ pub(super) struct BundleSeal {
 }
 
 impl BundleSeal {
+    pub(super) fn verify_copies(
+        &self,
+        binaries: &Path,
+        editor: Option<&Path>,
+        target: Target,
+    ) -> Result<(), String> {
+        let verify = |root, name, limit, expected: &FileSeal| {
+            if FileSeal::read(root, name, limit).map_err(|e| e.to_string())? != *expected {
+                return Err(format!("transaction copy no longer matches sealed {name}"));
+            }
+            Ok(())
+        };
+        verify(binaries, target.core, archive::MAX_EXECUTABLE, &self.core)?;
+        verify(
+            binaries,
+            target.companion,
+            archive::MAX_EXECUTABLE,
+            &self.companion,
+        )?;
+        if let Some(editor) = editor {
+            verify(editor, target.editor, archive::MAX_EXECUTABLE, &self.editor)?;
+            verify(
+                editor,
+                "extension.toml",
+                MAX_METADATA,
+                &self.editor_manifest,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn read(root: &Path, target: Target) -> Result<Self, String> {
         let file = |name: &str, limit| {
             FileSeal::read(root, name, limit)

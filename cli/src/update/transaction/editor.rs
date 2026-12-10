@@ -4,7 +4,12 @@ use super::{Journal, Phase};
 use crate::extensions::{
     checked_metadata, copy_managed_file, open_managed_file, publish_managed, Staging,
 };
-use crate::update::{archive::MAX_EXECUTABLE, read_limited, seal::FileSeal, Target, MAX_METADATA};
+use crate::update::{
+    archive::{validate_editor, MAX_EXECUTABLE},
+    read_limited,
+    seal::FileSeal,
+    Target, MAX_METADATA,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -109,6 +114,67 @@ pub(super) fn workspace(registry: &Path, id: &str) -> PathBuf {
 }
 
 impl EditorPlan {
+    pub(super) fn matches_before(&self, registry: &Path, target: Target) -> Result<bool, String> {
+        Ok(Registration::read(&registry.join(EDITOR), target)? == self.before)
+    }
+
+    pub(super) fn stage(
+        staging: &Path,
+        registry: &Path,
+        source: &Path,
+        target: Target,
+        current: Option<&str>,
+        next: &str,
+    ) -> Result<Option<Self>, String> {
+        let live = registry.join(EDITOR);
+        let before = match checked_metadata(&live, true) {
+            Ok(_) => {
+                // An explicitly installed alternative stays in place, as does
+                // a user package on an otherwise fresh managed install.
+                let Some(version) = current else {
+                    return Ok(None);
+                };
+                if validate_editor(&live.join(PACKAGE), target, version).is_err() {
+                    return Ok(None);
+                }
+                Registration::read(&live, target)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && current.is_some() => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot inspect the registered editor: {e}")),
+        };
+        if let Some(before) = &before {
+            before.copy_to(&live, &staging.join("before"), target)?;
+        }
+        validate_editor(source, target, next)?;
+        let dest = staging.join("after");
+        for file in ["extension.toml", target.editor] {
+            copy_managed_file(source, &dest.join(PACKAGE), file).map_err(|e| e.to_string())?;
+        }
+        if let Some(before) = &before {
+            if before.inherit.is_some() {
+                copy_managed_file(&live, &dest, INHERIT).map_err(|e| e.to_string())?;
+            }
+        } else {
+            // The first install retains the installers' established default.
+            use std::io::Write;
+            let mut grant = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest.join(INHERIT))
+                .map_err(|e| e.to_string())?;
+            grant
+                .write_all(b"inherit\n")
+                .and_then(|()| grant.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        validate_editor(&dest.join(PACKAGE), target, next)?;
+        Ok(Some(Self {
+            before,
+            after: Registration::read(&dest, target)?,
+        }))
+    }
+
     #[cfg(test)]
     pub(super) fn capture(registry: &Path, id: &str, target: Target) -> Result<Self, String> {
         let work = workspace(registry, id);

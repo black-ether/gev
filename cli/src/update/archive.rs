@@ -272,14 +272,24 @@ pub(super) fn validate(
         );
     }
 
-    let editor = root.join(EDITOR_DIR);
+    validate_editor(&root.join(EDITOR_DIR), target, &version)?;
+    for path in [
+        root.join("bin").join(target.core),
+        root.join("bin").join(target.companion),
+    ] {
+        validate_native(&path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_editor(editor: &Path, target: Target, version: &str) -> Result<(), String> {
     let manifest = Manifest::parse(read_meta(
         &editor.join("extension.toml"),
         "editor extension.toml",
     )?)?;
     if manifest.id != "gev-editor"
         || manifest.version != version
-        || manifest.contract != release.extension_contract
+        || manifest.contract != EXTENSION_CONTRACT
         || manifest.executables.len() != 1
         || manifest
             .executables
@@ -298,21 +308,13 @@ pub(super) fn validate(
         return Err("editor extension.toml is incompatible with the selected release".into());
     }
 
-    for path in [
-        root.join("bin").join(target.core),
-        root.join("bin").join(target.companion),
-        editor.join(target.editor),
-    ] {
-        check_native_executable(&path)
-            .and_then(|()| check_machine(&path))
-            .map_err(|e| {
-                format!(
-                    "invalid staged executable {}: {e}",
-                    path.file_name().unwrap().display()
-                )
-            })?;
-    }
-    Ok(())
+    validate_native(&editor.join(target.editor))
+}
+
+pub(super) fn validate_native(path: &Path) -> Result<(), String> {
+    check_native_executable(path)
+        .and_then(|()| check_machine(path))
+        .map_err(|e| format!("invalid staged executable {}: {e}", path.display()))
 }
 
 fn read_meta<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> Result<T, String> {
@@ -330,11 +332,18 @@ fn check_machine(_path: &Path) -> io::Result<()> {
 fn check_machine(path: &Path) -> io::Result<()> {
     let mut header = [0; 64];
     File::open(path)?.read_exact(&mut header)?;
+    let machine = if cfg!(target_arch = "aarch64") {
+        183
+    } else {
+        62
+    };
     if header[4..7] != [2, 1, 1]
         || !matches!(header[16..18], [2 | 3, 0])
-        || header[18..20] != [62, 0]
+        || header[18..20] != [machine, 0]
     {
-        return Err(invalid("expected a 64-bit x86 ELF executable"));
+        return Err(invalid(
+            "expected a 64-bit ELF executable for this architecture",
+        ));
     }
     Ok(())
 }
