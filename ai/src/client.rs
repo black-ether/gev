@@ -53,6 +53,13 @@ pub const DEFAULT_KEY_ENV: &str = "OPENROUTER_API_KEY";
 /// authentication comments have always used as the
 /// stored example.
 pub const DEFAULT_CREDENTIAL: &str = "openrouter-main";
+/// The Ollama profile's default endpoint: a local
+/// Ollama server's OpenAI-compatible API (Jojo,
+/// 2026-12-11). It is a DEFAULT, not a constant of
+/// the profile — the setup flows present it as the
+/// prefilled base URL, and the user's own value
+/// (another port, another host) replaces it.
+pub const OLLAMA_BASE_URL: &str = "http://localhost:11434/v1";
 
 /// Which initial context a conversation starts with
 /// (the `context_policy` key in `ai.toml`).
@@ -276,6 +283,28 @@ impl Provider {
             api_key_env: DEFAULT_KEY_ENV.to_string(),
             auth: AuthMethod::Stored,
             credential: DEFAULT_CREDENTIAL.to_string(),
+        }
+    }
+
+    /// The Ollama profile (Jojo, 2026-12-11): a
+    /// keyless local provider. Ollama has no API
+    /// key, so the profile's authentication is
+    /// `none` — no credential, no key prompt, ever —
+    /// and the base URL is the profile's primary
+    /// input: [`OLLAMA_BASE_URL`] is the default the
+    /// setup flows prefill, and the user's own
+    /// endpoint replaces it. The model starts empty:
+    /// a local server's models are whatever it has
+    /// pulled, so discovery (or a manual pick) is
+    /// how one is chosen.
+    pub fn default_ollama() -> Provider {
+        Provider {
+            name: "Ollama".to_string(),
+            base_url: OLLAMA_BASE_URL.to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+            auth: AuthMethod::None,
+            credential: String::new(),
         }
     }
 
@@ -3530,6 +3559,24 @@ mod tests {
         // The shipped template must resolve to exactly the
         // built-in defaults, like the theme template's pin.
         assert_eq!(AiConfig::from_toml_str(AI_TEMPLATE), AiConfig::default());
+    }
+
+    #[test]
+    fn ollama_profile_is_keyless_with_the_local_default_endpoint() {
+        // The Ollama profile (Jojo, 2026-12-11): no
+        // key exists to ask for — auth is `none`, no
+        // env var, no credential reference — and the
+        // endpoint is the local default the setup
+        // flows prefill.
+        let p = Provider::default_ollama();
+        assert_eq!(p.name, "Ollama");
+        assert_eq!(p.base_url, OLLAMA_BASE_URL);
+        assert_eq!(p.base_url, "http://localhost:11434/v1");
+        assert_eq!(p.auth, AuthMethod::None);
+        assert!(!p.wants_key());
+        assert!(p.api_key_env.is_empty());
+        assert!(p.credential.is_empty());
+        assert!(p.model.is_empty());
     }
 
     #[test]

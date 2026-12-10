@@ -378,25 +378,67 @@ pub(super) enum FormMode {
     PresetSetup,
 }
 
-/// The provider presets (A6g completion,
-/// follow-up 4): exactly two entries — OpenRouter
-/// (gev's built-in default, from the engine's
-/// default/template) and Custom. Every other
-/// provider (Moyu, DeepSeek, a local server, …)
-/// is something the user sets up themselves as a
-/// Custom provider with their own endpoint;
-/// there are deliberately no other presets. The
-/// preset menu lists the real presets that are
-/// not already set up, plus Custom; picking a
-/// preset creates the provider at once (name +
-/// endpoint from the preset) and, since
-/// follow-up 5, opens a minimal setup page
-/// carrying the masked key entry on the page
-/// itself — nothing is created before its
+/// One provider preset (A6g completion,
+/// follow-up 4; Ollama added 2026-12-11 on Jojo's
+/// instruction): what the preset menu offers and
+/// what its setup page starts from.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProviderPreset {
+    /// The provider's name — also how an existing
+    /// provider is recognised as this preset's.
+    name: &'static str,
+    /// The preset's endpoint. For a fixed preset
+    /// this IS the provider's endpoint; for a
+    /// URL-editable one it is the default the
+    /// setup page pre-fills. Empty only for the
+    /// Custom sentinel, which is not a real preset.
+    base_url: &'static str,
+    /// The authentication the setup page starts
+    /// on: Stored for keyed services, None for
+    /// keyless ones (Ollama has no key to enter).
+    auth: ai::AuthMethod,
+    /// Whether the endpoint is the user's own to
+    /// set: a local server's address is its
+    /// primary input (URL first), so the setup
+    /// page — and the later edit form — carry an
+    /// editable Base URL row. A hosted preset's
+    /// endpoint is a constant of the service and
+    /// stays locked, as before.
+    url_editable: bool,
+}
+
+/// The provider presets: OpenRouter (gev's
+/// built-in default, from the engine's
+/// default/template), Ollama (the keyless local
+/// profile), and the Custom sentinel. Every other
+/// provider (Moyu, DeepSeek, …) is something the
+/// user sets up themselves as a Custom provider
+/// with their own endpoint; there are deliberately
+/// no other presets. The preset menu lists the
+/// real presets that are not already set up, plus
+/// Custom; picking a preset opens a minimal setup
+/// page (follow-up 5) carrying the rows its
+/// profile needs — nothing is created before its
 /// confirm.
-pub(super) const PROVIDER_PRESETS: [(&str, &str); 2] = [
-    ("OpenRouter", "https://openrouter.ai/api/v1"),
-    ("Custom", ""),
+pub(super) const PROVIDER_PRESETS: [ProviderPreset; 3] = [
+    ProviderPreset {
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        auth: ai::AuthMethod::Stored,
+        url_editable: false,
+    },
+    ProviderPreset {
+        name: "Ollama",
+        base_url: ai::OLLAMA_BASE_URL,
+        auth: ai::AuthMethod::None,
+        url_editable: true,
+    },
+    ProviderPreset {
+        name: "Custom",
+        base_url: "",
+        auth: ai::AuthMethod::Stored,
+        url_editable: true,
+    },
 ];
 
 /// One focusable row of the provider form. The
@@ -406,7 +448,9 @@ pub(super) const PROVIDER_PRESETS: [(&str, &str); 2] = [
 /// action rows under Stored; a PRESET provider's
 /// edit shows ONLY the key rows and Auth — its
 /// name and endpoint are the preset's and are
-/// not editable here. The env-name row exists
+/// not editable here — except a URL-editable
+/// preset (Ollama), whose Base URL row shows in
+/// both its setup page and its edit. The env-name row exists
 /// only under Env auth. There is no Preset row
 /// (the preset is chosen in the preset menu) and
 /// no Model row anywhere (models live in the
@@ -466,6 +510,13 @@ pub(super) struct ProviderForm {
     /// + Auth only, and the confirm never touches
     /// name/base_url/model.
     preset_provider: bool,
+    /// The form's preset has a user-set endpoint
+    /// (the Ollama profile): the Base URL row is
+    /// shown — prefilled with the preset's
+    /// default on the setup page — and the
+    /// confirm DOES write it. Always false for
+    /// fixed-endpoint presets and custom forms.
+    preset_url_editable: bool,
     /// Index into `visible_fields()`.
     field: usize,
     pub(super) cursor: usize,
@@ -483,10 +534,16 @@ impl ProviderForm {
             // The preset setup page (follow-up 5):
             // the masked key row first (Stored
             // only), then Auth, then the env row
-            // Auth's Env choice reveals. Nothing
-            // else — the preset supplies the name
-            // and endpoint.
+            // Auth's Env choice reveals. The preset
+            // supplies the name; a URL-editable
+            // preset (Ollama) also shows its Base
+            // URL row FIRST — the endpoint is that
+            // profile's primary input, prefilled
+            // with the preset's default.
             let mut fields = Vec::new();
+            if self.preset_url_editable {
+                fields.push(FormField::BaseUrl);
+            }
             if self.auth == ai::AuthMethod::Stored {
                 fields.push(FormField::ApiKey);
             }
@@ -502,8 +559,14 @@ impl ProviderForm {
             // The minimal preset edit (follow-up 4):
             // API KEY rows first, then Auth — nothing
             // else is shown because nothing else can
-            // be changed here.
+            // be changed here. A URL-editable preset
+            // (Ollama) is the one exception: its Base
+            // URL row leads, because the endpoint is
+            // the user's own and must stay fixable.
             let mut fields = Vec::new();
+            if self.preset_url_editable {
+                fields.push(FormField::BaseUrl);
+            }
             if stored_edit {
                 fields.push(FormField::ReplaceKey);
                 fields.push(FormField::DeleteKey);
@@ -582,11 +645,13 @@ impl ProviderForm {
     /// rows act on the SAVED definition, so they
     /// refuse while an edit is unsaved). A preset
     /// provider's name/endpoint are not the form's
-    /// business, so they never count as dirty.
+    /// business, so they never count as dirty —
+    /// except a URL-editable preset's endpoint,
+    /// which is the form's business by design.
     fn is_dirty(&self, current: &ai::Provider) -> bool {
-        (!self.preset_provider
-            && (self.name.trim() != current.name
-                || self.base_url.trim().trim_end_matches('/') != current.base_url))
+        (!self.preset_provider && self.name.trim() != current.name)
+            || ((!self.preset_provider || self.preset_url_editable)
+                && self.base_url.trim().trim_end_matches('/') != current.base_url)
             || self.auth != current.auth
             || (self.auth == ai::AuthMethod::Env
                 && self.api_key_env.trim() != current.api_key_env)
@@ -613,10 +678,26 @@ enum StoreAttempt {
 /// Preset providers get the preset menu's
 /// set-up check and the minimal edit view.
 fn provider_matches_preset(p: &ai::Provider) -> bool {
-    PROVIDER_PRESETS.iter().any(|(name, url)| {
-        !url.is_empty()
-            && (p.name == *name || p.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
+    preset_for_provider(p).is_some()
+}
+
+/// The preset a provider matches, if any (by
+/// name or endpoint; the Custom sentinel, whose
+/// endpoint is empty, never matches).
+fn preset_for_provider(p: &ai::Provider) -> Option<&'static ProviderPreset> {
+    PROVIDER_PRESETS.iter().find(|preset| {
+        !preset.base_url.is_empty()
+            && (p.name == preset.name
+                || p.base_url.trim_end_matches('/') == preset.base_url.trim_end_matches('/'))
     })
+}
+
+/// Whether the preset a provider matches lets
+/// the user set its endpoint (the Ollama
+/// profile): its edit form carries the Base URL
+/// row and its confirm writes the field.
+fn preset_url_editable(p: &ai::Provider) -> bool {
+    preset_for_provider(p).is_some_and(|preset| preset.url_editable)
 }
 
 /// The stored-credential form's state (A6g
@@ -3204,14 +3285,15 @@ impl Model {
     /// the preset menu — there is no menu path
     /// that ends in "provider already exists".
     fn preset_is_setup(&self, preset: usize) -> bool {
-        let Some((name, url)) = PROVIDER_PRESETS.get(preset) else {
+        let Some(preset) = PROVIDER_PRESETS.get(preset) else {
             return false;
         };
-        if url.is_empty() {
+        if preset.base_url.is_empty() {
             return false;
         }
         self.ai.providers.iter().any(|p| {
-            p.name == *name || p.base_url.trim_end_matches('/') == url.trim_end_matches('/')
+            p.name == preset.name
+                || p.base_url.trim_end_matches('/') == preset.base_url.trim_end_matches('/')
         })
     }
 
@@ -3221,7 +3303,7 @@ impl Model {
     /// every preset is set up.
     fn preset_menu_items(&self) -> Vec<DropItem> {
         let mut items: Vec<DropItem> = (0..PROVIDER_PRESETS.len())
-            .filter(|i| !PROVIDER_PRESETS[*i].1.is_empty() && !self.preset_is_setup(*i))
+            .filter(|i| !PROVIDER_PRESETS[*i].base_url.is_empty() && !self.preset_is_setup(*i))
             .map(DropItem::Preset)
             .collect();
         items.push(DropItem::CustomAdd);
@@ -3742,6 +3824,7 @@ impl Model {
             consent_prompt: false,
             created_credential: None,
             preset_provider: false,
+            preset_url_editable: false,
             field: 0,
             cursor: 0,
             error: None,
@@ -3753,29 +3836,38 @@ impl Model {
     /// Open the preset SETUP PAGE (the preset
     /// menu's preset row; follow-up 4's pick,
     /// follow-up 5's page): the preset supplies
-    /// the name and endpoint, and the page carries
-    /// only the masked API-key row and Auth —
-    /// the key is entered on the same page as the
+    /// the name and the starting authentication,
+    /// and the page carries the rows its profile
+    /// needs — the masked API-key row and Auth,
+    /// plus an editable Base URL row for a preset
+    /// whose endpoint is the user's own (Ollama).
+    /// The key is entered on the same page as the
     /// rest of the setup. NOTHING is created
     /// before the page's confirm (Esc leaves no
     /// provider behind); the confirm runs the
     /// shared add chain (`ai_form_confirm_add`),
     /// key store included.
     fn ai_add_preset(&mut self, preset: usize) {
-        let Some((name, url)) = PROVIDER_PRESETS.get(preset) else {
+        let Some(preset) = PROVIDER_PRESETS.get(preset) else {
             return;
         };
-        let (name, url) = (name.to_string(), url.to_string());
+        let (name, url, auth, url_editable) = (
+            preset.name.to_string(),
+            preset.base_url.to_string(),
+            preset.auth,
+            preset.url_editable,
+        );
         self.ai.dropdown = None;
         self.ai.form = Some(ProviderForm {
             name,
             base_url: url,
-            auth: ai::AuthMethod::Stored,
+            auth,
             api_key_env: String::new(),
             api_key: String::new(),
             consent_prompt: false,
             created_credential: None,
             preset_provider: true,
+            preset_url_editable: url_editable,
             field: 0,
             cursor: 0,
             error: None,
@@ -4656,13 +4748,15 @@ impl Model {
         // the preset's (follow-up 4): the minimal
         // edit never sends them (nor a model — the
         // model lives in the model dropdown now).
-        if !form.preset_provider {
-            if name != current.name {
-                edit.new_name = Some(name.clone());
-            }
-            if base_url != current.base_url {
-                edit.base_url = Some(base_url);
-            }
+        // The one exception is a URL-editable
+        // preset's endpoint (Ollama): it is the
+        // user's own address, so a change to it
+        // rides the edit like any custom field.
+        if !form.preset_provider && name != current.name {
+            edit.new_name = Some(name.clone());
+        }
+        if (!form.preset_provider || form.preset_url_editable) && base_url != current.base_url {
+            edit.base_url = Some(base_url);
         }
         // The method change (A6g completion): an
         // explicit form choice, never a derivation
@@ -4861,6 +4955,7 @@ impl Model {
             consent_prompt: false,
             created_credential: None,
             preset_provider,
+            preset_url_editable: preset_url_editable(&provider),
             field: 0,
             cursor,
             error: None,
@@ -6653,8 +6748,8 @@ impl Model {
                     format!(" {cur} (current)")
                 }
                 DropItem::Preset(i) => {
-                    let (name, url) = PROVIDER_PRESETS[*i];
-                    format!(" {name} — {url}")
+                    let preset = &PROVIDER_PRESETS[*i];
+                    format!(" {} — {}", preset.name, preset.base_url)
                 }
                 DropItem::CustomAdd => {
                     " Custom… — your own name + endpoint".to_string()

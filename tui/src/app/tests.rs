@@ -6042,6 +6042,7 @@ fn a6gc_add_form_stored_default_stores_the_key_typed_on_the_same_page() {
     // Follow-up 4: the add row opens the preset
     // menu; "Custom…" opens the reduced form.
     press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
     // Follow-up 5's field order, exactly:
@@ -6160,6 +6161,7 @@ fn a6gc_add_form_generated_id_steps_past_an_existing_reference() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     for c in "Vault".chars() {
@@ -6629,6 +6631,7 @@ fn a6gc_form_up_down_arrows_step_focus_like_tab() {
         "the add row opened the preset menu"
     );
     press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     let focus = |m: &Model| {
         m.ai.form
@@ -6755,6 +6758,7 @@ fn a6gc_form_click_focuses_fields_cycles_choices_and_places_the_cursor() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
@@ -7380,6 +7384,7 @@ fn a6gc_first_store_under_auto_chooses_a_backend_and_discovers_in_session() {
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
     for c in "Vault".chars() {
@@ -7474,8 +7479,8 @@ fn a6gc_preset_menu_hides_a_setup_preset_by_name_and_by_url() {
     press(&mut m, KeyCode::Enter);
     assert_eq!(
         m.dropdown_items(),
-        vec![DropItem::CustomAdd],
-        "the set-up preset is hidden; only Custom… remains"
+        vec![DropItem::Preset(1), DropItem::CustomAdd],
+        "the set-up preset is hidden; the un-setup Ollama preset and Custom… remain"
     );
     press(&mut m, KeyCode::Esc);
     press(&mut m, KeyCode::Esc);
@@ -7490,7 +7495,7 @@ fn a6gc_preset_menu_hides_a_setup_preset_by_name_and_by_url() {
     press(&mut m, KeyCode::Enter);
     assert_eq!(
         m.dropdown_items(),
-        vec![DropItem::CustomAdd],
+        vec![DropItem::Preset(1), DropItem::CustomAdd],
         "the endpoint match hides the preset too"
     );
     press(&mut m, KeyCode::Esc);
@@ -7505,8 +7510,8 @@ fn a6gc_preset_menu_hides_a_setup_preset_by_name_and_by_url() {
     press(&mut m, KeyCode::Enter);
     assert_eq!(
         m.dropdown_items(),
-        vec![DropItem::Preset(0), DropItem::CustomAdd],
-        "an un-setup preset is offered, Custom… after it"
+        vec![DropItem::Preset(0), DropItem::Preset(1), DropItem::CustomAdd],
+        "un-setup presets are offered in table order, Custom… after them"
     );
     press(&mut m, KeyCode::Esc);
 }
@@ -7614,6 +7619,130 @@ fn a6gc_preset_pick_opens_a_setup_page_and_creates_nothing_before_confirm() {
 }
 
 #[test]
+fn ollama_preset_setup_page_is_url_first_and_keyless() {
+    // The Ollama profile (Jojo, 2026-12-11): its
+    // setup page leads with the Base URL row —
+    // prefilled with the local default — and
+    // carries NO key row: Ollama has no key, its
+    // auth starts at None, and the confirm creates
+    // the provider keyless (no credential id, no
+    // consent prompt, no credential form).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m) = a6g_credential_home(
+        "ollama-preset-setup",
+        "[[providers]]\nname = \"First\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"f/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter); // the preset menu
+    press(&mut m, KeyCode::Down); // the Ollama row
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_some(), "the Ollama setup page opened");
+    assert!(
+        !m.ai.providers.iter().any(|p| p.name == "Ollama"),
+        "nothing is created before the page confirms"
+    );
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = draw_text(&mut m, 80, 24);
+    let fields: Vec<FormField> = m.ai.form_hits.iter().map(|(_, f)| *f).collect();
+    assert_eq!(
+        fields,
+        vec![FormField::BaseUrl, FormField::Auth],
+        "the page is the URL row and Auth — no key row"
+    );
+    let form = m.ai.form.as_ref().unwrap();
+    assert_eq!(form.auth, ai::AuthMethod::None, "the profile starts keyless");
+    // Replace the prefilled default with a typed
+    // endpoint: End, clear, retype.
+    press(&mut m, KeyCode::End);
+    for _ in 0.."http://localhost:11434/v1".len() {
+        press(&mut m, KeyCode::Backspace);
+    }
+    for c in "http://127.0.0.1:11434/v1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter); // URL row → Auth
+    press(&mut m, KeyCode::Enter); // Auth confirms
+    assert!(
+        m.ai.form.is_none(),
+        "the page closed on confirm — no consent prompt, no key store"
+    );
+    assert!(
+        m.ai.credential_form.is_none(),
+        "no credential form for a keyless profile"
+    );
+    let added = m
+        .ai
+        .providers
+        .iter()
+        .find(|p| p.name == "Ollama")
+        .expect("the Ollama provider was created at confirm");
+    assert_eq!(
+        added.base_url, "http://127.0.0.1:11434/v1",
+        "the typed URL won over the preset default"
+    );
+    assert_eq!(added.auth, ai::AuthMethod::None);
+    assert!(added.credential.is_empty(), "no credential id for a keyless provider");
+    assert!(added.api_key_env.is_empty());
+}
+
+#[test]
+fn ollama_provider_edit_shows_base_url_and_writes_a_changed_url() {
+    // A provider matching the Ollama preset gets
+    // the preset edit PLUS its Base URL row: the
+    // endpoint is the user's own, so it stays
+    // fixable after setup, and the confirm writes
+    // a changed URL through the edit (a fixed
+    // preset's confirm never touches its endpoint).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("ollama-preset-edit");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    home.write_ai_toml(
+        "[[providers]]\nname = \"Ollama\"\nbase_url = \"http://localhost:11434/v1\"\nauth = \"none\"\nmodel = \"llama3.2\"\n",
+    );
+    let mut m = two_root_model();
+    m.attach_state(
+        Some(home.config_dir().join("state.toml")),
+        PersistedState::default(),
+        false,
+    );
+    m.open_ai_panel();
+    set_viewport(&mut m, 80, 24, 0);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.form.is_some(), "the edit view opened");
+    let _ = draw_text(&mut m, 80, 24);
+    let fields: Vec<FormField> = m.ai.form_hits.iter().map(|(_, f)| *f).collect();
+    assert_eq!(
+        fields,
+        vec![FormField::BaseUrl, FormField::Auth],
+        "the Ollama edit is the URL row and Auth"
+    );
+    press(&mut m, KeyCode::End);
+    for _ in 0.."http://localhost:11434/v1".len() {
+        press(&mut m, KeyCode::Backspace);
+    }
+    for c in "http://192.168.1.20:11434/v1".chars() {
+        press(&mut m, KeyCode::Char(c));
+    }
+    press(&mut m, KeyCode::Enter); // URL row → Auth
+    press(&mut m, KeyCode::Enter); // Auth confirms
+    assert!(m.ai.form.is_none(), "the edit closed on confirm");
+    let edited = m
+        .ai
+        .providers
+        .iter()
+        .find(|p| p.name == "Ollama")
+        .expect("the provider is still there");
+    assert_eq!(edited.base_url, "http://192.168.1.20:11434/v1");
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(
+        text.contains("http://192.168.1.20:11434/v1"),
+        "the new endpoint persisted: {text}"
+    );
+}
+
+#[test]
 fn a6gc_setup_page_consent_declined_stores_no_key_and_keeps_the_provider() {
     // The create-then-store order's consent
     // consequence, pinned (follow-up 5): the
@@ -7712,6 +7841,7 @@ fn a6gc_empty_key_confirm_creates_an_unauthenticated_provider_in_both_setup_flow
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     for c in "Vault".chars() {
         press(&mut m, KeyCode::Char(c));
@@ -7753,6 +7883,7 @@ fn a6gc_add_form_env_order_places_the_env_row_after_auth() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some(), "the add form opened");
@@ -8778,6 +8909,7 @@ fn form_rejects_a_duplicate_name_and_an_empty_endpoint() {
     // Follow-up 4: the add row opens the preset
     // menu; "Custom…" opens the form (on Name,
     // empty).
+    press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());

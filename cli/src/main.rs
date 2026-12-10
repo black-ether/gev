@@ -2208,6 +2208,17 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
         prompt.note("gev: a provider name is required — nothing was created.");
         return 1;
     }
+    // The Ollama profile (Jojo, 2026-12-11):
+    // naming the profile takes the keyless path
+    // below — the URL is the only question, no key
+    // is ever asked. The name canonicalises so the
+    // profile is one provider however it was typed.
+    let ollama = name.eq_ignore_ascii_case("Ollama");
+    let name = if ollama {
+        "Ollama".to_string()
+    } else {
+        name
+    };
     // A duplicate name is refused up front, in
     // plain terms; the management layer's own
     // duplicate refusal stands behind this as the
@@ -2222,24 +2233,46 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
         ));
         return 1;
     }
+    let url_prompt = if ollama {
+        format!(
+            "Base URL (press Enter for {}): ",
+            gev_ai::client::OLLAMA_BASE_URL
+        )
+    } else {
+        "Base URL (e.g. https://example.com/v1): ".to_string()
+    };
     let Some(base_url) = prompt
-        .line("Base URL (e.g. https://example.com/v1): ")
+        .line(&url_prompt)
         .map(|s| s.trim().trim_end_matches('/').to_string())
     else {
         prompt.note("gev: setup cancelled — nothing was created.");
         return 1;
     };
-    if base_url.is_empty() {
+    // For the profile, an empty answer takes the
+    // local default — the URL is prefilled, not
+    // required. Any other provider must name one.
+    let base_url = if base_url.is_empty() && ollama {
+        gev_ai::client::OLLAMA_BASE_URL.to_string()
+    } else if base_url.is_empty() {
         prompt.note("gev: a base URL is required — nothing was created.");
         return 1;
-    }
+    } else {
+        base_url
+    };
     // The key is asked BEFORE anything is created
     // (A8e follow-up): it is the flow's only
     // credential question, and cancelling it
     // cancels the whole add with nothing written.
-    let Some(key) = prompt.secret("API key (input hidden): ") else {
-        prompt.note("gev: setup cancelled — nothing was created.");
-        return 1;
+    // The Ollama profile skips it entirely — there
+    // is no key to ask for.
+    let key = if ollama {
+        String::new()
+    } else {
+        let Some(key) = prompt.secret("API key (input hidden): ") else {
+            prompt.note("gev: setup cancelled — nothing was created.");
+            return 1;
+        };
+        key
     };
     // The template lands first when there is no
     // configuration yet (the default provider and
@@ -2250,14 +2283,20 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
     if !ai_path.exists() {
         gev_ai::client::ensure_template_at(ai_path);
     }
-    let credential = gev_ai::manage::generate_credential_id(ai_path, state_path, &name);
-    let provider = gev_ai::client::Provider {
-        name: name.clone(),
-        base_url,
-        model: String::new(),
-        api_key_env: String::new(),
-        auth: gev_ai::client::AuthMethod::Stored,
-        credential,
+    let provider = if ollama {
+        let mut provider = gev_ai::client::Provider::default_ollama();
+        provider.base_url = base_url;
+        provider
+    } else {
+        let credential = gev_ai::manage::generate_credential_id(ai_path, state_path, &name);
+        gev_ai::client::Provider {
+            name: name.clone(),
+            base_url,
+            model: String::new(),
+            api_key_env: String::new(),
+            auth: gev_ai::client::AuthMethod::Stored,
+            credential,
+        }
     };
     let outcome = gev_ai::manage::add_provider(ai_path, state_path, &provider);
     use gev_ai::manage::{AddDefinition, SelectionHalf};
@@ -2286,6 +2325,24 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
         return 1;
     }
     prompt.note(&format!("gev: provider {name} added and selected."));
+    if ollama {
+        // The profile has no key step. The model
+        // step still runs — discovery against the
+        // local server is how its model is picked.
+        let mut cfg = gev_ai::client::config_for(
+            &provider,
+            None,
+            "",
+            gev_ai::client::ContextPolicy::default(),
+        );
+        if let Err(code) = ensure_model(prompt, Some(state_path), &mut cfg, None) {
+            return code;
+        }
+        prompt.note(&format!(
+            "gev: provider {name} is ready — ask with `gev \"question\"`."
+        ));
+        return 0;
+    }
     // The key step: the key asked above lands
     // through the consent wrapper (the gevcard
     // policy decides the backend; plaintext needs
@@ -4289,7 +4346,8 @@ fn prompt_for_key(
 }
 
 /// First-run provider creation (no `ai.toml` yet):
-/// the default OpenRouter template, or a Custom
+/// the default OpenRouter template, the Ollama
+/// profile (keyless, URL-first), or a Custom
 /// provider with a user-supplied endpoint, added
 /// and selected through the management layer.
 /// Returns `Some(exit)` when the flow must stop.
@@ -4300,7 +4358,7 @@ fn first_run(
 ) -> Option<i32> {
     prompt.note("gev: no provider is configured yet — let's set one up.");
     let Some(choice) = prompt.line(
-        "Provider — press Enter for OpenRouter (the default), or type 'custom' for your own endpoint: ",
+        "Provider — press Enter for OpenRouter (the default), type 'ollama' for a local Ollama, or 'custom' for your own endpoint: ",
     ) else {
         prompt.note("gev: setup cancelled — nothing was created.");
         return Some(1);
@@ -4314,9 +4372,34 @@ fn first_run(
         ));
         return None;
     }
+    if choice.eq_ignore_ascii_case("ollama") {
+        // The Ollama profile (Jojo, 2026-12-11):
+        // no key exists, so the URL is the only
+        // question — Enter takes the local default.
+        let Some(raw) = prompt.line(&format!(
+            "Ollama base URL (press Enter for {}): ",
+            gev_ai::client::OLLAMA_BASE_URL
+        )) else {
+            prompt.note("gev: setup cancelled — nothing was created.");
+            return Some(1);
+        };
+        let trimmed = raw.trim().trim_end_matches('/');
+        let mut provider = gev_ai::client::Provider::default_ollama();
+        if !trimmed.is_empty() {
+            provider.base_url = trimmed.to_string();
+        }
+        let Some(state_path) = state_path else {
+            prompt.note(
+                "gev: no state file location could be resolved, so the provider cannot be saved.",
+            );
+            return Some(1);
+        };
+        gev_ai::client::ensure_template_at(ai_path);
+        return add_first_run_provider(prompt, ai_path, state_path, &provider);
+    }
     if !choice.eq_ignore_ascii_case("custom") {
         prompt.note(
-            "gev: answer 'custom' or press Enter for the default provider — nothing was created.",
+            "gev: answer 'ollama', 'custom', or press Enter for the default provider — nothing was created.",
         );
         return Some(1);
     }
@@ -4363,7 +4446,21 @@ fn first_run(
         auth: gev_ai::client::AuthMethod::Stored,
         credential,
     };
-    let outcome = gev_ai::manage::add_provider(ai_path, state_path, &provider);
+    add_first_run_provider(prompt, ai_path, state_path, &provider)
+}
+
+/// Add a first-run provider through the management
+/// layer and report the outcome in the first-run
+/// flow's terms: the add itself selects the
+/// provider (the editor's add semantics exactly).
+/// Returns `Some(exit)` when the flow must stop.
+fn add_first_run_provider(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: &Path,
+    provider: &gev_ai::client::Provider,
+) -> Option<i32> {
+    let outcome = gev_ai::manage::add_provider(ai_path, state_path, provider);
     use gev_ai::manage::{AddDefinition, SelectionHalf};
     match &outcome.definition {
         AddDefinition::Appended { .. }
@@ -4388,7 +4485,7 @@ fn first_run(
         );
         return Some(1);
     }
-    prompt.note(&format!("gev: provider {name} added and selected."));
+    prompt.note(&format!("gev: provider {} added and selected.", provider.name));
     None
 }
 
@@ -6788,6 +6885,52 @@ auth = \"none\"
     }
 
     #[test]
+    fn a8b_first_run_ollama_provider_completes_and_answers_keylessly() {
+        // The Ollama profile at first run (Jojo,
+        // 2026-12-11): 'ollama' → the URL is the
+        // only question (here the stub's endpoint
+        // stands in for a typed one) → discovery
+        // pick → the ask answers. No key is asked
+        // at any point — none is queued in the
+        // script, so a key question would cancel
+        // the flow — and no Authorization header
+        // reaches the server.
+        let stub = start_flow_stub(true);
+        let home = FlowHome::new("firstrun-ollama");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("ollama")
+            .with_line(&stub.base_url)
+            .with_line("2");
+        let (code, answer) = flow_ask(&mut prompt, &home, "What does the stub do?");
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
+        // The provider landed in ai.toml, selected,
+        // keyless by definition…
+        let providers = AiProviders::load_from(&home.ai());
+        let added = providers
+            .list
+            .iter()
+            .find(|p| p.name == "Ollama")
+            .expect("the Ollama provider was added");
+        assert_eq!(added.base_url, stub.base_url);
+        assert_eq!(added.auth, gev_ai::client::AuthMethod::None);
+        assert!(added.credential.is_empty());
+        assert!(added.api_key_env.is_empty());
+        // …the discovery pick persisted…
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.model_for("Ollama"), Some("stub/beta-2"));
+        // …and the chat went out with NO key.
+        let chat = stub.chat_heads();
+        assert_eq!(chat.len(), 1);
+        assert!(
+            !chat[0].to_ascii_lowercase().contains("authorization"),
+            "a keyless provider sends no Authorization header: {}",
+            chat[0]
+        );
+        assert_eq!(stub.dropped(), 0);
+    }
+
+    #[test]
     fn a8b_first_run_default_provider_prepares_without_network() {
         // The default path creates the template and
         // stores the key; prepare() must reach a
@@ -7636,6 +7779,38 @@ auth = \"none\"
         assert_eq!(stub.dropped(), 0);
         // The key never appears in the dialogue.
         assert!(!prompt.notes_text().contains(FLOW_SECRET));
+    }
+
+    #[test]
+    fn ollama_model_add_takes_the_default_url_and_never_asks_a_key() {
+        // `gev model add` naming the profile (Jojo,
+        // 2026-12-11): the name canonicalises, an
+        // empty URL answer takes the local default,
+        // and NO key is asked — none is queued in
+        // the script, so a key question would
+        // cancel the add. Discovery against the
+        // (absent) local server fails, so the model
+        // step lands on manual entry.
+        let home = FlowHome::new("model-add-ollama");
+        let mut prompt = ScriptedPrompt::new()
+            .with_line("ollama")
+            .with_line("")
+            .with_line("llama3.2");
+        let code = model_run(&mut prompt, &home, &["add"]);
+        assert_eq!(code, 0, "notes: {}", prompt.notes_text());
+        let providers = AiProviders::load_from(&home.ai());
+        let added = providers
+            .list
+            .iter()
+            .find(|p| p.name == "Ollama")
+            .expect("the provider was added under the canonical name");
+        assert_eq!(added.base_url, gev_ai::client::OLLAMA_BASE_URL);
+        assert_eq!(added.auth, gev_ai::client::AuthMethod::None);
+        assert!(added.credential.is_empty());
+        assert!(added.api_key_env.is_empty());
+        let slice = gev_ai::aistate::load_from_path(&home.state());
+        assert_eq!(slice.provider.as_deref(), Some("Ollama"));
+        assert_eq!(slice.model_for("Ollama"), Some("llama3.2"));
     }
 
     #[test]

@@ -7,7 +7,10 @@ final acceptance audit, and **accepted by Jojo 2026-12-10**
 following Hana's final independent audit of the corrective
 pass. A9.4 (final release verification) is executed and stops
 at the final release acceptance gate (see the A9.4 section
-below). **Nothing has been published and no release
+below). A post-A9.4 Ollama profile slice (Jojo, 2026-12-11)
+is implemented and pushed, awaiting his review — he has tied
+A9.4's acceptance to it (see the Ollama section below).
+**Nothing has been published and no release
 created.** A9.3 (crates.io preparation) is complete and its
 gate is green; its family publication decisions remain
 Jojo's, untaken (see `docs/A9-PLAN.md` under A9.3).
@@ -282,10 +285,56 @@ prerelease publication — pushing a `v0.1.0-dev.N` tag, which
 makes the release workflow publish a marked prerelease — and
 that step is **owner-gated and has not been taken**.
 
+## Ollama profile (2026-12-11, post-A9.4 slice)
+
+Directed by Jojo during his A9.4 Windows hands-on: keyed
+providers onboard by entering a key, but Ollama has no key —
+its URL comes first and its auth is `none`, which no add flow
+could express (the CLI add creates Stored only; the editor's
+presets were OpenRouter + Custom). The profile is now in the
+core:
+
+- **gev-ai**: `Provider::default_ollama()` — name `Ollama`,
+  `auth = none` (no credential, no env var, `wants_key()`
+  false, so no key prompt can ever fire for it), model empty
+  (discovery or a manual pick chooses one), endpoint default
+  `OLLAMA_BASE_URL` = `http://localhost:11434/v1`.
+- **Editor**: Ollama joins the preset table. Presets now carry
+  their starting auth and whether their endpoint is the
+  user's own: Ollama's setup page leads with an editable Base
+  URL row (prefilled with the default) and Auth — no key row —
+  and its edit form keeps the Base URL row, the one preset
+  whose confirm writes the endpoint. OpenRouter's behaviour
+  is unchanged. (The preset-menu tests' Custom… drives gained
+  one Down step for the new row; the menu-composition
+  assertions now expect both presets.)
+- **CLI**: first run accepts `ollama` (URL prompt, Enter
+  takes the local default; no key step), and `gev model add`
+  naming the profile (any case) canonicalises to `Ollama` and
+  takes the same keyless path, model step included.
+- The `InsecureDestination` refusal guards stored
+  credentials only, so a keyless Ollama provider may also
+  point at a LAN `http://` endpoint; nothing about the
+  stored-auth rules changed.
+
+Tests (Linux, this VM): gev-ai 291 passed / 0 failed,
+gev-cli 220 passed / 0 failed (2 ignored artifact tests),
+gev-editor 614 passed / 0 failed, rrg 259 passed / 0 failed —
+including new end-to-end pins: a first-run Ollama ask against
+the stub answers with no Authorization header sent, and
+`model add` with the default URL never asks a key. The local
+Windows-target check could not run on this VM (no Windows
+SDK headers for ring's C build); the four-platform CI gate
+is the Windows authority for this slice, as before.
+
 ## Still outstanding
 
-- A9.4's final release acceptance (Jojo), including his
-  Windows hands-on against the delivered dev-channel set.
+- A9.4's final release acceptance (Jojo) — his Windows
+  hands-on against the delivered dev-channel set is done
+  with no blocking issues (two findings carried forward:
+  launcher-shim shell misdetection for `gev-dev -c`, and the
+  editor extension's `--inherit-env` requirement); Jojo has
+  tied acceptance to this Ollama slice landing.
 - The controlled prerelease publication above, if Jojo
   authorizes it; without it, genuine-transport update remains
   verified only up to the zero-release state.

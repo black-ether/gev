@@ -49,7 +49,7 @@ pub use gev_ai::client::{
     ModelInfo,
     ModelsStep, Need, Provider, SelectionBlock, StoreDeleteOutcome, StoreError,
     StoreWriteOutcome, Usage, AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_CREDENTIAL,
-    DEFAULT_KEY_ENV, DEFAULT_MODEL,
+    DEFAULT_KEY_ENV, DEFAULT_MODEL, OLLAMA_BASE_URL,
 };
 
 pub use gev_ai::context::{
