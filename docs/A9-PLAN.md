@@ -645,7 +645,11 @@ the packaged crate was verified standalone — unpacked into a
 clean directory with a fresh `CARGO_HOME`, its full suite passes
 (259 tests) and `cargo install --locked` from it produces a
 `rrg 0.1.0` whose output matches the repository build. The yanked
-serde 1.0.229 pin in this package moved to 1.0.230. Name
+serde 1.0.229 pin moved to 1.0.230 in all four packages: the
+first A9.3 gate run (48505744382, all jobs) failed because the
+editor's dependency graph unifies rrg's and gev-ai's exact serde
+pins by path, so a split pin is unresolvable — alignment was
+forced by the shared graph, not optional. Name
 availability re-checked 2026-12-10: `rrg`, `gev`, `gev-ai`,
 `gev-cli` and `gev-editor` are all still unclaimed (HTTP 404);
 names are secured only by publishing, which remains unauthorized.
@@ -668,9 +672,7 @@ was done; each needs Jojo's explicit authorization:
    requirement (unpublishable as-is), `gev-cli` lacks
    keywords/categories, and `ai/` and `cli/` carry no `LICENSE`
    file of their own (the editor package and the root package
-   do). The `ai/`, `cli/` and `tui/` manifests still pin the
-   yanked serde 1.0.229 (harmless from existing lockfiles;
-   align when the family is prepared).
+   do).
 4. **Or record binary-only distribution** for the gev family as
    the final strategy, leaving GitHub Releases as its only
    channel.

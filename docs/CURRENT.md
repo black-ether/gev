@@ -37,11 +37,14 @@ changes and rollback generations). None of these are A9.3 work.
   `LICENSE-APACHE` text inside the crate; repository field points
   at `black-ether/gev` (A9.0 sweep).
 - **Yanked dependency removed.** The dry run warned that serde /
-  serde_core / serde_derive 1.0.229 are yanked; the `rrg` pin is
-  now `=1.0.230` (lockfile updated for all three). The `ai/`,
-  `cli/` and `tui/` manifests still pin 1.0.229 — harmless from
-  existing lockfiles, and aligning them belongs to the family
-  decision below.
+  serde_core / serde_derive 1.0.229 are yanked; the pin is now
+  `=1.0.230` in all four packages (lockfiles updated). Correction
+  to this record's first version: it initially claimed aligning
+  the other three packages was optional family-decision work.
+  The first A9.3 gate run (48505744382) failed on all twelve jobs
+  because the editor's graph unifies rrg's and gev-ai's exact
+  serde pins by path — a split pin is unresolvable. Alignment was
+  forced; the gate re-runs on the aligned tree.
 - **Dry run clean.** `cargo publish --dry-run --locked`:
   packaged, verification build passed, upload aborted by the dry
   run, no warnings.
@@ -82,6 +85,11 @@ this checkpoint.
 - `rrg` (root package): 259 passed in the repository (195 unit +
   64 integration), and 259 passed standalone from the packaged
   crate in the fresh-`CARGO_HOME` cleanroom.
-- The other three packages are untouched by A9.3 except the
-  plan/CURRENT documentation; the four-platform CI gate for this
-  checkpoint covers them.
+- After the serde alignment: gev-cli 201 passed (125 unit /
+  2 ignored + 76 integration), gev-editor 612 passed, gev-ai
+  289 passed with one environment failure
+  (`foreign_owner_and_denied_directory_as_nobody` fails
+  identically on the unmodified tree because this VM runs tests
+  as root, which directory permissions cannot deny; CI's
+  non-root runners are the evidence for that test). The
+  four-platform CI gate covers all packages on the final tree.
