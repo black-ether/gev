@@ -677,6 +677,103 @@ was done; each needs Jojo's explicit authorization:
    the final strategy, leaving GitHub Releases as its only
    channel.
 
+### A9.3b — Modular managed installation and distribution
+
+Approved 2026-12-10 for the initial release, on the component-set
+approach. Product contract: **gev is the only mandatory
+component**; gev-editor remains an optional registered extension;
+rrg remains an optional standalone companion; a core-only managed
+installation is a first-class path; the complete bundle remains
+available as a convenience, not a requirement. The existing
+transaction machinery is reused — no second installation system,
+no marketplace, no independent release schedules, no delta
+updates, no new distribution infrastructure. Nothing is published
+by this slice.
+
+**Configurations.** All four sets are supported: core only,
+core + editor, core + rrg, and all three.
+
+**Design (minimum changes to the existing contracts).**
+
+1. *Manifest as component set.* `gev-install.toml`'s `files`
+   records the binaries actually installed; editor membership is
+   the existing registration state, not a manifest assumption.
+   `ManagedInstall::open` validates consistency with the running
+   binary and the recorded set instead of equality with
+   `[gev, rrg]` plus a mandatory editor. No new manifest fields:
+   the set is encoded in existing fields so the format stays
+   within the C1 compatibility contract.
+2. *Image plan admits subsets.* The companion seal becomes
+   optional in the image plan (present in the plan exactly when
+   the component is in the set, so full-set journals keep the
+   A9.2c byte format); the editor plan is already optional.
+   Snapshots, backups and reconciliation cover exactly the
+   installed set plus the manifest itself. Set-atomicity replaces
+   pair-atomicity: the installed set changes completely or not
+   at all.
+3. *Updater selects by set.* `gev --update` downloads and
+   validates only the archives for components in the installed
+   set (the per-component archives packaging already produces;
+   the bundle remains acceptable input). Compatibility is
+   checked per selected component against the one release
+   version; any failure aborts the whole update. An update never
+   adds or removes a component.
+4. *Installer selects components.* The installers accept the
+   component archives and `--from` layouts in any set containing
+   gev, write the manifest to match what was installed, and
+   register the editor only when it is in the set.
+5. *Membership changes are installer operations,* taken under
+   the install lock with no unresolved journal, and are defined
+   against retained generations as follows. Retained generations
+   are set-scoped: the retained index records each generation's
+   component set alongside its seals. A membership change
+   snapshots the pre-change state as the retained generation
+   before altering the set. Rollback restores a retained
+   generation wholesale — its binaries, its editor state and its
+   manifest — so the set reverts with the binaries; a managed
+   file that is not part of the restored generation is removed
+   only when its seal matches the seal recorded when a managed
+   operation installed it, and is otherwise left in place and
+   reported. Externally managed binaries (a file whose seal no
+   managed record matches, e.g. a user-replaced rrg) are never
+   modified or deleted by updates, membership changes or
+   rollback; such a file excludes its component from the managed
+   set until the installer manages it again. Editor registration
+   stays user-controlled: nothing in the updater registers or
+   unregisters an editor; adding the editor goes through the
+   installer's normal extension registration, removing it
+   unregisters through the same mechanism and preserves
+   extension data.
+6. *Compatibility, verified not assumed.* Golden artifacts from
+   the A9.2c formats (manifest, journal, image plan, retained
+   index) must parse and validate under the new code; new
+   full-set artifacts must remain readable by A9.2c readers.
+   Restoring the previous manifest is one part of rollback
+   compatibility, not the whole of it: retained-index entries
+   written before a membership change, and a journal left
+   unresolved across one, are explicit test cases (a membership
+   change refuses while a journal is unresolved, so the latter
+   reduces to the retained-index and manifest cases plus the
+   recovery helper's journal, which the C1 contract already
+   freezes).
+7. *Safety corrections in the final gate* (from the release
+   residual list): the staging sweep validates the recorded pid
+   range (a pid outside the platform's valid range is never
+   classified live or dead — the staging is left in place), and
+   Windows process liveness fails closed (any uncertainty,
+   including a failed exit-code query, treats the staging as
+   active). Documentation claims about update and recovery
+   behaviour are checked against the code and corrected.
+
+**Verification.** Parameterized over the four component sets:
+install, update, interrupted update at the destructive
+boundaries with recovery by the retained helper, rollback,
+membership add and remove, and the compatibility fixtures of
+(6). Installed footprints are measured per set. The slice ends
+at the four-platform gate (test, lifecycle and installer jobs
+extended to the subsets; the full-set path must stay
+behaviour-identical) for independent acceptance.
+
 ### A9.4 — Clean-machine verification
 Repeat the A8j lifecycle pattern on clean machines (CI runners with
 no Rust toolchain and no prior config, one per platform):
