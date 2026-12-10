@@ -73,8 +73,11 @@ tar = { version = "=0.4.46", default-features = false }
 # Linux detection is std-only /proc, and macOS
 # takes the env layer alone for now.
 # The installer uses existing Win32 security and filesystem APIs to create
-# private staging directories and publish without replacement.
-windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+# private staging directories and publish without replacement. A9.2c adds
+# Win32_System_Threading: the abandoned-staging sweep checks whether the
+# pid embedded in a staging directory name is still a live process
+# (OpenProcess/GetExitCodeProcess) before removing anything.
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 rawzip = "=0.5.3"
 
 [dev-dependencies]

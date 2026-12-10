@@ -66,6 +66,12 @@ fn apply(
             install_root: lock.root.clone(),
         },
     )?;
+    // Both locks are held and this transaction has staged nothing yet:
+    // staging left by a killed predecessor in either root is abandoned.
+    // A caller-owned stage (the downloaded update bundle) carries this
+    // process's id and is never swept.
+    super::sweep_install(&lock.root);
+    super::sweep_registry(&registry);
     let retained = retained::load(&lock.root)?;
     let (binaries, editor_package) = match &source {
         Source::Local { binaries, editor } => (binaries.to_path_buf(), Some(editor.to_path_buf())),

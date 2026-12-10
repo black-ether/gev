@@ -710,6 +710,33 @@ mod tests {
     }
 
     #[test]
+    fn killed_transaction_staging_is_swept_by_recovery() {
+        // Hana's A9.4 D3 forced-termination case: the worker is killed
+        // after displacing the live core, leaving its publish staging —
+        // a full core copy — in the install root.
+        let fixture = Fixture::new();
+        fixture.kill_at(&format!("{}-moved", fixture.target.core));
+        let staging = |root: &PathBuf| {
+            fs::read_dir(root)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(".publish-image-"))
+                })
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        };
+        let orphans = staging(&fixture.root);
+        assert_eq!(orphans.len(), 1, "kill left no publish staging behind");
+        assert!(orphans[0].join(fixture.target.core).is_file());
+        fixture.assert_recovery("after");
+        assert!(staging(&fixture.root).is_empty());
+    }
+
+    #[test]
     fn invalid_forward_snapshot_restores_after_a_partial_native_move() {
         let fixture = Fixture::new();
         fixture.kill_at(&format!("{}-moved", fixture.target.core));

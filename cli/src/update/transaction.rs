@@ -4,6 +4,9 @@ mod editor;
 mod images;
 mod live;
 mod retained;
+mod sweep;
+
+pub(super) use sweep::{sweep_install, sweep_registry};
 
 use super::{
     managed_config_root, parse_toml, read_limited, version_channel, Channel, Target, MAX_METADATA,
@@ -217,6 +220,10 @@ pub(crate) fn startup() -> Result<(), String> {
 
 fn recover_at(root: &Path, home: &Path) -> Result<bool, String> {
     let install = InstallLock::acquire(root)?;
+    // The install lock is held: staging left by a killed predecessor in
+    // this root is abandoned by construction and is swept before the
+    // journal is read, whether or not a journal survives.
+    sweep::sweep_install(&install.root);
     let Some(journal) = install.load()? else {
         return Ok(false);
     };
@@ -229,13 +236,15 @@ fn recover_at(root: &Path, home: &Path) -> Result<bool, String> {
     let registry = if journal.registry_change {
         let path =
             registry_path(&expected, false).map_err(|e| format!("extension registry: {e}"))?;
-        Some(update_registry_lock(
+        let lock = update_registry_lock(
             &path,
             RegistryClaim {
                 id: journal.id.clone(),
                 install_root: install.root.clone(),
             },
-        )?)
+        )?;
+        sweep::sweep_registry(&path);
+        Some(lock)
     } else {
         None
     };

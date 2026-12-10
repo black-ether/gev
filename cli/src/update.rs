@@ -155,6 +155,10 @@ impl ManagedInstall {
                 "managed installation changed while acquiring the update lock; retry".into(),
             );
         }
+        // Under the install lock, staging abandoned by a killed update
+        // (for example mid-download, before any journal existed) is swept
+        // before this invocation stages anything of its own.
+        transaction::sweep_install(&root);
         Ok(Self {
             root,
             manifest,
