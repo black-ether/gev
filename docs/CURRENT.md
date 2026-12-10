@@ -1,100 +1,128 @@
 # Current development checkpoint
 
-**Branch** · `main`. A9.3 (crates.io preparation) is ready for
-acceptance. **Nothing has been published, no release created, no
-package name reserved.** It stops here for acceptance; the gev
-family publication questions below are Jojo's decisions.
+**Branch** · `main`. A9.3b (modular managed installation and
+distribution) is implemented and stops here for Jojo's
+independent acceptance. **Nothing has been published and no
+release created.** A9.3 (crates.io preparation) is complete and
+its gate is green; its family publication decisions remain
+Jojo's, untaken (see `docs/A9-PLAN.md` under A9.3).
 
-Accepted baseline: A9.2c at `b054fa0` (code tip `4d1e62d`),
-four-platform gate
+Accepted baseline: A9.2c at `b054fa0`, four-platform gate
 [run 48469222830](https://github.com/black-ether/gev/actions/runs/48469222830)
-green, 12/12 jobs. A9.2c is closed and is not reopened by the
-residuals recorded below.
+green, 12/12 jobs. A9.3 gate:
+[run 48508305443](https://github.com/black-ether/gev/actions/runs/48508305443),
+green, 12/12 jobs (its first run, 48505744382, failed on all
+twelve jobs for a split exact serde pin; the correction is
+recorded in the A9.3 section of `docs/A9-PLAN.md`).
 
-## Release residuals (Hana's A9.4 source audit)
+## A9.3b — modular managed installation and distribution
 
-Recorded once in `docs/A9-PLAN.md` as the release residual list:
-pre-release fixes (invalid PID range handling in the staging
-sweep; Windows process liveness must fail closed on uncertainty;
-documentation overclaims), deferred robustness (symlink helper
-handling, persistent editor cleanup retry, extension-operation
-staging sweep, pre-journal workspace orphan cleanup, remaining
-test gaps), and the future compatibility requirement (retained
-index and retained editor plan must stay compatible across schema
-changes and rollback generations). None of these are A9.3 work.
+Product contract (approved 2026-12-10): gev is the only
+mandatory component; gev-editor remains an optional registered
+extension; rrg remains an optional standalone companion; a
+core-only managed installation is a first-class path; the
+complete bundle remains a convenience. All four sets are
+supported: core, core + editor, core + rrg, all three. The
+existing transaction machinery is reused throughout.
 
-## A9.3 — `rrg` is publication-ready; publication is not authorized
-
-- **Package contents reconciled.** The package root is the
-  repository root; the old exclude-only manifest would have
-  shipped `docs/`, `scripts/`, `bench/`, `.github/` and
-  `AGENTS.md` in the crate (216 files). An `include` list now
-  limits the crate to `src/`, `tests/`, `fixtures/`, `profiles/`,
-  `build.rs`, `README.md` and `LICENSE-APACHE` — 134 files,
-  909.0 KiB (234.2 KiB compressed): what the build embeds and the
-  tests exercise, nothing else.
-- **Licensing.** `license = "Apache-2.0"` with the full
-  `LICENSE-APACHE` text inside the crate; repository field points
-  at `black-ether/gev` (A9.0 sweep).
-- **Yanked dependency removed.** The dry run warned that serde /
-  serde_core / serde_derive 1.0.229 are yanked; the pin is now
-  `=1.0.230` in all four packages (lockfiles updated). Correction
-  to this record's first version: it initially claimed aligning
-  the other three packages was optional family-decision work.
-  The first A9.3 gate run (48505744382) failed on all twelve jobs
-  because the editor's graph unifies rrg's and gev-ai's exact
-  serde pins by path — a split pin is unresolvable. Alignment was
-  forced; the gate re-runs on the aligned tree.
-- **Dry run clean.** `cargo publish --dry-run --locked`:
-  packaged, verification build passed, upload aborted by the dry
-  run, no warnings.
-- **Clean-install verification.** The packaged crate was
-  unpacked into a clean directory and built with a fresh
-  `CARGO_HOME` (dependencies resolved from the real registry):
-  the full suite passes standalone (259 tests), and
-  `cargo install --locked` from the packaged crate installs
-  `rrg 0.1.0` whose outline output matches the repository build
-  byte-for-byte on a sample file. Installation behaviour is
-  therefore the standard cargo one — binary `rrg` into the
-  install root's `bin/`, no interaction with the managed
-  stable/dev installations, which remain the GitHub Releases /
-  local-installer channel.
-- **Names re-checked 2026-12-10** against the crates.io API:
-  `rrg`, `gev`, `gev-ai`, `gev-cli`, `gev-editor` all still
-  unclaimed (HTTP 404). A name is secured only by publishing;
-  none was.
-
-## Owner decisions outstanding (flagged, not taken)
-
-Detailed in `docs/A9-PLAN.md` under A9.3: (1) whether `gev-ai`
-may be published at all, as an implementation-only dependency —
-AGENTS.md records it as strictly internal, and dependency-ordered
-publishing means the gev family cannot be published in any form
-until this is decided; (2) the pre-publish package renames
-(`gev-cli` → `gev`, editor package `gev` → `gev-editor`);
-(3) the family metadata gaps (versionless `gev-ai` path
-dependency in `gev-cli`, missing keywords/categories there, no
-per-package `LICENSE` file in `ai/` or `cli/`, the remaining
-yanked serde pins); or (4) record binary-only distribution for
-the gev family as the final strategy. The lightweight CLI
-dependency boundary and stable/dev separation are unchanged by
-this checkpoint.
+- **Manifest as component set.** The set is encoded in the
+  existing manifest fields (`files` is `[gev]` or `[gev, rrg]`;
+  `editor_package` is `gev-editor` or empty) — no new fields, so
+  pre-A9.3b manifests parse unchanged and describe the full set.
+  `ManagedInstall::open` and the installer validate exactly the
+  four sets.
+- **Set-scoped transactions.** The image plan's companion seal
+  is optional (present exactly when rrg is in that image's set;
+  full-set journals keep the A9.2 byte format). Snapshots,
+  staging, backup verification and reconciliation are driven by
+  the before/after sets, so one transaction can change version,
+  membership, or both. A component in neither image is never
+  touched: an externally managed binary in the bin directory is
+  preserved, not an error.
+- **Editor membership is explicit.** Updates stage the
+  registered editor as before and never add or remove it. The
+  installer adds it through an explicit installing path (also
+  used by rollback to a generation that had it) and removes it
+  through a removal plan that unregisters only the managed
+  official editor; user packages are left exactly as they are.
+- **Membership changes are installer operations**
+  (`--components` / `-Components`), taken through the same
+  journaled transaction under the install lock. Retained
+  generations are set-scoped by construction: the retained
+  journal and its before image record the pre-change set, and
+  rollback restores that generation wholesale — binaries, editor
+  state and manifest. The installers always pass their resolved
+  set explicitly (a gev-core package's core-only default is not
+  the raw command's legacy full-set default; caught by a
+  packaged-archive install, fixed, and covered by the smoke
+  tests).
+- **Updater selects by set.** When a release ships the
+  per-component archives, `gev --update` downloads and validates
+  exactly the installed set's parts (gev-core always; rrg and
+  gev-editor only when installed); a missing selected part
+  aborts before any payload download. Bundle-only releases keep
+  the whole-bundle path. SHA256SUMS is fetched once and verifies
+  every part; whole-set atomicity is unchanged.
+- **Packaging.** The gev-core archive now carries the installer,
+  so core-only installs run from it directly; `verify.py`
+  expects it there. The rrg and gev-editor archives carry no
+  installer — the updater consumes them, or their payloads are
+  merged into a gev-core / bundle directory for a membership
+  change (documented in `docs/INSTALL.md`).
+- **Safety corrections from the residual list.** The staging
+  sweep never classifies a pid that is zero or above the signed
+  32-bit range, and liveness is three-valued with only certain
+  death authorising removal (a failed Windows exit-code query
+  fails closed). `docs/INSTALL.md` documents the component
+  contract and corrects the pre-A9.3b claims the audit flagged;
+  the residual list in `docs/A9-PLAN.md` annotates all three
+  pre-release items as addressed by this slice.
+- **Compatibility, verified.** Hand-written A9.2-format journal
+  text parses and validates unchanged as both the live journal
+  and the retained index; a full-set image plan's serialization
+  keeps the A9.2 shape and round-trips through a legacy-shaped
+  reader with identical seals; a subset plan is refused by the
+  legacy shape — the documented boundary, since a subset journal
+  is recovered only by the helper its own release provisioned
+  (A9.2c D1).
 
 ## Local verification (Linux, this machine)
 
-- `rrg` (root package): 259 passed in the repository (195 unit +
-  64 integration), and 259 passed standalone from the packaged
-  crate in the fresh-`CARGO_HOME` cleanroom.
-- After the serde alignment: gev-cli 201 passed (125 unit /
-  2 ignored + 76 integration), gev-editor 612 passed, gev-ai
-  289 passed with one environment failure
-  (`foreign_owner_and_denied_directory_as_nobody` fails
-  identically on the unmodified tree because this VM runs tests
-  as root, which directory permissions cannot deny; CI's
-  non-root runners are the evidence for that test).
-- Four-platform gate: the first A9.3 run (48505744382) failed on
-  all twelve jobs for the serde conflict above; the re-run on
-  the aligned tree,
-  [run 48508305443](https://github.com/black-ether/gev/actions/runs/48508305443),
-  is green, 12/12 jobs. A9.3's implementation is complete at
-  `d6c1127`; the checkpoint record and the A9.3b plan follow it.
+- gev-cli: **208 passed** (bin 132 passed / 2 ignored,
+  integration 76 passed). New coverage: all four sets
+  open as managed installs; per-set component updates download
+  exactly the set's archives and land exactly its payloads;
+  missing-component abort; A9.2 format fixtures (journal,
+  retained index, manifest, image plan); core-only kill-point
+  matrix (applying, core moved/published, marker, terminal).
+- Installer smoke tests (shell, local): **67 checks pass**,
+  including the component lifecycle — core-only install,
+  set-preserving refresh, membership addition, membership
+  removal, rollback restoring the full set. PowerShell mirrors
+  are parse-checked locally and run natively in CI.
+- Release packaging: `package.py` + `verify.py` pass on the
+  native target (4 archives verified); a core-only install from
+  the packaged gev-core archive was exercised directly
+  (bin holds gev + gev-recover only; manifest `files = ["gev"]`,
+  `editor_package = ""`).
+- Installed footprints (release binaries, steady state after a
+  same-version refresh, install root + editor registry):
+  core **32,100,665 B**; core + editor **139,499,004 B**;
+  core + rrg **121,266,396 B**; full set **228,664,735 B**
+  (vs A9.2c's measured 228,604,565 B for the full set; the
+  difference is this slice's code growth in gev). A core-only
+  installation is ~86% smaller than the full set at steady
+  state.
+- The four-platform CI gate for this checkpoint is the
+  acceptance evidence; its run is recorded in the A9.3b section
+  of `docs/A9-PLAN.md` when green.
+
+## Still outstanding
+
+- A9.3's owner decisions (gev-ai publication above all) —
+  flagged, not taken; nothing published.
+- Release residuals beyond A9.3b's scope remain as recorded in
+  `docs/A9-PLAN.md` (deferred robustness items; the retained
+  compatibility requirement is now covered by fixtures for the
+  A9.2 formats).
+- A9.4 clean-machine verification, when assigned.
