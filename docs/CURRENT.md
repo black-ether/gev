@@ -1,151 +1,87 @@
 # Current development checkpoint
 
-**Branch** · `main`. A9.2c is ready for acceptance at `4d1e62d`
-(hardening from the A9.4 independent verification; D1–D3 fixes and
-the D4 documentation). The
-[twelve-job four-platform gate](https://github.com/black-ether/gev/actions/runs/48469222830)
-for this checkpoint (run on `5b1ca5e`, the commit that added this
-record) is green: test, lifecycle and installer jobs all pass on
-Windows, Linux, Apple Silicon macOS and Intel macOS. It stops here
-for acceptance before A9.3. Nothing is published.
+**Branch** · `main`. A9.3 (crates.io preparation) is ready for
+acceptance. **Nothing has been published, no release created, no
+package name reserved.** It stops here for acceptance; the gev
+family publication questions below are Jojo's decisions.
 
-Accepted baseline: A9.2b, implementation under verification at
-`223b6b0`, acceptance evidence recorded at `287fb54`. Verification
-of record for that tip: the
-[stable artifact run](https://github.com/black-ether/gev/actions/runs/48447571466)
-and the
-[twelve-job regression gate](https://github.com/black-ether/gev/actions/runs/48447559524),
-both green, publication skipped. The A9.4 independent verification
-(Linux leg, 65 black-box checks, 25/25 focused updater tests) passed
-that baseline and raised the three defects fixed here.
+Accepted baseline: A9.2c at `b054fa0` (code tip `4d1e62d`),
+four-platform gate
+[run 48469222830](https://github.com/black-ether/gev/actions/runs/48469222830)
+green, 12/12 jobs. A9.2c is closed and is not reopened by the
+residuals recorded below.
 
-## D1 — the recovery helper must match the transaction engine
+## Release residuals (Hana's A9.4 source audit)
 
-`gev-recover` is a byte copy of the core executable, and the
-installed copy was previously trusted as long as it existed: a
-truncated (128-byte) or substituted helper passed refreshes
-untouched. `ensure_recovery` now runs before every transaction
-under the install lock, refuses while a journal is unresolved
-(`require_idle` — a helper is never replaced while an interrupted
-operation depends on it), seal-compares the helper against the
-running core, and repairs a missing, damaged or outdated helper
-from a staged, seal-verified copy of the engine; the displaced
-helper takes a retired name the pending-cleanup retry recognises,
-and a failed publish attempts to restore it. Provisioning failure
-aborts before any transaction intent is published. The engine seal
-is read by path, not through the managed-file opener: the
-installer runs from a Cargo build directory whose source binary is
-hard-linked into the build cache, which the managed opener refuses
-(the installer smoke test caught this; regression-tested).
-`docs/A9-PLAN.md` records the recovery compatibility contract
-(C1): the formats frozen per journal and the one safe migration
-path a format change may take. `docs/INSTALL.md` states that the
-helper is journal recovery only — a `gev` deleted outside an
-interrupted operation is repaired by reinstalling, not by the
-helper.
+Recorded once in `docs/A9-PLAN.md` as the release residual list:
+pre-release fixes (invalid PID range handling in the staging
+sweep; Windows process liveness must fail closed on uncertainty;
+documentation overclaims), deferred robustness (symlink helper
+handling, persistent editor cleanup retry, extension-operation
+staging sweep, pre-journal workspace orphan cleanup, remaining
+test gaps), and the future compatibility requirement (retained
+index and retained editor plan must stay compatible across schema
+changes and rollback generations). None of these are A9.3 work.
 
-Tests: five `ensure_recovery` tests (provision, repair of the
-truncated and substituted reproductions, byte-identical helper
-kept — Unix inode unchanged, journal-present refusal with helper
-bytes untouched, unprovisionable helper aborts) plus the
-hard-linked-source regression test.
+## A9.3 — `rrg` is publication-ready; publication is not authorized
 
-## D2 — the redundant displaced editor copy is removed at finalize
+- **Package contents reconciled.** The package root is the
+  repository root; the old exclude-only manifest would have
+  shipped `docs/`, `scripts/`, `bench/`, `.github/` and
+  `AGENTS.md` in the crate (216 files). An `include` list now
+  limits the crate to `src/`, `tests/`, `fixtures/`, `profiles/`,
+  `build.rs`, `README.md` and `LICENSE-APACHE` — 134 files,
+  909.0 KiB (234.2 KiB compressed): what the build embeds and the
+  tests exercise, nothing else.
+- **Licensing.** `license = "Apache-2.0"` with the full
+  `LICENSE-APACHE` text inside the crate; repository field points
+  at `black-ether/gev` (A9.0 sweep).
+- **Yanked dependency removed.** The dry run warned that serde /
+  serde_core / serde_derive 1.0.229 are yanked; the `rrg` pin is
+  now `=1.0.230` (lockfile updated for all three). The `ai/`,
+  `cli/` and `tui/` manifests still pin 1.0.229 — harmless from
+  existing lockfiles, and aligning them belongs to the family
+  decision below.
+- **Dry run clean.** `cargo publish --dry-run --locked`:
+  packaged, verification build passed, upload aborted by the dry
+  run, no warnings.
+- **Clean-install verification.** The packaged crate was
+  unpacked into a clean directory and built with a fresh
+  `CARGO_HOME` (dependencies resolved from the real registry):
+  the full suite passes standalone (259 tests), and
+  `cargo install --locked` from the packaged crate installs
+  `rrg 0.1.0` whose outline output matches the repository build
+  byte-for-byte on a sample file. Installation behaviour is
+  therefore the standard cargo one — binary `rrg` into the
+  install root's `bin/`, no interaction with the managed
+  stable/dev installations, which remain the GitHub Releases /
+  local-installer channel.
+- **Names re-checked 2026-12-10** against the crates.io API:
+  `rrg`, `gev`, `gev-ai`, `gev-cli`, `gev-editor` all still
+  unclaimed (HTTP 404). A name is secured only by publishing;
+  none was.
 
-A committed transaction left three full editor copies (live,
-retained previous-generation backup, and the displaced copy in the
-editor workspace's `retired-apply`/`retired-restore` directory).
-Finalize now removes that displaced copy when it seal-matches the
-recorded before- or after-registration. The verified retained
-backup is preserved. A displaced directory matching neither side
-is left in place and reported, never deleted blind; a removal
-failure (e.g. a Windows-locked file) is deferred to the pending
-cleanup retry and never invalidates the transaction or rollback.
+## Owner decisions outstanding (flagged, not taken)
 
-Tests: two unit tests (matching copy removed with `before/` kept;
-unknown displaced editor preserved) and a production-fixture
-end-to-end test asserting the live editor, the verified retained
-backup, and the absence of both the displaced copy and the `after`
-workspace after a committed transaction.
-
-## D3 — abandoned transaction staging is swept under the locks
-
-A rollback killed mid-publish left its `.publish-image-*` staging
-directory in the bin root permanently; neither recovery nor a
-later rollback removed it. A sweep now runs at managed-install
-open, transaction apply, and recovery, each time under the locks
-that exclude live staging owners. A directory is removed only when
-its name parses exactly as a transaction staging name for that
-root's operation set, it is a real directory (never a symlink),
-and its recorded pid is neither this process nor a live process
-(Unix `kill(pid, 0)`; Windows `OpenProcess` +
-`GetExitCodeProcess`). Journals, backups, editor workspaces,
-unknown names, regular files and live staging are never touched,
-and a failed removal is left for the next sweep. No new crate: the
-Windows liveness check is one added feature
-(`Win32_System_Threading`) on the already-locked windows-sys 0.61;
-`Cargo.lock` is unchanged.
-
-Tests: the Hana reproduction on the production process fixture
-(killed transaction's staging survives the kill, recovery removes
-it), sweep unit tests for both roots (own-pid and live-child
-staging preserved, swept after the child exits; malformed names,
-files and protected directories kept), and a repeated-interruption
-test (three rounds of four orphans, none accumulate).
-
-## D4 — verification only; production transport unchanged
-
-Production release validation is untouched: hardcoded HTTPS
-GitHub endpoints, `https_only(true)`, release-origin redirect
-validation. The black-box `--update` verification procedure
-(genuine bundles, sandbox-HOME install, endpoint-patched throwaway
-build for the positive leg, genuine binary against real GitHub as
-the negative leg, kill leg completed by the retained helper) is
-documented as a retained procedure in `docs/A9-PLAN.md`.
+Detailed in `docs/A9-PLAN.md` under A9.3: (1) whether `gev-ai`
+may be published at all, as an implementation-only dependency —
+AGENTS.md records it as strictly internal, and dependency-ordered
+publishing means the gev family cannot be published in any form
+until this is decided; (2) the pre-publish package renames
+(`gev-cli` → `gev`, editor package `gev` → `gev-editor`);
+(3) the family metadata gaps (versionless `gev-ai` path
+dependency in `gev-cli`, missing keywords/categories there, no
+per-package `LICENSE` file in `ai/` or `cli/`, the remaining
+yanked serde pins); or (4) record binary-only distribution for
+the gev family as the final strategy. The lightweight CLI
+dependency boundary and stable/dev separation are unchanged by
+this checkpoint.
 
 ## Local verification (Linux, this machine)
 
-- gev-cli full suite, two clean combined runs: bin unit tests 125
-  passed / 2 ignored; integration — cli_ask 11, cli_command 13,
-  cli_delegate 27, cli_model 4, cli_pipes 17, cli_recovery 1,
-  cli_setup 3. Focused transaction tests: 25 passed.
-- Installer smoke test (`scripts/install/smoke-test.sh`): all
-  checks passed.
-- Two `cli_delegate` failures were observed in combined runs while
-  this VM's 512 MB tmpfs `/tmp` was at 100% (`StorageFull` in the
-  test output); with `TMPDIR` on disk and `/tmp` clear, the suite
-  passed three delegate-only runs and both combined runs above.
-  This matches the non-reproducing combined-run `cli_delegate`
-  failure already recorded at A9.1a. It is recorded, not dropped.
-- A local Windows target check is not possible on this VM (ring's
-  build script needs `lib.exe`; no clang is installed), so Windows
-  and macOS evidence is the four-platform CI gate for this
-  checkpoint. The other three packages are untouched by A9.2c.
-
-## Steady-state footprint (packaged transitions, sandbox HOME)
-
-Measured with the repository's own packaging scripts — genuine
-0.1.0 bundle (`scripts/release/package.py`), 0.1.1 transition
-fixture, 0.1.2 from a version-bumped worktree, installed and
-refreshed through the bundled `install.sh`, apparent bytes of bin
-root + config root. The A9.4 driver's scripts were not in the
-repository, so the leg was recreated this way; the method matches
-hers.
-
-| Stage | Total bytes | Editor copies |
-| --- | ---: | ---: |
-| Clean 0.1.0 install | 119,633,542 | 1 |
-| After refresh to 0.1.1 | 228,598,863 | 2 |
-| After refresh to 0.1.2 | 228,603,365 | 2 |
-| After rollback to 0.1.1 | 228,603,365 | 2 |
-| After two further refreshes | 228,604,565 | 2 |
-
-A9.4 measured the pre-fix steady state at 282,228,778 bytes. The
-post-fix steady state is 228.6 MB — 53.6 MB smaller, exactly the
-redundant editor copy D2 removed — and flat across successive
-updates, a rollback and repeated refreshes. User data planted
-before the transitions survived all of them. Black-box spot
-checks on the final build: a `gev-recover` truncated to 128 bytes
-was repaired to a byte copy of the installed `gev` by the next
-refresh (D1), and orphan staging directories planted in both
-roots were swept by the next refresh (D3).
+- `rrg` (root package): 259 passed in the repository (195 unit +
+  64 integration), and 259 passed standalone from the packaged
+  crate in the fresh-`CARGO_HOME` cleanroom.
+- The other three packages are untouched by A9.3 except the
+  plan/CURRENT documentation; the four-platform CI gate for this
+  checkpoint covers them.

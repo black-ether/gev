@@ -636,6 +636,45 @@ question is decided on its merits: publish in dependency order
 record binary-only distribution for the family as the final
 strategy. Neither outcome is pre-judged by A9.
 
+**Preparation outcome (2026-12-10).** `rrg` is publication-ready
+pending Jojo's authorization: the crate is limited by an `include`
+list to rrg's own files (134 entries, 909.0 KiB / 234.2 KiB
+compressed; previously the whole repository infrastructure would
+have shipped), `cargo publish --dry-run --locked` is clean, and
+the packaged crate was verified standalone — unpacked into a
+clean directory with a fresh `CARGO_HOME`, its full suite passes
+(259 tests) and `cargo install --locked` from it produces a
+`rrg 0.1.0` whose output matches the repository build. The yanked
+serde 1.0.229 pin in this package moved to 1.0.230. Name
+availability re-checked 2026-12-10: `rrg`, `gev`, `gev-ai`,
+`gev-cli` and `gev-editor` are all still unclaimed (HTTP 404);
+names are secured only by publishing, which remains unauthorized.
+
+**Owner decisions outstanding (the gev family).** Nothing below
+was done; each needs Jojo's explicit authorization:
+
+1. **Publish `gev-ai` at all.** AGENTS.md records it as strictly
+   internal, never to be published; the A9 plan amendment allows
+   publishing it solely as an implementation dependency of the
+   CLI, without making it a supported public API. crates.io
+   publishing is dependency-ordered, so the family cannot be
+   published in any form until this is decided.
+2. **The package renames** (before any first publish; published
+   names are permanent): package `gev-cli` → `gev` (so
+   `cargo install gev` installs the `gev` binary) and package
+   `gev` (the editor) → `gev-editor`.
+3. **Family metadata gaps the renames would land with:**
+   `gev-cli`'s `gev-ai` path dependency carries no version
+   requirement (unpublishable as-is), `gev-cli` lacks
+   keywords/categories, and `ai/` and `cli/` carry no `LICENSE`
+   file of their own (the editor package and the root package
+   do). The `ai/`, `cli/` and `tui/` manifests still pin the
+   yanked serde 1.0.229 (harmless from existing lockfiles;
+   align when the family is prepared).
+4. **Or record binary-only distribution** for the gev family as
+   the final strategy, leaving GitHub Releases as its only
+   channel.
+
 ### A9.4 — Clean-machine verification
 Repeat the A8j lifecycle pattern on clean machines (CI runners with
 no Rust toolchain and no prior config, one per platform):
