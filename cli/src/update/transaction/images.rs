@@ -863,6 +863,75 @@ mod tests {
         );
     }
 
+    /// The A9.2-era inventory shape, with a mandatory companion
+    /// seal: the reader A9.3b must stay compatible with for
+    /// full-set artifacts (and whose journals it must keep
+    /// reading).
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyInventory {
+        core: FileSeal,
+        companion: FileSeal,
+        marker: FileSeal,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyImagePlan {
+        before: Option<LegacyInventory>,
+        after: LegacyInventory,
+    }
+
+    #[test]
+    fn a92_image_plans_parse_and_full_set_plans_stay_legacy_readable() {
+        // Build real inventories from files, then work with their
+        // serialized form. For a full set the A9.3b serialization is
+        // byte-identical in shape to A9.2's (same structs, same
+        // field order; the companion table is present), so this
+        // text is what an A9.2 journal or retained index holds.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Staging::new(&temp, "image-plan-compat").unwrap();
+        let target = Target::for_installation().unwrap();
+        let work = home.path();
+        for (side, text) in [("before", "old"), ("after", "new")] {
+            let dir = work.join(side);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(target.core), format!("{text} core")).unwrap();
+            fs::write(dir.join(target.companion), format!("{text} rrg")).unwrap();
+            fs::write(dir.join(MANIFEST), format!("{text} manifest")).unwrap();
+        }
+        let plan = ImagePlan::capture(work, target, Some(true), true).unwrap();
+        let legacy_text = toml::to_string(&plan).unwrap();
+        assert!(legacy_text.contains("[before.companion]"), "{legacy_text}");
+        assert!(legacy_text.contains("[after.companion]"), "{legacy_text}");
+        // The new reader parses the A9.2-format plan unchanged.
+        let parsed: ImagePlan = toml::from_str(&legacy_text).unwrap();
+        assert_eq!(parsed, plan);
+        // And a legacy-shaped reader parses the new full-set plan
+        // with identical seals (the rollback-to-previous-release
+        // direction).
+        let legacy: LegacyImagePlan = toml::from_str(&legacy_text).unwrap();
+        assert_eq!(legacy.after.core, plan.after.core);
+        assert_eq!(
+            legacy.after.companion,
+            plan.after.companion.clone().unwrap()
+        );
+        assert_eq!(
+            legacy.before.unwrap().marker,
+            plan.before.as_ref().unwrap().marker
+        );
+        // A subset plan omits the companion; the new reader accepts
+        // it and the legacy reader refuses it — the documented
+        // boundary, since a subset journal is only ever recovered
+        // by the helper its own release provisioned (A9.2c D1).
+        let subset = ImagePlan::capture(work, target, None, false).unwrap();
+        let text = toml::to_string(&subset).unwrap();
+        assert!(!text.contains("companion"), "{text}");
+        let parsed: ImagePlan = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, subset);
+        assert!(toml::from_str::<LegacyImagePlan>(&text).is_err());
+    }
+
     #[test]
     fn interrupted_editor_rollback_restores_the_registration() {
         for boundary in ["editor-moved", "editor-published"] {

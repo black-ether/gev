@@ -347,6 +347,88 @@ pub(crate) fn recover() -> i32 {
 mod tests {
     use super::*;
     use crate::extensions::Staging;
+    use crate::update::InstallManifest;
+
+    /// An A9.2-format journal (the retained index is the same
+    /// document): full component set, companion seals present as
+    /// plain tables, an editor plan, and a previous-generation
+    /// reference. The A9.3b reader must accept it unchanged —
+    /// rollback compatibility is verified, not assumed.
+    fn a92_journal_text(root: &Path) -> String {
+        let target = Target::for_installation().unwrap();
+        let config = root.join(".config/gev");
+        let seal = |bytes: u64, fill: &str| {
+            format!("bytes = {bytes}\nsha256 = \"{fill}\"")
+        };
+        let inventory = |side: &str, fill: &str| {
+            format!(
+                "[images.{side}.core]\n{}\n[images.{side}.companion]\n{}\n[images.{side}.marker]\n{}\n",
+                seal(10, &fill.repeat(32)),
+                seal(20, &fill.repeat(32)),
+                seal(30, &fill.repeat(32)),
+            )
+        };
+        let registration = |side: &str, fill: &str| {
+            format!(
+                "[editor.{side}.manifest]\n{}\n[editor.{side}.executable]\n{}\n",
+                seal(40, &fill.repeat(32)),
+                seal(50, &fill.repeat(32)),
+            )
+        };
+        format!(
+            "schema = 1\nid = \"{}\"\nphase = \"committed\"\nchannel = \"stable\"\n\
+             target = \"{}\"\nconfig_root = \"{}\"\nbefore_version = \"0.1.0\"\n\
+             after_version = \"0.1.1\"\nregistry_change = true\nproduction = true\n\
+             [previous]\nid = \"{}\"\nversion = \"0.1.0\"\n{}{}{}{}",
+            "aa".repeat(16),
+            target.triple,
+            config.to_str().unwrap().replace('\\', "\\\\"),
+            "bb".repeat(16),
+            inventory("before", "11"),
+            inventory("after", "22"),
+            registration("before", "33"),
+            registration("after", "44"),
+        )
+    }
+
+    #[test]
+    fn a92_journal_and_retained_index_parse_unchanged() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Staging::new(&temp, "a92-journal-compat").unwrap();
+        let root = home.path().join("install");
+        fs::create_dir(&root).unwrap();
+        let text = a92_journal_text(home.path());
+        // As the live journal.
+        fs::write(root.join(JOURNAL), &text).unwrap();
+        let install = InstallLock::acquire(&root).unwrap();
+        let journal = install.load().unwrap().unwrap();
+        assert_eq!(journal.phase, Phase::Committed);
+        assert!(journal.images.as_ref().unwrap().has_before());
+        assert!(journal.editor.is_some());
+        drop(install);
+        // As the retained previous-generation index.
+        fs::remove_file(root.join(JOURNAL)).unwrap();
+        let backup = root.join("backup");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("previous.toml"), &text).unwrap();
+        let retained = retained::load(&root).unwrap().unwrap();
+        assert_eq!(retained.id, journal.id);
+        assert_eq!(retained.after_version, "0.1.1");
+    }
+
+    #[test]
+    fn a92_manifest_describes_the_full_set() {
+        let target = Target::for_installation().unwrap();
+        let text = format!(
+            "channel = \"stable\"\nversion = \"0.1.0\"\ntarget = \"{}\"\n\
+             config_root = \"/tmp/gev\"\nfiles = [\"{}\", \"{}\"]\neditor_package = \"gev-editor\"\n",
+            target.triple, target.core, target.companion
+        );
+        let manifest: InstallManifest = parse_toml(text.as_bytes(), "manifest").unwrap();
+        assert!(manifest.set_is_valid(target));
+        assert!(manifest.has_companion(target));
+        assert!(manifest.has_editor());
+    }
 
     #[test]
     fn durable_phase_progress_and_registry_recovery() {
