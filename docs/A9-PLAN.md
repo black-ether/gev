@@ -693,8 +693,14 @@ Steady-state footprints: core 32.1 MB, full set 228.7 MB.
 Detail in `docs/CURRENT.md`. **Hana's independent design review
 was then accepted by Jojo (2026-12-10), with amendments that
 supersede parts of the design below — see the amendment
-subsection. The amended implementation follows it and re-runs
-the same four-platform gate.**
+subsection. The amended implementation is complete at
+`e758425`; its four-platform gate,
+[run 48527889575](https://github.com/black-ether/gev/actions/runs/48527889575),
+is green, 12/12 jobs (the first amended run, 48526011535,
+failed only the Windows installer job — PowerShell turned the
+stderr invalidation notice of a successful install into a
+terminating error; install.ps1 now judges the call by exit
+code). Awaiting independent acceptance of the amended slice.**
 
 Approved 2026-12-10 for the initial release, on the component-set
 approach. Product contract: **gev is the only mandatory

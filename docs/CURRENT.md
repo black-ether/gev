@@ -151,8 +151,16 @@ existing transaction machinery is reused throughout.
   (12/12 jobs; its first run, 48517649274, failed the Windows
   installer on PowerShell's unquoted-list binding — fixed — and
   the macos-15 test job on a runner network outage). The
-  amended implementation re-runs the same gate; its run is
-  recorded here and in `docs/A9-PLAN.md` when green.
+  amended implementation's first gate run (48526011535) failed
+  only the Windows installer job: the invalidation notice is
+  written to stderr by a *successful* `--managed-install`, and
+  PowerShell's `ErrorActionPreference Stop` turned it into a
+  terminating NativeCommandError after the transaction had
+  committed; install.ps1 now judges the call by its exit code.
+  The re-run,
+  [run 48527889575](https://github.com/black-ether/gev/actions/runs/48527889575),
+  is green, 12/12 jobs. The amended implementation is complete
+  at `e758425`.
 
 ## Still outstanding
 
