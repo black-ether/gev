@@ -126,8 +126,60 @@ function Run-Scenario([string]$Order) {
     }
 }
 
+# Component sets (A9.3b): a core-only install is first-class,
+# membership changes go through the installer, a plain refresh
+# keeps the set, and rollback restores the previous set.
+function Run-Components {
+    $SB = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+    $FakeHome = Join-Path $SB 'home'
+    $FakeLocal = Join-Path $SB 'localappdata'
+    New-Item -ItemType Directory -Force $FakeHome, $FakeLocal | Out-Null
+    $oldHome = $env:HOME
+    $oldLocal = $env:LOCALAPPDATA
+    $env:GEV_CONFIG_DIR = Join-Path $SB 'ambient-junk'
+    try {
+        $env:HOME = $FakeHome
+        $env:LOCALAPPDATA = $FakeLocal
+        $Bin = Join-Path $FakeLocal 'gev\bin'
+        $Reg = Join-Path $FakeHome '.config\gev\extensions\gev-editor'
+
+        & $Install -NoPath -Channel stable -From $From -Components core | Out-Null
+        Check 'components: core-only gev runs' ((& (Join-Path $Bin 'gev.exe') --version) -match '^gev ')
+        Check 'components: core-only has no rrg' (-not (Test-Path (Join-Path $Bin 'rrg.exe')))
+        Check 'components: core-only has no editor' (-not (Test-Path $Reg))
+        $manifest = Get-Content -Raw (Join-Path $Bin 'gev-install.toml')
+        Check 'components: core-only manifest lists only gev' ($manifest -match '(?m)^files = \["gev\.exe"\]')
+        Check 'components: core-only manifest has no editor' ($manifest -match '(?m)^editor_package = ""')
+
+        & $Install -NoPath -Channel stable -From $From | Out-Null
+        Check 'components: refresh keeps core-only set' (-not (Test-Path (Join-Path $Bin 'rrg.exe')))
+
+        & $Install -NoPath -Channel stable -From $From -Components core,rrg,editor | Out-Null
+        Check 'components: addition installs rrg' (Test-Path (Join-Path $Bin 'rrg.exe'))
+        $env:GEV_CONFIG_DIR = Join-Path $FakeHome '.config\gev'
+        $list = & (Join-Path $Bin 'gev.exe') ext list
+        Check 'components: addition registers the editor' ([bool]($list -match '(?m)^gev-editor '))
+        $env:GEV_CONFIG_DIR = Join-Path $SB 'ambient-junk'
+
+        & $Install -NoPath -Channel stable -From $From -Components core | Out-Null
+        Check 'components: removal drops rrg' (-not (Test-Path (Join-Path $Bin 'rrg.exe')))
+        Check 'components: removal unregisters the editor' (-not (Test-Path $Reg))
+        & (Join-Path $Bin 'gev.exe') --rollback | Out-Null
+        Check 'components: rollback restores the full set' ($LASTEXITCODE -eq 0)
+        Check 'components: rolled-back rrg is back' (Test-Path (Join-Path $Bin 'rrg.exe'))
+        $env:GEV_CONFIG_DIR = Join-Path $FakeHome '.config\gev'
+        $list = & (Join-Path $Bin 'gev.exe') ext list
+        Check 'components: rolled-back editor is back' ([bool]($list -match '(?m)^gev-editor '))
+    } finally {
+        $env:HOME = $oldHome
+        $env:LOCALAPPDATA = $oldLocal
+        Remove-Item -Recurse -Force $SB -ErrorAction SilentlyContinue
+    }
+}
+
 Run-Scenario 'stable-first'
 Run-Scenario 'dev-first'
+Run-Components
 
 if ($script:Failures -gt 0) {
     Write-Host "smoke-test: $script:Failures failure(s)"

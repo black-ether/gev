@@ -2,6 +2,14 @@
 # (PowerShell 5.1 or 7).
 #
 #   install.ps1 [-Channel stable|dev] [-From DIR] [-InstallDir DIR]
+#               [-Components core[,rrg][,editor]]
+#
+# Components (A9.3b): gev is always installed; rrg and gev-editor
+# are optional. -Components selects the managed set explicitly —
+# on an existing installation that is a membership change, which
+# the previous generation (old set included) is retained against.
+# Without -Components, a refresh keeps the installed set and a
+# first install takes the full set when the source provides it.
 #
 # Layout (deliberate, so bare `gev` is always the stable install):
 #   stable: %LOCALAPPDATA%\gev\bin holds gev.exe + rrg.exe +
@@ -25,6 +33,7 @@ param(
     [string]$Channel,
     [string]$From = '',
     [string]$InstallDir = '',
+    [string]$Components = '',
     [switch]$NoPath
 )
 $ErrorActionPreference = 'Stop'
@@ -46,27 +55,30 @@ try {
         $PackageChannel = Get-ReleaseField channel
         if ($PackageChannel -cnotin 'stable', 'dev') { throw 'invalid release channel' }
         if ($From -or ($Channel -and $Channel -ne $PackageChannel)) {
-            throw "the bundle fixes the source directory and channel ($PackageChannel)"
+            throw "the package fixes the source directory and channel ($PackageChannel)"
         }
-        if ((Get-ReleaseField target) -cne $Triple -or (Get-ReleaseField kind) -cne 'bundle') {
-            throw "expected a bundle for $Triple"
+        if ((Get-ReleaseField target) -cne $Triple) {
+            throw "expected a package for $Triple"
+        }
+        $PackageKind = Get-ReleaseField kind
+        if ($PackageKind -cnotin 'bundle', 'gev') {
+            throw "a $PackageKind package has no installer; use the gev-core or bundle package"
         }
         $Channel = $PackageChannel
         $From = Join-Path $PSScriptRoot 'bin'
-        $Pkg = Join-Path $PSScriptRoot 'extensions\gev-editor'
-        $Editor = Join-Path $Pkg $EditorFile
-        if (-not (Test-Path -LiteralPath (Join-Path $Pkg 'extension.toml') -PathType Leaf)) {
-            throw 'bundled editor manifest is missing'
+        $editorDir = Join-Path $PSScriptRoot 'extensions\gev-editor'
+        if (Test-Path -LiteralPath $editorDir -PathType Container) {
+            $Pkg = $editorDir
+            $Editor = Join-Path $Pkg $EditorFile
         }
     } else {
         if (-not $Channel) { $Channel = 'stable' }
         if (-not $From) { $From = Join-Path $PSScriptRoot '..\..\target\release' }
         $Editor = Join-Path $From $EditorFile
+        $PackageKind = ''
     }
-    foreach ($bin in (Join-Path $From 'gev.exe'), (Join-Path $From 'rrg.exe'), $Editor) {
-        if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
-            throw "install.ps1: $bin not found"
-        }
+    if (-not (Test-Path -LiteralPath (Join-Path $From 'gev.exe') -PathType Leaf)) {
+        throw "install.ps1: $(Join-Path $From 'gev.exe') not found"
     }
     $Version = & (Join-Path $From 'gev.exe') --version
     if ($LASTEXITCODE -ne 0 -or $Version -cnotmatch '^gev ([0-9][a-zA-Z0-9.+_-]*)$') {
@@ -98,10 +110,48 @@ try {
 
     Write-Host "installing gev $Version ($Triple, $Channel) into $BinDir"
 
+    # Resolve the component set (A9.3b), mirroring install.sh: an
+    # explicit -Components list is authoritative; otherwise a
+    # refresh keeps the set the existing manifest records, and a
+    # first install takes what the source provides.
+    $WantRrg = $false
+    $WantEditor = $false
+    $manifestPath = Join-Path $BinDir 'gev-install.toml'
+    if ($Components) {
+        $parts = $Components -split ','
+        if ($parts -notcontains 'core') { throw '-Components must include core' }
+        $WantRrg = $parts -contains 'rrg'
+        $WantEditor = $parts -contains 'editor'
+    } elseif (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        $existing = Get-Content -Raw -LiteralPath $manifestPath
+        $WantRrg = $existing -match '(?m)^files = \[[^\]]*rrg'
+        $WantEditor = $existing -match '(?m)^editor_package = "gev-editor"'
+    } else {
+        $WantRrg = $true
+        $WantEditor = $true
+        if ($PackageKind -ceq 'gev' -and -not (Test-Path -LiteralPath (Join-Path $From 'rrg.exe') -PathType Leaf) -and -not $Pkg) {
+            $WantRrg = $false
+            $WantEditor = $false
+        }
+    }
+    if ($WantRrg -and -not (Test-Path -LiteralPath (Join-Path $From 'rrg.exe') -PathType Leaf)) {
+        throw "install.ps1: $(Join-Path $From 'rrg.exe') not found (required by the component set)"
+    }
+    if ($WantEditor) {
+        if ($Pkg) {
+            if (-not (Test-Path -LiteralPath (Join-Path $Pkg 'extension.toml') -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $Editor -PathType Leaf)) {
+                throw 'bundled editor package is incomplete'
+            }
+        } elseif (-not (Test-Path -LiteralPath $Editor -PathType Leaf)) {
+            throw "install.ps1: $Editor not found (required by the component set)"
+        }
+    }
+
     $Work = ''
     try {
-        # Local build staging. Release bundles already contain the editor package.
-        if (-not $Pkg) {
+        # Local build staging. Release packages already contain the editor package.
+        if ($WantEditor -and -not $Pkg) {
             $Work = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-install-" + [System.Guid]::NewGuid().ToString('N'))
             $Pkg = Join-Path $Work 'pkg'
             New-Item -ItemType Directory -Force $Pkg | Out-Null
@@ -121,7 +171,12 @@ new = ["new"]
             Set-Content -Path (Join-Path $Pkg 'extension.toml') -Value $pkgManifest -Encoding Ascii
         }
 
-        & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $Pkg
+        $EditorArg = if ($WantEditor) { $Pkg } else { 'none' }
+        if ($Components) {
+            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Components
+        } else {
+            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg
+        }
         if ($LASTEXITCODE -ne 0) { throw 'managed installation failed' }
     } finally {
         if ($Work) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }

@@ -142,8 +142,55 @@ run_scenario() {
     rm -rf "$SB"
 }
 
+# Component sets (A9.3b): a core-only install is first-class,
+# membership changes go through the installer, a plain refresh
+# keeps the set, and rollback restores the previous set.
+run_components() {
+    SB=$(mktemp -d)
+    export HOME="$SB/home"
+    mkdir -p "$HOME"
+    HOME=$(CDPATH= cd -- "$HOME" && pwd -P)
+    SB=$(CDPATH= cd -- "$SB" && pwd -P)
+    export GEV_CONFIG_DIR="$SB/ambient-junk"
+    BIN="$HOME/.local/gev/bin"
+    REG="$HOME/.config/gev/extensions/gev-editor"
+
+    sh "$INSTALL" --stable --from "$FROM" --components core >/dev/null
+    check "components: core-only gev runs" "$BIN/gev" --version
+    check "components: core-only has no rrg" test ! -e "$BIN/rrg"
+    check "components: core-only has no editor" test ! -e "$REG"
+    check "components: core-only manifest lists only gev" \
+        sh -c "grep -q 'files = \[\"gev\"\]' '$BIN/gev-install.toml'"
+    check "components: core-only manifest has no editor" \
+        sh -c "grep -q 'editor_package = \"\"' '$BIN/gev-install.toml'"
+
+    # A plain refresh keeps the core-only set.
+    sh "$INSTALL" --stable --from "$FROM" >/dev/null
+    check "components: refresh keeps core-only set" test ! -e "$BIN/rrg"
+
+    # Membership addition: rrg and the editor join the set.
+    sh "$INSTALL" --stable --from "$FROM" --components core,rrg,editor >/dev/null
+    check "components: addition installs rrg" test -x "$BIN/rrg"
+    check "components: addition registers the editor" \
+        sh -c "GEV_CONFIG_DIR='$HOME/.config/gev' '$BIN/gev' ext list | grep -q '^gev-editor '"
+
+    # Membership removal: back to core only; the full set is the
+    # retained generation, and rollback restores it wholesale.
+    sh "$INSTALL" --stable --from "$FROM" --components core >/dev/null
+    check "components: removal drops rrg" test ! -e "$BIN/rrg"
+    check "components: removal unregisters the editor" test ! -e "$REG"
+    check "components: rollback restores the full set" "$BIN/gev" --rollback
+    check "components: rolled-back rrg is back" test -x "$BIN/rrg"
+    check "components: rolled-back editor is back" \
+        sh -c "GEV_CONFIG_DIR='$HOME/.config/gev' '$BIN/gev' ext list | grep -q '^gev-editor '"
+
+    unset GEV_CONFIG_DIR
+    rm -rf "$SB"
+}
+
 run_scenario stable-first
 run_scenario dev-first
+run_components
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "smoke-test: $FAILURES failure(s)"

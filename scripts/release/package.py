@@ -216,7 +216,9 @@ def package(target, dest, tag, snapshot_channel):
                 files[f"bin/{path.name}"] = (path, 0o755)
         notices.extend(sections[key] for key in sorted(dependency_ids))
         files["THIRD-PARTY-NOTICES"] = (b"".join(notices), 0o644)
-        if kind == "bundle":
+        if kind in ("bundle", "gev"):
+            # The core archive installs standalone (A9.3b core-only
+            # distribution), so it carries the installer too.
             script = "install.ps1" if target.endswith("-msvc") else "install.sh"
             script_text = (ROOT / "scripts/install" / script).read_text(encoding="utf-8")
             files[script] = (script_text.encode(), 0o755)

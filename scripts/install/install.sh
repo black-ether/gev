@@ -2,6 +2,14 @@
 # gev local installer (A9.1a, follow-up hardened) — Linux and macOS.
 #
 #   install.sh [--stable | --dev] [--from DIR] [--install-dir DIR]
+#              [--components core[,rrg][,editor]]
+#
+# Components (A9.3b): gev is always installed; rrg and gev-editor
+# are optional. --components selects the managed set explicitly —
+# on an existing installation that is a membership change, which
+# the previous generation (old set included) is retained against.
+# Without --components, a refresh keeps the installed set and a
+# first install takes the full set when the source provides it.
 #
 # Layout (deliberate, so bare `gev` is always the stable install):
 #   stable: ~/.local/gev/bin holds gev + rrg + gev-install.toml
@@ -26,6 +34,7 @@ set -eu
 CHANNEL=""
 FROM=""
 INSTALL_DIR=""
+COMPONENTS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -33,6 +42,7 @@ while [ $# -gt 0 ]; do
         --dev) CHANNEL=dev ;;
         --from) FROM=$2; shift ;;
         --install-dir) INSTALL_DIR=$2; shift ;;
+        --components) COMPONENTS=$2; shift ;;
         *) echo "install.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -75,30 +85,31 @@ if [ -f "$SCRIPT_DIR/release.toml" ]; then
         *) echo "install.sh: invalid release channel" >&2; exit 1 ;;
     esac
     if [ -n "$FROM" ] || [ "${CHANNEL:-$PACKAGE_CHANNEL}" != "$PACKAGE_CHANNEL" ]; then
-        echo "install.sh: the bundle fixes the source directory and channel ($PACKAGE_CHANNEL)" >&2
+        echo "install.sh: the package fixes the source directory and channel ($PACKAGE_CHANNEL)" >&2
         exit 2
     fi
-    if [ "$(release_field target)" != "$TRIPLE" ] || [ "$(release_field kind)" != bundle ]; then
-        echo "install.sh: expected a bundle for $TRIPLE" >&2
+    PACKAGE_KIND=$(release_field kind)
+    if [ "$(release_field target)" != "$TRIPLE" ]; then
+        echo "install.sh: expected a package for $TRIPLE" >&2
         exit 1
     fi
+    case "$PACKAGE_KIND" in
+        bundle|gev) ;;
+        *) echo "install.sh: a $PACKAGE_KIND package has no installer; use the gev-core or bundle package" >&2; exit 1 ;;
+    esac
     CHANNEL=$PACKAGE_CHANNEL
     FROM="$SCRIPT_DIR/bin"
-    PKG="$SCRIPT_DIR/extensions/gev-editor"
-    EDITOR="$PKG/$EDITOR_FILE"
+    if [ -d "$SCRIPT_DIR/extensions/gev-editor" ]; then
+        PKG="$SCRIPT_DIR/extensions/gev-editor"
+        EDITOR="$PKG/$EDITOR_FILE"
+    fi
 else
     CHANNEL=${CHANNEL:-stable}
     FROM=${FROM:-$SCRIPT_DIR/../../target/release}
     EDITOR="$FROM/gev-editor"
 fi
-for bin in "$FROM/gev" "$FROM/rrg" "$EDITOR"; do
-    if [ ! -x "$bin" ]; then
-        echo "install.sh: $bin not found or not executable" >&2
-        exit 1
-    fi
-done
-if [ -n "$PKG" ] && [ ! -f "$PKG/extension.toml" ]; then
-    echo "install.sh: bundled editor manifest is missing" >&2
+if [ ! -x "$FROM/gev" ]; then
+    echo "install.sh: $FROM/gev not found or not executable" >&2
     exit 1
 fi
 VERSION=$("$FROM/gev" --version)
@@ -130,8 +141,53 @@ BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd -P)
 
 echo "installing gev $VERSION ($TRIPLE, $CHANNEL) into $BIN_DIR"
 
-# Local build staging. Release bundles already contain the editor package.
-if [ -z "$PKG" ]; then
+# Resolve the component set (A9.3b). An explicit --components list
+# is authoritative; otherwise a refresh keeps the set the existing
+# manifest records, and a first install takes what the source
+# provides (the full set from a bundle or a build tree, core only
+# from a gev-core package).
+WANT_RRG=0
+WANT_EDITOR=0
+if [ -n "$COMPONENTS" ]; then
+    case ",$COMPONENTS," in *,core,*) ;; *)
+        echo "install.sh: --components must include core" >&2; exit 2 ;;
+    esac
+    case ",$COMPONENTS," in *,rrg,*) WANT_RRG=1 ;; esac
+    case ",$COMPONENTS," in *,editor,*) WANT_EDITOR=1 ;; esac
+elif [ -f "$BIN_DIR/gev-install.toml" ]; then
+    if sed -n '/^files/p' "$BIN_DIR/gev-install.toml" | grep -q rrg; then
+        WANT_RRG=1
+    fi
+    if grep -q '^editor_package = "gev-editor"' "$BIN_DIR/gev-install.toml"; then
+        WANT_EDITOR=1
+    fi
+else
+    WANT_RRG=1
+    WANT_EDITOR=1
+    # A gev-core package on its own provides only the core.
+    if [ "${PACKAGE_KIND:-}" = gev ] && [ ! -x "$FROM/rrg" ] && [ -z "$PKG" ]; then
+        WANT_RRG=0
+        WANT_EDITOR=0
+    fi
+fi
+if [ "$WANT_RRG" = 1 ] && [ ! -x "$FROM/rrg" ]; then
+    echo "install.sh: $FROM/rrg not found or not executable (required by the component set)" >&2
+    exit 1
+fi
+if [ "$WANT_EDITOR" = 1 ]; then
+    if [ -n "$PKG" ]; then
+        if [ ! -f "$PKG/extension.toml" ] || [ ! -x "$EDITOR" ]; then
+            echo "install.sh: bundled editor package is incomplete" >&2
+            exit 1
+        fi
+    elif [ ! -x "$EDITOR" ]; then
+        echo "install.sh: $EDITOR not found or not executable (required by the component set)" >&2
+        exit 1
+    fi
+fi
+
+# Local build staging. Release packages already contain the editor package.
+if [ "$WANT_EDITOR" = 1 ] && [ -z "$PKG" ]; then
     WORK=$(mktemp -d)
     WORK=$(CDPATH= cd -- "$WORK" && pwd -P)
     trap 'rm -rf "$WORK"; restore_env' EXIT
@@ -152,7 +208,16 @@ new = ["new"]
 EOF
 fi
 
-"$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$PKG"
+if [ "$WANT_EDITOR" = 1 ]; then
+    EDITOR_ARG=$PKG
+else
+    EDITOR_ARG=none
+fi
+if [ -n "$COMPONENTS" ]; then
+    "$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG" "$COMPONENTS"
+else
+    "$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG"
+fi
 
 # The gev-dev launcher (development channel only): a generated
 # shell script with safely quoted paths — not a compiled core,

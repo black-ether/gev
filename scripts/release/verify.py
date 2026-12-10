@@ -81,7 +81,7 @@ def native(directory, version, channel, revision):
                 expected[programs[binary]] = 0o755
             if kind in ("bundle", "gev-editor"):
                 expected[f"{editor_dir}/extension.toml"] = 0o644
-            if kind == "bundle":
+            if kind in ("bundle", "gev"):
                 expected[installer] = 0o755
             extract(path, dest, expected)
             require(load_toml(dest / "release.toml") == {
