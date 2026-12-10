@@ -2,14 +2,15 @@
 
 **Branch** · `main`. A9.3b (modular managed installation and
 distribution) is implemented, amended per Hana's accepted
-design review, and corrected in one bounded pass after Hana's
-final acceptance audit withheld acceptance of the amended
-implementation (see the corrective pass in `docs/A9-PLAN.md`).
-It stops here for independent acceptance. **Nothing has
-been published and no release created.** A9.3 (crates.io
-preparation) is complete and its gate is green; its family
-publication decisions remain Jojo's, untaken (see
-`docs/A9-PLAN.md` under A9.3).
+design review, corrected in one bounded pass after Hana's
+final acceptance audit, and **accepted by Jojo 2026-12-10**
+following Hana's final independent audit of the corrective
+pass. A9.4 (final release verification) is executed and stops
+at the final release acceptance gate (see the A9.4 section
+below). **Nothing has been published and no release
+created.** A9.3 (crates.io preparation) is complete and its
+gate is green; its family publication decisions remain
+Jojo's, untaken (see `docs/A9-PLAN.md` under A9.3).
 
 Accepted baseline: A9.2c at `b054fa0`, four-platform gate
 [run 48469222830](https://github.com/black-ether/gev/actions/runs/48469222830)
@@ -217,12 +218,80 @@ existing transaction machinery is reused throughout.
   `abbb47a` (code tip `4e97ceb`) and awaits independent
   acceptance.
 
+## A9.4 — final release verification (2026-12-10/11)
+
+Pre-verification corrections, both directed by Jojo: the
+membership kill-point fixture's prior generation is now
+genuine (real before/after snapshots in its own workspace, an
+image plan captured from them; both interruption tests assert
+the retained prerequisite before triggering the kill), and
+INSTALL.md distinguishes binary membership changes (retained
+generation discarded) from editor-only changes (preserved) in
+the component-set, rollback and ownership passages.
+
+Executed against the packaged distribution:
+
+- **Local, packaged Linux set** (built by `package.py` for
+  both snapshot channels, `verify.py` clean): 33/33 checks —
+  all four component configurations installed from the bundle
+  with correct manifests; provider setup (`gev model use`) and
+  a loopback-stubbed ask returning exactly the stub's answer on
+  stdout; rollback byte-exact with swap-back; extension
+  registration from the packaged editor archive, with the
+  registered copy used after the source package was moved
+  away; a genuine mid-transaction SIGKILL during a membership
+  change recovered by the packaged `gev-recover --recover`,
+  landing the new set (manifest `gev rrg` + editor), no
+  journal left; stable/dev installations coexisting with
+  separate configuration roots and registries.
+- **CI release workflow** (simulated transport: local release
+  fixtures on the runners): the stable dispatch
+  [run 48584401889](https://github.com/black-ether/gev/actions/runs/48584401889)
+  packaged and verified Linux, Windows and macOS-x86_64,
+  including the two artifact tests (updater staging against a
+  local fixture release; two-version activation, tamper
+  refusal and rollback). The macOS-ARM packaging leg was
+  cancelled by the runner platform in both dispatches and a
+  re-run was queued at the time of writing; the four-platform
+  test gate for the same tree
+  ([run 48584401356](https://github.com/black-ether/gev/actions/runs/48584401356))
+  is green, 12/12, macOS-ARM included. The dev dispatch
+  (48578428154) packaged Linux, Windows and macOS-x86_64; its
+  Windows dev-channel artifacts were downloaded, checksum-
+  verified and delivered to Jojo with manual testing
+  instructions.
+- **Finding.** The transition test expected the A9.2-era
+  rollback refusal wording ("snapshots changed"); the A9.3b
+  rollback rework refuses a tampered retained marker with
+  "snapshotted install marker disagrees with the journal".
+  The refusal behaviour is unchanged and correct — the same
+  assertion already failed at `e758425`; the release
+  workflow's artifact tests had not run since the A9.2 era,
+  so the drift surfaced only now. The test's expectation was
+  corrected at `f465479`; both artifact tests pass.
+
+Transport, stated plainly: everything above used **simulated**
+release transport (local fixtures and stub servers) except
+the zero-release fact itself. `gev --update` against genuine
+GitHub transport could not be executed from this VM (its
+egress blocks the client's direct api.github.com access; the
+failure is the transport, verified as such), and `gh`
+independently confirms the repository has **zero published
+releases**. A genuine end-to-end update requires a controlled
+prerelease publication — pushing a `v0.1.0-dev.N` tag, which
+makes the release workflow publish a marked prerelease — and
+that step is **owner-gated and has not been taken**.
+
 ## Still outstanding
 
+- A9.4's final release acceptance (Jojo), including his
+  Windows hands-on against the delivered dev-channel set.
+- The controlled prerelease publication above, if Jojo
+  authorizes it; without it, genuine-transport update remains
+  verified only up to the zero-release state.
 - A9.3's owner decisions (gev-ai publication above all) —
   flagged, not taken; nothing published.
 - Release residuals beyond A9.3b's scope remain as recorded in
   `docs/A9-PLAN.md` (deferred robustness items; the retained
   compatibility requirement is now covered by fixtures for the
   A9.2 formats).
-- A9.4 clean-machine verification, when assigned.

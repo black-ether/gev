@@ -931,6 +931,38 @@ backup, and confirm a stable and a dev installation coexist with
 separate registries and configuration. Results recorded in
 CURRENT.md like previous checkpoints. Exit: Jojo accepts; A9 closes.
 
+**A9.4 executed 2026-12-10/11** (detail in `docs/CURRENT.md`).
+Pre-verification corrections directed by Jojo: the membership
+interruption fixture's prior retained generation is genuine
+(real snapshots, own image plan, prerequisite asserted before
+each kill), and INSTALL.md distinguishes binary membership
+changes from editor-only changes. Local verification against
+the packaged Linux distribution passed 33/33 (four
+configurations, provider setup and stubbed ask, extension
+registration, rollback, SIGKILL recovery via the packaged
+gev-recover, stable/dev isolation); the CI release workflow
+verified packaging and the simulated-transport update and
+transition tests on Linux, Windows and macOS-x86_64, with the
+macOS-ARM packaging leg cancelled by the runner platform
+(the same tree's four-platform test gate is green 12/12,
+ARM included). One finding: a stale rollback-refusal wording
+expectation in the transition test, dating from the A9.3b
+rework and unnoticed because the release workflow had not run
+since the A9.2 era — behaviour verified correct, expectation
+corrected. Remaining limitations, recorded for the acceptance
+gate: genuine GitHub release transport was not executed end
+to end — the verification VM's egress blocks the client's
+direct API access, the repository has zero published
+releases (confirmed via `gh`), and the one step that would
+exercise it, a controlled prerelease publication via a
+`v0.1.0-dev.N` tag, requires the owner's explicit
+authorization and has not been taken; Windows hands-on
+acceptance is Jojo's, against the delivered dev-channel set;
+the deferred editor workspace cleanup remains a known
+non-blocking limitation. The crates.io publication decisions
+recorded under A9.3 (gev-ai publication above all) remain
+unresolved and the owner's.
+
 ## Out of scope for A9
 
 Repository rename of the `rrg` package/binary (product name, not
