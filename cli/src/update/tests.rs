@@ -703,11 +703,17 @@ fn register_managed_editor(home: &Home, target: Target, version: &str) {
         target.triple, target.editor
     );
     fs::write(package.join("extension.toml"), manifest).unwrap();
+    let executable = package.join(target.editor);
     fs::write(
-        package.join(target.editor),
+        &executable,
         fs::read(std::env::current_exe().unwrap()).unwrap(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     fs::write(registration.join(".inherit-environment"), b"inherit\n").unwrap();
 }
 
@@ -1085,3 +1091,4 @@ fn transition_artifacts() {
     }
     assert!(!home.root().join(".config/gev-dev").exists());
 }
+
