@@ -216,10 +216,14 @@ run_components() {
     rm -rf "$SB"
 }
 
-# Managed-file ownership (A9.3b amendment): an unmanaged file is
-# never taken over silently, and a managed binary replaced
-# outside the installer is detected against the retained record.
-run_takeover() {
+# Managed-file ownership (A9.3b, as corrected by Hana's final
+# audit): the installer never moves a file it does not own — an
+# unmanaged companion blocks its addition outright, with or
+# without --take-over, and stays exactly where it was. Moving it
+# away is the user's explicit act. Separately, a managed binary
+# replaced outside the installer is detected against the retained
+# record, and --take-over adopts that replacement.
+run_ownership() {
     SB=$(mktemp -d)
     export HOME="$SB/home"
     mkdir -p "$HOME"
@@ -232,36 +236,97 @@ run_takeover() {
     mkdir -p "$BIN"
     printf 'unmanaged rrg\n' > "$BIN/rrg"
     if sh "$INSTALL" --stable --from "$FROM" --components core,rrg >/dev/null 2>&1; then
-        echo "FAIL takeover: unmanaged rrg must block the addition"
+        echo "FAIL ownership: unmanaged rrg must block the addition"
         FAILURES=$((FAILURES + 1))
     else
-        echo "PASS takeover: unmanaged rrg blocks the addition"
+        echo "PASS ownership: unmanaged rrg blocks the addition"
     fi
-    check "takeover: refused addition leaves the file" \
+    check "ownership: refused addition leaves the file" \
         sh -c "grep -q 'unmanaged rrg' '$BIN/rrg'"
-    check "takeover: refused addition writes no manifest" \
+    check "ownership: refused addition writes no manifest" \
         test ! -e "$BIN/gev-install.toml"
 
-    # With --take-over the file is moved aside, never deleted.
-    sh "$INSTALL" --stable --from "$FROM" --components core,rrg --take-over >/dev/null
-    check "takeover: managed rrg runs" "$BIN/rrg" --version
-    check "takeover: unmanaged file preserved aside" \
-        sh -c "grep -q 'unmanaged rrg' '$BIN/rrg.unmanaged'"
+    # --take-over does not displace it either: no rename, no
+    # rrg.unmanaged, the file untouched. (The corrective-pass
+    # regression: displacement used to happen before transaction
+    # intent, stranding the file when the install then failed.)
+    if sh "$INSTALL" --stable --from "$FROM" --components core,rrg --take-over >/dev/null 2>&1; then
+        echo "FAIL ownership: --take-over must not displace an unmanaged rrg"
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS ownership: --take-over does not displace an unmanaged rrg"
+    fi
+    check "ownership: file still untouched after --take-over refusal" \
+        sh -c "grep -q 'unmanaged rrg' '$BIN/rrg'"
+    check "ownership: nothing was moved aside" test ! -e "$BIN/rrg.unmanaged"
+
+    # The user moves it away explicitly; the addition proceeds.
+    mv "$BIN/rrg" "$SB/my-rrg"
+    sh "$INSTALL" --stable --from "$FROM" --components core,rrg >/dev/null
+    check "ownership: managed rrg runs after the user move" "$BIN/rrg" --version
+    check "ownership: the user's copy is where they put it" \
+        sh -c "grep -q 'unmanaged rrg' '$SB/my-rrg'"
 
     # Retain a generation, then replace the managed binary
     # outside the installer: the next refresh is refused.
     sh "$INSTALL" --stable --from "$FROM" >/dev/null
     printf 'replaced\n' >> "$BIN/rrg"
     if sh "$INSTALL" --stable --from "$FROM" >/dev/null 2>&1; then
-        echo "FAIL takeover: replaced managed binary must block the refresh"
+        echo "FAIL ownership: replaced managed binary must block the refresh"
         FAILURES=$((FAILURES + 1))
     else
-        echo "PASS takeover: replaced managed binary blocks the refresh"
+        echo "PASS ownership: replaced managed binary blocks the refresh"
     fi
     # --take-over adopts the replacement; the refresh installs
     # the genuine build over it.
     sh "$INSTALL" --stable --from "$FROM" --take-over >/dev/null
-    check "takeover: adopted refresh restores a working rrg" "$BIN/rrg" --version
+    check "ownership: adopted refresh restores a working rrg" "$BIN/rrg" --version
+
+    unset GEV_CONFIG_DIR
+    rm -rf "$SB"
+}
+
+# Editor overlay (Hana's B3): an editor-only membership change —
+# same binaries, only the registration changes — must preserve
+# the retained core rollback target, and rollback must preserve
+# the user's current registration decision.
+run_editor_only() {
+    SB=$(mktemp -d)
+    export HOME="$SB/home"
+    mkdir -p "$HOME"
+    HOME=$(CDPATH= cd -- "$HOME" && pwd -P)
+    SB=$(CDPATH= cd -- "$SB" && pwd -P)
+    export GEV_CONFIG_DIR="$SB/ambient-junk"
+    BIN="$HOME/.local/gev/bin"
+    REG="$HOME/.config/gev/extensions/gev-editor"
+
+    sh "$INSTALL" --stable --from "$FROM" --components core,rrg >/dev/null
+    # Retain a core generation with a plain refresh.
+    sh "$INSTALL" --stable --from "$FROM" >/dev/null
+    set -- "$BIN"/backup/*/
+    RETAINED_BEFORE="$1"
+    check "editor-only: a generation is retained before the change" \
+        test -f "$BIN/backup/previous.toml"
+
+    # Editor-only addition: the retained generation is untouched.
+    sh "$INSTALL" --stable --from "$FROM" --components core,rrg,editor >/dev/null
+    check "editor-only: addition registers the editor" test -d "$REG"
+    set -- "$BIN"/backup/*/
+    check "editor-only: addition keeps the retained generation" \
+        sh -c "[ '$1' = '$RETAINED_BEFORE' ] && [ $# -eq 1 ]"
+    check "editor-only: addition keeps the retained index" \
+        test -f "$BIN/backup/previous.toml"
+
+    # Rollback still works, and preserves the registration the
+    # user chose most recently (the editor stays).
+    check "editor-only: rollback succeeds after addition" "$BIN/gev" --rollback
+    check "editor-only: rollback preserves the added editor" test -d "$REG"
+
+    # Editor-only removal: same preservation, other direction.
+    sh "$INSTALL" --stable --from "$FROM" --components core,rrg >/dev/null
+    check "editor-only: removal unregisters the editor" test ! -e "$REG"
+    check "editor-only: rollback succeeds after removal" "$BIN/gev" --rollback
+    check "editor-only: rollback preserves the removed editor" test ! -e "$REG"
 
     unset GEV_CONFIG_DIR
     rm -rf "$SB"
@@ -270,7 +335,8 @@ run_takeover() {
 run_scenario stable-first
 run_scenario dev-first
 run_components
-run_takeover
+run_ownership
+run_editor_only
 
 if [ "$FAILURES" -gt 0 ]; then
     echo "smoke-test: $FAILURES failure(s)"

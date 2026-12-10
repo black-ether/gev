@@ -8,7 +8,7 @@ use crate::extensions::{
 use crate::update::{
     archive, install_manifest, managed_config_root,
     seal::{BundleSeal, FileSeal},
-    version_channel, Channel, InstallManifest, ManagedInstall, Target, MANIFEST,
+    version_channel, Channel, InstallManifest, ManagedInstall, Target, MANIFEST, MAX_METADATA,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use semver::Version;
@@ -20,6 +20,38 @@ use std::path::{Path, PathBuf};
 fn home() -> Result<PathBuf, String> {
     gev_ai::paths::home_dir_with(&|key| std::env::var_os(key))
         .ok_or_else(|| "cannot resolve the managed installation's home directory".to_owned())
+}
+
+/// Whether the live marker differs from the retained record's
+/// after marker only in the editor package — the one field an
+/// editor-only change legitimately rewrites while deliberately
+/// preserving the record. The expected marker is reconstructed
+/// from the record journal's own fields with the live editor
+/// package substituted, so any other divergence, in content or
+/// in bytes, fails the test.
+fn marker_differs_only_in_editor(
+    root: &Path,
+    record: &Journal,
+    images: &images::ImagePlan,
+    live: &InstallManifest,
+    target: Target,
+) -> Result<bool, String> {
+    let mut files = vec![target.core.to_string()];
+    if images.after_companion() {
+        files.push(target.companion.into());
+    }
+    let expected = InstallManifest {
+        channel: record.channel,
+        version: record.after_version.clone(),
+        target: record.target.clone(),
+        config_root: record.config_root.clone(),
+        files,
+        editor_package: live.editor_package.clone(),
+    };
+    let text = toml::to_string(&expected).map_err(|e| e.to_string())?;
+    let live_seal = FileSeal::read(root, MANIFEST, MAX_METADATA)
+        .map_err(|e| format!("cannot read transaction image {MANIFEST}: {e}"))?;
+    Ok(FileSeal::of_bytes(text.as_bytes()) == live_seal)
 }
 
 pub(in crate::update) fn activate(
@@ -107,12 +139,24 @@ fn apply(
                         target,
                         previous.has_companion(target),
                     )? {
-                        return Err(format!(
-                            "managed file {name} differs from the installation record; \
-                             it was replaced outside a managed transaction — restore \
-                             it, or re-run the installer with --take-over to adopt \
-                             the replacement"
-                        ));
+                        // The marker alone may legitimately differ:
+                        // an editor-only change rewrites its editor
+                        // package while deliberately preserving this
+                        // record (Hana's B3). Tolerate exactly that
+                        // divergence — reconstructed from the
+                        // record itself — and nothing else.
+                        let overlay_only = name == MANIFEST
+                            && marker_differs_only_in_editor(
+                                &lock.root, record, images, previous, target,
+                            )?;
+                        if !overlay_only {
+                            return Err(format!(
+                                "managed file {name} differs from the installation record; \
+                                 it was replaced outside a managed transaction — restore \
+                                 it, or re-run the installer with --take-over to adopt \
+                                 the replacement"
+                            ));
+                        }
                     }
                 }
             }
@@ -343,15 +387,21 @@ pub(in crate::update) fn rollback(install: &ManagedInstall) -> Result<String, St
         .ok_or("missing backup image plan")?
         .read_marker(&image, install.target, &backup, true)?
         .ok_or("previous generation has no managed marker")?;
-    let prior: InstallManifest = crate::update::parse_toml(&marker, MANIFEST)?;
-    if prior.files != install.manifest.files
-        || prior.editor_package != install.manifest.editor_package
-    {
+    let mut prior: InstallManifest = crate::update::parse_toml(&marker, MANIFEST)?;
+    if prior.files != install.manifest.files {
         return Err(
             "the retained generation belongs to a different component set; rollback \
              would change the installed components and is refused"
                 .into(),
         );
+    }
+    if prior.editor_package != install.manifest.editor_package {
+        // The editor overlay diverged after this generation was
+        // retained — an editor-only change preserved it on purpose
+        // (Hana's B3). Roll back the binaries only: the current
+        // registration intent stands, and the manifest's editor
+        // claim follows it, not the retained generation's.
+        prior.editor_package = install.manifest.editor_package.clone();
     }
     apply(
         &install._lock,

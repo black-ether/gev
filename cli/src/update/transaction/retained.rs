@@ -113,15 +113,19 @@ pub(super) fn finalize(
         let membership_change = binary_membership_changed(journal);
         let old = load(root)?;
         // An editor-only transaction — same version, identical
-        // binary images — changes no binary state, so it must not
-        // displace the retained core generation with a same-version
-        // one: the existing index and its workspace stay exactly
-        // as they are. (An index already naming this journal was
-        // written by an older build's finalization and is left to
-        // the ordinary retained path below.)
+        // binary images, and a change confined to the editor
+        // overlay (the marker's editor package or the registration
+        // itself) — must not displace the retained core generation
+        // with a same-version one: the existing index and its
+        // workspace stay exactly as they are. A plain same-version
+        // refresh changes nothing at all and is NOT editor-only:
+        // it retains normally. (An index already naming this
+        // journal was written by an older build's finalization and
+        // is left to the ordinary retained path below.)
         let editor_only = !membership_change
             && old.as_ref() != Some(journal)
-            && binaries_unchanged(journal);
+            && binaries_unchanged(journal)
+            && overlay_changed(journal);
         let mut invalidated = false;
         if old.as_ref() != Some(journal) {
             // A missing index under a membership change is this
@@ -243,6 +247,23 @@ fn binaries_unchanged(journal: &Journal) -> bool {
             .images
             .as_ref()
             .is_some_and(|images| images.same_binaries())
+}
+
+/// Whether the transaction's change is in the editor overlay: the
+/// marker's editor package flipped, or the editor plan changes the
+/// registration. Together with unchanged binaries this is what
+/// makes a transaction editor-only — a transaction that changed
+/// nothing anywhere is an ordinary refresh and retains normally.
+fn overlay_changed(journal: &Journal) -> bool {
+    let marker_changed = journal
+        .images
+        .as_ref()
+        .is_some_and(|images| !images.same_marker());
+    let registration_changed = journal
+        .editor
+        .as_ref()
+        .is_some_and(|plan| plan.changes_registration());
+    marker_changed || registration_changed
 }
 
 fn remove_index(root: &Path) -> Result<(), String> {

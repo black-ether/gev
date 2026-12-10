@@ -87,6 +87,13 @@ impl ImagePlan {
         })
     }
 
+    /// Whether the two images carry the identical marker manifest.
+    pub(super) fn same_marker(&self) -> bool {
+        self.before
+            .as_ref()
+            .is_some_and(|before| before.marker == self.after.marker)
+    }
+
     pub(super) fn matches_before(&self, root: &Path, target: Target) -> Result<bool, String> {
         if let Some(before) = &self.before {
             return Ok(&Inventory::read(root, target, before.companion.is_some())? == before);

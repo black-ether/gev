@@ -10,11 +10,12 @@
 # discards the retained rollback generation (rollback does not
 # undo component choices). Without --components, a refresh keeps
 # the installed set and a first install takes the full set when
-# the source provides it. --take-over explicitly adopts files the
-# managed installation does not own: an unmanaged rrg in the
-# install directory is moved aside to rrg.unmanaged (never
-# deleted), and a managed binary replaced outside the installer
-# is adopted as the current state.
+# the source provides it. --take-over has one narrow meaning: a
+# managed binary that was replaced outside the installer is
+# adopted as the current state. It never applies to files the
+# installation does not own — an unmanaged rrg in the install
+# directory blocks its addition outright and is never moved;
+# move it away yourself first.
 #
 # Layout (deliberate, so bare `gev` is always the stable install):
 #   stable: ~/.local/gev/bin holds gev + rrg + gev-install.toml

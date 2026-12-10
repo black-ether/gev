@@ -191,10 +191,14 @@ function Run-Components {
     }
 }
 
-# Managed-file ownership (A9.3b amendment): an unmanaged file is
-# never taken over silently, and a managed binary replaced
-# outside the installer is detected against the retained record.
-function Run-TakeOver {
+# Managed-file ownership (A9.3b, as corrected by Hana's final
+# audit): the installer never moves a file it does not own — an
+# unmanaged companion blocks its addition outright, with or
+# without -TakeOver, and stays exactly where it was. Moving it
+# away is the user's explicit act. Separately, a managed binary
+# replaced outside the installer is detected against the retained
+# record, and -TakeOver adopts that replacement.
+function Run-Ownership {
     $SB = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-smoke-" + [System.Guid]::NewGuid().ToString('N'))
     $FakeHome = Join-Path $SB 'home'
     $FakeLocal = Join-Path $SB 'localappdata'
@@ -213,16 +217,29 @@ function Run-TakeOver {
         $blocked = $false
         try { & $Install -NoPath -Channel stable -From $From -Components core,rrg | Out-Null }
         catch { $blocked = $true }
-        Check 'takeover: unmanaged rrg blocks the addition' $blocked
-        Check 'takeover: refused addition leaves the file' `
+        Check 'ownership: unmanaged rrg blocks the addition' $blocked
+        Check 'ownership: refused addition leaves the file' `
             ([System.IO.File]::ReadAllText($rrg).Contains('unmanaged rrg'))
-        Check 'takeover: refused addition writes no manifest' `
+        Check 'ownership: refused addition writes no manifest' `
             (-not (Test-Path (Join-Path $Bin 'gev-install.toml')))
 
-        & $Install -NoPath -Channel stable -From $From -Components core,rrg -TakeOver | Out-Null
-        Check 'takeover: managed rrg runs' ((& $rrg --version) -match '^rrg ')
-        Check 'takeover: unmanaged file preserved aside' `
-            ([System.IO.File]::ReadAllText("$rrg.unmanaged").Contains('unmanaged rrg'))
+        # -TakeOver does not displace it either: no rename, no
+        # rrg.exe.unmanaged, the file untouched.
+        $blocked = $false
+        try { & $Install -NoPath -Channel stable -From $From -Components core,rrg -TakeOver | Out-Null }
+        catch { $blocked = $true }
+        Check 'ownership: -TakeOver does not displace an unmanaged rrg' $blocked
+        Check 'ownership: file still untouched after -TakeOver refusal' `
+            ([System.IO.File]::ReadAllText($rrg).Contains('unmanaged rrg'))
+        Check 'ownership: nothing was moved aside' (-not (Test-Path "$rrg.unmanaged"))
+
+        # The user moves it away explicitly; the addition proceeds.
+        $mine = Join-Path $SB 'my-rrg.exe'
+        Move-Item $rrg $mine
+        & $Install -NoPath -Channel stable -From $From -Components core,rrg | Out-Null
+        Check 'ownership: managed rrg runs after the user move' ((& $rrg --version) -match '^rrg ')
+        Check 'ownership: the user copy is where they put it' `
+            ([System.IO.File]::ReadAllText($mine).Contains('unmanaged rrg'))
 
         & $Install -NoPath -Channel stable -From $From | Out-Null
         $bytes = [System.IO.File]::ReadAllBytes($rrg)
@@ -230,9 +247,58 @@ function Run-TakeOver {
         $blocked = $false
         try { & $Install -NoPath -Channel stable -From $From | Out-Null }
         catch { $blocked = $true }
-        Check 'takeover: replaced managed binary blocks the refresh' $blocked
+        Check 'ownership: replaced managed binary blocks the refresh' $blocked
         & $Install -NoPath -Channel stable -From $From -TakeOver | Out-Null
-        Check 'takeover: adopted refresh restores a working rrg' ((& $rrg --version) -match '^rrg ')
+        Check 'ownership: adopted refresh restores a working rrg' ((& $rrg --version) -match '^rrg ')
+    } finally {
+        $env:HOME = $oldHome
+        $env:LOCALAPPDATA = $oldLocal
+        Remove-Item -Recurse -Force $SB -ErrorAction SilentlyContinue
+    }
+}
+
+# Editor overlay (Hana's B3): an editor-only membership change —
+# same binaries, only the registration changes — must preserve
+# the retained core rollback target, and rollback must preserve
+# the user's current registration decision.
+function Run-EditorOnly {
+    $SB = Join-Path ([System.IO.Path]::GetTempPath()) ("gev-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+    $FakeHome = Join-Path $SB 'home'
+    $FakeLocal = Join-Path $SB 'localappdata'
+    New-Item -ItemType Directory -Force $FakeHome, $FakeLocal | Out-Null
+    $oldHome = $env:HOME
+    $oldLocal = $env:LOCALAPPDATA
+    $env:GEV_CONFIG_DIR = Join-Path $SB 'ambient-junk'
+    try {
+        $env:HOME = $FakeHome
+        $env:LOCALAPPDATA = $FakeLocal
+        $Bin = Join-Path $FakeLocal 'gev\bin'
+        $Reg = Join-Path $FakeHome '.config\gev\extensions\gev-editor'
+
+        & $Install -NoPath -Channel stable -From $From -Components core,rrg | Out-Null
+        & $Install -NoPath -Channel stable -From $From | Out-Null
+        $backup = Join-Path $Bin 'backup'
+        $retainedBefore = @(Get-ChildItem $backup -Directory)
+        Check 'editor-only: a generation is retained before the change' `
+            ((Test-Path (Join-Path $backup 'previous.toml')) -and $retainedBefore.Count -eq 1)
+
+        & $Install -NoPath -Channel stable -From $From -Components core,rrg,editor | Out-Null
+        Check 'editor-only: addition registers the editor' (Test-Path $Reg)
+        $retainedAfter = @(Get-ChildItem $backup -Directory)
+        Check 'editor-only: addition keeps the retained generation' `
+            ($retainedAfter.Count -eq 1 -and $retainedAfter[0].Name -eq $retainedBefore[0].Name)
+        Check 'editor-only: addition keeps the retained index' `
+            (Test-Path (Join-Path $backup 'previous.toml'))
+
+        & (Join-Path $Bin 'gev.exe') --rollback | Out-Null
+        Check 'editor-only: rollback succeeds after addition' ($LASTEXITCODE -eq 0)
+        Check 'editor-only: rollback preserves the added editor' (Test-Path $Reg)
+
+        & $Install -NoPath -Channel stable -From $From -Components core,rrg | Out-Null
+        Check 'editor-only: removal unregisters the editor' (-not (Test-Path $Reg))
+        & (Join-Path $Bin 'gev.exe') --rollback | Out-Null
+        Check 'editor-only: rollback succeeds after removal' ($LASTEXITCODE -eq 0)
+        Check 'editor-only: rollback preserves the removed editor' (-not (Test-Path $Reg))
     } finally {
         $env:HOME = $oldHome
         $env:LOCALAPPDATA = $oldLocal
@@ -243,7 +309,8 @@ function Run-TakeOver {
 Run-Scenario 'stable-first'
 Run-Scenario 'dev-first'
 Run-Components
-Run-TakeOver
+Run-Ownership
+Run-EditorOnly
 
 if ($script:Failures -gt 0) {
     Write-Host "smoke-test: $script:Failures failure(s)"

@@ -123,6 +123,12 @@ pub(in crate::update) fn managed_registered(registry: &Path, target: Target, ver
 }
 
 impl EditorPlan {
+    /// Whether this plan changes the live registration at all —
+    /// the overlay half of finalization's editor-only test.
+    pub(super) fn changes_registration(&self) -> bool {
+        self.before != self.after
+    }
+
     pub(super) fn backup_package(
         &self,
         registry: &Path,
