@@ -269,13 +269,16 @@ struct Compatibility {
     rrg: String,
 }
 
+/// Validate a release.toml against the selected release identity
+/// and return its pinned revision, so a multi-archive selection
+/// can require every part to share one release.
 fn check_metadata(
     root: &Path,
     target: Target,
     channel: Channel,
     version: &Version,
     kind: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let release: Metadata = read_meta(&root.join("release.toml"), "release.toml")?;
     let version = version.to_string();
     if release.schema != 1
@@ -301,7 +304,7 @@ fn check_metadata(
             "release.toml is incompatible with the selected release, channel, or target".into(),
         );
     }
-    Ok(())
+    Ok(release.revision)
 }
 
 pub(super) fn validate(
@@ -323,22 +326,24 @@ pub(super) fn validate(
 }
 
 /// Validate one extracted component archive: its own release.toml
-/// (kind included) and its own payload.
+/// (kind included) and its own payload. Returns the archive's
+/// pinned revision for the one-release-identity cross-check.
 pub(super) fn validate_component(
     root: &Path,
     target: Target,
     channel: Channel,
     version: &Version,
     kind: &str,
-) -> Result<(), String> {
-    check_metadata(root, target, channel, version, kind)?;
+) -> Result<String, String> {
+    let revision = check_metadata(root, target, channel, version, kind)?;
     let version = version.to_string();
     match kind {
         "gev" => validate_native(&root.join("bin").join(target.core)),
         "rrg" => validate_native(&root.join("bin").join(target.companion)),
         "gev-editor" => validate_editor(&root.join(EDITOR_DIR), target, &version),
         _ => Err(format!("unknown release component {kind}")),
-    }
+    }?;
+    Ok(revision)
 }
 
 /// Validate the assembled component layout before it reaches the

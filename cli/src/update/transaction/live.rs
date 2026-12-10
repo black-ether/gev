@@ -29,7 +29,7 @@ pub(in crate::update) fn activate(
     bundle: &Path,
     seal: &BundleSeal,
 ) -> Result<(), String> {
-    apply(lock, Some(before), next, Source::Release(bundle, seal))
+    apply(lock, Some(before), next, Source::Release(bundle, seal), false)
 }
 
 enum Source<'a> {
@@ -44,12 +44,15 @@ enum Source<'a> {
 /// What this transaction does to the editor component, derived from
 /// the before/after component sets and the source — never from the
 /// bundle or the source directory alone, so an update cannot add or
-/// remove the editor and a rollback restores the retained set.
+/// remove the editor. Rollback stages the retained editor version
+/// through the ordinary path (`installing` false): editor
+/// membership is the user's current registration state, never the
+/// retained generation's.
 enum EditorIntent {
     /// Stage the editor package from this path. `installing` is true
     /// when the editor enters the set with this transaction (first
-    /// install, membership addition, rollback to a generation that
-    /// had it): registration then happens even though none is live.
+    /// install or a membership addition): registration then happens
+    /// even though none is live.
     Install(PathBuf, bool),
     /// The editor leaves the set: plan its unregistration.
     Remove,
@@ -61,6 +64,7 @@ fn apply(
     previous: Option<&InstallManifest>,
     next: &InstallManifest,
     source: Source<'_>,
+    adopt_replaced: bool,
 ) -> Result<(), String> {
     let target = Target::for_installation()?;
     lock.require_idle()?;
@@ -88,6 +92,32 @@ fn apply(
     super::sweep_install(&lock.root);
     super::sweep_registry(&registry);
     let retained = retained::load(&lock.root)?;
+    // Managed-file ownership: the retained journal's after image is
+    // the identity record of the state the last completed
+    // transaction produced. A live managed binary that differs from
+    // it was replaced outside a managed transaction; refuse, naming
+    // the file, unless the caller explicitly adopted the
+    // replacement (installer takeover).
+    if !adopt_replaced {
+        if let (Some(previous), Some(record)) = (previous, &retained) {
+            if record.after_version == previous.version {
+                if let Some(images) = &record.images {
+                    if let Some(name) = images.record_mismatch(
+                        &lock.root,
+                        target,
+                        previous.has_companion(target),
+                    )? {
+                        return Err(format!(
+                            "managed file {name} differs from the installation record; \
+                             it was replaced outside a managed transaction — restore \
+                             it, or re-run the installer with --take-over to adopt \
+                             the replacement"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let prev_editor = previous.is_some_and(|manifest| manifest.has_editor());
     let (binaries, intent) = match &source {
         Source::Local { binaries, editor } => {
@@ -115,9 +145,13 @@ fn apply(
                 .map(|editor| editor.backup_package(&registry, &backup.id, target))
                 .transpose()?
                 .flatten();
+            // Rollback stages the retained editor version through
+            // the ordinary path only. Membership is not restored:
+            // a registration the user removed stays removed, and
+            // rollback() has already refused a cross-set generation,
+            // so the Remove arm cannot arise here.
             let intent = match editor {
-                Some(path) => EditorIntent::Install(path, true),
-                None if prev_editor && !next.has_editor() => EditorIntent::Remove,
+                Some(path) if next.has_editor() => EditorIntent::Install(path, false),
                 _ => EditorIntent::None,
             };
             (
@@ -174,32 +208,45 @@ fn apply(
         return Err("installation changed while taking its transaction snapshot".into());
     }
 
-    let editor_stage = Staging::new(&registry, "prepare-editor").map_err(|e| e.to_string())?;
+    // Editor staging exists only when the transaction touches the
+    // editor component at all; non-member transactions skip it.
+    let mut editor_stage: Option<Staging> = None;
     let editor = match &intent {
-        EditorIntent::Install(package, installing) => editor::EditorPlan::stage(
-            editor_stage.path(),
-            &registry,
-            package,
-            target,
-            previous.map(|manifest| manifest.version.as_str()),
-            &next.version,
-            *installing,
-        )?,
-        EditorIntent::Remove => editor::EditorPlan::stage_removal(
-            editor_stage.path(),
-            &registry,
-            target,
-            &previous
-                .ok_or("editor removal without a previous installation")?
-                .version,
-        )?,
+        EditorIntent::Install(package, installing) => {
+            let stage = Staging::new(&registry, "prepare-editor").map_err(|e| e.to_string())?;
+            let plan = editor::EditorPlan::stage(
+                stage.path(),
+                &registry,
+                package,
+                target,
+                previous.map(|manifest| manifest.version.as_str()),
+                &next.version,
+                *installing,
+            )?;
+            editor_stage = Some(stage);
+            plan
+        }
+        EditorIntent::Remove => {
+            let stage = Staging::new(&registry, "prepare-editor").map_err(|e| e.to_string())?;
+            let plan = editor::EditorPlan::stage_removal(
+                stage.path(),
+                &registry,
+                target,
+                &previous
+                    .ok_or("editor removal without a previous installation")?
+                    .version,
+            )?;
+            editor_stage = Some(stage);
+            plan
+        }
         EditorIntent::None => None,
     };
     match &source {
         Source::Release(_, seal) => {
             let editor_path = editor
-                .is_some()
-                .then(|| editor_stage.path().join("after/package"));
+                .as_ref()
+                .and(editor_stage.as_ref())
+                .map(|stage| stage.path().join("after/package"));
             seal.verify_copies(&after, editor_path.as_deref(), target)?;
         }
         Source::Backup(backup) => {
@@ -237,6 +284,9 @@ fn apply(
         .publish(&workspace)
         .map_err(|e| format!("cannot publish transaction workspace: {e}"))?;
     if journal.editor.is_some() {
+        let editor_stage = editor_stage
+            .take()
+            .ok_or("missing editor transaction staging")?;
         for path in ["before/package", "before", "after/package", "after"] {
             let dir = editor_stage.path().join(path);
             if dir.is_dir() {
@@ -276,11 +326,21 @@ pub(in crate::update) fn rollback(install: &ManagedInstall) -> Result<String, St
         .read_marker(&image, install.target, &backup, true)?
         .ok_or("previous generation has no managed marker")?;
     let prior: InstallManifest = crate::update::parse_toml(&marker, MANIFEST)?;
+    if prior.files != install.manifest.files
+        || prior.editor_package != install.manifest.editor_package
+    {
+        return Err(
+            "the retained generation belongs to a different component set; rollback \
+             would change the installed components and is refused"
+                .into(),
+        );
+    }
     apply(
         &install._lock,
         Some(&install.manifest),
         &prior,
         Source::Backup(&backup),
+        false,
     )?;
     Ok(prior.version)
 }
@@ -410,9 +470,13 @@ fn parse_components(text: &str) -> Option<(bool, bool)> {
 }
 
 pub(crate) fn install_command(args: &[OsString]) -> i32 {
-    let (channel, root, source, editor_package, components) = match args {
+    let is_takeover = |arg: &OsString| arg.to_str() == Some("takeover");
+    let (channel, root, source, editor_package, components, takeover) = match args {
         [channel, root, source, editor_package] => {
-            (channel, root, source, editor_package, None)
+            (channel, root, source, editor_package, None, false)
+        }
+        [channel, root, source, editor_package, fifth] if is_takeover(fifth) => {
+            (channel, root, source, editor_package, None, true)
         }
         [channel, root, source, editor_package, components] => (
             channel,
@@ -420,10 +484,19 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
             source,
             editor_package,
             Some(components),
+            false,
+        ),
+        [channel, root, source, editor_package, components, sixth] if is_takeover(sixth) => (
+            channel,
+            root,
+            source,
+            editor_package,
+            Some(components),
+            true,
         ),
         _ => {
             eprintln!(
-                "Usage: gev --managed-install <stable|dev> <bin-dir> <source-bin-dir> <editor-package|none> [components]"
+                "Usage: gev --managed-install <stable|dev> <bin-dir> <source-bin-dir> <editor-package|none> [components] [takeover]"
             );
             return 2;
         }
@@ -522,6 +595,38 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
                 String::new()
             },
         };
+        // Explicit takeover: adding the companion over a file no
+        // managed record owns moves that file aside — never deletes
+        // it — and only under the installer's --take-over flag.
+        if want_companion && !before.as_ref().is_some_and(|b| b.has_companion(target)) {
+            let stray = lock.root.join(target.companion);
+            if fs::symlink_metadata(&stray).is_ok() {
+                if !takeover {
+                    return Err(format!(
+                        "an unmanaged {} already exists in the install directory; \
+                         re-run the installer with --take-over to move it aside \
+                         and install the managed component",
+                        target.companion
+                    ));
+                }
+                let aside = lock.root.join(format!("{}.unmanaged", target.companion));
+                if fs::symlink_metadata(&aside).is_ok() {
+                    return Err(format!(
+                        "{} already exists; move it away before taking over {}",
+                        aside.display(),
+                        target.companion
+                    ));
+                }
+                fs::rename(&stray, &aside).map_err(|e| {
+                    format!("cannot move the unmanaged {} aside: {e}", target.companion)
+                })?;
+                eprintln!(
+                    "gev: note: moved the unmanaged {} aside to {}",
+                    target.companion,
+                    aside.display()
+                );
+            }
+        }
         apply(
             &lock,
             before.as_ref(),
@@ -530,6 +635,7 @@ pub(crate) fn install_command(args: &[OsString]) -> i32 {
                 binaries: &source,
                 editor: editor_path,
             },
+            takeover,
         )
     })();
     match result {

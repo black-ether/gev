@@ -2,14 +2,19 @@
 # gev local installer (A9.1a, follow-up hardened) — Linux and macOS.
 #
 #   install.sh [--stable | --dev] [--from DIR] [--install-dir DIR]
-#              [--components core[,rrg][,editor]]
+#              [--components core[,rrg][,editor]] [--take-over]
 #
 # Components (A9.3b): gev is always installed; rrg and gev-editor
 # are optional. --components selects the managed set explicitly —
 # on an existing installation that is a membership change, which
-# the previous generation (old set included) is retained against.
-# Without --components, a refresh keeps the installed set and a
-# first install takes the full set when the source provides it.
+# discards the retained rollback generation (rollback does not
+# undo component choices). Without --components, a refresh keeps
+# the installed set and a first install takes the full set when
+# the source provides it. --take-over explicitly adopts files the
+# managed installation does not own: an unmanaged rrg in the
+# install directory is moved aside to rrg.unmanaged (never
+# deleted), and a managed binary replaced outside the installer
+# is adopted as the current state.
 #
 # Layout (deliberate, so bare `gev` is always the stable install):
 #   stable: ~/.local/gev/bin holds gev + rrg + gev-install.toml
@@ -35,6 +40,7 @@ CHANNEL=""
 FROM=""
 INSTALL_DIR=""
 COMPONENTS=""
+TAKEOVER=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -43,6 +49,7 @@ while [ $# -gt 0 ]; do
         --from) FROM=$2; shift ;;
         --install-dir) INSTALL_DIR=$2; shift ;;
         --components) COMPONENTS=$2; shift ;;
+        --take-over) TAKEOVER=takeover ;;
         *) echo "install.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -219,7 +226,11 @@ fi
 RESOLVED="core"
 [ "$WANT_RRG" = 1 ] && RESOLVED="$RESOLVED,rrg"
 [ "$WANT_EDITOR" = 1 ] && RESOLVED="$RESOLVED,editor"
-"$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG" "$RESOLVED"
+if [ -n "$TAKEOVER" ]; then
+    "$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG" "$RESOLVED" takeover
+else
+    "$FROM/gev" --managed-install "$CHANNEL" "$BIN_DIR" "$FROM" "$EDITOR_ARG" "$RESOLVED"
+fi
 
 # The gev-dev launcher (development channel only): a generated
 # shell script with safely quoted paths — not a compiled core,

@@ -70,7 +70,14 @@ impl ImagePlan {
         if let Some(before) = &self.before {
             return Ok(&Inventory::read(root, target, before.companion.is_some())? == before);
         }
-        for name in [target.core, target.companion, MANIFEST] {
+        // A first install claims only its own set's files: a
+        // non-member file that happens to share a name is not ours
+        // and neither blocks nor enters the transaction.
+        let mut names = vec![target.core, MANIFEST];
+        if self.after.companion.is_some() {
+            names.push(target.companion);
+        }
+        for name in names {
             match fs::symlink_metadata(root.join(name)) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Ok(_) => return Ok(false),
@@ -78,6 +85,34 @@ impl ImagePlan {
             }
         }
         Ok(true)
+    }
+
+    /// The retained journal's after image is the identity record of
+    /// the state the last completed transaction produced. Name the
+    /// first live managed file that differs from it, if any. A
+    /// record whose component set differs from the caller's set
+    /// makes no claim — it predates a membership change — and
+    /// reports no mismatch.
+    pub(super) fn record_mismatch(
+        &self,
+        root: &Path,
+        target: Target,
+        companion: bool,
+    ) -> Result<Option<&'static str>, String> {
+        if self.after.companion.is_some() != companion {
+            return Ok(None);
+        }
+        let live = Inventory::read(root, target, companion)?;
+        if live.core != self.after.core {
+            return Ok(Some(target.core));
+        }
+        if live.companion != self.after.companion {
+            return Ok(Some(target.companion));
+        }
+        if live.marker != self.after.marker {
+            return Ok(Some(MANIFEST));
+        }
+        Ok(None)
     }
 
     pub(super) fn read_marker(

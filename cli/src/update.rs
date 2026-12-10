@@ -360,7 +360,11 @@ fn prepare(install: &ManagedInstall, client: &release::Client) -> Result<Option<
         // Extract and validate each selected component on its own,
         // then assemble the bundle layout the transaction machinery
         // consumes. Only the installed set's components are present.
+        // One release identity is pinned for the whole selection:
+        // version, channel and target are checked per archive, and
+        // every part must carry the same revision.
         let mut core_release: Option<PathBuf> = None;
+        let mut revision: Option<String> = None;
         for part in &candidate.parts {
             let verified = download_archive(
                 client,
@@ -373,7 +377,17 @@ fn prepare(install: &ManagedInstall, client: &release::Client) -> Result<Option<
             fs::create_dir(&dir).map_err(|e| format!("cannot create component staging: {e}"))?;
             archive::extract(verified, &dir, target, part.kind)
                 .map_err(|e| format!("cannot stage release archive: {e}"))?;
-            archive::validate_component(&dir, target, channel, &candidate.version, part.kind)?;
+            let part_revision =
+                archive::validate_component(&dir, target, channel, &candidate.version, part.kind)?;
+            match &revision {
+                None => revision = Some(part_revision),
+                Some(expected) if *expected != part_revision => {
+                    return Err(
+                        "release components do not share one release revision".into(),
+                    )
+                }
+                _ => {}
+            }
             assemble_component(&dir, &bundle, part.kind, target)?;
             if part.kind == "gev" {
                 core_release = Some(dir.join("release.toml"));

@@ -2,14 +2,19 @@
 # (PowerShell 5.1 or 7).
 #
 #   install.ps1 [-Channel stable|dev] [-From DIR] [-InstallDir DIR]
-#               [-Components core[,rrg][,editor]]
+#               [-Components core[,rrg][,editor]] [-TakeOver]
 #
 # Components (A9.3b): gev is always installed; rrg and gev-editor
 # are optional. -Components selects the managed set explicitly —
 # on an existing installation that is a membership change, which
-# the previous generation (old set included) is retained against.
-# Without -Components, a refresh keeps the installed set and a
-# first install takes the full set when the source provides it.
+# discards the retained rollback generation (rollback does not
+# undo component choices). Without -Components, a refresh keeps
+# the installed set and a first install takes the full set when
+# the source provides it. -TakeOver explicitly adopts files the
+# managed installation does not own: an unmanaged rrg.exe in the
+# install directory is moved aside to rrg.exe.unmanaged (never
+# deleted), and a managed binary replaced outside the installer
+# is adopted as the current state.
 #
 # Layout (deliberate, so bare `gev` is always the stable install):
 #   stable: %LOCALAPPDATA%\gev\bin holds gev.exe + rrg.exe +
@@ -34,6 +39,7 @@ param(
     [string]$From = '',
     [string]$InstallDir = '',
     [string]$Components = '',
+    [switch]$TakeOver,
     [switch]$NoPath
 )
 $ErrorActionPreference = 'Stop'
@@ -180,7 +186,11 @@ new = ["new"]
         $Resolved = 'core'
         if ($WantRrg) { $Resolved += ',rrg' }
         if ($WantEditor) { $Resolved += ',editor' }
-        & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved
+        if ($TakeOver) {
+            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved takeover
+        } else {
+            & (Join-Path $From 'gev.exe') --managed-install $Channel $BinDir $From $EditorArg $Resolved
+        }
         if ($LASTEXITCODE -ne 0) { throw 'managed installation failed' }
     } finally {
         if ($Work) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }

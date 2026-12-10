@@ -4,7 +4,9 @@ use super::{editor, InstallLock, Journal, Phase, INSTALL_LOCK};
 use crate::extensions::{
     checked_metadata, open_managed_file, sidecar_lock, sync_managed_directory,
 };
-use crate::update::{parse_toml, read_limited, version_channel, Target, MAX_METADATA};
+use crate::update::{
+    parse_toml, read_limited, version_channel, InstallManifest, Target, MANIFEST, MAX_METADATA,
+};
 use gev_ai::persist::{create_new_file, transact, TransactOpts};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -101,26 +103,69 @@ pub(super) fn finalize(
     let work = workspace(root, journal);
     if journal.phase == Phase::Committed && journal.before_version.is_some() {
         directory(root)?;
+        // A committed membership change is never retained, and it
+        // invalidates the generation retained before it: rollback
+        // must not silently undo a component-selection decision.
+        // Membership is derived from the transaction's own marker
+        // manifests — no new persisted fields.
+        let membership_change = sets_differ(&work)?;
         let old = load(root)?;
+        let mut invalidated = false;
         if old.as_ref() != Some(journal) {
             if old.as_ref().and_then(reference) != journal.previous {
                 return Err("previous generation index changed outside the transaction".into());
             }
-            let data = toml::to_string(journal).map_err(|e| e.to_string())?;
-            transact(&root.join(INDEX), &TransactOpts::default(), |_| {
-                Ok::<_, std::convert::Infallible>(Some(data))
-            })
-            .map_err(|e| format!("cannot retain previous installation: {e}"))?;
-            sync_managed_directory(&root.join("backup")).map_err(|e| e.to_string())?;
+            if membership_change {
+                if old.is_some() {
+                    // Invalidate before pruning any workspace, so an
+                    // interruption never leaves the index naming a
+                    // generation whose files are gone.
+                    remove_index(root)?;
+                    invalidated = true;
+                }
+            } else {
+                let data = toml::to_string(journal).map_err(|e| e.to_string())?;
+                transact(&root.join(INDEX), &TransactOpts::default(), |_| {
+                    Ok::<_, std::convert::Infallible>(Some(data))
+                })
+                .map_err(|e| format!("cannot retain previous installation: {e}"))?;
+                sync_managed_directory(&root.join("backup")).map_err(|e| e.to_string())?;
+            }
+        } else if membership_change {
+            // An index naming this journal was written by a build
+            // that retained across membership changes; invalidate it.
+            remove_index(root)?;
+            invalidated = true;
         }
         boundary("backup-index");
         remove_workspace(&work.join("after"))?;
         if let Some(registry) = registry.filter(|_| journal.editor.is_some()) {
             remove_workspace(&editor::workspace(registry, &journal.id).join("after"))?;
-            // The displaced editor is a third copy of a registration that
-            // survives as the retained `before` snapshot and the live
-            // registration; drop it now the transaction is durable.
-            editor::remove_redundant_retired(registry, journal, Target::for_installation()?);
+            if membership_change {
+                // Not retained: the whole editor workspace goes,
+                // including its before snapshot and retired copies.
+                if let Err(e) = remove_workspace(&editor::workspace(registry, &journal.id)) {
+                    eprintln!("gev: displaced editor cleanup deferred: {e}");
+                }
+            } else {
+                // The displaced editor is a third copy of a registration that
+                // survives as the retained `before` snapshot and the live
+                // registration; drop it now the transaction is durable.
+                editor::remove_redundant_retired(registry, journal, Target::for_installation()?);
+            }
+        }
+        if membership_change {
+            // This generation is not retained either: its before
+            // image is pruned with the rest of the workspace.
+            remove_workspace(&work.join("before"))?;
+            remove_workspace(&work)?;
+            if invalidated {
+                eprintln!(
+                    "gev: note: the component set changed; the previous rollback \
+                     generation was discarded, and rollback across this change \
+                     is not available."
+                );
+            }
         }
         if let Some(previous) = &journal.previous {
             remove_workspace(&backup_path(root, &previous.version, &previous.id))?;
@@ -148,6 +193,37 @@ pub(super) fn finalize(
     clean_retired(root, Target::for_installation()?)?;
     boundary("retired-cleanup");
     Ok(())
+}
+
+/// The component set one transaction image declares, from its
+/// marker manifest: the binary list and the editor membership.
+fn marker_set(work: &Path, side: &str) -> Result<Option<(Vec<String>, String)>, String> {
+    let mut file = match open_managed_file(&work.join(side), MANIFEST) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot open transaction marker: {e}")),
+    };
+    let manifest: InstallManifest =
+        parse_toml(&read_limited(&mut file, MAX_METADATA, MANIFEST)?, MANIFEST)?;
+    Ok(Some((manifest.files, manifest.editor_package)))
+}
+
+/// Whether a committed transaction changed the component set
+/// between its before and after images.
+fn sets_differ(work: &Path) -> Result<bool, String> {
+    match (marker_set(work, "before")?, marker_set(work, "after")?) {
+        (Some(before), Some(after)) => Ok(before != after),
+        _ => Ok(false),
+    }
+}
+
+fn remove_index(root: &Path) -> Result<(), String> {
+    match fs::remove_file(root.join(INDEX)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot invalidate the previous installation index: {e}")),
+    }
+    sync_managed_directory(&root.join("backup")).map_err(|e| e.to_string())
 }
 
 fn remove_workspace(path: &Path) -> Result<(), String> {
