@@ -1,9 +1,10 @@
 # Current development checkpoint
 
-**Branch** · `main`. A9.2a was accepted at `69c4762`. Its
+**Branch** · `main`. A9.2b is ready for acceptance at `223b6b0`
+with the verification recorded below. A9.2a was accepted at `69c4762`. Its
 [four-platform artifact run](https://github.com/black-ether/gev/actions/runs/48335350705)
 and [twelve-job regression gate](https://github.com/black-ether/gev/actions/runs/48335320874)
-passed. A9.2b is in progress and the final integration gate is pending.
+passed.
 
 ## A9.2b.1 — locking and journal foundation
 
@@ -118,16 +119,43 @@ Pushed at `16ef50d`.
   contention. `scripts/release/build-transition-fixture.py` builds the
   second version in a disposable worktree for the manual stable
   `release.yml` workflow. Both versions are CI artifacts.
-- Final verification pending. Run the manual stable artifact workflow
-  and the twelve-job regression gate for this checkpoint. Download the
-  verified core archives and record uncompressed executable sizes
-  against the accepted A9.2a baseline. Cargo manifests and lockfiles
-  are unchanged. This checkpoint adds no runtime dependencies.
+- The [stable artifact workflow](https://github.com/black-ether/gev/actions/runs/48447571466)
+  and [twelve-job regression gate](https://github.com/black-ether/gev/actions/runs/48447559524)
+  verify `223b6b0`. All twelve regression jobs passed, including the
+  dependency boundaries and installer and extension lifecycle checks.
+  The artifact workflow passed activation and rollback of `0.1.0 →
+  0.1.1 → 0.1.0` on all four native platforms and verified the assembled
+  release set. The publication job was skipped. Cargo manifests and
+  lockfiles are unchanged.
+
+| Platform | `rrg` tests | `gev-ai` tests | `gev-cli` tests | Editor tests |
+| --- | ---: | ---: | ---: | ---: |
+| Windows x64 | 259 | 309 | 182 | 612 |
+| Linux x64 | 259 | 312 | 187 | 612 |
+| macOS Apple Silicon | 259 | 310 | 187 | 612 |
+| macOS Intel | 259 | 310 | 187 | 612 |
+
+Uncompressed executable bytes from the verified CI archives. The `gev`
+delta compares with the accepted A9.2a artifacts. The companion and
+editor sizes match that baseline on every platform.
+
+| Platform | `gev` | `gev` delta | `rrg` | `gev-editor` |
+| --- | ---: | ---: | ---: | ---: |
+| Windows x64 | 6,492,672 | +445,440 (7.37%) | 42,626,560 | 46,491,648 |
+| Linux x64 | 10,663,296 | +474,600 (4.66%) | 44,740,920 | 53,883,256 |
+| macOS Apple Silicon | 5,311,376 | +388,800 (7.90%) | 43,836,896 | 47,850,976 |
+| macOS Intel | 5,612,792 | +418,768 (8.06%) | 43,483,360 | 47,702,912 |
+
+The installed recovery helper is a copy of the core executable. Managed
+activation keeps one previous generation on disk. A displaced editor
+directory can remain until a later transaction prunes its workspace.
+No release or crate was published. Wait for A9.2b acceptance before
+starting the next A9 slice.
 
 Transaction ordering and recovery rules are in [A9-PLAN.md](A9-PLAN.md).
 A9.2b.1 through A9.2b.6 add no dependencies. The focused
 `cargo test --locked --manifest-path cli/Cargo.toml --bin gev update::transaction::tests`
 and `cargo test --locked --manifest-path cli/Cargo.toml --test cli_recovery`
-passed on Windows and Debian WSL in A9.2b.1. Intermediate commits
-skip the push-triggered full suite. This final implementation checkpoint
-triggers it.
+passed on Windows and Debian WSL in A9.2b.1. The final focused transaction
+run passed eleven tests on Debian WSL, including executable permission
+tampering during recovery.

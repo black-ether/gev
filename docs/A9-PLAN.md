@@ -476,29 +476,21 @@ The full update behaviour remains explicit and user-invoked:
 4. **Staged swap with a journal.** New files are extracted to a
    staging directory inside the install root; an update journal
    (`update-in-progress.toml`) records the phase and the backup
-   location before the first replacement. The previous file set is
-   moved to `backup/<old-version>/` (one generation kept), staged
-   files move in, the install manifest is rewritten **last**, and
-   the journal is then deleted. If `--update` (or any `gev`
-   invocation) finds a journal at startup, it reports the
-   interrupted update and offers recovery: complete the swap if
-   staging is intact and verified, otherwise restore the backup —
-   never a silent half-updated state. **Recovery must remain
-   possible even when the normal executable path is unavailable**
-   (amended 2026-12-09): an interrupted update can leave the
-   installed `gev` itself renamed, half-swapped or otherwise
-   unrunnable, so recovery may not depend on running the very
-   binary it repairs. Candidate mechanisms — running the backup
-   copy, a restore step in the installer scripts, or a small
-   standalone recovery entry — are deliberately **not** chosen
-   here; A9.2 must specify and implement one before the updater
-   ships.
+   location before the first replacement. The transaction keeps a
+   verified snapshot in `backup/<old-version>-<id>/`, publishes the
+   replacements, and rewrites the install manifest **last**. It
+   persists the terminal phase, updates the one-generation backup
+   index and clears the journal. If startup finds a journal, it
+   reports the interruption and names the independent `gev-recover
+   --recover` invocation. Recovery completes a verified swap or
+   restores the prior snapshot. The helper resides beside the
+   installed `gev` and can run while that path is unavailable.
 5. **Windows replacement**: a running executable cannot be
    overwritten on Windows, but it can be renamed. The swap renames
    the running `gev.exe` to a temporary name in the same directory,
    moves the new binary into place, and deletes the renamed old
-   binary on the next invocation (a pending-delete marker in the
-   manifest covers the case where it is still locked). The same
+   binary after the process exits. The `.gev-pending-cleanup` marker
+   lets a later invocation retry deletion while the file is locked. The same
    rename-based path is used for `rrg.exe`; the editor is never
    file-swapped (see 6).
 6. **Editor and compatibility handling**: the `gev-editor`

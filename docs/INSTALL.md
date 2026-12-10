@@ -136,20 +136,18 @@ strings, and the generated launchers quote their paths safely.
 
 ## Refreshing a development install
 
-Re-run the installer after rebuilding. It replaces the binaries
-and re-registers the editor; configuration, credentials and
-extension data (under `<config root>/extension-data/`) are
-preserved.
+Re-run the installer after rebuilding. It refreshes the binaries and
+replaces the registered editor when it is the managed package for the
+installed version. It preserves configuration, credentials and extension
+data under `<config root>/extension-data/`.
 
 ## The managed-installation manifest
 
 `gev-install.toml` records the channel, version, target,
 configuration root, the managed files and the editor package.
-It is the contract the future A9.2 updater will use to recognise
-installations it may update: **only** installations carrying
-this manifest are gev-managed. Anything else — a `cargo install`
-copy, a manually placed binary — is externally managed and will
-never be touched by the updater.
+The updater uses this manifest to recognize managed installations.
+Continue using Cargo, a package manager or your manual installation
+method for copies installed outside this contract.
 
 ## Update a managed installation
 
@@ -164,7 +162,9 @@ If an operation was interrupted, run `./gev-recover --recover`
 from the installation's binary directory (use
 `.\gev-recover.exe --recover` on Windows). That independent
 executable is provisioned before the journal is published and
-works when the normal binary is absent.
+works when the normal binary is absent. For development installs,
+the recovery executable is in `gev-dev/libexec` beside `gev`, with
+the launcher in `gev-dev/bin`.
 
 `gev --rollback` restores the previous retained generation without
 network access. Run `gev-dev --rollback` for the dev installation.
