@@ -118,7 +118,9 @@ try {
     $WantEditor = $false
     $manifestPath = Join-Path $BinDir 'gev-install.toml'
     if ($Components) {
-        $parts = $Components -split ','
+        # An unquoted core,rrg,editor argument arrives as an array
+        # and binds space-joined; accept commas and whitespace.
+        $parts = @($Components -split '[,\s]+' | Where-Object { $_ })
         if ($parts -notcontains 'core') { throw '-Components must include core' }
         $WantRrg = $parts -contains 'rrg'
         $WantEditor = $parts -contains 'editor'
