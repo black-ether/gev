@@ -604,37 +604,69 @@ fn shell_dialect_for_parent_name(name: &str) -> Option<ShellDialect> {
     }
 }
 
-/// The shell named by the immediate parent
-/// process, when that parent is a recognised
-/// shell. Layer 2 of the `-c` shell precedence
-/// (Jojo's approval, 2026-12-08): explicit
-/// `--shell`, then the parent, then env
-/// detection, then the platform fallback. The
-/// parent is inspected — never walked: one
-/// process, one level, no ancestry traversal.
+/// Map a parent chain — the immediate parent's
+/// exe name first, then its parent's — to the
+/// shell dialect the chain names. The immediate
+/// parent decides, with ONE exception: a cmd
+/// parent may only be the host of a `.cmd`
+/// launcher (the managed installs' `gev-dev.cmd`
+/// is one), in which case the shell that invoked
+/// the launcher is the next process up, and a
+/// recognised shell there wins over cmd. A cmd
+/// parent whose own parent is unrecognised (an
+/// interactive cmd under Explorer or a terminal)
+/// or another cmd stays cmd — the walk is one
+/// step, for cmd only, and never continues past
+/// the step it took.
+fn shell_dialect_for_parent_chain(names: &[String]) -> Option<ShellDialect> {
+    let first = shell_dialect_for_parent_name(names.first()?)?;
+    if first != ShellDialect::Cmd {
+        return Some(first);
+    }
+    match names.get(1) {
+        Some(name) => shell_dialect_for_parent_name(name).or(Some(ShellDialect::Cmd)),
+        None => Some(ShellDialect::Cmd),
+    }
+}
+
+/// The shell named by the parent process, when
+/// that parent is a recognised shell. Layer 2
+/// of the `-c` shell precedence (Jojo's
+/// approval, 2026-12-08): explicit `--shell`,
+/// then the parent, then env detection, then
+/// the platform fallback. The parent is
+/// inspected, not walked — with the single
+/// cmd-host exception in
+/// `shell_dialect_for_parent_chain` (Jojo's
+/// approval, 2026-12-11, for the launcher-shim
+/// finding): a cmd parent steps once to its own
+/// parent, because the managed installs launch
+/// gev through a `.cmd` shim that interposes
+/// cmd.exe between the user's shell and gev.
 /// Every failure (parent gone, snapshot or read
 /// failure, no permission, unrecognised name) is
 /// None and the env layer decides instead;
 /// detection can never make `-c` fail.
 fn parent_shell() -> Option<ShellDialect> {
-    shell_dialect_for_parent_name(&parent_exe_name()?)
+    shell_dialect_for_parent_chain(&parent_exe_names())
 }
 
-/// The immediate parent's executable file name,
-/// or None when it cannot be determined.
+/// The parent chain's executable file names —
+/// the immediate parent first, then its parent —
+/// as many as can be determined (0–2 entries).
 ///
-/// Windows: ONE ToolHelp snapshot — our own
-/// entry gives the parent pid and the parent's
-/// entry gives its name, both from the same
-/// point-in-time view, so no second lookup can
-/// race a reused pid; no handle to the parent is
-/// opened (a protected parent's name is still
-/// readable from the snapshot). Linux: std-only
-/// /proc. Everywhere else — macOS included, by
-/// Jojo's ruling (env detection only there until
-/// a native route is verified): None.
+/// Windows: ONE ToolHelp snapshot — every
+/// entry's pid, parent pid and name from the
+/// same point-in-time view, so no second lookup
+/// can race a reused pid; no handle to any
+/// process is opened (a protected process's
+/// name is still readable from the snapshot).
+/// Linux: std-only /proc. Everywhere else —
+/// macOS included, by Jojo's ruling (env
+/// detection only there until a native route is
+/// verified): an empty chain.
 #[cfg(windows)]
-fn parent_exe_name() -> Option<String> {
+fn parent_exe_names() -> Vec<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -644,38 +676,46 @@ fn parent_exe_name() -> Option<String> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-            return None;
+            return Vec::new();
         }
         let result = (|| {
             let me = std::process::id();
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            let mut parent_pid: Option<u32> = None;
-            let mut names: Vec<(u32, String)> = Vec::new();
+            let mut procs: Vec<(u32, u32, String)> = Vec::new();
             if Process32FirstW(snapshot, &mut entry) != 0 {
                 loop {
-                    if entry.th32ProcessID == me {
-                        parent_pid = Some(entry.th32ParentProcessID);
-                    }
-                    names.push((entry.th32ProcessID, wide_exe_name(&entry.szExeFile)));
+                    procs.push((
+                        entry.th32ProcessID,
+                        entry.th32ParentProcessID,
+                        wide_exe_name(&entry.szExeFile),
+                    ));
                     if Process32NextW(snapshot, &mut entry) == 0 {
                         break;
                     }
                 }
             }
             // Resolved AFTER the pass, not matched
-            // on the fly: the parent's entry
-            // normally precedes ours in the
+            // on the fly: an entry normally
+            // precedes its children in the
             // snapshot (it was created first), so
-            // the name is looked up once the parent
-            // pid is known. If the parent has
-            // already exited, its entry is simply
-            // absent and the answer is None.
-            let parent_pid = parent_pid?;
-            names
-                .into_iter()
-                .find(|(pid, _)| *pid == parent_pid)
-                .map(|(_, name)| name)
+            // the chain is followed once every pid
+            // is known. A process that has already
+            // exited is simply absent and ends the
+            // chain there.
+            let mut chain = Vec::new();
+            let mut at = procs.iter().find(|(pid, _, _)| *pid == me);
+            for _ in 0..2 {
+                let Some((_, parent_pid, _)) = at else {
+                    break;
+                };
+                let Some(parent) = procs.iter().find(|(pid, _, _)| pid == parent_pid) else {
+                    break;
+                };
+                chain.push(parent.2.clone());
+                at = Some(parent);
+            }
+            chain
         })();
         CloseHandle(snapshot);
         result
@@ -690,29 +730,46 @@ fn wide_exe_name(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// A process's parent pid from its /proc stat.
+/// The comm field is parenthesised and may
+/// contain spaces or parens, so the fields
+/// after the LAST ')' are the safe parse:
+/// state, then ppid.
 #[cfg(target_os = "linux")]
-fn parent_exe_name() -> Option<String> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // The comm field is parenthesised and may
-    // contain spaces or parens, so the fields
-    // after the LAST ')' are the safe parse:
-    // state, then ppid.
+fn proc_parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after = stat.rsplit(')').next()?;
     let mut fields = after.split_whitespace();
     let _state = fields.next()?;
-    let ppid: u32 = fields.next()?.parse().ok()?;
-    // read_link fails when the parent is gone or
-    // not ours to inspect — both are None (fall
-    // through), by design.
-    let target = std::fs::read_link(format!("/proc/{ppid}/exe")).ok()?;
-    target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+    fields.next()?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn parent_exe_names() -> Vec<String> {
+    // read_link fails when a process is gone or
+    // not ours to inspect — either ends the
+    // chain there (fall through), by design.
+    let mut chain = Vec::new();
+    let mut at = std::process::id();
+    for _ in 0..2 {
+        let Some(ppid) = proc_parent_pid(at) else {
+            break;
+        };
+        let Ok(target) = std::fs::read_link(format!("/proc/{ppid}/exe")) else {
+            break;
+        };
+        let Some(name) = target.file_name() else {
+            break;
+        };
+        chain.push(name.to_string_lossy().into_owned());
+        at = ppid;
+    }
+    chain
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn parent_exe_name() -> Option<String> {
-    None
+fn parent_exe_names() -> Vec<String> {
+    Vec::new()
 }
 
 /// The `-c` shell precedence, composed over its
@@ -5745,6 +5802,50 @@ mod tests {
         ] {
             assert_eq!(shell_dialect_for_parent_name(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn a_cmd_parent_steps_once_to_the_shell_that_launched_it() {
+        let chain = |names: &[&str]| {
+            let owned: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            shell_dialect_for_parent_chain(&owned)
+        };
+        // A recognised immediate parent decides,
+        // chain or no chain.
+        assert_eq!(chain(&["pwsh.exe"]), Some(ShellDialect::PowerShell7));
+        assert_eq!(
+            chain(&["pwsh.exe", "explorer.exe"]),
+            Some(ShellDialect::PowerShell7)
+        );
+        assert_eq!(chain(&["bash", "systemd"]), Some(ShellDialect::Bash));
+        // The launcher-shim case (A9.4 finding #1):
+        // pwsh ran gev-dev.cmd, cmd.exe hosts it
+        // and is gev's immediate parent — the step
+        // up reaches the shell that actually
+        // launched gev.
+        assert_eq!(
+            chain(&["cmd.exe", "pwsh.exe"]),
+            Some(ShellDialect::PowerShell7)
+        );
+        assert_eq!(
+            chain(&["cmd.exe", "powershell.exe"]),
+            Some(ShellDialect::PowerShell51)
+        );
+        assert_eq!(chain(&["cmd.exe", "bash.exe"]), Some(ShellDialect::Bash));
+        // An interactive cmd keeps cmd: its own
+        // parent is the terminal or Explorer, not
+        // a shell — and cmd under cmd stays cmd.
+        assert_eq!(chain(&["cmd.exe", "explorer.exe"]), Some(ShellDialect::Cmd));
+        assert_eq!(
+            chain(&["cmd.exe", "WindowsTerminal.exe"]),
+            Some(ShellDialect::Cmd)
+        );
+        assert_eq!(chain(&["cmd.exe", "cmd.exe"]), Some(ShellDialect::Cmd));
+        assert_eq!(chain(&["cmd.exe"]), Some(ShellDialect::Cmd));
+        // No parent, or an unrecognised one, stays
+        // silent for the env layer to decide.
+        assert_eq!(chain(&[]), None);
+        assert_eq!(chain(&["WindowsTerminal.exe", "pwsh.exe"]), None);
     }
 
     #[test]

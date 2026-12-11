@@ -9,7 +9,9 @@ pass. A9.4 (final release verification) is executed and stops
 at the final release acceptance gate (see the A9.4 section
 below). A post-A9.4 Ollama profile slice (Jojo, 2026-12-11)
 is implemented and pushed, awaiting his review — he has tied
-A9.4's acceptance to it (see the Ollama section below).
+A9.4's acceptance to it (see the Ollama section below). The
+launcher-shim shell-detection fix (A9.4 finding #1) is also
+implemented and pushed, awaiting his Windows confirmation.
 **Nothing has been published and no release
 created.** A9.3 (crates.io preparation) is complete and its
 gate is green; its family publication decisions remain
@@ -330,14 +332,37 @@ before — it finished 12/12 green after its macOS-ARM
 lifecycle leg, runner-cancelled in the first attempt, passed
 on re-run.
 
+## Launcher-shim shell detection fix (2026-12-11)
+
+A9.4 acceptance finding #1, fixed on Jojo's instruction. The
+dev channel's `.cmd` launcher interposes cmd.exe between the
+user's shell and gev, so `gev-dev -c` in pwsh detected cmd
+and generated the wrong dialect. The parent-process layer of
+the `-c` shell precedence now takes exactly one extra step
+when — and only when — the immediate parent is cmd: if cmd's
+own parent is a recognised shell (pwsh, powershell, bash,
+…), that shell is the user's; if cmd's parent is a terminal,
+Explorer or another cmd, the answer stays cmd. Everything
+else about the precedence (explicit `--shell` first, then
+the parent layer, then env detection, then the fallback) is
+unchanged, and the platform probes now return the two-name
+parent chain from the same single snapshot (Windows) or
+/proc reads (Linux) as before. Pinned by
+`a_cmd_parent_steps_once_to_the_shell_that_launched_it`
+over the chain shapes, launcher case included. Tests
+(Linux): gev-cli 221 passed / 0 failed (2 ignored) — the
+other packages are untouched by this change. The Windows
+behaviour is the CI gate's to confirm, as with the Ollama
+slice.
+
 ## Still outstanding
 
 - A9.4's final release acceptance (Jojo) — his Windows
   hands-on against the delivered dev-channel set is done
-  with no blocking issues (two findings carried forward:
-  launcher-shim shell misdetection for `gev-dev -c`, and the
-  editor extension's `--inherit-env` requirement); Jojo has
-  tied acceptance to this Ollama slice landing.
+  with no blocking issues (one finding carried forward: the
+  editor extension's `--inherit-env` requirement; finding #1,
+  the launcher-shim shell misdetection, is fixed above);
+  Jojo has tied acceptance to the Ollama slice landing.
 - The controlled prerelease publication above, if Jojo
   authorizes it; without it, genuine-transport update remains
   verified only up to the zero-release state.
