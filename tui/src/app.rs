@@ -1643,14 +1643,31 @@ impl Model {
                 _ => {}
             }
         }
-        // The AI panel owns the mouse while it is open:
-        // the wheel scrolls the transcript, a click on a
-        // thinking header toggles it, and nothing reaches
-        // the rows behind it.
+        // The AI panel owns the mouse while it is open,
+        // with one exception: the wheel over the
+        // code/outline view above the panel scrolls that
+        // view (Jojo, 2026-12-11 — the view must remain
+        // scrollable while the panel is open). The wheel
+        // over the panel itself scrolls the transcript, a
+        // click on a thinking header toggles it, and no
+        // other gesture reaches the rows behind it.
         if self.ai.open {
             match m.kind {
-                MouseEventKind::ScrollDown => self.ai_scroll(3),
-                MouseEventKind::ScrollUp => self.ai_scroll(-3),
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                    let down = matches!(m.kind, MouseEventKind::ScrollDown);
+                    let (origin_x, origin_y) = self.content_origin();
+                    let over_outline = m.row >= origin_y
+                        && m.row < origin_y + self.content_height() as u16
+                        && m.column >= origin_x
+                        && m.column < origin_x + self.content_width();
+                    if over_outline {
+                        self.scroll_by(if down { 3 } else { -3 });
+                    } else if down {
+                        self.ai_scroll(3);
+                    } else {
+                        self.ai_scroll(-3);
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(&(_, entry)) = self
                         .ai

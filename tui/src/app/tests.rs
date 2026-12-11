@@ -3127,6 +3127,75 @@ fn mouse_wheel_scrolls_the_edit_viewport_without_moving_the_cursor() {
 }
 
 #[test]
+fn wheel_over_the_outline_scrolls_it_while_the_ai_panel_is_open() {
+    // Many sections, so the outline has rows to scroll:
+    // 20 functions at 3 lines each, no gaps.
+    let mut src = String::new();
+    for i in 0..20 {
+        src.push_str(&format!("fn f{i}() {{\n    x();\n}}\n"));
+    }
+    let (mut m, path) = temp_model("panelwheel", &src);
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    // Chrome-off 24-row viewport, 16-row panel: the
+    // outline occupies rows 0..8, the panel rows 8..24.
+    assert_eq!(m.content_height(), 8, "test geometry: outline height");
+    // A transcript tall enough to scroll (40 one-line
+    // notices against a dozen visible rows), drawn once
+    // so the panel's scroll arithmetic has its inputs.
+    for i in 0..40 {
+        m.ai.entries.push(AiEntry::Notice(format!("note {i:02}")));
+    }
+    let _ = draw_text(&mut m, 80, 24);
+    // Wheel down over the panel until the transcript
+    // sticks to its bottom (the state a live panel is
+    // in after an answer), then draw the bottom frame.
+    for _ in 0..30 {
+        mouse(&mut m, MouseEventKind::ScrollDown, 10, 20);
+    }
+    let frame = draw_text(&mut m, 80, 24);
+    let panel_before = frame[8..24].to_vec();
+    assert!(
+        panel_before.iter().any(|l| l.contains("note 39")),
+        "the transcript starts at its bottom: {panel_before:?}"
+    );
+    // Wheel over the panel: the transcript scrolls up,
+    // the outline does not move.
+    mouse(&mut m, MouseEventKind::ScrollUp, 10, 20);
+    assert_eq!(m.scroll, 0, "a panel wheel does not scroll the outline");
+    let frame = draw_text(&mut m, 80, 24);
+    assert_ne!(
+        frame[8..24],
+        panel_before[..],
+        "a panel wheel scrolls the transcript"
+    );
+    let panel_scrolled = frame[8..24].to_vec();
+    let outline_scrolled = frame[0..8].to_vec();
+    // Wheel over the outline: the view scrolls, the
+    // transcript does not, and the cursor stays put.
+    let selected = m.selected;
+    mouse(&mut m, MouseEventKind::ScrollDown, 10, 2);
+    assert_eq!(m.scroll, 3, "the outline scrolls under the open panel");
+    assert_eq!(m.selected, selected, "the cursor does not follow the wheel");
+    let frame = draw_text(&mut m, 80, 24);
+    assert_eq!(
+        frame[8..24],
+        panel_scrolled[..],
+        "an outline wheel does not scroll the transcript"
+    );
+    assert_ne!(
+        frame[0..8],
+        outline_scrolled[..],
+        "the outline's visible rows moved"
+    );
+    mouse(&mut m, MouseEventKind::ScrollUp, 10, 2);
+    assert_eq!(m.scroll, 0, "the outline scrolls back up");
+    let frame = draw_text(&mut m, 80, 24);
+    assert_eq!(frame[8..24], panel_scrolled[..], "transcript still parked");
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
 fn mouse_drag_past_the_viewport_edge_auto_scrolls_one_row_per_event() {
     let src = format!("fn a() {{\n{}}}", "    x();\n".repeat(20));
     let (mut m, path) = temp_model("mouseedge", &src);

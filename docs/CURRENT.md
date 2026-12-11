@@ -357,6 +357,32 @@ other packages are untouched by this change. CI gate run
 his own Windows hands-on for this fix (2026-12-11),
 accepting the CI verification — finding #1 is closed.
 
+## Targeted editor fix — outline scrolls under the open AI panel (2026-12-11)
+
+First of the three editor UI items Jojo noted on 2026-12-10
+(parked in his local-model notes; he raised them on
+2026-12-11, one at a time, his Windows hands-on as the gate
+for each): while the AI panel was open it owned the mouse
+entirely, so the wheel scrolled the transcript wherever the
+pointer was and the code/outline view above the panel could
+not be scrolled at all. The wheel is now routed by pointer
+position: over the outline it scrolls the outline
+(`scroll_by`, cursor and selection untouched, as with the
+panel-closed wheel), over the panel it scrolls the
+transcript as before. No other panel mouse behaviour
+changed — clicks still reach only the panel's own hit
+targets. Pinned by
+`wheel_over_the_outline_scrolls_it_while_the_ai_panel_is_open`
+(drawn-frame assertions: a panel wheel moves the transcript
+and not the outline; an outline wheel moves the outline's
+visible rows and leaves the transcript frame byte-identical).
+Tests (Linux): gev-editor 615 passed / 0 failed (590 lib +
+7 bin + 5 + 2 + 9 + 2 integration; +1 over the Ollama
+slice's 614, the new pin); the other packages are untouched
+by this change. Remaining items, in Jojo's order: a shortcut
+to maximize the AI panel, and Ctrl+Backspace deleting the
+whole word in text inputs.
+
 ## Still outstanding
 
 - A9.4's final release acceptance (Jojo) — his Windows
