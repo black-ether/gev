@@ -376,12 +376,29 @@ targets. Pinned by
 (drawn-frame assertions: a panel wheel moves the transcript
 and not the outline; an outline wheel moves the outline's
 visible rows and leaves the transcript frame byte-identical).
-Tests (Linux): gev-editor 615 passed / 0 failed (590 lib +
-7 bin + 5 + 2 + 9 + 2 integration; +1 over the Ollama
-slice's 614, the new pin); the other packages are untouched
-by this change. Remaining items, in Jojo's order: a shortcut
-to maximize the AI panel, and Ctrl+Backspace deleting the
-whole word in text inputs.
+
+**Boundary correction (same day, Jojo's Windows hands-on):**
+the first cut computed the outline/panel boundary from the
+terminal size and the panel-height formula; on Jojo's
+terminal that boundary landed well above the drawn panel,
+so only the outline's top slice scrolled and a wheel at the
+bottom of the code view was routed to the transcript —
+which sat at its bottom, so nothing visibly moved. The
+routing now follows the panel's **drawn** top row
+(`ai.outer_rect`, recorded by the last draw — the same
+ground truth the thinking-header hit test uses), with the
+computed top kept only as the pre-first-draw fallback.
+Pinned by `…_framed` (the default theme's geometry) and
+`wheel_routing_follows_the_drawn_panel_top_not_the_computed_one`
+(the formula's inputs are corrupted after the draw; row 12
+— outline by formula, panel on screen — must scroll the
+transcript, not the outline). Tests (Linux): gev-editor 617
+passed / 0 failed (592 lib + 7 bin + 5 + 2 + 9 + 2
+integration; +3 over the Ollama slice's 614, the three new
+pins); the other packages are untouched by this change.
+Remaining items, in Jojo's order: a shortcut to maximize the
+AI panel, and Ctrl+Backspace deleting the whole word in text
+inputs.
 
 ## Still outstanding
 

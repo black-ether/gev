@@ -3196,6 +3196,101 @@ fn wheel_over_the_outline_scrolls_it_while_the_ai_panel_is_open() {
 }
 
 #[test]
+fn wheel_over_the_outline_scrolls_it_while_the_ai_panel_is_open_framed() {
+    // The same routing under the default framed theme
+    // (the geometry a real terminal runs): 24 rows at
+    // y=0 — border row 0, outline rows 1..6, panel rows
+    // 6..22, footer row 22, border row 23.
+    let mut src = String::new();
+    for i in 0..20 {
+        src.push_str(&format!("fn f{i}() {{\n    x();\n}}\n"));
+    }
+    let (mut m, path) = temp_model("panelwheelframed", &src);
+    set_viewport_framed(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    assert_eq!(m.content_height(), 5, "test geometry: framed outline height");
+    for i in 0..40 {
+        m.ai.entries.push(AiEntry::Notice(format!("note {i:02}")));
+    }
+    let _ = draw_text(&mut m, 80, 24);
+    for _ in 0..30 {
+        mouse(&mut m, MouseEventKind::ScrollDown, 10, 20);
+    }
+    let frame = draw_text(&mut m, 80, 24);
+    let panel_before = frame[6..22].to_vec();
+    assert!(
+        panel_before.iter().any(|l| l.contains("note 39")),
+        "the transcript starts at its bottom: {panel_before:?}"
+    );
+    // Wheel over the outline (row 2, inside the border):
+    // the view scrolls, the transcript does not.
+    mouse(&mut m, MouseEventKind::ScrollDown, 10, 2);
+    assert_eq!(m.scroll, 3, "the framed outline scrolls under the open panel");
+    let frame = draw_text(&mut m, 80, 24);
+    assert_eq!(
+        frame[6..22],
+        panel_before[..],
+        "an outline wheel does not scroll the transcript (framed)"
+    );
+    mouse(&mut m, MouseEventKind::ScrollUp, 10, 2);
+    assert_eq!(m.scroll, 0, "the framed outline scrolls back up");
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn wheel_routing_follows_the_drawn_panel_top_not_the_computed_one() {
+    // Regression pin for Jojo's Windows report
+    // (2026-12-11): the first routing recomputed the
+    // outline/panel boundary from the terminal size and
+    // the panel-height formula, and in his real layout
+    // that boundary landed well above the drawn panel —
+    // only the outline's top slice scrolled, and a wheel
+    // at the bottom of the code view went to the
+    // transcript, which sat at its bottom, so nothing
+    // visibly moved. The routing must follow the panel's
+    // DRAWN top (recorded at the last draw), whatever
+    // the formula would say.
+    let mut src = String::new();
+    for i in 0..20 {
+        src.push_str(&format!("fn f{i}() {{\n    x();\n}}\n"));
+    }
+    let (mut m, path) = temp_model("panelwheeldrawn", &src);
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    for i in 0..40 {
+        m.ai.entries.push(AiEntry::Notice(format!("note {i:02}")));
+    }
+    let _ = draw_text(&mut m, 80, 24);
+    // Drawn geometry (chrome-off, 24 rows): outline
+    // rows 0..8, panel rows 8..24.
+    let drawn_top = m.ai.outer_rect.expect("the panel was drawn").y;
+    assert_eq!(drawn_top, 8, "test geometry: drawn panel top");
+    for _ in 0..30 {
+        mouse(&mut m, MouseEventKind::ScrollDown, 10, 20);
+    }
+    let frame = draw_text(&mut m, 80, 24);
+    let panel_bottom = frame[8..24].to_vec();
+    // Corrupt the formula's inputs: a 10-row terminal
+    // height makes panel_rows() 5, so the computed
+    // outline would run to row 19 — row 12 would be
+    // "outline" by formula but is panel on screen.
+    m.term_size = (80, 10);
+    assert_eq!(m.panel_rows(), 5, "the formula now disagrees with the draw");
+    mouse(&mut m, MouseEventKind::ScrollUp, 10, 12);
+    assert_eq!(m.scroll, 0, "row 12 is drawn panel: the outline must not scroll");
+    // Restore and redraw: the wheel went to the
+    // transcript, which scrolled up off its bottom.
+    m.term_size = (80, 42);
+    let frame = draw_text(&mut m, 80, 24);
+    assert_ne!(
+        frame[8..24],
+        panel_bottom[..],
+        "row 12's wheel scrolled the transcript"
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+}
+
+#[test]
 fn mouse_drag_past_the_viewport_edge_auto_scrolls_one_row_per_event() {
     let src = format!("fn a() {{\n{}}}", "    x();\n".repeat(20));
     let (mut m, path) = temp_model("mouseedge", &src);

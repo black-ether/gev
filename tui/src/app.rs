@@ -1651,16 +1651,31 @@ impl Model {
         // over the panel itself scrolls the transcript, a
         // click on a thinking header toggles it, and no
         // other gesture reaches the rows behind it.
+        //
+        // The boundary is the panel's DRAWN top row
+        // (`ai.outer_rect`, recorded by the last draw —
+        // the same ground truth the thinking-header hit
+        // test uses), not a recomputation from the
+        // terminal size and the panel-height formula:
+        // on Jojo's Windows terminal the recomputed
+        // boundary landed well above the drawn panel, so
+        // only the outline's top slice scrolled and the
+        // rest was routed to the transcript (invisible
+        // when the transcript already sat at its bottom:
+        // "can't scroll down, nothing moves"). Before the
+        // first draw there is no drawn rect yet; the
+        // computed top is the fallback.
         if self.ai.open {
             match m.kind {
                 MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                     let down = matches!(m.kind, MouseEventKind::ScrollDown);
-                    let (origin_x, origin_y) = self.content_origin();
-                    let over_outline = m.row >= origin_y
-                        && m.row < origin_y + self.content_height() as u16
-                        && m.column >= origin_x
-                        && m.column < origin_x + self.content_width();
-                    if over_outline {
+                    let panel_top = match self.ai.outer_rect {
+                        Some(rect) => rect.y,
+                        None => {
+                            self.content_origin().1 + self.content_height() as u16
+                        }
+                    };
+                    if m.row < panel_top {
                         self.scroll_by(if down { 3 } else { -3 });
                     } else if down {
                         self.ai_scroll(3);
