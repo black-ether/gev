@@ -1656,15 +1656,19 @@ impl Model {
         // (`ai.outer_rect`, recorded by the last draw —
         // the same ground truth the thinking-header hit
         // test uses), not a recomputation from the
-        // terminal size and the panel-height formula:
-        // on Jojo's Windows terminal the recomputed
-        // boundary landed well above the drawn panel, so
-        // only the outline's top slice scrolled and the
-        // rest was routed to the transcript (invisible
-        // when the transcript already sat at its bottom:
-        // "can't scroll down, nothing moves"). Before the
-        // first draw there is no drawn rect yet; the
-        // computed top is the fallback.
+        // terminal size and the panel-height formula: the
+        // first cut's recomputed boundary disagreed with
+        // the drawn layout on Jojo's Windows terminal, so
+        // part of the outline was routed to the transcript
+        // (invisible when the transcript already sat at
+        // its bottom: "can't scroll down, nothing moves").
+        // Before the first draw there is no drawn rect
+        // yet; the computed top is the fallback. Verified
+        // on Jojo's machine via a temporary event log
+        // (2026-12-11): with panel_top = 20 and the
+        // outline on rows 7..19, every wheel in the
+        // outline scrolled it (0→16 and back); wheels at
+        // row 20 and below are the panel's by design.
         if self.ai.open {
             match m.kind {
                 MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
@@ -1675,46 +1679,12 @@ impl Model {
                             self.content_origin().1 + self.content_height() as u16
                         }
                     };
-                    let before = self.scroll;
-                    let routed_outline = m.row < panel_top;
-                    if routed_outline {
+                    if m.row < panel_top {
                         self.scroll_by(if down { 3 } else { -3 });
                     } else if down {
                         self.ai_scroll(3);
                     } else {
                         self.ai_scroll(-3);
-                    }
-                    // TEMPORARY diagnostic (2026-12-11, for
-                    // Jojo's Windows wheel report — revert
-                    // with the real fix): with GEV_MOUSE_DEBUG
-                    // set, each panel-open wheel event appends
-                    // one line to gev-mouse-debug.log in the
-                    // working directory, recording the numbers
-                    // the routing decided on.
-                    if std::env::var_os("GEV_MOUSE_DEBUG").is_some() {
-                        use std::io::Write as _;
-                        let line = format!(
-                            "wheel row={} col={} down={} panel_top={} outer={:?} area={:?} term={:?} panel_rows={} content_h={} -> {} scroll {}->{}\n",
-                            m.row,
-                            m.column,
-                            down,
-                            panel_top,
-                            self.ai.outer_rect,
-                            self.area,
-                            self.term_size,
-                            self.panel_rows(),
-                            self.content_height(),
-                            if routed_outline { "outline" } else { "panel" },
-                            before,
-                            self.scroll,
-                        );
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open("gev-mouse-debug.log")
-                        {
-                            let _ = f.write_all(line.as_bytes());
-                        }
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {

@@ -396,6 +396,15 @@ transcript, not the outline). Tests (Linux): gev-editor 617
 passed / 0 failed (592 lib + 7 bin + 5 + 2 + 9 + 2
 integration; +3 over the Ollama slice's 614, the three new
 pins); the other packages are untouched by this change.
+**Verified on Jojo's Windows machine the same day** via a
+temporary `GEV_MOUSE_DEBUG` event log (added and removed
+the same day): with the panel drawn at rows 20..33 and the
+outline on rows 7..19, every wheel event inside the outline
+routed to it and scrolled (0→16 and back, clamped at the
+end); every event at row 20 or below routed to the panel,
+as designed — which reads as "nothing moves" while the
+transcript is empty, the source of the remaining
+"no difference" impression.
 Remaining items, in Jojo's order: a shortcut to maximize the
 AI panel, and Ctrl+Backspace deleting the whole word in text
 inputs.
