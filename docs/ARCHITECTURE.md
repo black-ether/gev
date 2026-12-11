@@ -50,12 +50,19 @@ gev-editor (tui/) ──► rrg (lib)
 Hard rules of the graph:
 
 - **`gev` (the CLI) never links `rrg`, the editor, tree-sitter,
-  ratatui or syntect.** Its entire dependency surface is the manifest
-  in `cli/Cargo.toml`: `gev-ai`, `crossterm` (raw mode for masked key
-  entry and the `gev model` picker — no widget library), `serde_json`,
-  and on Windows `windows-sys` (ToolHelp parent-process snapshot;
-  Win32 clipboard). When the CLI needs an outline it runs the `rrg`
-  **binary** as a subprocess (§8); when it needs the editor it
+  the `ratatui` facade, `ratatui-widgets` or syntect.** Its entire
+  dependency surface is the manifest in `cli/Cargo.toml`: `gev-ai`,
+  `crossterm` (raw mode for masked key entry and the `gev model`
+  picker), `serde_json`, and on Windows `windows-sys` (ToolHelp
+  parent-process snapshot; Win32 clipboard). Since Jojo's
+  2026-12-11 session-wall decision (route 4), `ratatui-core` and
+  `ratatui-crossterm` — the split crates the facade itself is
+  built from — are additionally approved for a future wall mode,
+  so a widget written once against ratatui-core can render in both
+  binaries; they join the manifest when that mode lands, and the
+  facade and its stock-widget crate remain forbidden. When the
+  CLI needs an outline it runs the `rrg` **binary** as a
+  subprocess (§8); when it needs the editor it
   delegates to the `gev-editor` **binary** (§9). Both are process
   boundaries, never links.
 - **`gev-ai` depends on nothing in this repo.** It must stay
@@ -70,9 +77,12 @@ Hard rules of the graph:
 - **CI enforces the boundary on the resolved closure**, not just the
   manifest: `.github/workflows/test.yml` runs `cargo tree` for
   `gev-ai` and `gev-cli` and fails the build if `rrg`, `gev`,
-  `ratatui`, `syntect`, any `tree-sitter*` crate (and, for `gev-ai`
-  only, `crossterm`) appears in the transitive closure. `crossterm`
-  is the single named exception for `gev-cli`.
+  `syntect`, or any `tree-sitter*` crate appears in the transitive
+  closure — and likewise for any `ratatui`-family crate, with two
+  named exceptions for `gev-cli` only: `ratatui-core` and
+  `ratatui-crossterm` (Jojo, 2026-12-11, session-wall route 4).
+  For `gev-ai`, `crossterm` and every ratatui-family crate remain
+  forbidden without exception.
 
 ### Shared target directory
 

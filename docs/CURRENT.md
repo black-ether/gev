@@ -409,6 +409,33 @@ Remaining items, in Jojo's order: a shortcut to maximize the
 AI panel, and Ctrl+Backspace deleting the whole word in text
 inputs.
 
+## Dependency boundary amended — ratatui split crates allowed in gev-cli (2026-12-11)
+
+Jojo's decision, from the session-wall design discussion
+(VISION.md §2; the wall is a much-later mode, nothing is
+implemented): gev-cli may depend on **`ratatui-core` and
+`ratatui-crossterm`** — the split crates the ratatui facade
+itself is built from — while the **facade and
+`ratatui-widgets` remain banned**, as does every other
+`ratatui-*` crate. Rationale on record in
+`docs/ENGINEERING.md` ("gev (the CLI) stays lightweight"):
+the boundary's stated reason was always weight and release
+independence, and a scratch investigation measured the
+allowance at +27 crates and +89,288 bytes (+0.83%) on the
+Linux release binary, with the facade's re-exports making a
+ratatui-core widget render through the editor's full ratatui
+unchanged — so one future wall widget can serve both
+binaries. Amended in this commit: `docs/ENGINEERING.md`,
+`docs/ARCHITECTURE.md`, `AGENTS.md`, the `cli/Cargo.toml`
+manifest comment, and the CI boundary step in
+`.github/workflows/test.yml` (the gev-ai step is unchanged —
+gev-ai still forbids every ratatui-family crate and
+crossterm). The new grep logic was verified locally against
+the real tree (passes) and fabricated trees (facade,
+widgets and termina fail; core and crossterm pass). The
+crates themselves join `cli/Cargo.toml` when the wall mode
+lands — no unused dependencies are linked today.
+
 ## Still outstanding
 
 - A9.4's final release acceptance (Jojo) — his Windows

@@ -53,10 +53,15 @@ records invariants that were each bought with a real failure.
 ## Dependency boundaries (enforced by CI)
 
 - `gev-ai`'s resolved closure must never contain `rrg`, the editor
-  package, ratatui, syntect, crossterm, or any tree-sitter crate.
+  package, any `ratatui`-family crate (facade, core, widgets,
+  backends), syntect, crossterm, or any tree-sitter crate.
 - `gev-cli`'s resolved closure must never contain `rrg`, the editor
-  package, ratatui, syntect, or any tree-sitter crate. Crossterm is
-  the single named exception (masked key entry).
+  package, the `ratatui` facade, `ratatui-widgets`, syntect, or any
+  tree-sitter crate. The named exceptions are crossterm (masked key
+  entry) and, since Jojo's 2026-12-11 session-wall decision,
+  `ratatui-core` and `ratatui-crossterm` — the split crates, so a
+  future wall widget written against ratatui-core can render in
+  both binaries; the facade and its stock-widget crate stay banned.
 - `gev` reaches structural extraction only by running the `rrg`
   binary as a subprocess on a snapshot file — never by linking it.
 - Process delegation is **argv-only, never through a shell**, and

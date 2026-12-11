@@ -14,9 +14,12 @@ path = "src/main.rs"
 # The entire dependency surface of the lightweight
 # executable (A8 plan R1/R2): the shared engine
 # library, and nothing else. No editor, no rrg
-# library, no tree-sitter, no ratatui/crossterm/
-# syntect — the boundary is the manifest, checked
-# in CI over the resolved closure.
+# library, no tree-sitter, no ratatui facade or
+# ratatui-widgets, no syntect — the boundary is the
+# manifest, checked in CI over the resolved closure.
+# ratatui-core and ratatui-crossterm are approved
+# (Jojo, 2026-12-11 — session-wall route 4) and join
+# this manifest when the wall mode lands.
 gev-ai = { path = "../ai" }
 # Terminal raw mode (A8b, plan B3 — the
 # dependency decision deferred from A8a.1 and

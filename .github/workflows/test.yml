@@ -18,11 +18,16 @@
 # AI crate and the lightweight executable must never depend on
 # rrg, gev (the editor package), ratatui, syntect or any
 # tree-sitter crate, directly or transitively. gev-ai's set
-# also forbids crossterm; gev-cli's does NOT, since A8b:
-# crossterm (=0.29.0, the editor's pin) is gev-cli's one
-# approved terminal dependency, for masked key entry only
-# (plan B3) — it is the allowlist's single named exception,
-# and every other forbidden name still fails the step.
+# also forbids crossterm and every ratatui-family crate;
+# gev-cli's does NOT, since A8b: crossterm (=0.29.0, the
+# editor's pin) is an approved terminal dependency, for
+# masked key entry (plan B3). Since 2026-12-11 (Jojo's
+# session-wall decision, route 4) gev-cli additionally
+# allows ratatui-core and ratatui-crossterm — the split
+# crates the ratatui facade itself is built from — while
+# the facade, ratatui-widgets and every other ratatui-*
+# crate still fail the step. See docs/ENGINEERING.md,
+# "gev (the CLI) stays lightweight".
 #
 # The lifecycle job is the A8j.4c integrated extension gate: it
 # builds the release binaries on each platform, records their
@@ -79,8 +84,18 @@ jobs:
         run: |
           set -euo pipefail
           tree="$(cargo tree -p gev-cli --prefix none --edges normal --manifest-path cli/Cargo.toml)"
-          if grep -E '^(rrg|gev|ratatui|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
+          if grep -E '^(rrg|gev|syntect) |^tree-sitter($|-| )' <<< "$tree"; then
             echo "forbidden crate in gev-cli's resolved dependency closure" >&2
+            exit 1
+          fi
+          # The ratatui family: the facade and every sibling
+          # crate are forbidden EXCEPT ratatui-core and
+          # ratatui-crossterm, the approved split crates
+          # (Jojo, 2026-12-11 — session-wall route 4; see
+          # docs/ENGINEERING.md). Any other tree line
+          # starting with `ratatui` fails the step.
+          if grep -E '^ratatui' <<< "$tree" | grep -vE '^ratatui-(core|crossterm) '; then
+            echo "forbidden ratatui-family crate in gev-cli's resolved dependency closure (only ratatui-core and ratatui-crossterm are allowed)" >&2
             exit 1
           fi
 

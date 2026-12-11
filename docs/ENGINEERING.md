@@ -564,12 +564,23 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 
 - **Invariant:** The `gev` executable depends on gev-ai only. Its
   resolved dependency closure — and gev-ai's — must never contain
-  rrg, the editor package, tree-sitter, ratatui, or syntect (gev-ai
-  also forbids crossterm; gev-cli's one approved exception is
-  crossterm itself, for masked key entry). gev links no part of rrg;
-  structure comes from the rrg *subprocess* (above).
+  rrg, the editor package, tree-sitter, the `ratatui` facade,
+  `ratatui-widgets`, or syntect (gev-ai also forbids crossterm and
+  every ratatui-family crate, without exception). gev-cli's approved
+  exceptions are crossterm itself, for masked key entry, and — since
+  Jojo's 2026-12-11 session-wall decision (route 4) —
+  `ratatui-core` and `ratatui-crossterm`, the split crates the
+  facade itself is built from, so a wall widget written once
+  against ratatui-core can render in both binaries. gev links no
+  part of rrg; structure comes from the rrg *subprocess* (above).
 - **Why** · The core runs on its own. Keeping the editor stack in the
   extension keeps the CLI binary small and the two releases independent.
+  The ratatui-core allowance was measured before it was granted
+  (scratch probe, 2026-12-11, A8A1 method): linking both split
+  crates added 27 crates to the closure and 89,288 bytes (+0.83%)
+  to the Linux release binary — little against this invariant's
+  reason — and the facade's re-exports make the editor's and the
+  CLI's widget types identical, not copies.
 - **Enforced by:** the CI boundary steps in
   `.github/workflows/test.yml`: `cargo tree` for `gev-ai` and for
   `gev-cli` is grepped against the forbidden set, and a `cargo tree`
