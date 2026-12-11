@@ -10,8 +10,9 @@ at the final release acceptance gate (see the A9.4 section
 below). A post-A9.4 Ollama profile slice (Jojo, 2026-12-11)
 is implemented and pushed, awaiting his review — he has tied
 A9.4's acceptance to it (see the Ollama section below). The
-launcher-shim shell-detection fix (A9.4 finding #1) is also
-implemented and pushed, awaiting his Windows confirmation.
+launcher-shim shell-detection fix (A9.4 finding #1) is
+implemented, pushed and closed — CI gate green 12/12, and
+Jojo waived his Windows hands-on for it.
 **Nothing has been published and no release
 created.** A9.3 (crates.io preparation) is complete and its
 gate is green; its family publication decisions remain
@@ -351,9 +352,10 @@ parent chain from the same single snapshot (Windows) or
 `a_cmd_parent_steps_once_to_the_shell_that_launched_it`
 over the chain shapes, launcher case included. Tests
 (Linux): gev-cli 221 passed / 0 failed (2 ignored) — the
-other packages are untouched by this change. The Windows
-behaviour is the CI gate's to confirm, as with the Ollama
-slice.
+other packages are untouched by this change. CI gate run
+48697616761 green 12/12 (all four platforms). Jojo waived
+his own Windows hands-on for this fix (2026-12-11),
+accepting the CI verification — finding #1 is closed.
 
 ## Still outstanding
 
