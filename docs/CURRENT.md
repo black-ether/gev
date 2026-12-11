@@ -325,7 +325,10 @@ the stub answers with no Authorization header sent, and
 `model add` with the default URL never asks a key. The local
 Windows-target check could not run on this VM (no Windows
 SDK headers for ring's C build); the four-platform CI gate
-is the Windows authority for this slice, as before.
+(run 48613720334) is the Windows authority for this slice, as
+before — it finished 12/12 green after its macOS-ARM
+lifecycle leg, runner-cancelled in the first attempt, passed
+on re-run.
 
 ## Still outstanding
 
