@@ -1007,21 +1007,26 @@ pub fn session_start_record(
 }
 
 /// The logger bootstrap both hosts run, in one place:
-/// create the logger under `base`, hand it every
-/// secret to scrub (hosts resolve them; the values
-/// are kept only in memory, only for scrubbing), and
-/// record `session_start`. `None` when the logger
-/// cannot be created — logging then stays off, as
-/// before. Hosts keep their own directory resolution
-/// and their own wording for that failure.
+/// create the logger under `base`, then — only once
+/// creation has succeeded — invoke `produce` to
+/// resolve the secrets to scrub and the
+/// `session_start` record, register the secrets, and
+/// record the start. `None` when the logger cannot
+/// be created — logging then stays off, as before,
+/// and `produce` is never invoked: credential
+/// resolution (which can read the credential store,
+/// and on the keyring backend prompt) must not happen
+/// for a logger that will never exist (E1). Hosts
+/// keep their own directory resolution and their own
+/// wording for that failure.
 pub fn bootstrap_logger(
     base: &Path,
-    secrets: &[Option<&str>],
-    session_start: serde_json::Value,
+    produce: impl FnOnce() -> (Vec<Option<String>>, serde_json::Value),
 ) -> Option<Arc<AiLogger>> {
     let logger = AiLogger::create(base)?;
-    for secret in secrets {
-        logger.add_secret(*secret);
+    let (secrets, session_start) = produce();
+    for secret in &secrets {
+        logger.add_secret(secret.as_deref());
     }
     logger.session_start(session_start);
     Some(logger)
@@ -1093,15 +1098,17 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        let record = session_start_record(
-            &crate::client::AiConfig::default(),
-            "9.9",
-            true,
-            "label",
-            serde_json::json!({"note": "the key is sk-test-secret"}),
-        );
-        let logger = bootstrap_logger(&base, &[Some("sk-test-secret"), None], record)
-            .expect("logger is created under a writable temp dir");
+        let logger = bootstrap_logger(&base, || {
+            let record = session_start_record(
+                &crate::client::AiConfig::default(),
+                "9.9",
+                true,
+                "label",
+                serde_json::json!({"note": "the key is sk-test-secret"}),
+            );
+            (vec![Some("sk-test-secret".to_string()), None], record)
+        })
+        .expect("logger is created under a writable temp dir");
         let events = std::fs::read_to_string(logger.session_dir().join("events.jsonl"))
             .expect("events.jsonl exists after session_start");
         assert!(events.contains("\"session_start\""), "got: {events}");
@@ -1109,6 +1116,29 @@ mod tests {
         assert!(events.contains("[redacted]"), "redaction marked: {events}");
         drop(logger);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bootstrap_logger_never_invokes_produce_when_creation_fails() {
+        // An uncreatable base: a regular file standing
+        // where a parent directory would have to be.
+        let file = std::env::temp_dir().join(format!(
+            "gev-bootstrap-blocker-{}",
+            std::process::id()
+        ));
+        std::fs::write(&file, b"not a directory").expect("blocker file written");
+        let base = file.join("logs");
+        let invoked = std::cell::Cell::new(false);
+        let logger = bootstrap_logger(&base, || {
+            invoked.set(true);
+            (Vec::new(), serde_json::json!({}))
+        });
+        assert!(logger.is_none(), "creation under a file must fail");
+        assert!(
+            !invoked.get(),
+            "produce must not run when creation fails (E1: no credential resolution)"
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

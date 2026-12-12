@@ -1835,36 +1835,40 @@ impl Model {
         let Some(dir) = ailog::resolve_log_dir(self.ai.log_dir_cfg.as_deref()) else {
             return;
         };
-        let cfg = self.ai.session.config().cloned().unwrap_or_default();
-        // The keys, handed over only so the logger can
-        // scrub them out of anything it records.
-        let mut secrets: Vec<Option<String>> = self
-            .ai
-            .providers
-            .iter()
-            .map(|p| self.ai_provider_key_for(p))
-            .collect();
-        secrets.push(self.ai_key_for(&cfg));
         // The bootstrap itself — create, scrub-secret
         // registration, the session_start record — is
         // the shared gev-ai helper (PG1); this host
         // keeps its directory resolution, its key
         // resolution, and its own extra record fields.
-        let record = ailog::session_start_record(
-            &cfg,
-            env!("CARGO_PKG_VERSION"),
-            self.ai_key_for(&cfg).is_some(),
-            &dir.display().to_string(),
-            serde_json::json!({
-                "file": {
-                    "path": self.path,
-                    "language": self.outline.lang,
-                },
-            }),
-        );
-        let secret_refs: Vec<Option<&str>> =
-            secrets.iter().map(|s| s.as_deref()).collect();
-        let Some(logger) = ailog::bootstrap_logger(&dir, &secret_refs, record) else {
+        // All key resolution lives inside the closure:
+        // it runs only after the logger has been
+        // created, so an uncreatable log directory
+        // causes no credential access at all (E1).
+        let Some(logger) = ailog::bootstrap_logger(&dir, || {
+            let cfg = self.ai.session.config().cloned().unwrap_or_default();
+            // The keys, handed over only so the logger
+            // can scrub them out of anything it records.
+            let mut secrets: Vec<Option<String>> = self
+                .ai
+                .providers
+                .iter()
+                .map(|p| self.ai_provider_key_for(p))
+                .collect();
+            secrets.push(self.ai_key_for(&cfg));
+            let record = ailog::session_start_record(
+                &cfg,
+                env!("CARGO_PKG_VERSION"),
+                self.ai_key_for(&cfg).is_some(),
+                &dir.display().to_string(),
+                serde_json::json!({
+                    "file": {
+                        "path": self.path,
+                        "language": self.outline.lang,
+                    },
+                }),
+            );
+            (secrets, record)
+        }) else {
             return;
         };
         self.ai.session.attach_logger(logger);

@@ -5265,21 +5265,30 @@ fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> Option<Stri
         ),
         LogSetting::Directory { path, label } => (path, label),
     };
-    let cfg = session.config().expect("the driver installs a config");
-    let key = gev_ai::client::resolve_key_live(cfg, session.credential_store().map(|store| &**store))
-        .into_key();
     // The bootstrap itself — create, scrub-secret
     // registration, the session_start record — is the
     // shared gev-ai helper (PG1); this host keeps only
     // its LogSetting resolution and its failure wording.
-    let record = gev_ai::ailog::session_start_record(
-        cfg,
-        VERSION,
-        key.is_some(),
-        label,
-        serde_json::json!({"host": "gev-cli"}),
-    );
-    let Some(logger) = gev_ai::ailog::bootstrap_logger(dir, &[key.as_deref()], record) else {
+    // The key resolution lives inside the closure: it
+    // runs only after the logger has been created, so
+    // an uncreatable log directory causes no credential
+    // access at all (E1).
+    let Some(logger) = gev_ai::ailog::bootstrap_logger(dir, || {
+        let cfg = session.config().expect("the driver installs a config");
+        let key = gev_ai::client::resolve_key_live(
+            cfg,
+            session.credential_store().map(|store| &**store),
+        )
+        .into_key();
+        let record = gev_ai::ailog::session_start_record(
+            cfg,
+            VERSION,
+            key.is_some(),
+            label,
+            serde_json::json!({"host": "gev-cli"}),
+        );
+        (vec![key], record)
+    }) else {
         return Some(format!("gev: --log: the log directory {label} could not be created — asking without logging"));
     };
     session.attach_logger(logger);
@@ -5328,6 +5337,123 @@ mod tests {
     fn tokens(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
     }
+
+    /// A credential store that counts its reads and
+    /// hands out one fixed secret (E1 regression seam).
+    /// The counter is shared with the test through an
+    /// `Arc`, since the session holds the store behind
+    /// the trait object.
+    struct CountingStore {
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingStore {
+        fn counted(&self) {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl gev_ai::client::CredentialStore for CountingStore {
+        fn resolve_credential(
+            &self,
+            _credential: &str,
+        ) -> Result<String, gev_ai::client::StoreError> {
+            self.counted();
+            Ok("sk-cli-test-secret".to_string())
+        }
+
+        fn get_credential(
+            &self,
+            _credential: &str,
+        ) -> Result<gev_ai::client::CredentialEnvelope, gev_ai::client::CredentialError> {
+            self.counted();
+            gev_ai::client::CredentialEnvelope::new(
+                "https://example.test",
+                "sk-cli-test-secret",
+            )
+        }
+    }
+
+    fn stored_session(store: Store) -> Session {
+        let mut session = Session::new();
+        let mut cfg = AiConfig {
+            provider_name: "stored-prov".to_string(),
+            base_url: "https://example.test/v1".to_string(),
+            auth: gev_ai::client::AuthMethod::Stored,
+            credential: "cred-1".to_string(),
+            system_prompt_extra: "the key is sk-cli-test-secret".to_string(),
+            ..Default::default()
+        };
+        cfg.model = "m1".to_string();
+        session.set_config(cfg);
+        session.attach_store(store);
+        session
+    }
+
+    #[test]
+    fn logger_creation_failure_resolves_no_credentials() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store: Store = std::sync::Arc::new(CountingStore {
+            reads: reads.clone(),
+        });
+        let mut session = stored_session(store);
+        // Uncreatable: a regular file as the log path's parent.
+        let blocker = std::env::temp_dir().join(format!(
+            "gev-cli-log-blocker-{}",
+            std::process::id()
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let logging = LogSetting::Directory {
+            path: blocker.join("logs"),
+            label: "blocked".to_string(),
+        };
+        let note = attach_cli_logger(&mut session, &logging);
+        assert!(
+            note.as_deref().is_some_and(|n| n.contains("could not be created")),
+            "{note:?}"
+        );
+        assert!(session.logger().is_none());
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "creation failure must not resolve credentials (E1)"
+        );
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn logger_creation_success_resolves_once_and_redacts() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store: Store = std::sync::Arc::new(CountingStore {
+            reads: reads.clone(),
+        });
+        let mut session = stored_session(store);
+        let base = std::env::temp_dir().join(format!(
+            "gev-cli-log-ok-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let logging = LogSetting::Directory {
+            path: base.clone(),
+            label: base.display().to_string(),
+        };
+        let note = attach_cli_logger(&mut session, &logging);
+        assert_eq!(note, None);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one resolution for the logger"
+        );
+        let logger = session.logger().expect("logger attached");
+        let events = std::fs::read_to_string(logger.session_dir().join("events.jsonl"))
+            .expect("events.jsonl written");
+        assert!(events.contains("\"session_start\""), "got: {events}");
+        assert!(!events.contains("sk-cli-test-secret"), "secret leaked: {events}");
+        assert!(events.contains("[redacted]"), "redaction marked: {events}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+
 
     #[test]
     fn a_bare_word_is_a_question() {

@@ -14517,3 +14517,112 @@ fn a8i_span_no_warning_for_a_single_line_overlap() {
     );
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
+
+/// A credential store that counts its reads and
+/// hands out one fixed secret (E1 regression seam for
+/// the panel's logger bootstrap). The counter is
+/// shared with the test through an `Arc`, since the
+/// session holds the store behind the trait object.
+struct E1CountingStore {
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ai::CredentialStore for E1CountingStore {
+    fn resolve_credential(&self, _credential: &str) -> Result<String, ai::StoreError> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("sk-editor-test-secret".to_string())
+    }
+
+    fn get_credential(
+        &self,
+        _credential: &str,
+    ) -> Result<ai::CredentialEnvelope, ai::CredentialError> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ai::CredentialEnvelope::new("https://example.test", "sk-editor-test-secret")
+    }
+}
+
+/// A temp HOME whose ai.toml names one stored
+/// provider (origin https://example.test, matching
+/// E1CountingStore's envelope), for the E1 logger
+/// tests. Returns the home dir; the caller holds
+/// HOME_LOCK and restores the env.
+fn e1_log_home() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gev-e1log-{}-{}",
+        std::process::id(),
+        ailog::new_session_id()
+    ));
+    let cfg_dir = dir.join(".config").join("gev");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("ai.toml"),
+        "base_url = \"https://example.test/v1\"\nmodel = \"stub/model\"\nauth = \"stored\"\ncredential = \"cred-1\"\nsystem_prompt_extra = \"the key is sk-editor-test-secret\"\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn e1_open_panel_reads(
+    log_dir: Option<&std::path::Path>,
+) -> (usize, Option<std::path::PathBuf>) {
+    let mut m = two_root_model();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store: Arc<dyn ai::CredentialStore> = Arc::new(E1CountingStore {
+        reads: reads.clone(),
+    });
+    m.ai.session.attach_store(store);
+    let _log_env = match log_dir {
+        Some(dir) => EnvRestore::set("GEV_AI_LOG_DIR", dir.as_os_str()),
+        None => EnvRestore::set("GEV_AI_LOG_DIR", std::ffi::OsStr::new("")),
+    };
+    press(&mut m, KeyCode::Char('a'));
+    let session_dir = m.ai.session.logger().map(|l| l.session_dir().to_path_buf());
+    (reads.load(std::sync::atomic::Ordering::SeqCst), session_dir)
+}
+
+#[test]
+fn e1_log_ensure_failure_adds_no_credential_resolutions() {
+    // The panel open itself resolves the selected
+    // provider's key for its own purposes (config and
+    // state reconciliation) in every revision — the
+    // E1 pin is comparative: with an uncreatable log
+    // directory, ai_log_ensure must add ZERO
+    // resolutions over that baseline, and with a
+    // creatable one it must add some (its own), with
+    // the secret registered before session_start.
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let home = e1_log_home();
+    let _home_env = EnvRestore::set("HOME", home.as_os_str());
+
+    let (baseline, no_logger) = e1_open_panel_reads(None);
+    assert!(no_logger.is_none(), "no log config, no logger");
+
+    let blocker = home.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let (failure, no_logger) = e1_open_panel_reads(Some(&blocker.join("logs")));
+    assert!(no_logger.is_none(), "uncreatable dir, no logger");
+    assert_eq!(
+        failure, baseline,
+        "creation failure adds no credential resolutions (E1)"
+    );
+
+    let log_dir = home.join("logs");
+    let (success, session_dir) = e1_open_panel_reads(Some(&log_dir));
+    let session_dir = session_dir.expect("logger attaches on success");
+    assert!(
+        success > baseline,
+        "the bootstrap resolves after creation ({success} > {baseline})"
+    );
+    let events = std::fs::read_to_string(session_dir.join("events.jsonl"))
+        .expect("events.jsonl written");
+    assert!(events.contains("\"session_start\""), "got: {events}");
+    assert!(
+        !events.contains("sk-editor-test-secret"),
+        "secret leaked: {events}"
+    );
+    assert!(events.contains("[redacted]"), "redaction marked: {events}");
+    let _ = std::fs::remove_dir_all(&home);
+}
