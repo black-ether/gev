@@ -1,0 +1,1 @@
+- 2026-12-12: Task opened at df78400 (Flowork Update). Tree clean, no active task folders; the archived cli-daemon task is related evidence, not reopened. A prior same-day shared-runtime evidence pass (at 2ade1d9) is treated as background only; anything relied on is re-checked against this tree.
