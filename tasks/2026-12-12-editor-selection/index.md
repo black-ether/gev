@@ -4,7 +4,7 @@ status: awaiting-evaluation
 base: c349d5a
 revision: 1
 requests: [R1, R2]
-evaluation: pending
+evaluation: accept
 related: [editor-scroll]
 ---
 
