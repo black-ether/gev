@@ -128,7 +128,9 @@
 //! 0 success, 1 runtime failure (refusals, network),
 //! 2 usage error, 130 interrupted.
 
+mod daemon;
 mod extensions;
+mod session_driver;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod update;
 
@@ -136,11 +138,13 @@ use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(any(windows, test))]
+use std::time::Duration;
 
-use gev_ai::client::{AiConfig, AiProviders, ChatMessage, ModelInfo};
+use gev_ai::client::{AiConfig, AiProviders, ModelInfo};
 use gev_ai::retrieval::HostDocument;
-use gev_ai::session::{AnswerDisposition, Outcome, Refusal, SendOutcome, Session};
+use gev_ai::session::{Refusal, Session};
+use session_driver::LogSetting;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -156,12 +160,12 @@ USAGE:
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
+    gev --serve-ai               serve keyless asks from gev --backend daemon \"…\"
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
     gev model                  provider and model settings
     gev ext                    extensions (see gev ext --help)
-    gev --help                 this help
-    gev --version              print the version
+    gev --help | gev --version  show help or version
     gev --update | --rollback  install a verified release or restore the previous version
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
@@ -219,6 +223,13 @@ fn run_invocation(
         Some("--version") if args.len() == 1 => {
             println!("gev {VERSION}");
             return 0;
+        }
+        Some("--serve-ai") => {
+            if args.len() != 1 {
+                eprintln!("Usage: gev --serve-ai");
+                return 2;
+            }
+            return daemon::serve().map_or_else(daemon::report_error, |()| 0);
         }
         Some(action @ ("--update" | "--rollback")) => {
             if args.len() != 1 {
@@ -1469,7 +1480,26 @@ fn ai_route(
     args: &[String],
     read_stdin: impl FnOnce() -> Result<Option<String>, i32>,
 ) -> i32 {
+    let (backend, args) = match args {
+        [flag, value, rest @ ..] if flag == "--backend" => match value.as_str() {
+            "embedded" => (daemon::Backend::Embedded, rest),
+            "daemon" => (daemon::Backend::Daemon, rest),
+            _ => {
+                eprintln!("gev: --backend expects embedded or daemon");
+                return 2;
+            }
+        },
+        [flag] if flag == "--backend" => {
+            eprintln!("gev: --backend expects embedded or daemon");
+            return 2;
+        }
+        _ => (daemon::Backend::Embedded, args),
+    };
     if let Some(command) = parse_command_args(args) {
+        if backend == daemon::Backend::Daemon {
+            eprintln!("gev: --backend daemon does not apply to `gev -c`");
+            return 2;
+        }
         return match command {
             Ok(parsed) => match read_stdin() {
                 Ok(piped) => command_route(parsed, piped.as_deref()),
@@ -1527,6 +1557,7 @@ fn ai_route(
             model: parsed.model,
         },
         log: parsed.log,
+        backend,
     })
 }
 
@@ -3513,17 +3544,19 @@ impl HostDocument for SnapshotDoc {
     /// served from the snapshot's lines, never from
     /// a subprocess re-read (contract C5).
     fn find_match_lines(&self, term: &str) -> Vec<usize> {
-        if term.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (i, line) in self.lines.iter().enumerate() {
-            for _ in 0..line.matches(term).count() {
-                out.push(i);
-            }
-        }
-        out
+        find_snapshot_lines(&self.lines, term)
     }
+}
+
+fn find_snapshot_lines(lines: &[String], term: &str) -> Vec<usize> {
+    if term.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        out.extend(std::iter::repeat_n(index, line.matches(term).count()));
+    }
+    out
 }
 
 /// One section of rrg's JSON outline, as gev reads
@@ -4688,7 +4721,7 @@ fn manual_model(prompt: &mut dyn Prompt, cfg: &AiConfig) -> Option<String> {
 /// at binary level), and they ride the existing
 /// resolution, so the block semantics are the
 /// engine's, not a parallel path.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Selection {
     provider: Option<String>,
     model: Option<String>,
@@ -4759,7 +4792,21 @@ fn prepare(
     state_path: Option<&Path>,
     sel: &Selection,
 ) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
+    prepare_for_backend(prompt, ai_path, state_path, sel, daemon::Backend::Embedded)
+}
+
+fn prepare_for_backend(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    sel: &Selection,
+    backend: daemon::Backend,
+) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
     if !ai_path.exists() {
+        if backend == daemon::Backend::Daemon {
+            eprintln!("gev: the daemon needs an existing keyless provider configuration");
+            return Err(1);
+        }
         if !prompt.interactive() {
             eprintln!(
                 "gev: no provider is configured yet (no ai.toml at {}). \
@@ -4809,6 +4856,10 @@ fn prepare(
              sent. Repair the provider or select another in gev-editor.",
             block.provider_name, block.reason
         );
+        return Err(1);
+    }
+    if backend == daemon::Backend::Daemon && cfg.auth != gev_ai::client::AuthMethod::None {
+        eprintln!("gev: {}", daemon::KEYLESS_ONLY);
         return Err(1);
     }
 
@@ -4901,13 +4952,9 @@ fn prepare(
     }
 
     if cfg.model.trim().is_empty() {
-        if sel.active() {
-            // An invocation-local selection is
-            // one-off by definition: the model-pick
-            // dialogue would REMEMBER its pick in
-            // state, which an override ask must
-            // never do. A model-less override
-            // target refuses by name instead.
+        if sel.active() || backend == daemon::Backend::Daemon {
+            // An invocation override cannot save a model pick. Daemon asks
+            // require a configured model so admission precedes provider I/O.
             eprintln!("gev: {}", refusal_text(Refusal::NoModel));
             return Err(1);
         }
@@ -5055,6 +5102,7 @@ struct AskSpec {
     file: Option<String>,
     selection: Selection,
     log: bool,
+    backend: daemon::Backend,
 }
 
 fn ask(spec: &AskSpec) -> i32 {
@@ -5080,22 +5128,35 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
         Ok(turn) => turn,
         Err(code) => return code,
     };
-    let (cfg, store, log_dir_cfg) =
-        match prepare(prompt, &ai_path, state_path.as_deref(), &spec.selection) {
-            Ok(triple) => triple,
-            Err(code) => return code,
-        };
-
-    match dispatch_after_prepare(
-        &turn,
-        &cfg,
-        store,
-        log_dir_cfg.as_deref(),
-        spec.log,
+    let (cfg, store, log_dir_cfg) = match prepare_for_backend(
+        prompt,
         &ai_path,
         state_path.as_deref(),
         &spec.selection,
+        spec.backend,
     ) {
+        Ok(triple) => triple,
+        Err(code) => return code,
+    };
+
+    let result = if spec.backend == daemon::Backend::Daemon {
+        verify_fresh_before_dispatch(&ai_path, state_path.as_deref(), &cfg, &spec.selection)
+            .and_then(|()| {
+                daemon::ask(&turn, &cfg, &spec.selection, &ai_path, spec.log, log_dir_cfg.as_deref())
+            })
+    } else {
+        dispatch_after_prepare(
+            &turn,
+            &cfg,
+            store,
+            log_dir_cfg.as_deref(),
+            spec.log,
+            &ai_path,
+            state_path.as_deref(),
+            &spec.selection,
+        )
+    };
+    match result {
         Ok(answer) => {
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
@@ -5195,43 +5256,21 @@ impl Turn {
 /// editor's core — is what reaches the wire.
 const CLI_SYSTEM_PROMPT: &str = "";
 
-/// Attach the research logger for a `--log` ask,
-/// exactly as the editor does (its `ai_log_ensure`
-/// shape): the directory resolves through
-/// `ailog::resolve_log_dir` (the `GEV_AI_LOG_DIR`
-/// env var beats `ai.toml`'s `log_dir`), the logger
-/// is created by gev-ai's `AiLogger`, the resolved
-/// key is handed over for scrubbing, `session_start`
-/// is recorded, and the logger is attached. With no
-/// directory configured, logging simply stays off —
-/// the editor's behaviour — with a note saying so,
-/// since the user asked for it by name. Without
-/// `--log` this is never called: no logger exists,
-/// and no log file is ever created.
-fn attach_cli_logger(
-    session: &mut Session,
-    cfg: &AiConfig,
-    store: Option<&Store>,
-    log_dir_cfg: Option<&str>,
-) {
-    let Some(dir) = gev_ai::ailog::resolve_log_dir(log_dir_cfg) else {
-        eprintln!(
-            "gev: --log: no log directory is configured (set log_dir in \
-             ai.toml or GEV_AI_LOG_DIR) — asking without logging"
-        );
-        return;
+/// Attach the existing research logger in the process executing the turn.
+fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> Option<String> {
+    let (dir, label) = match logging {
+        LogSetting::Off => return None,
+        LogSetting::MissingDirectory => return Some(
+            "gev: --log: no log directory is configured (set log_dir in ai.toml or GEV_AI_LOG_DIR) — asking without logging".into()
+        ),
+        LogSetting::Directory { path, label } => (path, label),
     };
-    let Some(logger) = gev_ai::ailog::AiLogger::create(&dir) else {
-        eprintln!(
-            "gev: --log: the log directory {} could not be created — \
-             asking without logging",
-            dir.display()
-        );
-        return;
+    let Some(logger) = gev_ai::ailog::AiLogger::create(dir) else {
+        return Some(format!("gev: --log: the log directory {label} could not be created — asking without logging"));
     };
-    // The key, handed over only so the logger can
-    // scrub it out of anything it records.
-    let key = gev_ai::client::resolve_key_live(cfg, store_ref(store)).into_key();
+    let cfg = session.config().expect("the driver installs a config");
+    let key = gev_ai::client::resolve_key_live(cfg, session.credential_store().map(|store| &**store))
+        .into_key();
     logger.add_secret(key.as_deref());
     // The request asks as the builder will actually
     // send them. No top-level `usage` ask exists in
@@ -5257,18 +5296,12 @@ fn attach_cli_logger(
         "request_params": request_params,
         "soft_cap_tokens": gev_ai::session::SOFT_CAP_TOKENS,
         "max_fetch_rounds": gev_ai::session::MAX_FETCH_ROUNDS,
-        "log_dir": dir.display().to_string(),
+        "log_dir": label,
     }));
     session.attach_logger(logger);
+    None
 }
 
-/// Drive one turn — over the empty document, or
-/// over the turn's snapshot document (A8f) whose
-/// NEED fetches serve from the snapshot — and
-/// return the committed Final answer (the only
-/// text that may reach stdout). Refusals and
-/// turn failures announce themselves on stderr
-/// and come back as the exit code.
 fn run_turn(
     turn: &Turn,
     cfg: &AiConfig,
@@ -5278,99 +5311,30 @@ fn run_turn(
     announce: &str,
     system_prompt: &str,
 ) -> Result<String, i32> {
-    let question = turn.question.as_str();
     eprintln!("{announce}");
-    let mut session = Session::new();
-    session.set_config((*cfg).clone());
-    session.set_system_prompt(system_prompt.to_string());
-    let cfg = cfg.clone();
-    if let Some(store) = &store {
-        session.attach_store(store.clone());
-    }
-    if log {
-        attach_cli_logger(&mut session, &cfg, store.as_ref(), log_dir_cfg);
-    }
-    let target = &turn.target;
-    let messages = vec![ChatMessage::user(turn.first_message(cfg.context_policy))];
-    // The soft-cap gate: the first send over the
-    // cap only arms the warning. A one-shot CLI has
-    // no second Enter, so it notes the warning on
-    // stderr and sends again — the question the
-    // user asked is the confirmation.
-    let outcome = match session.send(question, messages.clone(), target) {
-        SendOutcome::CapWarning { est_tokens } => {
-            eprintln!(
-                "gev: the request is estimated at {est_tokens} tokens, over \
-                 the soft cap — sending"
-            );
-            session.send(question, messages, target)
-        }
-        other => other,
-    };
-    match outcome {
-        SendOutcome::Dispatched => {}
-        SendOutcome::Refused(refusal) => {
-            eprintln!("gev: {}", refusal_text(refusal));
-            return Err(1);
-        }
-        SendOutcome::CapWarning { .. } => {
-            eprintln!("gev: the request is over the soft cap and was not sent");
-            return Err(1);
-        }
-    }
-
-    // Drive the turn to its end, rendering nothing
-    // yet: only a committed Final answer may reach
-    // stdout, so the answer is buffered whole.
-    let empty = EmptyDoc;
+    let logging = LogSetting::resolve(log, log_dir_cfg).unwrap_or_else(|error| {
+        eprintln!("gev: --log: {error} — asking without logging");
+        LogSetting::Off
+    });
     let doc: &dyn HostDocument = match &turn.doc {
         Some(doc) => doc,
-        None => &empty,
+        None => &EmptyDoc,
     };
-    let deadline = Instant::now() + Duration::from_secs(300);
-    let mut pending = String::new();
-    let mut committed: Option<String> = None;
-    let mut notices: Vec<String> = Vec::new();
-    loop {
-        let outcomes = session.poll(doc);
-        let mut ended = false;
-        for o in outcomes {
-            match o {
-                Outcome::AnswerDelta(s) => pending.push_str(&s),
-                Outcome::AnswerCompleted { disposition, .. } => {
-                    if disposition == AnswerDisposition::Final {
-                        committed = Some(std::mem::take(&mut pending));
-                    } else {
-                        pending.clear();
-                    }
-                }
-                Outcome::Notice(text) => notices.push(text),
-                Outcome::TurnEnded => ended = true,
-                _ => {}
-            }
-        }
-        if ended {
-            break;
-        }
-        if Instant::now() >= deadline {
-            eprintln!("gev: the provider did not answer in time");
-            return Err(1);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
-    match committed {
-        Some(answer) => Ok(answer),
-        None => {
-            for notice in &notices {
-                eprintln!("gev: {notice}");
-            }
-            if notices.is_empty() {
-                eprintln!("gev: the turn ended without an answer");
-            }
-            Err(1)
-        }
-    }
+    let mut driver = session_driver::Driver::new(cfg.clone(), store, system_prompt);
+    let mut output = session_driver::Output::default();
+    driver.drive(
+        &turn.question,
+        turn.first_message(cfg.context_policy),
+        &turn.target,
+        doc,
+        &logging,
+        || false,
+        |event| {
+            output.apply(event);
+            true
+        },
+    );
+    output.finish()
 }
 
 #[cfg(test)]

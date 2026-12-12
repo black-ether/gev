@@ -79,7 +79,6 @@ def stop(process):
 
 def measure(args, server, root):
     env = dict(os.environ, GEV_CONFIG_DIR=str(root), GEV_AI_LOG_DIR="logs")
-    env.pop("GEV_CLI_DAEMON", None)
     config = root / "ai.toml"
     provider = (f'[[providers]]\nname = "Fixture"\n'
                 f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
@@ -149,7 +148,7 @@ def measure(args, server, root):
             events = [json.loads(line) for line in (directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             log_events.append([event["kind"] for event in events])
         assert len(log_events) == 9 and all(events[-1] == "session_end" for events in log_events)
-        return dict(mode=args.mode, samples=args.samples, first_embedded_launch_ms=samples["bare"][0][:2],
+        return dict(mode=args.mode, samples=args.samples, first_launch_ms=samples["bare"][0][:2],
                     daemon_idle_before_kib=idle_before,
                     daemon_idle_after_kib=memory_kib(daemon) if daemon else None,
                     latency_ms={label: dict(to_provider=percentile([row[0] for row in data]),

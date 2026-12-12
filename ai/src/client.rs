@@ -3049,7 +3049,7 @@ fn unquote(arg: &str) -> String {
 }
 
 /// Provider usage facts from a completed response.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
@@ -3181,10 +3181,10 @@ pub fn spawn_request_traced(
     tx: Sender<AiEvent>,
     cancel: Arc<AtomicBool>,
     trace: Option<super::ailog::RequestTrace>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        run_request(&cfg, key.as_deref(), &body, &tx, &cancel, trace.as_ref());
-    });
+        run_request(&cfg, key.as_deref(), &body, &tx, &cancel, trace);
+    })
 }
 
 /// How one request ended, as the worker observed it:
@@ -3264,7 +3264,7 @@ fn run_request(
     body: &[u8],
     tx: &Sender<AiEvent>,
     cancel: &AtomicBool,
-    trace: Option<&super::ailog::RequestTrace>,
+    trace: Option<super::ailog::RequestTrace>,
 ) {
     let outcome = run_stream(cfg, key, body, tx, cancel);
     if let Some(t) = trace {

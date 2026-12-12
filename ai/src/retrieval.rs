@@ -31,7 +31,7 @@ use super::context::Fetched;
 /// order — when the engine asks; how the host
 /// represents sections internally is its own
 /// business.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SectionEntry {
     /// Breadcrumb path, e.g. `outer > inner`.
     pub path: String,

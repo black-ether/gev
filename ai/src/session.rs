@@ -183,7 +183,7 @@ pub enum SendOutcome {
 /// answer material — even the cap-triggering one,
 /// which is committed to the history as the
 /// assistant's request but is not the turn's answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AnswerDisposition {
     /// A committed final answer: it closes the turn
     /// and stands as the reply.
@@ -213,7 +213,7 @@ pub enum AnswerDisposition {
 /// decision of its own — NEED detection, the fetch
 /// decision, the cap and every history and logging
 /// mutation have already happened inside the session.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     /// Provisional output: a chunk of the in-flight
     /// request's reasoning, appended to the thinking
@@ -321,6 +321,7 @@ pub struct Session {
     /// cancel flag, while one runs.
     rx: Option<Receiver<AiEvent>>,
     cancel: Option<Arc<AtomicBool>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     /// The in-flight request's accumulated reasoning
     /// and answer text (A5c): while a request runs,
     /// its stream text lives here — the finish logic
@@ -669,7 +670,7 @@ impl Session {
         self.cur_answer.clear();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        spawn_request_traced(cfg, key, body, tx, cancel.clone(), trace);
+        self.worker = Some(spawn_request_traced(cfg, key, body, tx, cancel.clone(), trace));
         self.rx = Some(rx);
         self.cancel = Some(cancel);
     }
@@ -773,6 +774,15 @@ impl Session {
         }
         self.cur_reasoning.clear();
         CancelReport { answer_had_text }
+    }
+
+    /// Wait for the most recent request worker after a turn ends or is
+    /// cancelled. A resident one-shot host can hold its execution slot
+    /// until the HTTP worker and any late log writes have finished.
+    pub fn wait_for_request_worker(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 
     // ---- The drain (A5c) ------------------------------

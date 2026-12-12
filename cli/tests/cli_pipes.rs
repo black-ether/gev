@@ -24,10 +24,10 @@
 use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
 use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
 use gev_ai::manage::{AddDefinition, SelectionHalf};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -73,6 +73,7 @@ fn serve_connection(
     chat_response: &str,
     seen_heads: &Mutex<Vec<String>>,
     seen_bodies: &Mutex<Vec<String>>,
+    send: impl FnOnce(&mut std::net::TcpStream, &str) -> bool,
 ) -> bool {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -109,7 +110,7 @@ fn serve_connection(
     lock_unpoisoned(seen_heads).push(head);
     lock_unpoisoned(seen_bodies)
         .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
-    stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
+    send(stream, chat_response)
 }
 
 /// A stub that answers each request with the next
@@ -117,6 +118,15 @@ fn serve_connection(
 /// round is scripted by putting the NEED line
 /// first and the final answer second.
 fn start_scripted_stub(replies: &[&str]) -> Stub {
+    start_scripted_stub_with(replies, |_, stream, response| {
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    })
+}
+
+fn start_scripted_stub_with(
+    replies: &[&str],
+    mut send: impl FnMut(usize, &mut std::net::TcpStream, &str) -> bool + Send + 'static,
+) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let heads = Arc::new(Mutex::new(Vec::new()));
@@ -142,10 +152,12 @@ fn start_scripted_stub(replies: &[&str]) -> Stub {
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let response = &responses[served.min(responses.len() - 1)];
-            served += 1;
-            if !serve_connection(&mut stream, response, &seen_heads, &seen_bodies) {
+            if !serve_connection(&mut stream, response, &seen_heads, &seen_bodies, |stream, response| {
+                send(served, stream, response)
+            }) {
                 dropped_count.fetch_add(1, Ordering::SeqCst);
             }
+            served += 1;
         }
     });
     Stub {
@@ -192,6 +204,13 @@ struct TempHome {
 
 impl TempHome {
     fn new(tag: &str) -> TempHome {
+        let home = Self::new_without_credentials(tag);
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(home.ai().parent().unwrap())
+            .unwrap();
+        home
+    }
+
+    fn new_without_credentials(tag: &str) -> TempHome {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -203,8 +222,6 @@ impl TempHome {
         let home = root.join("home");
         let cfg = home.join(".config").join("gev");
         std::fs::create_dir_all(&cfg).unwrap();
-        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg)
-            .unwrap();
         TempHome { root, home }
     }
 
@@ -1046,6 +1063,194 @@ fn two_provider_home(tag: &str, stub: &Stub) -> TempHome {
     let outcome = gev_ai::manage::select_provider(&ai, &state, "Alpha");
     assert!(matches!(outcome, gev_ai::manage::SelectOutcome::Landed { .. }));
     home
+}
+
+fn daemon_fixture(tag: &str, stub: &Stub, auth: &str) -> TempHome {
+    let home = TempHome::new_without_credentials(tag);
+    std::fs::write(home.ai(), format!(
+        "[[providers]]\nname = \"Fixture\"\nbase_url = \"{}\"\nmodel = \"fixture\"\n{auth}\n",
+        stub.base_url,
+    )).unwrap();
+    home
+}
+
+struct DaemonChild(Child);
+
+impl DaemonChild {
+    fn start(home: &TempHome, exe: &Path) -> Self {
+        let mut child = Self(home.base_command(exe).arg("--serve-ai").stdin(Stdio::null())
+            .stdout(Stdio::piped()).spawn().unwrap());
+        let mut line = String::new();
+        BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "gev: AI daemon ready");
+        child
+    }
+}
+
+impl Drop for DaemonChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn logged_events(root: &Path) -> Vec<Vec<serde_json::Value>> {
+    std::fs::read_dir(root).unwrap().map(|dir| {
+        let path = dir.unwrap().path().join("events.jsonl");
+        std::fs::read_to_string(path).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect()
+    }).collect()
+}
+
+#[test]
+fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
+    let need = "NEED: section fn alpha() {";
+    let stub = start_scripted_stub(&[need, REPLY, need, REPLY, REPLY]);
+    let home = daemon_fixture("daemon-equivalence", &stub, "auth = \"none\"");
+    let layout = Layout::new("daemon-equivalence");
+    layout.plant_rrg_sibling();
+    let doc = layout.root.join("doc.rs");
+    let embedded = ["--log", "--file", doc.to_str().unwrap(), "explain alpha"];
+    let remote = ["--backend", "daemon"].into_iter().chain(embedded).collect::<Vec<_>>();
+    let logs = home.root.join("work").join("relative-logs");
+    let vars = [
+        ("GEV_AI_LOG_DIR", "relative-logs"),
+        ("FAKE_RRG_MUTATE_LIVE", doc.to_str().unwrap()),
+        ("FAKE_RRG_MUTATE_TO", OMEGA_DOC),
+    ];
+    let before = home.config_bytes();
+    let mut daemon = DaemonChild::start(&home, &layout.gev());
+    for args in [embedded.as_slice(), remote.as_slice()] {
+        std::fs::write(&doc, ALPHA_DOC).unwrap();
+        let output = home.run_layout(&layout, args, &layout.path_dir, &vars, b"");
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), OMEGA_DOC);
+    }
+    let bare = home.run(&["--backend", "daemon", "ordinary question"]);
+    assert_eq!(bare.status.code(), Some(0), "{}", stderr(&bare));
+    assert!(daemon.0.try_wait().unwrap().is_none());
+    let bodies = stub.bodies();
+    assert_eq!(&bodies[0..2], &bodies[2..4]);
+    assert!(bodies[3].contains("alpha_body_marker") && !bodies[3].contains("omega"));
+    assert!(!bodies[4].contains("alpha_body_marker") && !bodies[4].contains("explain alpha"));
+    assert_eq!(stub.dropped(), 0);
+    assert_eq!(home.config_bytes(), before);
+
+    let mut logs = logged_events(&logs);
+    assert_eq!(logs.len(), 2, "the unlogged ask creates no session log");
+    assert_ne!(logs[0][0]["session_id"], logs[1][0]["session_id"]);
+    for events in &mut logs {
+        assert_eq!(events.last().unwrap()["kind"], "session_end");
+        for event in events {
+            for key in ["session_id", "ts", "duration_ms", "time_to_first_token_ms"] {
+                event.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
+    assert_eq!(logs[0], logs[1]);
+}
+
+#[test]
+fn daemon_rejects_authentication_before_any_provider_request() {
+    let stub = start_scripted_stub(&[REPLY]);
+    for auth in ["auth = \"stored\"\ncredential = \"fixture\"", "auth = \"env\"\napi_key_env = \"GEV_FIXTURE_KEY\""] {
+        let home = daemon_fixture("daemon-auth", &stub, auth);
+        let output = home.run(&["--backend", "daemon", "--provider", "Fixture", "question"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("supports only providers with auth"), "{}", stderr(&output));
+    }
+    assert!(stub.bodies().is_empty());
+}
+
+#[test]
+fn daemon_preserves_find_matching_and_the_need_cap() {
+    let find = "NEED: find needle";
+    let line = "NEED: lines 1-1";
+    let scripted = [find, line, line, line, line, REPLY];
+    let replies = scripted.into_iter().chain(scripted).collect::<Vec<_>>();
+    let stub = start_scripted_stub(&replies);
+    let home = daemon_fixture("daemon-need-cap", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let input = b"needle needle\nNEEDLE\nlast row\n";
+    for args in [
+        ["question"].as_slice(),
+        ["--backend", "daemon", "question"].as_slice(),
+    ] {
+        let output = home.run_stdin(args, input, &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    }
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 12);
+    assert_eq!(&bodies[..6], &bodies[6..]);
+    let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    let fetched = second["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert_eq!(fetched.lines().skip(1).collect::<Vec<_>>(), ["1: needle needle"]);
+    assert!(bodies[5].contains("You have used all your fetches"));
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn daemon_refuses_concurrent_asks_and_cancels_on_client_exit() {
+    let (partial_tx, partial_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let stub = start_scripted_stub_with(&["partial answer", REPLY], move |index, stream, reply| {
+        if index != 0 {
+            return stream.write_all(reply.as_bytes()).is_ok();
+        }
+        let (partial, rest) = reply.split_once("\n\ndata: {\"choices\": []").unwrap();
+        stream.write_all(partial.as_bytes()).unwrap();
+        stream.write_all(b"\n\n").unwrap();
+        partial_tx.send(()).unwrap();
+        resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _ = stream.write_all(b"data: {\"choices\": []");
+        let _ = stream.write_all(rest.as_bytes());
+        true
+    });
+    let home = daemon_fixture("daemon-cancel", &stub, "auth = \"none\"");
+    let exe = Path::new(env!("CARGO_BIN_EXE_gev"));
+    let _daemon = DaemonChild::start(&home, exe);
+    let logs = home.root.join("cancel-logs");
+    let mut active = DaemonChild(home.base_command(exe)
+        .args(["--backend", "daemon", "--log", "first question"])
+        .env("GEV_AI_LOG_DIR", &logs).stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::null()).spawn().unwrap());
+    partial_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let busy = home.run(&["--backend", "daemon", "second question"]);
+    assert_eq!(busy.status.code(), Some(1));
+    assert!(stderr(&busy).contains("busy"), "{}", stderr(&busy));
+    active.0.kill().unwrap();
+    active.0.wait().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if logged_events(&logs).iter().flatten().any(|event| {
+            event["kind"] == "turn_end" && event["outcome"] == "cancelled"
+        }) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "turn never cancelled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let still_busy = home.run(&["--backend", "daemon", "second question"]);
+    assert!(stderr(&still_busy).contains("busy"), "{}", stderr(&still_busy));
+    assert_eq!(stub.bodies().len(), 1);
+    resume_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let next = home.run(&["--backend", "daemon", "second question"]);
+        if next.status.success() {
+            assert_eq!(stdout(&next), format!("{REPLY}\n"));
+            break;
+        }
+        assert!(stderr(&next).contains("busy") && std::time::Instant::now() < deadline,
+            "{}", stderr(&next));
+    }
+    assert_eq!(stub.bodies().len(), 2);
+    let events = logged_events(&logs).pop().unwrap();
+    assert_eq!(events.last().unwrap()["kind"], "session_end");
+    assert_eq!(events.iter().find(|event| event["kind"] == "request_end").unwrap()["outcome"], "cancelled");
 }
 
 #[test]
