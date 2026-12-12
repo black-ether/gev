@@ -1,6 +1,6 @@
 ---
 id: editor-scroll
-status: active
+status: done
 base: fdcce82
 revision: 1
 requests: [R1, R2]
@@ -31,4 +31,4 @@ Done when: Wheels respect visible pane bounds after resize, both scrollbars refl
 - Verified: gev-editor 621 tests passed on Windows (local), including rendered-frame coverage for wheel bounds, resize, independent scrolling, and scrollbar position.
 - Not verified: Physical terminal shortcut delivery and non-Windows platforms.
 - Deviations: None.
-- Left over: User acceptance.
+- Left over: None; user accepted on 2026-12-12.

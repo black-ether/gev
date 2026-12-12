@@ -1,6 +1,6 @@
 ---
 id: editor-selection
-status: awaiting-evaluation
+status: done
 base: c349d5a
 revision: 1
 requests: [R1, R2]
@@ -27,4 +27,4 @@ Done when: Open, click, and plain arrows show a cursor without selecting content
 - Verified: gev-editor 625 tests passed on Windows (local), including cursor rendering, folding, section range selection, deletion drafts, undo, and the changed-on-disk save guard.
 - Not verified: Physical terminal key and mouse delivery and non-Windows platforms.
 - Deviations: None.
-- Left over: Independent evaluation of the documented editor controls and user acceptance.
+- Left over: None; E1 accepted and user accepted on 2026-12-12. Evaluation platform and terminal limitations remain recorded in evaluation.md.

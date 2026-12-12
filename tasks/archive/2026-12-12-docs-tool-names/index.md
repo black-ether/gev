@@ -1,6 +1,6 @@
 ---
 id: docs-tool-names
-status: active
+status: done
 base: f6e818b
 revision: 1
 requests: [R1, R2]
@@ -27,4 +27,4 @@ Done when: The two canonical descriptions stand, unique technical material is re
 - Verified: Stale-name search, touched link targets, and patch whitespace (local).
 - Not verified: GitHub rendering and runtime behavior.
 - Deviations: The map is named REPOMAP.md in the working tree and required no edits.
-- Left over: User acceptance.
+- Left over: None; user accepted on 2026-12-12.
