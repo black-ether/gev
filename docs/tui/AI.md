@@ -1,11 +1,11 @@
-# gev's AI ask panel
+# gev-editor's AI ask panel
 
 Press `a` in view mode (structure or comments view) and a
 conversation panel opens at the bottom of the frame: ask
 about the file you are looking at and the model answers in
 the panel, fetching more of the file itself when what it
 was given is not enough. The AI is a guest in
-the viewer: **with no AI configured, gev behaves exactly
+the viewer: **with no AI configured, gev-editor behaves exactly
 as it did before the feature existed** — same rendering,
 same keys, and `a` opens a panel that explains what is
 missing. Nothing about the outline, the editor, or any
@@ -13,7 +13,7 @@ file on disk ever depends on it.
 
 ## Configuration: `~/.config/gev/ai.toml`
 
-On its first interactive run gev creates
+On its first interactive run gev-editor creates
 `~/.config/gev/ai.toml` from a commented template (the
 same pattern as `theme.toml`; an existing file is never
 overwritten). Providers are a list — each entry names
@@ -33,7 +33,7 @@ model = "google/gemma-4-31b-it:free"
 | `name` | Shown in the panel's provider switcher. Must be unique in the list. |
 | `base_url` | The provider's API root. Any OpenAI-shaped chat-completions endpoint works. |
 | `api_key_env` | The **name of the environment variable** holding the API key. The key itself never goes in this file. `""` means a keyless endpoint (a local server, a stub). |
-| `auth` | Optional: how the provider authenticates — `"env"` (the key comes from the variable `api_key_env` names), `"stored"` (the key is held by gev's credential store, gevcard), or `"none"` (no key is sent). When absent, the method is derived from `api_key_env`: non-empty means `"env"`, empty means `"none"` — so files written before `auth` existed keep their exact meaning. An unrecognized value is an error: the entry is ignored and the panel says so. |
+| `auth` | Optional: how the provider authenticates — `"env"` (the key comes from the variable `api_key_env` names), `"stored"` (the key is held by the shared credential store, gevcard), or `"none"` (no key is sent). When absent, the method is derived from `api_key_env`: non-empty means `"env"`, empty means `"none"` — so files written before `auth` existed keep their exact meaning. An unrecognized value is an error: the entry is ignored and the panel says so. |
 | `credential` | The stable identifier naming this provider's credential in the gevcard store. Required when `auth = "stored"` (a stored entry without one is rejected, like an invalid `auth`); a reference only — never a key. |
 | `model` | The provider's default model slug, sent verbatim. May be left empty and picked later in the panel. |
 
@@ -41,16 +41,13 @@ Each provider uses exactly the one method its `auth`
 selects — there is no fallback between methods: an
 `env` provider whose variable is unset never borrows
 a stored key, and a `stored` provider never reads an
-environment variable. The credential store itself
-arrives in a later stage; in this build a `stored`
-provider cannot send yet — asking with one refuses
-with a notice naming the store, rather than sending
-without its key.
+environment variable. A `stored` provider reads its key
+from gevcard using its `credential` reference.
 
 **A rejected provider you selected blocks sending.**
 If the provider you selected — by a remembered panel
 choice or by the `provider` selector below — is one
-of the rejected entries, gev does not quietly use
+of the rejected entries, gev-editor does not quietly use
 another provider in its place: sending is blocked
 (no request goes to any endpoint, including the
 built-in OpenRouter default) until you repair the
@@ -64,7 +61,7 @@ Two optional top-level fields sit outside the list:
 `provider = "<name>"` chooses which provider is active
 when no panel choice has been remembered, and
 `system_prompt_extra` is your own instructions, layered
-on top of gev's fixed protocol core (see below). A
+on top of gev-editor's fixed protocol core (see below). A
 third, `log_dir = "<path>"`, opts into research
 logging (see *Research logging* below). A fourth,
 `context_policy = "view" | "folded" | "full"`,
@@ -90,7 +87,7 @@ rewrites `ai.toml`: the active provider's name and a
 per-provider model override are remembered in
 `~/.config/gev/state.toml` and beat this file's values
 until you change them (delete those lines there to fall
-back). The one write gev ever makes to `ai.toml` is
+back). The one write gev-editor ever makes to `ai.toml` is
 appending a new `[[providers]]` entry when you add a
 provider in the panel — append-only, and only when the
 file's shape makes it provably safe; otherwise the new
@@ -114,7 +111,7 @@ next time the panel opens.
   a selection* whose lines differ from the ones the
   conversation was started with starts a fresh
   conversation on the new selection (see *What the
-  model is given*). Quitting gev, or the file changing
+  model is given*). Quitting gev-editor, or the file changing
   on disk under a reload, ends it. (Your provider/model
   *choices* are remembered across runs — see
   Configuration — but never the conversation itself.)
@@ -137,7 +134,7 @@ next time the panel opens.
   collects the env var's **name, never the key**; a
   provider whose variable is unset saves fine and
   shows `key not set` when selected.
-- **Selecting text:** gev captures the mouse, but a
+- **Selecting text:** gev-editor captures the mouse, but a
   drag (press, move, release) in the panel selects the
   rendered transcript text, and **Ctrl+C** copies it
   (via OSC 52) with a `copied N chars` status. The
@@ -146,7 +143,7 @@ next time the panel opens.
   exactly; Esc, scrolling, or any action clears the
   selection. Your terminal's own selection also still
   works — Shift+drag in Windows Terminal, for example —
-  since that happens outside gev entirely.
+  since that happens outside gev-editor entirely.
 - **Asking about a selection:** with a selection
   active in the outline, pressing `a` — or
   **right-clicking inside the selection** — opens
@@ -331,7 +328,7 @@ sent up front — that is what the fetch loop is for.
 
 The system prompt has two layers: your
 `system_prompt_extra` (if any) on top of a **fixed
-protocol core** gev always appends — the context
+protocol core** gev-editor always appends — the context
 format, the marker conventions, the NEED syntax below,
 and the instruction to ask rather than guess. The
 core's context-description paragraph matches the
@@ -364,9 +361,9 @@ NEED: section "<breadcrumb path>"
 NEED: find "<term>"
 ```
 
-gev scans each completed reply for a NEED line; a reply
+gev-editor scans each completed reply for a NEED line; a reply
 containing one is treated as a request, not an answer.
-gev fetches the chunk **locally, from the current file
+gev-editor fetches the chunk **locally, from the current file
 only** (no network), appends it to the conversation as
 a labelled message (`[gev fetched: …]`, lines numbered),
 shows a notice in the transcript (`fetching lines
@@ -397,7 +394,7 @@ comment at the top of this function"). There is no
 separate edit mode or extra shortcut: the same ask,
 with a selection attached.
 
-When a selection is attached, gev quietly adds a note
+When a selection is attached, gev-editor quietly adds a note
 to the request asking the model to answer with the
 complete replacement for the selection as a single
 fenced code block. If the reply contains exactly one
@@ -429,12 +426,12 @@ ordinary protections:
   before anything is sent, and editing is not
   available in the comments view.
 - The model never writes the file itself: it proposes
-  text, and gev applies it only into the editor buffer
+  text, and gev-editor applies it only into the editor buffer
   you then review.
 
 ## Research logging (opt-in, off by default)
 
-For research on how the ask loop behaves, gev can
+For research on how the ask loop behaves, gev-editor can
 record each AI session to disk. It is **off unless a
 log directory is configured** — `log_dir = "<path>"`
 in `ai.toml`, or the `GEV_AI_LOG_DIR` environment
@@ -450,7 +447,7 @@ writes a session directory
 - `events.jsonl` — one JSON object per event, each
   carrying `ts` (UTC, millisecond precision),
   `session_id`, and `kind`:
-  - `session_start` — the gev version, the file under
+  - `session_start` — the gev-editor version, the file under
     view (path + language), and the effective
     configuration: provider, `base_url`, model, the
     key env var's **name** and whether it is set, the
@@ -520,7 +517,7 @@ carries `redacted: true`; when nothing was scrubbed,
 neither field appears.
 Log writes are best-effort: an I/O error is counted
 and swallowed, and never affects a request, the
-panel, or gev's exit.
+panel, or gev-editor's exit.
 
 ## Privacy, plainly
 

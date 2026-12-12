@@ -1,6 +1,6 @@
-# gev highlight theme
+# gev-editor highlight theme
 
-`gev`'s syntax-highlight colours (used for both expanded
+`gev-editor`'s syntax-highlight colours (used for both expanded
 body lines and section header rows — there is one shared
 palette) can be overridden with a user theme file. With no
 theme file, the built-in defaults apply and nothing about a
@@ -8,7 +8,7 @@ theme is shown anywhere.
 
 ## File location and resolution
 
-The theme file is `theme.toml` in gev's own config
+The theme file is `theme.toml` in gev-editor's config
 directory:
 
 ```
@@ -296,8 +296,8 @@ and re-resolves it into the Custom slot when it changes:
   header badge; fixing the file clears the badge and
   applies. (The badge's wording is the startup one; in
   this live case what is kept is the last good look, not
-  the defaults — see the addendum in
-  `docs/archive/early-development/STEP-0-PLAN.md`.)
+  the defaults — see the
+  [historical addendum](https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/docs/archive/early-development/STEP-0-PLAN.md).)
 - **Deleting** the file keeps the last good look and
   clears the badge; Custom stays in the cycle.
 - A file **appearing** where none existed at startup

@@ -1,5 +1,8 @@
 # Installing gev
 
+The full installation includes the `gev` AI command, the `gev-editor`
+viewer and the `rrg` outline engine described in the [README](../README.md).
+
 gev has two installation channels. **Stable** is the normal
 installation. **Development** is a parallel installation for
 testing builds in an isolated configuration and extension registry.

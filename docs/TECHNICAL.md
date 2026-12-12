@@ -1,10 +1,7 @@
 # rrg — technical reference
 
-The full reference for `rrg` (and notes on its viewer, `gev`). The
-[README](../README.md) covers what the tool is and the everyday
-commands; this document holds the complete CLI reference, the
-language tiers in detail, exit codes, the code layout, robustness
-notes, and the test / benchmark material.
+Reference for `rrg` and its viewer, `gev-editor`. See the
+[README](../README.md) for an introduction and everyday commands.
 
 ## Language tiers and selection
 
@@ -21,8 +18,8 @@ then generic. All tiers produce the same section tree.
 rust, python, javascript, typescript, tsx, go, c, cpp, css, java,
 csharp, ruby, php, swift, scala, haskell, lua, r, shell (bash),
 zig, dart, elixir, erlang, html — 24 language ids over 23 grammar
-crates, all pinned exactly (versions in `docs/archive/early-development/DECISION.md`). Dropped per
-the 15-minute rule (core never downgraded): clojure, kotlin, perl —
+crates, all pinned exactly (see the historical [crate choices and versions][crate-choices-and-versions]).
+Dropped per the 15-minute rule (core never downgraded): clojure, kotlin, perl —
 those now have Tier 2 profiles. Languages with no grammar at all
 (markdown, yaml, toml, json, text, …) always use generic.
 
@@ -86,7 +83,8 @@ wins, and a file literally named `3` stays a path.
 markers (`#region …` / `#T<digits>|…`), titles it from the leading
 comment block, and expands short statement runs into one detail line
 per statement (`$x → <rhs>`, commands with flags, condition
-paraphrases); see `results/powershell-root-outline-experiment.md`
+paraphrases); see the
+[historical PowerShell outline experiment][historical-powershell-outline-experiment]
 ("Tree output mode") for the derivation rules and the pp.ps1 diff.
 
 `--show-comments` restores comments in the outline: items carry
@@ -251,27 +249,28 @@ per-profile fixtures for all 19 profiles, tier selection
 Golden snapshots (`tests/snapshots.rs`) compare the binary's
 `-d 3` output on 19 fixtures against committed
 `fixtures/<lang>/expected.txt` files (plain expected files, not
-`insta` — see docs/archive/early-development/ASSUMPTIONS.md).
+`insta` — see the [early development notes][early-development-notes]).
 
 Fixtures live under `fixtures/` (38 directories): all 24 tier-1
 language ids, the 9 tier-2-only languages (perl, kotlin, clojure,
 julia, makefile, dockerfile, hcl, powershell, protobuf), plus
 Markdown, YAML, TOML, JSON and plain text.
 
-## Benchmarks and fuzzing
+## Fuzzing and historical benchmarks
 
 ```sh
-python3 bench/measure.py     # hyperfine-based: cold start, 100k LOC dir
-                             # per tier + thread scaling, RSS
 cargo +nightly fuzz run outline -- -max_total_time=120 -max_len=4096
 ```
 
-Results land in `results/bench-*.csv` (+ `bench/bench-p4.md` summary).
+The historical [benchmark script][benchmark-script]
+used Hyperfine to measure cold start, 100k-LOC directory scans by tier,
+thread scaling and RSS. It wrote `results/bench-*.csv`; see the
+[P4 benchmark summary][p4-benchmark-summary].
 Hardware: 1.5-core shared cell, 6 GiB cap, `nproc` reports 4 shared
 CPUs, no GPU — the 20 ms cold-start target is judged on that box,
 with the spread reported, not hidden. See `fuzz/README.md` for the
 fuzz setup (nightly 1.102.0, cargo-fuzz). Final evaluation numbers
-are in `docs/archive/early-development/REPORT.md` §5.
+are in [section 5 of the historical final report][section-5-of-the-historical-final-report].
 
 ## Layout
 
@@ -299,13 +298,11 @@ fixtures/     sample files per language (38 dirs: the 24 tier-1
               markdown, yaml, toml, json, text)
 profiles/     tier-2 TOML profiles (19), embedded at build time;
               profiles/README.md documents the format
-docs/archive/early-development/DECISION.md   crate choices, versions, grammar strategy
-docs/archive/early-development/ASSUMPTIONS.md  ambiguities resolved in P0/P1/P3
 ```
 
-The viewer lives in `tui/` as its own crate (`gev`), depending on
-the library above; its theme system is documented in
-`docs/tui/THEME.md`.
+`gev-editor` lives in `tui/` as its own crate (`gev`), depending on
+the library above; see the
+[theme reference](tui/THEME.md).
 
 ## Robustness notes
 
@@ -323,9 +320,9 @@ the library above; its theme system is documented in
   `Drop` drains a section's children onto a heap stack (the derived
   recursive destructor overflowed a 1 MiB thread on Windows at
   destruction time, after every other stage had completed; fixed
-  2026-12-03, see docs/archive/early-development/ASSUMPTIONS.md 124). A 10,000-level file outlines
-  cleanly through every tier. Heading nesting is bounded by levels
-  1–6 and `wrapper_child` by depth 16 (see docs/archive/early-development/ASSUMPTIONS.md 55).
+  2026-12-03, see the [early development notes][early-development-notes-124]).
+  A 10,000-level file outlines cleanly through every tier. Heading nesting is bounded by levels
+  1–6 and `wrapper_child` by depth 16 (see the [early development notes][early-development-notes-55]).
 - Every non-empty text file produces at least one section. Lines
   longer than 2,000 chars make their paragraph one opaque `minified`
   section (threshold measured on the eval corpus: longest legitimate
@@ -343,12 +340,11 @@ an incremental rebuild after a small change takes ~18 s. Outlining
 the whole eval corpus (2,794 files) takes ~6 s (5.7–7.0 s over
 three runs, P6); a single 8,829-line C file takes ~100 ms.
 
-## gev — the viewer
+## gev-editor — the viewer
 
-`gev` (in `tui/`) is the companion terminal viewer for the same
-outlines: `gev-editor <file>` renders the folded outline inline, `gev-editor new
-<path>` starts a new file, and `gev-editor --help` prints the full key
-reference. View-mode keys: arrows move and fold, Enter edits the
+Run `gev-editor --help` for the full key reference.
+
+View-mode keys: arrows move and fold, Enter edits the
 section in place (Ctrl+S saves, byte-preserving outside the
 section), `c` toggles compact mode, `t` cycles theme presets,
 `m` switches to the comments view, `/` (or Ctrl+F) opens find,
@@ -398,9 +394,8 @@ bottom conversation panel. The provider config is
 parse as a single provider. Ctrl+P in the panel switches
 provider and model (the model list is fetched live from
 `GET /models`); choices persist as overrides in
-`state.toml`, never by rewriting `ai.toml`. The API key
-is read from the named environment variable at send time
-and never stored. The
+`state.toml`, never by rewriting `ai.toml`. For an environment-backed provider,
+the key is read from the named variable at send time. The
 first message carries the folded outline with the cursor's
 section marked, a `Target:` breadcrumb line, and that
 section's source; a plain-text NEED protocol
@@ -410,7 +405,7 @@ of the current file locally, each fetch shown as a
 transcript notice. Requests estimate at chars/4 against a
 ~8,000-token soft cap (first Enter warns, second sends).
 Conversations are per-file and in-memory only. Full
-reference: `docs/tui/AI.md`.
+reference: [AI ask panel](tui/AI.md).
 
 ## Project history
 
@@ -419,9 +414,20 @@ no longer overflows), hardened every tier against panics on
 untrusted input (per-file isolation, `ERROR path reason`, run
 continues), and added property tests (`tests/property.rs`, proptest)
 plus a coverage-guided fuzz target (`fuzz/`, cargo-fuzz on nightly).
-P5 evaluated the tool end to end (E1–E7; see `results/` and
-`bench/bench-p5.md`). P6 fixed the one real tier-1 error evaluation
-found (a Rust doc comment orphaned by a `#[derive]` attribute) and
-wrote the final report (`docs/archive/early-development/REPORT.md`). Benchmarks live in `bench/`
-with results in `results/` (see `bench/bench-p5.md` and
-`results/benchmark.csv`).
+P5 evaluated the tool end to end (E1–E7; see the
+[P5 benchmark summary][p5-benchmark-summary]
+and [benchmark results][benchmark-results]).
+P6 fixed the one real tier-1 error evaluation found (a Rust doc comment orphaned by a
+`#[derive]` attribute) and wrote the
+[final report][section-5-of-the-historical-final-report].
+
+[crate-choices-and-versions]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/docs/archive/early-development/DECISION.md
+[historical-powershell-outline-experiment]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/results/powershell-root-outline-experiment.md
+[early-development-notes]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/docs/archive/early-development/ASSUMPTIONS.md
+[benchmark-script]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/bench/measure.py
+[p4-benchmark-summary]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/bench/bench-p4.md
+[section-5-of-the-historical-final-report]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/docs/archive/early-development/REPORT.md
+[early-development-notes-124]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/docs/archive/early-development/ASSUMPTIONS.md#L124
+[early-development-notes-55]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/docs/archive/early-development/ASSUMPTIONS.md#L55
+[p5-benchmark-summary]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/bench/bench-p5.md
+[benchmark-results]: https://github.com/black-ether/gev/blob/f6e818b1bf9b515d6b974a056d54c3f3395becce/results/benchmark.csv

@@ -1,0 +1,1 @@
+- 2026-12-12 [G1]: The working tree already has user deletions under docs/archive/, bench/, and results/. Historical references can point to the tracked revision. REPOMAP.md is the current untracked map and uses the correct names.
