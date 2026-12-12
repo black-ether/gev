@@ -200,3 +200,101 @@ itself needs no change for PG1.
   entered the gev-ai or gev-cli closures.
 - Production code was not modified and PG2 was not begun. User
   acceptance and any merge remain Jo's decision.
+
+# E2 — 2026-12-12
+
+**Verdict** `accept`
+
+Targeted re-evaluation of the corrective group G2 (implementation
+`1fafbdf`, documentation handoff `1393556`), covering only the E1
+blocking finding. E1's verified findings carry forward unchanged:
+complete log-payload and stdout/stderr equivalence, editor
+`AnswerSink` adoption, the `gevcard` TMPDIR diagnosis, and G1 CI.
+The full equivalence evaluation and test matrix were not repeated.
+
+## The E1 finding is resolved in both hosts
+
+`bootstrap_logger` now takes a `produce` closure and invokes it only
+after `AiLogger::create` succeeds; on creation failure it returns
+`None` without invoking the closure. Both hosts moved all credential
+resolution inside the closure — CLI `attach_cli_logger` (config read,
+`resolve_key_live`, record assembly) and editor `ai_log_ensure`
+(every provider key, the current config's key twice, record
+assembly). These are the helper's only two call sites. The success
+path is again exactly the pre-PG1 order: create → resolve → register
+secrets → `session_start`, so redaction registration still precedes
+the first written event. The CLI's config `expect` and the editor's
+config clone also returned to their pre-PG1 positions after creation.
+
+Regression tests reviewed and executed on the implementation
+revision:
+
+- gev-ai `bootstrap_logger_never_invokes_produce_when_creation_fails`
+  (uncreatable base under a regular file; closure flag stays unset)
+  and `bootstrap_logger_writes_session_start_and_scrubs_secrets` —
+  2/2 pass. The success test's record embeds the secret and the
+  written `session_start` carries `[redacted]`, not the secret.
+- CLI counting-store tests — 2/2 pass:
+  `logger_creation_failure_resolves_no_credentials` pins **0** store
+  reads and the unchanged "could not be created" warning on the
+  failure path; `logger_creation_success_resolves_once_and_redacts`
+  pins exactly **1** read, a `session_start` event, the secret
+  absent, and `[redacted]` present (the secret is planted in
+  `system_prompt_extra`, so this exercises registration-before-write,
+  not just record assembly).
+- Editor `e1_log_ensure_failure_adds_no_credential_resolutions` —
+  passes. The pin is correctly comparative: panel open resolves the
+  selected provider's key for its own reconciliation in every
+  revision, so the test asserts an uncreatable log directory adds
+  **zero** resolutions over the no-logging baseline, a creatable one
+  adds the bootstrap's, and the written `session_start` is redacted
+  with the secret absent. By inspection the success-path count is
+  unchanged from pre-PG1 (providers once, current config twice);
+  the test asserts `success > baseline` rather than the exact
+  delta, which is the one soft spot in the new coverage — acceptable
+  given the closure structure makes the failure path, the E1 defect,
+  exact in all three tests.
+
+Independent black-box confirmation, re-running E1's strace probe
+against the G2 binary (stored provider, file backend): uncreatable
+log directory now reads `gevcard.toml` **2** times, identical to
+pre-PG1 (E1 measured 3 on the G1 revision); creatable log directory
+reads 3 times, also identical, with identical stdout/stderr/exit in
+both cases. The extra credential access E1 measured is gone.
+
+The G2 record corrections also check out: the TMPDIR diagnosis in
+`notes.md` now matches E1's mechanism, and the corrected gev-ai
+counts (318 G1 / 319 G2) are consistent with the per-target totals
+observed here (gev-ai lib 297, gev-cli bin 146 pass + 2 ignored,
+gev-editor lib 601).
+
+## CI
+
+Run 48961065043 for exact head `1fafbdf` finished 11/12: the sole
+failure is `test (ubuntu-latest)`, in
+`extension_tests::extension_help_lists_the_full_lifecycle_and_malformed_forms_fail`,
+panicking on spawn with `ExecutableFileBusy` ("Text file busy") —
+the freshly copied `gev` binary in the test layout could not be
+executed. Nothing in G2 touches extensions, `cli_delegate`, or
+binary copying; the same test passed on Windows and both macOS
+runners in that run, passes locally on `1fafbdf`, and the immediate
+child commit `6e252e4` — an `index.md`-only change, code tree
+identical to `1fafbdf` — has run 48961117358 green at **12/12**
+(test, installer, lifecycle on Windows, Ubuntu, macOS 15, macOS 15
+Intel). That is a flaky-test failure with the required checks
+passing on the identical code, not a G2 regression; it does not
+block acceptance. A retry-on-`ETXTBSY` in the layout spawn would
+retire the flake, as later correction work outside this task.
+[GitHub Actions run](https://github.com/black-ether/gev/actions/runs/48961065043)
+[GitHub Actions run](https://github.com/black-ether/gev/actions/runs/48961117358)
+
+## Remaining uncertainties
+
+Unchanged from E1: Windows/macOS behavior rests on CI, no hands-on
+editor session, and the keyring prompt itself was not reproduced on
+this VM — E2 removes the extra resolution that could have caused
+it, verified by counting tests in both hosts and by the strace
+probe, rather than by observing a prompt.
+
+Production code was not modified and PG2 was not begun. User
+acceptance and any merge remain Jo's decision.
