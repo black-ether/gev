@@ -1391,6 +1391,20 @@ impl Model {
         if self.search.bar_open {
             return self.handle_bar_key(key);
         }
+        if self.edit.is_none() && key.modifiers == KeyModifiers::ALT {
+            let page = self.content_height() as isize;
+            match key.code {
+                KeyCode::PageUp => {
+                    self.scroll_by(-page);
+                    return false;
+                }
+                KeyCode::PageDown => {
+                    self.scroll_by(page);
+                    return false;
+                }
+                _ => {}
+            }
+        }
         // The AI panel owns the keys while it is open
         // (it only opens in view mode).
         if self.ai.open {

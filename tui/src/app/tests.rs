@@ -3275,6 +3275,53 @@ fn panel_open_wheel_reaches_the_whole_outline_when_panel_is_hidden() {
 }
 
 #[test]
+fn keyboard_paging_moves_each_panes_scrollbar_independently() {
+    let src = "fn f() {\n    x();\n}\n".repeat(20);
+    let (mut m, path) = temp_model("panepaging", &src);
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    m.ai.input = "draft".into();
+    m.ai.input_cursor = 5;
+    for i in 0..20 {
+        m.ai.entries.push(AiEntry::Notice(format!("note {i:02}")));
+    }
+
+    let before = draw_text(&mut m, 80, 24);
+    let panel = m.ai.outer_rect.unwrap();
+    let start = panel.y as usize + 1;
+    let end = panel.bottom() as usize - 2;
+    let track = |rows: &[String]| -> String {
+        rows.iter().filter_map(|row| row.chars().last()).collect()
+    };
+    let outline_before = track(&before[..panel.y as usize]);
+    let transcript_before = track(&before[start..end]);
+    assert!(outline_before.contains('█') && outline_before.contains('│'));
+    assert!(transcript_before.contains('█') && transcript_before.contains('│'));
+
+    let selected = m.selected;
+    m.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::ALT));
+    assert_eq!(m.scroll, m.content_height());
+    let paged_outline = draw_text(&mut m, 80, 24);
+    assert_ne!(track(&paged_outline[..panel.y as usize]), outline_before);
+    assert_eq!(&paged_outline[start..end], &before[start..end]);
+
+    press(&mut m, KeyCode::PageDown);
+    let paged_panel = draw_text(&mut m, 80, 24);
+    assert_ne!(track(&paged_panel[start..end]), transcript_before);
+    assert_eq!(
+        &paged_panel[..panel.y as usize],
+        &paged_outline[..panel.y as usize]
+    );
+    press(&mut m, KeyCode::PageUp);
+    m.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT));
+    assert_eq!(draw_text(&mut m, 80, 24), before);
+    assert_eq!(m.selected, selected);
+    assert_eq!(m.ai.input, "draft");
+    assert_eq!(m.ai.input_cursor, 5);
+    std::fs::remove_file(path).expect("temp file is cleaned up");
+}
+
+#[test]
 fn wheel_routing_follows_the_drawn_panel_top_not_the_computed_one() {
     // Regression pin for Jojo's Windows report
     // (2026-12-11): the first routing recomputed the

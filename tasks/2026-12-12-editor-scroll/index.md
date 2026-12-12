@@ -20,6 +20,15 @@ Done when: Wheels respect visible pane bounds after resize, both scrollbars refl
 - [x] G1 (R1): Route wheel events within the visible panes | tests: gev-editor 620 pass (local)
   - [x] S1: Reproduce chrome and short viewport wheel failures.
   - [x] S2: Verify wheel routing and shared layout against the editor suite.
-- [ ] G2 (R2): Show scrollbars and provide keyboard paging for both panes
+- [x] G2 (R2): Show scrollbars and provide keyboard paging for both panes | tests: gev-editor 621 pass (local)
+  - [x] S1: Render independent scrollbars and reserve their columns without copying track glyphs.
+  - [x] S2: Wire pane-specific page shortcuts and document their bindings.
+  - [x] S3: Verify both panes move independently and run the editor suite.
 
 # Close-out
+
+- Outcome: Done-when met.
+- Verified: gev-editor 621 tests passed on Windows (local), including rendered-frame coverage for wheel bounds, resize, independent scrolling, and scrollbar position.
+- Not verified: Physical terminal shortcut delivery and non-Windows platforms.
+- Deviations: None.
+- Left over: User acceptance.

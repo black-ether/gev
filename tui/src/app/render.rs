@@ -13,7 +13,9 @@ use std::borrow::Cow;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -271,6 +273,25 @@ pub(super) fn row_line(row: &Row, selected: bool, theme: &Theme) -> Line<'static
     Line::from(spans)
 }
 
+pub(super) fn draw_scrollbar(
+    frame: &mut Frame,
+    rect: Rect,
+    max: usize,
+    offset: usize,
+    style: Style,
+) {
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("█")
+        .thumb_style(style);
+    let mut state = ScrollbarState::new(max + 1)
+        .position(offset)
+        .viewport_content_length(rect.height as usize);
+    frame.render_stateful_widget(bar, rect, &mut state);
+}
+
 pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     model.area = area;
@@ -384,6 +405,14 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     // renders its buffer soft-wrapped (Feature 1) and its
     // other rows as before — no marker while editing.
     let view_mode = model.edit.is_none();
+    let chrome_rows = usize::from(framed);
+    let outline_max = model
+        .rows
+        .len()
+        .saturating_sub(chrome_rows + content_rect.height as usize);
+    let outline_bar = view_mode && content_rect.width > 1 && outline_max > 0;
+    let mut text_rect = content_rect;
+    text_rect.width -= u16::from(outline_bar);
     // While a text selection is active in the edit buffer,
     // the whole-row selection reversal steps aside: the
     // reversed cells are exactly the selected ones (each
@@ -395,7 +424,7 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
         .is_some_and(|e| e.has_selection());
     for (i, row) in model.rows[first..end].iter().enumerate() {
         let row = if view_mode {
-            with_clip_marker(row, content_rect.width as usize)
+            with_clip_marker(row, text_rect.width as usize)
         } else {
             Cow::Borrowed(row)
         };
@@ -411,7 +440,7 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     if let Some(bg) = ui.background {
         content_style = content_style.bg(bg);
     }
-    frame.render_widget(Paragraph::new(lines).style(content_style), content_rect);
+    frame.render_widget(Paragraph::new(lines).style(content_style), text_rect);
     if let Some(footer) = footer_rect {
         let mut footer_style = Style::default();
         if let Some(bg) = ui.chrome_background {
@@ -452,7 +481,7 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     // Ctrl+C copy can never drift apart.
     if let Some(sel) = model.selection {
         let region = match sel.region {
-            crate::textsel::SelRegion::Outline => Some(content_rect),
+            crate::textsel::SelRegion::Outline => Some(text_rect),
             crate::textsel::SelRegion::Panel => panel_rect,
         };
         if let Some(rect) = region {
@@ -460,14 +489,27 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
                 crate::textsel::selection_text(frame.buffer_mut(), &sel, rect);
             crate::textsel::paint_selection(frame.buffer_mut(), &sel, rect);
         }
-    } else if let Some(sel) = model.section_text_selection(first, content_rect) {
+    } else if let Some(sel) = model.section_text_selection(first, text_rect) {
         // A title click's section selection: the same
         // extraction and paint, over the section's
         // visible span synthesised at draw time (see
         // `section_text_selection`).
         model.selection_text =
-            crate::textsel::selection_text(frame.buffer_mut(), &sel, content_rect);
-        crate::textsel::paint_selection(frame.buffer_mut(), &sel, content_rect);
+            crate::textsel::selection_text(frame.buffer_mut(), &sel, text_rect);
+        crate::textsel::paint_selection(frame.buffer_mut(), &sel, text_rect);
+    }
+    let thumb = Style::default().fg(ui.accent);
+    if outline_bar {
+        draw_scrollbar(
+            frame,
+            content_rect,
+            outline_max,
+            first.saturating_sub(chrome_rows),
+            thumb,
+        );
+    }
+    if panel_rect.is_some() {
+        model.draw_ai_scrollbar(frame, thumb);
     }
 }
 

@@ -6412,8 +6412,8 @@ impl Model {
             }
             KeyCode::Up => self.ai_scroll(-1),
             KeyCode::Down => self.ai_scroll(1),
-            KeyCode::PageUp => self.ai_scroll(-(self.panel_rows() as i32)),
-            KeyCode::PageDown => self.ai_scroll(self.panel_rows() as i32),
+            KeyCode::PageUp => self.ai_scroll(-(self.ai.last_visible as i32)),
+            KeyCode::PageDown => self.ai_scroll(self.ai.last_visible as i32),
             KeyCode::Backspace => {
                 self.ai_delete(-1);
             }
@@ -7081,6 +7081,26 @@ impl Model {
         )
     }
 
+    pub(super) fn draw_ai_scrollbar(&self, frame: &mut Frame, style: Style) {
+        let Some(inner) = self.ai.rect else {
+            return;
+        };
+        let visible = self.ai.last_visible;
+        let max = self.ai.last_total.saturating_sub(visible);
+        if inner.width > 2
+            && visible > 0
+            && visible < inner.height as usize
+            && max > 0
+            && self.ai.dropdown.is_none()
+            && self.ai.form.is_none()
+            && self.ai.credential_form.is_none()
+            && self.ai.model_entry.is_none()
+        {
+            let rect = Rect::new(inner.x, inner.y, inner.width, visible as u16);
+            render::draw_scrollbar(frame, rect, max, self.ai.scroll, style);
+        }
+    }
+
     pub(super) fn render_ai_panel(&mut self, frame: &mut Frame, rect: Rect) -> Option<(u16, u16)> {
         let ui = self.theme.ui().clone();
         // The title is the provider/model chip
@@ -7170,7 +7190,14 @@ impl Model {
         let (input_lines, cursor_line, cursor_col) = self.ai_input_render(width);
         let input_h = input_lines.len() as u16;
         let transcript_h = inner.height.saturating_sub(1 + input_h);
-        let all = self.ai_transcript_lines(width);
+        let mut all = self.ai_transcript_lines(width);
+        let transcript_bar = width > 2
+            && transcript_h > 0
+            && all.len() > transcript_h as usize
+            && self.ai.dropdown.is_none();
+        if transcript_bar {
+            all = self.ai_transcript_lines(width - 1);
+        }
         self.ai.last_total = all.len();
         self.ai.last_visible = transcript_h as usize;
         let max_scroll = all.len().saturating_sub(transcript_h as usize);
@@ -7238,7 +7265,12 @@ impl Model {
         self.ai.thinking_hits = hits;
         frame.render_widget(
             Paragraph::new(rendered),
-            Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width - u16::from(transcript_bar),
+                transcript_h,
+            ),
         );
         let preview = self.ai_preview();
         frame.render_widget(

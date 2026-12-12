@@ -184,12 +184,13 @@ next time the panel opens.
   **Esc cancels**: the partial answer stays in the
   transcript, marked `(cancelled)`. Otherwise Esc
   closes the panel.
-- ↑/↓ and PgUp/PgDn (or the mouse wheel over the
-  panel) scroll the transcript; scrolling back down to
-  the bottom resumes following the stream. The mouse
-  wheel over the code/outline view above the panel
-  scrolls that view instead, so the code stays
-  scrollable while the panel is open.
+- **↑/↓** scrolls the transcript by one line and **PgUp/PgDn**
+  scrolls it by one visible page. Scrolling to the bottom
+  resumes following the stream.
+- **Alt+PgUp/Alt+PgDn** scrolls the code viewer by one page
+  while keeping the current code selection and AI input in place.
+  The mouse wheel scrolls the pane under the pointer. Each pane
+  shows its own right-hand scrollbar when there is more to read.
 - The model's **thinking** (its reasoning channel, when
   the provider returns one) renders under a one-line
   `▾ thinking` header, expanded while it streams and
