@@ -1451,12 +1451,19 @@ impl Model {
     /// title and footer rows are never mistaken for content
     /// rows. Minimum 1, as before.
     fn content_height(&self) -> usize {
-        (self.area.height as usize)
+        let available = (self.area.height as usize)
             .saturating_sub(if self.framed() { 2 } else { 0 })
             .saturating_sub(if self.has_footer_row() { 1 } else { 0 })
-            .saturating_sub(if self.search.bar_open { 1 } else { 0 })
-            .saturating_sub(if self.ai.open { self.panel_rows() } else { 0 })
-            .max(1)
+            .saturating_sub(if self.search.bar_open { 1 } else { 0 });
+        (available - self.visible_panel_rows(available)).max(1)
+    }
+
+    fn visible_panel_rows(&self, available: usize) -> usize {
+        if self.ai.open && available > 2 {
+            self.panel_rows().min(available - 1)
+        } else {
+            0
+        }
     }
 
     /// The AI panel's height in rows: ~40% of the
@@ -1652,39 +1659,25 @@ impl Model {
         // click on a thinking header toggles it, and no
         // other gesture reaches the rows behind it.
         //
-        // The boundary is the panel's DRAWN top row
-        // (`ai.outer_rect`, recorded by the last draw —
-        // the same ground truth the thinking-header hit
-        // test uses), not a recomputation from the
-        // terminal size and the panel-height formula: the
-        // first cut's recomputed boundary disagreed with
-        // the drawn layout on Jojo's Windows terminal, so
-        // part of the outline was routed to the transcript
-        // (invisible when the transcript already sat at
-        // its bottom: "can't scroll down, nothing moves").
-        // Before the first draw there is no drawn rect
-        // yet; the computed top is the fallback. Verified
-        // on Jojo's machine via a temporary event log
-        // (2026-12-11): with panel_top = 20 and the
-        // outline on rows 7..19, every wheel in the
-        // outline scrolled it (0→16 and back); wheels at
-        // row 20 and below are the panel's by design.
+        // Use the panel's drawn bounds so wheel routing follows the frame
+        // even when the terminal dimensions and the last draw disagree.
         if self.ai.open {
             match m.kind {
                 MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                    let down = matches!(m.kind, MouseEventKind::ScrollDown);
-                    let panel_top = match self.ai.outer_rect {
-                        Some(rect) => rect.y,
-                        None => {
-                            self.content_origin().1 + self.content_height() as u16
-                        }
-                    };
-                    if m.row < panel_top {
-                        self.scroll_by(if down { 3 } else { -3 });
-                    } else if down {
-                        self.ai_scroll(3);
-                    } else {
-                        self.ai_scroll(-3);
+                    let delta = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+                    let pos = (m.column, m.row).into();
+                    let (x, y) = self.content_origin();
+                    let outline_end = self.ai.outer_rect.map_or_else(
+                        || y.saturating_add(self.content_height() as u16),
+                        |rect| rect.y,
+                    );
+                    let outline = Rect::new(
+                        x, y, self.content_width(), outline_end.saturating_sub(y),
+                    );
+                    if self.ai.outer_rect.is_some_and(|rect| rect.contains(pos)) {
+                        self.ai_scroll(delta);
+                    } else if outline.contains(pos) {
+                        self.scroll_by(delta as isize);
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {

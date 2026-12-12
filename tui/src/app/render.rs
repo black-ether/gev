@@ -352,8 +352,8 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     // The AI panel, when open, takes the content area's
     // bottom rows (still above the footer); the outline
     // keeps what is above it.
-    let (content_rect, panel_rect) = if model.ai.open && content_rect.height > 2 {
-        let ph = (model.panel_rows() as u16).min(content_rect.height - 1);
+    let ph = model.visible_panel_rows(content_rect.height as usize) as u16;
+    let (content_rect, panel_rect) = if ph > 0 {
         (
             Rect::new(
                 content_rect.x,
@@ -369,6 +369,11 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
             )),
         )
     } else {
+        model.ai.outer_rect = None;
+        model.ai.rect = None;
+        model.ai.thinking_hits.clear();
+        model.ai.dropdown_hits.clear();
+        model.ai.form_hits.clear();
         (content_rect, None)
     };
     let first = model.first_rendered_index();

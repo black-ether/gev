@@ -3238,6 +3238,43 @@ fn wheel_over_the_outline_scrolls_it_while_the_ai_panel_is_open_framed() {
 }
 
 #[test]
+fn panel_open_wheel_ignores_frame_chrome() {
+    let src = "fn f() {\n    x();\n}\n".repeat(20);
+    let (mut m, path) = temp_model("panelwheelchrome", &src);
+    set_viewport_framed(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    for i in 0..40 {
+        m.ai.entries.push(AiEntry::Notice(format!("note {i:02}")));
+    }
+    let _ = draw_text(&mut m, 80, 24);
+    mouse(&mut m, MouseEventKind::ScrollUp, 10, 12);
+    let before = draw_text(&mut m, 80, 24);
+    mouse(&mut m, MouseEventKind::ScrollDown, 10, 0);
+    mouse(&mut m, MouseEventKind::ScrollDown, 0, 2);
+    mouse(&mut m, MouseEventKind::ScrollDown, 10, 22);
+    assert_eq!(draw_text(&mut m, 80, 24), before);
+    std::fs::remove_file(path).expect("temp file is cleaned up");
+}
+
+#[test]
+fn panel_open_wheel_reaches_the_whole_outline_when_panel_is_hidden() {
+    let src = "fn f() {\n    x();\n}\n".repeat(20);
+    let (mut m, path) = temp_model("panelwheelhidden", &src);
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai(&mut m, "http://127.0.0.1:9");
+    let _ = draw_text(&mut m, 80, 24);
+    assert!(m.ai.outer_rect.is_some());
+
+    // With only two content rows, the renderer gives both to the outline.
+    let _ = draw_text(&mut m, 80, 2);
+    mouse(&mut m, MouseEventKind::ScrollDown, 10, 1);
+    assert_eq!(m.content_height(), 2);
+    assert_eq!(m.scroll, 3);
+    assert!(m.ai.outer_rect.is_none());
+    std::fs::remove_file(path).expect("temp file is cleaned up");
+}
+
+#[test]
 fn wheel_routing_follows_the_drawn_panel_top_not_the_computed_one() {
     // Regression pin for Jojo's Windows report
     // (2026-12-11): the first routing recomputed the
