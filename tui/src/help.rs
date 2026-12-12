@@ -137,6 +137,8 @@ keys — view:
   Enter edit section    c compact    m comments    t theme preset
   / find    n / N next / previous match    a ask AI    q / Esc quit
   mouse drag selects rendered text; Ctrl+C copies the selection
+  double-click selects a line or section    Shift+click / Shift+↑/↓ extends
+  Ctrl+A selects the file    Delete / Backspace opens a deletion draft
 
 keys — AI panel:  Enter ask    Ctrl+P switch provider / model    Esc close
 
@@ -144,14 +146,12 @@ keys — edit:
   Ctrl+S save and stay    Ctrl+Z undo    Ctrl+Shift+Z / Ctrl+Y redo
   Esc discard (asks first when dirty)    Ctrl+F find in this section
   Ctrl+C copy    Ctrl+X cut    Shift+arrows extend the selection
+  Ctrl+A select all    Ctrl+Backspace delete previous word
 
 config:
-  ~/.config/gev/theme.toml  the Custom theme preset — created
-      on first run; see docs/tui/THEME.md
-  ~/.config/gev/state.toml  remembered preset, compact, comments
-      + AI provider/model choices (written by gev)
-  ~/.config/gev/ai.toml  AI provider for the a key — created
-      on first run; see docs/tui/AI.md
+  ~/.config/gev/theme.toml  Custom theme (docs/tui/THEME.md)
+  ~/.config/gev/state.toml  saved view and AI choices
+  ~/.config/gev/ai.toml     AI providers (docs/tui/AI.md)
 
 languages:
   tree-sitter outline + colour:

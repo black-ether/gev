@@ -10,8 +10,7 @@
 //! the app-level gesture layer over it), a plain
 //! release performs the deferred click. In edit
 //! mode, presses place the buffer cursor, a second
-//! press on the same cell selects the run under the
-//! pointer, and drags extend the buffer selection
+//! press on the same line selects that line, and drags extend the buffer selection
 //! from an `EditDrag` anchor. The router that feeds
 //! events here — `Model::handle_mouse`, which also
 //! serves the find bar and the AI panel — stays in
@@ -20,24 +19,18 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::MouseEvent;
+use crossterm::event::{KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 
 use crate::model::{self, RowKind};
 
 use super::Model;
 
-/// An in-progress edit-mode mouse drag (item 3): the
-/// press position is the selection's fixed end, and the
-/// active end follows the pointer. When the gesture began
-/// as a double-click, `word` holds the run it selected:
-/// dragging then extends word-wise from that run (the
-/// fixed end flips to whichever edge of the run the
-/// pointer is extending away from).
+/// Fixed drag anchor, plus the whole line selected by a double-click.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EditDrag {
     anchor: (usize, usize),
-    word: Option<((usize, usize), (usize, usize))>,
+    line: Option<((usize, usize), (usize, usize))>,
 }
 
 /// An in-progress left-press in view mode or the AI
@@ -58,22 +51,16 @@ pub(super) struct PendingPress {
     /// The outline row index a release-click would act
     /// on (outline presses only).
     outline_idx: Option<usize>,
-    /// The press landed on a section header's TITLE
-    /// TEXT — past the gutter (the line-number column,
-    /// the fold marker and the `|`; see `press_begin`)
-    /// — rather than on the gutter itself. The two
-    /// zones are the row's two click actions: the
-    /// gutter is the fold control (its marker is the
-    /// fold glyph), the title text is the section's
-    /// name, and a click there selects the section.
-    /// Always false for non-section rows.
-    on_title_text: bool,
-    /// The press is the second half of a double-click:
-    /// its release must not re-act (the first click
-    /// already did) — the old press-time suppression,
-    /// carried to the release.
-    suppressed: bool,
+    fold_gutter: bool,
+    double_click: bool,
+    range_anchor: Option<usize>,
     down_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ViewSelection {
+    Rows { anchor: usize, end: usize },
+    All,
 }
 
 impl Model {
@@ -125,8 +112,8 @@ impl Model {
     }
 
     /// Edit-mode left press (item 3): place the cursor in
-    /// the buffer — or, on a second press on the same cell
-    /// within ~350 ms, select the run under the pointer.
+    /// the buffer — or, on a second press on the same line
+    /// within 350 ms, select the whole line.
     /// Presses on the file header, the status line, rows
     /// outside the edit block, or anywhere outside the
     /// viewport are ignored; a press in blank space below
@@ -153,35 +140,36 @@ impl Model {
             self.edit_drag = None;
             return;
         };
-        // Double-click: a second press on the same cell
-        // within the window selects the run there.
         let now = Instant::now();
-        if let Some((t, c, r)) = self.last_edit_click {
-            if c == m.column && r == m.row && now.duration_since(t) < Duration::from_millis(350) {
-                self.last_edit_click = None;
-                let range = self.edit.as_mut().and_then(|e| e.select_run_at(pos));
+        if self.last_edit_click.is_some_and(|(time, line)| {
+            line == pos.0 && now.duration_since(time) < Duration::from_millis(350)
+        }) {
+            self.last_edit_click = None;
+            if let Some(edit) = &mut self.edit {
+                let (start, end) = edit.line_range_at(pos.0);
+                edit.mouse_extend(start, end);
                 self.edit_drag = Some(EditDrag {
-                    anchor: range.map_or(pos, |(start, _)| start),
-                    word: range,
+                    anchor: start,
+                    line: Some((start, end)),
                 });
-                self.rebuild();
-                return;
             }
+            self.rebuild();
+            return;
         }
-        self.last_edit_click = Some((now, m.column, m.row));
+        self.last_edit_click = Some((now, pos.0));
         if let Some(edit) = &mut self.edit {
             edit.mouse_place(pos);
         }
         self.edit_drag = Some(EditDrag {
             anchor: pos,
-            word: None,
+            line: None,
         });
         self.rebuild();
     }
 
     /// Edit-mode drag (item 3): the selection's active end
     /// follows the pointer, anchored at the press position
-    /// (or extending word-wise from a double-click's run).
+    /// (or extending by whole lines after a double-click).
     /// Edge auto-scroll is event-driven and deliberately
     /// simple: a drag event reported above the viewport
     /// scrolls up one display row and targets the first
@@ -212,106 +200,116 @@ impl Model {
         let Some(pos) = self.edit_position_at(row_idx, col, true) else {
             return;
         };
-        match drag.word {
-            // Extending a double-click's run: word-wise —
-            // the active end jumps to the run boundary on
-            // the pointer's side, the run's other edge
-            // becomes the fixed end; back inside the run,
-            // the original selection is restored.
-            Some((start, end)) => {
-                let target = self.edit.as_ref().and_then(|e| e.run_range_at(pos));
-                if pos < start {
-                    let to = target.map_or(pos, |(s, _)| s);
-                    if let Some(edit) = &mut self.edit {
-                        edit.mouse_extend(end, to);
+        if let Some(edit) = &mut self.edit {
+            match drag.line {
+                Some((start, end)) => {
+                    let (target_start, target_end) = edit.line_range_at(pos.0);
+                    if target_start < start {
+                        edit.mouse_extend(end, target_start);
+                    } else {
+                        edit.mouse_extend(start, target_end);
                     }
-                } else if pos > end {
-                    let to = target.map_or(pos, |(_, e)| e);
-                    if let Some(edit) = &mut self.edit {
-                        edit.mouse_extend(start, to);
-                    }
-                } else if let Some(edit) = &mut self.edit {
-                    edit.mouse_extend(start, end);
                 }
-            }
-            None => {
-                if let Some(edit) = &mut self.edit {
-                    edit.mouse_extend(drag.anchor, pos);
-                }
+                None => edit.mouse_extend(drag.anchor, pos),
             }
         }
         self.rebuild();
     }
 
-    /// Forget any selection — a rendered-text
-    /// selection and a title click's section
-    /// selection alike (and the text extracted for
-    /// it). Clicking elsewhere, scrolling, a
-    /// keypress, or a mode/view switch all land
-    /// here — the selection is a transient reading
-    /// aid, not a state the viewer keeps.
     pub(super) fn clear_selection(&mut self) {
         self.selection = None;
-        self.selection_section = None;
+        self.view_selection = None;
         self.selection_text.clear();
     }
 
-    /// The section selection as a rendered-text
-    /// selection over the section's VISIBLE span —
-    /// its header row through the last rendered row
-    /// that belongs to it (its own body rows and
-    /// every descendant row, in row order) — for the
-    /// draw: painted and text-extracted by exactly
-    /// the machinery a drag selection uses, so the
-    /// highlight and the Ctrl+C copy are the same
-    /// REVERSED language. `first` is the first
-    /// rendered row index and `rect` the outline's
-    /// content rect; the span is clamped to the
-    /// viewport (a section taller than the screen
-    /// paints its visible part — its TARGET is the
-    /// full range regardless; see
-    /// `selection_target`). `None` when no section
-    /// is selected or its header is not on screen.
+    pub(super) fn view_selection_anchor(&self) -> usize {
+        match self.view_selection {
+            Some(ViewSelection::Rows { anchor, .. }) => anchor,
+            _ => self.selected,
+        }
+    }
+
+    pub(super) fn select_view_rows(&mut self, anchor: usize, end: usize) {
+        self.clear_selection();
+        self.view_selection = Some(ViewSelection::Rows { anchor, end });
+    }
+
+    pub(super) fn extend_view_selection(&mut self, down: bool) {
+        if matches!(self.rows[self.selected].kind, RowKind::Section { .. }) {
+            let is_section = |row: &model::Row| matches!(row.kind, RowKind::Section { .. });
+            let target = if down {
+                self.rows[self.selected + 1..]
+                    .iter()
+                    .position(is_section)
+                    .map(|offset| self.selected + 1 + offset)
+            } else {
+                self.rows[..self.selected].iter().rposition(is_section)
+            };
+            if let Some(target) = target {
+                self.selected = target;
+                self.ensure_selected_visible();
+                return;
+            }
+        }
+        self.move_selection(if down { 1 } else { -1 });
+    }
+
+    fn view_row_range(&self, row: &model::Row) -> Option<(usize, usize)> {
+        match &row.kind {
+            RowKind::Section { head, .. } => {
+                let section = model::section_at(self.active_sections(), head);
+                Some((section.start_line, section.end_line.max(section.start_line)))
+            }
+            RowKind::Body { line_no, .. } | RowKind::RootLine { line_no } => {
+                Some((*line_no, *line_no))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn view_selection_range(&self) -> Option<(usize, usize)> {
+        match self.view_selection? {
+            ViewSelection::All => (!self.lines.is_empty()).then_some((1, self.lines.len())),
+            ViewSelection::Rows { anchor, end } => self
+                .rows
+                .get(anchor.min(end)..=anchor.max(end))?
+                .iter()
+                .filter_map(|row| self.view_row_range(row))
+                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d))),
+        }
+    }
+
+    /// Convert the visible portion of a structural selection to screen cells.
     pub(super) fn section_text_selection(
         &self,
         first: usize,
         rect: Rect,
     ) -> Option<crate::textsel::TextSelection> {
-        let head = self.selection_section.as_ref()?;
-        let header = self.rows.iter().position(|r| {
-            matches!(&r.kind, RowKind::Section { head: h, .. } if h == head)
-        })?;
-        if header < first || rect.width == 0 || rect.height == 0 {
+        if rect.width == 0 || rect.height == 0 {
             return None;
         }
-        let mut last = header;
-        for (i, row) in self.rows.iter().enumerate().skip(header + 1) {
-            let belongs = match &row.kind {
-                RowKind::Body { owner, .. } => {
-                    owner.len() >= head.len() && owner[..head.len()] == head[..]
+        let (start, end) = match self.view_selection? {
+            ViewSelection::All => (1, self.rows.len().checked_sub(1)?),
+            ViewSelection::Rows { anchor, end } => {
+                let mut last = anchor.max(end);
+                let (_, source_end) = self.view_selection_range()?;
+                while self.rows.get(last + 1).is_some_and(|row| {
+                    self.view_row_range(row).is_some_and(|(line, _)| line <= source_end)
+                }) {
+                    last += 1;
                 }
-                RowKind::Section { head: h, .. } => {
-                    h.len() > head.len() && h[..head.len()] == head[..]
-                }
-                _ => false,
-            };
-            if !belongs {
-                break;
+                (anchor.min(end).max(1), last)
             }
-            last = i;
-        }
-        let bottom = first + rect.height as usize;
-        if header >= bottom {
+        };
+        let start = start.max(first);
+        let end = end.min(first + rect.height as usize - 1);
+        if start > end {
             return None;
         }
-        let last = last.min(bottom - 1);
         Some(crate::textsel::TextSelection {
             region: crate::textsel::SelRegion::Outline,
-            anchor: (rect.x, rect.y + (header - first) as u16),
-            end: (
-                rect.x + rect.width - 1,
-                rect.y + (last - first) as u16,
-            ),
+            anchor: (rect.x, rect.y + (start - first) as u16),
+            end: (rect.x + rect.width - 1, rect.y + (end - first) as u16),
         })
     }
 
@@ -363,7 +361,8 @@ impl Model {
     /// else falls through to the ordinary dispatch —
     /// and, like any click elsewhere, clears an
     /// existing selection (the caller does that).
-    pub(super) fn press_begin(&mut self, column: u16, row: u16) -> bool {
+    pub(super) fn press_begin(&mut self, event: MouseEvent) -> bool {
+        let MouseEvent { column, row, modifiers, .. } = event;
         use crate::textsel::SelRegion;
         if self.search.bar_open {
             // The find bar owns the mouse while it is
@@ -382,8 +381,9 @@ impl Model {
                         column,
                         row,
                         outline_idx: None,
-                        on_title_text: false,
-                        suppressed: false,
+                        fold_gutter: false,
+                        double_click: false,
+                        range_anchor: None,
                         down_at: Instant::now(),
                     });
                     self.clear_selection();
@@ -403,44 +403,26 @@ impl Model {
         {
             return false;
         }
-        // The double-click bookkeeping, as the old
-        // press-time handler ran it: a second press on
-        // the same row within 350 ms belongs to the
-        // same click, and its release must not re-act.
         let now = Instant::now();
-        let mut suppressed = false;
-        if let Some((t, r)) = self.last_click {
-            if r == idx && now.duration_since(t) < Duration::from_millis(350) {
-                suppressed = true;
-                self.last_click = None;
-            }
-        }
-        // Which click zone of a section header the
-        // press landed in: the header text is
-        // `{number:>width} {marker} | {title…}`, so
-        // the gutter spans columns `0..=width + 3`
-        // (number, space, marker, space, `|`) and the
-        // title text begins after it. Only section
-        // rows have zones at all.
-        let on_title_text =
-            if matches!(self.rows[idx].kind, RowKind::Section { .. }) {
-                let width = model::gutter_width(self.lines.len(), 0);
-                (column - ox) as usize > width + 3
-            } else {
-                false
-            };
-        // Row selection still lands on the press,
-        // exactly as before; only the section toggle is
-        // deferred to the release, so a drag can
-        // supersede the click entirely.
+        let range_anchor = modifiers.contains(KeyModifiers::SHIFT)
+            .then(|| self.view_selection_anchor());
+        let fold_gutter = matches!(self.rows[idx].kind, RowKind::Section { .. })
+            && (column - ox) as usize <= model::gutter_width(self.lines.len(), 0) + 3;
+        let double_click = range_anchor.is_none()
+            && self.last_click.is_some_and(|(time, index, gutter)| {
+                index == idx && gutter == fold_gutter
+                    && now.duration_since(time) < Duration::from_millis(350)
+            });
+        self.last_click = None;
         self.selected = idx;
         self.press = Some(PendingPress {
             region: SelRegion::Outline,
             column,
             row,
             outline_idx: Some(idx),
-            on_title_text,
-            suppressed,
+            fold_gutter,
+            double_click,
+            range_anchor,
             down_at: now,
         });
         self.clear_selection();
@@ -501,45 +483,22 @@ impl Model {
         match p.region {
             crate::textsel::SelRegion::Outline => {
                 if let Some(idx) = p.outline_idx {
-                    if !self.ai.open && !p.suppressed {
-                        self.last_click = Some((p.down_at, idx));
-                    }
-                    if let Some(RowKind::Section { head, .. }) =
-                        self.rows.get(idx).map(|r| &r.kind)
-                    {
-                        let head = head.clone();
-                        if p.on_title_text {
-                            // The title text is the
-                            // section's name: clicking
-                            // it SELECTS the section
-                            // (see `selection_section`)
-                            // — with the panel open or
-                            // closed, and never as a
-                            // fold toggle.
-                            self.selection_section = Some(head);
-                        } else if !self.ai.open && !p.suppressed {
-                            // The gutter — the fold
-                            // marker's zone — keeps the
-                            // click's original action,
-                            // the fold toggle. While
-                            // the AI panel is open it
-                            // owns the clicks: an
-                            // outline press there only
-                            // ever served a possible
-                            // drag (or, on the title
-                            // text, the selection
-                            // above).
-                            self.toggle(&head);
-                            self.ensure_selected_visible();
+                    if let Some(anchor) = p.range_anchor {
+                        self.select_view_rows(anchor, idx);
+                    } else if p.double_click {
+                        if !p.fold_gutter {
+                            self.select_view_rows(idx, idx);
+                        }
+                    } else {
+                        self.last_click = Some((p.down_at, idx, p.fold_gutter));
+                        if p.fold_gutter && !self.ai.open {
+                            if let RowKind::Section { head, .. } = &self.rows[idx].kind {
+                                self.toggle(&head.clone());
+                                self.ensure_selected_visible();
+                            }
                         }
                     }
                 }
-                // The gesture has settled the outline
-                // selection — a drag finalised above, a
-                // title click's section selection, or a
-                // plain click that cleared it at the
-                // press: the open panel's target follows
-                // (see `ai_follow_selection`).
                 self.ai_follow_selection();
             }
             crate::textsel::SelRegion::Panel => {
@@ -624,6 +583,9 @@ impl Model {
     /// `clipboard_payload`, like the edit-mode copy)
     /// and report the count on the status line.
     pub(super) fn copy_rendered_selection(&mut self) {
+        if self.view_selection == Some(ViewSelection::All) {
+            self.selection_text = self.lines.join("\n");
+        }
         if self.selection_text.is_empty() {
             return;
         }

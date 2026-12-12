@@ -388,7 +388,7 @@ is visible rather than silent.
 
 The panel is also how you ask the model to *change*
 code. Select the lines you want changed — drag over
-them, or click a section's title text to select the
+them, or double-click a section's title text to select the
 whole section — then open the panel and ask in plain
 words ("rewrite this to use iterators", "add a short
 comment at the top of this function"). There is no

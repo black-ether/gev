@@ -165,11 +165,23 @@ impl Model {
         let section = model::section_at(&self.outline.sections, &path);
         let start_line = section.start_line;
 
-        // Gates, in order: file backing, then writability.
+        if !self.can_edit_file() {
+            return;
+        }
+
+        self.expanded.insert(path.clone());
+        let cursor_line = entry_line.map(|n| n - start_line).unwrap_or(0);
+        let section = model::section_at(&self.outline.sections, &path);
+        if let Some(state) = self.make_edit_state(path, section, depth, cursor_line) {
+            self.open_edit_state(state);
+        }
+    }
+
+    fn can_edit_file(&mut self) -> bool {
         if self.raw.is_none() {
             self.status =
                 Some("editing unavailable: this view has no file backing".to_string());
-            return;
+            return false;
         }
         let writable = match std::fs::metadata(&self.path) {
             Ok(meta) if !meta.permissions().readonly() => {
@@ -187,15 +199,47 @@ impl Model {
             self.refresh_header();
             self.status = Some("editing unavailable: file is read-only".to_string());
             self.rebuild();
+            return false;
+        }
+        true
+    }
+
+    /// Start a whole-file draft for an outline selection that can cross sections.
+    pub(super) fn delete_view_lines(&mut self, start: usize, end: usize) {
+        if self.view == ViewKind::Comments {
+            self.status = Some("editing isn't available in comments view yet".to_string());
             return;
         }
-
-        self.expanded.insert(path.clone());
-        let cursor_line = entry_line.map(|n| n - start_line).unwrap_or(0);
-        let section = model::section_at(&self.outline.sections, &path);
-        let Some(state) = self.make_edit_state(path, section, depth, cursor_line) else {
+        if !self.can_edit_file() {
             return;
-        };
+        }
+        let raw = self.raw.as_ref().expect("checked file backing");
+        if start == 0 || end < start || end > raw.lines.len() {
+            return;
+        }
+        let mut state = EditState::new(
+            Vec::new(),
+            1,
+            (1, raw.lines.len()),
+            raw.lines
+                .iter()
+                .map(|line| BufLine {
+                    text: line.text.clone(),
+                    ending: line.ending,
+                })
+                .collect(),
+            start - 1,
+            0,
+            1,
+            raw.dominant_ending(),
+            None,
+        );
+        state.delete_lines(start - 1, end - 1);
+        self.clear_selection();
+        self.open_edit_state(state);
+    }
+
+    fn open_edit_state(&mut self, state: EditState) {
         self.live = make_live(
             &self.outline.lang,
             self.lines.clone(),
@@ -537,6 +581,7 @@ impl Model {
             return;
         };
         let (orig_range, path) = (edit.orig_range, edit.path.clone());
+        let whole_file = path.is_empty();
         let buffer_lines: Vec<RawLine> = edit
             .lines
             .iter()
@@ -674,10 +719,12 @@ impl Model {
                 self.edit = None;
                 self.live = None;
                 self.cursor_pos = None;
-                self.status = Some(
+                self.status = Some(if whole_file {
+                    "saved".to_string()
+                } else {
                     "saved — that section no longer exists in the new outline; edit closed"
-                        .to_string(),
-                );
+                        .to_string()
+                });
             }
         }
         // The save refreshed (or closed) the buffer: no
@@ -748,6 +795,7 @@ impl Model {
     }
 
     pub(super) fn handle_edit_key(&mut self, key: KeyEvent) -> bool {
+        self.last_edit_click = None;
         // A pending reload offer (a refused save) swallows
         // all keys: `y` reloads and discards the buffer —
         // in a create session, it opens the now-existing
@@ -801,6 +849,13 @@ impl Model {
             // `take_clipboard_osc52`).
             KeyCode::Char('c' | 'C') if ctrl => self.copy_or_cut_selection(false),
             KeyCode::Char('x' | 'X') if ctrl => self.copy_or_cut_selection(true),
+            KeyCode::Char('a' | 'A') if ctrl => {
+                if let Some(edit) = &mut self.edit {
+                    edit.mouse_extend((0, 0), edit.buffer_end());
+                }
+                self.rebuild();
+                self.ensure_selected_visible();
+            }
             KeyCode::Char('s') if ctrl => self.save_edit(),
             // Undo / redo (the undo checkpoint). Ctrl+Z
             // undoes. Redo is Ctrl+Shift+Z or Ctrl+Y:

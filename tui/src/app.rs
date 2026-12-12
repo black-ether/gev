@@ -179,20 +179,8 @@ pub struct Model {
     /// in the AI panel, copied with Ctrl+C. Never set
     /// in edit mode (the buffer has its own selection).
     pub selection: Option<crate::textsel::TextSelection>,
-    /// The section a title-text click selected (see
-    /// `mouse::PendingPress`): the head path of the
-    /// section whose header text was clicked. A
-    /// selection in its own right — painted over the
-    /// section's visible span in the text selection's
-    /// REVERSED language, and read by
-    /// `selection_target` as the section's full
-    /// range — but row-addressed rather than
-    /// cell-addressed, so it names the section
-    /// however tall its rendered span is. Never set
-    /// alongside a text selection (every gesture
-    /// that creates one clears the other first), and
-    /// cleared wherever `clear_selection` clears.
-    pub selection_section: Option<Path>,
+    /// Explicit outline selection, independent of the focused row.
+    view_selection: Option<mouse::ViewSelection>,
     /// The selection's text, re-extracted from the
     /// frame buffer at every draw while a selection
     /// exists — the buffer is the ground truth of what
@@ -236,17 +224,10 @@ pub struct Model {
     pub area: Rect,
     /// Last known terminal size (columns, rows).
     pub term_size: (u16, u16),
-    /// Last left-click (time, row index), for treating a
-    /// double-click as a single click (Step 0 has no distinct
-    /// double-click action).
-    last_click: Option<(Instant, usize)>,
-    /// Last edit-mode left press (time, terminal column,
-    /// terminal row), for double-click detection in edit
-    /// mode (item 3: a second press on the SAME CELL within
-    /// ~350 ms selects the run under the pointer). Kept
-    /// separate from `last_click`: view mode keys its
-    /// debounce on the row index, edit mode on the cell.
-    last_edit_click: Option<(Instant, u16, u16)>,
+    /// Last outline click (time, row, fold gutter).
+    last_click: Option<(Instant, usize, bool)>,
+    /// Last edit-mode press (time, logical line).
+    last_edit_click: Option<(Instant, usize)>,
     /// The in-progress edit-mode drag, if any (item 3).
     /// Set by a press inside the edit block, followed by
     /// Drag events, cleared by the button's release — and
@@ -421,7 +402,7 @@ impl Model {
             search: SearchState::default(),
             ai: ai_panel::AiPanel::default(),
             selection: None,
-            selection_section: None,
+            view_selection: None,
             selection_text: String::new(),
             press: None,
             read_only: false,
@@ -690,15 +671,8 @@ impl Model {
     fn rebuild(&mut self) {
         self.note_find_staleness();
         let edit_search = self.edit_search_lines();
-        // Create session (Step 2): there is no outline to
-        // splice the buffer into — the rows are the header
-        // plus the whole-file buffer's rows, rendered by the
-        // same `EditState::render_block` (through the live
-        // span provider) a section buffer uses. The gutter
-        // width derives from the buffer's baseline (one
-        // line) plus its live delta, i.e. the buffer's
-        // current line count.
-        if self.create {
+        // Whole-file buffers render directly under the header.
+        if self.edit.as_ref().is_some_and(|edit| edit.path.is_empty()) {
             let width = model::gutter_width(
                 self.lines.len(),
                 self.edit.as_ref().map_or(0, |e| e.delta()),
@@ -724,7 +698,11 @@ impl Model {
                 Some(edit) => {
                     let provider = match &self.live {
                         Some(live) => SpanProvider::live(live),
-                        None => SpanProvider::new(None, edit.start_line, edit.orig_line_count()),
+                        None => SpanProvider::new(
+                            self.highlights.as_ref(),
+                            edit.start_line,
+                            edit.orig_line_count(),
+                        ),
                     };
                     rows.extend(edit.render_block(width, &provider, &edit_search));
                     // Selection and the terminal cursor follow
@@ -1342,6 +1320,31 @@ impl Model {
         if key.code != KeyCode::Char('m') {
             self.comments_force = false;
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if self.edit.is_none() && !self.ai.open && !self.search.bar_open {
+            self.last_click = None;
+            match key.code {
+                KeyCode::Char('a' | 'A') if ctrl => {
+                    self.clear_selection();
+                    self.view_selection = Some(mouse::ViewSelection::All);
+                    return false;
+                }
+                KeyCode::Up | KeyCode::Down if shift => {
+                    let anchor = self.view_selection_anchor();
+                    self.extend_view_selection(key.code == KeyCode::Down);
+                    self.select_view_rows(anchor, self.selected);
+                    return false;
+                }
+                KeyCode::Backspace | KeyCode::Delete if self.view_selection.is_some() => {
+                    if let Some((start, end)) = self.view_selection_range() {
+                        self.delete_view_lines(start, end);
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
         // A rendered-text selection (view mode / AI
         // panel) intercepts two keys before anything
         // else: Esc clears it — instead of quitting the
@@ -1358,13 +1361,11 @@ impl Model {
         // open, an outline selection is the marker of
         // what was sent, so panel keys leave it entirely
         // alone (Esc closes the panel, Ctrl+C is the
-        // panel's own business then). A title click's
-        // section selection counts as an outline
-        // selection for every one of these rules.
+        // panel's own business then).
         if self.edit.is_none()
-            && (self.selection.is_some() || self.selection_section.is_some())
+            && (self.selection.is_some() || self.view_selection.is_some())
         {
-            let outline_sel = self.selection_section.is_some()
+            let outline_sel = self.view_selection.is_some()
                 || matches!(
                     self.selection,
                     Some(s) if s.region == crate::textsel::SelRegion::Outline
@@ -1643,12 +1644,16 @@ impl Model {
                     }
                 }
                 MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                    self.clear_selection();
+                    if self.selection.is_some() {
+                        self.clear_selection();
+                    }
+                    self.last_click = None;
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if self.press_begin(m.column, m.row) {
+                    if self.press_begin(m) {
                         return;
                     }
+                    self.last_click = None;
                     self.clear_selection();
                 }
                 MouseEventKind::Drag(MouseButton::Left) => {
@@ -1745,44 +1750,6 @@ impl Model {
             }
             MouseEventKind::Up(MouseButton::Left) if self.edit.is_some() => {
                 self.edit_drag = None;
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                // View mode: clicks outside the content rect
-                // (border, title and footer rows included)
-                // do nothing.
-                let (content_x, content_y) = self.content_origin();
-                let content_h = self.content_height();
-                if m.column < content_x
-                    || m.column >= content_x + self.content_width()
-                    || m.row < content_y
-                    || m.row >= content_y + content_h as u16
-                {
-                    return;
-                }
-                let idx = self.first_rendered_index() + (m.row - content_y) as usize;
-                if idx >= self.rows.len() {
-                    return;
-                }
-                // A double-click is a single click in Step 0: a
-                // second press on the same row within 350 ms is
-                // the same click, not a second toggle.
-                let now = Instant::now();
-                if let Some((t, r)) = self.last_click {
-                    if r == idx && now.duration_since(t) < Duration::from_millis(350) {
-                        self.last_click = None;
-                        return;
-                    }
-                }
-                self.last_click = Some((now, idx));
-                if matches!(self.rows[idx].kind, RowKind::FileHeader) {
-                    return;
-                }
-                self.selected = idx;
-                if let RowKind::Section { head, .. } = &self.rows[idx].kind {
-                    let head = head.clone();
-                    self.toggle(&head);
-                    self.ensure_selected_visible();
-                }
             }
             _ => {}
         }

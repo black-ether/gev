@@ -430,7 +430,7 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
         };
         lines.push(row_line(
             &row,
-            first + i == model.selected && !text_selection,
+            !view_mode && first + i == model.selected && !text_selection,
             &model.theme,
         ));
     }
@@ -459,14 +459,15 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     // The terminal cursor: in the AI panel's input while
     // the panel is open; in the find bar while that is
     // open; otherwise, while editing, at the buffer
-    // cursor when that is inside the content rect.
+    // cursor when it is visible. In view mode the cursor
+    // sits in the line-number gutter.
     if let Some(pos) = ai_cursor {
         frame.set_cursor_position(pos);
     } else if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
         if let Some(col) = layout.cursor_col {
             frame.set_cursor_position((rect.x.saturating_add(col as u16), rect.y));
         }
-    } else if let Some((row, col)) = model.cursor_pos {
+    } else if let Some((row, col)) = model.cursor_pos.or(view_mode.then_some((model.selected, 0))) {
         if row >= first && row < end && col < content_rect.width {
             frame.set_cursor_position((
                 content_rect.x.saturating_add(col),
@@ -489,14 +490,13 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
                 crate::textsel::selection_text(frame.buffer_mut(), &sel, rect);
             crate::textsel::paint_selection(frame.buffer_mut(), &sel, rect);
         }
-    } else if let Some(sel) = model.section_text_selection(first, text_rect) {
-        // A title click's section selection: the same
-        // extraction and paint, over the section's
-        // visible span synthesised at draw time (see
-        // `section_text_selection`).
-        model.selection_text =
-            crate::textsel::selection_text(frame.buffer_mut(), &sel, text_rect);
-        crate::textsel::paint_selection(frame.buffer_mut(), &sel, text_rect);
+    } else if model.view_selection.is_some() {
+        model.selection_text.clear();
+        if let Some(sel) = model.section_text_selection(first, text_rect) {
+            model.selection_text =
+                crate::textsel::selection_text(frame.buffer_mut(), &sel, text_rect);
+            crate::textsel::paint_selection(frame.buffer_mut(), &sel, text_rect);
+        }
     }
     let thumb = Style::default().fg(ui.accent);
     if outline_bar {

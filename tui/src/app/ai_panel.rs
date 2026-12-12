@@ -2121,10 +2121,7 @@ impl Model {
     /// every consumer (the panel open, the follow, the
     /// send) reads targets from here alone: a
     /// rendered-text selection contributes its covered
-    /// rows' ranges, and a title click's section
-    /// selection contributes its section's full range
-    /// — exactly the target dragging over the folded
-    /// header produces, built by the same code below.
+    /// rows' ranges, and a structural selection contributes its full source range.
     pub(super) fn selection_target(&self) -> Option<(ai::Target, Option<Path>)> {
         let ranges = match &self.selection {
             Some(sel) => {
@@ -2133,13 +2130,7 @@ impl Model {
                 }
                 self.selection_ranges(sel)
             }
-            None => match &self.selection_section {
-                Some(head) => {
-                    let s = section_at(self.active_sections(), head)?;
-                    vec![(s.start_line, s.end_line.max(s.start_line))]
-                }
-                None => return None,
-            },
+            None => vec![self.view_selection_range()?],
         };
         if ranges.is_empty() {
             return None;

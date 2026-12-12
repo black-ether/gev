@@ -526,6 +526,37 @@ impl EditState {
         (last, self.char_len(last))
     }
 
+    pub(crate) fn line_range_at(&self, line: usize) -> ((usize, usize), (usize, usize)) {
+        let (line, _) = self.clamp_pos((line, 0));
+        let end = if line + 1 < self.lines.len() {
+            (line + 1, 0)
+        } else {
+            self.buffer_end()
+        };
+        ((line, 0), end)
+    }
+
+    /// Delete an inclusive range of logical lines as one undoable edit.
+    pub(crate) fn delete_lines(&mut self, start: usize, end: usize) {
+        if start > end || end >= self.lines.len() {
+            return;
+        }
+        self.record(UndoKind::Other);
+        self.anchor = None;
+        self.lines.drain(start..=end);
+        if self.lines.is_empty() {
+            self.lines.push(BufLine {
+                text: String::new(),
+                ending: Ending::None,
+            });
+        }
+        self.cursor_line = start.min(self.lines.len() - 1);
+        self.cursor_col = 0;
+        self.dirty = true;
+        self.version += 1;
+        self.seal_undo();
+    }
+
     /// Mouse press (item 3): place the cursor at `pos`,
     /// collapsing any selection (the anchor clears). Pure
     /// cursor movement — no dirty, no version bump.

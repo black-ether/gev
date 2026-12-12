@@ -3067,40 +3067,20 @@ fn mouse_drag_across_a_wrap_boundary_selects_into_the_same_line() {
 }
 
 #[test]
-fn mouse_double_click_selects_the_word_then_the_punct_run() {
+fn mouse_double_click_selects_the_whole_edit_line() {
     let (mut m, path) = temp_model("mousedbl", TWO_ROOT_SRC);
     select_section(&mut m, &[0]);
     press(&mut m, KeyCode::Enter);
     set_viewport(&mut m, 80, 24, 0);
-    // "fn a() {": 'a' is char 3 -> display col 9, row 1.
-    // Two presses on the same cell, back to back.
-    mouse_down(&mut m, 9, 1);
-    mouse_up(&mut m, 9, 1);
-    mouse_down(&mut m, 9, 1);
+    click_at(&mut m, 9, 1);
+    assert!(!m.edit.as_ref().unwrap().has_selection());
+    click_at(&mut m, 10, 1);
     assert_eq!(
         m.edit.as_ref().unwrap().selection_range(),
-        Some(((0, 3), (0, 4))),
-        "double-click selects exactly the word"
+        Some(((0, 0), (1, 0)))
     );
-    mouse_up(&mut m, 9, 1);
-    // Typing replaces the mouse-made selection.
-    press(&mut m, KeyCode::Char('z'));
-    assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn z() {");
-    // The Punct run "()" (chars 4..6): double-click on
-    // its first cell (display col 10).
-    mouse_down(&mut m, 10, 1);
-    mouse_up(&mut m, 10, 1);
-    mouse_down(&mut m, 10, 1);
-    assert_eq!(
-        m.edit.as_ref().unwrap().selection_range(),
-        Some(((0, 4), (0, 6)))
-    );
-    mouse_up(&mut m, 10, 1);
-    press_ctrl_s(&mut m);
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        b"fn z() {\n    x();\n}\n\nfn b() {\n    y();\n}\n"
-    );
+    press(&mut m, KeyCode::Backspace);
+    assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "    x();");
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 }
 
@@ -10583,6 +10563,93 @@ fn draw_buffer(m: &mut Model, w: u16, h: u16) -> ratatui::buffer::Buffer {
 }
 
 #[test]
+fn view_cursor_moves_without_selecting_and_fold_keys_follow_it() {
+    use ratatui::{backend::{Backend, TestBackend}, style::Modifier, Terminal};
+
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for row in [1, 2, 3, 2] {
+        match row {
+            3 => click_at(&mut m, 8, row),
+            2 if m.selected == 1 => press(&mut m, KeyCode::Down),
+            2 => press(&mut m, KeyCode::Up),
+            _ => {}
+        }
+        terminal.draw(|frame| draw(frame, &mut m)).unwrap();
+        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap().y, row);
+        assert!(m.view_selection.is_none());
+        assert!(!terminal.backend().buffer()[(8, row)].modifier.contains(Modifier::REVERSED));
+    }
+    press(&mut m, KeyCode::Up);
+    press(&mut m, KeyCode::Right);
+    assert!(m.expanded.contains(&vec![0]));
+    press(&mut m, KeyCode::Left);
+    assert!(m.expanded.is_empty());
+}
+
+#[test]
+fn view_selection_extends_in_both_directions_and_shift_click_keeps_its_anchor() {
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    press_shift(&mut m, KeyCode::Down);
+    assert_eq!(m.view_selection_range(), Some((1, 7)));
+    press_shift(&mut m, KeyCode::Up);
+    assert_eq!(m.view_selection_range(), Some((1, 3)));
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        m.handle_mouse(MouseEvent { kind, column: 8, row: 3, modifiers: KeyModifiers::SHIFT });
+    }
+    assert_eq!(m.view_selection_range(), Some((1, 7)));
+    assert!(!m.ai.open);
+    press(&mut m, KeyCode::Up);
+    assert!(m.view_selection.is_none());
+}
+
+#[test]
+fn view_delete_stages_a_folded_section_and_preserves_unselected_bytes() {
+    let source = "\u{feff}fn a() {\r\n    x();\r\n}\r\n\nfn b() {\r\n    y();\n}";
+    let (mut m, path) = temp_model("viewdelete", source);
+    set_viewport(&mut m, 80, 24, 0);
+    press(&mut m, KeyCode::Delete);
+    assert!(m.edit.is_none(), "focus alone cannot delete a section");
+    click_at(&mut m, 8, 1);
+    click_at(&mut m, 8, 1);
+    press(&mut m, KeyCode::Delete);
+    assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
+    assert!(m.edit.as_ref().unwrap().dirty);
+    press_ctrl(&mut m, KeyCode::Char('z'));
+    assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn a() {");
+    press_ctrl(&mut m, KeyCode::Char('y'));
+    press_ctrl_s(&mut m);
+    assert!(m.edit.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"\xef\xbb\xbf\nfn b() {\r\n    y();\n}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn view_select_all_and_backspace_include_folded_lines_and_keep_the_save_guard() {
+    let (mut m, path) = temp_model("viewdeleteall", TWO_ROOT_SRC);
+    set_viewport(&mut m, 80, 2, 0);
+    press_ctrl(&mut m, KeyCode::Char('a'));
+    assert!(!m.ai.open);
+    assert_eq!(m.view_selection_range(), Some((1, 7)));
+    press(&mut m, KeyCode::Backspace);
+    let edit = m.edit.as_ref().unwrap();
+    assert_eq!(edit.lines.len(), 1);
+    assert!(edit.lines[0].text.is_empty());
+    std::fs::write(&path, b"changed elsewhere").unwrap();
+    press_ctrl_s(&mut m);
+    assert_eq!(m.edit.as_ref().unwrap().pending, Some(crate::edit::Pending::Reload));
+    assert_eq!(std::fs::read(&path).unwrap(), b"changed elsewhere");
+    std::fs::write(&path, TWO_ROOT_SRC).unwrap();
+    press(&mut m, KeyCode::Char('n'));
+    press_ctrl_s(&mut m);
+    assert!(m.edit.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn panel_target_follows_a_new_selection_made_while_open() {
     let url = ai_stub(vec![ai_sse(&["New selection answer."])]);
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
@@ -10701,7 +10768,7 @@ fn panel_target_never_retargets_an_in_flight_send() {
 }
 
 #[test]
-fn title_click_selects_the_section_and_the_gutter_still_toggles() {
+fn title_double_click_selects_the_section_and_the_gutter_still_toggles() {
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
     // Rows: 0 file header, 1 `fn a` header (folded),
@@ -10716,9 +10783,10 @@ fn title_click_selects_the_section_and_the_gutter_still_toggles() {
     // gives (see
     // selection_target_expands_a_folded_header…).
     click_at(&mut m, 8, 1);
+    click_at(&mut m, 8, 1);
     assert!(m.expanded.is_empty(), "a title click does not toggle");
     assert!(m.selection.is_none(), "and creates no text selection");
-    assert_eq!(m.selection_section, Some(vec![0]));
+    assert!(m.view_selection.is_some());
     let (target, path) = m.selection_target().expect("a selection target");
     assert!(target.selection);
     assert_eq!((target.start_line, target.end_line), (1, 3));
@@ -10744,19 +10812,19 @@ fn title_click_selects_the_section_and_the_gutter_still_toggles() {
     // other (and does not quit).
     let quit = m.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!quit, "Esc with a selection does not quit");
-    assert!(m.selection_section.is_none());
+    assert!(m.view_selection.is_none());
     // A click on the gutter — the fold marker's
     // zone — keeps the click's original action.
     click_at(&mut m, 2, 3);
     assert!(m.expanded.contains(&vec![1]), "the gutter click toggles");
     assert!(
-        m.selection_section.is_none(),
+        m.view_selection.is_none(),
         "a gutter click selects nothing"
     );
 }
 
 #[test]
-fn title_click_on_an_expanded_section_paints_its_whole_span() {
+fn title_double_click_on_an_expanded_section_paints_its_whole_span() {
     let mut m = two_root_model();
     set_viewport(&mut m, 80, 24, 0);
     m.expanded.insert(vec![0]);
@@ -10769,7 +10837,8 @@ fn title_click_on_an_expanded_section_paints_its_whole_span() {
     // so their REVERSED cells are the selection
     // paint, not the cursor's.
     click_at(&mut m, 8, 1);
-    assert_eq!(m.selection_section, Some(vec![0]));
+    click_at(&mut m, 8, 1);
+    assert!(m.view_selection.is_some());
     let (target, _) = m.selection_target().expect("a selection target");
     assert_eq!((target.start_line, target.end_line), (1, 3));
     use ratatui::style::Modifier;
@@ -10789,7 +10858,7 @@ fn title_click_on_an_expanded_section_paints_its_whole_span() {
 }
 
 #[test]
-fn title_click_then_a_opens_the_panel_on_the_whole_section() {
+fn title_double_click_then_a_opens_the_panel_on_the_whole_section() {
     let url = ai_stub(vec![]);
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
@@ -10800,7 +10869,8 @@ fn title_click_then_a_opens_the_panel_on_the_whole_section() {
     // panel opens on the whole section, through
     // the same `a` path a drag selection takes.
     click_at(&mut m, 8, 3);
-    assert_eq!(m.selection_section, Some(vec![1]));
+    click_at(&mut m, 8, 3);
+    assert!(m.view_selection.is_some());
     press(&mut m, KeyCode::Char('a'));
     assert!(m.ai.open);
     let target = m.ai.target.as_ref().expect("a target");
@@ -10814,7 +10884,7 @@ fn title_click_then_a_opens_the_panel_on_the_whole_section() {
 }
 
 #[test]
-fn title_click_retargets_an_open_panel_and_the_send_follows() {
+fn title_double_click_retargets_an_open_panel_and_the_send_follows() {
     let url = ai_stub(vec![ai_sse(&["Section answer."])]);
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home = TempAiHome::new(&url);
@@ -10829,6 +10899,7 @@ fn title_click_retargets_an_open_panel_and_the_send_follows() {
     assert_eq!((target.start_line, target.end_line), (1, 3));
     // Click fn b's title text: the panel retargets
     // to the whole section — preview and send.
+    click_at(&mut m, 8, 3);
     click_at(&mut m, 8, 3);
     let target = m.ai.target.as_ref().expect("a target");
     assert!(target.selection);
@@ -13675,7 +13746,7 @@ fn a8i_landing_refuses_when_the_lines_moved_under_the_proposal() {
 }
 
 #[test]
-fn a8i_title_click_selects_the_section_and_the_draft_lands_on_it() {
+fn a8i_title_double_click_selects_the_section_and_the_draft_lands_on_it() {
     // Jojo's manual-gate shape, in-process: click
     // fn b's title text (the whole section becomes
     // the selection), ask for a rewrite in the
@@ -13689,7 +13760,8 @@ fn a8i_title_click_selects_the_section_and_the_draft_lands_on_it() {
     // Rows: 0 header, 1 a header, 2 root 4, 3 b
     // header.
     click_at(&mut m, 8, 3);
-    assert_eq!(m.selection_section, Some(vec![1]));
+    click_at(&mut m, 8, 3);
+    assert!(m.view_selection.is_some());
     press(&mut m, KeyCode::Char('a'));
     assert!(m.ai.open);
     ai_ask(&mut m, "Rewrite this function.");
@@ -13970,7 +14042,7 @@ fn a8i_file_without_a_final_newline_stays_without_one() {
 // only ever inserts the block's lines).
 // ------------------------------------------------
 
-/// A title-click counterpart of `a8i_setup`: fn b's
+/// A title double-click counterpart of `a8i_setup`: fn b's
 /// title text clicked (the whole section is the
 /// selection), the panel open on that selection
 /// against a recording stub serving `responses`.
@@ -13984,7 +14056,8 @@ fn a8i_title_setup(
     // Rows: 0 header, 1 a header, 2 root 4, 3 b
     // header.
     click_at(&mut m, 8, 3);
-    assert_eq!(m.selection_section, Some(vec![1]));
+    click_at(&mut m, 8, 3);
+    assert!(m.view_selection.is_some());
     open_ai_on_selection(&mut m, &url);
     (m, path, bodies)
 }
@@ -14027,8 +14100,8 @@ fn ai_sse_reasoning_content_field(reasoning: &str, contents: &[&str]) -> String 
 }
 
 #[test]
-fn a8i_title_click_think_tags_plus_block_auto_lands_the_draft() {
-    // Shape (a) on a title-click target: think
+fn a8i_title_double_click_think_tags_plus_block_auto_lands_the_draft() {
+    // Shape (a) on a title double-click target: think
     // content inline in the reply (tags in the
     // content stream), then exactly one block —
     // the think strip leaves the block, and the
@@ -14086,8 +14159,8 @@ fn a8i_prose_around_one_block_auto_lands_only_the_block() {
 }
 
 #[test]
-fn a8i_title_click_prose_around_block_auto_lands_the_draft() {
-    // Shape (b) on a title-click target — Jojo's
+fn a8i_title_double_click_prose_around_block_auto_lands_the_draft() {
+    // Shape (b) on a title double-click target — Jojo's
     // exact first attempt ("add a short comment at
     // top this function" on a clicked function):
     // the protocol note went out (asserted on the
@@ -14143,8 +14216,8 @@ fn a8i_reasoning_field_reply_auto_lands_the_draft() {
 }
 
 #[test]
-fn a8i_title_click_reasoning_field_reply_auto_lands_the_draft() {
-    // Shape (c) on a title-click target.
+fn a8i_title_double_click_reasoning_field_reply_auto_lands_the_draft() {
+    // Shape (c) on a title double-click target.
     let (mut m, path, _bodies) = a8i_title_setup(
         "a8i-fix-c-title",
         vec![ai_sse_reasoning_field(
@@ -14229,7 +14302,7 @@ fn a8i_unclosed_fence_names_the_failure_and_offers_nothing() {
     assert!(m.edit.is_none(), "no draft ever opened");
     std::fs::remove_file(&path).expect("temp file is cleaned up");
 
-    // Same on a title-click target.
+    // Same on a title double-click target.
     let (mut m, path, _bodies) = a8i_title_setup(
         "a8i-fix-unclosed-title",
         vec![ai_sse(&["```rust\nfn b() {\n    // Does y.\n    y();"])],
