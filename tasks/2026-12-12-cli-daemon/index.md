@@ -3,7 +3,7 @@ id: cli-daemon
 status: awaiting-evaluation
 base: a629e28
 revision: 1
-requests: [R1, R2]
+requests: [R1, R2, R3]
 evaluation: pending
 related: []
 ---
@@ -25,7 +25,9 @@ Done when: A pre-edit embedded baseline and comparable post-change measurements 
 # Close-out
 
 - Outcome: Implemented the optional CLI daemon with one execution slot, fresh sessions, and ordered session events. Both modes run the shared driver and provider/logging engines.
-- Verified: Windows full package suites passed with the counts above; two existing CLI tests were ignored. Debian WSL passed all four CLI daemon binary tests. Windows release benchmarks matched the baseline's exact provider-body fingerprints and log sequences.
-- Not verified locally: macOS. The benchmark measures process-to-provider and process-to-exit timing, and working set at outbound requests. It does not measure delivery time for the first internal stream event, OS-cache-cold startup, or the memory of the rrg child. The binary tests cover structural retrieval with a stand-in rrg.
+- Tested implementation revision: `4dc9661cb59fd32ade61523c52e9abcc32b13184` on `cli-daemon-g1`. The handoff commit contains task documentation only.
+- Verified locally: Windows full package suites passed with gev-cli 219, gev-ai 310, and gev-editor 625 tests. Two existing CLI tests were ignored. Debian WSL passed all four CLI daemon binary tests. Windows release runs in embedded, fresh-daemon, and ready-daemon modes matched the pre-edit provider-body fingerprints and log event sequences.
+- CI at handoff: The exact implementation revision's Windows, Ubuntu, and Apple Silicon macOS package jobs succeeded. All installer and lifecycle jobs succeeded. The Intel macOS package job was still running. CI polling stopped at the user's direction. [GitHub Actions run 48934790243](https://github.com/black-ether/gev/actions/runs/48934790243)
+- Not verified locally: macOS. The benchmark covers process-to-provider and process-to-exit timing and working set at outbound requests. First internal stream event delivery, OS-cache-cold startup, and rrg child memory remain unmeasured. Binary tests cover structural retrieval with a stand-in rrg.
 - Deviations: Embedded remains the default after the measurement. The opt-in daemon requires the same config root and proxy environment as its client, a configured keyless provider with a model, and a free execution slot.
-- Left over: Native CI and independent evaluation. Editor, gevh, scheduling, and authenticated daemon execution remain outside this group.
+- Left over: The evaluator must verify the Intel macOS result and the full CI run for the tested implementation revision before acceptance. This task remains awaiting-evaluation.
