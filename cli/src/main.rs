@@ -160,7 +160,7 @@ USAGE:
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
-    gev --serve-ai               serve keyless asks from gev --backend daemon \"…\"
+    gev --serve-ai               serve daemon asks (the daemon resolves config itself, uses its own proxy env; restart it to pick up new settings)
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
     gev model                  provider and model settings
@@ -5135,7 +5135,14 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             return 1;
         }
         let log_dir_cfg = AiProviders::load_from(&ai_path).log_dir;
-        daemon::ask(&turn, &spec.selection, &ai_path, spec.log, log_dir_cfg.as_deref())
+        daemon::ask(
+            &turn,
+            &spec.selection,
+            CLI_SYSTEM_PROMPT,
+            &ai_path,
+            spec.log,
+            log_dir_cfg.as_deref(),
+        )
     } else {
         let (cfg, store, log_dir_cfg) = match prepare_for_backend(
             prompt,

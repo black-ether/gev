@@ -31,9 +31,17 @@ use gev_ai::retrieval::{HostDocument, SectionEntry};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::session_driver::{Driver, Event, LogSetting, Output, TURN_TIMEOUT};
-use crate::{Selection, Turn, CLI_SYSTEM_PROMPT};
+use crate::{Selection, Turn};
 
-const VERSION: u16 = 1;
+/// Protocol version 2 (PG2 + G3/E1): version 1 requests carried
+/// client-resolved fields (expected_config, expected_proxy,
+/// initial_message); version 2 carries selection names, the host
+/// system prompt, and acquisition outputs instead. The bump matters
+/// because a daemon outlives the binary that started it — stale
+/// client/daemon combinations meet at the admission check and at
+/// the request version pre-check, and refuse cleanly in both
+/// directions instead of silently misinterpreting each other.
+const VERSION: u16 = 2;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -52,9 +60,11 @@ enum Admission {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     version: u16,
     selection: Selection,
+    system_prompt: String,
     question: String,
     ranges: Vec<(usize, usize)>,
     breadcrumb: String,
@@ -143,6 +153,11 @@ fn write_frame(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()
 }
 
 fn read_frame<T: DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
+    let bytes = read_frame_bytes(stream)?;
+    serde_json::from_slice(&bytes).map_err(io::Error::from)
+}
+
+fn read_frame_bytes(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
@@ -151,7 +166,7 @@ fn read_frame<T: DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
     }
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::from)
+    Ok(bytes)
 }
 
 fn invalid(reason: &str) -> io::Error {
@@ -176,16 +191,18 @@ fn endpoint_key(root: &Path) -> String {
 pub(crate) fn ask(
     turn: &Turn,
     selection: &Selection,
+    system_prompt: &str,
     ai_path: &Path,
     log: bool,
     log_dir: Option<&str>,
 ) -> Result<String, i32> {
-    ask_over_ipc(turn, selection, ai_path, log, log_dir).map_err(report_error)?
+    ask_over_ipc(turn, selection, system_prompt, ai_path, log, log_dir).map_err(report_error)?
 }
 
 fn ask_over_ipc(
     turn: &Turn,
     selection: &Selection,
+    system_prompt: &str,
     ai_path: &Path,
     log: bool,
     log_dir: Option<&str>,
@@ -209,7 +226,7 @@ fn ask_over_ipc(
         eprintln!("gev: --log: {error} — asking without logging");
         LogSetting::Off
     });
-    let request = request_from_turn(turn, selection, logging);
+    let request = request_from_turn(turn, selection, system_prompt, logging);
     write_frame(&mut stream, &request)?;
     stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
     let mut output = Output::default();
@@ -240,16 +257,23 @@ fn ask_over_ipc(
 }
 
 /// Build the daemon request from the client's turn: selection names,
-/// question, target, the document snapshot, and the acquisition
-/// outputs for runtime assembly. No resolved configuration, no
-/// fingerprints, and no pre-assembled message are included.
-fn request_from_turn(turn: &Turn, selection: &Selection, logging: LogSetting) -> Request {
+/// the host system prompt, question, target, the document snapshot,
+/// and the acquisition outputs for runtime assembly. No resolved
+/// configuration, no fingerprints, and no pre-assembled message are
+/// included.
+fn request_from_turn(
+    turn: &Turn,
+    selection: &Selection,
+    system_prompt: &str,
+    logging: LogSetting,
+) -> Request {
     Request {
         version: VERSION,
         selection: Selection {
             provider: selection.provider.clone(),
             model: selection.model.clone(),
         },
+        system_prompt: system_prompt.to_string(),
         question: turn.question.clone(),
         ranges: turn.target.ranges.clone(),
         breadcrumb: turn.target.breadcrumb.clone(),
@@ -398,12 +422,58 @@ fn whole_target(assembly: &Assembly, lines: &[String]) -> gev_ai::context::Targe
     }
 }
 
+/// The dispatch-time freshness recheck (G3/E1): re-resolve the
+/// request's selection from a fresh checked load immediately before
+/// dispatch and compare with the initial resolution using gev-ai's
+/// freshness semantics — the daemon-side mirror of embedded mode's
+/// verify_fresh_before_dispatch. A configuration change landing
+/// between resolution and dispatch (provider, endpoint, auth,
+/// credential, model, system prompt, context policy, or a newly
+/// blocked selection) refuses here, before anything is sent. This
+/// restores no client agreement: both resolutions are the daemon's
+/// own, from its own current files.
+fn recheck_fresh(root: &Path, request: &Request, resolved: &AiConfig) -> Result<(), String> {
+    let fresh = resolve(root, request)?;
+    if let Some(change) = gev_ai::client::freshness_change(resolved, &fresh) {
+        return Err(format!(
+            "{} since the daemon resolved the configuration for this ask; nothing was sent",
+            crate::freshness_change_text(change, resolved, &fresh)
+        ));
+    }
+    Ok(())
+}
+
 fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     write_frame(&mut stream, &Admission::Ready { version: VERSION })?;
-    let request: Request = read_frame(&mut stream)?;
     let mut events = EventSequence::new();
+    // The version is checked on the raw frame before deserializing,
+    // so a stale client's request is refused cleanly (a Failed
+    // event), never silently misread: serde would otherwise ignore
+    // the old fields and default the new optional ones.
+    let raw = read_frame_bytes(&mut stream)?;
+    let value: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|error| invalid(&format!("invalid AI daemon request ({error})")))?;
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(VERSION)) {
+        events.write(
+            &mut stream,
+            Event::Failed("incompatible AI daemon protocol version".into()),
+        )?;
+        drop(permit);
+        return events.write(&mut stream, Event::Finished);
+    }
+    let request: Request = match serde_json::from_value(value) {
+        Ok(request) => request,
+        Err(error) => {
+            events.write(
+                &mut stream,
+                Event::Failed(format!("invalid AI daemon request ({error})")),
+            )?;
+            drop(permit);
+            return events.write(&mut stream, Event::Finished);
+        }
+    };
     let cfg = match resolve(root, &request) {
         Ok(cfg) => cfg,
         Err(reason) => {
@@ -412,9 +482,15 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             return events.write(&mut stream, Event::Finished);
         }
     };
+    if let Err(reason) = recheck_fresh(root, &request, &cfg) {
+        events.write(&mut stream, Event::Failed(reason))?;
+        drop(permit);
+        return events.write(&mut stream, Event::Finished);
+    }
     // The resolved identity is reported by the executing runtime,
-    // after resolution succeeds — a refusal above carries no
-    // `asking …` line, and the names are the daemon's own.
+    // after resolution and the freshness recheck succeed — a refusal
+    // above carries no `asking …` line, and the names are the
+    // daemon's own.
     events.write(
         &mut stream,
         Event::Diagnostic(format!(
@@ -454,7 +530,7 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
                 }
             }
         });
-        let mut driver = Driver::new(cfg, None, CLI_SYSTEM_PROMPT);
+        let mut driver = Driver::new(cfg, None, &request.system_prompt);
         let mut send_error = None;
         let mut interrupted = false;
         let mut timed_out = false;
@@ -524,7 +600,7 @@ mod tests {
         use gev_ai::client::ContextPolicy;
         let doc = crate::SnapshotDoc::from_piped("fn alpha() {\n    alpha_body_marker\n}\n");
         let turn = Turn::with_doc("explain alpha", doc);
-        let request = request_from_turn(&turn, &Selection::NONE, LogSetting::Off);
+        let request = request_from_turn(&turn, &Selection::NONE, "host prompt", LogSetting::Off);
         for policy in [
             ContextPolicy::View,
             ContextPolicy::Folded,
@@ -539,9 +615,86 @@ mod tests {
             );
         }
         let bare = Turn::bare("ordinary question");
-        let request = request_from_turn(&bare, &Selection::NONE, LogSetting::Off);
+        let request = request_from_turn(&bare, &Selection::NONE, "host prompt", LogSetting::Off);
         let cfg = AiConfig::default();
         assert_eq!(assemble_first_message(&request, &cfg), "ordinary question");
+    }
+
+    #[test]
+    fn daemon_request_rejects_the_version_1_shape() {
+        // A version-1 request (client-resolved fields, no
+        // system_prompt, no assembly) must not deserialize into the
+        // version-2 Request: unknown fields are denied, so a stale
+        // shape fails loudly instead of being silently misread.
+        let v1 = serde_json::json!({
+            "version": 1,
+            "selection": {"provider": null, "model": null},
+            "expected_config": "abc",
+            "expected_proxy": "def",
+            "question": "q",
+            "initial_message": "assembled elsewhere",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": [], "sections": []},
+            "logging": "Off",
+        });
+        assert!(serde_json::from_value::<Request>(v1).is_err());
+        // An unknown field on an otherwise current shape is denied too.
+        let mut v2 = serde_json::to_value(
+            request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off),
+        )
+        .unwrap();
+        v2.as_object_mut().unwrap().insert("surprise".into(), 1.into());
+        assert!(serde_json::from_value::<Request>(v2).is_err());
+    }
+
+    #[test]
+    fn daemon_request_carries_the_host_system_prompt() {
+        let request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "HOST PROMPT PIN",
+            LogSetting::Off,
+        );
+        assert_eq!(request.system_prompt, "HOST PROMPT PIN");
+        assert_eq!(request.version, VERSION);
+    }
+
+    #[test]
+    fn daemon_freshness_recheck_catches_changes_after_resolution() {
+        // Deterministic seam for the resolve→dispatch window: resolve
+        // against a temp config root, change the configuration on
+        // disk, and the recheck must refuse; unchanged, it must pass.
+        let root = std::env::temp_dir().join(format!(
+            "gev-daemon-fresh-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let write = |model: &str| {
+            std::fs::write(
+                root.join("ai.toml"),
+                format!(
+                    "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"{model}\"\nauth = \"none\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("model-a");
+        let request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+        );
+        let resolved = resolve(&root, &request).expect("initial resolution");
+        assert!(recheck_fresh(&root, &request, &resolved).is_ok());
+        write("model-b");
+        let error = recheck_fresh(&root, &request, &resolved)
+            .expect_err("a model change between resolution and dispatch refuses");
+        assert!(error.contains("model-b"), "the change is named: {error}");
+        assert!(error.contains("nothing was sent"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

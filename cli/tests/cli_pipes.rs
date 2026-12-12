@@ -1387,6 +1387,191 @@ fn daemon_bypasses_proxy_for_local_provider_per_its_own_no_proxy() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// The daemon endpoint path for a fixture home, replicating the
+/// production endpoint derivation (config-root key, runtime dir).
+#[cfg(unix)]
+fn daemon_socket_path(home: &TempHome) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let root = home.ai().parent().unwrap().canonicalize().unwrap();
+    let key = &gev_ai::ailog::sha256_hex(root.as_os_str().as_bytes())[..24];
+    let uid = unsafe { libc::geteuid() };
+    let subdir = format!("gev-ai-{uid}");
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        let candidate = xdg.join(&subdir).join(format!("{key}.sock"));
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from("/tmp").join(subdir).join(format!("{key}.sock"))
+}
+
+#[cfg(unix)]
+fn write_json_frame(stream: &mut std::os::unix::net::UnixStream, value: &serde_json::Value) {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(value).unwrap();
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&bytes).unwrap();
+}
+
+#[cfg(unix)]
+fn read_json_frame(stream: &mut std::os::unix::net::UnixStream) -> serde_json::Value {
+    use std::io::Read;
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).unwrap();
+    let len = u32::from_be_bytes(header) as usize;
+    let mut bytes = vec![0u8; len];
+    stream.read_exact(&mut bytes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[cfg(unix)]
+fn read_events_until_finished(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> Vec<serde_json::Value> {
+    let mut events = Vec::new();
+    loop {
+        let frame = read_json_frame(stream);
+        let event = frame["event"].clone();
+        let finished = event == serde_json::json!("Finished");
+        events.push(event);
+        if finished {
+            return events;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_refuses_a_version_1_request_frame_cleanly() {
+    // G3/E1: a stale (version-1) client meeting a current daemon is
+    // refused with a clean incompatibility failure — never silently
+    // misread — and no provider request is made.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-stale-client", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let admission = read_json_frame(&mut stream);
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 2}}));
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": 1,
+            "selection": {"provider": null, "model": null},
+            "expected_config": "abc",
+            "expected_proxy": "def",
+            "question": "explain alpha",
+            "initial_message": "the old client assembled this",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": [], "sections": []},
+            "logging": "Off",
+        }),
+    );
+    let events = read_events_until_finished(&mut stream);
+    assert!(
+        events.iter().any(|e| {
+            e["Failed"]
+                .as_str()
+                .is_some_and(|text| text.contains("incompatible AI daemon protocol version"))
+        }),
+        "a clean incompatibility refusal: {events:?}"
+    );
+    assert!(stub.bodies().is_empty(), "zero provider requests");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_client_refuses_a_version_1_daemon_cleanly() {
+    // G3/E1, the other direction: a current client meeting a stale
+    // (version-1) daemon refuses at admission, cleanly, with zero
+    // provider requests.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-stale-daemon", &stub, "auth = \"none\"");
+    let path = daemon_socket_path(&home);
+    // The runtime directory must be private (mode 0700), exactly as
+    // the daemon itself creates it — a looser mode would make every
+    // endpoint in it refuse as unsafe.
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = path.parent().unwrap();
+        // Create with the private mode from the start (no window
+        // where the directory exists with looser permissions), and
+        // tolerate the daemon's own creation racing this test.
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("runtime dir: {error}"),
+        }
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let fake = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        write_json_frame(&mut stream, &serde_json::json!({"Ready": {"version": 1}}));
+        // Keep the socket open briefly; the client must refuse on
+        // the admission version alone.
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let output = home.run(&["--backend", "daemon", "ordinary question"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("incompatible AI daemon protocol version"),
+        "a clean incompatibility refusal: {}",
+        stderr(&output)
+    );
+    assert!(stub.bodies().is_empty(), "zero provider requests");
+    let _ = fake.join();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_executes_the_request_system_prompt() {
+    // G3/E1: the host system prompt is a request field; a non-default
+    // prompt reaches the provider's system message through the
+    // daemon's driver.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-prompt", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _admission = read_json_frame(&mut stream);
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": 2,
+            "selection": {"provider": null, "model": null},
+            "system_prompt": "HOST PROMPT PIN",
+            "question": "ordinary question",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": [], "sections": []},
+            "assembly": null,
+            "logging": "Off",
+        }),
+    );
+    let events = read_events_until_finished(&mut stream);
+    assert!(
+        !events.iter().any(|e| e.get("Failed").is_some()),
+        "no refusal: {events:?}"
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("HOST PROMPT PIN"),
+        "the host prompt reached the provider request: {}",
+        bodies[0]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
 #[test]
 fn daemon_preserves_find_matching_and_the_need_cap() {
     let find = "NEED: find needle";
