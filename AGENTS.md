@@ -145,8 +145,33 @@ Full rationale and enforcers: `docs/ENGINEERING.md`.
 - Production transport honours `HTTP_PROXY`/`HTTPS_PROXY`;
   stripping proxy variables is a tests-only measure.
 
+### Remote verification
+
+- Run affected tests locally before completing a group. Select
+  additional verification according to the scope and risk of
+  the change.
+- When remote CI is required, submit it after pushing the
+  relevant revision, then continue with any remaining
+  documentation, task records, and close-out work while CI
+  runs independently. Do not block an agent session solely to
+  wait for remote checks, and do not repeatedly poll pending
+  CI jobs.
+- Record the CI run reference, the tested revision, and the
+  verification status. Pending checks belong under
+  "Not verified" until their results are available — pending
+  is never reported as passed.
+- The evaluator verifies remote results against the exact
+  implementation revision. If checks remain pending, the
+  evaluator performs the available independent review and
+  defers the final verdict rather than waiting.
+- Failed checks become correction work. Required checks must
+  pass before acceptance, merge, or release.
+
 ## Where things live
 
+- `MAP.md` — the repository map: overview, component
+  navigation, and cross-component relationships. Update it in
+  the same commit whenever a change alters the repo's shape.
 - `docs/ARCHITECTURE.md` — how the current system is put together;
   read before structural work.
 - `docs/ENGINEERING.md` — invariants and the failures behind them;
