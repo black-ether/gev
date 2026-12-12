@@ -567,3 +567,19 @@ pieces fit in gev-ai beside `Session`; a fifth package buys
 symmetry at the price of the full per-package apparatus),
 editor migration to the daemon, gevh integration, scheduling,
 and sub-agent orchestration — all out of R1's scope.
+
+## 10. Constraint recorded at acceptance (2026-12-12)
+
+Recorded by Jojo when accepting this assessment, for future
+orchestration work — not implemented by any group proposed
+here, and PG1 is not to be expanded to accommodate it:
+
+**Session ownership and information visibility are
+distinct.** A model operating within one session may
+eventually observe, delegate to, or control other sessions
+through the runtime. The design must therefore preserve
+independent session logs while allowing future cross-session
+event references and runtime-level coordination records.
+Ownership of a session (whose it is, who may drive it) must
+not be conflated with visibility (which sessions' events a
+given session or consumer may see or reference).

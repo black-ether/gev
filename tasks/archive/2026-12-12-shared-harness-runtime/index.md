@@ -1,10 +1,10 @@
 ---
 id: shared-harness-runtime
-status: awaiting-evaluation
+status: done
 base: df78400
 revision: 2
 requests: [R1, R2]
-evaluation: pending
+evaluation: accept
 related: [cli-daemon]
 ---
 
@@ -34,3 +34,4 @@ Done when: A standalone assessment in this folder answers R1 points 1–6 with s
 - Not verified: CI for the G2 amendment commits (submitted on push, not waited on, per the remote verification rule); Windows/macOS runtime behavior — the assessment is source-based and Hana's probes were Linux-only, as her evaluation records.
 - Deviations: None. No production code modified; editor migration, gevh, scheduling, and orchestration untouched, as instructed.
 - Left over: PG1–PG5 are proposals for future tasks and need Jojo's go; PG2 additionally needs his acceptance of the stated contract change, PG4 his decision on the statelessness-contract wording. Known deferred items from Hana's E1 (serve-path robustness, message wording) are mapped in assessment §7.4, not fixed. Test-reliability finding (intermittent, unresolved): run 48943567372 at d9b024a failed test (macos-15) in daemon_refuses_concurrent_asks_and_cancels_on_client_exit ("Invalid argument (os error 22)", timeout unwrap); the same test passed in the two following runs on identical production/test code and in run 48946543693, but no root cause was established — it remains open as a reliability finding, not a settled flake.
+- Acceptance: Jojo accepted the amended assessment on 2026-12-12 and recorded the orchestration constraint now in assessment §10 (session ownership vs information visibility; independent session logs with future cross-session references and runtime coordination records — not to be implemented now, and PG1 not to be expanded for it). PG1 was authorized to begin as its own task; PG2 and later remain unauthorized.
