@@ -77,13 +77,23 @@ cli/src/session_driver.rs         shared one-shot session driver:
                                   calls and by the daemon host
 cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
     + daemon/                     the `gev --backend daemon` client;
-                                  transports the initial message, the
-                                  document snapshot and ordered
+                                  the daemon is the executing runtime
+                                  and sole configuration authority: the
+                                  client sends selection names, the
+                                  question, the document snapshot and
+                                  the rendered acquisition outputs, and
+                                  the daemon resolves the current
+                                  configuration at dispatch, assembles
+                                  the first message under its resolved
+                                  context policy, and transports ordered
                                   session events over native IPC
                                   (daemon/windows.rs named pipes,
                                   daemon/unix.rs Unix domain sockets);
                                   one keyless invocation at a time,
-                                  fresh session per connection
+                                  fresh session per connection. Network
+                                  configuration is the daemon's own:
+                                  proxy changes in a frontend shell do
+                                  not affect a running daemon
 ```
 
 - Depends on: `gev-ai` (`ai/`) only, plus crossterm and small

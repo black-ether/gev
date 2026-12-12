@@ -4792,21 +4792,21 @@ fn prepare(
     state_path: Option<&Path>,
     sel: &Selection,
 ) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
-    prepare_for_backend(prompt, ai_path, state_path, sel, daemon::Backend::Embedded)
+    prepare_for_backend(prompt, ai_path, state_path, sel)
 }
 
+/// Embedded preparation: the invoking process resolves the
+/// configuration it will itself execute under. Daemon-mode asks do
+/// not come through here at all — the daemon is the executing
+/// runtime and resolves for itself (PG2); the client prepares
+/// nothing for it beyond the document and the log setting.
 fn prepare_for_backend(
     prompt: &mut dyn Prompt,
     ai_path: &Path,
     state_path: Option<&Path>,
     sel: &Selection,
-    backend: daemon::Backend,
 ) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
     if !ai_path.exists() {
-        if backend == daemon::Backend::Daemon {
-            eprintln!("gev: the daemon needs an existing keyless provider configuration");
-            return Err(1);
-        }
         if !prompt.interactive() {
             eprintln!(
                 "gev: no provider is configured yet (no ai.toml at {}). \
@@ -4858,11 +4858,6 @@ fn prepare_for_backend(
         );
         return Err(1);
     }
-    if backend == daemon::Backend::Daemon && cfg.auth != gev_ai::client::AuthMethod::None {
-        eprintln!("gev: {}", daemon::KEYLESS_ONLY);
-        return Err(1);
-    }
-
     // The installed credential store, when the
     // persisted gevcard policy selects one. A
     // policy that cannot be loaded is a named
@@ -4952,9 +4947,8 @@ fn prepare_for_backend(
     }
 
     if cfg.model.trim().is_empty() {
-        if sel.active() || backend == daemon::Backend::Daemon {
-            // An invocation override cannot save a model pick. Daemon asks
-            // require a configured model so admission precedes provider I/O.
+        if sel.active() {
+            // An invocation override cannot save a model pick.
             eprintln!("gev: {}", refusal_text(Refusal::NoModel));
             return Err(1);
         }
@@ -5128,23 +5122,30 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
         Ok(turn) => turn,
         Err(code) => return code,
     };
-    let (cfg, store, log_dir_cfg) = match prepare_for_backend(
-        prompt,
-        &ai_path,
-        state_path.as_deref(),
-        &spec.selection,
-        spec.backend,
-    ) {
-        Ok(triple) => triple,
-        Err(code) => return code,
-    };
-
     let result = if spec.backend == daemon::Backend::Daemon {
-        verify_fresh_before_dispatch(&ai_path, state_path.as_deref(), &cfg, &spec.selection)
-            .and_then(|()| {
-                daemon::ask(&turn, &cfg, &spec.selection, &ai_path, spec.log, log_dir_cfg.as_deref())
-            })
+        // Daemon mode: the client resolves nothing. The daemon is
+        // the executing runtime and the sole configuration
+        // authority — it resolves at dispatch under the selection
+        // names alone (PG2). The client contributes the document,
+        // the question, and the log setting; the configured log
+        // directory is read from the providers file for that alone,
+        // without resolving a provider.
+        if !ai_path.exists() {
+            eprintln!("gev: the daemon needs an existing keyless provider configuration");
+            return 1;
+        }
+        let log_dir_cfg = AiProviders::load_from(&ai_path).log_dir;
+        daemon::ask(&turn, &spec.selection, &ai_path, spec.log, log_dir_cfg.as_deref())
     } else {
+        let (cfg, store, log_dir_cfg) = match prepare_for_backend(
+            prompt,
+            &ai_path,
+            state_path.as_deref(),
+            &spec.selection,
+        ) {
+            Ok(triple) => triple,
+            Err(code) => return code,
+        };
         dispatch_after_prepare(
             &turn,
             &cfg,

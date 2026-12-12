@@ -1,4 +1,16 @@
 //! Local transport for the experimental one-shot CLI backend.
+//!
+//! The daemon is the executing runtime and the sole configuration
+//! authority for daemon-mode asks (PG2): the client sends selection
+//! names, the question, and the document acquisition outputs, and the
+//! daemon resolves the current configuration at dispatch, assembles
+//! the first message under its resolved context policy, and executes.
+//! Network configuration likewise belongs to the executing runtime:
+//! the daemon's own process environment drives its HTTP transport's
+//! proxy handling, and no proxy state is compared across the IPC
+//! boundary. Changing proxy variables in a frontend shell therefore
+//! does not affect an already-running daemon — restart it to pick up
+//! new network settings.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -43,14 +55,27 @@ enum Admission {
 struct Request {
     version: u16,
     selection: Selection,
-    expected_config: String,
-    expected_proxy: String,
     question: String,
-    initial_message: String,
     ranges: Vec<(usize, usize)>,
     breadcrumb: String,
     document: Document,
+    assembly: Option<Assembly>,
     logging: LogSetting,
+}
+
+/// The document acquisition outputs the executing runtime needs to
+/// assemble the first message under its own resolved context policy:
+/// the document's identity fields and the two rendered texts the
+/// client derived from its snapshot (folded view and outline). The
+/// policy choice itself — which builder, which combination — happens
+/// in the daemon; no pre-assembled message crosses IPC.
+#[derive(Serialize, Deserialize)]
+struct Assembly {
+    name: String,
+    lang: String,
+    header: String,
+    view_text: String,
+    outline_text: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -148,56 +173,18 @@ fn endpoint_key(root: &Path) -> String {
     sha256_hex(root.as_os_str().as_encoded_bytes())[..24].to_string()
 }
 
-fn config_fingerprint(cfg: &AiConfig) -> String {
-    let values = [
-        cfg.provider_name.as_str(),
-        &cfg.base_url,
-        &cfg.model,
-        &cfg.api_key_env,
-        cfg.auth.as_str(),
-        &cfg.credential,
-        &cfg.system_prompt_extra,
-        cfg.context_policy.as_str(),
-    ];
-    // Strings cannot fail to serialize. Only the fingerprint crosses IPC.
-    sha256_hex(&serde_json::to_vec(&values).expect("string array serializes"))
-}
-
-fn proxy_fingerprint() -> String {
-    // These are the variables consulted by the shared ureq agent. A daemon
-    // may have a different environment from the caller; refuse the mismatch.
-    let names = [
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ];
-    let values = names.map(|name| std::env::var_os(name));
-    let bytes = values
-        .iter()
-        .map(|value| value.as_deref().map(|s| s.as_encoded_bytes()))
-        .collect::<Vec<_>>();
-    sha256_hex(&serde_json::to_vec(&bytes).expect("byte arrays serialize"))
-}
-
 pub(crate) fn ask(
     turn: &Turn,
-    cfg: &AiConfig,
     selection: &Selection,
     ai_path: &Path,
     log: bool,
     log_dir: Option<&str>,
 ) -> Result<String, i32> {
-    ask_over_ipc(turn, cfg, selection, ai_path, log, log_dir).map_err(report_error)?
+    ask_over_ipc(turn, selection, ai_path, log, log_dir).map_err(report_error)?
 }
 
 fn ask_over_ipc(
     turn: &Turn,
-    cfg: &AiConfig,
     selection: &Selection,
     ai_path: &Path,
     log: bool,
@@ -222,28 +209,7 @@ fn ask_over_ipc(
         eprintln!("gev: --log: {error} — asking without logging");
         LogSetting::Off
     });
-    let request = Request {
-        version: VERSION,
-        selection: Selection {
-            provider: selection.provider.clone(),
-            model: selection.model.clone(),
-        },
-        expected_config: config_fingerprint(cfg),
-        expected_proxy: proxy_fingerprint(),
-        question: turn.question.clone(),
-        initial_message: turn.first_message(cfg.context_policy),
-        ranges: turn.target.ranges.clone(),
-        breadcrumb: turn.target.breadcrumb.clone(),
-        document: turn
-            .doc
-            .as_ref()
-            .map_or_else(Document::default, |doc| Document {
-                lines: doc.lines.clone(),
-                sections: doc.sections.clone(),
-            }),
-        logging,
-    };
-    eprintln!("gev: asking {} ({})…", cfg.provider_name, cfg.model);
+    let request = request_from_turn(turn, selection, logging);
     write_frame(&mut stream, &request)?;
     stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
     let mut output = Output::default();
@@ -271,6 +237,38 @@ fn ask_over_ipc(
         output.apply(frame.event);
     }
     unreachable!("event sequences are unbounded within a one-shot turn")
+}
+
+/// Build the daemon request from the client's turn: selection names,
+/// question, target, the document snapshot, and the acquisition
+/// outputs for runtime assembly. No resolved configuration, no
+/// fingerprints, and no pre-assembled message are included.
+fn request_from_turn(turn: &Turn, selection: &Selection, logging: LogSetting) -> Request {
+    Request {
+        version: VERSION,
+        selection: Selection {
+            provider: selection.provider.clone(),
+            model: selection.model.clone(),
+        },
+        question: turn.question.clone(),
+        ranges: turn.target.ranges.clone(),
+        breadcrumb: turn.target.breadcrumb.clone(),
+        document: turn
+            .doc
+            .as_ref()
+            .map_or_else(Document::default, |doc| Document {
+                lines: doc.lines.clone(),
+                sections: doc.sections.clone(),
+            }),
+        assembly: turn.doc.as_ref().map(|doc| Assembly {
+            name: doc.name.clone(),
+            lang: doc.lang.clone(),
+            header: doc.header.clone(),
+            view_text: doc.view_text(),
+            outline_text: crate::render_outline_text(&doc.tree),
+        }),
+        logging,
+    }
 }
 
 pub(crate) fn serve() -> io::Result<()> {
@@ -334,19 +332,70 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
     if cfg.auth != AuthMethod::None {
         return Err(KEYLESS_ONLY.into());
     }
-    if config_fingerprint(&cfg) != request.expected_config {
-        return Err(
-            "AI provider configuration changed since the invocation resolved it; nothing was sent"
-                .into(),
-        );
-    }
-    if proxy_fingerprint() != request.expected_proxy {
-        return Err(
-            "proxy environment differs between the AI daemon and the invocation; nothing was sent"
-                .into(),
-        );
-    }
     Ok(cfg)
+}
+
+/// Assemble the first user message from the request's acquisition
+/// outputs under the daemon-resolved context policy — the same
+/// gev-ai builders, in the same combinations, as the client's own
+/// `SnapshotDoc::context_message`, so the provider request bytes are
+/// identical whichever runtime executes. A document-free ask sends
+/// the bare question.
+fn assemble_first_message(request: &Request, cfg: &AiConfig) -> String {
+    use gev_ai::client::ContextPolicy;
+    let Some(assembly) = &request.assembly else {
+        return request.question.clone();
+    };
+    match cfg.context_policy {
+        ContextPolicy::View => gev_ai::context::view_context_message(
+            &assembly.name,
+            &assembly.lang,
+            &assembly.view_text,
+            &request.question,
+        ),
+        ContextPolicy::Folded => gev_ai::context::folded_context_message(
+            &assembly.name,
+            &assembly.lang,
+            &assembly.view_text,
+            &format!(
+                "{} (the whole file, {} lines) — reference only: \
+                 no source is attached",
+                assembly.header,
+                request.document.lines.len()
+            ),
+            &[],
+            &request.question,
+        ),
+        ContextPolicy::Full => gev_ai::context::context_message(
+            &assembly.name,
+            &assembly.lang,
+            &assembly.outline_text,
+            &whole_target(assembly, &request.document.lines),
+            &request.question,
+        ),
+    }
+}
+
+/// The document itself as the context target, mirroring the client's
+/// `SnapshotDoc::whole_target` from the shipped lines and name.
+fn whole_target(assembly: &Assembly, lines: &[String]) -> gev_ai::context::Target {
+    let source = lines.join("\n");
+    let end = lines.len().max(1);
+    gev_ai::context::Target {
+        title: assembly.name.clone(),
+        breadcrumb: assembly.name.clone(),
+        start_line: 1,
+        end_line: end,
+        source: source.clone(),
+        gap: false,
+        selection: false,
+        blocks: vec![gev_ai::context::TargetBlock {
+            start_line: 1,
+            end_line: end,
+            source,
+        }],
+        container: None,
+    }
 }
 
 fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::Result<()> {
@@ -363,6 +412,17 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             return events.write(&mut stream, Event::Finished);
         }
     };
+    // The resolved identity is reported by the executing runtime,
+    // after resolution succeeds — a refusal above carries no
+    // `asking …` line, and the names are the daemon's own.
+    events.write(
+        &mut stream,
+        Event::Diagnostic(format!(
+            "gev: asking {} ({})…",
+            cfg.provider_name, cfg.model
+        )),
+    )?;
+    let initial_message = assemble_first_message(&request, &cfg);
     let target = TargetInfo {
         kind: "document",
         ranges: request.ranges,
@@ -400,7 +460,7 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
         let mut timed_out = false;
         driver.drive(
             &request.question,
-            request.initial_message,
+            initial_message,
             &target,
             &request.document,
             &request.logging,
@@ -454,6 +514,34 @@ mod tests {
         assert_eq!(start.session_id, end.session_id);
         assert_ne!(start.session_id, next.session_id);
         assert!(matches!(end.event, Event::Finished));
+    }
+
+    #[test]
+    fn daemon_assembly_matches_client_assembly_for_every_policy() {
+        // The runtime-assembled first message must equal the client's
+        // own assembly byte for byte, under every context policy —
+        // for a piped document (no structure) and for the bare ask.
+        use gev_ai::client::ContextPolicy;
+        let doc = crate::SnapshotDoc::from_piped("fn alpha() {\n    alpha_body_marker\n}\n");
+        let turn = Turn::with_doc("explain alpha", doc);
+        let request = request_from_turn(&turn, &Selection::NONE, LogSetting::Off);
+        for policy in [
+            ContextPolicy::View,
+            ContextPolicy::Folded,
+            ContextPolicy::Full,
+        ] {
+            let mut cfg = AiConfig::default();
+            cfg.context_policy = policy;
+            assert_eq!(
+                assemble_first_message(&request, &cfg),
+                turn.first_message(policy),
+                "policy {policy:?}"
+            );
+        }
+        let bare = Turn::bare("ordinary question");
+        let request = request_from_turn(&bare, &Selection::NONE, LogSetting::Off);
+        let cfg = AiConfig::default();
+        assert_eq!(assemble_first_message(&request, &cfg), "ordinary question");
     }
 
     #[test]

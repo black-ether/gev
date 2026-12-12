@@ -265,6 +265,8 @@ impl TempHome {
             "https_proxy",
             "HTTP_PROXY",
             "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
         ] {
             cmd.env_remove(var);
         }
@@ -1078,7 +1080,15 @@ struct DaemonChild(Child);
 
 impl DaemonChild {
     fn start(home: &TempHome, exe: &Path) -> Self {
-        let mut child = Self(home.base_command(exe).arg("--serve-ai").stdin(Stdio::null())
+        Self::start_with_env(home, exe, &[])
+    }
+
+    fn start_with_env(home: &TempHome, exe: &Path, vars: &[(&str, &str)]) -> Self {
+        let mut cmd = home.base_command(exe);
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        let mut child = Self(cmd.arg("--serve-ai").stdin(Stdio::null())
             .stdout(Stdio::piped()).spawn().unwrap());
         let mut line = String::new();
         BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -1156,11 +1166,225 @@ fn daemon_rejects_authentication_before_any_provider_request() {
     let stub = start_scripted_stub(&[REPLY]);
     for auth in ["auth = \"stored\"\ncredential = \"fixture\"", "auth = \"env\"\napi_key_env = \"GEV_FIXTURE_KEY\""] {
         let home = daemon_fixture("daemon-auth", &stub, auth);
+        // The refusal is the daemon's own (PG2: it is the sole
+        // configuration authority), so a daemon must be running.
+        let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
         let output = home.run(&["--backend", "daemon", "--provider", "Fixture", "question"]);
         assert_eq!(output.status.code(), Some(1));
         assert!(stderr(&output).contains("supports only providers with auth"), "{}", stderr(&output));
     }
     assert!(stub.bodies().is_empty());
+}
+
+#[test]
+fn daemon_assembles_each_context_policy_like_embedded() {
+    // PG2: the daemon assembles the first message under its own
+    // resolved context policy; the provider request bytes must match
+    // embedded execution's for every policy.
+    for policy in ["view", "folded", "full"] {
+        let stub = start_scripted_stub(&[REPLY]);
+        let home = daemon_fixture("daemon-policy", &stub, "auth = \"none\"");
+        home.set_top_level(&format!("context_policy = \"{policy}\""));
+        let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+        let doc = b"fn alpha() {\n    alpha_body_marker\n}\n";
+        let embedded = home.run_stdin(&["explain alpha"], doc, &[]);
+        assert_eq!(embedded.status.code(), Some(0), "{policy}: {}", stderr(&embedded));
+        let remote = home.run_stdin(&["--backend", "daemon", "explain alpha"], doc, &[]);
+        assert_eq!(remote.status.code(), Some(0), "{policy}: {}", stderr(&remote));
+        assert_eq!(stdout(&remote), format!("{REPLY}\n"));
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 2, "{policy}: one request per mode");
+        assert_eq!(bodies[0], bodies[1], "{policy}: daemon assembly == embedded");
+        assert_eq!(stub.dropped(), 0);
+    }
+}
+
+/// A one-shot HTTP proxy fixture (blocking discipline). ureq 3
+/// tunnels through HTTP proxies with CONNECT (even for http://
+/// targets), so the fixture answers CONNECT with 200, records the
+/// CONNECT head, and then relays raw bytes between the client and
+/// the real stub until both sides close.
+struct StubProxy {
+    url: String,
+    heads: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn start_stub_proxy(target: std::net::SocketAddr) -> StubProxy {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = heads.clone();
+    let stop_flag = stop.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // Read the CONNECT head (headers only, no body).
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut head_end = None;
+            while head_end.is_none() {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                            head_end = Some(pos + 4);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            if !head.starts_with("CONNECT ") {
+                continue;
+            }
+            lock_unpoisoned(&seen).push(head);
+            let Ok(mut upstream) = std::net::TcpStream::connect(target) else {
+                continue;
+            };
+            upstream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            if stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .is_err()
+            {
+                continue;
+            }
+            // Any bytes already read past the head belong to the
+            // tunnel; forward them, then relay both ways.
+            if buf.len() > head_end {
+                let _ = upstream.write_all(&buf[head_end..]);
+            }
+            let Ok(mut client_read) = stream.try_clone() else {
+                continue;
+            };
+            let Ok(mut upstream_read) = upstream.try_clone() else {
+                continue;
+            };
+            let pump = std::thread::spawn(move || {
+                let mut byte = [0u8; 8192];
+                loop {
+                    match client_read.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if upstream.write_all(&byte[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = upstream.shutdown(std::net::Shutdown::Write);
+            });
+            let mut byte = [0u8; 8192];
+            loop {
+                match upstream_read.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stream.write_all(&byte[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = pump.join();
+        }
+    });
+    StubProxy {
+        url: format!("http://{addr}"),
+        heads,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+impl Drop for StubProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn daemon_executes_through_its_own_proxy_environment() {
+    // PG2 contract: network configuration belongs to the executing
+    // runtime. The client process has no proxy variables at all (the
+    // harness strips them); the daemon has HTTP_PROXY pointing at the
+    // fixture proxy and a provider on a non-local host. Before PG2
+    // this exact setup was refused as a proxy mismatch; now the
+    // daemon's environment governs and the request traverses it.
+    let stub = start_scripted_stub(&[REPLY]);
+    let proxy = start_stub_proxy(stub.addr);
+    let home = TempHome::new_without_credentials("daemon-proxy");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://provider.test:{}/v1\"\nmodel = \"fixture\"\nauth = \"none\"\n",
+            stub.addr.port(),
+        ),
+    )
+    .unwrap();
+    let _daemon = DaemonChild::start_with_env(
+        &home,
+        Path::new(env!("CARGO_BIN_EXE_gev")),
+        &[
+            ("HTTP_PROXY", proxy.url.as_str()),
+            ("http_proxy", proxy.url.as_str()),
+            ("NO_PROXY", "127.0.0.1"),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    let output = home.run(&["--backend", "daemon", "ordinary question"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let heads = lock_unpoisoned(&proxy.heads).clone();
+    assert_eq!(heads.len(), 1, "exactly one tunnel was opened through the proxy");
+    assert!(
+        heads[0].starts_with("CONNECT provider.test:"),
+        "CONNECT for the provider's authority: {}",
+        heads[0]
+    );
+    assert_eq!(stub.bodies().len(), 1, "the proxy forwarded to the stub");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn daemon_bypasses_proxy_for_local_provider_per_its_own_no_proxy() {
+    // The daemon's NO_PROXY governs: a local provider is reached
+    // directly even though the daemon's proxy points at a dead port
+    // (any proxied attempt would fail), and the client's environment
+    // (no proxy variables) is irrelevant either way.
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-proxy-local", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start_with_env(
+        &home,
+        Path::new(env!("CARGO_BIN_EXE_gev")),
+        &[
+            ("HTTP_PROXY", "http://127.0.0.1:1"),
+            ("http_proxy", "http://127.0.0.1:1"),
+            ("NO_PROXY", "127.0.0.1"),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    let output = home.run(&["--backend", "daemon", "ordinary question"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(stub.bodies().len(), 1, "the request went direct to the stub");
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
