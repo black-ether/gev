@@ -18,11 +18,11 @@
 //!   marker lives in the gutter so the content area after the
 //!   `|` — the indent (two spaces per display depth), then
 //!   the description — is exactly what it was before the
-//!   marker existed. A leading attached comment renders as
-//!   `   // {comment}`
-//!   (docstring / inner-doc comments are body content, never
-//!   a header suffix), and wrapper-link chains compress into
-//!   a ` › `-joined prefix at the chain head's depth;
+//!   marker existed. A collapsed header shows a leading
+//!   attached comment as `   // {comment}`. Wrapper-link chains
+//!   join their descriptions with ` › ` at the chain head's
+//!   depth. When expanded, fragments shown in body rows are
+//!   omitted from the chain summary;
 //! * a body line (a source line shown under its expanded section)
 //!   uses the same format: the line number right-aligned in the
 //!   same line-number column, then a blank marker slot, then
@@ -211,7 +211,14 @@ fn header_fragments<'a>(roots: &'a [Section], node: &Node) -> Vec<(&'a Section, 
 /// gutter: `▶`, `▼`, or a space — see the module docs), then
 /// ` | `, the indent and the description.
 pub fn header_text(roots: &[Section], node: &Node, width: usize, marker: &str) -> String {
-    header_text_at(roots, node, width, marker, None)
+    header_text_at(
+        node,
+        width,
+        marker,
+        section_at(roots, &node.head).start_line,
+        &header_fragments(roots, node),
+        section_at(roots, &node.target).header_comment(),
+    )
 }
 
 /// `header_text` with an explicit displayed start line
@@ -219,31 +226,25 @@ pub fn header_text(roots: &[Section], node: &Node, width: usize, marker: &str) -
 /// buffer displays its start shifted by the live delta;
 /// the section's stored `start_line` is untouched).
 fn header_text_at(
-    roots: &[Section],
     node: &Node,
     width: usize,
     marker: &str,
-    display_start: Option<usize>,
+    display_start: usize,
+    fragments: &[(&Section, String)],
+    comment: Option<&str>,
 ) -> String {
-    let head_s = section_at(roots, &node.head);
-    let target_s = section_at(roots, &node.target);
     let indent = "  ".repeat(node.depth - 1);
-    let desc = header_fragments(roots, node)
-        .into_iter()
-        .map(|(_, f)| f)
+    let desc = fragments
+        .iter()
+        .map(|(_, f)| f.as_str())
         .collect::<Vec<_>>()
         .join(" › ");
     let mut line = format!(
         "{:>width$} {marker} | {indent}{desc}",
-        display_start.unwrap_or(head_s.start_line),
+        display_start,
         width = width
     );
-    // Only a leading comment (from above the declaration) becomes
-    // a header suffix; a docstring / inner-doc comment is the
-    // section's own body content — it already renders as a body
-    // line when the section is expanded, so a suffix would
-    // duplicate it.
-    if let Some(c) = target_s.header_comment() {
+    if let Some(c) = comment {
         line.push_str(&format!("   // {}", truncate(c, COMMENT_LEN)));
     }
     line
@@ -377,7 +378,7 @@ fn fragment_spans(
 /// its matches still count toward the section's hidden
 /// tally (the folded marker) and its expansion.
 fn header_search_spans(
-    roots: &[Section],
+    fragments: &[(&Section, String)],
     node: &Node,
     width: usize,
     source_lines: &[String],
@@ -385,7 +386,7 @@ fn header_search_spans(
 ) -> Vec<SearchSpan> {
     let mut out: Vec<SearchSpan> = Vec::new();
     let mut cursor = width + 1 + 1 + 3 + 2 * (node.depth - 1);
-    for (section, fragment) in header_fragments(roots, node) {
+    for (section, fragment) in fragments {
         if let Some((decl, start, src_to_desc, covered_src)) =
             decl_alignment(section, source_lines)
         {
@@ -465,7 +466,7 @@ fn atx_decl_line(section: &Section, source_lines: &[String]) -> Option<usize> {
 /// (3 chars), and neither the gutter, the marker, nor the
 /// `   // comment` suffix is ever spanned.
 fn header_spans(
-    roots: &[Section],
+    fragments: &[(&Section, String)],
     node: &Node,
     width: usize,
     source_lines: &[String],
@@ -473,8 +474,8 @@ fn header_spans(
 ) -> Vec<LineSpan> {
     let mut out: Vec<LineSpan> = Vec::new();
     let mut cursor = width + 1 + 1 + 3 + 2 * (node.depth - 1);
-    for (section, fragment) in header_fragments(roots, node) {
-        for (s, e, g) in fragment_spans(section, &fragment, source_lines, hl) {
+    for (section, fragment) in fragments {
+        for (s, e, g) in fragment_spans(section, fragment, source_lines, hl) {
             out.push((s + cursor, e + cursor, g));
         }
         cursor += fragment.chars().count() + 3; // fragment + " › "
@@ -1236,11 +1237,26 @@ fn build_rows(
                 };
                 let head_section = section_at(roots, &node.head);
                 let head_start = head_section.start_line;
-                let mut text =
-                    header_text_at(roots, node, width, marker, Some(displayed(head_start)));
+                let mut fragments = header_fragments(roots, node);
+                let comment = if is_expanded {
+                    fragments.retain(|(section, _)| {
+                        if std::ptr::eq(*section, head_section) {
+                            return true;
+                        }
+                        let line = rrg::output::own_start_line_opt(section, source_lines)
+                            .or_else(|| atx_decl_line(section, source_lines));
+                        !line.is_some_and(|n| own_lines.binary_search(&n).is_ok())
+                    });
+                    None
+                } else {
+                    section_at(roots, &node.target).header_comment()
+                };
+                let mut text = header_text_at(
+                    node, width, marker, displayed(head_start), &fragments, comment,
+                );
                 let search_spans = match search {
                     Some(overlay) => header_search_spans(
-                        roots,
+                        &fragments,
                         node,
                         width,
                         source_lines,
@@ -1276,7 +1292,7 @@ fn build_rows(
                         depth: node.depth,
                     },
                     spans: match highlights {
-                        Some(hl) => header_spans(roots, node, width, source_lines, hl),
+                        Some(hl) => header_spans(&fragments, node, width, source_lines, hl),
                         None => Vec::new(),
                     },
                     reversed: None,
@@ -1918,6 +1934,54 @@ mod tests {
             }
             other => panic!("expected section row, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn expanded_chain_shows_its_comment_and_continuation_in_body_rows() {
+        let mut child = sec("fn", "fn inner() {", 2, 4, vec![]);
+        child.comment = Some("Inner work.".to_string());
+        let mut wrapper = sec("if", "if x {", 1, 5, vec![child]);
+        wrapper.synthetic = true;
+        let tree = vec![wrapper];
+        let src = lines("if x {\n    // Inner work.\n    fn inner() {\n    }\n}\n");
+        let nodes = build_tree(&tree);
+        let folded = visible_rows("a.rs", &tree, &nodes, &src, &HashSet::new());
+        assert_eq!(folded[1].text, "1 ▶ | if x { › fn inner() {   // Inner work.");
+
+        let expanded = HashSet::from([vec![0]]);
+        let matches = HashMap::from([(3, vec![(7, 12, true)])]);
+        let search = SearchOverlay {
+            by_line: &matches,
+            reveal_line: None,
+        };
+        let hl = crate::highlight::highlight("rust", &src).expect("rust highlights");
+        let rows = visible_rows_search(
+            "a.rs",
+            &tree,
+            &nodes,
+            &src,
+            &expanded,
+            false,
+            Some(&hl),
+            None,
+            Some(&search),
+        );
+        assert_eq!(
+            texts(&rows),
+            [
+                "a.rs",
+                "1 ▼ | if x {",
+                "2   |       // Inner work.",
+                "3   |       fn inner() {",
+                "4   |       }",
+                "5   |   }",
+            ],
+        );
+        assert!(matches!(&rows[2].kind, RowKind::Body { line_no: 2, owner } if owner == &[0]));
+        assert!(matches!(&rows[3].kind, RowKind::Body { line_no: 3, owner } if owner == &[0]));
+        assert!(rows[1].spans.iter().all(|&(_, end, _)| end <= rows[1].text.chars().count()));
+        assert!(rows[1].search.is_empty());
+        assert_eq!(rows[3].search, vec![(15, 20, true)]);
     }
 
     #[test]
