@@ -4,7 +4,7 @@ status: awaiting-evaluation
 base: a629e28
 revision: 1
 requests: [R1, R2, R3]
-evaluation: pending
+evaluation: accept
 related: []
 ---
 
