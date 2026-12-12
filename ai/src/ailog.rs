@@ -957,6 +957,76 @@ fn replace_all(hay: &[u8], needle: &[u8], repl: &[u8]) -> (Vec<u8>, usize) {
     (out, count)
 }
 
+/// The request parameters both hosts record on
+/// `session_start`: the asks the request builder
+/// actually sends. No top-level `usage` ask exists in
+/// any request since the GROQ-USAGE-FIX gate retired,
+/// so the record names only the standard asks.
+pub fn standard_request_params() -> serde_json::Value {
+    serde_json::json!({
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    })
+}
+
+/// Assemble the `session_start` record both hosts
+/// write: the shared fields, in the hosts' shared
+/// shape, with the host's own fields (`host` for the
+/// CLI, `file` for the editor) merged in from `extra`.
+/// The key itself is never a field; `key_present`
+/// records only that one was resolved.
+pub fn session_start_record(
+    cfg: &crate::client::AiConfig,
+    gev_version: &str,
+    key_present: bool,
+    log_dir: &str,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut fields = serde_json::json!({
+        "gev_version": gev_version,
+        "provider": cfg.provider_name,
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "api_key_env": cfg.api_key_env,
+        "auth": cfg.auth.as_str(),
+        "key_present": key_present,
+        "system_prompt_extra": cfg.system_prompt_extra,
+        "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
+        "context_policy": cfg.context_policy.as_str(),
+        "request_params": standard_request_params(),
+        "soft_cap_tokens": crate::session::SOFT_CAP_TOKENS,
+        "max_fetch_rounds": crate::session::MAX_FETCH_ROUNDS,
+        "log_dir": log_dir,
+    });
+    if let (Some(base), Some(extra)) = (fields.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    fields
+}
+
+/// The logger bootstrap both hosts run, in one place:
+/// create the logger under `base`, hand it every
+/// secret to scrub (hosts resolve them; the values
+/// are kept only in memory, only for scrubbing), and
+/// record `session_start`. `None` when the logger
+/// cannot be created — logging then stays off, as
+/// before. Hosts keep their own directory resolution
+/// and their own wording for that failure.
+pub fn bootstrap_logger(
+    base: &Path,
+    secrets: &[Option<&str>],
+    session_start: serde_json::Value,
+) -> Option<Arc<AiLogger>> {
+    let logger = AiLogger::create(base)?;
+    for secret in secrets {
+        logger.add_secret(*secret);
+    }
+    logger.session_start(session_start);
+    Some(logger)
+}
+
 /// Resolve the configured log directory: the
 /// `GEV_AI_LOG_DIR` environment variable (when set and
 /// non-empty) beats the `ai.toml` `log_dir`. `None`
@@ -977,6 +1047,69 @@ pub fn resolve_log_dir(config_log_dir: Option<&str>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_start_record_carries_the_shared_fields_and_merges_host_fields() {
+        let cfg = crate::client::AiConfig {
+            provider_name: "prov".to_string(),
+            model: "m1".to_string(),
+            system_prompt_extra: "extra".to_string(),
+            ..Default::default()
+        };
+        let record = session_start_record(
+            &cfg,
+            "9.9",
+            true,
+            "/tmp/logs",
+            serde_json::json!({"host": "gev-cli"}),
+        );
+        assert_eq!(record["gev_version"], "9.9");
+        assert_eq!(record["provider"], "prov");
+        assert_eq!(record["model"], "m1");
+        assert_eq!(record["key_present"], true);
+        assert_eq!(record["system_prompt_extra_chars"], 5);
+        assert_eq!(record["log_dir"], "/tmp/logs");
+        assert_eq!(record["host"], "gev-cli");
+        assert_eq!(
+            record["request_params"],
+            serde_json::json!({"stream": true, "stream_options": {"include_usage": true}})
+        );
+        // The editor's extra field merges the same way.
+        let record = session_start_record(
+            &cfg,
+            "9.9",
+            false,
+            "/tmp/logs",
+            serde_json::json!({"file": {"path": "a.rs", "language": "Rust"}}),
+        );
+        assert_eq!(record["file"]["path"], "a.rs");
+        assert_eq!(record["key_present"], false);
+    }
+
+    #[test]
+    fn bootstrap_logger_writes_session_start_and_scrubs_secrets() {
+        let base = std::env::temp_dir().join(format!(
+            "gev-bootstrap-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let record = session_start_record(
+            &crate::client::AiConfig::default(),
+            "9.9",
+            true,
+            "label",
+            serde_json::json!({"note": "the key is sk-test-secret"}),
+        );
+        let logger = bootstrap_logger(&base, &[Some("sk-test-secret"), None], record)
+            .expect("logger is created under a writable temp dir");
+        let events = std::fs::read_to_string(logger.session_dir().join("events.jsonl"))
+            .expect("events.jsonl exists after session_start");
+        assert!(events.contains("\"session_start\""), "got: {events}");
+        assert!(!events.contains("sk-test-secret"), "secret leaked: {events}");
+        assert!(events.contains("[redacted]"), "redaction marked: {events}");
+        drop(logger);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn sha256_known_vectors() {

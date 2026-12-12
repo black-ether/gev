@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gev_ai::ailog::TargetInfo;
 use gev_ai::client::{AiConfig, ChatMessage};
 use gev_ai::retrieval::HostDocument;
-use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
+use gev_ai::session::{AnswerSink, Outcome, SendOutcome, Session};
 use serde::{Deserialize, Serialize};
 
 use crate::Store;
@@ -146,26 +146,20 @@ impl Driver {
 }
 
 /// Only a final answer reaches stdout, even when NEED replies arrived first.
+/// The disposition decisions — what accumulates, what a
+/// completion commits or drops, which notices collect —
+/// are gev-ai's shared `AnswerSink` (PG1); this type
+/// keeps only the CLI's printing and failure tracking.
 #[derive(Default)]
 pub(crate) struct Output {
-    pending: String,
-    committed: Option<String>,
-    notices: Vec<String>,
+    sink: AnswerSink,
     failed: bool,
 }
 
 impl Output {
     pub(crate) fn apply(&mut self, event: Event) {
         match event {
-            Event::Engine(Outcome::AnswerDelta(text)) => self.pending.push_str(&text),
-            Event::Engine(Outcome::AnswerCompleted { disposition, .. }) => {
-                if disposition == AnswerDisposition::Final {
-                    self.committed = Some(std::mem::take(&mut self.pending));
-                } else {
-                    self.pending.clear();
-                }
-            }
-            Event::Engine(Outcome::Notice(text)) => self.notices.push(text),
+            Event::Engine(outcome) => self.sink.apply(&outcome),
             Event::Diagnostic(text) => eprintln!("{text}"),
             Event::Failed(text) => {
                 eprintln!("gev: {text}");
@@ -187,13 +181,13 @@ impl Output {
         if self.failed {
             return Err(1);
         }
-        if let Some(answer) = self.committed {
-            return Ok(answer);
+        if let Some(answer) = self.sink.committed() {
+            return Ok(answer.to_string());
         }
-        for notice in &self.notices {
+        for notice in self.sink.notices() {
             eprintln!("gev: {notice}");
         }
-        if self.notices.is_empty() {
+        if self.sink.notices().is_empty() {
             eprintln!("gev: the turn ended without an answer");
         }
         Err(1)

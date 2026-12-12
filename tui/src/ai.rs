@@ -62,8 +62,8 @@ pub use gev_ai::context::{
 pub use gev_ai::retrieval::{fetch, HostDocument, SectionEntry};
 
 pub use gev_ai::session::{
-    AnswerDisposition, CancelReport, Outcome, Refusal, SendOutcome, Session,
-    MAX_FETCH_ROUNDS, SOFT_CAP_TOKENS,
+    AnswerDisposition, AnswerSink, CancelReport, Outcome, Refusal, SendOutcome,
+    Session, MAX_FETCH_ROUNDS, SOFT_CAP_TOKENS,
 };
 
 /// The `ai.toml` path: `<home>/.config/gev/ai.toml`,

@@ -5265,39 +5265,23 @@ fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> Option<Stri
         ),
         LogSetting::Directory { path, label } => (path, label),
     };
-    let Some(logger) = gev_ai::ailog::AiLogger::create(dir) else {
-        return Some(format!("gev: --log: the log directory {label} could not be created — asking without logging"));
-    };
     let cfg = session.config().expect("the driver installs a config");
     let key = gev_ai::client::resolve_key_live(cfg, session.credential_store().map(|store| &**store))
         .into_key();
-    logger.add_secret(key.as_deref());
-    // The request asks as the builder will actually
-    // send them. No top-level `usage` ask exists in
-    // any request since the GROQ-USAGE-FIX gate
-    // retired, so the record names only the standard
-    // asks.
-    let request_params = serde_json::json!({
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-    logger.session_start(serde_json::json!({
-        "gev_version": VERSION,
-        "host": "gev-cli",
-        "provider": cfg.provider_name,
-        "base_url": cfg.base_url,
-        "model": cfg.model,
-        "api_key_env": cfg.api_key_env,
-        "auth": cfg.auth.as_str(),
-        "key_present": key.is_some(),
-        "system_prompt_extra": cfg.system_prompt_extra,
-        "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
-        "context_policy": cfg.context_policy.as_str(),
-        "request_params": request_params,
-        "soft_cap_tokens": gev_ai::session::SOFT_CAP_TOKENS,
-        "max_fetch_rounds": gev_ai::session::MAX_FETCH_ROUNDS,
-        "log_dir": label,
-    }));
+    // The bootstrap itself — create, scrub-secret
+    // registration, the session_start record — is the
+    // shared gev-ai helper (PG1); this host keeps only
+    // its LogSetting resolution and its failure wording.
+    let record = gev_ai::ailog::session_start_record(
+        cfg,
+        VERSION,
+        key.is_some(),
+        label,
+        serde_json::json!({"host": "gev-cli"}),
+    );
+    let Some(logger) = gev_ai::ailog::bootstrap_logger(dir, &[key.as_deref()], record) else {
+        return Some(format!("gev: --log: the log directory {label} could not be created — asking without logging"));
+    };
     session.attach_logger(logger);
     None
 }

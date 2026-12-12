@@ -270,6 +270,70 @@ pub enum Outcome {
     TurnEnded,
 }
 
+/// The shared outcome-disposition reducer (PG1 of the
+/// shared-harness-runtime assessment): the one place
+/// that decides what a turn's streamed outcomes amount
+/// to — the answer text accumulates as *pending*, a
+/// `Final` completion commits it as the turn's answer,
+/// every other completion drops it, and `Notice`
+/// outcomes collect in order. Everything else
+/// (reasoning, fetches, disconnect, turn end) changes
+/// nothing here.
+///
+/// Hosts keep their own presentation — the editor's
+/// transcript entries, the CLI's printing — and take
+/// these decisions from the sink instead of re-deriving
+/// them from `AnswerDisposition` on their own: the CLI
+/// driver reads `committed`/`notices` at turn end, and
+/// the editor takes a `Final` turn's proposal text from
+/// `committed`, so both frontends agree on what the
+/// answer was.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct AnswerSink {
+    pending: String,
+    committed: Option<String>,
+    notices: Vec<String>,
+}
+
+impl AnswerSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one outcome, in stream order.
+    pub fn apply(&mut self, outcome: &Outcome) {
+        match outcome {
+            Outcome::AnswerDelta(text) => self.pending.push_str(text),
+            Outcome::AnswerCompleted { disposition, .. } => {
+                if *disposition == AnswerDisposition::Final {
+                    self.committed = Some(std::mem::take(&mut self.pending));
+                } else {
+                    self.pending.clear();
+                }
+            }
+            Outcome::Notice(text) => self.notices.push(text.clone()),
+            _ => {}
+        }
+    }
+
+    /// The in-flight answer text, not yet committed or
+    /// dropped.
+    pub fn pending(&self) -> &str {
+        &self.pending
+    }
+
+    /// The turn's committed answer, once a `Final`
+    /// completion has landed.
+    pub fn committed(&self) -> Option<&str> {
+        self.committed.as_deref()
+    }
+
+    /// Every notice, in the order the outcomes arrived.
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+}
+
 /// How a poll drain ended for the request it was
 /// draining (session-internal flow; the successor of
 /// the panel's old `AiFlow`).
@@ -1050,5 +1114,67 @@ impl Session {
     #[cfg(any(test, feature = "test-support"))]
     pub fn seed_history(&mut self, message: ChatMessage) {
         self.history.push(message);
+    }
+}
+
+#[cfg(test)]
+mod sink_tests {
+    use super::{AnswerDisposition, AnswerSink, Outcome};
+
+    fn completed(disposition: AnswerDisposition) -> Outcome {
+        Outcome::AnswerCompleted {
+            usage: None,
+            disposition,
+        }
+    }
+
+    #[test]
+    fn final_completion_commits_the_accumulated_text() {
+        let mut sink = AnswerSink::new();
+        sink.apply(&Outcome::AnswerDelta("par".to_string()));
+        sink.apply(&Outcome::ReasoningDelta("ignored".to_string()));
+        sink.apply(&Outcome::AnswerDelta("tial".to_string()));
+        assert_eq!(sink.pending(), "partial");
+        assert_eq!(sink.committed(), None);
+        sink.apply(&completed(AnswerDisposition::Final));
+        assert_eq!(sink.committed(), Some("partial"));
+        assert_eq!(sink.pending(), "");
+    }
+
+    #[test]
+    fn non_final_completions_drop_the_pending_text() {
+        for disposition in [
+            AnswerDisposition::Empty,
+            AnswerDisposition::DiscardedNeed,
+            AnswerDisposition::RetainedNeed,
+        ] {
+            let mut sink = AnswerSink::new();
+            sink.apply(&Outcome::AnswerDelta("need: lines 1-2".to_string()));
+            sink.apply(&completed(disposition));
+            assert_eq!(sink.committed(), None, "{disposition:?} commits nothing");
+            assert_eq!(sink.pending(), "", "{disposition:?} clears the buffer");
+            // The turn continues (a fetch or the cap
+            // redispatch): fresh deltas accumulate and a
+            // later Final commits only those.
+            sink.apply(&Outcome::AnswerDelta("answer".to_string()));
+            sink.apply(&completed(AnswerDisposition::Final));
+            assert_eq!(sink.committed(), Some("answer"));
+        }
+    }
+
+    #[test]
+    fn notices_collect_in_order_and_other_outcomes_change_nothing() {
+        let mut sink = AnswerSink::new();
+        sink.apply(&Outcome::Notice("first".to_string()));
+        sink.apply(&Outcome::Fetched {
+            label: "lines 1–2".to_string(),
+            line_count: 2,
+        });
+        sink.apply(&Outcome::Disconnected);
+        sink.apply(&Outcome::Notice("second".to_string()));
+        sink.apply(&Outcome::TurnEnded);
+        assert_eq!(sink.notices(), ["first", "second"]);
+        assert_eq!(sink.committed(), None);
+        assert_eq!(sink.pending(), "");
     }
 }

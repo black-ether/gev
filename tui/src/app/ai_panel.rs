@@ -141,6 +141,14 @@ pub struct AiPanel {
     /// thinking / answer, while streaming.
     thinking_entry: Option<usize>,
     answer_entry: Option<usize>,
+    /// The in-flight turn's shared outcome-disposition
+    /// sink (gev-ai's `AnswerSink`, PG1): fed every
+    /// outcome alongside the transcript effects, reset
+    /// at each dispatch. A Final turn's proposal text
+    /// comes from the sink's committed answer, so the
+    /// panel and the CLI agree on what the answer was;
+    /// the transcript entries stay the panel's own.
+    answer_sink: ai::AnswerSink,
     /// The panel's inner rect from the last draw (the
     /// mouse hit test's ground truth).
     pub(super) rect: Option<Rect>,
@@ -1827,45 +1835,38 @@ impl Model {
         let Some(dir) = ailog::resolve_log_dir(self.ai.log_dir_cfg.as_deref()) else {
             return;
         };
-        let Some(logger) = ailog::AiLogger::create(&dir) else {
-            return;
-        };
+        let cfg = self.ai.session.config().cloned().unwrap_or_default();
         // The keys, handed over only so the logger can
         // scrub them out of anything it records.
-        for p in &self.ai.providers {
-            logger.add_secret(self.ai_provider_key_for(p).as_deref());
-        }
-        let cfg = self.ai.session.config().cloned().unwrap_or_default();
-        logger.add_secret(self.ai_key_for(&cfg).as_deref());
-        // The request asks as the builder will
-        // actually send them. No top-level `usage`
-        // ask exists in any request since the
-        // GROQ-USAGE-FIX gate retired, so the record
-        // names only the standard asks.
-        let request_params = serde_json::json!({
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        logger.session_start(serde_json::json!({
-            "gev_version": env!("CARGO_PKG_VERSION"),
-            "file": {
-                "path": self.path,
-                "language": self.outline.lang,
-            },
-            "provider": cfg.provider_name,
-            "base_url": cfg.base_url,
-            "model": cfg.model,
-            "api_key_env": cfg.api_key_env,
-            "auth": cfg.auth.as_str(),
-            "key_present": self.ai_key_for(&cfg).is_some(),
-            "system_prompt_extra": cfg.system_prompt_extra,
-            "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
-            "context_policy": cfg.context_policy.as_str(),
-            "request_params": request_params,
-            "soft_cap_tokens": ai::SOFT_CAP_TOKENS,
-            "max_fetch_rounds": ai::MAX_FETCH_ROUNDS,
-            "log_dir": dir.display().to_string(),
-        }));
+        let mut secrets: Vec<Option<String>> = self
+            .ai
+            .providers
+            .iter()
+            .map(|p| self.ai_provider_key_for(p))
+            .collect();
+        secrets.push(self.ai_key_for(&cfg));
+        // The bootstrap itself — create, scrub-secret
+        // registration, the session_start record — is
+        // the shared gev-ai helper (PG1); this host
+        // keeps its directory resolution, its key
+        // resolution, and its own extra record fields.
+        let record = ailog::session_start_record(
+            &cfg,
+            env!("CARGO_PKG_VERSION"),
+            self.ai_key_for(&cfg).is_some(),
+            &dir.display().to_string(),
+            serde_json::json!({
+                "file": {
+                    "path": self.path,
+                    "language": self.outline.lang,
+                },
+            }),
+        );
+        let secret_refs: Vec<Option<&str>> =
+            secrets.iter().map(|s| s.as_deref()).collect();
+        let Some(logger) = ailog::bootstrap_logger(&dir, &secret_refs, record) else {
+            return;
+        };
         self.ai.session.attach_logger(logger);
     }
 
@@ -3073,6 +3074,7 @@ impl Model {
                 self.ai.input.clear();
                 self.ai.input_cursor = 0;
                 self.ai.follow = true;
+                self.ai.answer_sink = ai::AnswerSink::new();
                 // A new turn supersedes any pending
                 // proposal: it was the previous
                 // turn's offer, and this send's
@@ -5870,6 +5872,11 @@ impl Model {
     /// every decision (NEED, cap, history, logging) —
     /// nothing here parses a reply or chooses a fetch.
     fn ai_apply_outcome(&mut self, outcome: ai::Outcome) {
+        // The shared disposition sink sees every
+        // outcome first (PG1): the Final arm below
+        // takes its proposal text from the sink's
+        // committed answer.
+        self.ai.answer_sink.apply(&outcome);
         match outcome {
             ai::Outcome::ReasoningDelta(s) => {
                 let idx = match self.ai.thinking_entry {
@@ -5929,7 +5936,7 @@ impl Model {
                                 *u = usage;
                             }
                         }
-                        self.ai_note_proposal(aidx);
+                        self.ai_note_proposal();
                     }
                     _ => {
                         if let Some(i) = aidx {
@@ -6007,20 +6014,20 @@ impl Model {
     /// user asked for an edit and the reply visibly
     /// tried to carry one, so silence would read
     /// as the request being ignored.
-    fn ai_note_proposal(&mut self, entry: Option<usize>) {
+    fn ai_note_proposal(&mut self) {
         let Some(target) = &self.ai.target else {
             return;
         };
         if !target.selection {
             return;
         }
-        let Some(i) = entry else {
+        // The proposal text is the sink's committed
+        // answer (PG1): the same string the CLI would
+        // print for this turn, accumulated from the
+        // same deltas the transcript entry shows.
+        let Some(text) = self.ai.answer_sink.committed().map(str::to_string) else {
             return;
         };
-        let Some(AiEntry::Answer { text, .. }) = self.ai.entries.get(i) else {
-            return;
-        };
-        let text = text.clone();
         let lines = match extract_proposal(&text) {
             ProposalExtraction::Lines(lines) => lines,
             ProposalExtraction::Silent => return,
