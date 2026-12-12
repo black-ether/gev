@@ -1,185 +1,260 @@
-# AGENTS.md — permanent instructions for agents working on this repository
+# Working in this repo
 
-These are standing project rules. They outrank any single task brief
-where they conflict on the topics they cover. Historical records
-(`docs/archive/`) are reference material — they explain *why* things
-are the way they are, but they are not implementation instructions;
-where an archived record and the current code disagree, the code and
-the active docs (`docs/ARCHITECTURE.md`, `docs/ENGINEERING.md`) win.
+Read "Start here" first, and the description and the
+relevant node of `MAP.md` (the repo map, kept separate
+from this protocol); the other sections when the work
+reaches them.
 
-Before starting work, read `docs/CURRENT.md` and the active specification
-it names. Update `CURRENT.md` in each coherent implementation commit,
-replacing obsolete status. Use Git history for earlier checkpoints.
+## Start here
 
-## What this project is
+If `tasks/` does not exist yet, this repo is new to the
+workflow: skip the resume checks and start at step 2; they
+apply from the first task folder on.
 
-Three executables from four standalone Cargo packages (no workspace):
+1. `git status`. If there is an active task folder and the
+   tree is dirty, the last agent stopped mid-group; its
+   `notes.md` should say where, and if it doesn't, record
+   what you find there first. If there is no task folder,
+   uncommitted changes are pre-existing work, probably the
+   user's: do not touch, revert, or commit them; work
+   around them or ask.
+2. Find task folders by `status:`: `active` — resume or
+   start it; `awaiting-evaluation` — the evaluator's turn,
+   otherwise leave it and say so, do not add groups or a
+   duplicate folder; `paused` — resume only if told. None:
+   a small fix needs no folder; anything larger starts
+   one. Several live tasks: ask the user unless the
+   request names one.
+3. To resume, read `index.md`, the request file behind the
+   next pending group, and the latest `notes.md` entries.
+   Skip completed groups unless the next one depends on
+   them.
+4. `git log`: each ticked group needs a commit with
+   `Task: <slug>` and `Group: <group id>` trailers. Record
+   and resolve any mismatch before continuing.
+5. Continue at the first unticked step. Read only the map
+   node it touches.
 
-- `rrg` (root package) — structural code-outline CLI (tree-sitter).
-- `gev` (`cli/`, package `gev-cli`) — the lightweight AI terminal
-  utility: ask questions, generate shell commands, manage providers.
-  This is the primary product surface.
-- `gev-editor` (`tui/`, package `gev`) — the full-screen terminal
-  editor/viewer for rrg outlines, with the AI panel built in.
-- `gev-ai` (`ai/`, package `gev-ai`) — the shared AI engine as a
-  library. It is **strictly internal**: never publish it, never make
-  another product depend on it, never give it a path dependency on
-  `rrg` or the editor.
+A small fix: one component, one commit, a regression test,
+and no change to credentials, install/update/recovery, a
+component boundary, or a public contract.
 
-Read `docs/ARCHITECTURE.md` before changing anything structural.
-Read `docs/ENGINEERING.md` before touching credentials, state
-persistence, the AI send path, clipboard, or test fixtures — it
-records invariants that were each bought with a real failure.
+## Repo map
 
-## Philosophy
+The repository map is a separate document, `MAP.md`,
+kept beside this file — not part of the workflow
+protocol. Read its description and the node your work
+touches; update it in the same commit whenever a group
+changes the repo's shape (see "Updating the map").
 
-- **Lightweight core first.** `gev` must stay small and fast: its
-  dependency closure is gev-ai plus a minimal terminal dependency
-  (crossterm, for masked key entry). Anything heavy belongs in
-  `gev-editor` or `rrg`, never in `gev`.
-- **Measured over speculative.** A simpler mechanism is replaced
-  only when a measured number beats it. No speculative
-  abstractions, no scaffolding for features that are not approved,
-  no unrelated refactoring in a change.
-- **No new dependencies without explicit justification.** Prefer
-  the standard library and crates already in the tree. If a change
-  needs a new crate, say why in the change description and expect
-  it to be challenged.
-- **The host, not the model, holds authority.** The model proposes
-  text; the host validates, the user approves, the host writes.
-  Never give model output a direct path to the filesystem, a shell,
-  or a credential store.
+## How to work
 
-## Dependency boundaries (enforced by CI)
+Find which map node the request touches and how it connects
+to the rest. Stay in that component, going only as far as
+its callers, tests, and connections require. Unneeded
+exploration is a cost, not diligence.
 
-- `gev-ai`'s resolved closure must never contain `rrg`, the editor
-  package, any `ratatui`-family crate (facade, core, widgets,
-  backends), syntect, crossterm, or any tree-sitter crate.
-- `gev-cli`'s resolved closure must never contain `rrg`, the editor
-  package, the `ratatui` facade, `ratatui-widgets`, syntect, or any
-  tree-sitter crate. The named exceptions are crossterm (masked key
-  entry) and, since Jojo's 2026-12-11 session-wall decision,
-  `ratatui-core` and `ratatui-crossterm` — the split crates, so a
-  future wall widget written against ratatui-core can render in
-  both binaries; the facade and its stock-widget crate stay banned.
-- `gev` reaches structural extraction only by running the `rrg`
-  binary as a subprocess on a snapshot file — never by linking it.
-- Process delegation is **argv-only, never through a shell**, and
-  exit codes propagate exactly.
+The plan is the handoff. Spend planning effort on a precise
+done-when and on groups that can each be verified and
+reverted alone. Explore first or plan first, as long as the
+checkpoints hold.
 
-## Platform
+A medium task is a flat list of groups; a large one sorts
+them into phases that each deliver something verifiable.
+Detail falls off with distance: concrete steps for the
+current group, a one-line name for the next one or two, a
+phase name for later work. Write a group's steps when it
+starts.
 
-- **Windows-first local development, Linux fully supported.** The
-  primary developer works on Windows; CI runs `windows-latest`,
-  `ubuntu-latest`, `macos-15` (Apple Silicon) and `macos-15-intel`
-  and all four must be green.
-- Windows target checks must use `--tests` / `--all-targets` — a
-  lib-only check misses errors in test code.
-- Before any manual verification pass: `git pull` and rebuild.
-  Stale binaries in `target/release` have caused multiple false bug
-  reports.
+Commit each group as `<slug> <group id>: <group name>` with
+`Task: <slug>` and `Group: <group id>` trailers, after
+running the affected packages' tests, with counts per
+package. If tests fail, say so and leave the group
+unticked. Each group ships its tests; a bug fix gets a
+regression test that fails without the fix.
 
-## Security and credential invariants (do not weaken)
+Prefer std and crates already in the tree; justify a new
+dependency in its commit. No unrelated refactoring inside a
+group. Replace a simpler mechanism only when a measurement
+says so.
 
-- A **rejected selected provider blocks** the send. Never silently
-  substitute another provider. The block lifts only via repair or
-  an explicit provider selection.
-- Credentials are bound to their endpoint's origin through the one
-  shared `endpoint_origin` parser. Remote HTTP endpoints are
-  refused (`InsecureDestination`); loopback is allowed; stored-auth
-  requests follow no redirects.
-- Plaintext credential storage requires the caller's explicit
-  consent as a **required API parameter**. An unrecognised storage
-  policy is an explicit error, never a silent downgrade.
-- Failure classes stay distinct (absent / store-unavailable /
-  denied / integrity / origin mismatch / insecure destination /
-  rejected auth / network). **Only a genuinely absent credential
-  may trigger a key prompt.**
-- No silent migration of a provider's auth method, ever.
-  Still-referenced credentials are never deleted; removals
-  disclose the credential's fate.
-- A send-time freshness check compares the resolved provider
-  configuration at dispatch; any difference refuses before
-  transmission and names the change. Do not bypass it, and do not
-  "helpfully" re-resolve and continue.
+`notes.md` is for decisions, surprises, and blockers, not a
+per-action log; git and step ticks already record actions.
 
-Full rationale and enforcers: `docs/ENGINEERING.md`.
+### Checkpoints
 
-## CLI behaviour contracts
+Whatever your order of work:
 
-- `gev` is **stateless**: separate invocations share no
-  conversation history.
-- **Stdout carries the final answer only.** Progress, notes and
-  errors go to stderr. Exit codes: 0 success, 1 failure, 2 usage
-  error, 130 interrupted.
-- Logging is **off by default**; only the leading `--log` flag
-  turns it on.
-- `gev "question"` is the only direct AI form. There is no
-  `gev ask`, no `--` delimiter, and no `gev config` (use
-  `gev model`). A path-like argument is a typo guard: usage error
-  with the `gev open` hint, no override.
-- `gev -c` **generates** a shell command; it never executes one.
-- Piped stdin is document/context input — never prompt or
-  credential input.
+1. Before the first code edit, the folder holds the verbatim
+   request, a done-when, and the next group with steps.
+2. A group's steps are written when it starts; its line is
+   ticked, with test evidence, in its own commit. Plan
+   edits normally ride along in group commits.
+3. A plan change gets a dated note and a `revision:` bump.
+   A standalone `<slug> plan r<n>` commit is made after an
+   evaluation round, or before a crucial or hard group —
+   not at every step.
+4. When work stops, the group is committed or `notes.md`
+   records what is uncommitted and where. Push before
+   handoff or evaluation, unless told local-only; merge or
+   release only when the user says.
 
-## Build and test conventions
+## Task folders
 
-- All packages share one target directory (repo-root
-  `.cargo/config.toml`): a release build drops `gev`, `gev-editor`
-  and `rrg` side by side in `target/release/`. Build each package
-  from its own directory; there is no workspace.
-- Test per package: `cargo test --all` in `.`, `ai/`, `cli/`,
-  `tui/`. Report test counts **decomposed per package**, never as
-  a bare aggregate; a lower Windows total than Linux is expected
-  (platform-gated tests), not a failure.
-- HTTP test fixtures use **blocking** sockets (blocking
-  listener/accept/reads). Dropped fixture connections are counted
-  and asserted, never silently swallowed. See
-  `docs/ENGINEERING.md` for the Windows failure that made this a
-  rule.
-- Parallel test execution is the default; `--test-threads=1` is a
-  diagnostic, not a fix.
-- Golden/snapshot files change only when the rendered output they
-  pin legitimately changes, and every changed golden is named in
-  the change description.
-- Production transport honours `HTTP_PROXY`/`HTTPS_PROXY`;
-  stripping proxy variables is a tests-only measure.
+```text
+tasks/
+  YYYY-MM-DD-<slug>/
+    index.md        status, interpretation, plan, close-out
+    R1.md, R2.md…   each request verbatim, never edited
+    notes.md        dated, append-only
+    evaluation.md   evaluator's report, when triggered
+  archive/          finished task folders
+```
+
+Redact secrets from requests.
+
+`index.md`:
+
+```markdown
+---
+id: <slug>
+status: active
+base: <short hash the task started from>
+revision: 1
+requests: [R1]
+evaluation: not-needed
+related: []
+---
+
+# Interpretation (current)
+
+Scope:
+Out of scope:
+Assumptions:
+Done when:
+
+# Plan
+
+## P1: <phase name>
+- [ ] G1 (R1): <group name>
+  - [ ] S1: <step>
+- [ ] G2 (R1): <group name>
+
+# Close-out
+```
+
+Request files start `# R<n> — YYYY-MM-DD`, then the request
+quoted verbatim. Note lines: `- YYYY-MM-DD [G<n>]: <text>`,
+group optional.
+
+Keep this grammar exact. A loose grammar cannot be adopted
+by tooling later; an exact one can:
+
+- `status`: active | paused | awaiting-evaluation | done
+- `evaluation`: not-needed | pending | accept |
+  accept-deferred | not-yet
+- Phase: `## P<n>: <name>` under `# Plan`, large tasks only.
+- Group: `- [ ] G<n>[a-z] (<sources>): <name>`, sources
+  being request or evaluation ids (`R2`, `R1,E1`). Ticked
+  groups end ` | tests: gev-cli 221 pass (local)`, more
+  packages comma-separated. Label counts `(local)` or
+  `(CI)`; CI runs before evaluation or acceptance, not
+  per group.
+- Step: two-space indent, `  - [ ] S<n>: <text>`.
+- One item per line, never wrapped. Group ids continue
+  across phases.
+- No commit hashes in the folder; `Task:`/`Group:`
+  trailers link groups to commits.
+
+When the work is accepted, the evaluator or the user sets
+`status: done` and moves the folder to `tasks/archive/`,
+directly or by telling an agent to do it.
+
+## Changing a plan
+
+Requests and completed groups are never edited, unticked,
+or renamed; pending work may change freely.
+
+- Same component and done-criteria: add `R<n>.md`, groups
+  tagged `(R<n>)`, a note on the changed interpretation,
+  and a revision bump.
+- New done-criteria, another component, or a follow-up
+  after completion: a new task folder, linked via
+  `related:`.
+- To insert before a pending group, suffix it (G2a); never
+  renumber.
+- Correct completed work with a new group naming what it
+  supersedes. A revert is also a group.
+- If discovery changes scope or done-when, ask the user and
+  note the decision and reason.
+- Pause by setting `status: paused`, with the reason and
+  resume condition in notes. Cancel by deleting the
+  folder; if it was committed, commit the deletion as
+  `<slug> cancelled: <reason>`.
+- If a change arrives mid-group, finish the group if close;
+  otherwise meet checkpoint 4.
+
+## Close-out and evaluation
+
+When the groups are done, fill the close-out briefly:
+
+- Outcome: done-when met, partly met, or not met.
+- Verified: tests and checks per package, with counts,
+  labelled local or CI.
+- Not verified: platforms, paths, cases not exercised.
+- Deviations: from the interpretation, and why.
+- Left over: follow-ups, known defects, decisions needed.
+
+No separate implementation report; standalone reports are
+for audits, benchmarks, and investigations. Keep a
+temporary script only if it is sophisticated and likely
+useful again: move it to `scripts/` with a short header
+comment saying what it does. Delete the rest.
+
+A different agent in a fresh session evaluates work that
+touches credentials/security, install/update/recovery, a
+component boundary, or a public contract; work that is
+large or multi-phase; or work facing a human acceptance
+gate. Set `status: awaiting-evaluation` and
+`evaluation: pending`.
+
+The evaluator first reads only the request files, the
+interpretation and plan, the group commits and diff, and
+the map node, not `notes.md` or the close-out, so it judges
+against the request rather than the implementer's story. It
+verifies the declared counts against CI for the exact
+commit; where evidence is local-only, missing, or
+mismatched, it re-runs the affected tests itself. It checks
+the tests cover the done-when and probes black-box where
+needed. It fixes
+nothing and commits only `evaluation.md` and the
+`evaluation:` value; temporary repro scripts are fine.
+
+`evaluation.md` gives a verdict and findings by severity;
+a blocking finding needs reproducible evidence. Round n's
+findings become groups tagged `(E<n>)`, each with a
+regression test, and re-evaluation covers only the delta.
+Passing tests or evaluation is not human acceptance.
 
 ### Remote verification
 
-- Run affected tests locally before completing a group. Select
-  additional verification according to the scope and risk of
-  the change.
-- When remote CI is required, submit it after pushing the
-  relevant revision, then continue with any remaining
-  documentation, task records, and close-out work while CI
-  runs independently. Do not block an agent session solely to
-  wait for remote checks, and do not repeatedly poll pending
-  CI jobs.
-- Record the CI run reference, the tested revision, and the
-  verification status. Pending checks belong under
-  "Not verified" until their results are available — pending
-  is never reported as passed.
-- The evaluator verifies remote results against the exact
-  implementation revision. If checks remain pending, the
-  evaluator performs the available independent review and
-  defers the final verdict rather than waiting.
-- Failed checks become correction work. Required checks must
-  pass before acceptance, merge, or release.
+Run affected tests locally before completing a group. Select additional verification according to the scope and risk of the change.
 
-## Where things live
+When remote CI is required, submit it after pushing the relevant revision. Continue with any remaining documentation, task records, and close-out work while CI runs independently.
 
-- `MAP.md` — the repository map: overview, component
-  navigation, and cross-component relationships. Update it in
-  the same commit whenever a change alters the repo's shape.
-- `docs/ARCHITECTURE.md` — how the current system is put together;
-  read before structural work.
-- `docs/ENGINEERING.md` — invariants and the failures behind them;
-  read before touching the areas listed above.
-- `docs/HANDOFF.md` — current baseline, known debt, and what is
-  stable vs. likely to change.
-- `docs/TECHNICAL.md` — the `rrg` CLI reference.
-- `docs/tui/AI.md`, `docs/tui/THEME.md` — editor user guides.
-- `docs/archive/` — completed checkpoint records and superseded
-  plans. Consult for evidence and rationale; do not implement from
-  them.
+Do not block an agent session solely to wait for remote checks. Do not repeatedly poll pending CI jobs.
+
+Record the CI run reference, tested revision, and verification status. Pending checks belong under "Not verified" until their results are available.
+
+The evaluator verifies remote results against the exact implementation revision. If checks remain pending, perform available independent review and defer the final verdict rather than waiting.
+
+Failed checks become correction work. Required checks must pass before acceptance, merge, or release.
+
+## Updating the map
+
+If a group changes the repo's shape (a component, engine,
+binary, or connection added, moved, renamed, split, or
+removed), update `MAP.md` in that commit: new nodes get new
+numbers, existing ones keep theirs, and refresh the stamp.
+The map carries no line counts; do not add any — numbers
+that drift belong to generated output, not to the map.
