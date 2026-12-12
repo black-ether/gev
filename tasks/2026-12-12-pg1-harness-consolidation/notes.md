@@ -1,0 +1,1 @@
+- 2026-12-12: Task opened after Jojo accepted the shared-harness-runtime assessment and authorized PG1 only. The assessment task was closed out (status done, evaluation accept) and archived in the same session. The §10 orchestration constraint (ownership vs visibility) is recorded in the archived assessment; it is explicitly not part of this task.
