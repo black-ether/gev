@@ -4,7 +4,7 @@ status: awaiting-evaluation
 base: ac6da6f
 revision: 1
 requests: [R1]
-evaluation: pending
+evaluation: not-yet
 related: [shared-harness-runtime]
 ---
 
