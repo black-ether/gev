@@ -1,8 +1,8 @@
 ---
 id: pg2-daemon-authority
-status: awaiting-evaluation
+status: active
 base: b56e680
-revision: 1
+revision: 2
 requests: [R1]
 evaluation: not-yet
 related: [shared-harness-runtime, pg1-harness-consolidation]
@@ -22,6 +22,12 @@ Done when: Daemon mode sends no resolved config and no fingerprints from the cli
   - [x] S2: Client daemon path stops resolving config and assembling the message; it sends selection names, question, host system prompt, target, document, and acquisition outputs. Daemon resolves at dispatch, assembles via gev-ai's builders, and reports the resolved provider/model in its first event; the client's `asking …` line uses the reported identity.
   - [x] S3: Remove the client-side freshness re-resolution in daemon mode (verify_fresh_before_dispatch's daemon call path) while leaving embedded mode's gate untouched; keep the daemon's checked load, selection block, and keyless-only enforcement.
   - [x] S4: Tests: daemon protocol/assembly unit tests, refusal probes (blocked, keyless) still zero-request, fixture harness byte-equivalence across all three context policies in embedded/cold/warm.
+- [ ] G3 (E1): Correct the PG2 contract surface — protocol version, host system-prompt field, daemon dispatch-time freshness
+  - [ ] S1: Bump the daemon protocol VERSION to 2; deny unknown fields on Request and check the frame's version before deserializing so stale combinations refuse cleanly in both directions with zero provider requests; pin both stale directions with regression tests.
+  - [ ] S2: Add the required host system-prompt field to Request; the client sends its host prompt and the daemon passes it to the execution driver instead of hardcoding CLI_SYSTEM_PROMPT; pin a non-default prompt through an actual provider request.
+  - [ ] S3: Restore daemon-side dispatch-time freshness: re-resolve and compare with freshness_change immediately before dispatch (after the initial resolution, before the driver runs), refusing with zero provider requests on change; deterministic regression coverage via the recheck seam for configuration changes between resolution and dispatch. No client-side resolution or fingerprint agreement.
+  - [ ] S4: Document the daemon-owned proxy contract in user-facing help text.
+  - [ ] S5: Targeted local verification, close out at awaiting-evaluation, push, submit CI without waiting; re-evaluation covers only this delta.
 - [x] G2 (R1): Remove cross-process proxy validation; document runtime-owned network configuration | tests: proxy fixture tests 2/2 (CONNECT tunnel + NO_PROXY bypass), full suites green (local)
   - [x] S1: Remove the proxy fingerprint from the daemon protocol and both sides' comparison/refusal; the daemon's transport keeps its normal env proxy handling.
   - [x] S2: Verify against controlled fixtures: a daemon started with a proxy env the client lacks serves a local (NO_PROXY) fixture and a proxied remote fixture using its own environment; a client-side proxy change alone does not alter a running daemon's behavior.
