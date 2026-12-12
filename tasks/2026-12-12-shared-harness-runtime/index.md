@@ -1,10 +1,10 @@
 ---
 id: shared-harness-runtime
-status: active
+status: awaiting-evaluation
 base: df78400
 revision: 1
 requests: [R1]
-evaluation: not-yet
+evaluation: pending
 related: [cli-daemon]
 ---
 
@@ -17,9 +17,15 @@ Done when: A standalone assessment in this folder answers R1 points 1–6 with s
 
 # Plan
 
-- [ ] G1 (R1): Produce the shared harness runtime boundary assessment and proposed implementation groups
-  - [ ] S1: Read Hana's G1 evaluation findings and the daemon/driver sources against the six R1 questions.
-  - [ ] S2: Analyse the client-side configuration and proxy duplication and the persistent-session question.
-  - [ ] S3: Write the assessment with the grouping decision and proposed implementation groups, fill the close-out, and set awaiting-evaluation.
+- [x] G1 (R1): Produce the shared harness runtime boundary assessment and proposed implementation groups | tests: none — assessment only, no code changed (local)
+  - [x] S1: Read Hana's G1 evaluation findings and the daemon/driver sources against the six R1 questions.
+  - [x] S2: Analyse the client-side configuration and proxy duplication and the persistent-session question.
+  - [x] S3: Write the assessment with the grouping decision and proposed implementation groups, fill the close-out, and set awaiting-evaluation.
 
 # Close-out
+
+- Outcome: Done-when met. `assessment.md` in this folder answers R1 points 1–6 with source evidence, gives the ownership table and the minimum common interface, and decides the grouping question: runtime consolidation and persistent session lifecycle are separate groups (PG1–PG4 proposed, none authorized).
+- Verified: Source inspection against the df78400 tree (gev-ai session/retrieval/context/client/ailog, CLI main/session_driver/daemon, editor ai.rs/ai_panel.rs); Hana's G1 evaluation read as a primary source, including the two-session-ids correlation gap verified directly in `cli/src/daemon.rs` and `ai/src/ailog.rs`. No package tests run: no code changed.
+- Not verified: CI for the documentation commits of this task (submitted on push, not waited on, per the remote verification rule); Windows/macOS runtime behavior — the assessment is source-based and Hana's probes were Linux-only, as her evaluation records.
+- Deviations: None. No production code modified; editor migration, gevh, scheduling, and orchestration untouched, as instructed.
+- Left over: PG1–PG4 are proposals for future tasks and need Jojo's go, PG4 additionally needs his decision on the statelessness-contract wording. Known deferred items from Hana's E1 (serve-path robustness, message wording) are mapped in assessment §7.4, not fixed.
