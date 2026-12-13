@@ -1,5 +1,11 @@
 # PG5 — detached execution
 
+Agent: Ether
+Started: 2026-12-13 (original implementation; the exact
+  start time was not recorded — this field postdates it).
+  E1 corrective round: 2026-12-13T18:38:42+08:00
+Completed: (recorded just before the final commit)
+
 ## Report
 
 - Outcome: done (implementation and local verification
@@ -27,7 +33,8 @@
   bytes (+123,840, +0.9%), Linux x86-64, measured
   before the first edit and at the final head.
 
-Status: awaiting evaluation
+Status: reopened — E1 corrective round in progress
+  (contracts amended; see the amendment section)
 Branch: cli-daemon-g1
 
 ## Prompt (Jojo, 2026-12-13, verbatim)
@@ -270,6 +277,150 @@ backend and with `-c`), and the standalone forms
 cancel-turn need no provider configuration and make
 no provider requests.
 
+## Contract amendments — E1 corrective round (2026-12-13)
+
+Hana's E1 evaluation (below) returned not-yet with
+three blocking findings (B1 macOS attach EINVAL and
+outcome loss, B2 collection on socket write rather
+than receipt, B3 turn-id reuse overwriting an
+uncollected record). Jojo directed corrective work
+within this task. The amendments below revise D1–D6
+before any corrective implementation; the original
+contract text above stands as the record of what was
+evaluated.
+
+### D1′ — Identity reservation and registry integrity (amends D1, B3)
+
+A detached execution's turn identity is RESERVED at
+registration, before the drive begins: the executing
+session advances a monotonic high-water mark to the
+reserved number, independently of whether the turn
+ever commits. A pre-commit refusal or a preset
+cancellation therefore burns the number — it is never
+reissued to a later turn of that session, and the
+record registered under it keeps its own outcome.
+When the turn does commit, it commits under the
+reserved number, so protocol events and the session
+log carry the same identity as before. Reservation is
+a property of the session (it survives hand-back to
+the PG4 store); committed-turn numbering may gain
+gaps where numbers were burned, and no code may
+assume committed identities are contiguous. Registry
+insertion NEVER silently replaces an existing entry:
+registering under an id that is already present
+refuses the dispatch explicitly (with reservation
+this is unreachable in correct operation; the guard
+makes the invariant structural rather than
+incidental).
+
+### D2′ — Cancellation outcome (amends D2)
+
+A cancellation observed before the drive begins
+(preset cancel) emits an explicit `Cancelled` event
+as the turn's outcome, exactly as a cancellation
+observed mid-drive does. No cancellation path ends a
+turn silently.
+
+### D3′ — Collection by acknowledgement (amends D3, B2)
+
+A completed record is collected ONLY on an explicit
+collection acknowledgement from a consumer, never on
+socket writes. The acknowledgement is a frame naming
+the turn id (`{ "version": 7, "collect": "<turn_id>" }`),
+sent on the consumer's own connection after that
+consumer has received `Released` and decided the
+turn's outcome from `Finished` (see D4′). A consumer
+that disconnects at any earlier point — before
+reading, mid-replay, after `Finished`, or after
+`Released` without acknowledging — leaves the record
+in place, re-attachable in full. Attaching with an
+`after_sequence` beyond the execution's buffered end
+refuses with an explicit error and collects nothing;
+a cursor exactly at the end is valid (the consumer
+follows completion live).
+
+### D4′ — Acknowledgement timing (amends D4)
+
+The shipped clients (`gev` ask with `--detach`,
+`gev --attach`) send the collection acknowledgement
+only after `Released` has been received and the
+`Finished` outcome decided (the answer or the
+failure, including a cancelled turn's `Cancelled`
+outcome). The post-`Finished` release wait stays
+bounded and observational: if `Released` is not
+observed (EOF or timeout after `Finished`), the
+decided outcome still returns and NO acknowledgement
+is sent — the record stays collectable by a later
+attach. Client completion handling after `Finished`
+must never fail the decided outcome: shrinking the
+read timeout for the release wait is best-effort at
+both client sites (B1: macOS rejects `SO_RCVTIMEO`
+on a peer-closed socket with EINVAL; the outcome is
+already decided and the wait already tolerates EOF
+and timeout).
+
+### D5′ — Consumer generations (amends D5)
+
+Each consumer claim on an execution carries a
+generation number, incremented at every claim. A
+connection watcher may detach only the consumer
+generation it watches: a watcher belonging to an
+obsolete claim (e.g. a pump that ended by write error
+whose blocked read then returns) must not detach a
+subsequent consumer. Detachment remains
+re-attachable and never cancels (D2).
+
+### D6′ — Protocol version 7 (amends D6)
+
+The collection-acknowledgement frame and the
+attach-cursor refusal are wire changes: the protocol
+version is 7. Version-6 peers refuse cleanly, as
+before. Everything else in D6 stands. The Ubuntu CI
+control-socket test helper must select the runtime
+directory with the same production-faithful rule as
+the main test helper (a valid `XDG_RUNTIME_DIR`,
+else `/tmp`) — one shared selection implementation
+in the test file, used by both helpers (E1's
+test-only finding).
+
+## Corrective plan (E1 round)
+
+- [ ] R1: This amendment: contracts D1′–D6′, the
+      Agent/Started fields. No production code.
+- [ ] R2: gev-ai session turn reservation
+      (high-water mark, reserve/consume/abandon,
+      `next_turn_id` honors it) + unit tests;
+      daemon registration wiring + the
+      never-overwrite guard.
+- [ ] R3: Daemon: protocol v7; collection
+      acknowledgement (execution ack state,
+      generation-scoped watcher parsing frames,
+      pump collection only on ack); invalid-cursor
+      refusal; consumer generations.
+- [ ] R4: Clients: ack after `Released` + decided
+      outcome at both consumer sites; best-effort
+      post-`Finished` timeout shrink at both sites
+      (B1); preset-cancel `Cancelled` outcome in the
+      driver.
+- [ ] R5: Regression tests (B1 cancelled-record
+      outcome specificity, B2 unread/interrupted/
+      unacknowledged attach + invalid cursor, B3
+      pre-commit cancellation + subsequent
+      execution, reservation unit tests); the
+      control-socket helper shares the runtime-dir
+      selection; full suites, harness, CI, close-out
+      addendum; stop at awaiting-evaluation.
+
+Non-blocking E1 findings recorded for later work (not
+addressed in this round, per Jojo's direction):
+half-close/stray-byte consumers treated as gone;
+`--detach -c …` grammar treats `-c` as question text
+(pre-existing PG4 grammar behavior); unbounded
+per-record event-buffer bytes; unbounded control
+connection threads (reclaimed by the read timeout);
+the capacity refusal's provisional identity is
+cosmetic.
+
 ## Plan
 
 - [x] S1: This task record: prompt, requirements,
@@ -303,6 +454,13 @@ no provider requests.
   `Send`), fixed at `61a0037`; S5 verification and
   close-out at `735b4ef`-plus this tick-off. Stopped
   at awaiting-evaluation.
+- 2026-12-13: Hana's E1 evaluation landed at
+  `a4dca65` (not-yet; B1/B2/B3 blocking). Jojo
+  directed the corrective round within this task;
+  contracts amended (D1′–D6′) and the corrective plan
+  R1–R5 recorded before implementation, per his
+  instruction. Agent/Started fields added under the
+  new AGENTS.md rule.
 
 ## Close-out (2026-12-13) — implemented, awaiting evaluation
 
