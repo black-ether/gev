@@ -11,6 +11,12 @@
 - Finish by reporting failures, anything skipped or unverified, and
   decisions made without guidance.
  - A bug fix gets a regression test that fails without the fix.
+ - In every task file, record `Agent:` (your name),
+  `Started:` when work begins, and `Completed:` just before the final
+  commit, or when the report is done if there's no commit. Read times
+  from the system clock, with UTC offset (e.g.
+  `2026-12-13T14:05:00+08:00`). If another agent takes over, add its
+  name. Write "unknown" rather than guess.
 
 ## 1. Size the request
 
