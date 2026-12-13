@@ -875,7 +875,7 @@ fn pid_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
-    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::io::FromRawHandle as _;
     if pid == 0 {
         return false;
     }
