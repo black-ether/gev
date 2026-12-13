@@ -33,8 +33,8 @@ Completed: 2026-12-13T18:53:39+08:00 (E1 corrective round)
   bytes (+123,840, +0.9%), Linux x86-64, measured
   before the first edit and at the final head.
 
-Status: awaiting evaluation (E1 corrective round
-  complete; see the corrective close-out below)
+Status: done — accepted by Jojo 2026-12-13, archived
+  (see the Closure section at the end of this file)
 Branch: cli-daemon-g1
 
 ## Prompt (Jojo, 2026-12-13, verbatim)
@@ -1306,3 +1306,75 @@ bound this if Jo wants it; non-blocking.
 Status: **awaiting Jo's acceptance** (E2 verdict:
 accept). No production changes, no merge, no gevh
 integration by the evaluator.
+
+## Closure (2026-12-13)
+
+Accepted by Jojo on 2026-12-13, following Hana's E2
+evaluation (verdict: accept, at `f255934`, CI run
+49100733409 12/12), preserved in full above together
+with E1 (not-yet, B1/B2/B3) and the corrective
+contracts D1'–D6' that superseded D1–D6 for the
+corrected behaviors. This file is archived as the
+task's record at
+`tasks/archive/2026-12-13-pg5-detached-execution.md`.
+
+### Remaining non-blocking findings and limitations
+
+Carried forward from E1/E2, recorded for later work;
+none blocks acceptance and none is addressed here:
+
+- Ack-before-stdout delivery boundary (E2
+  source-review): the shipped clients acknowledge
+  collection after `Released` and the decided
+  `Finished` outcome, before the answer is written to
+  stdout; a stdout failure or a kill in that window
+  loses the printed answer (it survives only in the
+  log, if logging was on), and a stdout write failure
+  still exits 0. Changing this is a guarantee change
+  (at-least-once user delivery vs duplication on
+  re-attach) for Jojo to direct separately.
+- An unacknowledged consumer that has read through
+  `Released` can hold its consumer slot, its record
+  and two threads indefinitely (no pump timeout);
+  the permit and session are already released, expiry
+  still sweeps the record at lookup, and disconnect
+  unblocks re-attachment with the record whole. An
+  idle timeout for such a holder is unimplemented.
+- Malformed `after_sequence` values (negative,
+  string, float, null, missing) silently default to
+  0 and replay from the start, rather than refusing.
+- The collection ack is trusted, not gated on
+  daemon-observable delivery: a raw consumer can ack
+  a completed record before reading and collect it
+  unseen (protocol-trust boundary; shipped clients
+  obey the D3'/D4' timing).
+- A cursor exactly at the buffered end of a
+  completed record is accepted, delivers no frames
+  and no `Released`, and holds the slot until the
+  consumer disconnects or acks blind.
+- E1 non-blocking findings unchanged: half-close /
+  stray-byte consumers treated as gone; `--detach -c`
+  (and `--session new -c`) grammar treats `-c` as
+  question text; per-record event-buffer bytes are
+  unbounded (record count is capped at 64); control
+  connections spawn unbounded threads (reclaimed by
+  the 5 s read timeout); the capacity refusal's
+  provisional identity is cosmetic.
+- Intentional limitations stand: detached executions
+  and records are in-memory only (daemon termination
+  ends a running detached turn and drops uncollected
+  records); one consumer at a time; the global permit
+  and `Busy` admission are unchanged (no concurrent
+  scheduling); uncollected records expire under the
+  session TTL. No gevh integration was done.
+- Not verified beyond CI: macOS/Windows black-box
+  rests on CI run 49100733409 (12/12 at `f255934`);
+  detached NEED rounds and the 300 s turn timeout
+  under detachment were not separately probed.
+
+Roadmap note recorded at this closure (Jojo,
+2026-12-13): gevh integration is deferred until gevh
+is ready; daemon development continues independently,
+one milestone at a time. PG6 (daemon process
+lifecycle management) is the next milestone, in its
+own task.
