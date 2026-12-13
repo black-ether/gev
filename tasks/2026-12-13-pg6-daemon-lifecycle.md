@@ -37,7 +37,7 @@ Completed: 2026-12-13T22:09:55+08:00
   bytes (+76,440, +0.6%), Linux x86-64, measured
   before the first edit and at the final head.
 
-Status: awaiting evaluation
+Status: awaiting Jo's acceptance (E1 verdict: not-yet)
 Branch: cli-daemon-g1
 
 ## Prompt (Jojo, 2026-12-13, verbatim)
@@ -568,4 +568,400 @@ exercised from this Linux VM.
   was re-run to completion afterwards, so no result
   above rests on the interrupted run.
 
-Status: **awaiting evaluation**.
+## Independent evaluation E1 (2026-12-13) — not-yet
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-13T22:51:40+08:00 (Jo's brief)
+Completed: 2026-12-13T23:40:58+08:00
+
+Evaluated revision: `b26f249`
+(`b26f2494d066aa1a0357a72de2faf76d410574f8`, exact tip of
+`cli-daemon-g1` at evaluation time; implementation
+`61aa8b3` + `1587e86` + close-out `b26f249` on top of the
+PG5 closure `63acee4`). Basis: contracts L1–L8 above, read
+before the close-out. PG1–PG5 findings carry forward
+(PG5 E2 accept at `f255934`); this evaluation concentrates
+on the new process-management boundary and re-checks
+preservation only where PG6 could have disturbed it.
+Method: black-box probes against the actual PG6 binary
+(built at `b26f249`), the pre-PG6 protocol-v7 binary
+(`f255934`) and the protocol-v6 binary (`61a0037`), with a
+counting stub provider, raw IPC consumers, PTY terminal
+closure, real process manipulation (SIGKILL/SIGSTOP/
+SIGHUP, zombie parents, forged metadata, concurrent
+starts/shutdowns, dispatch-vs-shutdown races) on Linux,
+source inspection of the lifecycle code, local suite
+re-runs, and CI run 49119687834 inspection. No production
+changes were made by the evaluator.
+
+**Verdict: not-yet.** The ordinary lifecycle works well —
+genuine terminal-closure survival, readiness, status
+while busy, active-execution refusal, counted discards
+with exactly-once `session_end`, environment-inheriting
+restart, and PG1–PG5 preservation all verify. Three
+blocking findings stand against L1/L3/L6, and the final
+CI run is not green: its Windows test job hung in four
+of the new PG6 lifecycle tests and was cancelled at the
+90-minute timeout (see B4). Status remains awaiting-evaluation /
+awaiting Jo's acceptance; a recommendation is not
+acceptance. No merge, no PG7, no capability-profile
+implementation, no gevh integration by the evaluator.
+
+### Blocking findings
+
+**B1 — Duplicate daemons for one config root when
+`XDG_RUNTIME_DIR` differs between invocations (L1/L3;
+prompt: "Prevent duplicate daemons under the same
+configuration root").** Reproduced deterministically:
+start with a valid private `XDG_RUNTIME_DIR` (daemon pid
+A, metadata written); `daemon status` without it reports
+"stopped" with the live-metadata note; `daemon start`
+without it then succeeds and spawns daemon B for the
+same config root, overwriting `daemon.json`. Two
+`--serve-ai` processes for one root run simultaneously
+(the endpoint socket directory is selected from the
+invoking environment, so the per-root endpoint lock does
+not contend). Stopping via the second environment stops
+B and removes the metadata; A keeps running, now with
+no metadata at all, visible only to status invocations
+that happen to share its runtime-dir environment. This
+is a realistic split (desktop session sets
+`XDG_RUNTIME_DIR`; ssh/cron/a different terminal may
+not). L1's live-pid metadata is noted and left in place,
+but start proceeds anyway; nothing in L1–L8 bounds
+duplicate prevention to a single runtime-dir
+environment. The endpoint-selection mechanism predates
+PG6, but `daemon start` is the new surface that creates
+the duplicate while reporting success.
+
+**B2 — Stop/restart of a foreground daemon whose parent
+has not reaped it: false 10 s timeout, restart leaves no
+daemon (L6).** Reproduced deterministically: foreground
+`gev --serve-ai` as a child of a non-reaping parent
+(supervisor/embedder pattern); `gev daemon restart`
+accepts shutdown, the daemon exits 0 promptly, but stop
+confirmation polls `pid_alive` (`kill(pid, 0)`), which
+reports the zombie as alive for the full bound, then
+reports "the daemon accepted shutdown but did not exit
+within 10s" (false — it had exited) and exits 1;
+restart therefore aborts and no replacement daemon is
+started (metadata gone, nothing running). Plain
+`daemon stop` shows the same false timeout. Scope
+honestly: an interactive or script shell reaps its
+background children, and the bash foreground+restart
+case verified clean (0.3 s); the defect needs a parent
+that does not reap (or an init/subreaper that does not,
+for the background daemon). L6 promises foreground
+participation in the same stop/restart contracts and
+honest timeout reporting; neither holds in this case.
+The same zombie blindness makes status leave a killed
+daemon's metadata in place with the "endpoint does not
+answer" note (start still recovers by overwriting).
+
+**B3 — Dispatch-vs-shutdown admission is not mutually
+excluded by construction (L6: active execution is never
+terminated; shutdown refuses while the permit is
+occupied).** The accept loop loads `shutdown_claimed`
+then swaps `busy`; `shutdown_daemon` loads `busy` then
+swaps `shutdown_claimed`. Load-then-store on both sides
+admits the interleaving: accept loads
+`shutdown_claimed=false`, shutdown loads `busy=false`,
+shutdown claims and replies "accepted", accept swaps
+`busy=true` and dispatches the execution — which the
+shutdown thread then kills with `process::exit(0)`
+150 ms later, mid-execution, after a provider request
+may already have been sent. Evidence level, stated
+plainly: this was **not observed** in ~1,600 race trials
+(500 barrier-synchronized trials under CPU load, 900
+SIGSTOP-aligned trials across delay sweeps, 227 initial
+trials; every trial resolved dispatch-first with the
+execution completing, or shutdown-first with Busy
+admission and zero provider requests). The window is
+two adjacent atomic operations on each side. It is
+recorded as blocking because the contract guarantee
+does not hold by construction and the brief asked
+specifically that no execution be admitted after
+shutdown commits; the fix is small (claim-then-check
+ordering with appropriate ordering, or one lock/CAS
+state). If Jo prefers to treat an unobserved
+nanosecond-window race as non-blocking, B1/B2/B4 still
+stand.
+
+**B4 — Final CI run 49119687834 at exact `b26f249`
+failed: the Windows test job hung in the new PG6
+lifecycle tests.** 11 of 12 jobs succeeded
+(ubuntu/macos-15/macos-15-intel test, lifecycle and
+installer on all four OSes, Windows lifecycle and
+installer). `test (windows-latest)` was cancelled at
+the 90-minute job timeout (14:10:07Z–15:40:10Z; the
+whole Windows test job took ~5 minutes in the PG5 runs
+49100733409/49090632468). Its log names the hanging
+tests: `daemon_lifecycle_start_status_restart_stop`,
+`daemon_stale_metadata_is_reported_and_removed`,
+`daemon_status_and_stop_refusal_while_busy` and
+`daemon_stop_with_retained_session_ends_its_log_exactly_once`
+each "has been running for over 60 seconds" from
+14:16:38Z and never completed, while
+`daemon_foreground_writes_metadata_and_answers_status`
+and `daemon_start_failure_is_reported_not_success`
+passed. The four hanging tests are exactly those that
+start a background daemon and later stop/restart it;
+the two passing PG6 tests never stop a background
+daemon. That pattern points at the Windows background
+start/stop path itself (detached spawn, readiness or
+stop confirmation over named pipes / `pid_alive`), not
+at test infrastructure, but which call hangs cannot be
+determined from the log alone and no Windows machine is
+available here. Windows detachment
+(`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`),
+`pid_alive`, and named-pipe lifecycle behavior
+therefore have failing, not merely absent, evidence at
+this head; L2's Windows leg is unproven and the
+lifecycle commands as tested do not complete on
+Windows.
+
+### Verified per brief item
+
+1. **Genuine background operation.** Verified by actual
+   terminal closure on Linux, not flags alone: daemon
+   started from an interactive bash that was the PTY
+   session leader; closing the PTY master delivered
+   SIGHUP (shell exited rc=-1, a control `sleep` in the
+   session died); the daemon (own session leader,
+   `tty_nr=0`, reparented) remained operational —
+   status and a provider ask succeeded afterwards.
+   Separately, the launching parent shell was SIGKILLed
+   and its process group SIGHUPed; daemon unaffected,
+   ask succeeded. What this does not establish: macOS
+   terminal closure (same Unix setsid path; CI lifecycle
+   test asserts start/status/stop but the session-leader
+   assertion is `cfg(target_os = "linux")` only, and no
+   CI test closes a terminal) and Windows console
+   closure (no CI test closes a console; detachment
+   flags are code-only, and see B4).
+2. **Readiness, concurrent start, duplicates, partial
+   failure, timeout.** Start returns in ~0.1 s only
+   after status answers with the metadata instance;
+   sequential duplicate start refuses (pid unchanged,
+   nothing spawned); second foreground daemon refuses
+   with the lock message, metadata untouched. Ten
+   concurrent starts produced exactly one daemon and no
+   orphans in every run, but success reporting is
+   nondeterministic: 2, 3 and 6 of 10 starts reported
+   "started (pid <winner>)" across runs (losers whose
+   child had not yet been observed exiting), the rest
+   refusing "already running" or "exited during
+   startup" — one daemon guaranteed, duplicate
+   *reporting* not prevented (non-blocking, below).
+   Startup failures are honest: metadata path a
+   directory, log path a directory, and control endpoint
+   blocked by a non-socket file each exit 1 with the log
+   tail, no success claim, no orphan process or
+   metadata, and start succeeds once the blocker is
+   removed (stale ask socket handled). Startup timeout
+   (child SIGSTOPped during startup): start fails at
+   the 10 s bound with the log tail, but the child is
+   left running and, once resumed, becomes a fully
+   manageable daemon that start had reported as failed
+   (non-blocking limitation, below). Duplicate
+   prevention across differing `XDG_RUNTIME_DIR` fails:
+   B1.
+3. **Identity and config-root isolation.** Dead-pid
+   metadata: status reports stopped+stale and removes
+   it. Corrupt metadata: status stopped, file left;
+   start overwrites and succeeds. Live unrelated pid in
+   metadata with no daemon: status stopped with the
+   uncertain note, file left, the unrelated process
+   never signalled; stop reports not running and leaves
+   it untouched; start replaces the metadata with the
+   real daemon. Forged metadata (unrelated live pid +
+   wrong instance) while a daemon runs: status reports
+   the endpoint daemon's true pid, duplicate start
+   still refused, stop stops the endpoint daemon and
+   removes the forged file, unrelated process untouched
+   — safe, but status/stop never compare metadata
+   against the endpoint answer, so L1's tuple
+   verification is only actually performed by start's
+   readiness check (non-blocking, below). Two config
+   roots (`GEV_CONFIG_DIR`) ran simultaneously with
+   distinct pids/instances; stopping one (discarding
+   its retained session) left the other answering asks.
+4. **Status accuracy/responsiveness; pre-PG6 v7.**
+   While a gated provider held the execution, status
+   answered in ~3 ms reporting `execution: active`
+   (raw frame `busy: true`, correct pid/instance/
+   version/root); idle after completion. Against the
+   actual pre-PG6 v7 daemon: PG6 status reports
+   "running (pre-PG6 daemon…)" rc 0, stop refuses
+   directing the user to stop its process, start and
+   restart refuse as duplicate, the old daemon is never
+   killed, and asks work in both directions (PG6 client
+   ↔ v7 daemon, v7 client ↔ PG6 daemon) with exact
+   provider counts. Against a protocol-v6 daemon,
+   however, PG6 status reports "stopped" and stop
+   "not running" while it runs (the incompatible-version
+   reply is classified NotRunning); start then fails
+   honestly via the endpoint lock with the log tail,
+   and the v6 daemon is never killed (non-blocking,
+   below). A silent fake control endpoint makes status
+   report "stopped" after ~5.4 s and stop "not running"
+   after ~5.1 s (the 5 s IO timeout) — bounded, but
+   the diagnostic asserts absence where there is only
+   silence.
+5. **Shutdown races.** ~1,600 dispatch-vs-shutdown
+   trials as detailed in B3: no admission after
+   shutdown accepted was observed, provider counts
+   proved no execution was dispatched on
+   shutdown-first trials, and dispatch-first executions
+   completed with their exact answer. Eight concurrent
+   shutdown frames: exactly one accepted, seven
+   "already in progress", daemon gone. Inside the
+   150 ms post-accept window, a new dispatch is
+   answered Busy and no provider request is made.
+   Concurrent stop+start (5 trials): start refuses
+   "already running", stop succeeds, final state
+   stopped. The construction gap is B3.
+6. **Active-execution stop/restart refusal.** Both
+   connection-bound and detached active executions:
+   stop and restart refuse naming the active execution,
+   same pid throughout, execution then completes with
+   its exact answer (detached result collectable via
+   `--attach`), provider count exact, stop succeeds
+   afterwards. Nothing silently cancelled.
+7. **Idle shutdown discards.** With 2 retained sessions
+   (logged), 2 uncollected detached records and an
+   attached consumer holding one record: stop reported
+   "discarded 2 retained session(s), 2 uncollected
+   execution record(s)" in ~0.2 s, matching the
+   `daemon.log` shutdown line; each session log gained
+   exactly one `session_end`, last; metadata removed,
+   daemon process gone, attached consumer observed EOF,
+   discarded record unknown after restart, provider
+   count exact. Socket files remain on disk after stop
+   (stale-socket handling on next bind verified);
+   metadata removal is the L6 promise and it holds.
+8. **Restart environment.** Counting proxies proved the
+   environment story end-to-end: daemon started with
+   `HTTP_PROXY`→proxy1 served via proxy1 (absolute-form
+   POST recorded, direct stub untouched) even though
+   the asking client had no proxy; restart invoked with
+   proxy2 moved traffic to proxy2 with proxy1's count
+   frozen; restart with no proxy went direct — the old
+   daemon's environment does not leak into the
+   replacement.
+9. **Operational logging, foreground, diagnostics.**
+   `daemon.log` in the config root holds readiness and
+   shutdown lines only — no answers, questions or
+   session events; AI session logs stay in `log_dir`
+   with unchanged shape; `daemon logs` prints the file
+   exactly, rc 1 with a plain message when none exists.
+   Foreground `--serve-ai` is preserved: ready line,
+   metadata, status, asks, and stop via the lifecycle
+   commands (subject to B2's parent-reaping scope).
+   Diagnostic inaccuracies found: B2's false timeout,
+   the v6/silent-endpoint "stopped" reports (item 4),
+   concurrent-start success reporting (item 2), and the
+   help line no longer states the daemon's own
+   proxy-environment/restart guidance that PG2 added.
+   `daemon logs` and the startup-failure log tail read
+   the whole log file into memory; with `daemon.log`
+   symlinked to `/dev/full` the tail read never
+   terminated and the start process was OOM-killed past
+   the L3 bound (artificial, but the log is append-only
+   with no rotation, so the read is unbounded in
+   proportion to log size).
+10. **Preservation, counts, protocol, CI.**
+    Stateless-default equivalence PG6 vs v7 binaries:
+    embedded ask (no daemon auto-started — status
+    afterwards rc 1) and daemon ask produced identical
+    rc/stdout, byte-identical provider bodies, and
+    identical normalized log payloads (only
+    timestamps/ids/base-url/log-dir normalized).
+    Protocol stays v7; lifecycle frames are additive on
+    the control endpoint. Local suite re-runs at
+    `b26f249` reconcile with the close-out counts:
+    gev-ai 297+30=327, gev-cli integration 111
+    (cli_pipes 52 incl. 7 new PG6 tests, cli_ask 11,
+    cli_command 13, cli_delegate 27, cli_model 4,
+    cli_recovery 1, cli_setup 3), gev-editor 602+25=627,
+    rrg 195+64=259 — all green. gev-cli bin suite:
+    152 passed + 2 ignored + 2 update-test failures on
+    the default TMPDIR, the same pair the close-out
+    attributes to the 512 MiB `/tmp` tmpfs; rerun with TMPDIR on disk, both pass (3/3 component_update tests, 304.76 s), so the bin count reconciles at 154 passed + 2 ignored.
+    CI run 49119687834 at exact
+    `b26f2494d066aa1a0357a72de2faf76d410574f8`: see B4 —
+    11/12 jobs success, Windows test job cancelled at
+    the 90-minute timeout with four PG6 lifecycle tests
+    hanging. What CI actually exercises on
+    Windows/macOS, by test source: the seven PG6 tests
+    (lifecycle, stale metadata, start failure, busy
+    status/stop-refusal, retained-session stop,
+    foreground metadata) run on all platforms;
+    session-leader assertion is Linux-only; no platform
+    closes a real terminal/console in CI, so terminal
+    survival beyond Linux rests on the detachment
+    mechanism, not on exercised evidence.
+
+### Non-blocking findings and limitations
+
+- Concurrent-start success reporting (item 2): L3's
+  duplicate refusal is only guaranteed when the daemon
+  already answers at the pre-check; racing starts can
+  each report success naming the winner. One daemon is
+  guaranteed by the endpoint lock; no orphan results.
+- Startup-timeout orphan (item 2): L3 bounds the wait
+  and forbids false success, but does not promise to
+  kill the child; a slow/hung child left behind can
+  become the running daemon after start reported
+  failure. It remains manageable (status/stop find it).
+- Metadata tuple verification (item 3): status/stop
+  trust the per-root endpoint answer without comparing
+  `daemon.json`; mismatched metadata is neither flagged
+  nor corrected while a daemon runs. No wrong process
+  can be targeted this way (nothing is signalled by
+  pid), so this is a diagnostic/L1-literal gap, not a
+  safety one.
+- Protocol-v6 daemon misreported as stopped/not
+  running (item 4): L4's old-daemon promise is written
+  against the pre-PG6 v7 daemon, which verifies; the
+  incompatible-version reply from older daemons falls
+  into NotRunning. Start still fails honestly via the
+  lock. The close-out's "never misreported as stopped"
+  should be scoped to v7.
+- Silent-endpoint diagnostics (item 4): status/stop
+  assert stopped/not-running after the 5 s IO timeout
+  where the endpoint merely did not answer; stop's
+  total can likewise overshoot its 10 s bound by an IO
+  timeout when replies hang.
+- Whole-file log reads (item 9): `daemon logs` and the
+  failure tail read all of `daemon.log`; append-only
+  with no rotation. `/dev/full` symlink demonstrated
+  unbounded read/OOM past the L3 bound.
+- Socket files persist after orderly stop (item 7);
+  handled as stale on next bind. Killed-daemon scope
+  (no `session_end` guarantee, stale metadata/socket
+  left for L1 handling) matches the close-out's stated
+  limitation. Status remains the minimal L4 set, per
+  the prompt. Help text dropped the proxy/restart
+  guidance (item 9).
+
+### Not verified
+
+- Windows and macOS lifecycle behavior beyond CI test
+  source and the 11 successful CI jobs: no Windows or
+  macOS machine here; Windows console closure and
+  macOS terminal closure unexercised anywhere (item 1);
+  which Windows call hangs in B4 is undetermined.
+- The B3 interleaving was not observed in ~1,600
+  trials; its existence rests on source inspection.
+- Fixture-harness equivalence was not re-run; item 10's
+  binary-level equivalence probe covers the same
+  preservation claim at smaller scope. Release binary
+  size was not re-measured (debug build used for
+  probes).
+- Long-uptime behavior (log growth, uptime overflow,
+  pid reuse during stop confirmation) not exercised.
+
+Status: **awaiting Jo's acceptance** (E1 verdict:
+not-yet; blockers B1–B4). No production changes, no
+merge, no PG7, no gevh integration by the evaluator.
