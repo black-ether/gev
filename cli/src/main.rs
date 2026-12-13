@@ -159,7 +159,7 @@ USAGE:
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
-    gev --serve-ai               serve daemon asks in the foreground (gev daemon start|stop|restart|status|logs manages the background daemon)
+    gev --serve-ai               serve daemon asks in the foreground (the daemon uses its OWN proxy env and config — restart it to pick up new settings; gev daemon start|stop|restart|status|logs manages the background daemon)
     gev --session new|<id> \"…\"  ask in a daemon-retained conversation (id on stderr; gev --close-session <id> ends it)
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file

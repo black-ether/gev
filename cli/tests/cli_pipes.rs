@@ -1867,8 +1867,8 @@ fn daemon_persistent_session_survives_a_killed_client_turn() {
 /// key derivation the daemon client uses, and the
 /// same runtime-directory selection as the main
 /// socket helper (shared, per E1: the production
-/// `endpoint()` rule — a valid `XDG_RUNTIME_DIR`,
-/// else `/tmp`).
+/// `endpoint()` rule — PG6 contract L1': a fixed
+/// `/tmp` root, environment-independent).
 #[cfg(unix)]
 fn daemon_control_socket_path(home: &TempHome) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -1879,7 +1879,7 @@ fn daemon_control_socket_path(home: &TempHome) -> PathBuf {
     daemon_socket_path_for_key(home, &key)
 }
 
-/// The runtime-directory selection shared by both
+/// The endpoint-directory selection shared by both
 /// socket helpers: production `endpoint()`'s rule.
 #[cfg(unix)]
 fn daemon_socket_path_for_key(_home: &TempHome, key: &str) -> PathBuf {
@@ -1892,15 +1892,10 @@ fn daemon_socket_path_for_key(_home: &TempHome, key: &str) -> PathBuf {
             meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700
         })
     };
-    let root = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| {
-            path.is_absolute()
-                && private_dir(path)
-                && path.join(&subdir).join(&socket).as_os_str().len() < 104
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    root.join(subdir).join(socket)
+    // PG6 contract L1': production's rule is a fixed
+    // /tmp root, independent of the environment.
+    let _ = private_dir;
+    PathBuf::from("/tmp").join(subdir).join(socket)
 }
 
 /// PG5, the assessment's probe: a detachment-selected
@@ -2795,9 +2790,8 @@ fn daemon_bypasses_proxy_for_local_provider_per_its_own_no_proxy() {
 
 /// The daemon endpoint path for a fixture home, replicating the
 /// production endpoint derivation exactly (config-root key, then
-/// runtime-directory selection: XDG_RUNTIME_DIR when it is absolute,
-/// a private directory — owned by the user, mode 0700 — and the
-/// socket path fits; /tmp otherwise). Selection follows the
+/// PG6 contract L1''s fixed `/tmp` endpoint directory,
+/// environment-independent). Selection follows the
 /// production rule, never socket existence: a client computes this
 /// path before any daemon has created the socket.
 #[cfg(unix)]
@@ -3454,6 +3448,107 @@ fn daemon_status_pid(output: &Output) -> u32 {
         .unwrap()
 }
 
+/// PG6 corrective (L2'): lifecycle commands in the
+/// PG6 tests run through this BOUNDED runner with
+/// stage diagnostics. Every invocation is recorded
+/// (command, elapsed, exit code) in
+/// `daemon-test-stages.log` inside the fixture root,
+/// and any invocation exceeding the deadline is
+/// killed and fails the test WITH the stage log and
+/// the daemon's operational log attached — so a
+/// recurrence of the E1 B4 Windows hang fails fast
+/// with evidence instead of stalling a CI job.
+/// (Production lifecycle commands keep their own
+/// bounds; this runner bounds the TEST's wait.)
+fn daemon_cmd(home: &TempHome, args: &[&str]) -> Output {
+    daemon_cmd_env(home, args, &[])
+}
+
+fn daemon_cmd_env(
+    home: &TempHome,
+    args: &[&str],
+    env: &[(&str, Option<PathBuf>)],
+) -> Output {
+    let stage_path = home.root.join("daemon-test-stages.log");
+    let log_stage = |line: String| {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stage_path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    };
+    let workdir = home.root.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let mut cmd = home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+    cmd.args(args)
+        .current_dir(&workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    log_stage(format!("RUN gev {args:?}"));
+    let started = std::time::Instant::now();
+    let mut child = cmd.spawn().expect("the gev binary spawns");
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let mut out_pipe = child.stdout.take().expect("stdout is piped");
+    let out_thread = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        let _ = out_tx.send(buf);
+    });
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    let mut err_pipe = child.stderr.take().expect("stderr is piped");
+    let err_thread = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        let _ = err_tx.send(buf);
+    });
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().expect("the child polls") {
+            Some(status) => break status,
+            None if started.elapsed() > DEADLINE => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stages = std::fs::read_to_string(&stage_path).unwrap_or_default();
+                let daemon_log = std::fs::read_to_string(
+                    daemon_config_dir(home).join("daemon.log"),
+                )
+                .unwrap_or_else(|_| "(no daemon.log)".into());
+                panic!(
+                    "lifecycle command gev {args:?} exceeded the {}s test deadline and was killed\nstage log:\n{stages}\ndaemon.log:\n{daemon_log}",
+                    DEADLINE.as_secs()
+                );
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    let stdout = out_rx.recv().unwrap_or_default();
+    let stderr = err_rx.recv().unwrap_or_default();
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+    log_stage(format!(
+        "DONE gev {args:?} -> {:?} in {:?}",
+        status.code(),
+        started.elapsed()
+    ));
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
 /// PG6: the full lifecycle over the CLI surface —
 /// status (stopped) → start (confirmed readiness; the
 /// `daemon start` process exits and the daemon keeps
@@ -3470,19 +3565,19 @@ fn daemon_lifecycle_start_status_restart_stop() {
     let home = daemon_fixture("daemon-lifecycle", &stub, "auth = \"none\"");
     let cfg = daemon_config_dir(&home);
 
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
     assert!(stdout(&status).contains("stopped"), "{}", stdout(&status));
-    let stop = home.run(&["daemon", "stop"]);
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stop.status.code(), Some(1), "{}", stderr(&stop));
 
-    let started = home.run(&["daemon", "start"]);
+    let started = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
     assert!(stdout(&started).contains("started"), "{}", stdout(&started));
 
     // Metadata (L1): written by the daemon itself,
     // naming the pid the status operation reports.
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     let out = stdout(&status);
     assert!(out.contains("running"), "{out}");
@@ -3509,33 +3604,33 @@ fn daemon_lifecycle_start_status_restart_stop() {
     assert_eq!(stdout(&asked), format!("{REPLY}\n"));
 
     // Duplicate start (L3): refused, nothing spawned.
-    let dup = home.run(&["daemon", "start"]);
+    let dup = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(dup.status.code(), Some(1), "{}", stderr(&dup));
     assert!(stderr(&dup).contains("already running"), "{}", stderr(&dup));
-    assert_eq!(daemon_status_pid(&home.run(&["daemon", "status"])), pid);
+    assert_eq!(daemon_status_pid(&daemon_cmd(&home, &["daemon", "status"])), pid);
 
     // Operational log (L5): the daemon's own output,
     // in the config root.
-    let logs = home.run(&["daemon", "logs"]);
+    let logs = daemon_cmd(&home, &["daemon", "logs"]);
     assert_eq!(logs.status.code(), Some(0), "{}", stderr(&logs));
     assert!(stdout(&logs).contains("AI daemon ready"), "{}", stdout(&logs));
 
     // Restart: a new pid, still answering.
-    let restarted = home.run(&["daemon", "restart"]);
+    let restarted = daemon_cmd(&home, &["daemon", "restart"]);
     assert_eq!(restarted.status.code(), Some(0), "{}", stderr(&restarted));
-    let new_pid = daemon_status_pid(&home.run(&["daemon", "status"]));
+    let new_pid = daemon_status_pid(&daemon_cmd(&home, &["daemon", "status"]));
     assert_ne!(new_pid, pid, "restart replaces the process");
 
     // Stop: confirmed gone — endpoint silent, metadata
     // removed, status reports stopped.
-    let stopped = home.run(&["daemon", "stop"]);
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
     assert!(stdout(&stopped).contains("stopped"), "{}", stdout(&stopped));
     assert!(!cfg.join("daemon.json").exists(), "metadata removed at shutdown");
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
     assert!(stdout(&status).contains("stopped"), "{}", stdout(&status));
-    let logs = home.run(&["daemon", "logs"]);
+    let logs = daemon_cmd(&home, &["daemon", "logs"]);
     assert!(
         stdout(&logs).contains("AI daemon stopped"),
         "the shutdown is in the operational log: {}",
@@ -3552,16 +3647,16 @@ fn daemon_lifecycle_start_status_restart_stop() {
 fn daemon_background_child_leads_its_own_session() {
     let stub = start_scripted_stub(&[REPLY]);
     let home = daemon_fixture("daemon-setsid", &stub, "auth = \"none\"");
-    let started = home.run(&["daemon", "start"]);
+    let started = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
-    let pid = daemon_status_pid(&home.run(&["daemon", "status"]));
+    let pid = daemon_status_pid(&daemon_cmd(&home, &["daemon", "status"]));
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let after_comm = stat.rsplit(')').next().unwrap();
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
     // After the comm: state, ppid, pgrp, session, …
     let session: u32 = fields[3].parse().unwrap();
     assert_eq!(session, pid, "the daemon is its own session leader: {stat}");
-    let stopped = home.run(&["daemon", "stop"]);
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
 }
 
@@ -3586,15 +3681,15 @@ fn daemon_stale_metadata_is_reported_and_removed() {
         .to_string(),
     )
     .unwrap();
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
     let out = stdout(&status);
     assert!(out.contains("stopped"), "{out}");
     assert!(out.contains("stale"), "the staleness is named: {out}");
     assert!(!cfg.join("daemon.json").exists(), "stale metadata removed");
-    let started = home.run(&["daemon", "start"]);
+    let started = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
-    let stopped = home.run(&["daemon", "stop"]);
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
 }
 
@@ -3609,7 +3704,7 @@ fn daemon_start_failure_is_reported_not_success() {
     let home = daemon_fixture("daemon-startfail", &stub, "auth = \"none\"");
     let cfg = daemon_config_dir(&home);
     std::fs::create_dir(cfg.join("daemon.json")).unwrap();
-    let started = home.run(&["daemon", "start"]);
+    let started = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(started.status.code(), Some(1), "stdout: {}", stdout(&started));
     assert!(
         stderr(&started).contains("daemon start"),
@@ -3617,7 +3712,7 @@ fn daemon_start_failure_is_reported_not_success() {
         stderr(&started)
     );
     assert!(!stdout(&started).contains("started (pid"), "no false success");
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
 }
 
@@ -3638,7 +3733,7 @@ fn daemon_status_and_stop_refusal_while_busy() {
         stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
     });
     let home = daemon_fixture("daemon-busy", &stub, "auth = \"none\"");
-    let started = home.run(&["daemon", "start"]);
+    let started = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
     let mut client = home
         .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
@@ -3653,14 +3748,14 @@ fn daemon_status_and_stop_refusal_while_busy() {
         assert!(std::time::Instant::now() < deadline, "the ask reaches the provider");
         std::thread::sleep(Duration::from_millis(25));
     }
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     assert!(
         stdout(&status).contains("execution: active"),
         "status reports the active execution: {}",
         stdout(&status)
     );
-    let stop = home.run(&["daemon", "stop"]);
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stop.status.code(), Some(1), "{}", stderr(&stop));
     assert!(
         stderr(&stop).contains("busy"),
@@ -3668,13 +3763,13 @@ fn daemon_status_and_stop_refusal_while_busy() {
         stderr(&stop)
     );
     // The daemon and its execution are untouched.
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     release.store(true, Ordering::SeqCst);
     let output = client.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    let stopped = home.run(&["daemon", "stop"]);
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
     assert_eq!(stub.dropped(), 0);
 }
@@ -3689,7 +3784,7 @@ fn daemon_stop_with_retained_session_ends_its_log_exactly_once() {
     let home = daemon_fixture("daemon-stop-session", &stub, "auth = \"none\"");
     let logs = home.root.join("stop-session-logs");
     home.set_top_level(&format!("log_dir = '{}'", logs.display()));
-    let started = home.run(&["daemon", "start"]);
+    let started = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
     let created = home.run(&["--session", "new", "--log", "a retained question"]);
     assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
@@ -3697,7 +3792,7 @@ fn daemon_stop_with_retained_session_ends_its_log_exactly_once() {
     assert_eq!(sessions.len(), 1);
     let kinds: Vec<&str> = sessions[0].iter().map(|e| e["kind"].as_str().unwrap()).collect();
     assert!(!kinds.contains(&"session_end"), "retained, not ended: {kinds:?}");
-    let stopped = home.run(&["daemon", "stop"]);
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
     assert!(
         stdout(&stopped).contains("discarded 1 retained session"),
@@ -3725,7 +3820,256 @@ fn daemon_foreground_writes_metadata_and_answers_status() {
     let cfg = daemon_config_dir(&home);
     let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
     assert!(cfg.join("daemon.json").exists(), "foreground daemon writes metadata");
-    let status = home.run(&["daemon", "status"]);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     assert!(stdout(&status).contains("running"), "{}", stdout(&status));
+}
+
+/// PG6 corrective (B1/L1'): ownership is keyed by the
+/// canonical config root alone — a daemon started
+/// under one `XDG_RUNTIME_DIR` environment is
+/// discovered, reported and stopped from an
+/// environment without it, and a second start from
+/// the differing environment is refused. (Before the
+/// fix, the endpoint moved with XDG_RUNTIME_DIR and
+/// the second start spawned a duplicate daemon for
+/// the same root.)
+#[cfg(unix)]
+#[test]
+fn daemon_xdg_environments_share_one_daemon() {
+    let home = TempHome::new_without_credentials("pg6-xdg");
+    let xdg = home.root.join("runtime");
+    std::fs::create_dir_all(&xdg).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let with_xdg: &[(&str, Option<PathBuf>)] =
+        &[("XDG_RUNTIME_DIR", Some(xdg.clone()))];
+    let without_xdg: &[(&str, Option<PathBuf>)] = &[("XDG_RUNTIME_DIR", None)];
+
+    let start = daemon_cmd_env(&home, &["daemon", "start"], with_xdg);
+    assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
+    let status = daemon_cmd_env(&home, &["daemon", "status"], without_xdg);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "status from a different runtime-dir environment finds the daemon: {}",
+        stdout(&status)
+    );
+    let pid = daemon_status_pid(&status);
+    let dup = daemon_cmd_env(&home, &["daemon", "start"], without_xdg);
+    assert_eq!(dup.status.code(), Some(1));
+    assert!(
+        stderr(&dup).contains(&format!("already running for this config root (pid {pid})")),
+        "the differing environment cannot start a duplicate: {}",
+        stderr(&dup)
+    );
+    let stop = daemon_cmd_env(&home, &["daemon", "stop"], without_xdg);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+}
+
+/// PG6 corrective (B2/L6'): stop confirmation is
+/// termination-aware — a foreground daemon whose
+/// parent (this test) has NOT reaped it becomes a
+/// zombie on exit, and stop must still confirm
+/// promptly. Before the fix, `kill(pid, 0)` reported
+/// the zombie as alive for the full 10 s bound and
+/// stop falsely reported a timeout.
+#[cfg(unix)]
+#[test]
+fn daemon_stop_confirms_for_unreaped_zombie() {
+    use std::io::BufRead as _;
+    let home = TempHome::new_without_credentials("pg6-zombie");
+    let mut cmd = home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+    cmd.arg("--serve-ai")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("the foreground daemon spawns");
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).expect("the ready line arrives");
+    assert!(line.contains("AI daemon ready"), "ready line: {line}");
+    // Deliberately do NOT wait on the child: when the
+    // daemon exits it stays a zombie child of this
+    // test until the wait below.
+    let started = std::time::Instant::now();
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "stop confirmed promptly for the zombie (took {:?})",
+        started.elapsed()
+    );
+    let exit = child.wait().expect("the child reaps");
+    assert!(exit.success(), "the daemon exited 0: {exit}");
+}
+
+/// PG6 corrective (decision 4a/L3'): racing starts
+/// report success exactly once — the winner — and
+/// every loser reports the already-running refusal,
+/// never success and never "exited during startup".
+/// Exactly one daemon exists throughout.
+#[test]
+fn daemon_concurrent_starts_report_success_once() {
+    let home = TempHome::new_without_credentials("pg6-race");
+    let outputs: Vec<Output> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| scope.spawn(|| daemon_cmd(&home, &["daemon", "start"])))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    let successes = outputs.iter().filter(|o| o.status.code() == Some(0)).count();
+    assert_eq!(successes, 1, "exactly one start reports success");
+    for output in &outputs {
+        if output.status.code() != Some(0) {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                stderr(output).contains("already running"),
+                "losers refuse as already-running: {}",
+                stderr(output)
+            );
+        }
+    }
+    let status = daemon_cmd(&home, &["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0));
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+}
+
+/// PG6 corrective (decision 4c/L3'): when the
+/// metadata on disk disagrees with the endpoint's own
+/// answer, status says so and reports the endpoint
+/// daemon's true values; stop still stops the real
+/// daemon (never the metadata's pid).
+#[test]
+fn daemon_metadata_mismatch_is_flagged_and_endpoint_wins() {
+    let home = TempHome::new_without_credentials("pg6-mismatch");
+    let start = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
+    let status = daemon_cmd(&home, &["daemon", "status"]);
+    let real_pid = daemon_status_pid(&status);
+    // Forge the metadata: an unrelated pid and a
+    // wrong instance.
+    let cfg = daemon_config_dir(&home);
+    let forged = serde_json::json!({
+        "pid": 999_999,
+        "instance": "forged-instance",
+        "started_unix": 1,
+        "version": 7,
+        "config_root": cfg.to_string_lossy(),
+    });
+    std::fs::write(
+        cfg.join("daemon.json"),
+        serde_json::to_vec_pretty(&forged).unwrap(),
+    )
+    .unwrap();
+    let status = daemon_cmd(&home, &["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stdout(&status));
+    assert_eq!(daemon_status_pid(&status), real_pid, "the endpoint pid is reported");
+    assert!(
+        stdout(&status).contains("metadata disagrees"),
+        "the mismatch is said out loud: {}",
+        stdout(&status)
+    );
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+}
+
+/// PG6 corrective (decision 4d/L3'): a control
+/// endpoint that accepts but never answers is
+/// "not responding" — status and stop must not
+/// report it as stopped / not running.
+#[cfg(unix)]
+#[test]
+fn daemon_unresponsive_endpoint_is_not_reported_stopped() {
+    let home = TempHome::new_without_credentials("pg6-silent");
+    let path = daemon_control_socket_path(&home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // Accept the two lifecycle queries (status, then
+    // stop) and hold both connections without ever
+    // replying.
+    let hold = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            if let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        held
+    });
+    let status = daemon_cmd(&home, &["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1));
+    assert!(
+        stdout(&status).contains("not responding"),
+        "status reports unresponsiveness, not absence: {}",
+        stdout(&status)
+    );
+    assert!(
+        !stdout(&status).contains("gev daemon: stopped"),
+        "never 'stopped' for a silent endpoint: {}",
+        stdout(&status)
+    );
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(1));
+    assert!(
+        stderr(&stop).contains("does not answer"),
+        "stop refuses honestly: {}",
+        stderr(&stop)
+    );
+    drop(hold);
+}
+
+/// PG6 corrective (decision 4d/L3'): a daemon that
+/// answers with a protocol-version refusal is
+/// present but incompatible — status and stop report
+/// it as such, never as stopped / not running.
+#[cfg(unix)]
+#[test]
+fn daemon_incompatible_endpoint_is_not_reported_stopped() {
+    let home = TempHome::new_without_credentials("pg6-incompat");
+    let path = daemon_control_socket_path(&home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut len = [0u8; 4];
+            if stream.read_exact(&mut len).is_err() {
+                return;
+            }
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            let reply = br#"{"error":"incompatible AI daemon protocol version"}"#;
+            let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+            let _ = stream.write_all(reply);
+            let _ = stream.flush();
+        }
+    });
+    let status = daemon_cmd(&home, &["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1));
+    assert!(
+        stdout(&status).contains("incompatible"),
+        "status reports the incompatible daemon: {}",
+        stdout(&status)
+    );
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(1));
+    assert!(
+        stderr(&stop).contains("protocol-incompatible"),
+        "stop reports the incompatible daemon: {}",
+        stderr(&stop)
+    );
+    let _ = server.join();
 }

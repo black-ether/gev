@@ -29,16 +29,27 @@ fn uid() -> u32 {
 
 fn endpoint(key: &str, create: bool) -> io::Result<PathBuf> {
     let subdir = format!("gev-ai-{}", uid());
+    // PG6 corrective contract L1': the endpoint
+    // directory is FIXED at /tmp, independent of
+    // XDG_RUNTIME_DIR and every other environment
+    // variable, so the canonical configuration root
+    // alone keys daemon ownership: the same root maps
+    // to the same endpoints and the same endpoint
+    // lock in every invoking environment, clients
+    // discover the existing daemon across differing
+    // runtime-directory environments, and a second
+    // daemon for the root cannot bind. (Supersedes
+    // the PG2-era XDG selection; the directory stays
+    // owner-private 0700 and the path-length bound
+    // below is unchanged.)
+    let dir = PathBuf::from("/tmp").join(subdir);
     let socket = format!("{key}.sock");
-    let root = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| {
-            path.is_absolute()
-                && private_dir(path).is_ok()
-                && path.join(&subdir).join(&socket).as_os_str().len() < 104
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let dir = root.join(subdir);
+    if dir.join(&socket).as_os_str().len() >= 104 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the daemon socket path is too long",
+        ));
+    }
     if create {
         match DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
