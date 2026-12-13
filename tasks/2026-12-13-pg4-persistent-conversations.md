@@ -37,32 +37,32 @@ default path.
 
 ## Requirements
 
-- [ ] Stateless default preserved: an invocation with no
+- [x] Stateless default preserved: an invocation with no
   session selection creates an ephemeral session, runs one
   turn, ends it — byte-for-byte the current behavior in
   both backends (fixture-harness equivalence).
-- [ ] Persistence is explicit opt-in only (CLI `--session`);
+- [x] Persistence is explicit opt-in only (CLI `--session`);
   no invocation silently creates, resumes, or closes a
   retained session; there is no "last session" state.
-- [ ] Isolated history per retained session; a resume
+- [x] Isolated history per retained session; a resume
   continues exactly that session's conversation.
-- [ ] Stable session identity: one id per retained session
+- [x] Stable session identity: one id per retained session
   across all its connections, events, and its single log;
   turn identities `<session>/<n>` distinct, monotonic,
   never reused (including across interruptions).
-- [ ] Defined expiry (idle TTL) and explicit closure;
+- [x] Defined expiry (idle TTL) and explicit closure;
   both end the session exactly once (`session_end` last,
   exactly once).
-- [ ] Execution remains connection-bound: a turn runs only
+- [x] Execution remains connection-bound: a turn runs only
   while its client is connected; disconnect cancels the
   in-flight turn with PG3's genuine local transport
   termination and release semantics intact.
-- [ ] Per-session execution/drain contract (below) holds
+- [x] Per-session execution/drain contract (below) holds
   under cancellation, timeout, refusal, and error.
-- [ ] Protocol change is versioned (v5); stale v4/v5
+- [x] Protocol change is versioned (v5); stale v4/v5
   combinations refuse cleanly in both directions with
   zero provider requests.
-- [ ] No PG5 (connection-independent execution), no gevh,
+- [x] No PG5 (connection-independent execution), no gevh,
   no editor adoption.
 
 ## Contracts (established before implementation)
@@ -217,20 +217,20 @@ default path.
 
 ## Plan
 
-- [ ] S1: Contracts and task record (this file); commit.
-- [ ] S2: gev-ai/driver enablers — attach-if-absent logger
+- [x] S1: Contracts and task record (this file); commit.
+- [x] S2: gev-ai/driver enablers — attach-if-absent logger
   for retained sessions, a public session hand-back API
   on the driver, a compile-time `Session: Send` pin;
   tests.
-- [ ] S3: Daemon protocol v5 and session store — request
+- [x] S3: Daemon protocol v5 and session store — request
   `session` field, create/resume/close handling, TTL and
   cap, take-out/hand-back on all paths, `Released`
   scoping, protocol module text, MAP.md update; tests.
-- [ ] S4: CLI surface — `--session` in the ask grammar,
+- [x] S4: CLI surface — `--session` in the ask grammar,
   daemon-backend implication and embedded/`-c` refusals,
   session-id stderr line on create, `--close-session`
   form; tests.
-- [ ] S5: Verification and close-out — full suites,
+- [x] S5: Verification and close-out — full suites,
   fixture-harness equivalence (stateless default),
   black-box probes (resume correctness, isolation,
   expiry, close, drain-while-persistent), CI submission,
@@ -248,3 +248,123 @@ default path.
   holds one across turns); `drive()` is per-turn in shape;
   the logger spans turns iff attach becomes attach-if-absent;
   the daemon's store seam is `serve()`'s `Arc` state.
+
+## Close-out (2026-12-13) — implemented, awaiting evaluation/acceptance
+
+Implementation head: `0ed700c` (S1 `9ec33f7`, S2 `5e10814`
++ Send-pin follow-up `9f39222`, S3/S4 `271634b`, tests
+`0ed700c`). One correction to the record: the S2 commit
+message claims the `Session: Send` pin, but the pin
+itself landed in `9f39222` — the S2 message overclaimed
+and the follow-up commit says so.
+
+### Evidence per acceptance criterion
+
+- **Stateless default preserved.** The external fixture
+  harness (`scripts/measure-cli-daemon.py`, samples 1)
+  re-run against the PG1-era baselines in embedded,
+  cold-daemon and warm-daemon modes: provider request
+  fingerprints and log event-kind sequences **identical
+  in all three modes** (EQUIVALENT ×3). The in-repo
+  daemon equivalence test also passes unchanged.
+- **Explicit selection only.** `--session` in the ask
+  grammar (`cli/src/main.rs` `parse_ask_args`); it
+  selects the daemon backend, and against an explicit
+  `--backend embedded` it is a usage error
+  (`session_selection_refuses_an_explicit_embedded_backend`).
+  No implicit resume or "last session" state exists:
+  the daemon store is keyed only by the named id
+  (`cli/src/daemon.rs` `SessionStore`).
+- **Isolated history.** `daemon_persistent_sessions_are_isolated`:
+  two created sessions interleaved; each resume's
+  provider body holds only its own session's history.
+- **Stable identity, distinct turns.** The retained
+  `Session` object itself is stored (`RetainedSession`),
+  so id, history, `turn_seq` and logger are one
+  continuing identity; the drain test's log shows
+  `turn_start` turn ids [1, 2] across a killed-client
+  interruption (never reused), and the resume test's
+  single log carries the one session id on every record.
+- **Retention and resume.** `daemon_persistent_session_resumes_with_history_and_closes`:
+  create prints `gev: session <id>` to stderr only
+  (stdout answer-only); the resume's provider body
+  contains the first question, the first answer and the
+  second question; one log spans both turns with no
+  `session_end` while retained. Retention requires a
+  committed turn (`Driver::committed_turns`, daemon
+  release path); the store cap is 64
+  (`MAX_RETAINED_SESSIONS`, refused explicitly —
+  code-enforced, not probe-verified at the cap).
+- **Expiry.** `daemon_persistent_session_expires_after_the_idle_ttl`
+  (daemon started with `GEV_SESSION_TTL_SECS=1`): the
+  post-TTL resume is refused "has expired", the reaped
+  log ends with `session_end`, no provider request is
+  made. Unit pin: `retained_session_expiry_and_sweep`.
+  Default TTL 1800 s (`session_ttl`).
+- **Explicit closure.** `--close-session <id>`
+  (`cli/src/main.rs` dispatch, `daemon::close_session`,
+  `close_retained`): the resume/close test observes
+  `session_end` last and exactly once after close, and
+  a post-close resume refuses with no provider request;
+  `daemon_unknown_session_resume_and_close_refuse` pins
+  the unknown-id refusals for both resume and close.
+- **Connection-bound execution and drain.**
+  `daemon_persistent_session_survives_a_killed_client_turn`:
+  client killed mid-stream on a retained session;
+  admission probe shows execution released within the
+  5 s bound (PG3's bound); the session is handed back
+  and resumes with the interrupted turn's partial
+  answer in history (the shared `Session` cancel
+  semantics) and turn ids continuing. Hand-back is on
+  every exit path after `wait_for_worker` in
+  `serve_client`, including the pre-dispatch resolution
+  refusal (which returns the session unchanged).
+- **Protocol versioning.** VERSION 5 (`daemon.rs`),
+  request `session` field required-and-nullable, close
+  frame distinguished at the raw-frame pre-check. The
+  retargeted raw-frame tests pass: identity
+  (`daemon_events_and_log_share_one_session_identity`,
+  admission version 5), cancel order, prompt, and the
+  stale-client refusal (a version-3 request against the
+  version-5 daemon refuses with zero provider requests).
+  The client-side stale check is the unchanged
+  admission code from PG3.
+- **No PG5 / no gevh / no editor change.** No detached
+  execution, no reattach frames, no editor code touched
+  (editor suite at baseline counts, below).
+
+### Suites (Linux, this machine, 2026-12-13)
+
+- gev-ai: 297 lib + 29 integration = 326 — the PG3/E3
+  baseline exactly. (The gevcard `nobody` test needs a
+  traversable TMPDIR; it fails under a home-directory
+  TMPDIR and passes under `/tmp` — the same evaluator
+  environment artifact E3 recorded, not a regression.)
+- gev-cli: bin 154 passed + 2 ignored (the only new bin
+  tests vs the E3 evaluation tree are the two PG4
+  daemon unit tests); integration 105 total, of which
+  cli_pipes 38 = the PG3-era 32 + 6 new PG4 tests, all
+  passing.
+- gev-editor: 602 lib + 25 integration = 627 — baseline
+  exact. rrg root: 259 passing. No new build warnings
+  (the two warnings present are pre-existing at the
+  PG3 head).
+
+### Not verified
+
+- CI for the implementation head `0ed700c`: run
+  **49076653146**, submitted on push, status **queued**
+  at close-out (per Flowork: submitted, not polled).
+  Acceptance should confirm it green.
+- Windows/macOS behavior of the v5 daemon paths rests
+  on that CI run; locally everything above is Linux.
+- The 64-session retention cap is enforced in code and
+  stated in the protocol text but was not driven to
+  the cap by a test.
+- Daemon-kill guarantee scope for retained sessions is
+  as contracted in C4 (no signal handling added).
+
+Status: **awaiting evaluation and Jojo's acceptance**
+(the assessment requires evaluation for this public
+contract change, plus the contract-wording decision —
+supplied in the prompt and recorded in C1–C5).
