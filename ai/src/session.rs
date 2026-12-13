@@ -499,6 +499,12 @@ impl Session {
     /// so the events already sent and the session that
     /// runs share one identity.
     pub fn with_id(id: String) -> Session {
+        // Retention (PG4) stores sessions in the daemon
+        // across connections and threads; pin the inferred
+        // `Send`-ness so a future field cannot silently
+        // revoke it.
+        fn assert_send<T: Send>() {}
+        assert_send::<Session>();
         Session {
             id,
             turn_seq: 0,
