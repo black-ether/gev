@@ -209,7 +209,7 @@ no provider requests.
 
 ## Plan
 
-- [ ] S1: This task record: prompt, requirements,
+- [x] S1: This task record: prompt, requirements,
       contracts D1–D6. No production code.
 - [ ] S2: Daemon: protocol v6 (request `detach`
       field, attach/cancel-turn frames), execution

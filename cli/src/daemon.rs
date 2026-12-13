@@ -129,7 +129,7 @@
 //!   connections are admitted. Reaping drops the
 //!   session and its logger (`session_end` last,
 //!   exactly once).
-//! - **Explicit closure.** A `{ "version": 5,
+//! - **Explicit closure.** A `{ "version": 6,
 //!   "close_session": "<id>" }` frame (no turn, no
 //!   envelope) drops the named retained session and is
 //!   answered `{ "closed_session": "<id>" }`; an
@@ -162,6 +162,73 @@
 //!   killed daemon does not guarantee `session_end`
 //!   for retained sessions — the same guarantee scope
 //!   one-shot in-flight turns have.
+//!
+//! Detached execution (PG5, protocol version 6) is a
+//! per-turn opt-in layered on the above; nothing in
+//! this section changes any behavior when it is not
+//! selected.
+//!
+//! - **Ownership.** A request with `detach: true`
+//!   dispatches its turn to a daemon-owned execution,
+//!   registered by turn id in an execution registry
+//!   (capacity 64). The execution owns the driver, the
+//!   permit, its event buffer and sequence, and its
+//!   completion; the dispatching connection is only
+//!   its first consumer. The daemon emits the turn id
+//!   as a diagnostic (`gev: turn <id>`) at dispatch —
+//!   the first buffered event — so the user learns the
+//!   id before detaching.
+//! - **Detachment is not cancellation.** For a
+//!   detached execution, any consumer connection
+//!   ending (EOF, write error, client death) merely
+//!   detaches that consumer; the turn runs to
+//!   completion. Cancellation happens only through the
+//!   explicit operation: a `{ "version": 6,
+//!   "cancel_turn": "<turn_id>" }` frame on the
+//!   control endpoint (below), answered
+//!   `{ "cancel_requested": "<turn_id>" }`, which sets
+//!   the execution's cancel flag; the drive observes
+//!   it through the same `cancelled` closure as a
+//!   connection-bound turn, and the PG3 release
+//!   sequence (worker terminated, transport
+//!   terminated, session handed back or dropped, turn
+//!   log finalized, then `Released`) runs unchanged.
+//! - **Reattachment and replay.** A detached
+//!   execution's events are sequenced per execution
+//!   and buffered in order. A `{ "version": 6,
+//!   "attach": { "turn_id": …, "after_sequence": n } }`
+//!   frame on the control endpoint attaches a new
+//!   consumer: buffered events after `n` replay in
+//!   order, then live events stream as they are
+//!   appended, so a consumer that loses its connection
+//!   mid-attach re-attaches with its last seen
+//!   sequence and resumes exactly there. At most one
+//!   consumer is attached at a time; attaching while
+//!   one is attached, or to an unknown, collected, or
+//!   expired execution, is refused with
+//!   `{ "error": … }`. An attach never cancels,
+//!   re-dispatches, or re-resolves anything.
+//! - **Collection and expiry.** A consumer that
+//!   receives the execution's `Released` event
+//!   collects its record. An uncollected completed
+//!   record is retained until the session TTL (above)
+//!   measured from completion, judged at lookup with
+//!   opportunistic sweeping; expiry drops the buffered
+//!   events, after which the outcome survives only in
+//!   the turn's log. A running execution never
+//!   expires. The execution holds the global permit
+//!   from dispatch until its release sequence
+//!   completes, so admission and the single-execution
+//!   rule are unchanged while it runs.
+//! - **Control endpoint.** Attach and cancel frames
+//!   must work while an execution holds the slot, so
+//!   they are served on a second endpoint (a key
+//!   derived from the same config root) whose
+//!   connections are never `Busy`-gated and carry no
+//!   admission frame: the client sends its frame
+//!   first and reads the reply or the event stream.
+//!   The main endpoint's admission, `Busy` behavior,
+//!   and close handling are unchanged.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -174,7 +241,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gev_ai::ailog::{new_session_id, sha256_hex, TargetInfo};
@@ -208,8 +275,11 @@ use crate::{Selection, Turn};
 /// close frame (PG4 persistent sessions): a version-4
 /// client could not express either, and a version-4
 /// daemon would deny the new field, so stale
-/// combinations refuse cleanly the same way.
-const VERSION: u16 = 5;
+/// combinations refuse cleanly the same way. 6 adds
+/// the request's `detach` field and the control
+/// endpoint's attach / cancel-turn frames (PG5
+/// detached execution), with the same refusal story.
+const VERSION: u16 = 6;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -249,6 +319,11 @@ struct Request {
     /// stateless one-shot default; present = create or
     /// resume a daemon-retained session.
     session: Option<SessionSel>,
+    /// The PG5 detachment selection: false (the
+    /// default) keeps the turn connection-bound; true
+    /// dispatches it to a daemon-owned execution that
+    /// survives its consumer connections.
+    detach: bool,
 }
 
 /// A request's session selection (PG4). Exactly one of
@@ -325,6 +400,105 @@ fn sweep_expired(store: &SessionStore, ttl: Duration) {
     map.retain(|_, retained| !retained.expired(ttl));
 }
 
+/// A daemon-owned detached execution (PG5): the
+/// turn's buffered event payloads in sequence order,
+/// its consumer slot, and its completion record. The
+/// executing thread appends; consumer pumps read.
+struct Execution {
+    state: Mutex<ExecState>,
+    changed: Condvar,
+    cancel: AtomicBool,
+}
+
+struct ExecState {
+    /// Serialized `SessionEvent` payloads, in order;
+    /// index + 1 is the event's sequence number.
+    frames: Vec<Vec<u8>>,
+    /// A consumer pump currently holds the consumer
+    /// slot (at most one, contract D3).
+    consumer: bool,
+    /// The attached consumer's connection ended; the
+    /// pump observing this detaches (never cancels).
+    consumer_gone: bool,
+    /// The release sequence has completed and the
+    /// `Released` payload has been appended.
+    completed: bool,
+    completed_at: Option<Instant>,
+    /// A consumer received the full stream through
+    /// `Released` and collected the record; the
+    /// registry entry is removed by that consumer and
+    /// later attaches refuse as unknown.
+    collected: bool,
+}
+
+impl Execution {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ExecState {
+                frames: Vec::new(),
+                consumer: true,
+                consumer_gone: false,
+                completed: false,
+                completed_at: None,
+                collected: false,
+            }),
+            changed: Condvar::new(),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    /// Append one serialized event payload and wake
+    /// any attached consumer.
+    fn append(&self, payload: Vec<u8>) {
+        self.state.lock().unwrap().frames.push(payload);
+        self.changed.notify_all();
+    }
+
+    /// Mark the release sequence complete (the
+    /// `Released` payload has already been appended).
+    fn complete(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = true;
+        state.completed_at = Some(Instant::now());
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// The attached consumer's connection ended: wake
+    /// its pump so it detaches.
+    fn note_consumer_gone(&self) {
+        self.state.lock().unwrap().consumer_gone = true;
+        self.changed.notify_all();
+    }
+
+    /// A completed record expires under the session
+    /// TTL measured from completion; a running
+    /// execution never expires.
+    fn expired(&self, ttl: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        state.completed
+            && state
+                .completed_at
+                .is_some_and(|at| at.elapsed() > ttl)
+    }
+}
+
+/// Detached executions by turn id. The global
+/// execution slot serializes dispatch, so at most one
+/// entry is ever running; the rest are completed
+/// records awaiting collection or expiry.
+type ExecRegistry = Mutex<HashMap<String, Arc<Execution>>>;
+
+const MAX_EXECUTIONS: usize = 64;
+
+/// Drop every expired completed execution record.
+fn sweep_executions(registry: &ExecRegistry, ttl: Duration) {
+    registry
+        .lock()
+        .unwrap()
+        .retain(|_, exec| !exec.expired(ttl));
+}
+
 /// The document acquisition outputs the executing runtime needs to
 /// assemble the first message under its own resolved context policy:
 /// the document's identity fields and the two rendered texts the
@@ -392,27 +566,40 @@ impl EventSequence {
     }
 
     fn write(&mut self, stream: &mut impl Write, event: Event) -> io::Result<()> {
-        write_frame(
-            stream,
-            &SessionEvent {
-                session_id: self.session_id.clone(),
-                turn_id: self.turn_id.clone(),
-                sequence: self.next,
-                event,
-            },
-        )?;
+        let payload = self.build(event)?;
+        write_frame_bytes(stream, &payload)
+    }
+
+    /// Serialize the next event in this sequence
+    /// without writing it anywhere (PG5: a detached
+    /// execution buffers its events for replay; the
+    /// payload bytes are the frame body verbatim, so a
+    /// replay is byte-identical to the live stream).
+    fn build(&mut self, event: Event) -> io::Result<Vec<u8>> {
+        let payload = serde_json::to_vec(&SessionEvent {
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            sequence: self.next,
+            event,
+        })?;
         self.next += 1;
-        Ok(())
+        Ok(payload)
     }
 }
 
 fn write_frame(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
+    write_frame_bytes(stream, &bytes)
+}
+
+/// Write one length-prefixed frame from a serialized
+/// payload (the frame body `write_frame` produces).
+fn write_frame_bytes(stream: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_FRAME {
         return Err(invalid("AI daemon message exceeds the 64 MiB frame limit"));
     }
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    stream.write_all(&bytes)
+    stream.write_all(bytes)
 }
 
 fn read_frame<T: DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
@@ -451,6 +638,16 @@ fn endpoint_key(root: &Path) -> String {
     sha256_hex(root.as_os_str().as_encoded_bytes())[..24].to_string()
 }
 
+/// The control endpoint's key (PG5): derived from the
+/// same config root, distinctly from the ask endpoint,
+/// so attach/cancel clients find the same daemon.
+fn control_endpoint_key(root: &Path) -> String {
+    let mut bytes = root.as_os_str().as_encoded_bytes().to_vec();
+    bytes.extend_from_slice(b"|gev-control");
+    sha256_hex(&bytes)[..24].to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ask(
     turn: &Turn,
     selection: &Selection,
@@ -459,11 +656,22 @@ pub(crate) fn ask(
     log: bool,
     log_dir: Option<&str>,
     session: Option<SessionSel>,
+    detach: bool,
 ) -> Result<String, i32> {
-    ask_over_ipc(turn, selection, system_prompt, ai_path, log, log_dir, session)
-        .map_err(report_error)?
+    ask_over_ipc(
+        turn,
+        selection,
+        system_prompt,
+        ai_path,
+        log,
+        log_dir,
+        session,
+        detach,
+    )
+    .map_err(report_error)?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ask_over_ipc(
     turn: &Turn,
     selection: &Selection,
@@ -472,6 +680,7 @@ fn ask_over_ipc(
     log: bool,
     log_dir: Option<&str>,
     session: Option<SessionSel>,
+    detach: bool,
 ) -> io::Result<Result<String, i32>> {
     let mut stream = local::connect(&endpoint_key(&config_root(ai_path)?)).map_err(|error| {
         io::Error::new(
@@ -492,7 +701,7 @@ fn ask_over_ipc(
         eprintln!("gev: --log: {error} — asking without logging");
         LogSetting::Off
     });
-    let request = request_from_turn(turn, selection, system_prompt, logging, session);
+    let request = request_from_turn(turn, selection, system_prompt, logging, session, detach);
     write_frame(&mut stream, &request)?;
     stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
     let mut output = Output::default();
@@ -561,6 +770,7 @@ fn request_from_turn(
     system_prompt: &str,
     logging: LogSetting,
     session: Option<SessionSel>,
+    detach: bool,
 ) -> Request {
     Request {
         version: VERSION,
@@ -588,6 +798,7 @@ fn request_from_turn(
         }),
         logging,
         session,
+        detach,
     }
 }
 
@@ -638,6 +849,131 @@ fn close_session_over_ipc(id: &str) -> io::Result<()> {
     }
 }
 
+/// Connect to the daemon's control endpoint (PG5):
+/// no admission frame — the client sends its frame
+/// first.
+fn connect_control() -> io::Result<local::Stream> {
+    let ai_path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")
+        .ok_or_else(|| invalid("no AI configuration root"))?;
+    #[allow(unused_mut)] // Windows stores the timeouts on this handle wrapper.
+    let mut stream = local::connect(&control_endpoint_key(&config_root(&ai_path)?)).map_err(
+        |error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "could not connect ({error}). Start `gev --serve-ai` under the same config root"
+                ),
+            )
+        },
+    )?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    Ok(stream)
+}
+
+/// Attach to a detached execution (PG5) and consume
+/// its event stream — replayed from the start, then
+/// live — exactly as the dispatching consumer would:
+/// the answer is reconstructed from the replayed
+/// events, `Finished` decides the outcome, `Released`
+/// confirms the execution's release.
+pub(crate) fn attach(turn_id: &str) -> Result<String, i32> {
+    attach_over_ipc(turn_id).map_err(report_error)?
+}
+
+fn attach_over_ipc(turn_id: &str) -> io::Result<Result<String, i32>> {
+    let mut stream = connect_control()?;
+    write_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": VERSION,
+            "attach": { "turn_id": turn_id, "after_sequence": 0 },
+        }),
+    )?;
+    stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
+    // The first frame is either an error reply or the
+    // first buffered event.
+    let raw = read_frame_bytes(&mut stream)?;
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+        if let Some(reason) = value.get("error").and_then(serde_json::Value::as_str) {
+            return Err(invalid(reason));
+        }
+    }
+    let first: SessionEvent = serde_json::from_slice(&raw).map_err(io::Error::from)?;
+    let mut output = Output::default();
+    let session_id = first.session_id.clone();
+    let mut finished: Option<Result<String, i32>> = None;
+    let mut sequence = 0u64;
+    let mut frame = Some(first);
+    loop {
+        let current = match frame.take() {
+            Some(current) => current,
+            None => match read_frame::<SessionEvent>(&mut stream) {
+                Ok(current) => current,
+                Err(error) => {
+                    if let Some(outcome) = finished {
+                        return Ok(outcome);
+                    }
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("session ended before completion ({error})"),
+                    ));
+                }
+            },
+        };
+        sequence += 1;
+        if current.sequence != sequence
+            || current.session_id != session_id
+            || current.turn_id != turn_id
+        {
+            return Err(invalid("AI daemon session event identity changed"));
+        }
+        match current.event {
+            Event::Finished => {
+                finished = Some(output.finish());
+                output = Output::default();
+                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+            }
+            Event::Released => match finished {
+                Some(outcome) => return Ok(outcome),
+                None => return Err(invalid("AI daemon sent Released before Finished")),
+            },
+            event => output.apply(event),
+        }
+    }
+}
+
+/// Explicitly cancel a detached execution (PG5): the
+/// cancel-turn frame on the control endpoint. The
+/// daemon confirms the request was delivered to the
+/// execution; the release follows on the executing
+/// thread.
+pub(crate) fn cancel_turn(turn_id: &str) -> i32 {
+    match cancel_turn_over_ipc(turn_id) {
+        Ok(()) => {
+            eprintln!("gev: cancel requested for turn {turn_id}");
+            0
+        }
+        Err(error) => report_error(error),
+    }
+}
+
+fn cancel_turn_over_ipc(turn_id: &str) -> io::Result<()> {
+    let mut stream = connect_control()?;
+    write_frame(
+        &mut stream,
+        &serde_json::json!({ "version": VERSION, "cancel_turn": turn_id }),
+    )?;
+    let reply: serde_json::Value = read_frame(&mut stream)?;
+    if reply.get("cancel_requested").and_then(serde_json::Value::as_str) == Some(turn_id) {
+        return Ok(());
+    }
+    match reply.get("error").and_then(serde_json::Value::as_str) {
+        Some(reason) => Err(invalid(reason)),
+        None => Err(invalid("unexpected AI daemon reply to a turn cancel")),
+    }
+}
+
 pub(crate) fn serve() -> io::Result<()> {
     let path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")
         .ok_or_else(|| invalid("no AI configuration root"))?;
@@ -650,7 +986,30 @@ pub(crate) fn serve() -> io::Result<()> {
     // ends every retained session (each logger's drop
     // writes its `session_end`).
     let store = Arc::new(SessionStore::default());
+    // Detached executions (PG5) live in the registry,
+    // owned by their executing threads; the registry
+    // drops with this frame too.
+    let registry = Arc::new(ExecRegistry::default());
     let ttl = session_ttl();
+    // The control endpoint (PG5) serves attach and
+    // cancel-turn frames; it is never Busy-gated, so
+    // those operations work while an execution holds
+    // the slot.
+    let mut control = local::Listener::bind(&control_endpoint_key(&root))?;
+    {
+        let registry = Arc::clone(&registry);
+        std::thread::spawn(move || loop {
+            match control.accept() {
+                Ok(mut stream) => {
+                    let registry = Arc::clone(&registry);
+                    std::thread::spawn(move || {
+                        let _ = serve_control(&mut stream, &registry, ttl);
+                    });
+                }
+                Err(_) => continue,
+            }
+        });
+    }
     println!("gev: AI daemon ready");
     io::stdout().flush()?;
     loop {
@@ -663,8 +1022,9 @@ pub(crate) fn serve() -> io::Result<()> {
         let permit = Permit(Arc::clone(&busy));
         let root = Arc::clone(&root);
         let store = Arc::clone(&store);
+        let registry = Arc::clone(&registry);
         std::thread::spawn(move || {
-            let _ = serve_client(stream, &root, permit, &store, ttl);
+            let _ = serve_client(stream, &root, permit, &store, &registry, ttl);
         });
     }
 }
@@ -876,11 +1236,349 @@ fn close_retained(
     result
 }
 
+/// How a consumer pump ended: the consumer received
+/// the full stream through `Released` and collected
+/// the record, or its connection ended (detachment —
+/// the execution continues without it).
+#[derive(PartialEq, Eq)]
+enum PumpEnd {
+    Collected,
+    Detached,
+}
+
+/// Pump an execution's buffered events to one
+/// consumer, then follow live appends until the
+/// execution completes or the consumer's connection
+/// ends. The consumer slot must already be claimed in
+/// the execution's state. A watcher on the connection
+/// notices its end (EOF, error, or a stray byte) and
+/// wakes the pump, which detaches — for a detached
+/// execution a consumer leaving is never a
+/// cancellation.
+fn pump(
+    stream: &mut local::Stream,
+    exec: &Arc<Execution>,
+    mut cursor: usize,
+) -> PumpEnd {
+    let done = Arc::new(AtomicBool::new(false));
+    if let Ok(mut controls) = stream.try_clone() {
+        let exec = Arc::clone(exec);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let _ = controls.set_read_timeout(Some(Duration::from_millis(100)));
+            let mut byte = [0];
+            while !done.load(Ordering::Acquire) {
+                match controls.read(&mut byte) {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                        ) => {}
+                    _ => {
+                        exec.note_consumer_gone();
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    enum Next {
+        Frame(Vec<u8>),
+        Detached,
+        Collected,
+    }
+    let end = loop {
+        let next = {
+            let mut state = exec.state.lock().unwrap();
+            loop {
+                if state.consumer_gone {
+                    state.consumer = false;
+                    state.consumer_gone = false;
+                    break Next::Detached;
+                }
+                if cursor < state.frames.len() {
+                    break Next::Frame(state.frames[cursor].clone());
+                }
+                if state.completed {
+                    state.consumer = false;
+                    state.collected = true;
+                    break Next::Collected;
+                }
+                state = exec.changed.wait(state).unwrap();
+            }
+        };
+        match next {
+            Next::Frame(payload) => {
+                if write_frame_bytes(stream, &payload).is_err() {
+                    exec.state.lock().unwrap().consumer = false;
+                    break PumpEnd::Detached;
+                }
+                cursor += 1;
+            }
+            Next::Detached => break PumpEnd::Detached,
+            Next::Collected => break PumpEnd::Collected,
+        }
+    };
+    done.store(true, Ordering::Release);
+    end
+}
+
+/// Serve one control-endpoint connection (PG5): an
+/// attach or cancel-turn frame, answered without an
+/// admission frame and never Busy-gated.
+fn serve_control(
+    stream: &mut local::Stream,
+    registry: &ExecRegistry,
+    ttl: Duration,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    sweep_executions(registry, ttl);
+    let raw = read_frame_bytes(stream)?;
+    let value: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|error| invalid(&format!("invalid AI daemon control request ({error})")))?;
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(VERSION)) {
+        return write_frame(
+            stream,
+            &serde_json::json!({ "error": "incompatible AI daemon protocol version" }),
+        );
+    }
+    if let Some(attach) = value.get("attach") {
+        return attach_consumer(stream, registry, ttl, attach);
+    }
+    if let Some(id) = value.get("cancel_turn") {
+        return cancel_execution(stream, registry, id);
+    }
+    write_frame(
+        stream,
+        &serde_json::json!({ "error": "invalid AI daemon control request" }),
+    )
+}
+
+/// Attach a control connection as the consumer of a
+/// detached execution (PG5): replay the buffered
+/// events after the named sequence, then follow live
+/// until completion (collecting the record) or until
+/// this consumer detaches.
+fn attach_consumer(
+    stream: &mut local::Stream,
+    registry: &ExecRegistry,
+    ttl: Duration,
+    attach: &serde_json::Value,
+) -> io::Result<()> {
+    let Some(turn_id) = attach.get("turn_id").and_then(serde_json::Value::as_str) else {
+        return write_frame(
+            stream,
+            &serde_json::json!({ "error": "invalid AI daemon attach request" }),
+        );
+    };
+    let after = attach
+        .get("after_sequence")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let exec = registry.lock().unwrap().get(turn_id).cloned();
+    let Some(exec) = exec.filter(|exec| !exec.expired(ttl)) else {
+        if exec_is_present(registry, turn_id) {
+            registry.lock().unwrap().remove(turn_id);
+        }
+        return write_frame(
+            stream,
+            &serde_json::json!({
+                "error": format!(
+                    "no detached execution '{turn_id}' (unknown, collected, or expired)"
+                )
+            }),
+        );
+    };
+    let cursor = {
+        let mut state = exec.state.lock().unwrap();
+        if state.collected {
+            drop(state);
+            return write_frame(
+                stream,
+                &serde_json::json!({
+                    "error": format!(
+                        "no detached execution '{turn_id}' (unknown, collected, or expired)"
+                    )
+                }),
+            );
+        }
+        if state.consumer {
+            drop(state);
+            return write_frame(
+                stream,
+                &serde_json::json!({
+                    "error": format!(
+                        "execution '{turn_id}' already has an attached consumer"
+                    )
+                }),
+            );
+        }
+        state.consumer = true;
+        state.consumer_gone = false;
+        after.min(state.frames.len())
+    };
+    if pump(stream, &exec, cursor) == PumpEnd::Collected {
+        registry.lock().unwrap().remove(turn_id);
+    }
+    Ok(())
+}
+
+fn exec_is_present(registry: &ExecRegistry, turn_id: &str) -> bool {
+    registry.lock().unwrap().contains_key(turn_id)
+}
+
+/// Answer a cancel-turn frame (PG5): set the named
+/// execution's cancel flag — the only cancellation a
+/// detached execution has — and confirm the request
+/// was delivered. The release itself follows PG3's
+/// sequence on the executing thread.
+fn cancel_execution(
+    stream: &mut local::Stream,
+    registry: &ExecRegistry,
+    id_value: &serde_json::Value,
+) -> io::Result<()> {
+    let Some(id) = id_value.as_str() else {
+        return write_frame(
+            stream,
+            &serde_json::json!({ "error": "invalid AI daemon cancel request" }),
+        );
+    };
+    let exec = registry.lock().unwrap().get(id).cloned();
+    let reply = match exec {
+        None => serde_json::json!({
+            "error": format!("no detached execution '{id}' (unknown, collected, or expired)")
+        }),
+        Some(exec) if exec.state.lock().unwrap().completed => serde_json::json!({
+            "error": format!("execution '{id}' has already completed")
+        }),
+        Some(exec) => {
+            exec.cancel.store(true, Ordering::Release);
+            serde_json::json!({ "cancel_requested": id })
+        }
+    };
+    write_frame(stream, &reply)
+}
+
+/// Dispatch a detachment-selected turn (PG5): register
+/// its execution, spawn the executing thread that owns
+/// the driver, the permit, and the PG3 release
+/// sequence, and serve this connection as the first
+/// consumer. Returns when the consumer detaches or
+/// the execution completes; the execution continues
+/// regardless.
+#[allow(clippy::too_many_arguments)]
+fn serve_detached(
+    mut stream: local::Stream,
+    events: EventSequence,
+    driver: Driver,
+    request: Request,
+    initial_message: String,
+    target: TargetInfo,
+    provider_name: String,
+    model: String,
+    mode: Mode,
+    store: Arc<SessionStore>,
+    registry: &ExecRegistry,
+    permit: Permit,
+) -> io::Result<()> {
+    let turn_id = events.turn_id.clone();
+    let session_id = events.session_id.clone();
+    let exec = Arc::new(Execution::new());
+    registry
+        .lock()
+        .unwrap()
+        .insert(turn_id.clone(), Arc::clone(&exec));
+    {
+        let exec = Arc::clone(&exec);
+        let thread_turn_id = turn_id.clone();
+        std::thread::spawn(move || {
+            let mut events = events;
+            let mut driver = driver;
+            let append = |events: &mut EventSequence, exec: &Execution, event: Event| {
+                if let Ok(payload) = events.build(event) {
+                    exec.append(payload);
+                }
+            };
+            append(
+                &mut events,
+                &exec,
+                Event::Diagnostic(format!("gev: turn {thread_turn_id}")),
+            );
+            append(
+                &mut events,
+                &exec,
+                Event::Diagnostic(format!("gev: asking {provider_name} ({model})…")),
+            );
+            if mode == Mode::Create {
+                append(
+                    &mut events,
+                    &exec,
+                    Event::Diagnostic(format!("gev: session {session_id}")),
+                );
+            }
+            let mut timed_out = false;
+            driver.drive(
+                &request.question,
+                initial_message,
+                &target,
+                &request.document,
+                &request.logging,
+                || exec.cancel.load(Ordering::Acquire),
+                |event| {
+                    timed_out |= matches!(&event, Event::TimedOut);
+                    if let Ok(payload) = events.build(event) {
+                        exec.append(payload);
+                    }
+                    true
+                },
+            );
+            if timed_out {
+                driver.cancel();
+            }
+            // The PG3 release sequence, owned by the
+            // execution: `Finished` appended before the
+            // worker wait, then the worker terminated,
+            // the session handed back or dropped, the
+            // permit dropped, and only then `Released`
+            // appended and the record marked complete —
+            // whether or not a consumer is attached.
+            append(&mut events, &exec, Event::Finished);
+            driver.wait_for_worker();
+            match mode {
+                Mode::OneShot => drop(driver),
+                Mode::Create if driver.committed_turns() == 0 => drop(driver),
+                _ => {
+                    let session = driver.into_session();
+                    let key = session.id().to_string();
+                    store.lock().unwrap().insert(
+                        key,
+                        RetainedSession {
+                            session,
+                            last_used: Instant::now(),
+                        },
+                    );
+                }
+            }
+            drop(permit);
+            append(&mut events, &exec, Event::Released);
+            exec.complete();
+        });
+    }
+    if pump(&mut stream, &exec, 0) == PumpEnd::Collected {
+        registry.lock().unwrap().remove(&turn_id);
+    }
+    Ok(())
+}
+
 fn serve_client(
     mut stream: local::Stream,
     root: &Path,
     permit: Permit,
-    store: &SessionStore,
+    store: &Arc<SessionStore>,
+    registry: &Arc<ExecRegistry>,
     ttl: Duration,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -927,6 +1625,21 @@ fn serve_client(
             );
         }
     };
+    // Detached executions (PG5) are capacity-bounded
+    // like retained sessions; the check precedes
+    // session setup, so a refusal here has taken
+    // nothing and commits nothing.
+    if request.detach {
+        sweep_executions(registry, ttl);
+        if registry.lock().unwrap().len() >= MAX_EXECUTIONS {
+            return refuse_before_dispatch(
+                &mut stream,
+                &mut events,
+                permit,
+                "too many detached executions; collect or cancel some first".into(),
+            );
+        }
+    }
     // Session setup (PG4): pick the mode, and for a
     // resume take the retained session out of the
     // store. From here the connection's events carry
@@ -1031,6 +1744,59 @@ fn serve_client(
     let mut controls = stream.try_clone()?;
     controls.set_read_timeout(Some(Duration::from_millis(100)))?;
 
+    let resolved = cfg.clone();
+    // A resumed turn runs the retained session
+    // itself — its identity, history, turn sequence
+    // and logger continue — under this connection's
+    // freshly resolved configuration. A one-shot or
+    // created turn mints a fresh session adopting
+    // the connection's identity, as before (PG3).
+    let mut taken_last_used = None;
+    let mut driver = match taken {
+        Some(retained) => {
+            taken_last_used = Some(retained.last_used);
+            Driver::from_session(retained.session, cfg, None, &request.system_prompt)
+        }
+        None => Driver::new_with_id(
+            cfg,
+            None,
+            &request.system_prompt,
+            events.session_id.clone(),
+        ),
+    };
+    // The executing session adopted the connection's
+    // identity; its turn identity is the one the
+    // pre-driver events already carried.
+    events.turn_id = driver.turn_id();
+    // Dispatch-time freshness (E2 placement): the recheck runs
+    // here — after assembly, control-thread setup, and driver
+    // construction, immediately before drive — and the asking
+    // diagnostic is reported only after it succeeds, so a
+    // refusal carries no `asking …` line and the names are the
+    // verified resolution's own.
+    let recheck = recheck_fresh(root, &request, &resolved);
+    if request.detach && recheck.is_ok() {
+        // PG5: dispatch to a daemon-owned execution and
+        // serve this connection as its first consumer.
+        // A freshness refusal (the `recheck` error)
+        // dispatches nothing and falls through to the
+        // ordinary refusal path below.
+        return serve_detached(
+            stream,
+            events,
+            driver,
+            request,
+            initial_message,
+            target,
+            resolved.provider_name.clone(),
+            resolved.model.clone(),
+            mode,
+            Arc::clone(store),
+            registry,
+            permit,
+        );
+    }
+
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut byte = [0];
@@ -1051,41 +1817,11 @@ fn serve_client(
                 }
             }
         });
-        let resolved = cfg.clone();
-        // A resumed turn runs the retained session
-        // itself — its identity, history, turn sequence
-        // and logger continue — under this connection's
-        // freshly resolved configuration. A one-shot or
-        // created turn mints a fresh session adopting
-        // the connection's identity, as before (PG3).
-        let mut taken_last_used = None;
-        let mut driver = match taken {
-            Some(retained) => {
-                taken_last_used = Some(retained.last_used);
-                Driver::from_session(retained.session, cfg, None, &request.system_prompt)
-            }
-            None => Driver::new_with_id(
-                cfg,
-                None,
-                &request.system_prompt,
-                events.session_id.clone(),
-            ),
-        };
-        // The executing session adopted the connection's
-        // identity; its turn identity is the one the
-        // pre-driver events already carried.
-        events.turn_id = driver.turn_id();
         let mut send_error = None;
         let mut timed_out = false;
         let mut refused = false;
         let mut drove = false;
-        // Dispatch-time freshness (E2 placement): the recheck runs
-        // here — after assembly, control-thread setup, and driver
-        // construction, immediately before drive — and the asking
-        // diagnostic is reported only after it succeeds, so a
-        // refusal carries no `asking …` line and the names are the
-        // verified resolution's own.
-        match recheck_fresh(root, &request, &resolved) {
+        match recheck {
             Ok(()) => {
                 let mut written = events.write(
                     &mut stream,
@@ -1237,7 +1973,7 @@ mod tests {
         use gev_ai::client::ContextPolicy;
         let doc = crate::SnapshotDoc::from_piped("fn alpha() {\n    alpha_body_marker\n}\n");
         let turn = Turn::with_doc("explain alpha", doc);
-        let request = request_from_turn(&turn, &Selection::NONE, "host prompt", LogSetting::Off, None);
+        let request = request_from_turn(&turn, &Selection::NONE, "host prompt", LogSetting::Off, None, false);
         for policy in [
             ContextPolicy::View,
             ContextPolicy::Folded,
@@ -1252,7 +1988,7 @@ mod tests {
             );
         }
         let bare = Turn::bare("ordinary question");
-        let request = request_from_turn(&bare, &Selection::NONE, "host prompt", LogSetting::Off, None);
+        let request = request_from_turn(&bare, &Selection::NONE, "host prompt", LogSetting::Off, None, false);
         let cfg = AiConfig::default();
         assert_eq!(assemble_first_message(&request, &cfg), "ordinary question");
     }
@@ -1278,7 +2014,7 @@ mod tests {
         assert!(serde_json::from_value::<Request>(v1).is_err());
         // An unknown field on an otherwise current shape is denied too.
         let mut v2 = serde_json::to_value(
-            request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None),
+            request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None, false),
         )
         .unwrap();
         v2.as_object_mut().unwrap().insert("surprise".into(), 1.into());
@@ -1293,6 +2029,7 @@ mod tests {
             "HOST PROMPT PIN",
             LogSetting::Off,
             None,
+            false,
         );
         assert_eq!(request.system_prompt, "HOST PROMPT PIN");
         assert_eq!(request.version, VERSION);
@@ -1325,6 +2062,7 @@ mod tests {
             "",
             LogSetting::Off,
             None,
+            false,
         );
         let resolved = resolve(&root, &request).expect("initial resolution");
         assert!(recheck_fresh(&root, &request, &resolved).is_ok());
@@ -1351,15 +2089,29 @@ mod tests {
         // PG4: the request's session field is absent for
         // the stateless default, and otherwise exactly
         // the create or resume shape.
-        let bare = request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None);
+        let bare = request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None, false);
         let value = serde_json::to_value(&bare).unwrap();
         assert_eq!(value["session"], serde_json::Value::Null);
+        assert_eq!(value["detach"], serde_json::json!(false));
+        let detached = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            true,
+        );
+        let value = serde_json::to_value(&detached).unwrap();
+        assert_eq!(value["detach"], serde_json::json!(true));
+        let parsed: Request = serde_json::from_value(value).unwrap();
+        assert!(parsed.detach);
         let create = request_from_turn(
             &Turn::bare("q"),
             &Selection::NONE,
             "",
             LogSetting::Off,
             Some(SessionSel::create()),
+            false,
         );
         let value = serde_json::to_value(&create).unwrap();
         assert_eq!(value["session"], serde_json::json!({"create": true, "id": null}));
@@ -1371,6 +2123,7 @@ mod tests {
             "",
             LogSetting::Off,
             Some(SessionSel::resume("sess-x".into())),
+            false,
         );
         let value = serde_json::to_value(&resume).unwrap();
         assert_eq!(
@@ -1381,6 +2134,28 @@ mod tests {
         let mut bad = serde_json::to_value(&bare).unwrap();
         bad["session"] = serde_json::json!({"create": true, "id": null, "extra": 1});
         assert!(serde_json::from_value::<Request>(bad).is_err());
+    }
+
+    #[test]
+    fn execution_record_completes_and_expires_only_after_completion() {
+        // PG5 D5: a running execution never expires; a
+        // completed record expires under the TTL from
+        // completion, and the registry sweep drops only
+        // expired records.
+        let registry = ExecRegistry::default();
+        let exec = Arc::new(Execution::new());
+        exec.append(b"frame-1".to_vec());
+        assert!(!exec.expired(Duration::ZERO));
+        registry
+            .lock()
+            .unwrap()
+            .insert("s/1".to_string(), Arc::clone(&exec));
+        sweep_executions(&registry, Duration::ZERO);
+        assert_eq!(registry.lock().unwrap().len(), 1, "running records stay");
+        exec.complete();
+        assert!(exec.expired(Duration::ZERO));
+        sweep_executions(&registry, Duration::ZERO);
+        assert_eq!(registry.lock().unwrap().len(), 0, "expired records go");
     }
 
     #[test]

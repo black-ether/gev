@@ -89,7 +89,7 @@ cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
                                   session events over native IPC
                                   (daemon/windows.rs named pipes,
                                   daemon/unix.rs Unix domain sockets),
-                                  protocol v5 lifecycle Finished ->
+                                  protocol v6 lifecycle Finished ->
                                   Released -> EOF (completion, execution
                                   release, closure distinct);
                                   one keyless invocation at a time,
@@ -97,7 +97,15 @@ cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
                                   daemon-retained session when the ask
                                   explicitly selects one (`--session
                                   new|<id>`, `gev --close-session <id>`;
-                                  idle-TTL expiry, in-memory only).
+                                  idle-TTL expiry, in-memory only) —
+                                  or a daemon-owned detached execution
+                                  when the ask selects `--detach`: the
+                                  turn survives its consumers, is
+                                  reattached or cancelled by turn id
+                                  (`gev --attach`, `gev --cancel-turn`)
+                                  over a second, never-Busy control
+                                  endpoint, and replays its buffered
+                                  events from any sequence position.
                                   Network configuration is the daemon's
                                   own: proxy changes in a frontend shell
                                   do not affect a running daemon
