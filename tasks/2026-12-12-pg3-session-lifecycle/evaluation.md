@@ -282,3 +282,205 @@ regression shapes. No mechanism change required. G7
 implementation and PG4 remain unauthorized until Jo accepts
 the amended plan. Full evidence: evaluator's report
 (2026-12-13-muse-evaluation-pg3-g6-cancellation/EVALUATION.md).
+
+## Evaluation E3 — G7 corrective implementation
+
+Verdict: **accept**. E1's B1/B2 and E2's B1/B2/B3 are all
+addressed and independently verified at the implementation
+revision. No blocking findings. Reservations and limitations
+are recorded below; none meets the bar of a contract
+violation against the amended G7 criteria (R3). Human
+acceptance remains Jojo's gate; PG4 was not begun.
+
+Evaluated revisions: implementation `d5f20c4`, documentation
+head `5c1e4b5` (docs-only CI record on top; code identical).
+CI run 49067829900 verified directly: **12/12 jobs success
+at exact head `d5f20c4`** (the earlier run 49066377132 at
+`2852371` was 11/12, failing only the Windows transport-error
+wording that `d5f20c4` fixes). Local suites re-run by the
+evaluator (Linux, per-suite TMPDIR on disk): gev-ai **326**
+(297 lib + 29 integration), gev-cli **150 pass + 2 ignored**
+(bin) and **91** integration (cli_pipes 32), gev-editor
+**627** (602 lib + 25 integration) — every figure matches
+the G7 close-out exactly. Two evaluator-environment artifacts
+were chased down and are not code failures: the gevcard
+`…_as_nobody` test fails only when TMPDIR is not traversable
+by the `nobody` child (passes with a correct TMPDIR), and
+the two `component_update` tests fail with ENOSPC only when
+TMPDIR is the 512 MiB tmpfs (they stage the ~140 MiB debug
+image repeatedly; both pass with a disk TMPDIR, 3/3 in
+299 s).
+
+### Verified
+
+- **Genuine local transport termination (E1 B1).** The
+  detached pump is gone (no `pump_request`/`PumpEvent`
+  anywhere). The reqwest future is dropped inside the
+  cancel race (10 ms poll, inside the ≤25 ms bound) in the
+  send/stream loop; response and client are dropped on
+  cancel, `[DONE]`, error and completion. In-repo pins pass
+  and were re-run by the evaluator: preset cancel sends
+  zero provider requests; cancel before headers and during
+  silent/partial streaming closes the provider-side socket;
+  `[DONE]`-held-open closes; repeat-8 cancellations return
+  threads/fds/sockets to baseline (ai_client 12/12 across
+  10 consecutive evaluator runs). **Black-box, production
+  binary:** daemon client killed mid-silence against a
+  controlled stub — the provider-side socket closed
+  **13 ms after the kill**, a second ask was admitted and
+  completed immediately, and the cancelled session's log
+  ends `session_end` last and exactly once with
+  `request_end` carrying `outcome: cancelled`,
+  **`status: 200`** and a real TTFT — the Session::cancel
+  claim now records real partial facts (unit-pinned by
+  `cancel_after_headers_claims_real_status_and_usage`).
+- **Released protocol v4 (E1 B2, E2 B3).** Line-traced in
+  `cli/src/daemon.rs`: for admitted request connections the
+  order is terminal events → Finished → Released → EOF;
+  Finished is attempted before `wait_for_worker` on the
+  normal, interrupted, timed-out and refusal paths (one
+  shared post-drive block); Released is attempted only
+  after worker termination, driver drop (log finalized) and
+  permit drop, and only if Finished was delivered; cleanup
+  is unconditional and Released delivery is best-effort.
+  Busy and pre-request disconnect/timeout carry no envelope.
+  The v4 client decides the outcome at Finished, waits a
+  bounded 5 s for Released/EOF, treats EOF/timeout without
+  Released as release-unobserved without discarding the
+  outcome, and treats EOF-before-Finished or
+  Released-before-Finished as protocol failure. Stale
+  v3/v4 combinations refuse cleanly both ways with zero
+  provider requests (both directions pinned). The daemon
+  module doc states the lifecycle normatively. The in-band
+  cancel order test passed 5/5 evaluator runs; the identity
+  test asserts `session_end` is already logged when
+  Released is observed. No Busy-to-Ready inference remains
+  as a release signal anywhere.
+- **Identity and PG1/PG2 carried forward.** The verified
+  PG3 identity work is untouched in substance (G7 diff
+  touches it only via the cancel-claim facts). **The
+  external fixture harness was re-run by the evaluator**
+  against the PG1-era baselines (`pg1-before-*.json`,
+  samples 1, real `d5f20c4` binary): provider request
+  fingerprints and log event-kind sequences **identical in
+  embedded, cold-daemon and warm-daemon modes** — the same
+  equivalence E1 established for PG3, now established for
+  G7. (Correction to the G7 close-out: the harness script
+  is in this repo at `scripts/measure-cli-daemon.py`; only
+  the baseline outputs are external. Its "not re-run"
+  status is now closed.) Daemon sole authority, dispatch
+  freshness recheck, proxy ownership and create-first
+  logger bootstrap are unchanged.
+- **Contracts (E2 B2).** Timeouts preserved (connect 10 s,
+  total 600 s across redirect hops, no receive/inactivity
+  timeout; `daemon_slow_stream_completes` passes). Discovery
+  and update transport remain on ureq, byte-unchanged.
+  Request body bytes and headers preserved, User-Agent
+  pinned to the ureq value in code. Stored-auth redirects
+  never followed; other auth capped at 10 hops with
+  Authorization withheld on every hop and no Referer.
+  Proxy fixtures (daemon proxy env, NO_PROXY bypass) pass;
+  error mapping names the cause without URL or credential
+  (the `d5f20c4` wording fix is exactly the CI-verified
+  delta). G4 comment overclaims are corrected.
+- **Corrected racy test (E2 B3).** The lifecycle-aware
+  replacement passed **20/20** evaluator runs (pre-fix
+  reproduction was 7/40 failures).
+- **Dependency footprint (R3-accepted trade-off).**
+  Manifests match the plan exactly: reqwest =0.12.28,
+  default-features off, features rustls-tls-webpki-roots /
+  stream / gzip / system-proxy (no socks, native-tls or
+  http2); tokio =1.54.1 (rt, net, time, macros); http1_only;
+  per-request client, pooling disabled. Lock totals match
+  the close-out to the package (ai 212→262, cli 235→284,
+  tui 396→441). Evaluator's `cargo tree` (normal edges)
+  confirms the lock's `quinn`/wasm entries are **not** in
+  the compiled graph, and no openssl/native-tls/h2 crate
+  appears in any lock.
+
+### The 307/308 change — verified, with a recorded reservation
+
+The disclosed deviation is real and was verified
+black-box by the evaluator: a 307 from origin A produced a
+cross-origin POST to B with a **byte-identical body**
+(same SHA-256), **no Authorization header and no Referer**,
+and the ask completed on B's answer (308 shares the same
+code branch). Security reading: the credential never
+crosses origins and stored-auth — the default,
+credential-bearing path — never follows a redirect at all,
+so credential-origin protection is intact. What does cross
+is the **request body (prompt content, including any file
+content the turn carries)** to an origin the configured
+provider chooses by redirect — a new prompt-disclosure
+surface that ureq's refusal to follow 307/308 did not have.
+The provider already holds the prompt, so the marginal
+exposure is delegation to a third party the user did not
+configure; for https providers TLS prevents third-party
+injection of the redirect itself. Non-blocking and
+disclosed, but it is currently **unpinned by any test**
+(the stub helper emits only 302). Recommendation: a
+307/308 fixture pin (body resent, credential withheld) as a
+follow-up group, and a deliberate decision if prompt-body
+forwarding should ever be restricted to same-origin.
+
+### Staging cap 128 → 256 MiB — justified, with a reservation
+
+Evaluator measurement: the debug `gev` binary at this
+revision is **139.7 MiB** — the debug/test images genuinely
+exceed 128 MiB (the update tests stage `current_exe()`,
+which must be a real native executable), while release
+images are far below either cap (gev ≈ 9.5 MiB,
+gev-editor ≈ 49.4 MiB stripped). The aggregate download
+bound (MAX_ARCHIVE_BYTES 256 MiB) and expansion bound
+(MAX_EXPANDED 512 MiB) are unchanged, and archives are
+checksum-verified before parsing, so the raise does not
+widen what a downloaded archive can do in total. Reservation:
+one shared constant (`MAX_EXECUTABLE`) serves the
+downloaded-archive member check, sealing and staging, so a
+production archive-member limit was doubled to accommodate
+a test artifact; splitting the archive-member cap from the
+seal/stage cap, or recording why a single constant is
+preferred, is follow-up hygiene — not a blocker.
+
+### Remaining limitations (explicit)
+
+- **DNS-phase cancellation is not guaranteed.** If
+  cancellation lands while DNS resolution is in flight, the
+  resolver thread may linger after the worker returns; the
+  "worker return ⇒ transport terminated" claim does not
+  cover the DNS phase. Disclosed in the task record;
+  consistent with E2's prototype evidence (termination
+  verified at connect establishment and later phases).
+  Connection-establishment cancellation likewise has no
+  in-repo G7 test pin — it is covered structurally (the
+  connect is inside the raced future) and by E2's
+  measurements, not by a fixture.
+- Windows/macOS async-transport and Released behavior is
+  verified by CI at the exact revision (12/12), not by
+  evaluator hands-on; the Windows lock-message mapping is
+  code-verified only from Linux.
+- Code-verified but unpinned branches: Released ordering
+  on the TimedOut path specifically, Released write-failure
+  best-effort behavior, and the client's release-unobserved
+  branch. A non-JSON (garbage-bytes) request frame receives
+  no refusal envelope — bare EOF, which the v4 client
+  correctly reports as a protocol failure; the S4 wording
+  ("invalid request … same order") covers parseable frames
+  only in practice.
+- Real-provider endpoints, public-root TLS, SOCKS and
+  proxy-auth remain unexercised (fixtures only), as
+  disclosed. The editor exit path remains verified through
+  the model-drop test seam, not the real binary.
+- Minor: `ai/src/lib.rs` still describes the client surface
+  as "std + serde + serde_json + toml + ureq" without
+  mentioning reqwest/tokio.
+
+### Disposition
+
+G7 satisfies the amended acceptance criteria. The
+reservations above (307/308 pin, staging-cap split,
+unpinned-branch pins) are follow-up hygiene for Jojo to
+schedule or waive; they do not reopen B1/B2/B3. PG3's
+identity, lifecycle and cancellation model is now sound to
+build on — PG4 remains subject to Jojo's acceptance of
+this task, not to any further evaluation round.

@@ -4,7 +4,7 @@ status: awaiting-evaluation
 base: ad768dc
 revision: 3
 requests: [R1, R2, R3]
-evaluation: pending
+evaluation: accept
 related: [shared-harness-runtime, pg1-harness-consolidation, pg2-daemon-authority]
 ---
 
