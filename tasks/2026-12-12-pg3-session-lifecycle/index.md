@@ -1,10 +1,10 @@
 ---
 id: pg3-session-lifecycle
-status: active
+status: awaiting-evaluation
 base: ad768dc
 revision: 3
 requests: [R1, R2, R3]
-evaluation: not-yet
+evaluation: pending
 related: [shared-harness-runtime, pg1-harness-consolidation, pg2-daemon-authority]
 ---
 
@@ -70,7 +70,7 @@ gevh integration, editor driver migration, PG4+ work.
   - [x] S2: Prototype and measure the candidate mechanisms — transport-level cancellation on the pinned ureq stack, an asynchronous transport with explicit cancellation, isolated request execution, bounded abandonment as fallback — across the five cancellation phases, measuring socket closure, worker termination, threads, descriptors, memory, latency, and repeated-cancellation behavior.
   - [x] S3: Design the explicit execution-release protocol event (session + turn identity; completion / release / closure distinct and ordered; no admission inference).
   - [x] S4: Present the investigation, measured evidence, recommended mechanism, and the corrective plan (G7, unimplemented) for Jojo's review; stop.
-- [ ] G7 (E1,E2,R3): Corrective implementation — reqwest/rustls async transport for model execution, Released protocol v4, racy-test fix; stop at awaiting-evaluation, no PG4
+- [x] G7 (E1,E2,R3): Corrective implementation — reqwest/rustls async transport for model execution, Released protocol v4, racy-test fix; stop at awaiting-evaluation, no PG4 | tests: gev-ai 326 pass, gev-cli 150 pass + 2 ignored (bin) and 91 integration pass (cli_pipes 32), gev-editor 627 pass (602 lib + 25 integration), racy-test replacement 20/20 repeat (local); CI submitted, see close-out
   - [x] S1: Record Jo's R3 decision and correct the G6 record per E2 B1 (custom-connector evidence, rejection rationale, process isolation retained as fallback); amend this plan with every E2 B2/B3 pin before implementation.
   - [x] S2: Replace model-request execution transport only (discovery and update stay on ureq unchanged): reqwest =0.12.28 (default-features=false; rustls-tls-webpki-roots, stream, gzip, system-proxy; no socks, no native-tls, no http2) + tokio =1.54.1 (rt, net, time, macros) current-thread runtime on the existing worker thread; http1_only; client constructed per request with pool_max_idle_per_host(0) so no idle socket outlives a request; connect timeout 10 s and total timeout 600 s preserved; no receive/inactivity timeout (slow streams complete); pre-dispatch and pre-send cancel checks; cancel raced inside the send/stream loop so status, TTFT, partial content/reasoning and usage facts survive cancellation, including the Session::cancel log claim; response and client dropped on cancel, [DONE], error and completion so worker return implies local transport termination in every phase (preset, connect establishment, before headers, silent, partial, [DONE]-held); remove the detached pump.
   - [x] S3: Preserve contracts: same request body bytes and headers (including the existing User-Agent value); stored-auth redirects not followed, other auth limited to 10 with Authorization withheld on every redirect and no added Referer; proxy env handling via system-proxy with NO_PROXY bypass, plain-http absolute-form delta recorded; rustls with webpki roots; transport errors mapped through the source chain to specific user-facing text without the request URL or credential; non-2xx and provider-error handling unchanged; SSE line and error-body accumulation remain unbounded as before (explicitly accepted pre-existing shape, backpressure restored by incremental chunk consumption); cancel wakeup is a bounded poll race (<=25 ms) on the existing AtomicBool, host signatures unchanged.
@@ -78,7 +78,7 @@ gevh integration, editor driver migration, PG4+ work.
   - [x] S5: Protocol text and client consumption: daemon module doc states the lifecycle, ordering, scoped invariant and edge paths normatively; the v4 client consumes Finished as consumer completion, then waits bounded (5 s) for Released/EOF before returning the already-decided outcome, treats EOF/timeout without Released after Finished as release-unobserved rather than hanging or discarding the outcome, and treats EOF before Finished or Released before Finished as protocol failure; stale v3/v4 combinations refuse cleanly both ways with zero provider requests.
   - [x] S6: Regression pins: repeated-cancellation accumulation returns threads/fds/sockets to baseline; preset cancel sends zero provider requests; cancel before headers and during silent/partial streaming terminates the transport provider-side; [DONE]-held-open closes; slow-stream completion; proxy fixtures; cancel-after-headers log claim carries real status and partial facts; in-band-cancel raw-socket order test (Cancelled, Finished, Released, EOF, session_end already logged at Released, immediate follow-up admission); killed-client admission polling against a bound-based deadline with no sub-bound latency asserts, replacing the racy single-shot assert in daemon_refuses_concurrent_asks_and_cancels_on_client_exit.
   - [x] S7: Align the second-daemon lock message to name the AI daemon instead of the generic file-update text, on the Unix bind path, with the Windows first-instance failure mapped to the same message.
-  - [ ] S8: Correct the G4 comment overclaims (600 s total cap stated accurately; release bound restated against transport termination); measure actual production stripped binary sizes per host and dependency counts (gev-ai closure, lock total) against the pre-G7 baseline and E2's projection and record them; full local verification per-suite TMPDIR discipline, fixture harness, push, submit remote CI, close out at awaiting-evaluation.
+  - [x] S8: Correct the G4 comment overclaims (600 s total cap stated accurately; release bound restated against transport termination); measure actual production stripped binary sizes per host and dependency counts (gev-ai closure, lock total) against the pre-G7 baseline and E2's projection and record them; full local verification per-suite TMPDIR discipline, fixture harness, push, submit remote CI, close out at awaiting-evaluation.
 ## Notes
 
 - G1 investigation (2026-12-12, detail in notes.md): the pinned
@@ -236,15 +236,114 @@ gevh integration, editor driver migration, PG4+ work.
     still terminates longer generations) are listed for
     correction in G7.
 
+- G7 close-out (2026-12-13, per E1/E2/R3; implementation
+  `c88039d` + `2852371` on top of plan r3 `e4da292`):
+  - **Transport (B1/B2).** Model request execution only now
+    runs reqwest =0.12.28 (default-features=false;
+    rustls-tls-webpki-roots, stream, gzip, system-proxy;
+    no socks/native-tls/http2) on a current-thread tokio
+    =1.54.1 (rt, net, time, macros) runtime on the existing
+    worker thread; http1_only; client per request,
+    pool_max_idle_per_host(0); connect 10 s, total 600 s
+    across redirect hops, no receive/inactivity timeout.
+    Discovery and update stay on ureq unchanged. The
+    detached pump is removed; preset cancel sends zero
+    provider requests; every send/stream/error-body await
+    is cancel-raced over shared partial state, so worker
+    return implies local transport termination and the
+    Session::cancel claim carries real status/usage.
+    Redirects: stored-auth never followed; other auth
+    max 10, Authorization withheld on every hop, no
+    Referer added, 301/302/303 bodyless GET, 307/308
+    resend body without the credential (ureq declined
+    these; recorded deviation). Non-stored redirect
+    following now completes where ureq's retained
+    Content-Length with a dropped body hung (recorded
+    deviation; the characterization test was rewritten).
+    Plain-http proxy requests use absolute-form
+    (recorded delta, fixture-pinned). Errors map through
+    the source chain without URL or credential. SSE
+    line/error-body accumulation remains unbounded
+    (accepted pre-existing shape); incremental chunk
+    consumption restores backpressure.
+  - **Released protocol v4 (B3).** VERSION 4; admitted
+    request connections observe terminal events, then
+    Finished, then Released, then EOF. Finished is
+    attempted before wait_for_worker on normal,
+    interrupted, timed-out and refusal paths; Released
+    only after worker termination, driver drop (log
+    finalized) and permit drop, and only if Finished was
+    delivered; cleanup is unconditional and never depends
+    on Released delivery. Busy and pre-request
+    disconnect/timeout carry no envelope. The v4 client
+    decides the outcome at Finished, waits bounded 5 s
+    for Released/EOF, treats EOF/timeout without Released
+    after Finished as release-unobserved, and EOF before
+    Finished or Released before Finished as protocol
+    failure. Stale v3/v4 refuse cleanly both ways with
+    zero provider requests. The daemon module doc states
+    the lifecycle normatively. Second-daemon lock refusal
+    now names the AI daemon on Unix and Windows.
+  - **Racy test.** `daemon_refuses_concurrent_asks_and_
+    cancels_on_client_exit` rewritten lifecycle-aware
+    (session_end finalization wait + admission polling
+    against a bound deadline, no sub-bound asserts);
+    20/20 repeat passes locally (pre-fix reproduction was
+    7/40). New in-band-cancel raw-socket test pins
+    Cancelled -> Finished -> Released -> EOF with
+    session_end already logged at Released and immediate
+    follow-up admission against a stalled provider.
+  - **Verified locally (Linux, per-suite TMPDIR).**
+    gev-ai 326 pass (297 lib + 29 integration incl.
+    ai_client 12: preset zero-request, before-headers
+    and silent/partial provider-side closure, [DONE]-held
+    closure, repeat-8 resources to baseline in a child
+    process, redirect/error pins). gev-cli 150 pass +
+    2 ignored (bin) and 91 integration pass (cli_pipes
+    32, daemon subset 15). gev-editor 627 pass (602 lib
+    + 25 integration). The external fixture harness is
+    not in this repo and was not re-run; in-repo
+    equivalence tests (identical snapshot requests/logs,
+    context policy) pass within cli_pipes.
+  - **Measured footprint (release, stripped, Linux).**
+    gev 8,300,008 -> 9,944,072 B (+1,644,064 B, 1.57 MiB,
+    +19.8%); gev-editor 50,186,632 -> 51,826,088 B
+    (+1,639,456 B, 1.56 MiB, +3.3%) against the cba648f
+    baseline built the same way. E2 projected
+    +1.3-1.6 MB/host. Dependency closure (Linux, normal
+    edges, excluding the host crate): gev-ai 129 -> 185,
+    gev-cli 147 -> 201, gev-editor 239 -> 292; lock
+    totals: ai 212 -> 262, cli 235 -> 284, tui 396 ->
+    441. E2 projected gev-ai closure 130 -> 183
+    (including itself) and ai lock 212 -> 260.
+  - **Deviation beyond plan.** The per-executable update
+    staging cap rose 128 -> 256 MiB: the async
+    transport's debug/test images exceed 128 MiB and the
+    update tests seal/stage them as fixtures (7 failures
+    before the change); release images remain far below
+    either bound and the archive stays bounded by
+    MAX_EXPANDED/MAX_ARCHIVE_BYTES.
+  - **CI.** Implementation head 2852371 submitted as run
+    49066377132; this close-out commit's run is the final
+    head's. Conclusion recorded separately once observed;
+    not claimed here.
+  - Stop at awaiting-evaluation for independent E3. No
+    PG4, no merge, nothing published.
+
 ## Not verified
 
-- Remote CI for the PG3 revision — run 48995006629 for
-  head fd946d8 — was queued at submission and not waited
-  on (per R1).
-- Windows/macOS behavior of the pump and the identity
-  wiring: local verification is Linux-only; CI covers the
-  other platforms.
-- The editor's production exit path was verified through
-  the model-drop test seam (the same drop chain `main`
-  returns through), not by driving the real binary to
-  quit.
+- Windows/macOS behavior of the async transport, Released
+  ordering and lock-message mapping: local verification is
+  Linux-only; remote CI is the platform leg.
+- DNS-resolution-phase cancellation (egress interception
+  in the build VM; the resolver thread may linger after
+  the worker returns), real provider endpoints and
+  public-root TLS, SOCKS and proxy auth, 307/308 against
+  a real provider, NO_PROXY matching nuances beyond the
+  fixtures.
+- The external fixture harness was not re-run for G7 (not
+  in this repo); equivalence evidence is the in-repo
+  daemon equivalence tests only.
+- The editor's production exit path remains verified
+  through the model-drop test seam, not by driving the
+  real binary to quit.
