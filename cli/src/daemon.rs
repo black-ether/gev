@@ -994,21 +994,40 @@ pub(crate) fn serve() -> io::Result<()> {
     // The control endpoint (PG5) serves attach and
     // cancel-turn frames; it is never Busy-gated, so
     // those operations work while an execution holds
-    // the slot.
-    let mut control = local::Listener::bind(&control_endpoint_key(&root))?;
+    // the slot. The listener is bound inside its own
+    // thread — the Windows listener type is not `Send`
+    // (it owns a raw security-descriptor pointer), so
+    // it must never cross a thread boundary; the bind
+    // result is reported back before the daemon
+    // announces readiness.
     {
+        let control_key = control_endpoint_key(&root);
         let registry = Arc::clone(&registry);
-        std::thread::spawn(move || loop {
-            match control.accept() {
-                Ok(mut stream) => {
-                    let registry = Arc::clone(&registry);
-                    std::thread::spawn(move || {
-                        let _ = serve_control(&mut stream, &registry, ttl);
-                    });
+        let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut control = match local::Listener::bind(&control_key) {
+                Ok(listener) => {
+                    let _ = bound_tx.send(Ok(()));
+                    listener
                 }
-                Err(_) => continue,
+                Err(error) => {
+                    let _ = bound_tx.send(Err(error));
+                    return;
+                }
+            };
+            loop {
+                match control.accept() {
+                    Ok(mut stream) => {
+                        let registry = Arc::clone(&registry);
+                        std::thread::spawn(move || {
+                            let _ = serve_control(&mut stream, &registry, ttl);
+                        });
+                    }
+                    Err(_) => continue,
+                }
             }
         });
+        bound_rx.recv().map_err(|_| invalid("AI daemon control endpoint failed"))??;
     }
     println!("gev: AI daemon ready");
     io::stdout().flush()?;
