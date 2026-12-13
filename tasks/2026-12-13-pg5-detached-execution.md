@@ -4,7 +4,7 @@ Agent: Ether
 Started: 2026-12-13 (original implementation; the exact
   start time was not recorded — this field postdates it).
   E1 corrective round: 2026-12-13T18:38:42+08:00
-Completed: (recorded just before the final commit)
+Completed: 2026-12-13T18:53:39+08:00 (E1 corrective round)
 
 ## Report
 
@@ -33,8 +33,8 @@ Completed: (recorded just before the final commit)
   bytes (+123,840, +0.9%), Linux x86-64, measured
   before the first edit and at the final head.
 
-Status: reopened — E1 corrective round in progress
-  (contracts amended; see the amendment section)
+Status: awaiting evaluation (E1 corrective round
+  complete; see the corrective close-out below)
 Branch: cli-daemon-g1
 
 ## Prompt (Jojo, 2026-12-13, verbatim)
@@ -385,24 +385,24 @@ test-only finding).
 
 ## Corrective plan (E1 round)
 
-- [ ] R1: This amendment: contracts D1′–D6′, the
+- [x] R1: This amendment: contracts D1′–D6′, the
       Agent/Started fields. No production code.
-- [ ] R2: gev-ai session turn reservation
+- [x] R2: gev-ai session turn reservation
       (high-water mark, reserve/consume/abandon,
       `next_turn_id` honors it) + unit tests;
       daemon registration wiring + the
       never-overwrite guard.
-- [ ] R3: Daemon: protocol v7; collection
+- [x] R3: Daemon: protocol v7; collection
       acknowledgement (execution ack state,
       generation-scoped watcher parsing frames,
       pump collection only on ack); invalid-cursor
       refusal; consumer generations.
-- [ ] R4: Clients: ack after `Released` + decided
+- [x] R4: Clients: ack after `Released` + decided
       outcome at both consumer sites; best-effort
       post-`Finished` timeout shrink at both sites
       (B1); preset-cancel `Cancelled` outcome in the
       driver.
-- [ ] R5: Regression tests (B1 cancelled-record
+- [x] R5: Regression tests (B1 cancelled-record
       outcome specificity, B2 unread/interrupted/
       unacknowledged attach + invalid cursor, B3
       pre-commit cancellation + subsequent
@@ -881,3 +881,135 @@ local re-runs (gev-cli bin 153 passed + 2 ignored;
 cli_pipes 42 total, the 23 `daemon_` tests and
 `detach_selection_refuses_an_explicit_embedded_backend`
 passing locally with `XDG_RUNTIME_DIR` unset).
+
+## Corrective close-out (2026-12-13) — E1 round, awaiting evaluation
+
+Commits: R1 `e1f1bd1` (contract amendments first),
+R2 (session reservation), R3/R4 (protocol v7
+implementation), R5 (tests), MAP.md update. Every E1
+blocking finding and each of Jojo's six decisions is
+addressed; independently verified behavior is
+preserved (full suites and harness below).
+
+### Per-decision evidence
+
+1. **B1 — post-`Finished` timeout handling.** Both
+   client sites (the ask consumer in `ask_over_ipc`,
+   the attach consumer in `attach_over_ipc`) now
+   shrink the read timeout best-effort after
+   `Finished` (`let _ =`, with the E1 rationale in a
+   comment): the outcome is decided before the shrink
+   and the release wait already tolerates EOF/timeout,
+   so a macOS EINVAL on a peer-closed socket can no
+   longer fail a decided outcome. The cancelled-record
+   attach test now asserts the SPECIFIC outcome —
+   exit 1, stderr `gev: cancelled`, empty stdout —
+   not a generic non-zero exit
+   (`daemon_cancel_turn_releases_a_detached_execution`).
+   macOS verification itself rests on CI (below).
+2. **B2 — collection acknowledgement.** `Execution`
+   gains an ack state; the pump collects only when
+   the full stream was delivered AND the current
+   consumer acknowledged (frame
+   `{ "version": 7, "collect": "<turn_id>" }` on the
+   consumer's own connection, sent by both shipped
+   clients only after `Released` was received and the
+   `Finished` outcome decided — D4′). Disconnecting
+   before the ack — unread, mid-replay, after
+   `Finished`, or after `Released` — leaves the
+   record re-attachable; all four losses from E1's
+   reproduction are pinned by
+   `daemon_unacknowledged_attach_never_collects_the_record`,
+   which also pins the invalid-cursor refusal
+   (`after_sequence` beyond the buffered end errors
+   and collects nothing) and the final acknowledged
+   collection.
+3. **B3 — identity reservation.** `Session` gained a
+   reservation high-water mark (`reserve_turn_id` /
+   `abandon_turn_reservation`; commits consume the
+   reservation or take the next number past the
+   high-water, so burned numbers are never reissued
+   by any path). The daemon reserves at detached
+   registration and settles the reservation after the
+   drive; registry insertion refuses on an existing
+   key instead of replacing it. Pinned at the unit
+   level by gev-ai's
+   `reserved_turn_numbers_are_never_reissued` and at
+   the protocol level by
+   `daemon_precommit_refusal_burns_its_turn_identity`
+   (E1's empty-model repro, dispatched raw so the
+   refusal record stays uncollected: the next turn
+   registers `/3`, and `/2` still returns the refusal,
+   never the later answer).
+4. **Consumer generations.** Claims carry a
+   generation; `note_consumer_gone` / `note_ack` act
+   only for the current generation, and the pump's
+   watcher parses frames (ack, cancel byte, EOF)
+   scoped to its claim. Pinned by the daemon unit
+   test `execution_collection_needs_the_current_generations_ack`.
+5. **Preset cancellation.** `Driver::drive` emits
+   `Event::Cancelled` when cancellation is observed
+   before the drive begins (and at the cap-warning
+   re-check), instead of returning silently. Pinned
+   by `daemon_preset_cancel_emits_a_cancelled_outcome`
+   (spam-cancel race against the predictable id; the
+   preset branch asserted `gev: cancelled` with zero
+   provider requests for that turn — the branch was
+   exercised in the local run).
+6. **Control-socket test helper.** Both test socket
+   helpers now share one runtime-directory selection
+   (`daemon_socket_path_for_key`, production
+   `endpoint()`'s rule: a valid `XDG_RUNTIME_DIR`,
+   else `/tmp`). Verified in the CI-failing
+   configuration locally: with a private
+   `XDG_RUNTIME_DIR` set, the raw control-endpoint
+   tests pass.
+
+### Suites (Linux, this machine, 2026-12-13, untruncated logs)
+
+- gev-ai: 297 lib + 30 integration = 327 (PG5
+  baseline 326 + the reservation test). One
+  environment artifact on the first run: the
+  `gevcard` nobody test failed because the shared
+  `/tmp/pg5-ai` TMPDIR had been recreated root-owned
+  (mode 770); with its permissions restored the
+  suite is fully green — not a code issue.
+- gev-cli: bin 154 passed + 2 ignored (153 + the
+  generation/ack unit test); integration 104
+  (cli_pipes 45 = 42 + the three new tests; the
+  rest at baseline).
+- gev-editor: 627 and rrg root: 259 — baselines
+  exact.
+- Fixture harness: EQUIVALENT in embedded, cold,
+  and warm modes against the PG1 baselines.
+- Release `gev`: 13,560,400 → 13,574,328 bytes
+  (+13,928 for the corrective round; 13,436,560 at
+  the PG4 baseline).
+
+### CI
+
+Submitted on push for every corrective commit; the
+run for the final head is recorded in the delivery
+report (per Flowork: submitted, not polled). The
+decisive legs are macOS (B1) and Ubuntu (helper
+fix) — both were red at the evaluated head and are
+the reason for this round; acceptance should confirm
+the final run 12/12.
+
+### Not verified / limitations
+
+- macOS and Windows behavior of protocol v7 rests
+  on the pending CI run; everything above is local
+  Linux (plus the local XDG-configuration run).
+- The preset-cancel integration test is a race by
+  nature: it asserts the identity invariants on
+  every trial and the `Cancelled` outcome on the
+  trials where the cancel lands pre-drive (it did
+  locally); the mechanism is additionally pinned
+  deterministically at the gev-ai level for identity
+  and by the drive code path for the outcome.
+- Non-blocking E1 findings remain recorded for
+  later work in the amendment section; none was
+  addressed in this round, per Jojo's direction.
+
+Status: **awaiting evaluation**.
