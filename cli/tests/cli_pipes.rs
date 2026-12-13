@@ -1439,9 +1439,9 @@ fn daemon_events_and_log_share_one_session_identity() {
         serde_json::from_slice(&bytes).unwrap()
     };
     let admission = read_value(&mut stream);
-    assert_eq!(admission["Ready"]["version"], 5, "admission: {admission}");
+    assert_eq!(admission["Ready"]["version"], 6, "admission: {admission}");
     let request = serde_json::json!({
-        "version": 5,
+        "version": 6,
         "selection": {"provider": null, "model": null},
         "system_prompt": "",
         "question": "what does this do?",
@@ -1451,6 +1451,7 @@ fn daemon_events_and_log_share_one_session_identity() {
         "assembly": null,
         "logging": {"Directory": {"path": log_dir, "label": "identity-logs"}},
         "session": null,
+        "detach": false,
     });
     let bytes = serde_json::to_vec(&request).unwrap();
     stream
@@ -1862,6 +1863,383 @@ fn daemon_persistent_session_survives_a_killed_client_turn() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// The control endpoint's socket path (PG5): the same
+/// derivation the daemon client uses.
+#[cfg(unix)]
+fn daemon_control_socket_path(home: &TempHome) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let root = home.ai().parent().unwrap().canonicalize().unwrap();
+    let mut bytes = root.as_os_str().as_bytes().to_vec();
+    bytes.extend_from_slice(b"|gev-control");
+    let key = &gev_ai::ailog::sha256_hex(&bytes)[..24];
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/gev-ai-{uid}/{key}.sock"))
+}
+
+/// PG5, the assessment's probe: a detachment-selected
+/// turn survives its client being killed mid-turn,
+/// completes when the provider finally answers, and a
+/// later attach collects the same final answer the
+/// log records. While the detached turn runs, the
+/// execution slot is held (admission Busy); after it
+/// completes, the slot is free.
+#[cfg(unix)]
+#[test]
+fn daemon_detached_turn_completes_after_client_death_and_attach_collects() {
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[REPLY], move |served, stream, response| {
+        if served > 0 {
+            return stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok();
+        }
+        let stalled = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && stalled.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("daemon-detached", &stub, "auth = \"none\"");
+    let logs = home.root.join("detach-logs");
+    home.set_top_level(&format!("log_dir = '{}'", logs.display()));
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let mut client = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .args(["--detach", "--log", "detached question"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The turn id is reported on stderr at dispatch.
+    let mut turn_id = String::new();
+    {
+        use std::io::Read as _;
+        let mut buf = [0u8; 512];
+        let mut text = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while turn_id.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the turn id is reported");
+            match client.stderr.as_mut().unwrap().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if let Some(line) = text.lines().find(|l| l.starts_with("gev: turn ")) {
+                        turn_id = line.trim_start_matches("gev: turn ").trim().to_string();
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+    assert!(!turn_id.is_empty(), "the dispatch reported a turn id");
+    // Kill the client mid-turn: detachment, not
+    // cancellation — the execution keeps the slot.
+    client.kill().unwrap();
+    let _ = client.wait();
+    let socket = daemon_socket_path(&home);
+    let mut probe = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    probe
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let admission = read_json_frame(&mut probe);
+    assert_eq!(
+        admission,
+        serde_json::json!("Busy"),
+        "the detached execution still holds the slot after its client died: {admission}"
+    );
+    drop(probe);
+    // The provider answers; the turn completes with no
+    // consumer attached, and the slot frees.
+    release.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut probe = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let admission = read_json_frame(&mut probe);
+        if admission.get("Ready").is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the slot frees at completion");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Attach collects the same final answer the log
+    // records.
+    let attached = home.run(&["--attach", &turn_id]);
+    assert_eq!(attached.status.code(), Some(0), "{}", stderr(&attached));
+    assert_eq!(stdout(&attached), format!("{REPLY}\n"));
+    // The log records the answer in its response
+    // payload file; read the whole log tree.
+    fn read_tree(dir: &Path) -> String {
+        let mut text = String::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    text.push_str(&read_tree(&path));
+                } else if let Ok(content) = std::fs::read_to_string(&path) {
+                    text.push_str(&content);
+                }
+            }
+        }
+        text
+    }
+    let log_text = read_tree(&logs);
+    assert!(
+        log_text.contains(REPLY),
+        "the session log records the same answer: {log_text}"
+    );
+    let (log_session, log_turn) = turn_id.split_once('/').unwrap();
+    assert!(
+        log_text.contains(&format!("\"session_id\":\"{log_session}\""))
+            && log_text.contains(&format!("\"turn_id\":{log_turn}")),
+        "the log carries the turn identity ({turn_id}): {log_text}"
+    );
+    // Collected: a second attach refuses as unknown.
+    let again = home.run(&["--attach", &turn_id]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        stderr(&again).contains("no detached execution"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG5 replay and recovery at the raw control
+/// protocol: a consumer that read two events and
+/// disconnected re-attaches with `after_sequence: 2`
+/// and receives exactly the events after sequence 2,
+/// contiguous through `Released`. A stale-version
+/// control frame refuses cleanly.
+#[cfg(unix)]
+#[test]
+fn daemon_attach_replays_events_after_the_named_sequence() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-attach-replay", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    // Dispatch a detached turn on the main endpoint.
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let admission = read_json_frame(&mut stream);
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 6}}));
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": 6,
+            "selection": {"provider": null, "model": null},
+            "system_prompt": "",
+            "question": "replay question",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": [], "sections": []},
+            "assembly": null,
+            "logging": "Off",
+            "session": null,
+            "detach": true,
+        }),
+    );
+    let first = read_json_frame(&mut stream);
+    let second = read_json_frame(&mut stream);
+    assert_eq!(first["sequence"], 1);
+    assert_eq!(second["sequence"], 2);
+    let turn_id = first["turn_id"].as_str().unwrap().to_string();
+    assert!(
+        first["event"]["Diagnostic"]
+            .as_str()
+            .is_some_and(|text| text.contains(&turn_id)),
+        "the first buffered event names the turn: {first}"
+    );
+    // Disconnect mid-stream (the reply is fast; the
+    // turn may already be complete — either way the
+    // record holds every event).
+    drop(stream);
+    // A stale control frame refuses cleanly.
+    let mut control =
+        std::os::unix::net::UnixStream::connect(daemon_control_socket_path(&home)).unwrap();
+    control
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_json_frame(
+        &mut control,
+        &serde_json::json!({"version": 5, "cancel_turn": turn_id}),
+    );
+    let refusal = read_json_frame(&mut control);
+    assert!(
+        refusal["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("incompatible")),
+        "stale control frame refused: {refusal}"
+    );
+    drop(control);
+    // Re-attach after sequence 2: the remaining events
+    // arrive contiguous, in order, ending with
+    // Finished then Released, and reconstruct the
+    // same answer.
+    let mut control =
+        std::os::unix::net::UnixStream::connect(daemon_control_socket_path(&home)).unwrap();
+    control
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_json_frame(
+        &mut control,
+        &serde_json::json!({
+            "version": 6,
+            "attach": {"turn_id": turn_id, "after_sequence": 2},
+        }),
+    );
+    let mut sequences = Vec::new();
+    let mut kinds = Vec::new();
+    loop {
+        let frame = read_json_frame(&mut control);
+        sequences.push(frame["sequence"].as_u64().unwrap());
+        let kind = match &frame["event"] {
+            serde_json::Value::String(name) => name.clone(),
+            other => other
+                .as_object()
+                .and_then(|event| event.keys().next().cloned())
+                .unwrap_or_default(),
+        };
+        let last = kind == "Released";
+        kinds.push(kind);
+        if last {
+            break;
+        }
+    }
+    assert_eq!(sequences.first(), Some(&3), "replay starts after the named sequence");
+    assert!(
+        sequences.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "replayed sequences are contiguous: {sequences:?}"
+    );
+    let tail: Vec<&str> = kinds.iter().rev().take(2).map(String::as_str).collect();
+    assert_eq!(tail, vec!["Released", "Finished"], "lifecycle order holds in replay: {kinds:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG5 explicit cancellation: `--cancel-turn` is the
+/// only cancellation a detached execution has. After
+/// it, the execution releases within the PG3 bound
+/// (admission probe), and the completed record can
+/// still be attached once (collecting it).
+#[cfg(unix)]
+#[test]
+fn daemon_cancel_turn_releases_a_detached_execution() {
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[REPLY], move |served, stream, response| {
+        if served > 0 {
+            return stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok();
+        }
+        let stalled = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && stalled.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    });
+    let home = daemon_fixture("daemon-cancel-turn", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let mut client = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .args(["--detach", "cancel question"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut turn_id = String::new();
+    {
+        use std::io::Read as _;
+        let mut buf = [0u8; 512];
+        let mut text = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while turn_id.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the turn id is reported");
+            match client.stderr.as_mut().unwrap().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if let Some(line) = text.lines().find(|l| l.starts_with("gev: turn ")) {
+                        turn_id = line.trim_start_matches("gev: turn ").trim().to_string();
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+    // Detach the dispatching client, then cancel
+    // explicitly by turn id.
+    client.kill().unwrap();
+    let _ = client.wait();
+    let cancelled = home.run(&["--cancel-turn", &turn_id]);
+    assert_eq!(cancelled.status.code(), Some(0), "{}", stderr(&cancelled));
+    assert!(
+        stderr(&cancelled).contains("cancel requested"),
+        "{}",
+        stderr(&cancelled)
+    );
+    // Release within the bound.
+    let socket = daemon_socket_path(&home);
+    let started = std::time::Instant::now();
+    loop {
+        let mut probe = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let admission = read_json_frame(&mut probe);
+        if admission.get("Ready").is_some() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a cancelled detached execution releases within the bound"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    release.store(true, Ordering::SeqCst);
+    // The completed (cancelled) record attaches once —
+    // its stream is the cancelled turn's — and is then
+    // collected.
+    let attached = home.run(&["--attach", &turn_id]);
+    assert_ne!(
+        attached.status.code(),
+        Some(0),
+        "a cancelled turn does not report success: {} / {}",
+        stdout(&attached),
+        stderr(&attached)
+    );
+    let again = home.run(&["--attach", &turn_id]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        stderr(&again).contains("no detached execution"),
+        "{}",
+        stderr(&again)
+    );
+    // Cancelling an unknown turn refuses.
+    let unknown = home.run(&["--cancel-turn", "deadbeef/9"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG5: `--detach` against an explicit embedded
+/// backend is a usage error, never a silent choice.
+#[test]
+fn detach_selection_refuses_an_explicit_embedded_backend() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-detach-embedded", &stub, "auth = \"none\"");
+    let output = home.run(&["--backend", "embedded", "--detach", "question"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("--detach needs the AI daemon backend"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stub.bodies().is_empty(), "nothing was dispatched");
+}
+
 /// PG3 execution-release bound, daemon level: a
 /// provider that sends one chunk and goes silent
 /// mid-stream, and a client that disconnects (the
@@ -2093,7 +2471,7 @@ fn daemon_refuses_a_version_3_request_frame_cleanly() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 5}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 6}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
@@ -2183,7 +2561,7 @@ fn daemon_executes_the_request_system_prompt() {
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 5,
+            "version": 6,
             "selection": {"provider": null, "model": null},
             "system_prompt": "HOST PROMPT PIN",
             "question": "ordinary question",
@@ -2193,6 +2571,7 @@ fn daemon_executes_the_request_system_prompt() {
             "assembly": null,
             "logging": "Off",
             "session": null,
+            "detach": false,
         }),
     );
     let events = read_events_until_finished(&mut stream);
@@ -2536,11 +2915,11 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
         .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 5}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 6}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 5,
+            "version": 6,
             "selection": {"provider": null, "model": null},
             "system_prompt": "",
             "question": "what is this?",
@@ -2550,6 +2929,7 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
             "assembly": null,
             "logging": {"Directory": {"path": log_dir, "label": "cancel-order-logs"}},
             "session": null,
+            "detach": false,
         }),
     );
     // Wait until the request is dispatched and the
@@ -2627,7 +3007,7 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
     let admission = read_json_frame(&mut probe);
     assert_eq!(
         admission,
-        serde_json::json!({"Ready": {"version": 5}}),
+        serde_json::json!({"Ready": {"version": 6}}),
         "follow-up admitted immediately after Released"
     );
     drop(probe);
