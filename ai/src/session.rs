@@ -544,6 +544,16 @@ impl Session {
     /// The identity the next committed turn will carry:
     /// for a host speaking immediately before dispatch
     /// (the daemon's per-connection events).
+    /// The number of turns committed so far. Turn
+    /// identities are `<id>/<n>` for n in 1..=turn_seq;
+    /// the sequence only advances (never reused, never
+    /// reset — see `reset`), so a host retaining the
+    /// session across connections (PG4) can tell whether
+    /// any turn was ever committed.
+    pub fn turn_seq(&self) -> u64 {
+        self.turn_seq
+    }
+
     pub fn next_turn_id(&self) -> String {
         format!("{}/{}", self.id, self.turn_seq + 1)
     }

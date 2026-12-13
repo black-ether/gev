@@ -91,6 +91,36 @@ impl Driver {
         Self { session }
     }
 
+    /// A driver over a session the host retained from an
+    /// earlier turn (PG4): the session keeps its identity,
+    /// history, turn sequence, and logger; the freshly
+    /// resolved configuration and the host system prompt
+    /// are installed for this turn, exactly as for a new
+    /// session.
+    pub(crate) fn from_session(
+        session: Session,
+        cfg: AiConfig,
+        store: Option<Store>,
+        system_prompt: &str,
+    ) -> Self {
+        Self::with_session(session, cfg, store, system_prompt)
+    }
+
+    /// Hand the session back to its host (PG4 retention):
+    /// the inverse of `from_session`. The caller must
+    /// have waited for the request worker first, so the
+    /// session changes hands with no turn in flight.
+    pub(crate) fn into_session(self) -> Session {
+        self.session
+    }
+
+    /// How many turns this session has committed across
+    /// its whole lifetime (PG4: a created session is
+    /// retained only once this is non-zero).
+    pub(crate) fn committed_turns(&self) -> u64 {
+        self.session.turn_seq()
+    }
+
     /// The executing session's identity.
     pub(crate) fn session_id(&self) -> &str {
         self.session.id()
@@ -118,9 +148,17 @@ impl Driver {
         if cancelled() {
             return;
         }
-        if let Some(note) = crate::attach_cli_logger(&mut self.session, logging) {
-            if !emit(Event::Diagnostic(note)) {
-                return;
+        // A retained session (PG4) keeps the logger its
+        // first logged turn attached — one log per
+        // session, spanning all its turns — so attach
+        // only when the session has none. A fresh session
+        // never has one here, so one-shot behavior is
+        // unchanged.
+        if self.session.logger().is_none() {
+            if let Some(note) = crate::attach_cli_logger(&mut self.session, logging) {
+                if !emit(Event::Diagnostic(note)) {
+                    return;
+                }
             }
         }
         let messages = vec![ChatMessage::user(first_message)];
