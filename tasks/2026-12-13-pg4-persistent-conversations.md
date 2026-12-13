@@ -381,3 +381,168 @@ Status: **awaiting evaluation and Jojo's acceptance**
 (the assessment requires evaluation for this public
 contract change, plus the contract-wording decision —
 supplied in the prompt and recorded in C1–C5).
+
+## Independent evaluation E1 (2026-12-13) — accept
+
+Evaluated revision: `b4a6b32` (tip of `cli-daemon-g1` at
+evaluation time; implementation `0ed700c`, help fix
+`4e0d855`, count correction `b4a6b32`). Basis: the accepted
+shared-harness-runtime assessment (§6, §9 PG4, §10) and
+contracts C1–C5 above, read before the close-out.
+Accepted PG3 baseline: `d5f20c4` (E3 accept `4cd9abe`).
+Method: independent black-box probes against the actual
+v4 (`d5f20c4`) and v5 (`b4a6b32`) binaries with counting
+stub providers — 75/75 checks passed, plus a 300 s
+turn-timeout probe — and local suite re-runs. No
+production changes were made by the evaluator.
+
+**Verdict: accept.** No contract violation was found.
+The reservations below are deliberate limitations or
+documentation gaps for Jojo to schedule or waive; none
+reopens C1–C5. Status remains awaiting Jojo's
+acceptance; no PG5, no merge.
+
+### Verified per point
+
+1. **Stateless default preserved.** Same stub scenarios
+   against v4 and v5 daemons (logged bare ask, piped
+   document, provider 500, unknown-provider refusal) and
+   embedded: exit codes, stdout, stderr, complete
+   provider bodies, and normalized log payloads
+   identical. A second one-shot carries no history of
+   the first.
+2. **Explicit create/resume/close.** `--session new`
+   prints the id to stderr only (stdout answer-only);
+   resume continues exactly that session (provider body
+   = own q1/a1/q2); two interleaved sessions isolated;
+   unknown-id resume, `--session` without value,
+   `--backend embedded --session`, and `-c --session`
+   all refuse with zero provider requests; invalid wire
+   selections (create+id, neither) refuse pre-dispatch.
+   No implicit/"last session" selection exists.
+   Concurrent resume and close during an in-flight turn
+   both receive `Busy`, zero provider requests, and the
+   session is intact afterwards. Log turn ids monotonic,
+   never reused across interruptions.
+3. **Ownership/hand-back.** Session resumable after
+   success, provider error (dangling user message kept,
+   per C5), config refusal (refused question absent
+   from history, zero provider requests), partial-answer
+   cancel (partial kept), silent cancel (pending user
+   popped), client kill (partial and silent), DONE
+   held-open, and the 300 s turn timeout (TimedOut at
+   300.1 s, resume succeeds, silent question popped).
+   Create whose first turn is resolve-refused prints no
+   id, creates no log, retains nothing; create whose
+   first turn provider-errors is retained and resumable.
+4. **PG3 semantics under persistence.** Raw-frame order
+   Finished → Released → EOF on create, in-band cancel
+   on a resumed turn (Cancelled, then Finished →
+   Released), and refusal envelopes; provider-side
+   socket closure observed promptly after client kill
+   mid-partial; no `session_end` while retained —
+   Released ends the execution, not the session.
+5. **Expiry/closure/cap.** TTL override 2 s: resume
+   after TTL refused "has expired" with zero provider
+   requests, `session_end` last exactly once, close
+   after expiry errors; opportunistic sweep on a
+   one-shot admission reaps and writes `session_end`;
+   TTL refreshes from a resumed turn's release. Double
+   close errors, resume-after-close refuses, closing
+   one session does not affect another. Cap driven for
+   real: 64 sessions created, 65th refused explicitly
+   ("too many retained sessions", zero provider
+   requests), capacity recovered after one closure.
+6. **Provider/model/policy change.** Resume with
+   `--provider Beta`, with `--model` override, after a
+   context-policy change (view → full, fresh document),
+   and after editing the config to a different provider
+   all take effect on the resumed turn — and in every
+   case the **full retained history is transmitted to
+   the newly selected provider**, including document
+   context embedded in the first turn's assembled user
+   message. This follows jointly from C1 (provider
+   selection per-invocation, daemon-resolved) and
+   history retention, so it is not a contract
+   violation; but it is **not documented** in the help
+   text or protocol text, and C1's "documents are
+   per-turn data, never retained" is true only of the
+   snapshot, not of the assembled message history
+   retains. Recommendation: state explicitly, where
+   `--session` is documented, that resuming sends the
+   conversation history (including earlier document
+   context) to whichever provider the resumed turn
+   resolves to. Jojo's call whether that wording is a
+   follow-up or a condition.
+7. **Logger lifecycle.** No log until logging is
+   enabled; enabling on turn 2 creates exactly one log
+   under the retained id, `session_start` once, log
+   turn ids [2, 3] with no backfill of turn 1;
+   cancelled turns log and continue; `session_end`
+   last exactly once on close. A create that never
+   commits (empty-model in-drive refusal) leaves a
+   finalized one-session log (`session_start` →
+   `session_end`) under an id that was printed but
+   retains nothing — consistent, if slightly orphaned.
+8. **Resources.** Daemon threads/fds flat (1 thread,
+   5 fds) across 64 retained sessions, 20 resumes + 8
+   cancels on one session, expiry sweeps, and
+   close-all; RSS rises ~9.8 → ~16.6 MiB on first use
+   and plateaus (allocator retention, not per-session
+   growth). Retained history itself is unbounded per
+   session and retransmitted in full every turn (20
+   turns verified) — a stated-shape limitation, not a
+   leak; context management is out of scope here.
+9. **v4/v5 compatibility, actual binaries both
+   directions.** v4 client → v5 daemon and v5 client
+   (one-shot, `--session new`, `--close-session`) → v4
+   daemon all refuse cleanly "incompatible AI daemon
+   protocol version" with zero provider requests; raw
+   v4 frame → v5 daemon and raw v5 frame → v4 daemon
+   likewise (Failed → Finished → Released where an
+   envelope is carried). No silent field dropping.
+10. **Counts, help, CI.** Local re-runs match the
+    corrected close-out exactly: gev-ai 297 lib + 29
+    integration = 326 (default TMPDIR); gev-cli bin
+    152 + 2 ignored, integration 97 (11/13/27/4/38/1/3,
+    home-disk TMPDIR); gev-editor 627 and rrg 259 by
+    test listing (both untouched by PG4). `--help` is
+    20 lines, session forms present on one line, `-c`
+    pair merged — the terseness pin holds. CI run
+    49078373992 at exact `b4a6b32`: **completed
+    success, 12/12 jobs** (test/installer/lifecycle ×
+    ubuntu/windows/macos-15/macos-15-intel), observed
+    directly, superseding the close-out's queued note.
+
+### Limitations and minor findings (non-blocking)
+
+- Cross-provider history transmission (point 6):
+  deliberate by contract composition, undocumented
+  user-facing; document-context-in-history likewise.
+- Unknown/closed-id resume refusal envelope carries
+  turn id `<id>/1` even if that session had later
+  turns (expired-id refusal correctly names the next
+  turn). The session is gone, so nothing is corrupted,
+  but the envelope reuses an identity the session
+  already used.
+- Opportunistic expiry sweep runs on ask admissions;
+  a close-frame connection and stale/invalid frames do
+  not sweep other expired sessions, so C3's "each newly
+  admitted connection" is slightly narrower in
+  practice. Lookup-time expiry is exact regardless.
+- TTL `last_used` refreshes on in-drive refusals
+  (drove) but not on resolve/freshness refusals;
+  either is defensible, the asymmetry is unpinned.
+- Protocol text still says "The version-4 client
+  consumes `Finished`…" and describes Released with
+  driver-drop/`session_end` before the persistent
+  exception; wording hygiene only.
+- Daemon-kill `session_end` scope, in-memory-only
+  retention, global single slot, and unbounded history
+  are contracted limits (C1/C4/C5), verified as
+  stated, not gaps.
+- Windows/macOS v5 behavior rests on CI 12/12 at the
+  exact head; evaluator probes are Linux-only.
+  DNS-phase cancellation remains the PG3-recorded
+  limitation; PG4 introduces no transport regression
+  observed here.
