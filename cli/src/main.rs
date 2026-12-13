@@ -152,10 +152,10 @@ const HELP: &str = "\
 gev — ask a question, answered by your configured AI provider
 
 USAGE:
-    gev \"question\"             ask
+    gev \"question\"             ask (gev --log \"question\": with research logging)
     … | gev \"question\"         piped text is the document (no question: the question)
     gev -c \"instruction\"       print a shell command for it (--shell <name>: that dialect)
-    gev --log \"question\"       ask, with research logging
+    gev --detach \"…\"           ask as a daemon-owned execution (gev --attach / --cancel-turn <turn> follow or end it)
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
@@ -238,6 +238,33 @@ fn run_invocation(
             }
             return daemon::close_session(&args[1].to_string_lossy());
         }
+        Some("--attach") => {
+            if args.len() != 2 {
+                eprintln!("Usage: gev --attach <turn-id>");
+                return 2;
+            }
+            return match daemon::attach(&args[1].to_string_lossy()) {
+                Ok(answer) => {
+                    use std::io::Write as _;
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(answer.as_bytes());
+                    if !answer.ends_with('\n') {
+                        let _ = lock.write_all(b"\n");
+                    }
+                    let _ = lock.flush();
+                    0
+                }
+                Err(code) => code,
+            };
+        }
+        Some("--cancel-turn") => {
+            if args.len() != 2 {
+                eprintln!("Usage: gev --cancel-turn <turn-id>");
+                return 2;
+            }
+            return daemon::cancel_turn(&args[1].to_string_lossy());
+        }
         Some(action @ ("--update" | "--rollback")) => {
             if args.len() != 1 {
                 eprintln!("Usage: gev {action}");
@@ -313,6 +340,9 @@ struct AskArgs {
     /// session's id (resume it). `None` is the stateless
     /// default.
     session: Option<String>,
+    /// The PG5 detachment flag: dispatch the turn as a
+    /// daemon-owned execution.
+    detach: bool,
     /// The question tokens, when any were given.
     /// `None` — flags only, or no arguments at
     /// all — leaves the question to piped stdin.
@@ -376,6 +406,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         provider: None,
         model: None,
         session: None,
+        detach: false,
         question_tokens: None,
     };
     let mut i = 0;
@@ -384,6 +415,10 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         match arg {
             "--log" => {
                 parsed.log = true;
+                i += 1;
+            }
+            "--detach" => {
+                parsed.detach = true;
                 i += 1;
             }
             "--file" | "--provider" | "--model" | "--session" => {
@@ -1538,16 +1573,24 @@ fn ai_route(
     // `--session` selects the daemon backend — except
     // against an explicit `--backend embedded`, which
     // it contradicts (a usage error, never a silent
-    // choice between the two).
-    let backend = match (&parsed.session, backend, backend_explicit) {
-        (Some(_), daemon::Backend::Embedded, true) => {
-            eprintln!(
-                "gev: --session needs the AI daemon backend, not --backend embedded"
-            );
+    // choice between the two). PG5: `--detach` is a
+    // daemon feature the same way, with the same rule.
+    let needs_daemon = parsed.session.is_some() || parsed.detach;
+    let backend = match (needs_daemon, backend, backend_explicit) {
+        (true, daemon::Backend::Embedded, true) => {
+            if parsed.session.is_some() {
+                eprintln!(
+                    "gev: --session needs the AI daemon backend, not --backend embedded"
+                );
+            } else {
+                eprintln!(
+                    "gev: --detach needs the AI daemon backend, not --backend embedded"
+                );
+            }
             return 2;
         }
-        (Some(_), _, _) => daemon::Backend::Daemon,
-        (None, backend, _) => backend,
+        (true, _, _) => daemon::Backend::Daemon,
+        (false, backend, _) => backend,
     };
     if let Some(tokens) = &parsed.question_tokens {
         if let Some(input) = path_like_input(tokens) {
@@ -1590,6 +1633,7 @@ fn ai_route(
         log: parsed.log,
         backend,
         session: parsed.session,
+        detach: parsed.detach,
     })
 }
 
@@ -5133,6 +5177,10 @@ struct AskSpec {
     /// command line (`new` or a session id); `None`
     /// is the stateless default.
     session: Option<String>,
+    /// The PG5 detachment selection: the turn runs as
+    /// a daemon-owned execution that survives this
+    /// client disconnecting.
+    detach: bool,
 }
 
 fn ask(spec: &AskSpec) -> i32 {
@@ -5186,6 +5234,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             spec.log,
             log_dir_cfg.as_deref(),
             session,
+            spec.detach,
         )
     } else {
         let (cfg, store, log_dir_cfg) = match prepare_for_backend(
@@ -6683,6 +6732,9 @@ auth = \"none\"
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(HELP.contains("gev --session"), "sessions are listed since PG4: {HELP}");
         assert!(HELP.contains("gev --close-session"), "session closure is listed since PG4: {HELP}");
+        assert!(HELP.contains("gev --detach"), "detached asks are listed since PG5: {HELP}");
+        assert!(HELP.contains("--attach"), "attach is listed since PG5: {HELP}");
+        assert!(HELP.contains("--cancel-turn"), "cancel-turn is listed since PG5: {HELP}");
         assert!(HELP.contains("gev --update"), "the update command is listed: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
         assert!(
