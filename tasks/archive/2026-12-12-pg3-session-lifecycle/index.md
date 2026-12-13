@@ -1,6 +1,6 @@
 ---
 id: pg3-session-lifecycle
-status: awaiting-evaluation
+status: done
 base: ad768dc
 revision: 3
 requests: [R1, R2, R3]
@@ -351,3 +351,76 @@ gevh integration, editor driver migration, PG4+ work.
 - The editor's production exit path remains verified
   through the model-drop test seam, not by driving the
   real binary to quit.
+
+## Closure (2026-12-13)
+
+Accepted by Jojo on 2026-12-13, following the independent
+E3 evaluation verdict of **accept** (evaluation.md;
+implementation `d5f20c4`, documentation head `5c1e4b5`,
+evaluation commit `4cd9abe`; CI 12/12 at the exact
+implementation head). This folder is archived with all
+evaluation rounds (E1, E2, E3) and the G6 investigation
+record preserved; the G6 prototypes and raw results remain
+outside the repo in `~/workspace/pg3-cancel-proto/`
+(drive.py, results.json). Two items in "Not verified"
+above are corrected by E3: the external fixture harness
+**was** re-run by the evaluator (script in-repo at
+`scripts/measure-cli-daemon.py`; PG1-era baselines
+external) and found provider fingerprints and log
+event-kind sequences identical in embedded, cold-daemon
+and warm-daemon modes; and 307/308 forwarding was
+verified black-box against a controlled two-origin stub
+(byte-identical body resent, no Authorization, no
+Referer) — "against a real provider" remains unverified.
+
+### Remaining limitations and deferred work (recorded at closure)
+
+Carried forward explicitly; none blocks PG4, and each is
+owned by a future group or by Jojo's scheduling decision:
+
+- **DNS-phase cancellation.** Cancellation during DNS
+  resolution does not guarantee transport termination: the
+  resolver thread may linger after the worker returns, so
+  "worker return ⇒ local transport terminated" does not
+  cover the DNS phase. Deferred: any resolver-abort or
+  bounded-resolution work is a future transport group.
+- **Connection-establishment coverage.** Cancellation
+  during TCP connect has no in-repo test pin; it is
+  covered structurally (the connect is inside the raced
+  future) and by the E2 prototype measurements only.
+  Deferred: a SYN-pending fixture pin.
+- **Protocol edge-path coverage.** Code-verified but
+  unpinned branches: Released ordering on the TimedOut
+  path specifically, Released write-failure best-effort
+  behavior, and the client's release-unobserved branch.
+  A non-JSON (garbage-bytes) request frame receives no
+  refusal envelope (bare EOF, which the v4 client treats
+  as protocol failure) — the refusal-order wording covers
+  parseable frames only in practice. Deferred: pins for
+  these branches.
+- **Archive-limit separation.** The per-executable staging
+  cap raise (128 → 256 MiB, justified by ~140 MiB debug
+  images; release images ≤ ~50 MiB) widened one shared
+  constant (`MAX_EXECUTABLE`) that also bounds
+  downloaded-archive members. Aggregate bounds
+  (MAX_ARCHIVE_BYTES, MAX_EXPANDED) are unchanged.
+  Deferred: split the archive-member cap from the
+  seal/stage cap, or record a deliberate decision to keep
+  one constant.
+- **307/308 cross-origin request-body forwarding.** For
+  non-stored auth, 307/308 redirects resend the request
+  body (prompt content, including file content a turn
+  carries) to the redirect target origin, without the
+  credential; stored-auth never follows redirects. This
+  is a disclosed deviation from ureq, which declined
+  these redirects. Deferred: a 307/308 regression pin
+  (body resent, credential withheld), and a deliberate
+  decision on whether body forwarding should be
+  restricted to same-origin.
+- Also carried: real-provider endpoints, public-root TLS,
+  SOCKS and proxy-auth remain fixture-only; Windows/macOS
+  async-transport behavior rests on CI at the exact
+  revision; the editor exit path is verified through the
+  model-drop test seam, not the real binary; the stale
+  `ai/src/lib.rs` surface description (mentions ureq
+  only) awaits a doc touch.

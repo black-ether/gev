@@ -413,3 +413,4 @@ should cite E2's evidence, not unreachable artifacts.
   measured after implementation against the pre-G7 baseline
   and E2's projection (+1.3-1.6 MB/host, gev-ai closure
   130->183) and recorded in the close-out.
+- 2026-12-13 [closure]: Accepted by Jojo after E3 accept (`4cd9abe`). Task closed and archived with E1/E2/E3 and the G6 investigation record preserved. Remaining limitations and deferred work (DNS-phase cancellation, connection-establishment coverage, protocol edge-path pins, archive-limit separation, 307/308 cross-origin body forwarding, plus fixture-only items) are recorded in the index closure section. PG4 proceeds as a separate task; no PG5, no gevh.
