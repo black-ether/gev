@@ -12,7 +12,15 @@ use std::path::Path;
 pub(super) const EDITOR_DIR: &str = "extensions/gev-editor";
 const MAX_MEMBERS: usize = 128;
 const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
-pub(super) const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
+/// Per-executable staging cap. Raised 128 -> 256 MiB
+/// in PG3 G7: the async transport's debug/test images
+/// (which the update tests seal and stage as fixtures,
+/// and which a debug build's self-update would seal)
+/// exceed 128 MiB with debug info, while release
+/// images remain far below either bound. The archive
+/// as a whole stays bounded by MAX_EXPANDED and
+/// MAX_ARCHIVE_BYTES.
+pub(super) const MAX_EXECUTABLE: u64 = 256 * 1024 * 1024;
 const MAX_NOTICES: u64 = 16 * 1024 * 1024;
 
 struct Bundle<'a> {

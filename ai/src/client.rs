@@ -6791,7 +6791,7 @@ credential = "cred-c"
             second[0].head
         );
         assert!(
-            !head.contains("referer:"),
+            !head.contains("\nreferer:"),
             "no Referer is added on redirect: {}",
             second[0].head
         );
